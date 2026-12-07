@@ -154,7 +154,7 @@ unsafe fn emulate_amd_only(info: *mut EXCEPTION_POINTERS) -> bool {
                     let limit = *gpr(context, pass.limit);
                     let base = gpr(context, pass.base);
                     *base = if *base <= limit {
-                        base.wrapping_add(((limit - *base) / 64 + 1) * 64)
+                        base.wrapping_add(((limit - *base) / 64 + 1).wrapping_mul(64))
                     } else {
                         base.wrapping_add(64)
                     };
