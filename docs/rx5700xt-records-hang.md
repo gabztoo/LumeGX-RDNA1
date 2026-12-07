@@ -77,6 +77,8 @@ Times are minutes after the world was first drawn; "closed" means the window was
 | P14 | release | live | `LARP_HEAP_VIEW=0`, `LARP_RECORDS_BARYCENTRICS=0` | hang 0.1 min (peds' `43e24028`) |
 | P15 | release | live | `LARP_HEAP_FIRST_LANE=1` | hang at once (vehicle `4b3d2c8f`); it was already on: the RX 6000 workarounds go on for an RDNA 1 card without byte offset views |
 | P16 | release | live | `LARP_PS_NONUNIFORM_FIRST_LANE=1` | **no hang, 22 min** (closed), peds and vehicles drawn |
+| P17 | release, the fix by default | live | no variables at all | no hang, 5 min (stopped) |
+| play2 | release + upstream fixes (mimalloc, detour) | live | no variables, played by hand | no hang, 8 min (closed) |
 
 Unless the row says otherwise skinned mesh programs were drawn (`LARP_SKINNED_RECORDS=1`, or the
 default of the build at the time).
@@ -141,7 +143,7 @@ the GPU as seen, with no page fault.
 
 ## Next steps
 
-1. A longer run with the defaults alone (no variables) to confirm the default path.
+1. Longer play sessions with the defaults alone (P17 and play2, 5 and 8 minutes, did not hang).
 2. The exact form: keep the console's waterfall loops as loops of ours on RDNA 1, with the
    helper-safe first-lane read the ballot gives (`helper_reads_own`), so that views picked per
    pixel within a wave stay right.
