@@ -46,6 +46,9 @@ pub const REVISIONS: &[(&str, u32)] = &[
     ("mesh_counts_exact", 1),
     // `LARP_MESH_EDGE_FLAGS=1`.
     ("mesh_edge_flags", 1),
+    // Pixel programs' non-uniform heap indices read as one value for the wave
+    // (`shader::ps_nonuniform_first_lane`, AMD RDNA 1 by default).
+    ("nonuniform_first_lane", 1),
 ];
 
 /// Whether this host takes the path of the revision named `name`; one not
@@ -60,6 +63,7 @@ fn takes(name: &str) -> bool {
         "bvh_fences" => lower::bvh_fences_enabled(),
         "mesh_counts_exact" => lower::mesh_counts_exact(),
         "mesh_edge_flags" => super::mesh_edge_flags(),
+        "nonuniform_first_lane" => super::shader::ps_nonuniform_first_lane(),
         _ => true,
     }
 }

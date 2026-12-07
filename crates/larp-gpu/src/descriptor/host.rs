@@ -366,6 +366,23 @@ pub(super) fn title_end(size: u32) -> u32 {
     size.saturating_sub(2 + SINGLES + STAGED)
 }
 
+/// Whether tables' constants in the title's graphics heap are read through the heap view
+/// (`HostHeap::heap_view`, a raw view of the fed heap at `larp_shader::emit::heap_view_slot`):
+/// `LARP_HEAP_VIEW=0` (a test switch) makes none, and those constants are read through views
+/// made at each bind, as where the slot is not the one shaders know. On an RX 5700 XT pixel
+/// programs translated to read through it hung the GPU within minutes in the world, and the
+/// same programs with the view's slot wrong (offline translations) did not.
+pub(crate) fn heap_view_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !std::env::var("LARP_HEAP_VIEW").is_ok_and(|v| v.trim() == "0");
+        if !on {
+            tracing::info!("heap view: none (LARP_HEAP_VIEW=0); tables' constants are read through views made at each bind");
+        }
+        on
+    })
+}
+
 /// Diagnostics: the highest title slot a device call wrote (plus one; 0:
 /// none), and the writes at or past the host's title slots.
 #[cfg(feature = "diagnostics")]
@@ -1104,7 +1121,7 @@ impl HostHeap {
         if start == u64::MAX {
             return None;
         }
-        if self.sampler || self.dynamic == 0 {
+        if self.sampler || self.dynamic == 0 || !crate::descriptor::host::heap_view_on() {
             return None;
         }
         if self.dynamic_base != larp_shader::emit::heap_view_slot() {

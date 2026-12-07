@@ -81,6 +81,7 @@ pub mod hdr;
 pub(crate) mod hudless;
 mod host;
 mod indirect;
+mod meshrecords;
 pub mod list;
 #[cfg(feature = "diagnostics")]
 mod loopreport;

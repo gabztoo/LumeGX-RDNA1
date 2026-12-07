@@ -1531,6 +1531,59 @@ extern "system" fn upscaler_mode_picked() -> u32 {
     answered
 }
 
+/// In place of `frame_upscaler_pick_mode() -> u32` where neither DLSS nor
+/// FSR can answer FidelityFX ([`own_upscaler`]): the function itself, then
+/// the title's own upscaler (6) where it picked FidelityFX (7), which it
+/// does on a Series S whose caps have 0x40. FidelityFX would then be the
+/// console's library on the title's side, whose passes do not translate
+/// (`no DXIL part`): nothing would write the upscaled picture, and the
+/// world would show black.
+extern "system" fn own_upscaler_picked() -> u32 {
+    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    // SAFETY: what the detour stored before this could be reached: the
+    // function as it was, which takes nothing and returns the mode in eax.
+    let original: extern "system" fn() -> u32 = unsafe { std::mem::transmute(PICK_MODE.load(Ordering::Acquire)) };
+    let picked = original();
+    let answered = if picked == 7 { 6 } else { picked };
+    if picked != answered && !SAID.swap(true, Ordering::Relaxed) {
+        tracing::info!(
+            picked,
+            answered,
+            "upscaler: the title's own upscaler in place of the console's FidelityFX, which neither DLSS nor FSR answers here"
+        );
+    }
+    answered
+}
+
+/// Detours the title's upscaler pick in the image at `base` so that the
+/// title's own upscaler is taken where it would take FidelityFX
+/// ([`own_upscaler_picked`]); for a run that neither DLSS nor FSR answers
+/// (`LARP_UPSCALER=off`, or neither is there). False if not placed. Call
+/// before the title runs.
+pub fn own_upscaler(base: usize, mode: &larp_game::hooks::UpscalerMode) -> bool {
+    let f = &mode.pick;
+    let entry = own_upscaler_picked as *const () as usize;
+    // SAFETY: the table is for this exact image (its hash), mapped at
+    // `base`, and no title code runs yet.
+    match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, entry, &PICK_MODE) } {
+        Ok(()) => {
+            tracing::debug!(
+                "hook: frame_upscaler_pick_mode at title+{:#x}: the title's own upscaler, not the console's FidelityFX",
+                f.rva
+            );
+            true
+        }
+        Err(e) => {
+            tracing::warn!(
+                "hook: frame_upscaler_pick_mode at title+{:#x} not placed: {e}; a Series S run without DLSS or FSR \
+                 takes the console's FidelityFX, whose passes do not translate (the world shows black)",
+                f.rva
+            );
+            false
+        }
+    }
+}
+
 /// The title's viewport records, as addresses ([`camera_source`]).
 static VIEWPORTS: std::sync::OnceLock<(larp_game::hooks::Viewports, usize, u32)> = std::sync::OnceLock::new();
 

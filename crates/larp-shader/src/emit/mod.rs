@@ -97,6 +97,7 @@
 //!   It binds nothing.
 
 mod alike;
+mod bary;
 mod bitcode;
 /// Typed buffer accesses run on the host GPU (normalized codes, d16 data).
 #[cfg(test)]
@@ -111,6 +112,7 @@ pub mod host;
 pub mod key;
 mod lower;
 mod made;
+mod mesh_records;
 mod own_bits;
 mod rect;
 mod sampler;
@@ -125,14 +127,17 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use sampler::StaticSampler;
 pub use lower::{
-    bvh_fences_enabled, defer_pixel_discards, heap_first_lane, heap_nonuniform_programs, host_max_wave, host_uses_wave32, set_host_amd,
-    set_host_max_wave, set_host_rdna2,
+    bvh_fences_enabled, defer_pixel_discards, heap_first_lane, heap_nonuniform_programs, host_barycentrics, host_max_wave,
+    host_ray_queries, host_uses_wave32, set_host_amd, set_host_barycentrics, set_host_max_wave, set_host_ray_queries,
+    set_host_rdna1, set_host_rdna2,
 };
+pub use bary::{barycentrics_gs, needs_barycentrics_gs};
+pub use mesh_records::{MeshRecordLayout, SLOT_MESH_RECORDS, mesh_record_layout, mesh_record_layout_of, mesh_records_vs};
 pub use rect::rect_list_gs;
 pub use shader::{
     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
     SLOT_STRIDES_COUNT, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK,
-    USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, heap_view_slot, set_view_heap_limit, set_view_title_limit, view_heap_limit, view_title_limit,
+    USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, heap_view_slot, ps_nonuniform_first_lane, set_view_heap_limit, set_view_title_limit, view_heap_limit, view_title_limit,
 };
 pub use shader::{LOOP_REPORT_ENTRIES, loop_report_read, loop_report_slot};
 
@@ -350,8 +355,8 @@ fn translate_for_host(container: &[u8]) -> Result<HostShader, ShaderError> {
     let c = Container::parse(container)?;
     let native = translated_program(&c)?;
     let p = crate::spill::build(&native)?;
-    // Host ray queries in place of listed structure walks ([`sites`]); as before if that
-    // form does not translate.
+    // Host ray queries in place of listed structure walks ([`sites`]), or misses where the
+    // host has none ([`host_ray_queries`]); as before if that form does not translate.
     if let Some(q) = sites::substituted(&c, &native, &p) {
         match translate_built(&c, &native, &q) {
             Ok(shader) => return Ok(shader),
@@ -367,6 +372,36 @@ fn translate_for_host(container: &[u8]) -> Result<HostShader, ShaderError> {
 /// (`lower::with_quad_mask`). Programs of other stages translate as by [`translate`].
 pub fn translate_quad_masked(container: &[u8]) -> Result<HostShader, ShaderError> {
     lower::with_quad_mask(|| translate(container))
+}
+
+/// Runs `f` with mesh programs emitted as [`translate_mesh_records`] has them (for callers of
+/// [`emit`] that check the corpus as a host without mesh shaders would run it).
+pub fn with_mesh_records<R>(f: impl FnOnce() -> R) -> R {
+    lower::with_mesh_records(f)
+}
+
+/// [`translate`] of a mesh program's container for a host without mesh shaders: a compute
+/// program (`cs_6_6`, the console's thread group) whose group writes what the mesh program
+/// outputs into its record ([`mesh_records`], at [`MeshRecordLayout::record_bytes`] times the
+/// group's number in the root UAV `u<`[`SLOT_MESH_RECORDS`]`>`), for [`mesh_records_vs`] to
+/// draw. Its other bindings are the mesh program's. Programs of other stages are refused.
+pub fn translate_mesh_records(container: &[u8]) -> Result<HostShader, ShaderError> {
+    let c = Container::parse(container)?;
+    if translated_program(&c)?.stage != HwStage::Ms {
+        return Err(ShaderError::Unsupported { offset: 0, what: "mesh records of a program that is no mesh program" });
+    }
+    lower::with_mesh_records(|| translate(container))
+}
+
+/// A mesh program's per-primitive outputs as the translation declares them: without the
+/// primitive id and cull flag rows (the console never exports them; it culls with the
+/// primitive export), each constant.
+fn mesh_prims(mut prims: Vec<container::SigElement>) -> Vec<container::SigElement> {
+    prims.retain(|e| !matches!(e.kind, 10 | 30));
+    for e in &mut prims {
+        e.interp = 1;
+    }
+    prims
 }
 
 /// The pixel stage of the quad mask variant of a pipeline that has none (depth or
@@ -1161,11 +1196,7 @@ fn emit_program(
     // Per-primitive outputs are constant. The console never exports a
     // primitive id or cull flag a mesh shader writes (it culls with the
     // primitive export), so those rows are left out.
-    let mut prims = sig(FourCC::PSG1)?;
-    prims.retain(|e| !matches!(e.kind, 10 | 30));
-    for e in &mut prims {
-        e.interp = 1;
-    }
+    let prims = mesh_prims(sig(FourCC::PSG1)?);
     // A mesh group's id arrives multiplied by max(threads, vertices,
     // primitives) (the code divides by that); the thread count is in PSV0
     // from runtime info version 2 on.
@@ -1197,7 +1228,8 @@ fn emit_program(
     let l = lower::with_idle_lds_reads(by_hash::idle_lds_reads(c), || lower::lower(&parts))?;
     let wave_size = l.wave_size;
     let shader = HostShader {
-        stage: native.stage,
+        // (a mesh program lowered into records is a compute program now)
+        stage: if native.stage == HwStage::Ms && lower::mesh_records_on() { HwStage::Cs } else { native.stage },
         dxil: l.dxil,
         user_data: l.user_data,
         static_samplers: l

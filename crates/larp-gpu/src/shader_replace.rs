@@ -602,6 +602,11 @@ fn with_views(host: &HostShader, views: &[View]) -> Result<HostShader, String> {
 /// declares added to the interface. The file's path when it did.
 pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static Path> {
     let file = file(hash, stage)?;
+    if !larp_shader::emit::host_ray_queries() && traces(&file.bytes) {
+        // (not a refusal: the host has no ray queries, and its translation's sites miss)
+        tracing::debug!(hash, stage, file = %file.path.display(), "shader replacement not used: it traces with ray queries, which the host has not");
+        return None;
+    }
     let with = match with_views(host, &file.views) {
         Ok(with) => with,
         Err(why) => {
@@ -672,6 +677,17 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
         "shader replaced"
     );
     Some(&file.path)
+}
+
+/// Whether a compiled container uses inline ray queries: its `SFI0` feature flags ask for
+/// ray tracing tier 1.1 (`D3D_SHADER_REQUIRES_RAYTRACING_TIER_1_1`).
+fn traces(dxil: &[u8]) -> bool {
+    let Ok(c) = Container::parse(dxil) else {
+        return false;
+    };
+    c.part(FourCC::SFI0)
+        .and_then(|p| <[u8; 8]>::try_from(p.data.get(..8)?).ok())
+        .is_some_and(|features| u64::from_le_bytes(features) & 0x10_0000 != 0)
 }
 
 /// Program `hash` of `stage` does not translate: said if the folder has a

@@ -51,6 +51,8 @@ const HOSTS: &[Host] = &[
     Host { name: "amd-wave32", amd: true, rdna2: false, max_wave: 32, env: &[] },
     Host { name: "rdna2-wave64", amd: true, rdna2: true, max_wave: 64, env: &[] },
     Host { name: "rdna2-wave64-hfl-off", amd: true, rdna2: true, max_wave: 64, env: &[("LARP_HEAP_FIRST_LANE", "0")] },
+    // RDNA 1 (RX 5000): the RX 6000 workarounds by its driver, and non-uniform indices read as one value.
+    Host { name: "rdna1-wave64", amd: true, rdna2: true, max_wave: 64, env: &[("LARP_PS_NONUNIFORM_FIRST_LANE", "1")] },
     Host { name: "other-wave32", amd: false, rdna2: false, max_wave: 32, env: &[] },
 ];
 

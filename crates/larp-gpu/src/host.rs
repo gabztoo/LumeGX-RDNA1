@@ -1938,6 +1938,60 @@ fn create() -> windows::core::Result<Host> {
         };
         let rdna2 = is_amd && crate::amdgen::rdna2_workarounds(generation, byte_offset_views);
         larp_shader::emit::set_host_rdna2(rdna2);
+        // RDNA 1 (RX 5000): pixel programs' non-uniform heap indices are read as one value for
+        // the wave (`larp_shader::emit::ps_nonuniform_first_lane`): AMD's own waterfall loops
+        // for them hung the GPU there (`docs/rx5700xt-records-hang.md`).
+        let rdna1 = generation == Some(crate::amdgen::AmdGen::Rdna1);
+        larp_shader::emit::set_host_rdna1(rdna1);
+        if larp_shader::emit::ps_nonuniform_first_lane() {
+            tracing::info!(
+                rdna1,
+                "host device: pixel programs' non-uniform heap indices are read as one value for the wave \
+                 (LARP_PS_NONUNIFORM_FIRST_LANE; AMD RDNA 1 by default)"
+            );
+        }
+        // Barycentrics in pixel shaders (none on AMD RDNA 1, the RX 5000 cards): without
+        // them pixel programs that read the console's are translated to read inputs of ours,
+        // which a geometry stage writes (`larp_shader::emit::barycentrics_gs`).
+        let barycentrics = {
+            let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS3::default();
+            device
+                .CheckFeatureSupport(
+                    D3D12_FEATURE_D3D12_OPTIONS3,
+                    (&raw mut options).cast(),
+                    size_of_val(&options) as u32,
+                )
+                .is_ok()
+                && options.BarycentricsSupported.as_bool()
+        };
+        larp_shader::emit::set_host_barycentrics(barycentrics);
+        if !larp_shader::emit::host_barycentrics() {
+            tracing::info!(
+                supported = barycentrics,
+                "host device: pixel programs that read barycentrics or one vertex's value get a geometry stage that writes them (no barycentrics on the host, or LARP_BARYCENTRICS=0)"
+            );
+        }
+        // Inline ray queries (ray tracing tier 1.1; none on AMD RDNA 1): without them the
+        // structure walks of the programs in the site table become misses
+        // (`larp_shader::emit::host_ray_queries`), not queries the host refuses.
+        let ray_queries = {
+            let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
+            device
+                .CheckFeatureSupport(
+                    D3D12_FEATURE_D3D12_OPTIONS5,
+                    (&raw mut options).cast(),
+                    size_of_val(&options) as u32,
+                )
+                .is_ok()
+                && options.RaytracingTier.0 >= D3D12_RAYTRACING_TIER_1_1.0
+        };
+        larp_shader::emit::set_host_ray_queries(ray_queries);
+        if !larp_shader::emit::host_ray_queries() {
+            tracing::info!(
+                supported = ray_queries,
+                "host device: the ray-query sites of the title's programs miss, and replacements that trace are not used (no ray tracing tier 1.1 on the host, or LARP_RAY_QUERIES=0): no ray-traced shadows, reflections or lighting"
+            );
+        }
         if is_amd {
             let driver = adapter
                 .as_ref()
@@ -2270,6 +2324,18 @@ pub(crate) const STAMPS: u32 = 4096;
 
 /// A marker's text and the host range its command reads.
 type Note = (String, Option<(u64, u64)>);
+
+/// With device-removed data on: the notes of each list closed and not cleared since, by the
+/// host list. The list the card stopped in may be one of a submission still in flight, not
+/// one of those that saw the removal (or of none: a list that did not close), and the
+/// report pairs its markers with these: run C on an RX 5700 XT stopped in such a list, and
+/// the report named its commands without their texts.
+static CLOSED_NOTES: Mutex<Option<std::collections::HashMap<usize, Vec<Note>>>> = Mutex::new(None);
+
+/// [`CLOSED_NOTES`]'s notes of the host list `list`.
+fn closed_notes(list: usize) -> Option<Vec<Note>> {
+    CLOSED_NOTES.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?.get(&list).cloned()
+}
 
 /// What a title list submitted holds beside its host list
 /// (`crate::list`'s `taking`).
@@ -10088,8 +10154,13 @@ impl Host {
                     let list = p.pCommandList.as_ref().map(|l| l.as_raw());
                     let run = runs.iter().find(|r| Some(r.list.as_raw()) == list);
                     // The k-th marker command is the k-th note.
-                    let markers: Vec<(u32, String)> = run.map_or_else(Vec::new, |r| {
-                        let notes = r.notes.lock().unwrap_or_else(|e| e.into_inner());
+                    // A list of a submission still in flight is not among `runs`: its notes
+                    // as it closed.
+                    let earlier = if run.is_none() { list.and_then(|l| closed_notes(l as usize)) } else { None };
+                    if earlier.is_some() {
+                        text.push_str(" (a list closed before, not of this submission)");
+                    }
+                    let markers: Vec<(u32, String)> = run.map(|r| r.notes.lock().unwrap_or_else(|e| e.into_inner()).clone()).or(earlier).map_or_else(Vec::new, |notes| {
                         history
                             .iter()
                             .enumerate()
@@ -10340,6 +10411,14 @@ impl HostList {
                 self.list.ResolveQueryData(heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, count + 1, back, 0);
             }
         }
+        if dred_on() {
+            let notes = self.notes.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            CLOSED_NOTES
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_or_insert_with(Default::default)
+                .insert(self.list.as_raw() as usize, notes);
+        }
         // SAFETY: our list.
         if let Err(e) = unsafe { self.list.Close() } {
             fail(format_args!(
@@ -10446,6 +10525,11 @@ impl HostList {
             (c.1, c.2) = (0, false);
         }
         self.notes.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        if dred_on()
+            && let Some(map) = CLOSED_NOTES.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
+        {
+            map.remove(&(self.list.as_raw() as usize));
+        }
         {
             let mut scratch = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
             (scratch.current, scratch.used) = (0, 0);
@@ -12947,9 +13031,11 @@ impl Meter {
         let mesh_groups = MESH_GROUPS[1].swap(0, Ordering::Relaxed) as f64 / frames;
         let [spent, full] = [0, 1].map(|i| BUDGET_SPENT[i].swap(0, Ordering::Relaxed));
         tracing::debug!(
-            "indirect mesh dispatches: the largest group count asked for {mesh_largest} (run: at most 65535), {mesh_groups:.0} groups asked per frame \
+            "indirect mesh dispatches: the largest group count asked for {mesh_largest} (run: at most 65535; as mesh records, at most {} a \
+             record, LARP_MESH_RECORDS_GROUPS), {mesh_groups:.0} groups asked per frame \
              by records clamped for their own draw (alone or replayed); the most of a list's indirect budget one run spent {:.2}%, \
              {full} runs spent all of it (their later records ran empty)",
+            crate::indirect::most_record_groups(),
             spent as f64 * 100.0 / f64::from(1u32 << 27),
         );
         {
@@ -14199,7 +14285,10 @@ fn fault_in(va: u64, (start, bytes): (u64, u64)) -> String {
 /// before them say (`HostList::note_op`, `HostList::note_program`: with
 /// device-removed data on).
 fn in_flight(history: &[D3D12_AUTO_BREADCRUMB_OP], markers: &[(u32, String)], done: usize) -> String {
-    let barrier = |op: &D3D12_AUTO_BREADCRUMB_OP| *op == D3D12_AUTO_BREADCRUMB_OP_RESOURCEBARRIER;
+    // (the enhanced barriers the lists record, `Barrier`, are op 45)
+    let barrier = |op: &D3D12_AUTO_BREADCRUMB_OP| {
+        *op == D3D12_AUTO_BREADCRUMB_OP_RESOURCEBARRIER || op.0 == 45
+    };
     let from = history[..done].iter().rposition(barrier).map_or(0, |b| b + 1);
     let to = history[done..]
         .iter()
@@ -14207,6 +14296,17 @@ fn in_flight(history: &[D3D12_AUTO_BREADCRUMB_OP], markers: &[(u32, String)], do
         .map_or(history.len(), |b| (done + b).max(done + 1));
     let mut text = format!(", commands {from}..{to} between its barriers:");
     let mut shown = 0;
+    // The marker a command of ours with none of its own comes under: the
+    // last one before it, and how many markers (noted commands) came first.
+    let owner = |i: usize| -> String {
+        let Some(m) = history[..i].iter().rposition(|op| *op == D3D12_AUTO_BREADCRUMB_OP_SETMARKER) else {
+            return "no marker before it".into();
+        };
+        let nth = history[..m].iter().filter(|op| **op == D3D12_AUTO_BREADCRUMB_OP_SETMARKER).count();
+        let what = markers.iter().find(|(at, _)| *at as usize == m).map_or("", |(_, s)| s.as_str());
+        let what: String = what.chars().take(240).collect();
+        format!("no marker; under note {nth} (command {m}): {what}")
+    };
     // From just before the command the GPU had not finished: the first
     // twelve after the barrier named draws long done when a list of 79
     // mesh draws stopped at its 45th.
@@ -14220,16 +14320,35 @@ fn in_flight(history: &[D3D12_AUTO_BREADCRUMB_OP], markers: &[(u32, String)], do
             .checked_sub(1)
             .filter(|&m| history[m] == D3D12_AUTO_BREADCRUMB_OP_SETMARKER)
             .and_then(|m| markers.iter().find(|(at, _)| *at as usize == m))
-            .map_or("no marker", |(_, s)| s.as_str());
+            .map_or_else(|| owner(i), |(_, s)| s.clone());
         text.push_str(&format!("; command {i} (op {}): {marker}", op.0));
         // The pixel program of the command the list stopped at, for the learned list
-        // (`shader_cache::learn_from_removal`).
+        // (`shader_cache::learn_from_removal`). Only that one: each program learned puts every
+        // pipeline it is in into a form AMD's driver compiler can take minutes on, and two big
+        // pixel programs learned from the commands before a barrier stop held an RX 5700 XT's
+        // loading screen for good on a first start (their pipelines never got made).
         if i == done
             && let Some(at) = marker.find("pixel ")
             && let Some(hex) = marker.get(at + 6..at + 22)
             && let Ok(h) = u64::from_str_radix(hex, 16)
         {
             STOPPED_PIXEL_PROGRAMS.lock().unwrap_or_else(|e| e.into_inner()).push(h);
+        }
+    }
+    // A list that stopped at a barrier: what its barrier stands before (a
+    // driver may write the count of a barrier late, with what follows it).
+    if history.get(done).is_some_and(barrier) {
+        let next = history[done + 1..].iter().position(barrier).map_or(history.len(), |b| done + 1 + b);
+        text.push_str(&format!("; after that barrier, commands {}..{next}:", done + 1));
+        for i in (done + 1..next).take(16) {
+            let op = history[i];
+            if op == D3D12_AUTO_BREADCRUMB_OP_SETMARKER {
+                let what = markers.iter().find(|(at, _)| *at as usize == i).map_or("", |(_, s)| s.as_str());
+                let what: String = what.chars().take(240).collect();
+                text.push_str(&format!("; marker {i}: {what}"));
+            } else {
+                text.push_str(&format!("; command {i} (op {})", op.0));
+            }
         }
     }
     text

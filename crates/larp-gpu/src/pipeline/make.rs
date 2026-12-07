@@ -234,6 +234,9 @@ impl Pending {
     /// passes and frames, [`Pending::lasting`]); with the list those are
     /// the few the earlier runs did not dispatch.
     fn first_lane(&self) -> bool {
+        if hold_none() {
+            return false;
+        }
         if self.computes() {
             let dispatched = dispatched_list();
             dispatched.is_empty() || dispatched.contains(&self.key)
@@ -277,8 +280,7 @@ pub(crate) fn key_of<'a>(shaders: impl Iterator<Item = (&'a str, &'a str)>, grap
 }
 
 /// The title's name of a shader (`PS_<name>_<hash>_Wrapped`), as its
-/// container holds it (diagnostics).
-#[cfg(feature = "diagnostics")]
+/// container holds it (diagnostics, `LARP_LEAVE_OUT_NAMED`).
 fn entry_name(container: &[u8]) -> Option<&str> {
     const END: &[u8] = b"_Wrapped";
     let end = container.windows(END.len()).position(|w| w == END)? + END.len();
@@ -419,9 +421,26 @@ fn dispatched_list() -> &'static HashSet<String> {
 /// `drawn` stands as `all` when the drawn list has fewer than
 /// [`DRAWN_HOLD_MIN`] entries (a first run, `LARP_KEEP_DRAWN=0`): the world
 /// would start with most of what it draws not made.
+///
+/// - `none` ([`hold_none`]): `drawn` with an empty first lane, whatever the
+///   lists hold: the title is held for nothing, each draw and dispatch waits
+///   for its own pipeline (asked ahead of the rest), and everything else is
+///   made in the background. For a first run after a change to the
+///   translation on a slow CPU: on an i3-10105 with an RX 5700 XT the
+///   driver took 2.7 to 8 s a compute pipeline (mesh programs as records,
+///   one of them 79 s), and `all` held the title on its loading screen for
+///   over an hour.
 fn hold_drawn() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
+        if hold_none() {
+            tracing::info!(
+                background_workers = background_workers(),
+                "pipelines: the title is held for no pipeline, each draw and dispatch waits for its own, the rest is \
+                 made in the background (LARP_PIPELINE_HOLD=none)"
+            );
+            return true;
+        }
         if !parse_hold_drawn(std::env::var("LARP_PIPELINE_HOLD").ok().as_deref()) {
             tracing::info!("pipelines: the title is held until every queued pipeline is made (LARP_PIPELINE_HOLD=all)");
             return false;
@@ -455,6 +474,16 @@ const DRAWN_HOLD_MIN: usize = 200;
 
 fn parse_hold_drawn(value: Option<&str>) -> bool {
     value.is_some_and(|v| v.trim().eq_ignore_ascii_case("drawn"))
+}
+
+/// `LARP_PIPELINE_HOLD=none` (see [`hold_drawn`]).
+fn hold_none() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_hold_none(std::env::var("LARP_PIPELINE_HOLD").ok().as_deref()))
+}
+
+fn parse_hold_none(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim().eq_ignore_ascii_case("none"))
 }
 
 /// `LARP_PIPELINE_BACKGROUND_THREADS` (1 to 32, default 2): the workers
@@ -1187,7 +1216,8 @@ fn listed() {
                 continue;
             };
             let graphics = listed.graphics();
-            let variant = graphics.as_ref().is_some_and(|g| target_sets.contains(&g.target_set()));
+            let variant = super::quad_variants()
+                && graphics.as_ref().is_some_and(|g| target_sets.contains(&g.target_set()));
             let p = shared(Pending::new(shaders, graphics));
             queue(&p);
             queued += 1;
@@ -1865,6 +1895,141 @@ fn amd_leave_out_why(hash: &str) -> &'static str {
     }
 }
 
+/// CS_ProjDecalCut, which cuts projected decals against the meshes they lie on. On a host that
+/// runs mesh programs as records (no mesh shaders: AMD RDNA 1, `super::mesh_records_on`) its
+/// dispatches read memory the card had unmapped and the device was removed: a page fault 20 s
+/// to 10 minutes into the world, in six runs on an RX 5700 XT, each time with its dispatches
+/// alone in flight; with it left out the fault was gone. Left out there unless
+/// `LARP_DECAL_CUT=1` (the decals it cuts are not drawn).
+const DECAL_CUT: &str = "3e28ebd6128bd351";
+
+fn decal_cut_left_out(shaders: &[Arc<Shader>]) -> bool {
+    static KEEP: OnceLock<bool> = OnceLock::new();
+    if *KEEP.get_or_init(|| std::env::var_os("LARP_DECAL_CUT").is_some_and(|v| v == "1")) {
+        return false;
+    }
+    shaders.iter().any(|s| s.hash.eq_ignore_ascii_case(DECAL_CUT)) && super::mesh_records_on()
+}
+
+/// The part of a mesh program's title name that marks it skinned: peds and vehicles
+/// (`MS_VS_PedTransformPreSkinD`, `MSR_VS_TransformSkinD`, `MSNC_VS_TransformSkin`), 3,867 of the
+/// title's 8,811 mesh programs.
+const SKINNED: &str = "Skin";
+
+/// Skinned mesh programs on a host that runs mesh programs as records (no mesh shaders: AMD
+/// RDNA 1, `super::mesh_records_on`), with `LARP_SKINNED_RECORDS=0`: then peds and vehicles are
+/// not drawn. On an RX 5700 XT draws of mesh records, skinned or not, hung the GPU (DEVICE_HUNG,
+/// no page fault) seconds to minutes into the world: AMD's waterfall loops for their pixel
+/// programs' non-uniform heap indices, which RDNA 1 hosts now read as one value for the wave
+/// (`larp_shader::emit::ps_nonuniform_first_lane`; `docs/rx5700xt-records-hang.md`). With that a
+/// run drew them for 22 minutes, so they are kept by default; `0` is the way back.
+fn skinned_left_out(shaders: &[Arc<Shader>]) -> bool {
+    skinned_mode() == Skinned::LeftOut && skinned_records(shaders)
+}
+
+/// What becomes of skinned mesh programs run as records (`LARP_SKINNED_RECORDS`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Skinned {
+    /// `0`: their pipelines are left out ([`skinned_left_out`]).
+    LeftOut,
+    /// Unset or `1`: they run as every other mesh program does.
+    Kept,
+    /// `compute` (a test switch): their compute pass writes the records, and the draw of them
+    /// is skipped ([`skinned_draw_skipped`]): whether the device is removed by the translated
+    /// program or by the draw of its records (our vertex shader and the title's pixel program).
+    ComputeOnly,
+    /// `nops` (a test switch): their records are drawn with no pixel stage (depth only): whether
+    /// the device is removed by the rasterizing of their records' triangles or by the title's
+    /// pixel program ([`skinned_pixel_dropped`]).
+    NoPixel,
+    /// `ps` (a test switch): their records are drawn with the pixel program (a DXIL container)
+    /// in the file `LARP_SKINNED_PS` names in place of the title's ([`skinned_own_pixel`]), as
+    /// a debug shader that paints the values the title's would read.
+    OwnPixel,
+}
+
+fn parse_skinned(v: Option<&std::ffi::OsStr>) -> Skinned {
+    match v.and_then(|v| v.to_str()) {
+        Some("0") => Skinned::LeftOut,
+        Some(v) if v.eq_ignore_ascii_case("compute") => Skinned::ComputeOnly,
+        Some(v) if v.eq_ignore_ascii_case("nops") => Skinned::NoPixel,
+        Some(v) if v.eq_ignore_ascii_case("ps") => Skinned::OwnPixel,
+        _ => Skinned::Kept,
+    }
+}
+
+fn skinned_mode() -> Skinned {
+    static MODE: OnceLock<Skinned> = OnceLock::new();
+    *MODE.get_or_init(|| parse_skinned(std::env::var_os("LARP_SKINNED_RECORDS").as_deref()))
+}
+
+/// A pipeline of a skinned mesh program (its entry name holds [`SKINNED`]) on a host that runs
+/// mesh programs as records.
+fn skinned_records(shaders: &[Arc<Shader>]) -> bool {
+    super::mesh_records_on()
+        && shaders.iter().any(|s| s.stage == "mesh" && entry_name(&s.container).is_some_and(|n| n.contains(SKINNED)))
+}
+
+/// `LARP_SKINNED_RECORDS=compute`: the draw of this pipeline's records is skipped (its compute
+/// pass still runs).
+pub(super) fn skinned_draw_skipped(shaders: &[Arc<Shader>]) -> bool {
+    skinned_mode() == Skinned::ComputeOnly && skinned_records(shaders)
+}
+
+/// `LARP_SKINNED_RECORDS=nops`: this pipeline's records are drawn without its pixel program.
+pub(super) fn skinned_pixel_dropped(shaders: &[Arc<Shader>]) -> bool {
+    match skinned_mode() {
+        Skinned::NoPixel => skinned_records(shaders),
+        Skinned::OwnPixel => skinned_records(shaders) && skinned_own_pixel(shaders).is_none(),
+        _ => false,
+    }
+}
+
+/// `LARP_SKINNED_RECORDS=ps`: the pixel program (a DXIL container, read once from the file
+/// `LARP_SKINNED_PS` names) this pipeline's records are drawn with in place of the title's.
+/// None in other modes, for other pipelines, or when the file cannot be read (then the
+/// pipeline's records are drawn with no pixel stage).
+pub(super) fn skinned_own_pixel(shaders: &[Arc<Shader>]) -> Option<&'static [u8]> {
+    static PS: OnceLock<Option<Vec<u8>>> = OnceLock::new();
+    if skinned_mode() != Skinned::OwnPixel || !skinned_records(shaders) {
+        return None;
+    }
+    PS.get_or_init(|| {
+        let path = std::env::var_os("LARP_SKINNED_PS")?;
+        match std::fs::read(&path) {
+            Ok(bytes) => Some(bytes),
+            Err(e) => {
+                tracing::warn!(?path, error = %e, "pipelines: LARP_SKINNED_PS cannot be read");
+                None
+            }
+        }
+    })
+    .as_deref()
+}
+
+/// `LARP_LEAVE_OUT_NAMED=<part>[,<part>...]` (a test switch): the parts of mesh programs' title
+/// names (`MSNC_VS_TransformSkinD_9e3a1555_Wrapped`) whose pipelines are left out, as
+/// `LARP_LEAVE_OUT` leaves out programs by hash; a part such as `TransformSkin` names thousands.
+fn leave_out_named() -> &'static [String] {
+    static PARTS: OnceLock<Vec<String>> = OnceLock::new();
+    PARTS.get_or_init(|| {
+        std::env::var("LARP_LEAVE_OUT_NAMED")
+            .unwrap_or_default()
+            .split(',')
+            .map(|p| p.trim().to_owned())
+            .filter(|p| !p.is_empty())
+            .collect()
+    })
+}
+
+fn named_left_out(shaders: &[Arc<Shader>]) -> bool {
+    let parts = leave_out_named();
+    !parts.is_empty()
+        && shaders.iter().any(|s| {
+            s.stage == "mesh" && entry_name(&s.container).is_some_and(|n| parts.iter().any(|p| n.contains(p.as_str())))
+        })
+}
+
 /// Says once, at the first pipeline the host makes (at the start), which
 /// programs' pipelines this run leaves out and why.
 fn say_left_out() {
@@ -1878,6 +2043,31 @@ fn say_left_out() {
             if !leave_out().contains(h) {
                 out.push(format!("{h} ({})", amd_leave_out_why(h)));
             }
+        }
+        if super::mesh_records_on() && skinned_mode() == Skinned::LeftOut {
+            out.push(format!(
+                "mesh programs named *{SKINNED}* (peds, vehicles: LARP_SKINNED_RECORDS=0 leaves them out on a host \
+                 without mesh shaders)"
+            ));
+        }
+        if super::mesh_records_on() && skinned_mode() == Skinned::ComputeOnly {
+            tracing::info!(
+                "pipelines: mesh programs named *{SKINNED}* run their compute pass, and the draw of their records is \
+                 skipped (LARP_SKINNED_RECORDS=compute)"
+            );
+        }
+        if super::mesh_records_on() && skinned_mode() == Skinned::NoPixel {
+            tracing::info!(
+                "pipelines: mesh programs named *{SKINNED}* draw their records with no pixel stage, depth only \
+                 (LARP_SKINNED_RECORDS=nops)"
+            );
+        }
+        if super::mesh_records_on() && skinned_mode() == Skinned::OwnPixel {
+            tracing::info!(
+                path = ?std::env::var_os("LARP_SKINNED_PS"),
+                "pipelines: mesh programs named *{SKINNED}* draw their records with the pixel program in \
+                 LARP_SKINNED_PS (LARP_SKINNED_RECORDS=ps)"
+            );
         }
         let glass_kept = std::env::var_os("LARP_AMD_GLASS_PREPASS").is_some_and(|v| v == "1");
         if crate::host::host().is_some_and(|h| h.is_amd()) && !glass_kept {
@@ -1905,8 +2095,20 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
     if let Some(s) = shaders.iter().find(|s| amd_leave_out().iter().any(|h| s.hash.eq_ignore_ascii_case(h))) {
         return Some(amd_leave_out_why(&s.hash.to_ascii_lowercase()));
     }
+    if named_left_out(shaders) {
+        return Some("its mesh program's name holds a part LARP_LEAVE_OUT_NAMED names");
+    }
     if amd_glass_left_out(shaders) {
         return Some("AMD amdxc64 breakable-glass prepass crash workaround (LARP_AMD_GLASS_PREPASS=1 keeps it)");
+    }
+    if decal_cut_left_out(shaders) {
+        return Some("decal cut on a host without mesh shaders: its page fault (LARP_DECAL_CUT=1 keeps it)");
+    }
+    if skinned_left_out(shaders) {
+        return Some(
+            "skinned mesh program on a host without mesh shaders: its records' draw hung the GPU \
+             (LARP_SKINNED_RECORDS=1 keeps it)",
+        );
     }
     None
 }
@@ -1914,6 +2116,28 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn skinned_modes() {
+        use std::ffi::OsStr;
+        assert_eq!(parse_skinned(None), Skinned::Kept);
+        assert_eq!(parse_skinned(Some(OsStr::new("1"))), Skinned::Kept);
+        assert_eq!(parse_skinned(Some(OsStr::new("compute"))), Skinned::ComputeOnly);
+        assert_eq!(parse_skinned(Some(OsStr::new("COMPUTE"))), Skinned::ComputeOnly);
+        assert_eq!(parse_skinned(Some(OsStr::new("nops"))), Skinned::NoPixel);
+        assert_eq!(parse_skinned(Some(OsStr::new("ps"))), Skinned::OwnPixel);
+        assert_eq!(parse_skinned(Some(OsStr::new("0"))), Skinned::LeftOut);
+    }
+
+    #[test]
+    fn hold_none_is_its_own_value() {
+        assert!(parse_hold_none(Some("none")));
+        assert!(parse_hold_none(Some(" NONE ")));
+        assert!(!parse_hold_none(Some("drawn")));
+        assert!(!parse_hold_none(Some("all")));
+        assert!(!parse_hold_none(None));
+        assert!(!parse_hold_drawn(Some("none")));
+    }
 
     #[test]
     fn parse_wait_budget_handles_opt_in_values() {

@@ -3,6 +3,116 @@
 Changes of this fork (`iceboerg00/larp-amd`) on top of [gamingwithhomie/larp](https://github.com/gamingwithhomie/larp).
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Added
+- **Graphics cards without mesh shaders** (D3D12 mesh shader tier 0: AMD Radeon RX 5000 / RDNA 1 such
+  as the RX 5700 XT, NVIDIA before Turing). Every mesh dispatch was dropped there (no host pipeline).
+  The game's mesh programs now run as **mesh records**: each is translated a second way, as a compute
+  program whose thread groups write what they output (counts, primitives' indices, per-primitive and
+  per-vertex values) into a buffer of ours, then a vertex shader of ours draws those records, one
+  instance a group, with the game's pixel shader (`larp_shader::emit::mesh_records`,
+  `crates/larp-gpu/src/meshrecords.rs`). Indirect mesh dispatches (ExecuteIndirect) go through the
+  argument clamp, which writes each record's parts as a dispatch and a draw. On by itself on such a
+  card; `LARP_MESH_RECORDS=1` forces it elsewhere (and makes `larp translate` check the corpus that
+  way: all 8,765 mesh programs validate and get pipelines on an RX 5700 XT).
+  `LARP_MESH_RECORDS_MB` sets the records' buffer (default 64 MB; a dispatch whose records do not fit
+  runs in parts). An indirect mesh dispatch runs at most `LARP_MESH_RECORDS_GROUPS` groups a record
+  (default 4,096; the game's largest asked a few hundred): every part a record may take is executed,
+  so parts for 65,535 groups made frame lists of tens of thousands of commands.
+- **Graphics cards without barycentrics** (`D3D12_OPTIONS3.BarycentricsSupported` false: RX 5000 /
+  RDNA 1). The pixel programs that read the console's barycentrics or one vertex's value
+  (`SV_Barycentrics`, `GetAttributeAtVertex`) were refused by the driver there (`E_INVALIDARG`, 33
+  programs in about 320 pipelines in the first minutes), and their draws dropped. They are now
+  translated to read inputs of ours, which a geometry stage of ours writes from the vertex stage's
+  outputs: the three vertices' weights (1 at the vertex, 0 at the others, interpolated by the
+  rasterizer) and attributes' values at vertices 1 and 2 (`larp_shader::emit::barycentrics_gs`).
+  `LARP_BARYCENTRICS=0` forces this on a card that has barycentrics.
+- **Graphics cards without ray tracing** (`D3D12_OPTIONS5.RaytracingTier` below 1.1: RX 5000 / RDNA 1).
+  The programs whose structure walks become host ray queries (`sites`) made pipelines the driver
+  refused there (64 compute programs in the world: ray-traced shadows, GI, reflections, collision
+  traces), and their passes were dropped, leaving what they write as it was. Their query sites now
+  miss on such a card (no query, no structure view): the passes run and find nothing. Replacements
+  that trace with ray queries are not used there. `LARP_RAY_QUERIES=0` forces this on a card that
+  has ray tracing.
+- `play-rx5700xt.cmd`: starts the game with this build on an 8 GB RX 5700 XT (Series S, stream budget
+  2500 MB, `LARP_PIPELINE_HOLD=none`). It points `LARP_FSR_PATH` at `target\release\fsr` when AMD's
+  `amd_fidelityfx_loader_dx12.dll` is there (larp v1.2.0's release has the three DLLs in
+  `Larp\bin\fsr`): FSR 3.1 then answers the Series S's FidelityFX pick.
+- `LARP_PIPELINE_HOLD=none`: the game is not held at its menu; every pipeline is made beside the game
+  and a draw whose pipeline is not made yet is skipped until it is. On a 4-core i3 with an RX 5700 XT
+  `all` held the menu for over 20 minutes on a first start; `none` reached the world in about 6, but
+  each one-time pass of the loading screen waits for its own pipeline on the game's thread, and with
+  about 80,000 pipelines to make after a translator change a run was still loading (window not
+  responding) after 15 minutes. `play-rx5700xt.cmd` uses `drawn` with six background workers.
+- `LARP_QUAD_VARIANTS=0` (test switch): draws with a quad sample mask are drawn whole, without the
+  quad mask variant of their pipeline (whose pixels killed at the start go on as helpers of their
+  quad), and no variant is made at the start.
+- `LARP_PS_VIEW_CLAMP=0`, `LARP_RECORDS_BARYCENTRICS=0`, `LARP_HEAP_VIEW=0` (test switches for the
+  RX 5700 XT's mesh records hang): pixel programs without view-index clamps (part of the shader
+  cache key); mesh records drawn with a pixel program that needs our barycentrics stage left out;
+  no heap view, tables' constants read through views made at each bind. None of them ended it;
+  `docs/rx5700xt-records-hang.md` records the runs.
+- `larp translate`: `LARP_TRANSLATE_ONLY=<hash>,...` translates only those containers;
+  `LARP_HOST_AMD=1` and `LARP_HOST_VIEW_LIMITS=<heap>,<title>` (999999,606782 as every host's heaps
+  are) translate as the runtime does on such a host, with `LARP_HOST_MAX_WAVE`, `LARP_BARYCENTRICS=0`
+  and `LARP_RAY_QUERIES=0` for a card without them (RX 5700 XT).
+- `LARP_LEAVE_OUT_NAMED=<part>,...` (test switch): pipelines whose mesh program's name holds a part
+  are left out, as `LARP_LEAVE_OUT` does by hash (`Skin` names every skinned ped and vehicle).
+- `LARP_INDIRECT_CLAMP=1` (test switch): every indirect record is clamped before it runs, not only
+  those of mesh programs run as records.
+
+### Fixed
+- **Black world on a Series S run without DLSS or FSR** (`--console series-s`, no NGX and no
+  `LARP_FSR_PATH`, or `LARP_UPSCALER=off`). A Series S picks FidelityFX (mode 7), and with nothing on
+  the host to answer it the console's own FidelityFX library ran: its FSR 4 passes do not translate
+  (`no DXIL part`), so nothing wrote the upscaled picture and only the HUD and film grain showed. The
+  title's pick is now detoured to its own upscaler there (mode 6, the one it takes on a Series X;
+  0.6667 of the output). The log says `dlss the title's own upscaler where it would take the
+  console's FidelityFX`.
+- RX 5700 XT (mesh records): `CS_ProjDecalCut` (`3e28ebd6128bd351`) is left out where mesh programs
+  run as records: its dispatches read unmapped memory and removed the device 20 s to 10 minutes into
+  the world. `LARP_DECAL_CUT=1` keeps it.
+- **RX 5700 XT (RDNA 1): the GPU hang in the world** (`DXGI_ERROR_DEVICE_HUNG`, no page fault,
+  seconds to minutes in, mostly at draws of mesh records; Windows went down after some of them).
+  AMD's compiler makes a waterfall loop of its own for each heap index a pixel program marks
+  non-uniform, and on RDNA 1 such loops did not end. Pixel programs now read those indices as one
+  value for the wave and drop the mark (`LARP_PS_NONUNIFORM_FIRST_LANE`, on by default on RDNA 1
+  by the card's PCI id; part of the shader cache key): a run drew the world, peds and vehicles for
+  22 minutes without a hang, against 5 s to 4 minutes in 13 runs before. Skinned mesh programs are
+  drawn again by default (`LARP_SKINNED_RECORDS=0` leaves them out). The 18 runs that narrowed it
+  down are in `docs/rx5700xt-records-hang.md`.
+- RX 5700 XT (mesh records): peds and vehicles hung the GPU (`DXGI_ERROR_DEVICE_HUNG`) in every
+  run that drew them, minutes or seconds into the world (the hang above). Narrowed down with
+  `LARP_SKINNED_RECORDS` test switches: their compute pass alone, their records drawn with no pixel
+  stage and drawn with a pixel program of ours did not hang (`compute`, `nops`, `ps`); with the
+  title's pixel programs they did. A lane missing from its wave's `WaveActiveBallot(true)` at the
+  entry now takes its own value in a first-lane read, as `IsHelperLane()` lanes already did
+  (`emit::lower`, `helper_lane`), for the waterfall loops of pixel programs such as the peds'
+  (`3847458f4cebb0ba`, nine nested); about half of the title's pixel programs change by that one
+  ballot, taken once at the entry (one at each of the 21 reads of the peds' program made the
+  driver take 26 s per pipeline of it, 4 s at the entry). That is not the whole fix: runs with the
+  changed pixel programs given as offline translations went 11 to 20 minutes in the world without
+  a hang, but four runs of the play build, which translates them itself, lost the device 30 s to
+  3.5 minutes in, each at the barrier after an indirect mesh execution of a `TransformSkinD`
+  program run as records, with a different pixel program each time. With skinned mesh programs
+  left out a vehicle's unskinned records hung too: the hang was in draws of mesh records in general
+  (fixed above).
+- Device removal learning (`no-live-quads-learned.txt`): a program named by several stopped lists
+  is written once, not once per list.
+- Device removal report (`LARP_D3D12_DRED=1`): when the GPU stopped at a barrier, the pixel program
+  of the draw that barrier waits for is the one learned for `no-live-quads-learned.txt`, not only a
+  draw the GPU stopped in; the report lists the commands after that barrier.
+
+### From gamingwithhomie/larp v1.2.0
+On top of larp-amd 4.5.1, which has most of v1.2.0's shader batch:
+- A descriptor join's skip is taken wave-wide only in a thread group of one console wave, so a group
+  barrier in the skipped region cannot deadlock (214411c, review of #1347; 4.5.1 had the first form).
+- Permlane, `ds_swizzle`/`ds_bpermute` and scalar bitwise passthroughs, and float sign-bit idioms
+  (`v_bfi_b32`, `v_and_or_b32`), are typed right for integer image loads (8f45a5c).
+- Faster shader translation, output bit-exact (SteamEngineAmur #1092/#1140: 5ed69ae, 17f7c2f,
+  5da0942, 2c7209f, 841b670; ExzoTikStyle: efc9db1, b4c4d59).
+
 ## [2026.12.06-amd-4.3-test1] – 2026-12-06 (pre-release)
 
 Test build for AMD Radeon RX 6000 (RDNA 2), on top of 2026.12.05-amd-4.2. Shader recompile: yes.

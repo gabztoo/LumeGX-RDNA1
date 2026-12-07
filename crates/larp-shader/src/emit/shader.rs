@@ -219,6 +219,8 @@ pub(crate) mod flags {
     /// ForceEarlyDepthStencil (no `SFI0` bit).
     pub const EARLY_DEPTH: u64 = 1 << 3;
     pub const STENCIL_REF: u64 = 1 << 11;
+    /// A UAV in a stage other than compute and pixel (`super::mesh_records`' vertex shader).
+    pub const UAVS_EVERY_STAGE: u64 = 1 << 16;
     pub const TYPED_UAV_LOADS: u64 = 1 << 13;
     pub const WAVE_OPS: u64 = 1 << 19;
     pub const BARYCENTRICS: u64 = 1 << 22;
@@ -276,6 +278,41 @@ pub fn set_view_heap_limit(null_slot: u32) {
 /// See [`VIEW_LIMIT`]: the null slot shaders translated now clamp view indices to (0: none).
 pub fn view_heap_limit() -> u32 {
     VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether pixel programs clamp their view indices ([`VIEW_LIMIT`], [`TITLE_LIMIT`]):
+/// `LARP_PS_VIEW_CLAMP=0` (a test switch, part of the shader cache key) leaves them
+/// unclamped there, as offline translations without a host are. Tried for the RX 5700 XT's
+/// hang in draws of mesh records (`docs/rx5700xt-records-hang.md`); it did not end it.
+pub fn ps_view_clamp() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("LARP_PS_VIEW_CLAMP").is_ok_and(|v| v.trim() == "0"))
+}
+
+/// Whether a pixel program reads a heap index with the non-uniform mark as one value for the
+/// wave (`WaveReadLaneFirst`) and drops the mark (`Shader::heap_handle`): on by default on an
+/// AMD RDNA 1 host ([`super::lower::set_host_rdna1`]), else off; `LARP_PS_NONUNIFORM_FIRST_LANE=0|1`
+/// overrides (part of the shader cache key, and the `nonuniform_first_lane` revision).
+///
+/// Why: on an RX 5700 XT (RDNA 1, amdxc64 under Windows) draws whose pixel programs index views
+/// per lane hung the GPU (`DXGI_ERROR_DEVICE_HUNG`, no page fault) seconds to minutes into the
+/// world, mostly draws of mesh records, in 13 runs whatever else was changed
+/// (`docs/rx5700xt-records-hang.md`); with this, a run drew the world, peds and vehicles for 22
+/// minutes without a hang (closed by hand). AMD's compiler makes a waterfall loop of its own for each marked index; without the
+/// mark it makes none. The cost: lanes of a wave whose index differs from the first lane's use
+/// the first lane's view (a wave holds the pixels of one draw, so only views chosen per pixel
+/// within a draw can come out wrong). The console's waterfall loops, which the translator turns
+/// into these indices (`resource::Waterfall`), would be the exact form.
+pub fn ps_nonuniform_first_lane() -> bool {
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| {
+        match std::env::var("LARP_PS_NONUNIFORM_FIRST_LANE").ok().as_deref().map(str::trim) {
+            Some("1") => Some(true),
+            Some("0") => Some(false),
+            _ => None,
+        }
+    });
+    asked.unwrap_or_else(super::lower::host_rdna1)
 }
 
 /// The end of the title's slots in the host's view heap, itself a null
@@ -479,7 +516,8 @@ impl Shader {
         // project's pull requests 526 and 542 measured the same on an RTX
         // 5090). Clamped, the access is still past every host buffer, which
         // is bounded as before.
-        let bounded: Vec<V>;
+        let mut bounded_stack = [V::Const(0); 16];
+        let bounded_heap: Vec<V>;
         let args = match opcode {
             // rawBufferLoad, rawBufferStore: bytes. bufferLoad, bufferStore:
             // elements of at most 16 bytes. atomicCompareExchange, atomicBinOp:
@@ -491,25 +529,36 @@ impl Shader {
                 if args.len() > at && self.m.type_of(args[at]) == i32t {
                     let last = self.m.i32(most);
                     let v = self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[args[at], last]);
-                    let mut all = args.to_vec();
-                    all[at] = v;
-                    bounded = all;
-                    &bounded[..]
+                    if args.len() <= bounded_stack.len() {
+                        bounded_stack[..args.len()].copy_from_slice(args);
+                        bounded_stack[at] = v;
+                        &bounded_stack[..args.len()]
+                    } else {
+                        let mut all = args.to_vec();
+                        all[at] = v;
+                        bounded_heap = all;
+                        &bounded_heap[..]
+                    }
                 } else {
                     args
                 }
             }
             _ => args,
         };
-        let mut params = vec![self.t.i32];
-        params.extend(args.iter().map(|&a| self.m.type_of(a)));
-        let fty = self.m.func_ty(ret, params);
-        self.m.ptr(fty);
-        let f = self
-            .m
-            .function(&format!("dx.op.{name}"), fty, Some(attr), false);
-        let mut all = vec![self.m.i32(opcode)];
-        all.extend(args);
+        let f = if let Some(f) = self.m.existing_dx_op(name, ret, self.t.i32, args) {
+            f
+        } else {
+            let mut params = Vec::with_capacity(1 + args.len());
+            params.push(self.t.i32);
+            params.extend(args.iter().map(|&a| self.m.type_of(a)));
+            let fty = self.m.func_ty(ret, params);
+            self.m.ptr(fty);
+            self.m
+                .function(&format!("dx.op.{name}"), fty, Some(attr), false)
+        };
+        let mut all = Vec::with_capacity(1 + args.len());
+        all.push(self.m.i32(opcode));
+        all.extend_from_slice(args);
         self.m.call(block, f, all)
     }
 
@@ -700,6 +749,22 @@ impl Shader {
         // hold different indices without the mark) have every non-constant index marked.
         let nonuniform = nonuniform
             || (!matches!(index, V::Const(_)) && super::lower::heap_nonuniform_here());
+        // `LARP_PS_NONUNIFORM_FIRST_LANE=1` (a test switch): in a pixel program, an index with the
+        // non-uniform mark is read as one value for the wave and loses the mark, so the driver
+        // makes no waterfall loop of its own for it (lanes of the wave with another index use the
+        // first lane's view: wrong where a wave spans two objects).
+        let (index, nonuniform) = if nonuniform
+            && self.pixel
+            && !matches!(index, V::Const(_))
+            && !super::lower::in_lane_pairs()
+            && ps_nonuniform_first_lane()
+        {
+            self.flags |= flags::WAVE_OPS;
+            let i32t = self.t.i32;
+            (self.op(block, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[index]), false)
+        } else {
+            (index, nonuniform)
+        };
         let index = if super::lower::heap_first_lane()
             && self.pixel
             && !nonuniform
@@ -715,7 +780,7 @@ impl Shader {
         // a view index past the host heap (`set_view_heap_limit`) reads its null slot instead
         let limit = VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed);
         // (as `dx.op.binary` UMin: a compare and select emitted here made the bitcode invalid)
-        let index = if !sampler && limit != 0 {
+        let index = if !sampler && limit != 0 && (!self.pixel || ps_view_clamp()) {
             let null = self.m.i32(limit);
             let i32t = self.t.i32;
             let v = self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[index, null]);
@@ -1162,6 +1227,9 @@ impl Shader {
         if self.flags & flags::STENCIL_REF != 0 {
             features |= 0x200;
         }
+        if self.flags & flags::UAVS_EVERY_STAGE != 0 {
+            features |= 0x4;
+        }
         if self.flags & flags::TYPED_UAV_LOADS != 0 {
             features |= 0x800;
         }
@@ -1296,4 +1364,78 @@ pub(crate) fn recording<T>(f: impl FnOnce() -> T) -> (T, Vec<String>) {
     let out = f();
     let all = RECORDED.with(|r| r.borrow_mut().take()).unwrap_or_default();
     (out, all)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::emit::bitcode::{Bin, Term};
+
+    fn slow_op(
+        s: &mut Shader,
+        block: usize,
+        name: &str,
+        attr: Attr,
+        ret: Ty,
+        opcode: u32,
+        args: &[V],
+    ) -> V {
+        let mut params = vec![s.t.i32];
+        params.extend(args.iter().map(|&a| s.m.type_of(a)));
+        let fty = s.m.func_ty(ret, params);
+        s.m.ptr(fty);
+        let f = s.m.function(&format!("dx.op.{name}"), fty, Some(attr), false);
+        let mut all = vec![s.m.i32(opcode)];
+        all.extend(args);
+        s.m.call(block, f, all)
+    }
+
+    fn build_shader(use_fast: bool) -> Vec<u8> {
+        let mut s = Shader::new(false);
+        s.threads = Some([64, 1, 1]);
+        let b = s.entry;
+        let h_srv = s.root_srv_handle(0);
+        let h_uav = s.root_uav_handle(1);
+        let zero = s.m.i32(0);
+        let one = s.m.i32(1);
+        let undef = s.m.undef(s.t.i32);
+        let four = s.m.i32(4);
+        let mask = s.m.i8(15);
+        let i32t = s.t.i32;
+        let res_ret = s.t.res_ret;
+        let voidt = s.t.void;
+        let mut acc = zero;
+        for step in 0..16u32 {
+            let off = s.m.i32(step * 4);
+            let loaded = if use_fast {
+                s.op(b, "rawBufferLoad.i32", Attr::ReadOnly, res_ret, 139, &[h_srv, off, undef, mask, four])
+            } else {
+                let last = s.m.i32(0x7fff_ffc0);
+                let clamped = slow_op(&mut s, b, "binary.i32", Attr::ReadNone, i32t, 40, &[off, last]);
+                slow_op(&mut s, b, "rawBufferLoad.i32", Attr::ReadOnly, res_ret, 139, &[h_srv, clamped, undef, mask, four])
+            };
+            let v0 = s.m.extract(b, loaded, 0);
+            let sum = if use_fast {
+                s.op(b, "binary.i32", Attr::ReadNone, i32t, 40, &[v0, acc])
+            } else {
+                slow_op(&mut s, b, "binary.i32", Attr::ReadNone, i32t, 40, &[v0, acc])
+            };
+            acc = s.m.bin(b, Bin::Add, sum, one);
+        }
+        let store_off = s.m.i32(64);
+        if use_fast {
+            s.op(b, "rawBufferStore.i32", Attr::NoUnwind, voidt, 140, &[h_uav, store_off, undef, acc, acc, acc, acc, mask, four]);
+        } else {
+            let last = s.m.i32(0x7fff_ffc0);
+            let clamped = slow_op(&mut s, b, "binary.i32", Attr::ReadNone, i32t, 40, &[store_off, last]);
+            slow_op(&mut s, b, "rawBufferStore.i32", Attr::NoUnwind, voidt, 140, &[h_uav, clamped, undef, acc, acc, acc, acc, mask, four]);
+        }
+        s.m.terminate(b, Term::Ret);
+        s.finish()
+    }
+
+    #[test]
+    fn shader_op_fast_path_matches_slow_path_bit_exact() {
+        assert_eq!(build_shader(true), build_shader(false));
+    }
 }

@@ -91,6 +91,10 @@ fn host_values(hash: &mut blake3::Hasher) {
         u8::from(larp_shader::emit::host_uses_wave32()),
         u8::from(larp_shader::emit::bvh_fences_enabled()),
         u8::from(larp_shader::emit::heap_first_lane()),
+        // (pixel programs read inputs of ours where the host has no barycentrics)
+        u8::from(larp_shader::emit::host_barycentrics()),
+        // (structure walks stay walks where the host has no ray queries)
+        u8::from(larp_shader::emit::host_ray_queries()),
     ]);
     // And the widest waves the host runs: a host of 64-lane waves retries
     // with the 32-lane forms what does not translate for 64.
@@ -268,7 +272,13 @@ pub(crate) fn learn_from_removal(programs: &[u64]) {
         .lines()
         .filter_map(|l| u64::from_str_radix(l.trim(), 16).ok())
         .collect();
-    let new: Vec<u64> = programs.iter().copied().filter(|h| !known.contains(h)).collect();
+    // (each list stopped at the same draw names its program: once each)
+    let mut new: Vec<u64> = Vec::new();
+    for &h in programs {
+        if !known.contains(&h) && !new.contains(&h) {
+            new.push(h);
+        }
+    }
     if new.is_empty() {
         return;
     }
@@ -377,6 +387,14 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
 pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<HostShader, String> {
     let translate = |c: &[u8]| larp_shader::emit::translate_quad_masked(c).map_err(|e| e.to_string());
     translation(container, "shader-quad-mask.dxil", translate)
+}
+
+/// A mesh program's translation for a host without mesh shaders: the compute program that
+/// writes its outputs into records (`larp_shader::emit::translate_mesh_records`), from the
+/// cache when there is one: an entry of its own, beside the mesh translation.
+pub(crate) fn host_shader_mesh_records(container: &[u8]) -> Result<HostShader, String> {
+    let translate = |c: &[u8]| larp_shader::emit::translate_mesh_records(c).map_err(|e| e.to_string());
+    translation(container, "shader-mesh-records.dxil", translate)
 }
 
 fn translation(

@@ -177,6 +177,9 @@ impl Shader {
                 // translation's (`shader_replace`); after the save, which keeps the translator's
                 // output.
                 match &mut done {
+                    // A mesh program run as records (`mesh_records`) is a compute program now: a
+                    // mesh replacement does not fit it.
+                    Ok(t) if self.stage == "mesh" && t.host.stage == larp_shader::HwStage::Cs => {}
                     Ok(t) => {
                         let applied = crate::shader_replace::apply(&self.hash, self.stage, &mut t.host);
                         t.replaced = applied.is_some();
@@ -409,10 +412,37 @@ fn translate(container: &[u8], quad_masked: bool) -> Result<Translated, String> 
     };
     let host = if quad_masked {
         crate::shader_cache::host_shader_quad_masked(container)?
+    } else if mesh_records(&programs) {
+        crate::shader_cache::host_shader_mesh_records(container)?
     } else {
         crate::shader_cache::host_shader(container)?
     };
     Ok(native_half(host, programs))
+}
+
+/// Whether a container of these programs is a mesh program the host runs as records: a compute
+/// program that writes what it outputs into memory, drawn by a vertex shader of ours
+/// (`larp_shader::emit::mesh_records`, `host::MeshRecords`). So on a host without mesh shaders
+/// (D3D12 mesh shader tier 0: AMD RDNA 1, NVIDIA before Turing), or with `LARP_MESH_RECORDS=1`.
+pub(crate) fn mesh_records(programs: &[larp_shader::NativeProgram]) -> bool {
+    programs.iter().any(|p| p.stage == larp_shader::HwStage::Ms) && mesh_records_on()
+}
+
+/// Whether mesh programs run as records on this host ([`mesh_records`]); said once.
+pub(crate) fn mesh_records_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let asked = std::env::var("LARP_MESH_RECORDS").is_ok_and(|v| v == "1");
+        let without = crate::host::host().is_some_and(|h| !h.mesh_shaders());
+        let on = asked || without;
+        if on {
+            tracing::info!(
+                asked,
+                "mesh programs: run as compute programs that write records, drawn by a vertex shader (the host has no mesh shaders)"
+            );
+        }
+        on
+    })
 }
 
 /// [`Translated`] of `host` and the console programs of its container.
@@ -580,13 +610,28 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     make::ready(&pipeline(this).host)
 }
 
+/// Whether draws with a quad sample mask run quad mask variants ([`quad_pipeline`]):
+/// `LARP_QUAD_VARIANTS=0` draws them whole, as without the mask, and queues no variant at
+/// the start (for bisecting a hang: a variant's pixels killed at its start go on as helpers
+/// of their quad).
+pub(crate) fn quad_variants() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !std::env::var("LARP_QUAD_VARIANTS").is_ok_and(|v| v.trim() == "0");
+        if !on {
+            tracing::info!("pipelines: draws with a quad sample mask are drawn whole, without quad mask variants (LARP_QUAD_VARIANTS=0)");
+        }
+        on
+    })
+}
+
 /// The quad mask variant of a title pipeline's host pipeline: its pixel
 /// program's variant in place of the program (`Shader::quad_translated`), or a
 /// pixel stage that kills by the mask where it has none, and the sample mask
 /// all enabled (the quad mask takes the pipeline's place). Queued on first use;
 /// `None` while it is being made, or if it cannot be made.
 pub(crate) fn quad_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
-    if this.is_null() {
+    if this.is_null() || !quad_variants() {
         return None;
     }
     let p = pipeline(this);

@@ -70,6 +70,10 @@ struct Tally {
     ms_emitted: usize,
     ms_validated: usize,
     ms_pipelines: usize,
+    /// With `LARP_MESH_RECORDS=1` (mesh programs emitted as the compute programs a host without
+    /// mesh shaders runs, `emit::with_mesh_records`, counted as mesh programs above): the vertex
+    /// shaders that draw their records made, validated and given pipelines.
+    msr_vs: [usize; 3],
     /// Programs whose code was replaced by our own (`shader_replace`).
     replaced: usize,
     /// Pixel programs emitted whose killed lanes go on with their quad, their kills (a quad
@@ -143,6 +147,9 @@ impl Tally {
         self.ms_emitted += other.ms_emitted;
         self.ms_validated += other.ms_validated;
         self.ms_pipelines += other.ms_pipelines;
+        for k in 0..3 {
+            self.msr_vs[k] += other.msr_vs[k];
+        }
         self.replaced += other.replaced;
         self.live_quads += other.live_quads;
         self.live_quad_kills[0] += other.live_quad_kills[0];
@@ -181,6 +188,19 @@ pub fn run(
     // at most 32 lanes (as the runtime does on such a card).
     if let Some(n) = std::env::var("LARP_HOST_MAX_WAVE").ok().and_then(|v| v.parse().ok()) {
         larp_shader::emit::set_host_max_wave(n);
+    }
+    // `LARP_HOST_AMD=1`: as on an AMD card (the AMD-only forms).
+    if std::env::var("LARP_HOST_AMD").is_ok_and(|v| v.trim() == "1") {
+        larp_shader::emit::set_host_amd(true);
+    }
+    // `LARP_HOST_VIEW_LIMITS=<heap>,<title>`: view indices clamped to these null slots, as the
+    // runtime's heaps do (999999,606782 on every host); unset, no clamp.
+    if let Some((heap, title)) = std::env::var("LARP_HOST_VIEW_LIMITS").ok().and_then(|v| {
+        let (h, t) = v.split_once(',')?;
+        Some((h.trim().parse().ok()?, t.trim().parse().ok()?))
+    }) {
+        larp_shader::emit::set_view_heap_limit(heap);
+        larp_shader::emit::set_view_title_limit(title);
     }
     let dll = validate.then(Validator::default_path).flatten();
     if validate {
@@ -289,6 +309,12 @@ pub fn run(
         "             {} emitted of {} mesh programs; {} validated, {} pipelines",
         t.ms_emitted, t.ms_programs, t.ms_validated, t.ms_pipelines
     );
+    if mesh_records() {
+        println!(
+            "mesh records mesh programs emitted as compute programs (LARP_MESH_RECORDS=1); {} vertex shaders that draw their records made, {} validated, {} pipelines",
+            t.msr_vs[0], t.msr_vs[1], t.msr_vs[2]
+        );
+    }
     println!(
         "live quads   {} pixel programs whose killed lanes go on with their quad ({} kills a quad \
          without a live lane leaves at, {} every lane goes on past; listed with --list); {} \
@@ -332,6 +358,12 @@ fn translate(
     // The hash a run's log names the shader by (`hash=` in "first bind",
     // "shader does not translate", "host pipeline refused").
     let hash = blake3::hash(&bytes).to_hex()[..16].to_owned();
+    // `LARP_TRANSLATE_ONLY=<hash>,<hash>`: only these containers (the 16-digit hashes runs name).
+    if let Ok(only) = std::env::var("LARP_TRANSLATE_ONLY")
+        && !only.split(',').any(|h| h.trim().eq_ignore_ascii_case(&hash))
+    {
+        return;
+    }
     let _zone = larp_tracy::zone!("translate (offline)", "{hash}");
     let example = || format!("{}{} #{hash}", path.display(), source.label());
     t.containers += 1;
@@ -475,7 +507,14 @@ fn translate_program(
             if let (Some(r), Some(i), Some(s)) = (res, raised, structured) {
                 let label = || format!("{} {:?}", example(), p.stage);
                 *counter(t, p.stage, 0) += 1;
-                match emit::emit(container, p, &program, &s, &i, &r) {
+                // As a host without mesh shaders runs a mesh program: a compute program.
+                let records = p.stage == HwStage::Ms && mesh_records();
+                let made = if records {
+                    emit::with_mesh_records(|| emit::emit(container, p, &program, &s, &i, &r))
+                } else {
+                    emit::emit(container, p, &program, &s, &i, &r)
+                };
+                match made {
                     Ok(mut shader) => {
                         *counter(t, p.stage, 1) += 1;
                         emitted = true;
@@ -501,6 +540,12 @@ fn translate_program(
                                 t.lines.push(format!("{}  LDS meetings: {made} made, {left} left out", label()));
                             }
                         }
+                        if records {
+                            // (the layer replaces no mesh program it runs as records)
+                            check(shader, HwStage::Ms, t, checks, &label);
+                            records_vs(container, t, checks, &label);
+                            return emitted;
+                        }
                         // As the layer does, our own code in place of
                         // the translation's; the checks below are then of it.
                         let replaced = shader_replace::stage_name(shader.stage)
@@ -511,7 +556,8 @@ fn translate_program(
                                 t.lines.push(format!("{}  replaced by {}", label(), file.display()));
                             }
                         }
-                        check(shader, t, checks, label);
+                        let stage = shader.stage;
+                        check(shader, stage, t, checks, label);
                     }
                     Err(ShaderError::Unsupported { offset, what }) => t
                         .fail(format!("emit: {what}"), || {
@@ -541,7 +587,8 @@ fn translate_program(
                 if t.list {
                     t.lines.push(format!("{}  replaced without a translation by {}", label(), file.display()));
                 }
-                check(shader, t, checks, label);
+                let stage = shader.stage;
+                check(shader, stage, t, checks, label);
             }
             None => shader_replace::untranslated(hash, stage),
         }
@@ -549,9 +596,45 @@ fn translate_program(
     emitted
 }
 
-/// Validates an emitted shader if asked to.
+/// Whether mesh programs are emitted as a host without mesh shaders runs them
+/// (`LARP_MESH_RECORDS=1`): compute programs that write records.
+fn mesh_records() -> bool {
+    std::env::var("LARP_MESH_RECORDS").is_ok_and(|v| v == "1")
+}
+
+/// With [`mesh_records`]: the vertex shader that draws the records of the mesh program in
+/// `container`, made, validated and given a pipeline (with the stub pixel shader) as asked.
+fn records_vs(container: &Container, t: &mut Tally, checks: &mut Checks, label: impl Fn() -> String) {
+    let vs = emit::mesh_record_layout_of(container).and_then(|layout| emit::mesh_records_vs(&layout, None));
+    let mut vs = match vs {
+        Ok(vs) => vs,
+        Err(e) => {
+            t.fail(format!("mesh records vertex shader: {e}"), &label);
+            return;
+        }
+    };
+    t.msr_vs[0] += 1;
+    if let Some((h, stub_ps)) = &checks.host {
+        match h.pipeline(&vs, stub_ps) {
+            Ok(_) => t.msr_vs[2] += 1,
+            Err(e) => t.fail(format!("mesh records vertex shader pipeline: {e}"), &label),
+        }
+    }
+    if let Some(v) = checks.validator.as_mut() {
+        match v.validate(&mut vs.dxil) {
+            Ok(()) => t.msr_vs[1] += 1,
+            Err(text) => {
+                let first = text.lines().find(|l| l.contains("error")).unwrap_or("").to_owned();
+                t.fail(format!("mesh records vertex shader validator: {first}"), &label);
+            }
+        }
+    }
+}
+
+/// Validates an emitted shader if asked to; counted as a program of `stage`.
 fn check(
     mut shader: emit::HostShader,
+    stage: HwStage,
     t: &mut Tally,
     checks: &mut Checks,
     label: impl Fn() -> String,
@@ -596,7 +679,7 @@ fn check(
         };
         match made {
             Ok(()) => {
-                *counter(t, shader.stage, 3) += 1;
+                *counter(t, stage, 3) += 1;
                 if t.list {
                     t.lines.push(format!("{}  pipeline created", label()));
                 }
@@ -609,7 +692,7 @@ fn check(
     };
     match v.validate(&mut shader.dxil) {
         Ok(()) => {
-            *counter(t, shader.stage, 2) += 1;
+            *counter(t, stage, 2) += 1;
             if t.list {
                 t.lines.push(format!("{}  validated", label()));
             }

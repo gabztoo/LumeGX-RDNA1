@@ -22,7 +22,7 @@ use windows::core::Interface;
 
 use crate::host::HostList;
 use crate::object::This;
-use crate::pipeline::host::HostPipeline;
+use crate::pipeline::host::{HostPipeline, MeshRecords};
 use crate::tablefill::Described;
 
 /// A root argument as the title set it.
@@ -3242,6 +3242,14 @@ impl State {
                 }
             }
             for &(slot, param) in &stage.root_uavs {
+                if slot == larp_shader::emit::SLOT_MESH_RECORDS {
+                    // Ours: the records a mesh program run as records writes and its draw
+                    // reads (`crate::meshrecords`).
+                    let Some(r) = crate::meshrecords::records() else { return false };
+                    // SAFETY: an open list; the buffer lives as long as the process.
+                    unsafe { self.sent.set(list, compute, param, Arg::Uav, r.gpu) };
+                    continue;
+                }
                 if crate::rt::is_positions_slot(slot) {
                     // Ours: the positions' pool, or the instance array of the top level bound
                     // to structure view k (`crate::rt`; a replacement that declares positions).
@@ -4796,6 +4804,18 @@ impl State {
         };
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
+        if crate::pipeline::host_pipeline(self.pipeline as This).is_some_and(|p| p.records.is_some()) {
+            let ran = self.dispatch_mesh_records(list, x);
+            self.queried(list, ran);
+            if ran {
+                DRAWN.fetch_add(1, Ordering::Relaxed);
+            } else {
+                DROPPED.fetch_add(1, Ordering::Relaxed);
+                #[cfg(feature = "diagnostics")]
+                dropped(self.pipeline);
+            }
+            return;
+        }
         let ran = self.prepare_for(list, false, true)
             && match list.list.cast::<ID3D12GraphicsCommandList6>() {
                 Ok(l6) => {
@@ -4828,6 +4848,200 @@ impl State {
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
+    }
+
+    /// A mesh dispatch of `x` groups with a pipeline run as records
+    /// (`crate::pipeline::host::MeshRecords`, `crate::meshrecords`): its mesh program as a compute
+    /// pass bound with the title's graphics roots, which writes each group's record, then our draw
+    /// of them, one instance a group; in parts of as many groups as the records' buffer holds.
+    /// False if it could not run.
+    fn dispatch_mesh_records(&mut self, list: &HostList, x: u32) -> bool {
+        if crate::pipeline::is_skipped(self.pipeline as This) {
+            return false;
+        }
+        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+            return false;
+        };
+        let p = self.quad_pipeline(p);
+        let Some(r) = p.records.as_deref() else {
+            return false;
+        };
+        let Some(buffer) = crate::meshrecords::records() else {
+            return false;
+        };
+        let per_part = (buffer.bytes / u64::from(r.record_bytes.max(1))).min(u64::from(u32::MAX)) as u32;
+        if per_part == 0 {
+            once!("mesh records: a group's record is larger than the buffer (LARP_MESH_RECORDS_MB), dispatch dropped");
+            return false;
+        }
+        if x == 0 {
+            return true;
+        }
+        if !self.bind_mesh_records(list, p, r) {
+            return false;
+        }
+        #[cfg(feature = "diagnostics")]
+        list.note_op(|| self.op_text(format!("mesh {x} as records"), false));
+        #[cfg(not(feature = "diagnostics"))]
+        list.note_program(|| self.program_text("mesh"));
+        let base = group_base(&r.cs);
+        let l = &list.list;
+        // SAFETY: an open list with both pipelines' roots set; the parameter and dword of the
+        // group base are the compute pipeline's.
+        unsafe {
+            l.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(4));
+            let mut first = 0;
+            while first < x {
+                let n = (x - first).min(per_part);
+                // (after the last use of the buffer: a draw of the list's, or one before it)
+                crate::meshrecords::barrier(l, buffer);
+                l.SetPipelineState(&r.cs.pso);
+                if let Some((param, dword)) = base {
+                    l.SetComputeRoot32BitConstant(param, first, dword);
+                } else if first > 0 {
+                    once!("mesh records: a dispatch in parts with no group base, its later parts dropped");
+                    break;
+                }
+                l.Dispatch(n, 1, 1);
+                crate::meshrecords::barrier(l, buffer);
+                l.SetPipelineState(&p.pso);
+                if r.draw {
+                    l.DrawInstanced(r.corners, n, 0, 0);
+                }
+                first += n;
+            }
+            if let Some((param, dword)) = base
+                && x > per_part
+            {
+                l.SetComputeRoot32BitConstant(param, 0, dword);
+            }
+        }
+        self.mesh_records_done(list, p, r, base);
+        true
+    }
+
+    /// Binds both pipelines of a mesh pipeline run as records `p` (`r`, its [`MeshRecords`]):
+    /// the compute one with the title's graphics roots (the mesh stage's), which it reads
+    /// (and their tables) in the compute ones' place, then the draw's (our vertex shader and
+    /// the title's pixel stage), which leaves the draw's pipeline set. False if either cannot
+    /// run.
+    fn bind_mesh_records(&mut self, list: &HostList, p: &HostPipeline, r: &MeshRecords) -> bool {
+        std::mem::swap(&mut self.graphics, &mut self.compute);
+        self.table_slots.swap(0, 1);
+        let bound = self.bind(list, &r.cs, true);
+        std::mem::swap(&mut self.graphics, &mut self.compute);
+        self.table_slots.swap(0, 1);
+        if !bound || !self.bind(list, p, false) || !self.input_buffers(list, p.slots, false) {
+            return false;
+        }
+        self.targets_used(list);
+        true
+    }
+
+    /// After the passes of a mesh pipeline run as records: what the host list has noted again
+    /// (the compute group base's dword, the draw's pipeline, the title's topology).
+    fn mesh_records_done(&mut self, list: &HostList, p: &HostPipeline, r: &MeshRecords, base: Option<(u32, u32)>) {
+        if let Some((param, _)) = base {
+            self.sent.forget(true, param);
+        }
+        list.keep(&r.cs.pso);
+        list.keep(&r.cs.root);
+        self.host_pipeline = p.pso.as_raw() as usize;
+        if self.topology_set {
+            self.set_topology(list, self.topology);
+        }
+        #[cfg(feature = "diagnostics")]
+        self.note_views(list, false, None);
+    }
+
+    /// An indirect execution of mesh dispatches (`max` records `stride` bytes apart at `src`,
+    /// bounded by `count`) with a pipeline run as records: the clamp writes each record's
+    /// parts as a dispatch and a draw (`crate::indirect::mesh_records_args`), executed part
+    /// by part as [`State::dispatch_mesh_records`] runs a dispatch's. False if it could not
+    /// run.
+    fn mesh_records_indirect(
+        &mut self,
+        list: &HostList,
+        src: (&ID3D12Resource, u64),
+        count: Option<(&ID3D12Resource, u64)>,
+        stride: u32,
+        max: u32,
+    ) -> bool {
+        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+            return false;
+        };
+        let p = self.quad_pipeline(p);
+        let Some(r) = p.records.as_deref() else {
+            return false;
+        };
+        let Some(buffer) = crate::meshrecords::records() else {
+            return false;
+        };
+        let per_part = (buffer.bytes / u64::from(r.record_bytes.max(1))).min(65_535) as u32;
+        if per_part == 0 {
+            once!("mesh records: a group's record is larger than the buffer (LARP_MESH_RECORDS_MB), dispatch dropped");
+            return false;
+        }
+        let base = group_base(&r.cs);
+        // Without a group base the program runs a part's groups as the first ones.
+        let parts = if base.is_some() { crate::indirect::record_parts(per_part) } else { 1 };
+        if u64::from(max) * u64::from(parts) > 4096 {
+            once!(max, parts, "mesh records: an indirect execution of too many records and parts, dropped");
+            return false;
+        }
+        if base.is_none() && per_part < 65_535 {
+            once!("mesh records: an indirect mesh dispatch with no group base, its groups past one part dropped");
+        }
+        let Some((args, at)) = crate::indirect::mesh_records_args(list, src, count, stride, max, per_part, r.corners)
+        else {
+            once!("mesh records: indirect mesh dispatches dropped (no clamp or a layout it does not take)");
+            return false;
+        };
+        let written = crate::indirect::record_parts(per_part);
+        let (Some(dispatch), Some(draw)) = (
+            host_signature(2, crate::indirect::RECORD_PART_BYTES as u32),
+            host_signature(0, crate::indirect::RECORD_PART_BYTES as u32),
+        ) else {
+            return false;
+        };
+        // (The clamp bound its own compute pipeline and root.)
+        self.host_pipeline = 0;
+        self.host_roots[1] = 0;
+        if !self.bind_mesh_records(list, p, r) {
+            return false;
+        }
+        #[cfg(feature = "diagnostics")]
+        list.note_op(|| self.op_text(format!("indirect mesh max {max} as records"), false));
+        #[cfg(not(feature = "diagnostics"))]
+        list.note_program(|| self.program_text("indirect mesh"));
+        let l = &list.list;
+        // SAFETY: an open list with both pipelines' roots set; the scratch buffer is the list's,
+        // its parts written before the clamp's barrier; the signatures are cached.
+        unsafe {
+            l.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(4));
+            for record in 0..max {
+                for k in 0..parts {
+                    let off = at + u64::from(record * written + k) * crate::indirect::RECORD_PART_BYTES;
+                    crate::meshrecords::barrier(l, buffer);
+                    l.SetPipelineState(&r.cs.pso);
+                    if let Some((param, dword)) = base {
+                        l.SetComputeRoot32BitConstant(param, k * per_part, dword);
+                    }
+                    l.ExecuteIndirect(&dispatch, 1, &args, off, None, 0);
+                    crate::meshrecords::barrier(l, buffer);
+                    l.SetPipelineState(&p.pso);
+                    if r.draw {
+                        l.ExecuteIndirect(&draw, 1, &args, off + 12, None, 0);
+                    }
+                }
+            }
+            if let Some((param, dword)) = base {
+                l.SetComputeRoot32BitConstant(param, 0, dword);
+            }
+        }
+        list.keep(&args);
+        self.mesh_records_done(list, p, r, base);
+        true
     }
 
     fn roots_ref(&self, compute: bool) -> &Vec<Root> {
@@ -6440,6 +6654,7 @@ impl State {
             DISPATCH => p.compute,
             _ => false,
         };
+
         if !matches_kind {
             why(&format!(
                 "pipeline mismatch (compute {}, mesh {}, topology {})",
@@ -6502,9 +6717,20 @@ impl State {
             // apply to it. Records executed in parts are clamped: a clamp
             // binds a compute pipeline of its own and copies clamped active
             // records into a place of a scratch buffer.
-            let unclamped = parts.is_none();
+            let mut unclamped = parts.is_none();
             let bounded = if parts.is_some() {
                 crate::indirect::bound_split(list, (&args.buffer, offset))
+            } else if kind != MESH && crate::indirect::clamp_all() {
+                // `LARP_INDIRECT_CLAMP=1`: clamped all the same; as made if
+                // the layout does not fit the clamp.
+                let count = counter.as_ref().map(|(s, at)| (&s.buffer, s.offset(*at)));
+                match crate::indirect::clamped(list, (&args.buffer, offset), count, kind, stride, max) {
+                    Some(clamped) => {
+                        unclamped = false;
+                        Some(clamped)
+                    }
+                    None => Some((args.buffer.clone(), offset)),
+                }
             } else {
                 Some((args.buffer.clone(), offset))
             };
@@ -6517,7 +6743,7 @@ impl State {
             // Diagnostics: whether a record executed as made by its count's
             // bound asks more than the host runs.
             #[cfg(feature = "diagnostics")]
-            let checked = exempt.is_some() && {
+            let checked = exempt.is_some() && unclamped && {
                 let tag = p.stages.first().and_then(|s| u32::from_str_radix(s.shader.hash.get(..8)?, 16).ok());
                 crate::indirect::record_check(list, (&bounded, at), tag.unwrap_or(u32::MAX))
             };
@@ -6532,6 +6758,17 @@ impl State {
             // scratch buffer, or in the host copy itself.
             (bounded, at)
         };
+        if kind == MESH && p.records.is_some() {
+            // A mesh pipeline run as records (`crate::meshrecords`): its own passes.
+            let count = counter.as_ref().map(|(s, at)| (&s.buffer, s.offset(*at)));
+            let ran = self.mesh_records_indirect(list, (&bounded, at), count, stride, max);
+            if ran {
+                DRAWN.fetch_add(1, Ordering::Relaxed);
+            } else {
+                why("mesh records: not run");
+            }
+            return ran;
+        }
         let ran = match kind {
             DRAW | INDEXED => self.prepare(list, kind == INDEXED),
             MESH => self.prepare_for(list, false, true),

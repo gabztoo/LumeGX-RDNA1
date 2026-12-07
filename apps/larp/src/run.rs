@@ -275,10 +275,21 @@ fn bvh_builder(image: &larp_loader::LoadedImage, hash: &str) -> Result<()> {
 /// FidelityFX imports go to the layer and the title's upscaler pick is
 /// detoured to the FidelityFX path. Everything is checked first (the build's
 /// hooks, the imports, NGX and AMD's runtime on the host device); each of
-/// the two missing is said, and with neither the title is left as it is.
+/// the two missing is said. With neither (or `LARP_UPSCALER=off`) the pick
+/// is detoured the other way: the title's own upscaler where it would take
+/// FidelityFX, as a Series S does, since the console's FidelityFX passes
+/// do not translate and its picture would stay black.
 fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
     use larp_hle::dlss;
+    let own_upscaler = || {
+        if let Some(mode) = larp_game::hooks::hooks(hash).and_then(|h| h.upscaler_mode)
+            && crate::hooks::own_upscaler(image.base(), &mode)
+        {
+            println!("dlss           the title's own upscaler where it would take the console's FidelityFX");
+        }
+    };
     if !dlss::wanted() {
+        own_upscaler();
         return Ok(());
     }
     let not_used = |why: &str| {
@@ -316,6 +327,7 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
     }
     if !ready {
         not_used("neither DLSS nor FSR is there");
+        own_upscaler();
         return Ok(());
     }
     // The imports first: only the FidelityFX path calls them, and it is not

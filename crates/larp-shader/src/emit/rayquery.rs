@@ -65,6 +65,9 @@ impl<'a> Lower<'a> {
     /// A synthetic instruction of [`sites`].
     pub(super) fn synthetic(&mut self, inst: &Inst, b: usize, i: usize, s: Synthetic) -> Result<(), Why> {
         let site = sites::site(s.site).ok_or("a ray-query site not in the table")?;
+        if !super::host_ray_queries() {
+            return self.synthetic_miss(inst, b, i, s, site);
+        }
         match s.kind {
             Kind::Init => {
                 let zero = self.s.m.i32(0);
@@ -88,6 +91,63 @@ impl<'a> Lower<'a> {
             Kind::Commit => self.ray_commit(inst, b, i, s, site),
             Kind::Committed => self.ray_committed(inst, b, i, s, site),
         }
+    }
+
+    /// A synthetic instruction of [`sites`] on a host without ray queries
+    /// ([`super::host_ray_queries`]): every site misses, with no query and no structure view.
+    /// The walk it stands for is not kept: without host ray tracing nothing builds the
+    /// console's structures (`larp_gpu::bvh`), and a walk would read memory that holds none.
+    /// So the program's pass runs, and finds nothing: its outputs are a miss's (hit 0, the
+    /// value at E where the query keeps it), the proceed flag is 0 (a candidate loop never
+    /// runs), and the committed fields are 0.
+    fn synthetic_miss(&mut self, inst: &Inst, b: usize, i: usize, s: Synthetic, site: &sites::Site) -> Result<(), Why> {
+        let zero = self.s.m.i32(0);
+        match s.kind {
+            Kind::Init => {
+                for k in 0..SPARES {
+                    self.write_placed(inst, Reg::V(s.spare + k), zero, None);
+                }
+            }
+            Kind::Query => {
+                let guard = self.guard(b, i)?;
+                let (fls, no_t) = (self.s.m.bool(false), self.s.m.f32(0));
+                for &(reg, meaning) in site.outputs {
+                    let v = self.output(inst, reg, meaning, fls, Some(no_t))?;
+                    self.write_placed(inst, Reg::V(reg), v, guard);
+                }
+            }
+            Kind::Trace | Kind::Commit => {}
+            Kind::Proceed => self.write_placed(inst, s.proceed(), zero, None),
+            Kind::Candidate => {
+                // (never reached: the loop is not entered)
+                let body = site.body.as_ref().ok_or("a candidate at a site without a body")?;
+                let guard = self.guard(b, i)?;
+                for &(reg, _) in body.candidates {
+                    self.write_placed(inst, Reg::V(reg), zero, guard);
+                }
+                for reg in s.candidate_fields() {
+                    self.write_placed(inst, reg, zero, guard);
+                }
+            }
+            Kind::Committed => {
+                let guard = self.guard(b, i)?;
+                for &(reg, meaning) in site.outputs {
+                    let v = match meaning {
+                        Meaning::Hit | Meaning::Instance | Meaning::Zero => zero,
+                        Meaning::CommittedTOrEntry | Meaning::HitKind | Meaning::BaryI | Meaning::BaryJ => {
+                            let v = inst.read(Reg::V(reg)).ok_or("an unread output register")?;
+                            self.i32_of(v)?
+                        }
+                        Meaning::T => return Err("an output the committed hit cannot give"),
+                    };
+                    self.write_placed(inst, Reg::V(reg), v, guard);
+                }
+                for reg in s.committed_fields() {
+                    self.write_placed(inst, reg, zero, guard);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The value of output `reg` with this meaning after the query: `hit` and the committed

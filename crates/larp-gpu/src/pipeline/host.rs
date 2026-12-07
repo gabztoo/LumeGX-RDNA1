@@ -288,6 +288,25 @@ impl GraphicsState {
         }
     }
 
+    /// The state of the draw that reads a mesh pipeline's records ([`MeshRecords`]): this
+    /// one's, with no vertex input and a triangle list.
+    fn for_records(&self) -> GraphicsState {
+        GraphicsState {
+            blend: self.blend,
+            sample_mask: self.sample_mask,
+            rasterizer: self.rasterizer,
+            depth: self.depth,
+            depth_bounds: self.depth_bounds,
+            inputs: Vec::new(),
+            names: Vec::new(),
+            strip_cut: D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED,
+            topology: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+            targets: self.targets,
+            depth_format: self.depth_format,
+            samples: self.samples,
+        }
+    }
+
     /// The vertex buffer slots the input layout reads.
     fn slots(&self) -> u32 {
         self.inputs
@@ -544,9 +563,74 @@ pub(crate) struct HostPipeline {
     /// What the card's time spent in it goes under (`crate::cardzones::pipeline`): made at its
     /// first mark and kept for the run.
     pub(crate) card_name: std::sync::OnceLock<&'static str>,
+    /// A mesh pipeline on a host without mesh shaders ([`MeshRecords`]): this pipeline draws the
+    /// records (`mesh` true, our vertex shader and the title's pixel stage), the compute one
+    /// writes them.
+    pub(crate) records: Option<Box<MeshRecords>>,
+}
+
+/// A mesh pipeline run as records (`larp_shader::emit::mesh_records`): its mesh program as a
+/// compute program whose groups each write a record of `record_bytes` into the records'
+/// buffer (`crate::meshrecords`), then drawn as `corners` vertices an instance, one instance a
+/// group, by the [`HostPipeline`] that holds it.
+pub(crate) struct MeshRecords {
+    pub(crate) cs: HostPipeline,
+    pub(crate) record_bytes: u32,
+    pub(crate) corners: u32,
+    /// False with `LARP_SKINNED_RECORDS=compute` for a skinned mesh program: the compute pass
+    /// runs, the draw of its records does not (`super::make::skinned_draw_skipped`).
+    pub(crate) draw: bool,
+}
+
+/// A pixel program given as a DXIL container (`LARP_SKINNED_RECORDS=ps`), as a translated
+/// shader that binds nothing; its quad mask variant is itself.
+fn own_pixel(dxil: &[u8]) -> Arc<Shader> {
+    let translated = || Translated {
+        host: larp_shader::emit::HostShader {
+            stage: larp_shader::HwStage::Ps,
+            dxil: dxil.to_vec(),
+            user_data: Vec::new(),
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+            root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
+            half_accesses: 0,
+            lds_meetings: [0; 2],
+            constant_reads: Vec::new(),
+            slot_views: Vec::new(),
+        },
+        used: Vec::new(),
+        stores: false,
+        stores_by_address: false,
+        stores_images: false,
+        threads: None,
+        replaced: false,
+    };
+    let digest = larp_shader::emit::container_digest(dxil);
+    Arc::new(Shader {
+        stage: "pixel",
+        // (not a program's hash: nothing is found by it)
+        hash: format!("own-{:02x}{:02x}{:02x}{:02x}", digest[0], digest[1], digest[2], digest[3]),
+        container: Vec::new(),
+        translated: std::sync::OnceLock::from(Some(translated())),
+        quad: std::sync::OnceLock::from(Some(translated())),
+    })
 }
 
 /// Logs a pipeline that gets no host pipeline, once per reason.
+/// Whether mesh records are drawn with a pixel program that needs our barycentrics stage
+/// (`larp_shader::emit::barycentrics_gs`): `LARP_RECORDS_BARYCENTRICS=0` (a test switch)
+/// leaves those pipelines out, their draws dropped, as the host refused them for offline
+/// translations that read the host's barycentrics. On an RX 5700 XT three runs lost the
+/// device at such a draw (terrain's `43fc2af1f70920f1`, `d9fcb8a4425fc59b`; `b8df138593588098`).
+fn records_barycentrics() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("LARP_RECORDS_BARYCENTRICS").is_ok_and(|v| v.trim() == "0"))
+}
+
 fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline> {
     static SEEN: std::sync::Mutex<Vec<&str>> = std::sync::Mutex::new(Vec::new());
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
@@ -562,13 +646,105 @@ impl HostPipeline {
     /// state `g`, or for one compute shader. With `quad`, the quad mask
     /// variant of the graphics one (`super::quad_pipeline`).
     pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>, quad: bool) -> Option<HostPipeline> {
+        // A mesh program translated as records (`super::mesh_records`): a compute pass writes
+        // them, a draw of ours reads them.
+        if let Some(ms) = shaders.iter().find(|s| s.stage == "mesh")
+            && ms.translated().is_some_and(|t| t.host.stage == larp_shader::HwStage::Cs)
+        {
+            return Self::records(ms, shaders, g, quad);
+        }
+        Self::make(shaders, g, quad, false)
+    }
+
+    /// The draw pipeline of a mesh pipeline run as records, holding the compute pipeline that
+    /// writes them ([`MeshRecords`]).
+    fn records(
+        ms: &Arc<Shader>,
+        shaders: &[Arc<Shader>],
+        g: Option<&GraphicsState>,
+        quad: bool,
+    ) -> Option<HostPipeline> {
+        let Some(g) = g else {
+            return refuse("graphics state not kept (plain description)", shaders);
+        };
+        if shaders.iter().any(|s| !matches!(s.stage, "mesh" | "pixel")) {
+            return refuse("mesh records: a mesh pipeline with a stage other than mesh and pixel", shaders);
+        }
+        let layout = match larp_shader::emit::mesh_record_layout(&ms.container) {
+            Ok(layout) => layout,
+            Err(e) => {
+                tracing::warn!(error = %e, ?shaders, "mesh records: no layout, the pipeline's draws are dropped");
+                return None;
+            }
+        };
+        let cs = Self::make(std::slice::from_ref(ms), None, false, true)?;
+        // `LARP_SKINNED_RECORDS=ps`: a pixel program of the tester's in place of the title's.
+        let own_ps = super::make::skinned_own_pixel(shaders).map(own_pixel);
+        let ps = if let Some(own) = own_ps.as_ref() {
+            Some(own)
+        } else if super::make::skinned_pixel_dropped(shaders) {
+            None
+        } else {
+            shaders.iter().find(|s| s.stage == "pixel")
+        };
+        // The vertex shader takes the registers of the pixel stage the draw runs.
+        let ps_code = match ps {
+            Some(ps) => Some(if quad { ps.quad_translated() } else { ps.translated() }?),
+            None => None,
+        };
+        let vs = match larp_shader::emit::mesh_records_vs(&layout, ps_code.map(|t| &t.host.dxil[..])) {
+            Ok(vs) => vs,
+            Err(e) => {
+                tracing::warn!(error = %e, ?shaders, "mesh records: no vertex shader, the pipeline's draws are dropped");
+                return None;
+            }
+        };
+        let vs = Arc::new(Shader {
+            stage: "vertex",
+            // (not a program's hash: nothing is found by it)
+            hash: format!("{}-records", ms.hash),
+            container: Vec::new(),
+            translated: std::sync::OnceLock::from(Some(Translated {
+                host: vs,
+                used: Vec::new(),
+                stores: false,
+                stores_by_address: false,
+                stores_images: false,
+                threads: None,
+                replaced: false,
+            })),
+            quad: std::sync::OnceLock::new(),
+        });
+        let mut stages = vec![vs];
+        stages.extend(ps.cloned());
+        let mut draw = Self::make(&stages, Some(&g.for_records()), quad, false)?;
+        draw.mesh = true;
+        draw.name = format!("{shaders:?} as records");
+        draw.records = Some(Box::new(MeshRecords {
+            cs,
+            record_bytes: layout.record_bytes(),
+            corners: layout.corners(),
+            draw: !super::make::skinned_draw_skipped(shaders),
+        }));
+        tracing::debug!(?shaders, record_bytes = layout.record_bytes(), "mesh records: pipeline made");
+        Some(draw)
+    }
+
+    /// [`HostPipeline::new`] of these shaders as they are; with `records_cs`, of a mesh program
+    /// translated as records alone, as the compute pipeline it is then.
+    fn make(
+        shaders: &[Arc<Shader>],
+        g: Option<&GraphicsState>,
+        quad: bool,
+        records_cs: bool,
+    ) -> Option<HostPipeline> {
         let _zone = larp_tracy::zone!("host pipeline", "{shaders:?}");
         // For the report when the host device is removed: what this thread
         // has on disk from here on.
         super::blobs::label(format!("{shaders:?}"));
         let find = |stage| shaders.iter().find(|s| s.stage == stage);
         let compute = match shaders {
-            [cs] if cs.stage == "compute" => Some(cs),
+            [cs] if cs.stage == "compute" || records_cs => Some(cs),
             _ => None,
         };
         if compute.is_none()
@@ -604,7 +780,7 @@ impl HostPipeline {
             stages.extend(quad_stage.as_ref().map(|ps| (ps, D3D12_SHADER_VISIBILITY_PIXEL, false)));
             stages
         };
-        if mesh.is_some() && !host()?.mesh_shaders() {
+        if compute.is_none() && mesh.is_some() && !host()?.mesh_shaders() {
             return refuse("the host GPU has no mesh shaders (or no shader model 6.6)", shaders);
         }
         fn translation(s: &Shader, quad: bool) -> Option<&Translated> {
@@ -631,7 +807,9 @@ impl HostPipeline {
                 root_cbvs: Vec::new(),
                 root_srvs: Vec::new(),
                 root_uavs: Vec::new(),
-                walks_listed: !t.root_srvs.iter().any(|&s| larp_shader::emit::sites::is_rtas_slot(s))
+                // (without host ray queries its sites miss: no walk is kept)
+                walks_listed: larp_shader::emit::host_ray_queries()
+                    && !t.root_srvs.iter().any(|&s| larp_shader::emit::sites::is_rtas_slot(s))
                     && u64::from_str_radix(&shader.hash, 16).is_ok_and(larp_shader::emit::sites::listed),
                 heap_structures: crate::shader_replace::heap_structures(&shader.hash),
                 quad,
@@ -682,6 +860,7 @@ impl HostPipeline {
                     // address and its fault notes, ray tracing's).
                     let tabled = if uav {
                         !(slot == larp_shader::emit::SLOT_FAULTS
+                            || slot == larp_shader::emit::SLOT_MESH_RECORDS
                             || slot == larp_shader::emit::sites::SLOT_RT_COUNTS
                             || crate::rt::is_positions_slot(slot))
                     } else {
@@ -809,6 +988,7 @@ impl HostPipeline {
                 sample_mask: u32::MAX,
                 quad_stage: false,
                 card_name: std::sync::OnceLock::new(),
+                records: None,
             });
         }
         let Some(g) = g else {
@@ -871,6 +1051,7 @@ impl HostPipeline {
                 sample_mask: g.sample_mask,
                 quad_stage: quad_stage.is_some(),
                 card_name: std::sync::OnceLock::new(),
+                records: None,
             });
         }
 
@@ -879,10 +1060,34 @@ impl HostPipeline {
         // shader made. Without it (refused here or by the host) the draws
         // fall back on what `draw` does for rectangles.
         let mut rect_gs = None;
+        let ps_code = stages.get(1).and_then(|&(s, _, quad)| translation(s, quad));
+        // A pixel program that reads barycentrics or one vertex's value on a host without
+        // barycentrics reads inputs of ours (`larp_shader::emit::barycentrics_gs`), which a
+        // geometry stage of ours writes from the vertex shader's outputs. Without it the
+        // pipeline links no stage that writes them, and the host refuses it.
+        let bary_gs = match ps_code {
+            Some(ps) if !larp_shader::emit::host_barycentrics() && larp_shader::emit::needs_barycentrics_gs(&ps.host.dxil) => {
+                let vs = &stages[0].0.translated()?.host.dxil;
+                let triangles = g.topology == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE || g.topology.0 == QUADS;
+                if !triangles {
+                    return refuse("barycentrics stage: the pixel program reads barycentrics of points, lines or rectangles", shaders);
+                }
+                if stages[0].0.hash.ends_with("-records") && !records_barycentrics() {
+                    return refuse("barycentrics stage: left out where mesh records are drawn (LARP_RECORDS_BARYCENTRICS=0)", shaders);
+                }
+                match larp_shader::emit::barycentrics_gs(vs, &ps.host.dxil) {
+                    Ok(gs) => Some(gs),
+                    Err(e) => {
+                        tracing::warn!(error = %e, ?shaders, "barycentrics stage: not made, the pipeline's draws are dropped");
+                        return None;
+                    }
+                }
+            }
+            _ => None,
+        };
         if g.topology.0 == RECTANGLES {
-            let ps = stages.get(1).and_then(|&(s, _, quad)| translation(s, quad));
             let vs = &stages[0].0.translated()?.host.dxil;
-            match larp_shader::emit::rect_list_gs(vs, ps.map(|t| &t.host.dxil[..])) {
+            match larp_shader::emit::rect_list_gs(vs, ps_code.map(|t| &t.host.dxil[..])) {
                 Ok(gs) => rect_gs = Some(gs),
                 Err(e) => tracing::warn!(error = %e, ?shaders, "rectangle geometry stage: not made, the draws fall back"),
             }
@@ -892,7 +1097,7 @@ impl HostPipeline {
             pRootSignature: unsafe { std::mem::transmute_copy(&root) },
             VS: code(0),
             PS: code(1),
-            GS: rect_gs.as_ref().map_or(D3D12_SHADER_BYTECODE::default(), |gs| {
+            GS: rect_gs.as_ref().or(bary_gs.as_ref()).map_or(D3D12_SHADER_BYTECODE::default(), |gs| {
                 D3D12_SHADER_BYTECODE {
                     pShaderBytecode: gs.as_ptr().cast(),
                     BytecodeLength: gs.len(),
@@ -921,14 +1126,20 @@ impl HostPipeline {
         };
         // A pipeline with the geometry stage has a name of its own on
         // disk; the others keep theirs.
-        let name = |gs: Option<&Vec<u8>>| match gs {
-            Some(gs) => super::blobs::name(
+        let name = |gs: Option<&Vec<u8>>| match (gs, &bary_gs) {
+            (Some(gs), _) => super::blobs::name(
                 "graphics rectangles",
                 &root_blob,
                 &[&code_bytes(&code(0)), &code_bytes(&code(1)), &gs[..]],
                 &state,
             ),
-            None => super::blobs::name(
+            (None, Some(gs)) => super::blobs::name(
+                "graphics barycentrics",
+                &root_blob,
+                &[&code_bytes(&code(0)), &code_bytes(&code(1)), &gs[..]],
+                &state,
+            ),
+            (None, None) => super::blobs::name(
                 "graphics",
                 &root_blob,
                 &[&code_bytes(&code(0)), &code_bytes(&code(1))],
@@ -999,6 +1210,7 @@ impl HostPipeline {
             sample_mask: g.sample_mask,
             quad_stage: quad_stage.is_some(),
             card_name: std::sync::OnceLock::new(),
+            records: None,
             state: {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
                 let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {
