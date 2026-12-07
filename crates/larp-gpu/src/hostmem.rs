@@ -377,21 +377,66 @@ static START: OnceLock<Instant> = OnceLock::new();
 static WRITTEN: AtomicU64 = AtomicU64::new(0);
 static OVER: AtomicBool = AtomicBool::new(false);
 
-/// Once a second (the frame line's): writes the account's line every
-/// [`EVERY`], and at once when the card's use first passes its budget.
+/// How often the card's line ([`card_line`]) is written, in every build.
+const CARD_EVERY: Duration = Duration::from_secs(10);
+
+/// When the card's line was last written, as [`WRITTEN`].
+static CARD_WRITTEN: AtomicU64 = AtomicU64::new(0);
+
+/// Once a second (the frame line's): writes the card's line every
+/// [`CARD_EVERY`] and the account's line (debug) every [`EVERY`], both at
+/// once when the card's use first passes its budget.
 pub(crate) fn second() {
-    if !tracing::enabled!(tracing::Level::DEBUG) { return; }
     let start = *START.get_or_init(Instant::now);
     let now = start.elapsed().as_millis() as u64;
     let groups = crate::host::host().and_then(|h| h.video_memory_groups());
     let over = groups.is_some_and(|[own, _]| own[1] > own[0]);
     let was_over = OVER.swap(over, Ordering::Relaxed);
     let passed = over && !was_over;
+    crate::poolheap::let_go_stale();
+    if passed || now >= CARD_WRITTEN.load(Ordering::Relaxed) + CARD_EVERY.as_millis() as u64 {
+        CARD_WRITTEN.store(now, Ordering::Relaxed);
+        card_line(groups, passed);
+    }
+    if !tracing::enabled!(tracing::Level::DEBUG) {
+        return;
+    }
     if !passed && now < WRITTEN.load(Ordering::Relaxed) + EVERY.as_millis() as u64 {
         return;
     }
     WRITTEN.store(now, Ordering::Relaxed);
     line(groups, passed);
+}
+
+/// The card's memory in one line at info, in every build: the system's
+/// count of the card's own memory (in use, budget) and of the PC's memory
+/// shared with the card (in use: what the system moved off a full card),
+/// the layer's account on the card and its five largest pools there. A use
+/// that climbs at the title's frame reset and does not come back down is
+/// memory the former pool's host copies still hold.
+fn card_line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
+    let Some([own, shared]) = groups else {
+        return;
+    };
+    let mb = |b: u64| b >> 20;
+    let a = now();
+    let pools = a
+        .largest(Place::Card)
+        .iter()
+        .take(5)
+        .map(|&(p, b)| format!("{} {}", p.name(), mb(b)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    tracing::info!(
+        "card memory{}: the card's own {} MB in use of a budget of {} MB; the PC's shared with the card {} MB in use; \
+         the layer's account on the card {} MB, largest: {pools}{}",
+        if passed { ", as its use passes the budget" } else { "" },
+        mb(own[1]),
+        mb(own[0]),
+        mb(shared[1]),
+        mb(a.total(Place::Card)),
+        crate::poolheap::earlier_alive().map_or(String::new(), |s| format!("; {s}")),
+    );
 }
 
 /// The account's line. The kept mip textures' bytes in it are read under

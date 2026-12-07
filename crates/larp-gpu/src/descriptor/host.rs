@@ -1243,6 +1243,43 @@ impl HostHeap {
         true
     }
 
+    /// Makes null each title slot that holds one of `stale` (host resources
+    /// by their interface pointer, whose title objects are released) for
+    /// what it shows, as [`HostHeap::unmake_shown`] does one: under the
+    /// lock every making holds, so a slot the title writes again meanwhile
+    /// keeps its new view. The slot lets its resource go (retired: a
+    /// running submission may still read it). The slots made null.
+    pub(crate) fn unmake_showing(&self, stale: &std::collections::HashSet<usize>) -> u64 {
+        use windows::core::Interface;
+        let shows = |index: usize| {
+            self.kept.get(index).is_some_and(|k| {
+                k.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                    .is_some_and(|kept| stale.contains(&(kept.as_raw() as usize)))
+            })
+        };
+        let mut made_null = 0;
+        for index in 0..(self.count as usize).min(self.kept.len()) {
+            if !shows(index) {
+                continue;
+            }
+            let _stripe = self.made_locks[index & (MADE_STRIPES - 1)].0.lock().unwrap_or_else(|e| e.into_inner());
+            if !shows(index) {
+                continue;
+            }
+            if self.made.get(index).is_some_and(|m| m.load(std::sync::atomic::Ordering::Relaxed) != 0) {
+                self.unmake(index as u32);
+            } else {
+                null_view(self.cpu(index as u32));
+                self.null_kind[index].store(NULL_KIND_DEFAULT_SRV, std::sync::atomic::Ordering::Relaxed);
+                self.keep(index as u32, None);
+            }
+            made_null += 1;
+        }
+        made_null
+    }
+
     /// Whether title slot `index` holds a host resource for what it shows.
     pub(crate) fn keeps(&self, index: u32) -> bool {
         self.kept.get(index as usize).is_some_and(|k| k.lock().unwrap_or_else(|e| e.into_inner()).is_some())

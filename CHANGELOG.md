@@ -6,6 +6,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Added
+- The card's memory in the log of every build, every 10 seconds and when its use first passes the
+  budget: the system's count of the card's own memory and of the PC's memory shared with it, the
+  layer's account on the card with its five largest pools, and what of the alias pool's earlier
+  placements is still alive (`card memory:` lines, `crates/larp-gpu/src/hostmem.rs`).
 - **Graphics cards without mesh shaders** (D3D12 mesh shader tier 0: AMD Radeon RX 5000 / RDNA 1 such
   as the RX 5700 XT, NVIDIA before Turing). Every mesh dispatch was dropped there (no host pipeline).
   The game's mesh programs now run as **mesh records**: each is translated a second way, as a compute
@@ -44,7 +48,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `all` held the menu for over 20 minutes on a first start; `none` reached the world in about 6, but
   each one-time pass of the loading screen waits for its own pipeline on the game's thread, and with
   about 80,000 pipelines to make after a translator change a run was still loading (window not
-  responding) after 15 minutes. `play-rx5700xt.cmd` uses `drawn` with six background workers.
+  responding) after 15 minutes. `play-rx5700xt.cmd` uses `drawn` with two background workers (six
+  took the four cores the game needs: a light scene ran at 19 frames a second with six and at the
+  30 cap with two).
 - `LARP_QUAD_VARIANTS=0` (test switch): draws with a quad sample mask are drawn whole, without the
   quad mask variant of their pipeline (whose pixels killed at the start go on as helpers of their
   quad), and no variant is made at the start.
@@ -63,6 +69,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   those of mesh programs run as records.
 
 ### Fixed
+- **Card memory lost at every change of a setting that rebuilds the frame** (the upscaler, its mode,
+  TAA, motion blur, shadow and mirror quality... in the layer's menu, F10). The title then gives its
+  alias pool back and makes every target in a new one; the host copies of the earlier pool stayed
+  held by view slots the title did not write again (a title slot holds the resource it shows), and
+  with them that pool's heap: some 620 MB. On an 8 GB RX 5700 XT that put the card's use 500 MB past
+  its budget. Once the title has released every object of an earlier placement, the slots still
+  showing its copies are now made null (a shader that reads one reads nothing), and the copies and
+  the heap go (`crates/larp-gpu/src/poolheap.rs`, `let_go_stale`; measured: one pool's heap held
+  after 11 such changes). `LARP_POOL_LET_GO_STALE=0` keeps them as before. The frame rate still
+  falls after the first such change (11 to 5 frames a second in one street on an RX 5700 XT): the
+  title runs some 15 passes more from then on (its temporal resolve, clouds, water, weathering,
+  final gather); not solved yet.
 - **Black world on a Series S run without DLSS or FSR** (`--console series-s`, no NGX and no
   `LARP_FSR_PATH`, or `LARP_UPSCALER=off`). A Series S picks FidelityFX (mode 7), and with nothing on
   the host to answer it the console's own FidelityFX library ran: its FSR 4 passes do not translate

@@ -309,6 +309,30 @@ pub(crate) fn unmake_shown(handle: u64, texture: &windows::Win32::Graphics::Dire
     }
 }
 
+/// Makes null every title slot of the shader-visible host heaps that shows
+/// one of `stale`, host resources by their interface pointer that the
+/// title released the objects of (`crate::poolheap::let_go_stale`): the
+/// slots let them go (`host::HostHeap::unmake_showing`). The slots made
+/// null.
+pub(crate) fn unmake_showing(stale: &std::collections::HashSet<usize>) -> u64 {
+    // SAFETY: null, or a list published for the run.
+    let Some(heaps) = (unsafe { SHADER_HEAPS_READ.load(std::sync::atomic::Ordering::Acquire).as_ref() }) else {
+        return 0;
+    };
+    heaps
+        .iter()
+        .map(|&(_, _, at)| {
+            // SAFETY: a heap is in the list until it is dropped
+            // ([`shader_slot`]).
+            let heap = unsafe { &*(at as *const Heap) };
+            match heap.host.get() {
+                Some(Some(host)) => host.unmake_showing(stale),
+                _ => 0,
+            }
+        })
+        .sum()
+}
+
 /// Gives back dynamic slots of the host heap behind the title heap at
 /// `heap`, if that heap still exists.
 pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {

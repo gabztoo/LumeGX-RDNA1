@@ -45,6 +45,23 @@
 //! reservation the title freed is dropped here and its heap goes with the
 //! last resource in it.
 //!
+//! **The title's frame reset** (a change of the upscaler, its mode, the
+//! TAA or motion blur in the layer's menu) places the pool again: the title
+//! releases every object of it and makes them anew in the next
+//! reservation. The host copies of the earlier placement then stay only
+//! where something of the layer's still holds them, and with them that
+//! placement's heap: 600 MB on a Series S drive. One holder outlives the
+//! rest. A title slot of the shader-visible view heap holds the host
+//! resource it shows until the title writes the slot again
+//! (`crate::descriptor::host` `HostHeap`'s `kept`: a stale slot a shader
+//! still reads must not be a freed resource), and the title does not write
+//! again every slot it gave views of the first placement's textures. On an
+//! 8 GB card (RX 5700 XT) that heap put the card's use 500 MB past its
+//! budget, for the rest of the run. So once the title
+//! has released every object of the earlier placements, the slots that
+//! still show those copies are made null ([`let_go_stale`]): a shader that
+//! reads one reads nothing, where the console reads stale memory.
+//!
 //! Sharing is for a card that has no room for a host copy each
 //! (`crate::cardmem::share_pool`); with room, nothing here is used.
 //!
@@ -57,8 +74,11 @@
 //! was stored first) leaves nothing behind.
 
 use std::collections::{BTreeMap, HashMap};
+use std::ffi::c_void;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
+
+use windows::core::Interface;
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_FEATURE_D3D12_OPTIONS, D3D12_FEATURE_DATA_D3D12_OPTIONS, D3D12_HEAP_DESC, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
@@ -105,6 +125,10 @@ struct Layout {
 struct State {
     /// By address.
     members: BTreeMap<usize, Member>,
+    /// Every member by object, also one a later member at its address took
+    /// the place of in `members`: the placement it was made in
+    /// (`crate::regions::pool_placements`), until it ends.
+    objects: HashMap<usize, u64>,
     layouts: Vec<Layout>,
     /// Reservations (with their placement) no heap could be made for: not
     /// tried again.
@@ -146,16 +170,26 @@ pub(crate) fn member(object: usize, address: usize, end: usize, desc: D3D12_RESO
     if crate::regions::pool_range_of(address).is_none() {
         return;
     }
-    state().get_or_insert_with(State::default).members.insert(address, Member { object, end, desc, casts });
+    let mut g = state();
+    let s = g.get_or_insert_with(State::default);
+    s.objects.insert(object, crate::regions::pool_placements());
+    s.members.insert(address, Member { object, end, desc, casts });
 }
 
 /// `object` at `address` ended.
 pub(crate) fn gone(object: usize, address: usize) {
     let mut g = state();
     let Some(s) = g.as_mut() else { return };
+    s.objects.remove(&object);
     if s.members.get(&address).is_some_and(|m| m.object == object) {
         s.members.remove(&address);
     }
+}
+
+/// The title's objects of the pool's placements before `placement` that
+/// are still alive.
+fn earlier_objects(placement: u64) -> usize {
+    state().as_ref().map_or(0, |s| s.objects.values().filter(|&&p| p < placement).count())
 }
 
 /// Where the host copy of the texture at `address`, of host description
@@ -184,15 +218,42 @@ pub(crate) fn refused() {
     COUNT[REFUSED].fetch_add(1, Relaxed);
 }
 
-/// `resource`, placed in `heap`, holds it until the host destroys it.
+/// What a resource placed in a heap of the pool's is the host copy of
+/// ([`hold`]): a title texture (`crate::resource`) or title memory of a
+/// buffer (`crate::shadow`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Kind {
+    Texture,
+    Buffer,
+}
+
+/// The resources placed in the pool's heaps, alive now, by their
+/// [`Holder`]: the placement of the heap (`crate::regions::pool_placements`),
+/// their [`Kind`], and the resource (its interface pointer, which names it
+/// while it lives: the holder ends with it).
+static PLACED_ALIVE: Mutex<BTreeMap<usize, (u64, Kind, usize)>> = Mutex::new(BTreeMap::new());
+
+fn placed_alive() -> std::sync::MutexGuard<'static, BTreeMap<usize, (u64, Kind, usize)>> {
+    PLACED_ALIVE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// `resource`, a host copy of `kind` placed in `heap`, holds it until the
+/// host destroys it, and is in [`PLACED_ALIVE`] till then.
 /// `false` where it cannot be made to (said once): the caller lets the
 /// resource go and makes the copy on its own.
-pub(crate) fn hold(resource: &ID3D12Resource, heap: &ID3D12Heap) -> bool {
+pub(crate) fn hold(resource: &ID3D12Resource, heap: &ID3D12Heap, kind: Kind) -> bool {
     // {8E0B2F64-6C1D-4E57-9A33-51D0C7A4E2B9}
     const KEY: windows::core::GUID = windows::core::GUID::from_u128(0x8e0b2f64_6c1d_4e57_9a33_51d0c7a4e2b9);
+    let holder = Box::into_raw(Box::new(Holder { methods: &HOLDER_METHODS, refs: AtomicU32::new(1), _heap: heap.clone() }));
+    placed_alive().insert(holder as usize, (crate::regions::pool_placements(), kind, resource.as_raw() as usize));
+    // SAFETY: a COM object of ours, its first field its method table; the
+    // `IUnknown` made here owns the reference it was made with, and lets
+    // it go at the end of this call (the holder with it, on a refusal).
+    let holder = unsafe { windows::core::IUnknown::from_raw(holder.cast()) };
     // SAFETY: a plain call on a live object; the host takes a reference of
-    // its own to the heap and releases it when it destroys the resource.
-    match unsafe { resource.SetPrivateDataInterface(&KEY, heap) } {
+    // its own to the holder, and so to the heap, and releases it when it
+    // destroys the resource.
+    match unsafe { resource.SetPrivateDataInterface(&KEY, &holder) } {
         Ok(()) => true,
         Err(e) => {
             static SAID: std::sync::Once = std::sync::Once::new();
@@ -200,6 +261,122 @@ pub(crate) fn hold(resource: &ID3D12Resource, heap: &ID3D12Heap) -> bool {
             false
         }
     }
+}
+
+/// A placed resource's hold of its heap ([`hold`]): private data of the
+/// resource, a minimal COM object (its first field the table of
+/// `IUnknown`'s three methods) whose last release, as the host destroys
+/// the resource, lets the heap go and takes the resource out of
+/// [`PLACED_ALIVE`].
+#[repr(C)]
+struct Holder {
+    methods: &'static HolderMethods,
+    refs: AtomicU32,
+    _heap: ID3D12Heap,
+}
+
+#[repr(C)]
+struct HolderMethods {
+    query: unsafe extern "system" fn(*mut c_void, *const windows::core::GUID, *mut *mut c_void) -> windows::core::HRESULT,
+    add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
+    release: unsafe extern "system" fn(*mut c_void) -> u32,
+}
+
+static HOLDER_METHODS: HolderMethods =
+    HolderMethods { query: Holder::query, add_ref: Holder::add_ref, release: Holder::release };
+
+impl Holder {
+    unsafe extern "system" fn query(
+        this: *mut c_void,
+        iid: *const windows::core::GUID,
+        out: *mut *mut c_void,
+    ) -> windows::core::HRESULT {
+        if out.is_null() {
+            return windows::Win32::Foundation::E_POINTER;
+        }
+        // SAFETY: the caller's pointers; `this` is a live `Holder`.
+        unsafe {
+            if !iid.is_null() && *iid == windows::core::IUnknown::IID {
+                Holder::add_ref(this);
+                *out = this;
+                return windows::Win32::Foundation::S_OK;
+            }
+            *out = std::ptr::null_mut();
+        }
+        windows::Win32::Foundation::E_NOINTERFACE
+    }
+
+    unsafe extern "system" fn add_ref(this: *mut c_void) -> u32 {
+        // SAFETY: a live `Holder`.
+        unsafe { &*this.cast::<Holder>() }.refs.fetch_add(1, Relaxed) + 1
+    }
+
+    unsafe extern "system" fn release(this: *mut c_void) -> u32 {
+        // SAFETY: a live `Holder`.
+        let left = unsafe { &*this.cast::<Holder>() }.refs.fetch_sub(1, std::sync::atomic::Ordering::AcqRel) - 1;
+        if left == 0 {
+            placed_alive().remove(&(this as usize));
+            // SAFETY: the last reference: made by `Box::into_raw` in `hold`.
+            drop(unsafe { Box::from_raw(this.cast::<Holder>()) });
+        }
+        left
+    }
+}
+
+/// The placement whose earlier placements' textures [`let_go_stale`] last
+/// let the view slots go of.
+static LET_GO: AtomicU64 = AtomicU64::new(0);
+
+/// Once a second (`crate::hostmem::second`): once the title has released
+/// every object of the pool's earlier placements, the title slots of the
+/// shader-visible view heaps that still show the host copies of their
+/// textures are made null, which lets the copies go and, with the last of
+/// them, the earlier placements' heaps (module notes, "The title's frame
+/// reset"). Once per placement. `LARP_POOL_LET_GO_STALE=0`: the slots keep
+/// them, as before.
+pub(crate) fn let_go_stale() {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var("LARP_POOL_LET_GO_STALE").map_or(true, |v| v != "0"));
+    let placement = crate::regions::pool_placements();
+    if !*ON || placement <= 1 || LET_GO.load(Relaxed) >= placement || earlier_objects(placement) > 0 {
+        return;
+    }
+    LET_GO.store(placement, Relaxed);
+    let stale: std::collections::HashSet<usize> = placed_alive()
+        .values()
+        .filter(|&&(p, kind, _)| p < placement && kind == Kind::Texture)
+        .map(|&(_, _, resource)| resource)
+        .collect();
+    if stale.is_empty() {
+        return;
+    }
+    let slots = crate::descriptor::unmake_showing(&stale);
+    tracing::info!(
+        placement,
+        textures = stale.len(),
+        slots,
+        "alias pool: the title released its earlier placement's objects; the view slots still showing their host \
+         copies made null, which lets those copies and their heap go (LARP_POOL_LET_GO_STALE)"
+    );
+}
+
+/// For the card's line (`crate::hostmem`): what of the pool's earlier
+/// placements is still alive, if anything: the title's objects, and the
+/// host copies still placed in those placements' heaps, which hold them.
+pub(crate) fn earlier_alive() -> Option<String> {
+    let placement = crate::regions::pool_placements();
+    let objects = earlier_objects(placement);
+    let [textures, buffers] = {
+        let alive = placed_alive();
+        let of = |k: Kind| alive.values().filter(|&&(p, kind, _)| p < placement && kind == k).count();
+        [of(Kind::Texture), of(Kind::Buffer)]
+    };
+    (objects + textures + buffers > 0).then(|| {
+        format!(
+            "the alias pool's earlier placements: {objects} title objects alive, host copies still placed in their \
+             heaps {textures} of textures and {buffers} of buffers"
+        )
+    })
 }
 
 /// The description of a host buffer of `size` bytes, as

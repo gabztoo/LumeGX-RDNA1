@@ -2291,7 +2291,7 @@ fn host_texture(
                 )
             };
             match (made, texture.take()) {
-                (Ok(()), Some(t)) if crate::poolheap::hold(&t, pool_heap) => {
+                (Ok(()), Some(t)) if crate::poolheap::hold(&t, pool_heap, crate::poolheap::Kind::Texture) => {
                     pooled.set(true);
                     return Ok(Some(t));
                 }
