@@ -134,12 +134,14 @@ shortcut to undo).
   `LARP_RT_INTERIOR_BITS` (8). A shader view of the stencil plane (title view format 22 or 47) is made on the
   depth-stencil texture itself (`descriptor/host.rs:3293-3330`; the R8 twin is for unordered views only), so
   `draw.rs` `readable` hands that texture and view format to `ambient::stencil_read`. Behind the first dispatch in a
-  frame that read the largest such texture's stencil (the title has the plane readable there), a pass of ours counts,
-  per 2 x 2 texels, those with the bit (a byte a cell, 4 MiB buffer); the scaling behind `CS_RayMiss` reads the cell
-  under each pixel at the stencil-to-reflections size ratio (`644f1c2`'s lesson) and blends the scale from full inside
-  to none outside. No mask yet, or `0`: scaled everywhere, as before. Risk: medium, as it is not yet seen in a run: the
-  bit's meaning is Old Wolf's reading, and the look must be checked indoors (eyes, floors) and outdoors (car paint,
-  windows, wet roads).
+  frame that read the stencil of such a texture of the reflections' shape (the title has the plane readable there), a
+  pass of ours counts, per 2 x 2 texels, those with the bit (a byte a cell, 4 MiB buffer); the scaling behind
+  `CS_RayMiss` reads the cell under each pixel at the stencil-to-reflections size ratio (`644f1c2`'s lesson) and
+  blends the scale from full inside to none outside. No mask yet, or `0`: scaled everywhere, as before. The first
+  game test (play25) chose the stencil by size alone and took a 1024 x 1024 one read in the menus, not the scene's
+  (1120 x 624, reflections 560 x 312); the choice is now by the reflections' shape. Risk: medium until a run shows the
+  scene's stencil taken: the bit's meaning is Old Wolf's reading, and the look must be checked indoors (eyes,
+  floors) and outdoors (car paint, windows, wet roads).
 - Rough specular: first confirm in a run that the floors come from it (a sweep on that image, as
   `LARP_RT_MISS_SWEEP`); then scale the R9G9B9E5 image behind `CS_ScreenProbes_TemporalResolve` on interior pixels.
   Medium risk; needs the mask.
