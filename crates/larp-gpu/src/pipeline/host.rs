@@ -580,6 +580,13 @@ pub(crate) struct MeshRecords {
     /// False with `LARP_SKINNED_RECORDS=compute` for a skinned mesh program: the compute pass
     /// runs, the draw of its records does not (`super::make::skinned_draw_skipped`).
     pub(crate) draw: bool,
+    /// The compute pass also writes an index list (`larp_shader::emit::SLOT_MESH_INDICES`,
+    /// `crate::meshrecords::indices`): bound for it, whatever the draw.
+    pub(crate) writes_indices: bool,
+    /// The draw reads that list: an indexed draw of `corners` indices a group, one instance
+    /// (`larp_shader::emit::mesh_records_vs_indexed`); else `corners` vertices an instance, one
+    /// instance a group.
+    pub(crate) indexed: bool,
 }
 
 /// A pixel program given as a DXIL container (`LARP_SKINNED_RECORDS=ps`), as a translated
@@ -692,7 +699,40 @@ impl HostPipeline {
             Some(ps) => Some(if quad { ps.quad_translated() } else { ps.translated() }?),
             None => None,
         };
-        let vs = match larp_shader::emit::mesh_records_vs(&layout, ps_code.map(|t| &t.host.dxil[..])) {
+        let writes_indices = cs
+            .stages
+            .iter()
+            .any(|s| s.root_uavs.iter().any(|&(slot, _)| slot == larp_shader::emit::SLOT_MESH_INDICES));
+        let ps_dxil = ps_code.map(|t| &t.host.dxil[..]);
+        let indexed_vs = if writes_indices && crate::meshrecords::indexed_on() {
+            match larp_shader::emit::mesh_records_vs_indexed(&layout, ps_dxil) {
+                Ok(vs) => Some(vs),
+                Err(e) => {
+                    tracing::debug!(error = %e, ?shaders, "mesh records: drawn plain, not indexed");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let indexed = indexed_vs.is_some();
+        {
+            // How many record pipelines are drawn indexed, and how many write no list or are
+            // drawn plain: said at the first, then at every power of two.
+            static MADE: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+            use std::sync::atomic::Ordering::Relaxed;
+            MADE[usize::from(writes_indices) + usize::from(indexed)].fetch_add(1, Relaxed);
+            let all: u64 = MADE.iter().map(|m| m.load(Relaxed)).sum();
+            if all.is_power_of_two() {
+                tracing::info!(
+                    indexed = MADE[2].load(Relaxed),
+                    list_but_plain = MADE[1].load(Relaxed),
+                    no_list = MADE[0].load(Relaxed),
+                    "mesh records: pipelines drawn indexed (LARP_MESH_RECORDS_INDEXED), with a list drawn plain, with none"
+                );
+            }
+        }
+        let vs = match indexed_vs.map_or_else(|| larp_shader::emit::mesh_records_vs(&layout, ps_dxil), Ok) {
             Ok(vs) => vs,
             Err(e) => {
                 tracing::warn!(error = %e, ?shaders, "mesh records: no vertex shader, the pipeline's draws are dropped");
@@ -702,7 +742,7 @@ impl HostPipeline {
         let vs = Arc::new(Shader {
             stage: "vertex",
             // (not a program's hash: nothing is found by it)
-            hash: format!("{}-records", ms.hash),
+            hash: if indexed { format!("{}-records-indexed", ms.hash) } else { format!("{}-records", ms.hash) },
             container: Vec::new(),
             translated: std::sync::OnceLock::from(Some(Translated {
                 host: vs,
@@ -725,6 +765,8 @@ impl HostPipeline {
             record_bytes: layout.record_bytes(),
             corners: layout.corners(),
             draw: !super::make::skinned_draw_skipped(shaders),
+            writes_indices,
+            indexed,
         }));
         tracing::debug!(?shaders, record_bytes = layout.record_bytes(), "mesh records: pipeline made");
         Some(draw)
@@ -861,6 +903,7 @@ impl HostPipeline {
                     let tabled = if uav {
                         !(slot == larp_shader::emit::SLOT_FAULTS
                             || slot == larp_shader::emit::SLOT_MESH_RECORDS
+                            || slot == larp_shader::emit::SLOT_MESH_INDICES
                             || slot == larp_shader::emit::sites::SLOT_RT_COUNTS
                             || crate::rt::is_positions_slot(slot))
                     } else {

@@ -433,6 +433,9 @@ struct Lower<'a> {
     records: Option<Result<super::mesh_records::MeshRecordLayout, Why>>,
     /// With `records`: the first byte of the group's record (made in the entry block).
     record_base: Option<V>,
+    /// With `records` that write an index list ([`Lower::writes_indices`]): the group's first
+    /// byte in the list and its first vertex's number in the dispatch (made in the entry block).
+    index_bases: Option<(V, V)>,
     /// A group barrier before every LDS access (a console wave run as two host waves), but where
     /// `lds_left` leaves it out.
     split_lds: bool,
@@ -3320,6 +3323,7 @@ impl<'a> Lower<'a> {
                 _ => None,
             },
             record_base: None,
+            index_bases: None,
             half_outputs: half_outputs(&x.native.io, &x.outputs),
             mask_data: match x.native.stage {
                 HwStage::Cs => MaskData::Console,
@@ -6711,6 +6715,73 @@ impl<'a> Lower<'a> {
         }
         let at = self.s.m.bin(block, Bin::Add, first, prim);
         self.record_store(block, at, &[packed]);
+        if self.writes_indices() {
+            self.index_store(block, prim, indices);
+        }
+    }
+
+    /// Mesh with records: whether the group also writes the index list of an indexed draw
+    /// (`mesh_records::SLOT_MESH_INDICES`): its layout has no per-primitive outputs, it draws
+    /// triangles, it declares the maxima its record has room for (none were lowered to its lane
+    /// count), and every primitive of them is written (culled first, at the program's start:
+    /// not so with `LARP_MESH_COUNTS=exact`, whose primitives past the count stay unwritten).
+    fn writes_indices(&self) -> bool {
+        let (Some(Ok(layout)), Some(mesh)) = (&self.records, self.s.mesh) else {
+            return false;
+        };
+        layout.indexable()
+            && mesh.topology == 2
+            && !mesh_counts_exact()
+            && self.mesh_counts.is_none()
+            && mesh.max_vertices == layout.max_vertices
+            && mesh.max_primitives == layout.max_primitives
+    }
+
+    /// Mesh with records and an index list ([`Lower::writes_indices`]): primitive `prim`'s
+    /// three indices as numbers of vertices of the dispatch (the group's first vertex's plus
+    /// each), all three the group's first vertex's where one names a vertex past the maxima.
+    fn index_store(&mut self, block: usize, prim: V, indices: [V; 3]) {
+        let Some(Ok(layout)) = &self.records else { unreachable!("indices without records") };
+        let (max_vertices, corners) = (layout.max_vertices, layout.corners());
+        let (bytes_base, vertex_base) = match self.index_bases {
+            Some(b) => b,
+            None => {
+                let Val::I32(group) = self.compute_id("groupId.i32", 94, 0) else { unreachable!() };
+                let entry = self.s.entry;
+                let group_bytes = self.s.m.i32(corners * 4);
+                let bytes = self.s.m.bin(entry, Bin::Mul, group, group_bytes);
+                let per_group = self.s.m.i32(max_vertices);
+                let first = self.s.m.bin(entry, Bin::Mul, group, per_group);
+                self.index_bases = Some((bytes, first));
+                (bytes, first)
+            }
+        };
+        let most = self.s.m.i32(max_vertices);
+        let mut ok = self.s.m.bool(true);
+        for &i in &indices {
+            let inside = self.s.m.cmp(block, pred::IULT, i, most);
+            ok = self.s.m.bin(block, Bin::And, ok, inside);
+        }
+        let mut words = [vertex_base; 3];
+        for (w, &i) in words.iter_mut().zip(&indices) {
+            let named = self.s.m.bin(block, Bin::Add, vertex_base, i);
+            *w = self.s.m.select(block, ok, named, vertex_base);
+        }
+        let handle = self.s.root_uav_handle(super::mesh_records::SLOT_MESH_INDICES);
+        let twelve = self.s.m.i32(12);
+        let offset = self.s.m.bin(block, Bin::Mul, prim, twelve);
+        let at = self.s.m.bin(block, Bin::Add, bytes_base, offset);
+        let undef = self.s.m.undef(self.s.t.i32);
+        let (mask, align) = (self.s.m.i8(0b111), self.s.m.i32(4));
+        let void = self.s.t.void;
+        self.s.op(
+            block,
+            "rawBufferStore.i32",
+            Attr::NoUnwind,
+            void,
+            140,
+            &[handle, at, undef, words[0], words[1], words[2], undef, mask, align],
+        );
     }
 
     /// Mesh with records: component `col` of output `id` (per-primitive with `primitive`) of

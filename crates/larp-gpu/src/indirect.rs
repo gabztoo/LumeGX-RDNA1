@@ -78,7 +78,7 @@ static const uint MOST_DRAW = 1u << 23;
 // Groups of one dispatch; more run empty.
 static const uint GROUPS = 1u << 20;
 static const uint SPLIT = 2;
-static const uint RECORD_WORDS = 7;
+static const uint RECORD_WORDS = 8;
 // Each group charges the budget once: the costs of its records go here,
 // one thread charges their sum, saturating as each record would in lane
 // order, and every thread then reads whether its own record fitted. A
@@ -225,6 +225,8 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         InterlockedAdd(budget[2], all_asked, was);
     }
     bool records_mode = (has_count & 16u) != 0;
+    // Bit 5: the records are drawn indexed, one instance of `corners` indices a group.
+    bool indexed = (has_count & 32u) != 0;
     uint record_parts = records_mode ? parts : 0u;
     if (!active) {
         // Records past the count still run (the CPU executes every part of
@@ -233,7 +235,8 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             for (uint k = 0; k < record_parts; k++) {
                 uint w = (id.x * record_parts + k) * RECORD_WORDS;
                 dst_args[w] = 0u; dst_args[w + 1u] = 0u; dst_args[w + 2u] = 0u;
-                dst_args[w + 3u] = corners; dst_args[w + 4u] = 0u; dst_args[w + 5u] = 0u; dst_args[w + 6u] = 0u;
+                dst_args[w + 3u] = indexed ? 0u : corners; dst_args[w + 4u] = 0u; dst_args[w + 5u] = 0u; dst_args[w + 6u] = 0u;
+                dst_args[w + 7u] = 0u;
             }
         }
         return;
@@ -276,7 +279,14 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
                 uint n = all > before ? min(all - before, per_part) : 0u;
                 uint w = (id.x * record_parts + k) * RECORD_WORDS;
                 dst_args[w] = n; dst_args[w + 1u] = 1u; dst_args[w + 2u] = 1u;
-                dst_args[w + 3u] = corners; dst_args[w + 4u] = n; dst_args[w + 5u] = 0u; dst_args[w + 6u] = 0u;
+                if (indexed) {
+                    // (index count, one instance, first index, base vertex, first instance)
+                    dst_args[w + 3u] = n * corners; dst_args[w + 4u] = n == 0u ? 0u : 1u; dst_args[w + 5u] = 0u; dst_args[w + 6u] = 0u;
+                } else {
+                    // (vertex count, instances, first vertex, first instance)
+                    dst_args[w + 3u] = corners; dst_args[w + 4u] = n; dst_args[w + 5u] = 0u; dst_args[w + 6u] = 0u;
+                }
+                dst_args[w + 7u] = 0u;
             }
             return;
         }
@@ -501,7 +511,7 @@ pub(crate) fn clamped(
 
 /// Bytes the clamp writes for one part of a mesh record run as records
 /// ([`mesh_records_args`]): a dispatch's three words, then a draw's four.
-pub(crate) const RECORD_PART_BYTES: u64 = 28;
+pub(crate) const RECORD_PART_BYTES: u64 = 32;
 
 /// The most groups of one mesh record run as records ([`mesh_records_args`]):
 /// `LARP_MESH_RECORDS_GROUPS` (1 to 65,535), else 4,096. A record's groups
@@ -543,6 +553,7 @@ pub(crate) fn mesh_records_args(
     records: u32,
     per_part: u32,
     corners: u32,
+    indexed: bool,
 ) -> Option<(ID3D12Resource, u64)> {
     let spec = (10, stride, records);
     validate_layout(spec, src.1, count.map(|(_, off)| off))?;
@@ -550,7 +561,8 @@ pub(crate) fn mesh_records_args(
     let parts = record_parts(per_part);
     let bytes = u64::from(records) * u64::from(parts) * RECORD_PART_BYTES;
     let (dst, at) = list.indirect_slot(bytes)?;
-    clamp_into_at(list, c, (&dst, at), budget, src, count, spec, RECORDS, [per_part, corners, parts]).then_some((dst, at))
+    let how = if indexed { RECORDS | RECORDS_INDEXED } else { RECORDS };
+    clamp_into_at(list, c, (&dst, at), budget, src, count, spec, how, [per_part, corners, parts]).then_some((dst, at))
 }
 
 /// Words of the clamp's constants (`b0`): the mesh records' three last
@@ -561,6 +573,8 @@ const CONSTANTS: usize = 9;
 const IN_PARTS: u32 = 4;
 /// Mesh records ([`mesh_records_args`]).
 const RECORDS: u32 = 16;
+/// With [`RECORDS`]: each part's draw is indexed, `corners` indices a group in one instance.
+const RECORDS_INDEXED: u32 = 32;
 /// The check of a record executed as made ([`record_check`]).
 #[cfg(feature = "diagnostics")]
 const CHECK: u32 = 8;

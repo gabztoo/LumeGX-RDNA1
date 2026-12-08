@@ -3250,6 +3250,14 @@ impl State {
                 }
             }
             for &(slot, param) in &stage.root_uavs {
+                if slot == larp_shader::emit::SLOT_MESH_INDICES {
+                    // Ours: the index list a mesh program run as records writes
+                    // (`crate::meshrecords::indices`).
+                    let Some(ix) = crate::meshrecords::indices() else { return false };
+                    // SAFETY: an open list; the buffer lives as long as the process.
+                    unsafe { self.sent.set(list, compute, param, Arg::Uav, ix.gpu) };
+                    continue;
+                }
                 if slot == larp_shader::emit::SLOT_MESH_RECORDS {
                     // Ours: the records a mesh program run as records writes and its draw
                     // reads (`crate::meshrecords`).
@@ -4881,9 +4889,19 @@ impl State {
         let Some(buffer) = crate::meshrecords::records() else {
             return false;
         };
-        let per_part = (buffer.bytes / u64::from(r.record_bytes.max(1))).min(u64::from(u32::MAX)) as u32;
+        let mut per_part = (buffer.bytes / u64::from(r.record_bytes.max(1))).min(u64::from(u32::MAX)) as u32;
+        // The index list, where the compute pass writes one: a part's groups fit it too.
+        let ix = if r.writes_indices {
+            let Some(ix) = crate::meshrecords::indices() else {
+                return false;
+            };
+            per_part = per_part.min((ix.bytes / (u64::from(r.corners.max(1)) * 4)).min(u64::from(u32::MAX)) as u32);
+            Some(ix)
+        } else {
+            None
+        };
         if per_part == 0 {
-            once!("mesh records: a group's record is larger than the buffer (LARP_MESH_RECORDS_MB), dispatch dropped");
+            once!("mesh records: a group's record or index list is larger than its buffer (LARP_MESH_RECORDS_MB, LARP_MESH_INDICES_MB), dispatch dropped");
             return false;
         }
         if x == 0 {
@@ -4900,40 +4918,72 @@ impl State {
         let l = &list.list;
         // SAFETY: an open list with both pipelines' roots set; the parameter and dword of the
         // group base are the compute pipeline's.
+        let indexed = r.indexed && r.draw;
+        // The index list's state: common between mesh dispatches, written as an unordered
+        // access view by each part's compute pass, read as the index buffer by its draw.
+        let mut ix_state = D3D12_RESOURCE_STATE_COMMON;
         unsafe {
             l.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(4));
             let mut first = 0;
             while first < x {
+                if base.is_none() && first > 0 {
+                    once!("mesh records: a dispatch in parts with no group base, its later parts dropped");
+                    break;
+                }
                 let n = (x - first).min(per_part);
                 let (at, wait) = self.records_place(list, buffer, u64::from(n) * u64::from(r.record_bytes));
-                if wait {
-                    // (after the last use of the place: a draw of the list's, or one before it)
-                    crate::meshrecords::barrier(l, buffer);
-                }
+                // (after the last use of the place: a draw of the list's, or one before it; the
+                // list's draw before has read the index list)
+                let to_write = ix.and_then(|ix| {
+                    let t = crate::meshrecords::transition(ix, ix_state, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                    ix_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+                    t
+                });
+                crate::meshrecords::barriers(l, &[wait.then(|| crate::meshrecords::uav(buffer)), to_write]);
                 self.records_at(list, p, r, buffer.gpu + at);
                 // (with the card's time summed: the records' compute pass apart from their draw)
                 crate::cardzones::mark(list, r.cs.pso.as_raw() as u64, || crate::cardzones::pipeline(&r.cs));
                 l.SetPipelineState(&r.cs.pso);
                 if let Some((param, dword)) = base {
                     l.SetComputeRoot32BitConstant(param, first, dword);
-                } else if first > 0 {
-                    once!("mesh records: a dispatch in parts with no group base, its later parts dropped");
-                    break;
                 }
                 l.Dispatch(n, 1, 1);
-                crate::meshrecords::barrier(l, buffer);
+                let to_read = ix.filter(|_| indexed).and_then(|ix| {
+                    let t = crate::meshrecords::transition(ix, ix_state, D3D12_RESOURCE_STATE_INDEX_BUFFER);
+                    ix_state = D3D12_RESOURCE_STATE_INDEX_BUFFER;
+                    t
+                });
+                crate::meshrecords::barriers(l, &[Some(crate::meshrecords::uav(buffer)), to_read]);
                 crate::cardzones::mark(list, p.pso.as_raw() as u64, || crate::cardzones::pipeline(p));
                 l.SetPipelineState(&p.pso);
                 if r.draw {
-                    l.DrawInstanced(r.corners, n, 0, 0);
+                    match ix.filter(|_| indexed) {
+                        Some(ix) => {
+                            let count = n * r.corners;
+                            l.IASetIndexBuffer(Some(&D3D12_INDEX_BUFFER_VIEW {
+                                BufferLocation: ix.gpu,
+                                SizeInBytes: count * 4,
+                                Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT,
+                            }));
+                            l.DrawIndexedInstanced(count, 1, 0, 0, 0);
+                        }
+                        None => l.DrawInstanced(r.corners, n, 0, 0),
+                    }
                 }
                 first += n;
+            }
+            if let Some(ix) = ix {
+                crate::meshrecords::barriers(l, &[crate::meshrecords::transition(ix, ix_state, D3D12_RESOURCE_STATE_COMMON)]);
             }
             if let Some((param, dword)) = base
                 && x > per_part
             {
                 l.SetComputeRoot32BitConstant(param, 0, dword);
             }
+        }
+        if indexed {
+            // (the title's index buffer is set again at its next indexed draw)
+            self.input_index = None;
         }
         self.mesh_records_done(list, p, r, base);
         true
@@ -5043,11 +5093,22 @@ impl State {
         let Some(buffer) = crate::meshrecords::records() else {
             return false;
         };
-        let per_part = (buffer.bytes / u64::from(r.record_bytes.max(1))).min(65_535) as u32;
+        let mut per_part = (buffer.bytes / u64::from(r.record_bytes.max(1))).min(65_535) as u32;
+        // The index list, where the compute pass writes one: a part's groups fit it too.
+        let ix = if r.writes_indices {
+            let Some(ix) = crate::meshrecords::indices() else {
+                return false;
+            };
+            per_part = per_part.min((ix.bytes / (u64::from(r.corners.max(1)) * 4)).min(65_535) as u32);
+            Some(ix)
+        } else {
+            None
+        };
         if per_part == 0 {
-            once!("mesh records: a group's record is larger than the buffer (LARP_MESH_RECORDS_MB), dispatch dropped");
+            once!("mesh records: a group's record or index list is larger than its buffer (LARP_MESH_RECORDS_MB, LARP_MESH_INDICES_MB), dispatch dropped");
             return false;
         }
+        let indexed = r.indexed && r.draw;
         let base = group_base(&r.cs);
         // Without a group base the program runs a part's groups as the first ones.
         let parts = if base.is_some() { crate::indirect::record_parts(per_part) } else { 1 };
@@ -5058,7 +5119,8 @@ impl State {
         if base.is_none() && per_part < 65_535 {
             once!("mesh records: an indirect mesh dispatch with no group base, its groups past one part dropped");
         }
-        let Some((args, at)) = crate::indirect::mesh_records_args(list, src, count, stride, max, per_part, r.corners)
+        let Some((args, at)) =
+            crate::indirect::mesh_records_args(list, src, count, stride, max, per_part, r.corners, indexed)
         else {
             once!("mesh records: indirect mesh dispatches dropped (no clamp or a layout it does not take)");
             return false;
@@ -5066,7 +5128,8 @@ impl State {
         let written = crate::indirect::record_parts(per_part);
         let (Some(dispatch), Some(draw)) = (
             host_signature(2, crate::indirect::RECORD_PART_BYTES as u32),
-            host_signature(0, crate::indirect::RECORD_PART_BYTES as u32),
+            // (an indexed draw's five words, else a draw's four, after the dispatch's three)
+            host_signature(if indexed { 1 } else { 0 }, crate::indirect::RECORD_PART_BYTES as u32),
         ) else {
             return false;
         };
@@ -5086,14 +5149,28 @@ impl State {
         unsafe {
             l.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(4));
             // A part runs at most this many groups: its records' place.
-            let part_bytes = u64::from(per_part.min(crate::indirect::most_record_groups())) * u64::from(r.record_bytes);
+            let part_groups = per_part.min(crate::indirect::most_record_groups());
+            let part_bytes = u64::from(part_groups) * u64::from(r.record_bytes);
+            if let Some(ix) = ix.filter(|_| indexed) {
+                // (every part's list starts at the buffer's start; the clamp's index counts
+                // stay within it)
+                l.IASetIndexBuffer(Some(&D3D12_INDEX_BUFFER_VIEW {
+                    BufferLocation: ix.gpu,
+                    SizeInBytes: part_groups * r.corners * 4,
+                    Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT,
+                }));
+            }
+            let mut ix_state = D3D12_RESOURCE_STATE_COMMON;
             for record in 0..max {
                 for k in 0..parts {
                     let off = at + u64::from(record * written + k) * crate::indirect::RECORD_PART_BYTES;
                     let (place, wait) = self.records_place(list, buffer, part_bytes);
-                    if wait {
-                        crate::meshrecords::barrier(l, buffer);
-                    }
+                    let to_write = ix.and_then(|ix| {
+                        let t = crate::meshrecords::transition(ix, ix_state, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                        ix_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+                        t
+                    });
+                    crate::meshrecords::barriers(l, &[wait.then(|| crate::meshrecords::uav(buffer)), to_write]);
                     self.records_at(list, p, r, buffer.gpu + place);
                     crate::cardzones::mark(list, r.cs.pso.as_raw() as u64, || crate::cardzones::pipeline(&r.cs));
                     l.SetPipelineState(&r.cs.pso);
@@ -5101,7 +5178,12 @@ impl State {
                         l.SetComputeRoot32BitConstant(param, k * per_part, dword);
                     }
                     l.ExecuteIndirect(&dispatch, 1, &args, off, None, 0);
-                    crate::meshrecords::barrier(l, buffer);
+                    let to_read = ix.filter(|_| indexed).and_then(|ix| {
+                        let t = crate::meshrecords::transition(ix, ix_state, D3D12_RESOURCE_STATE_INDEX_BUFFER);
+                        ix_state = D3D12_RESOURCE_STATE_INDEX_BUFFER;
+                        t
+                    });
+                    crate::meshrecords::barriers(l, &[Some(crate::meshrecords::uav(buffer)), to_read]);
                     crate::cardzones::mark(list, p.pso.as_raw() as u64, || crate::cardzones::pipeline(p));
                     l.SetPipelineState(&p.pso);
                     if r.draw {
@@ -5109,9 +5191,15 @@ impl State {
                     }
                 }
             }
+            if let Some(ix) = ix {
+                crate::meshrecords::barriers(l, &[crate::meshrecords::transition(ix, ix_state, D3D12_RESOURCE_STATE_COMMON)]);
+            }
             if let Some((param, dword)) = base {
                 l.SetComputeRoot32BitConstant(param, 0, dword);
             }
+        }
+        if indexed {
+            self.input_index = None;
         }
         list.keep(&args);
         self.mesh_records_done(list, p, r, base);

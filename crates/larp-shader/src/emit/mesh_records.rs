@@ -36,6 +36,13 @@ use crate::native::{HwStage, StageIo};
 /// 248 on are the translator's own).
 pub const SLOT_MESH_RECORDS: u8 = 247;
 
+/// The index list's root UAV of the compute program ([`MeshRecordLayout::indexable`]): three
+/// 32-bit indices a primitive, group by group, each naming a vertex of the whole dispatch
+/// (`group * max_vertices + vertex`), for an indexed draw ([`mesh_records_vs_indexed`]) that
+/// shades each vertex once. A culled primitive (or one that names a vertex past the maxima) has
+/// all three at the group's vertex 0: no area.
+pub const SLOT_MESH_INDICES: u8 = 246;
+
 /// Dwords of a record before the primitives' indices: the two counts and two unused.
 const HEADER_DWORDS: u32 = 4;
 
@@ -139,6 +146,13 @@ impl MeshRecordLayout {
     /// Bits of a vertex index in a primitive's dword (three of them, from bit 0).
     pub(crate) fn index_bits() -> u32 {
         INDEX_BITS
+    }
+
+    /// Whether the compute program also writes an index list ([`SLOT_MESH_INDICES`]) for an
+    /// indexed draw that shades each vertex once: with no per-primitive outputs (a vertex
+    /// shared by two primitives cannot carry two of their values).
+    pub fn indexable(&self) -> bool {
+        self.prims.is_empty()
     }
 }
 
@@ -441,6 +455,158 @@ pub fn mesh_records_vs(layout: &MeshRecordLayout, ps: Option<&[u8]>) -> Result<H
     })
 }
 
+/// The vertex shader (`vs_6_6`) of an indexed draw of the records of a mesh program with this
+/// layout ([`MeshRecordLayout::indexable`]), linked to the translated pixel shader `ps`: the
+/// vertex id is `group * max_vertices + vertex` (the index list the compute program writes,
+/// [`SLOT_MESH_INDICES`]), so the card shades each vertex of a group once and reuses it for
+/// every primitive that names it, where [`mesh_records_vs`] shades three corners of every
+/// primitive the program may declare. A vertex past the group's count gets a NaN position.
+/// Refused for a layout with per-primitive outputs, and where the pixel shader reads the
+/// primitive's id (here it counts primitives through the whole draw).
+pub fn mesh_records_vs_indexed(layout: &MeshRecordLayout, ps: Option<&[u8]>) -> Result<HostShader, ShaderError> {
+    if !layout.indexable() {
+        return Err(ShaderError::Unsupported { offset: 0, what: "mesh records: per-primitive outputs, no indexed draw" });
+    }
+    let ps_inputs = match ps {
+        Some(bytes) => {
+            let c = Container::parse(bytes)?;
+            match c.part(FourCC::ISG1) {
+                Some(part) => super::signature(part.data)?,
+                None => Vec::new(),
+            }
+        }
+        None => Vec::new(),
+    };
+    if ps_inputs.iter().any(|e| e.kind == 10) {
+        return Err(ShaderError::Unsupported { offset: 0, what: "mesh records: the pixel shader reads the primitive id, no indexed draw" });
+    }
+    let outputs = outputs(layout, &ps_inputs)?;
+    if outputs.iter().any(|(_, src)| matches!(src, Source::Prim(..))) {
+        return Err(ShaderError::Unsupported { offset: 0, what: "mesh records: a per-primitive value, no indexed draw" });
+    }
+    let mut s = Shader::new(false);
+    s.inputs = vec![SigElement {
+        name: "SV_VertexID".into(),
+        index: 0,
+        kind: 1,
+        comp: 5,
+        interp: 0,
+        row: Some(0),
+        col: 0,
+        cols: 1,
+        usage: 1,
+        half: false,
+    }];
+    s.outputs = outputs.iter().map(|(e, _)| e.clone()).collect();
+    let (i32t, void) = (s.t.i32, s.t.void);
+    let (entry, live, culled) = (s.entry, s.m.new_block(), s.m.new_block());
+    let records = s.root_uav_handle(SLOT_MESH_RECORDS);
+    s.flags |= super::shader::flags::UAVS_EVERY_STAGE;
+    let (undef, align) = (s.m.undef(i32t), s.m.i32(4));
+    let load = |s: &mut Shader, b: usize, at: V, mask: u8| {
+        let m = s.m.i8(mask);
+        s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, s.t.res_ret, 139, &[records, at, undef, m, align])
+    };
+    let args = [s.m.i32(0), s.m.i32(0), s.m.i8(0), undef];
+    let id = s.op(entry, "loadInput.i32", Attr::ReadNone, i32t, 4, &args);
+    let per_group = s.m.i32(layout.max_vertices);
+    let group = s.m.bin(entry, Bin::UDiv, id, per_group);
+    let first = s.m.bin(entry, Bin::Mul, group, per_group);
+    let v = s.m.bin(entry, Bin::Sub, id, first);
+    let bytes = s.m.i32(layout.record_bytes());
+    let record = s.m.bin(entry, Bin::Mul, group, bytes);
+    let four = s.m.i32(4);
+    let counts_at = s.m.i32(layout.counts_at() * 4);
+    let counts_at = s.m.bin(entry, Bin::Add, record, counts_at);
+    let counts = load(&mut s, entry, counts_at, 0b1);
+    let nv = s.m.extract(entry, counts, 0);
+    let nv = s.m.cast(entry, Cast::Bitcast, nv, i32t);
+    let counted = s.m.cmp(entry, pred::IULT, v, nv);
+    let inside = s.m.cmp(entry, pred::IULT, v, per_group);
+    let ok = s.m.bin(entry, Bin::And, counted, inside);
+    s.m.terminate(entry, Term::CondBr(ok, live, culled));
+
+    // The vertex's values.
+    let (first_dword, stride) = layout.slice(false);
+    let (first_dword, stride) = (s.m.i32(first_dword), s.m.i32(stride));
+    let step = s.m.bin(live, Bin::Mul, v, stride);
+    let vertex_dword = s.m.bin(live, Bin::Add, first_dword, step);
+    let fzero = s.m.f32(0);
+    let izero = s.m.i32(0);
+    let store = |s: &mut Shader, b: usize, id: usize, col: u8, comp: u8, value: V| {
+        let (name, value) = if comp == 9 {
+            ("storeOutput.f32", value)
+        } else {
+            let i = s.m.cast(b, Cast::Bitcast, value, i32t);
+            ("storeOutput.i32", i)
+        };
+        let args = [s.m.i32(id as u32), s.m.i32(0), s.m.i8(col), value];
+        s.op(b, name, Attr::NoUnwind, void, 5, &args);
+    };
+    for (id, (e, src)) in outputs.iter().enumerate() {
+        let (first, cols) = match *src {
+            Source::Vertex(first, cols) => (Some(first), cols),
+            _ => (None, 0),
+        };
+        let n = e.cols.min(cols);
+        let loaded = match first {
+            Some(first) if n > 0 => {
+                let first = s.m.i32(first);
+                let dword = s.m.bin(live, Bin::Add, vertex_dword, first);
+                let off = s.m.bin(live, Bin::Mul, dword, four);
+                let at = s.m.bin(live, Bin::Add, record, off);
+                Some(load(&mut s, live, at, (1u8 << n) - 1))
+            }
+            _ => None,
+        };
+        for col in 0..e.cols {
+            match loaded {
+                Some(l) if col < n => {
+                    let f = s.m.extract(live, l, u32::from(col));
+                    store(&mut s, live, id, col, e.comp, f);
+                }
+                _ if e.comp == 9 => store(&mut s, live, id, col, 9, fzero),
+                _ => {
+                    let args = [s.m.i32(id as u32), s.m.i32(0), s.m.i8(col), izero];
+                    s.op(live, "storeOutput.i32", Attr::NoUnwind, void, 5, &args);
+                }
+            }
+        }
+    }
+    s.m.terminate(live, Term::Ret);
+
+    // A vertex past the group's count: NaN position (no primitive names it but culled ones).
+    let nan = s.m.f32(QNAN);
+    for (id, (e, _)) in outputs.iter().enumerate() {
+        for col in 0..e.cols {
+            if e.comp == 9 {
+                let value = if e.kind == 3 { nan } else { fzero };
+                store(&mut s, culled, id, col, 9, value);
+            } else {
+                let args = [s.m.i32(id as u32), s.m.i32(0), s.m.i8(col), izero];
+                s.op(culled, "storeOutput.i32", Attr::NoUnwind, void, 5, &args);
+            }
+        }
+    }
+    s.m.terminate(culled, Term::Ret);
+    Ok(HostShader {
+        stage: HwStage::Vs,
+        dxil: s.finish(),
+        user_data: Vec::new(),
+        samplers: Vec::new(),
+        static_samplers: Vec::new(),
+        root_cbvs: Vec::new(),
+        root_srvs: Vec::new(),
+        root_uavs: vec![SLOT_MESH_RECORDS],
+        root_indexed_views: Vec::new(),
+        half_views: Vec::new(),
+        half_accesses: 0,
+        constant_reads: Vec::new(),
+        slot_views: Vec::new(),
+        lds_meetings: [0; 2],
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -505,6 +671,24 @@ mod tests {
         assert!(matches!(o[2].1, Source::Zero));
         assert!(matches!(o[3].1, Source::Vertex(0, 4)));
         assert!(matches!(o[4].1, Source::Vertex(8, 2)));
+    }
+
+    #[test]
+    fn indexed_vertex_shader_validates_and_refuses_per_primitive_values() {
+        let out = vec![el("SV_Position", 0, 3, 9, 0, 0, 4), el("TEXCOORD", 0, 0, 9, 1, 0, 3)];
+        let l = MeshRecordLayout::new(&out, &[], 64, 126).unwrap();
+        assert!(l.indexable());
+        let vs = mesh_records_vs_indexed(&l, None).unwrap();
+        assert_eq!(vs.root_uavs, [SLOT_MESH_RECORDS]);
+        #[cfg(windows)]
+        if let Ok(mut v) = super::super::validator::Validator::load(super::super::validator::Validator::default_path().as_deref()) {
+            let mut copy = vs.dxil.clone();
+            v.validate(&mut copy).unwrap();
+        }
+        let prims = vec![el("TEXCOORD", 1, 0, 5, 0, 0, 1)];
+        let with_prims = MeshRecordLayout::new(&out, &prims, 64, 126).unwrap();
+        assert!(!with_prims.indexable());
+        assert!(mesh_records_vs_indexed(&with_prims, None).is_err());
     }
 
     #[test]

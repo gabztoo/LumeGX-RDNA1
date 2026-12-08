@@ -118,6 +118,132 @@ pub(crate) fn placed(waited: bool) {
     }
 }
 
+/// Whether a mesh pipeline whose compute pass writes an index list draws its records indexed
+/// (`LARP_MESH_RECORDS_INDEXED`, on unless `0` or `off`): the card shades each vertex of a
+/// group once and reuses it for every primitive that names it
+/// (`larp_shader::emit::mesh_records_vs_indexed`), where the plain draw shades three corners of
+/// every primitive the program may declare (on an RX 5700 XT the records' draws were the
+/// largest part of the card's time, and fewer pixels left them as they were). Off: the plain
+/// draw (the compute pass still writes the list).
+pub(crate) fn indexed_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_MESH_RECORDS_INDEXED")
+            .map(|v| {
+                let v = v.trim();
+                v != "0" && !v.eq_ignore_ascii_case("off")
+            })
+            .unwrap_or(true);
+        tracing::info!(on, "mesh records: drawn indexed, each vertex shaded once (LARP_MESH_RECORDS_INDEXED)");
+        on
+    })
+}
+
+/// Bytes of the index list's buffer: `LARP_MESH_INDICES_MB` (4 to 256), else 16 MiB. A part of
+/// a dispatch takes as many groups as both buffers hold.
+fn index_bytes() -> u64 {
+    let mb = std::env::var("LARP_MESH_INDICES_MB")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map_or(16, |mb| mb.clamp(4, 256));
+    mb << 20
+}
+
+/// The index list's buffer ([`indexed_on`]), made on first use; none if the host gives no
+/// memory for it (said once). Between mesh dispatches it is in the common state: a part's
+/// compute pass writes it as an unordered access view, its draw reads it as the index buffer,
+/// and the dispatch leaves it common again ([`transition`]).
+pub(crate) fn indices() -> Option<&'static Records> {
+    static MADE: OnceLock<Option<Records>> = OnceLock::new();
+    MADE.get_or_init(|| {
+        let host = crate::host::host()?;
+        let size = index_bytes();
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: size,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let mut made: Option<ID3D12Resource> = None;
+        // SAFETY: plain creation of a buffer, in the common state.
+        let r = unsafe {
+            host.device.CreateCommittedResource(
+                &heap,
+                D3D12_HEAP_FLAG_NONE,
+                &desc,
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &mut made,
+            )
+        };
+        let buffer = match (r, made) {
+            (Ok(()), Some(b)) => b,
+            (r, _) => {
+                tracing::warn!(error = ?r.err(), size, "mesh records: no index list buffer, mesh dispatches that write one are dropped");
+                return None;
+            }
+        };
+        crate::hostmem::committed(crate::hostmem::Pool::Bind, &heap, &buffer);
+        crate::host::note_buffer("mesh record indices", &buffer, size);
+        crate::host::name(&buffer, || "mesh record indices".to_owned());
+        // SAFETY: a plain query of a live buffer.
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        tracing::info!(mib = size >> 20, "mesh records: index list buffer made");
+        Some(Records { buffer, gpu, bytes: size })
+    })
+    .as_ref()
+}
+
+/// A transition of `r`'s buffer, whole, from `before` to `after` (`None` if they are the same).
+pub(crate) fn transition(
+    r: &Records,
+    before: D3D12_RESOURCE_STATES,
+    after: D3D12_RESOURCE_STATES,
+) -> Option<D3D12_RESOURCE_BARRIER> {
+    (before != after).then(|| D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                // SAFETY: a borrowed pointer the barrier never releases.
+                pResource: unsafe { std::mem::transmute_copy(&r.buffer) },
+                Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                StateBefore: before,
+                StateAfter: after,
+            }),
+        },
+    })
+}
+
+/// A UAV barrier on `r`'s buffer.
+pub(crate) fn uav(r: &Records) -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                // SAFETY: a borrowed pointer the barrier never releases.
+                pResource: unsafe { std::mem::transmute_copy(&r.buffer) },
+            }),
+        },
+    }
+}
+
+/// The barriers in `barriers` that are there, in one call.
+pub(crate) fn barriers(list: &ID3D12GraphicsCommandList, barriers: &[Option<D3D12_RESOURCE_BARRIER>]) {
+    let some: Vec<D3D12_RESOURCE_BARRIER> = barriers.iter().flatten().cloned().collect();
+    if !some.is_empty() {
+        // SAFETY: an open list; the buffers live as long as the process.
+        unsafe { list.ResourceBarrier(&some) };
+    }
+}
+
 /// A UAV barrier on the records' buffer.
 pub(crate) fn barrier(list: &ID3D12GraphicsCommandList, r: &Records) {
     let b = D3D12_RESOURCE_BARRIER {
