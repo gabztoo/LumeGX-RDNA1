@@ -5,7 +5,24 @@ Tudo o que está abaixo foi medido com `LARP_CARD_TIMES=1` e o medidor de uso de
 (`target\rx-scratch\tools\usage-sampler.ps1`), na rua, com FSR equilibrado (1120x624) e a geração
 de quadros desligada.
 
-## Onde estamos
+## Resultado de 08/12 (tarde): play31 a play33
+
+| Teste | Mudança | Rua pesada |
+|---|---|---|
+| play30 | Ponto de partida | 12,0 fps (83 ms), placa 79,5 ms |
+| play31 | Barreiras modernas com estágio certo (`LARP_MESH_RECORDS_SYNC`, `1af20ca3`) | 13,5 fps (74 ms), placa 70 ms; desenho por pedaço 6,0 → 4,1 µs |
+| play32 | Buffer das mesh shaders em 128 MB (padrão agora, `cf310062`) | placa 70 → 59 ms; pedaços por draw indireto 1,36 → 1,00 |
+| play32 | `lod_scale` 0.5 no F10 (o valor agora fica, port de larpcity #1937, `de71f305`) | mesmo ponto parado: 14,8 → 18 a 20 fps |
+| play33 | `LARP_PIPELINE_HOLD=all`: compilar a fila de ~23.600 pipelines no menu | (libera as 2 threads de fundo) |
+
+- O item 1 do plano abaixo caiu: o jogo pede até **2.835 grupos** num registro indireto (play31),
+  então `LARP_MESH_RECORDS_GROUPS` fica em 4096.
+- Com `lod_scale` 0.5 a GPU continua em 98%, mas a CPU sobe pra 84% (núcleo mais ocupado 89%):
+  a CPU é o próximo limite, por isso a fila de pipelines.
+- Ainda são uns 2.700 pedaços de desenho por quadro na rua, a uns 5 µs cada. Juntar pedaços
+  (item 3) continua sendo o maior ganho possível do lado da GPU.
+
+## Onde estávamos de manhã
 
 O jogo fica entre 10 e 12 fps na rua e entre 21 e 27 fps em lugar fechado. Na rua, a placa
 fica ocupada de 78 a 100 ms por quadro (99% de uso de GPU no play30), e a CPU fica em 69%. O
