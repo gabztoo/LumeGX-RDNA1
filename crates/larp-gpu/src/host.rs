@@ -2827,7 +2827,23 @@ fn record_twin_copy(
 /// the card stood in.
 pub(crate) fn dred_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LARP_D3D12_DRED").is_some())
+    *ON.get_or_init(|| match std::env::var_os("LARP_D3D12_DRED") {
+        Some(v) => v != "0" && !v.eq_ignore_ascii_case("off"),
+        None => DRED_AFTER_CRASH.load(Ordering::Relaxed),
+    })
+}
+
+/// The launch found the run before ended in a host GPU failure
+/// ([`dred_after_crash`]): device-removed data is on for this run unless
+/// `LARP_D3D12_DRED` says otherwise, so that a failure again names the
+/// commands the card stood in. (ka1qux/clancy-larp 90dc05b4.)
+static DRED_AFTER_CRASH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Device-removed data for this run, the last one having ended in a host GPU
+/// failure (`larp run`, before the device is made). `LARP_D3D12_DRED=0`
+/// keeps it off.
+pub fn dred_after_crash() {
+    DRED_AFTER_CRASH.store(true, Ordering::Relaxed);
 }
 
 /// Indirect mesh dispatches since the last frame line: the largest group

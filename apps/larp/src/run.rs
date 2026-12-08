@@ -175,7 +175,20 @@ pub fn run(
         );
     }
     larp_loader::report_crashes();
-    larp_loader::log_crashes_to(temp.with_file_name("crashes.log"));
+    // The run before ended in a host GPU failure: device-removed data on for this one, so that a failure
+    // again comes with the commands the card stood in (ka1qux/clancy-larp 90dc05b4).
+    let crashes = temp.with_file_name("crashes.log");
+    if std::env::var_os("LARP_D3D12_DRED").is_none()
+        && let Ok(text) = std::fs::read_to_string(&crashes)
+        && let Ok(now) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        && last_crash_was_gpu_failure(&text, now.as_secs())
+    {
+        larp_gpu::dred_after_crash();
+        println!(
+            "crashes       the last run ended in a host GPU failure: device-removed data is on for this one (LARP_D3D12_DRED=0 turns it off)"
+        );
+    }
+    larp_loader::log_crashes_to(crashes);
     larp_hle::modules::kernel::report_host_aborts();
     larp_hle::runtime::use_console_timers();
     // Every thread's stack when the title stops for good (the stall observer).
@@ -557,4 +570,49 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
     }
     let budget = |key: &str| value(key).and_then(|v| v.parse::<u64>().ok()).filter(|&mb| mb > 0);
     (stream.or_else(|| budget("stream_budget")), card.or_else(|| budget("card_budget")))
+}
+
+/// Whether the last entry of `crashes.log` (`text`) is a host GPU failure of
+/// the last three days (`now` in Unix seconds). An entry starts with a line
+/// `unix time <seconds>, process <id>`; the line after it says what ended the
+/// run.
+fn last_crash_was_gpu_failure(text: &str, now: u64) -> bool {
+    let lines: Vec<&str> = text.lines().collect();
+    let Some(at) = lines.iter().rposition(|l| l.starts_with("unix time ")) else {
+        return false;
+    };
+    let when = lines[at]
+        .strip_prefix("unix time ")
+        .and_then(|rest| rest.split(',').next())
+        .and_then(|n| n.trim().parse::<u64>().ok());
+    let failure = lines.get(at + 1).is_some_and(|l| l.contains("host GPU failure"));
+    failure && when.is_some_and(|t| now.saturating_sub(t) <= 3 * 24 * 3600)
+}
+
+#[cfg(test)]
+mod crash_log_tests {
+    use super::last_crash_was_gpu_failure;
+
+    const GPU: &str = "unix time 1796682035, process 12996
+larp: host GPU failure: host GPU device removed after 12 submissions
+
+";
+    const TITLE: &str = "unix time 1796690291, process 14644
+larp: unhandled exception 0x80000003 at larp-image.dll+0x1330a44
+  rax 0x0
+";
+
+    #[test]
+    fn only_a_recent_gpu_failure_as_the_last_entry_counts() {
+        let now = 1796682035 + 3600;
+        assert!(last_crash_was_gpu_failure(GPU, now));
+        // An exception of the title after it: the last entry is not a GPU failure.
+        assert!(!last_crash_was_gpu_failure(&format!("{GPU}{TITLE}"), 1796690291 + 60));
+        // Older than three days.
+        assert!(!last_crash_was_gpu_failure(GPU, 1796682035 + 4 * 24 * 3600));
+        assert!(!last_crash_was_gpu_failure("", now));
+        assert!(!last_crash_was_gpu_failure("unix time x, process 1
+larp: host GPU failure
+", now));
+    }
 }
