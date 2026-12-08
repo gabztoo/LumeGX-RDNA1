@@ -9,7 +9,7 @@ pub fn run(
     unimplemented: Unimplemented,
     strict: bool,
     execute: bool,
-    console: Console,
+    console: Option<Console>,
     stream_budget: Option<u64>,
     card_budget: Option<u64>,
     title_args: &[String],
@@ -80,6 +80,11 @@ pub fn run(
     let temp = cfg.data_subdir(&format!("{:08X}/temp", title.id))?;
     larp_hle::modules::files::mount_at('T', &temp);
     larp_hle::runtime::set_title(larp_hle::runtime::Title { storage, ..title });
+    // The command line's console, else the one chosen in the settings menu
+    // (kept beside the settings file), else Series X.
+    let chosen = larp_hle::settings::chosen_console(&larp_hle::runtime::title().settings_file());
+    larp_hle::settings::console_from_command_line(console.is_some());
+    let console = console.unwrap_or(if chosen == Some(true) { Console::SeriesS } else { Console::SeriesX });
     larp_hle::console::set(match console {
         Console::SeriesX => larp_hle::console::Console::SeriesX,
         Console::SeriesS => larp_hle::console::Console::SeriesS,
@@ -509,4 +514,47 @@ fn quiet_title_watchdog(base: usize, hash: &blake3::Hash) {
     if let Err(error) = started {
         eprintln!("LARP_TITLE_WATCHDOG=0: the title's watchdog could not be told to quit: {error}");
     }
+}
+
+/// The start options chosen in the settings menu (its own file beside the
+/// title's settings file, `larp_hle::settings`): each variable the
+/// environment does not set is set from it, each budget the command line
+/// does not give is taken from it. Also reads NVIDIA's shader heap for the
+/// menu. Run before anything reads them (the advisor, the mods, the title).
+pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Option<u64>, Option<u64>) {
+    #[cfg(windows)]
+    larp_hle::settings::shader_heap_is(crate::nvprofile::query_heap_mb("larp.exe"));
+    let Ok(cfg) = larp_core::Config::load() else { return (stream, card) };
+    let title_dir = exe.parent().unwrap_or(Path::new("."));
+    let manifest = std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
+    let title = larp_hle::runtime::Title::from_manifest(&manifest);
+    let Ok(storage) = cfg.data_subdir(&format!("{:08X}/storage", title.id)) else { return (stream, card) };
+    let settings = storage.with_file_name("settings.ini");
+    let value = |key: &str| larp_hle::settings::menu_value(&settings, key);
+    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 6] = [
+        ("prompts", "LARP_PROMPTS", |v| match v {
+            "xbox" => Some("xbox"),
+            "playstation" => Some("playstation"),
+            "keys" => Some("keys"),
+            _ => None,
+        }),
+        ("ds_triggers", "LARP_DS_TRIGGERS", |v| (v == "1").then_some("1")),
+        ("mfg_unlocker", "LARP_MFG_UNLOCKER", |v| (v == "1").then_some("1")),
+        ("perf_overlay", "LARP_PERF_OVERLAY", |v| (v == "1").then_some("1")),
+        ("advisor", "LARP_NO_ADVISOR", |v| (v == "0").then_some("1")),
+        ("stretch", "LARP_STRETCH", |v| (v == "1").then_some("1")),
+    ];
+    for (key, var, to) in vars {
+        if std::env::var_os(var).is_some() {
+            continue;
+        }
+        if let Some(to) = value(key).as_deref().and_then(to) {
+            // SAFETY: at the start, before any thread of ours reads the environment.
+            unsafe { std::env::set_var(var, to) };
+            larp_hle::settings::set_by_menu(var);
+            println!("settings       menu: {var}={to}");
+        }
+    }
+    let budget = |key: &str| value(key).and_then(|v| v.parse::<u64>().ok()).filter(|&mb| mb > 0);
+    (stream.or_else(|| budget("stream_budget")), card.or_else(|| budget("card_budget")))
 }

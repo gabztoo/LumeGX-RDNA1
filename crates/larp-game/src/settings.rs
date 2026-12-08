@@ -231,6 +231,8 @@ pub const SETTINGS: &[Setting] = &[
             c("tr", 4.0),
             c("zh-CN", 5.0),
             c("zh-TW", 6.0),
+            c("es", 7.0),
+            c("pt-BR", 8.0),
         ],
         when: When::Now,
         env: Some("LARP_LANGUAGE"),
