@@ -6,6 +6,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Added
+- **The title's graphics heap written straight into card memory** where the host has CPU-visible card
+  heaps (Resizable BAR / Smart Access Memory): no copy-queue copies of the heap (some 28 MB in about
+  3,600 copies a frame) and no submission waiting on them; fewer long frames. `LARP_FED_MAPPED=0` keeps
+  the copies. From ka1qux/clancy-larp 25f21397.
+- **Streaming pause loan**: while the title waits on its streaming pause, the lowered pool budget
+  (`--stream-budget`) is raised as far as the title's own budget and given back after, so loading a
+  save on an 8 GB card no longer ends in the title's deadlock check (`0x80000003` at `+0x2279daa`).
+  `LARP_STREAM_LOAN=0` / `LARP_STREAM_LOAN_PAST_ROOM=0`. From ka1qux/clancy-larp 90e0fa9e, cb4f26e5
+  (larpcity PR #2203).
+- Device-removed data (`LARP_D3D12_DRED`) turns on by itself for one run after a run that ended in a
+  host GPU failure, so the next failure names the commands and the faulting address;
+  `LARP_D3D12_DRED=0` keeps it off. From ka1qux/clancy-larp 90dc05b4.
 - The card's memory in the log of every build, every 10 seconds and when its use first passes the
   budget: the system's count of the card's own memory and of the PC's memory shared with it, the
   layer's account on the card with its five largest pools, and what of the alias pool's earlier
