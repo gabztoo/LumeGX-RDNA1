@@ -7275,7 +7275,7 @@ fn readable(
     // (`crate::descriptor::host::TextureSide`) unless it was kept.
     let mut asked = None;
     match (view, kind) {
-        (View::Shader(resource, _), ResourceType::Srv) => {
+        (View::Shader(resource, title_view), ResourceType::Srv) => {
             #[cfg(feature = "diagnostics")]
             if found == drawstat::OTHER {
                 found = drawstat::TEXTURE;
@@ -7307,6 +7307,11 @@ fn readable(
             let _ = aliased;
             if let Some(copy) = &side.copy {
                 crate::ambient::seen(copy, false);
+                // A view of a depth texture's stencil plane: the interior
+                // mask's source (by the view's format).
+                if let Some(desc) = title_view {
+                    crate::ambient::stencil_read(copy, desc[0]);
+                }
                 // Read through a view in another format by a command that
                 // also writes it (`CS_ScreenProbes_PrefilterRadianceMips`):
                 // the command's use of it is the write, as the console
