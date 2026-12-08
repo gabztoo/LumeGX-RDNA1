@@ -13046,8 +13046,11 @@ impl Meter {
         let mesh_largest = MESH_GROUPS[0].swap(0, Ordering::Relaxed);
         let mesh_groups = MESH_GROUPS[1].swap(0, Ordering::Relaxed) as f64 / frames;
         let [spent, full] = [0, 1].map(|i| BUDGET_SPENT[i].swap(0, Ordering::Relaxed));
-        tracing::debug!(
-            "indirect mesh dispatches: the largest group count asked for {mesh_largest} (run: at most 65535; as mesh records, at most {} a \
+        // (also the largest of the run so far: what `LARP_MESH_RECORDS_GROUPS` may be lowered to)
+        static LARGEST_EVER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let largest_ever = LARGEST_EVER.fetch_max(mesh_largest, Ordering::Relaxed).max(mesh_largest);
+        tracing::info!(
+            "indirect mesh dispatches: the largest group count asked for {mesh_largest} ({largest_ever} so far this run; run: at most 65535; as mesh records, at most {} a \
              record, LARP_MESH_RECORDS_GROUPS), {mesh_groups:.0} groups asked per frame \
              by records clamped for their own draw (alone or replayed); the most of a list's indirect budget one run spent {:.2}%, \
              {full} runs spent all of it (their later records ran empty)",

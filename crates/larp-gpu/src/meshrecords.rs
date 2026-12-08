@@ -273,6 +273,68 @@ pub(crate) fn indirect_execution(most: u32) {
     PARTS[3].fetch_max(u64::from(most), Relaxed);
 }
 
+/// Whether the records' barriers name the stages they order (`LARP_MESH_RECORDS_SYNC`, `precise`
+/// unless `legacy`): an enhanced buffer barrier from the part's compute pass to its draw's vertex
+/// shading, and before a compute pass that writes a place used before, from the vertex shading
+/// and compute of earlier parts to it. The legacy UAV barrier says no stage, and the driver waits
+/// for all the work before it, the draws of earlier parts too; a frame of the street on an RX
+/// 5700 XT runs some 3,500 parts (play30), each about 12 us whatever it draws.
+pub(crate) fn precise_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !std::env::var("LARP_MESH_RECORDS_SYNC").is_ok_and(|v| v.trim().eq_ignore_ascii_case("legacy"));
+        tracing::info!(on, "mesh records: barriers that name the stages they order (LARP_MESH_RECORDS_SYNC)");
+        on
+    })
+}
+
+/// An enhanced barrier on `r`'s whole buffer, unordered access to unordered access, from the
+/// stages `before` to the stages `after`.
+fn buffer_barrier(list: &crate::host::HostList, r: &Records, before: D3D12_BARRIER_SYNC, after: D3D12_BARRIER_SYNC) {
+    let b = D3D12_BUFFER_BARRIER {
+        SyncBefore: before,
+        SyncAfter: after,
+        AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+        AccessAfter: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+        // SAFETY: a borrowed pointer the barrier never releases.
+        pResource: unsafe { std::mem::transmute_copy(&r.buffer) },
+        Offset: 0,
+        Size: u64::MAX,
+    };
+    let group = D3D12_BARRIER_GROUP {
+        Type: D3D12_BARRIER_TYPE_BUFFER,
+        NumBarriers: 1,
+        Anonymous: D3D12_BARRIER_GROUP_0 { pBufferBarriers: &b },
+    };
+    // SAFETY: an open list; the buffer lives as long as the process.
+    unsafe { list.list7.Barrier(&[group]) };
+}
+
+/// Before a part's compute pass: with `wait` (the list's first part, or the ring went round) the
+/// earlier parts' uses of the records' buffer `r` are finished, and `other` (a transition of
+/// the index list) is recorded.
+pub(crate) fn before_compute(list: &crate::host::HostList, r: &Records, wait: bool, other: Option<D3D12_RESOURCE_BARRIER>) {
+    if precise_on() {
+        if wait {
+            buffer_barrier(list, r, D3D12_BARRIER_SYNC_VERTEX_SHADING | D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING);
+        }
+        barriers(&list.list, &[other]);
+    } else {
+        barriers(&list.list, &[wait.then(|| uav(r)), other]);
+    }
+}
+
+/// After a part's compute pass: its records written before its draw reads them, and `other` (a
+/// transition of the index list) is recorded.
+pub(crate) fn after_compute(list: &crate::host::HostList, r: &Records, other: Option<D3D12_RESOURCE_BARRIER>) {
+    if precise_on() {
+        buffer_barrier(list, r, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_VERTEX_SHADING);
+        barriers(&list.list, &[other]);
+    } else {
+        barriers(&list.list, &[Some(uav(r)), other]);
+    }
+}
+
 /// A UAV barrier on the records' buffer.
 pub(crate) fn barrier(list: &ID3D12GraphicsCommandList, r: &Records) {
     let b = D3D12_RESOURCE_BARRIER {

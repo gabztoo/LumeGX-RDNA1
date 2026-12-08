@@ -4941,7 +4941,7 @@ impl State {
                     ix_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
                     t
                 });
-                crate::meshrecords::barriers(l, &[wait.then(|| crate::meshrecords::uav(buffer)), to_write]);
+                crate::meshrecords::before_compute(list, buffer, wait, to_write);
                 crate::meshrecords::part(false);
                 self.records_at(list, p, r, buffer.gpu + at);
                 // (with the card's time summed: the records' compute pass apart from their draw)
@@ -4956,7 +4956,7 @@ impl State {
                     ix_state = D3D12_RESOURCE_STATE_INDEX_BUFFER;
                     t
                 });
-                crate::meshrecords::barriers(l, &[Some(crate::meshrecords::uav(buffer)), to_read]);
+                crate::meshrecords::after_compute(list, buffer, to_read);
                 crate::cardzones::mark(list, p.pso.as_raw() as u64, || crate::cardzones::pipeline(p));
                 l.SetPipelineState(&p.pso);
                 if r.draw {
@@ -5174,7 +5174,7 @@ impl State {
                         ix_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
                         t
                     });
-                    crate::meshrecords::barriers(l, &[wait.then(|| crate::meshrecords::uav(buffer)), to_write]);
+                    crate::meshrecords::before_compute(list, buffer, wait, to_write);
                     crate::meshrecords::part(true);
                     self.records_at(list, p, r, buffer.gpu + place);
                     crate::cardzones::mark(list, r.cs.pso.as_raw() as u64, || crate::cardzones::pipeline(&r.cs));
@@ -5188,7 +5188,7 @@ impl State {
                         ix_state = D3D12_RESOURCE_STATE_INDEX_BUFFER;
                         t
                     });
-                    crate::meshrecords::barriers(l, &[Some(crate::meshrecords::uav(buffer)), to_read]);
+                    crate::meshrecords::after_compute(list, buffer, to_read);
                     crate::cardzones::mark(list, p.pso.as_raw() as u64, || crate::cardzones::pipeline(p));
                     l.SetPipelineState(&p.pso);
                     if r.draw {
