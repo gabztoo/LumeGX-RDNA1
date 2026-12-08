@@ -109,7 +109,7 @@ the most on the RX 5700 XT. A replacement keeps the program's hash, so `ambient.
 - white squares: `VICTORY_TEX_BARRIER_TARGETED` back off (`list.rs:2609-2628`): its translation of texture barrier
   groups into per-texture transitions let a texture be read before its write was ordered.
 
-**Ours** (`crates/larp-gpu/src/ambient.rs`): a fill behind `CS_ApplyCombinedDeferred` (`:55`, `:450-472`); reflection
+**Ours** (`crates/larp-gpu/src/ambient.rs` at `8718941`, before the ports below): a fill behind `CS_ApplyCombinedDeferred` (`:55`, `:450-472`); reflection
 hit shading left out, the reflections' colour scaled by `LARP_RT_MISS_SCALE` 0.25 behind `CS_RayMiss` and cleared behind
 `CS_SpatialFilter` (`:68-82`, `:269-280`, `:380-447`).
 
@@ -130,10 +130,16 @@ shortcut to undo).
 - Guard: **ported**, `LARP_RT_FINITE` (on; `0` off). In our own scaling pass behind `CS_RayMiss` a texel holding an
   infinity or NaN becomes black instead of scaled, so the spatial filter and temporal resolve do not spread it. Finite
   texels are unchanged; our runtime pass, not the shader cache. Risk: very low. No evidence yet that such texels occur.
-- Interior mask for `LARP_RT_MISS_SCALE`: keep the stencil view `CS_ScreenProbes_TemporalResolve` binds (as `seen`
-  keeps the others), read it at the size ratio of the reflections' image (`644f1c2`'s lesson), scale interiors only.
-  Medium risk: a stencil plane's views go to an R8 twin here (`descriptor/host.rs:3190-3200`), so which texture arrives
-  must be seen in a run, and the look must be checked indoors and outdoors.
+- Interior mask for `LARP_RT_MISS_SCALE`: **implemented**, `LARP_RT_MISS_INTERIOR` (on; `0` off) and
+  `LARP_RT_INTERIOR_BITS` (8). A shader view of the stencil plane (title view format 22 or 47) is made on the
+  depth-stencil texture itself (`descriptor/host.rs:3293-3330`; the R8 twin is for unordered views only), so
+  `draw.rs` `readable` hands that texture and view format to `ambient::stencil_read`. Behind the first dispatch in a
+  frame that read the largest such texture's stencil (the title has the plane readable there), a pass of ours counts,
+  per 2 x 2 texels, those with the bit (a byte a cell, 4 MiB buffer); the scaling behind `CS_RayMiss` reads the cell
+  under each pixel at the stencil-to-reflections size ratio (`644f1c2`'s lesson) and blends the scale from full inside
+  to none outside. No mask yet, or `0`: scaled everywhere, as before. Risk: medium, as it is not yet seen in a run: the
+  bit's meaning is Old Wolf's reading, and the look must be checked indoors (eyes, floors) and outdoors (car paint,
+  windows, wet roads).
 - Rough specular: first confirm in a run that the floors come from it (a sweep on that image, as
   `LARP_RT_MISS_SWEEP`); then scale the R9G9B9E5 image behind `CS_ScreenProbes_TemporalResolve` on interior pixels.
   Medium risk; needs the mask.
@@ -143,7 +149,7 @@ shortcut to undo).
 **Dark screen guard.** Old Wolf `7def546` (`@ambient_safe`, "Dark screen guard" in its menu): its ambient stand-in takes
 the light around from the screen, so looking down at dark ground pulled it, and every shade, to black or brown. The guard
 follows upward jumps only, keeps a floor of 0.04 and scrubs NaN. **Here: no.** Our fill is a constant times the pixel's
-own colour and occlusion (`ambient.rs:450-472`), nothing from the rest of the screen and nothing kept across frames.
+own colour and occlusion (`ambient.rs` `SOURCE`), nothing from the rest of the screen and nothing kept across frames.
 Nothing to port.
 
 **Half-rate shadow maps.** Old Wolf `52be671` took `VICTORY_HALF_SHADOW` from spoffer/larp-gtx-edition `e97fe39` (draws
@@ -154,6 +160,8 @@ default because character shadows flickered. **Here: no.** larp-gpu skips no dra
 
 - `ambient: LARP_RT_FINITE` (separate commit): the guard above, a test that the pass's two programs compile, the switch
   in `docs/environment-variables.md`.
+- `ambient: LARP_RT_MISS_INTERIOR` (separate commit): the interior mask above, tests for its program, its rows and its
+  view formats, both switches in `docs/environment-variables.md`.
 - Not done: no game run, so nothing here is checked on screen.
 
 Follow-ups outside these four items: Old Wolf lowers the title's "highest" threads

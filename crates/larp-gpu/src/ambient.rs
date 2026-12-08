@@ -95,11 +95,25 @@ const SWEEP_SECONDS: u64 = 4;
 /// 8 by 8 pixels to a group.
 const BLOCK: u32 = 8;
 /// Views in our heap, used as a ring: a pass writes three.
-const VIEWS: u32 = 66;
+const VIEWS: u32 = 99;
+
+/// The stencil bits the title marks a pixel inside a room with, where
+/// `LARP_RT_INTERIOR_BITS` names no others: bit 3 (Old Wolf v0.3.3,
+/// bymsec/victory-rx580 6f69333, reads it so; the lighting takes the bit
+/// from the stencil plane, `crate::descriptor::host`).
+const DEFAULT_INTERIOR_BITS: u32 = 0x08;
+/// Bytes of the interior mask ([`make_mask`]): a byte a cell of 2 x 2
+/// stencil texels, so a stencil of up to 4096 x 4096.
+const MASK_BYTES: u64 = 2048 * 2048;
 
 thread_local! {
     /// The program of the stage whose views are being bound now (`crate::draw`).
     static CURRENT: std::cell::Cell<u8> = const { std::cell::Cell::new(NONE) };
+    /// Whether the program whose views are being bound reads the stencil
+    /// plane of [`STENCIL`]'s texture ([`stencil_read`]); taken by the
+    /// dispatch that follows ([`dispatched`]), cleared as the next program's
+    /// views are bound.
+    static READS_STENCIL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 const NONE: u8 = 0;
 const IS_COMBINE: u8 = 1;
@@ -112,6 +126,17 @@ static SCENE: Mutex<Option<Weak<HostTexture>>> = Mutex::new(None);
 static ALBEDO: Mutex<Option<Weak<HostTexture>>> = Mutex::new(None);
 static BENT: Mutex<Option<Weak<HostTexture>>> = Mutex::new(None);
 static REFLECTIONS: Mutex<Option<Weak<HostTexture>>> = Mutex::new(None);
+/// The scene's depth-stencil texture, the largest whose stencil plane a
+/// program reads, and the format the title viewed that plane in
+/// (`X32_TYPELESS_G8X24_UINT` or `X24_TYPELESS_G8_UINT`).
+static STENCIL: Mutex<Option<(Weak<HostTexture>, DXGI_FORMAT)>> = Mutex::new(None);
+/// The frame the interior mask was last made in, plus one (0: never).
+static MASKED: AtomicU64 = AtomicU64::new(0);
+/// The size of the stencil the mask was made of, width and height in the
+/// low and high halves (0: no mask made yet).
+static MASK_SIZE: AtomicU64 = AtomicU64::new(0);
+/// Misses' scalings recorded without a mask (for the line that says so).
+static UNMASKED: AtomicU64 = AtomicU64::new(0);
 /// Passes recorded since the start.
 static PASSES: AtomicU64 = AtomicU64::new(0);
 static GIVEN_UP: OnceLock<String> = OnceLock::new();
@@ -196,6 +221,97 @@ fn finite_only() -> bool {
     *ON.get_or_init(|| !std::env::var("LARP_RT_FINITE").is_ok_and(|v| v.trim() == "0"))
 }
 
+/// Whether the misses' reflection is scaled inside rooms only
+/// (`LARP_RT_MISS_INTERIOR`, on unless `0`, where the reflections are
+/// cleared at all, [`reflections_cleared`]). The title marks a pixel inside
+/// a room in its stencil ([`interior_bits`]); [`make_mask`] keeps that as a
+/// mask, and the scaling behind `CS_RayMiss` blends from the scale inside to
+/// none outside. Outside, a reflected ray that misses reflects the sky on
+/// the console too (wet roads, car paint, windows); inside, it shone where
+/// the console reflects the room (eyes, floors). Until a mask is made, and
+/// with `0`, the misses are scaled everywhere, as before.
+fn interior_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| reflections_cleared() && !std::env::var("LARP_RT_MISS_INTERIOR").is_ok_and(|v| v.trim() == "0"))
+}
+
+/// The stencil bits that mark a pixel inside a room (`LARP_RT_INTERIOR_BITS`,
+/// decimal or `0x` hex, else [`DEFAULT_INTERIOR_BITS`]).
+fn interior_bits() -> u32 {
+    static BITS: OnceLock<u32> = OnceLock::new();
+    *BITS.get_or_init(|| {
+        std::env::var("LARP_RT_INTERIOR_BITS")
+            .ok()
+            .and_then(|v| {
+                let v = v.trim();
+                match v.strip_prefix("0x").or_else(|| v.strip_prefix("0X")) {
+                    Some(hex) => u32::from_str_radix(hex, 16).ok(),
+                    None => v.parse::<u32>().ok(),
+                }
+            })
+            .filter(|b| (1..=255).contains(b))
+            .unwrap_or(DEFAULT_INTERIOR_BITS)
+    })
+}
+
+/// The format a view of the stencil plane takes for a depth-stencil
+/// texture of `texture`'s format, if the title's view of it is `view`
+/// (both as the host has them, `crate::resource::pc_format`): 32-bit depth
+/// and its stencil, or 24-bit.
+fn stencil_view(texture: DXGI_FORMAT, view: u32) -> Option<DXGI_FORMAT> {
+    match (texture, view) {
+        (DXGI_FORMAT_R32G8X24_TYPELESS | DXGI_FORMAT_D32_FLOAT_S8X24_UINT, 22) => Some(DXGI_FORMAT_X32_TYPELESS_G8X24_UINT),
+        (DXGI_FORMAT_R24G8_TYPELESS | DXGI_FORMAT_D24_UNORM_S8_UINT, 47) => Some(DXGI_FORMAT_X24_TYPELESS_G8_UINT),
+        _ => None,
+    }
+}
+
+/// A shader view of `copy` in the title's format `format` is bound
+/// (`crate::draw` `readable`). A view of a depth-stencil texture's stencil
+/// plane makes the texture [`STENCIL`] if it is the largest seen so far (or
+/// the one kept is gone), and marks the program as one that reads it: the
+/// title has the plane readable for it, so the mask is made behind its
+/// dispatch ([`dispatched`]).
+pub(crate) fn stencil_read(copy: &std::sync::Arc<HostTexture>, format: u32) {
+    let format = crate::resource::pc_format(format);
+    if !matches!(format, 22 | 47) || !interior_on() || GIVEN_UP.get().is_some() {
+        return;
+    }
+    // SAFETY: a live resource.
+    let d = unsafe { copy.texture.GetDesc() };
+    let Some(view) = stencil_view(d.Format, format) else { return };
+    if d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || d.DepthOrArraySize != 1 {
+        return;
+    }
+    let mut kept = STENCIL.lock().unwrap_or_else(|e| e.into_inner());
+    let alive = kept.as_ref().and_then(|(k, _)| k.upgrade());
+    let take = match &alive {
+        Some(k) if std::sync::Arc::ptr_eq(k, copy) => false,
+        Some(k) => {
+            // SAFETY: a live resource.
+            let kd = unsafe { k.texture.GetDesc() };
+            d.Width * u64::from(d.Height) > kd.Width * u64::from(kd.Height)
+        }
+        None => true,
+    };
+    if take {
+        *kept = Some((std::sync::Arc::downgrade(copy), view));
+        static SAID: AtomicU64 = AtomicU64::new(0);
+        if SAID.fetch_add(1, Relaxed) < 8 {
+            tracing::info!(
+                size = format_args!("{}x{}", d.Width, d.Height),
+                format = d.Format.0,
+                view = view.0,
+                bits = interior_bits(),
+                "interior mask: the stencil plane it is made from found (LARP_RT_MISS_INTERIOR)"
+            );
+        }
+    }
+    if take || alive.is_some_and(|k| std::sync::Arc::ptr_eq(&k, copy)) {
+        READS_STENCIL.set(true);
+    }
+}
+
 /// For the window's title: the fill and the misses' scale while sweeping.
 pub(crate) fn title() -> String {
     let mut t = String::new();
@@ -213,6 +329,9 @@ pub(crate) fn title() -> String {
 pub(crate) fn binding(hash: Option<&str>) {
     if !on() && !reflections_cleared() {
         return;
+    }
+    if hash.is_some() {
+        READS_STENCIL.set(false);
     }
     let now = match hash {
         Some(COMBINE) if on() => IS_COMBINE,
@@ -265,8 +384,12 @@ pub(crate) fn seen(copy: &std::sync::Arc<HostTexture>, unordered: bool) {
 }
 
 /// A dispatch of program `hash` was recorded into `list` (`crate::draw`):
-/// behind the one that writes the scene's colour, the fill.
+/// behind the first in a frame that reads the scene's stencil plane, the
+/// interior mask; behind the one that writes the scene's colour, the fill.
 pub(crate) fn dispatched(list: &HostList, state: &mut crate::draw::State, hash: &str) {
+    if READS_STENCIL.replace(false) && GIVEN_UP.get().is_none() {
+        make_mask(list, state);
+    }
     if hash == SPATIAL_FILTER && reflections_cleared() && GIVEN_UP.get().is_none() {
         scale_reflections(list, state, 0.0);
         return;
@@ -384,10 +507,56 @@ fn reflections_cleared() -> bool {
     })
 }
 
+/// The global barrier around a pass of ours that reads and writes what the
+/// title's passes do as unordered access and shader resources.
+fn our_barrier(before: D3D12_BARRIER_SYNC, after: D3D12_BARRIER_SYNC) -> D3D12_GLOBAL_BARRIER {
+    D3D12_GLOBAL_BARRIER {
+        SyncBefore: before,
+        SyncAfter: after,
+        AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS | D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+        AccessAfter: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS | D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+    }
+}
+
+fn barrier_group(g: &D3D12_GLOBAL_BARRIER) -> D3D12_BARRIER_GROUP {
+    D3D12_BARRIER_GROUP {
+        Type: D3D12_BARRIER_TYPE_GLOBAL,
+        NumBarriers: 1,
+        Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: g },
+    }
+}
+
+/// A null view of a 2D texture of floats, for a slot a pass does not read.
+const NULL_TEXTURE: D3D12_SHADER_RESOURCE_VIEW_DESC = D3D12_SHADER_RESOURCE_VIEW_DESC {
+    Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+    ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+        Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, PlaneSlice: 0, ResourceMinLODClamp: 0.0 },
+    },
+};
+
+/// The mask's buffer as raw dwords, read ([`scale_reflections`]).
+const MASK_READ: D3D12_SHADER_RESOURCE_VIEW_DESC = D3D12_SHADER_RESOURCE_VIEW_DESC {
+    Format: DXGI_FORMAT_R32_TYPELESS,
+    ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+        Buffer: D3D12_BUFFER_SRV {
+            FirstElement: 0,
+            NumElements: (MASK_BYTES / 4) as u32,
+            StructureByteStride: 0,
+            Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+        },
+    },
+};
+
 /// The reflections' colour times `scale`: 0 behind the spatial filter (cleared
 /// for the next frame), the misses' scale behind `CS_RayMiss` (the same root
-/// signature, null views for its two textures, the scaling pipeline), which
-/// writes a texel that is not a number as zero ([`finite_only`]).
+/// signature, the scaling pipeline), which writes a texel that is not a
+/// number as zero ([`finite_only`]) and, once the interior mask is made
+/// ([`interior_on`]), scales inside rooms only: `t1` is the mask, the
+/// constants say the stencil's size it was made at.
 fn scale_reflections(list: &HostList, state: &mut crate::draw::State, scale: f32) {
     let target = REFLECTIONS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(Weak::upgrade);
     let Some(target) = target else { return };
@@ -396,55 +565,197 @@ fn scale_reflections(list: &HostList, state: &mut crate::draw::State, scale: f32
     // SAFETY: a live resource.
     let d = unsafe { target.texture.GetDesc() };
     let (width, height) = (d.Width as u32, d.Height);
+    // The mask, where one is made and the scale is one to blend.
+    let size = MASK_SIZE.load(Relaxed);
+    let mask = (scale > 0.0 && interior_on() && size != 0).then(|| mask_buffer(&host.device)).flatten();
+    if scale > 0.0 && interior_on() && mask.is_none() && UNMASKED.fetch_add(1, Relaxed) == 600 {
+        tracing::warn!(
+            "interior mask: none made yet (no program read the scene's stencil plane, or no buffer for it): the \
+             misses' reflection is scaled everywhere (LARP_RT_MISS_INTERIOR)"
+        );
+    }
+    let (stencil_width, stencil_height) = (size as u32, (size >> 32) as u32);
+    let flags = u32::from(scale > 0.0 && finite_only()) | (u32::from(mask.is_some()) << 1);
+    let constants = [
+        scale.to_bits(),
+        width,
+        height,
+        flags,
+        stencil_width,
+        stencil_height,
+        mask_words(stencil_width),
+        0,
+    ];
     let slot = (PASSES.fetch_add(1, Relaxed) % u64::from(VIEWS / 3)) as u32 * 3;
     let cpu = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + ((slot + at) * pass.step) as usize };
-    let null = D3D12_SHADER_RESOURCE_VIEW_DESC {
-        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
-        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
-        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-            Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, ..Default::default() },
-        },
-    };
     let write = D3D12_UNORDERED_ACCESS_VIEW_DESC {
         Format: DXGI_FORMAT_R11G11B10_FLOAT,
         ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
         Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV { MipSlice: 0, PlaneSlice: 0 } },
     };
-    let constants = [scale.to_bits(), width, height, u32::from(scale > 0.0 && finite_only())];
-    let barrier = |before: D3D12_BARRIER_SYNC, after: D3D12_BARRIER_SYNC| D3D12_GLOBAL_BARRIER {
-        SyncBefore: before,
-        SyncAfter: after,
-        AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS | D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
-        AccessAfter: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS | D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
-    };
-    let into = barrier(D3D12_BARRIER_SYNC_ALL_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING);
-    let out = barrier(D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_ALL_SHADING);
-    let group = |g: &D3D12_GLOBAL_BARRIER| D3D12_BARRIER_GROUP {
-        Type: D3D12_BARRIER_TYPE_GLOBAL,
-        NumBarriers: 1,
-        Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: g },
-    };
+    let into = our_barrier(D3D12_BARRIER_SYNC_ALL_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING);
+    let out = our_barrier(D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_ALL_SHADING);
     let Ok(list7) = list.list.cast::<ID3D12GraphicsCommandList7>() else { return };
     crate::cardzones::own(list, "layer: reflections scaled");
     let l = &list.list;
     // SAFETY: an open list; slots of our heap; a live texture the list's
-    // uses hold; our heap, root signature and pipeline, live for the process.
+    // uses hold and our own buffer; our heap, root signature and pipeline,
+    // live for the process.
     unsafe {
-        host.device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&null), cpu(0));
-        host.device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&null), cpu(1));
+        host.device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&NULL_TEXTURE), cpu(0));
+        // The mask's view, or a null one of its kind.
+        host.device.CreateShaderResourceView(mask, Some(&MASK_READ), cpu(1));
         host.device.CreateUnorderedAccessView(&target.texture, None::<&ID3D12Resource>, Some(&write), cpu(2));
-        list7.Barrier(&[group(&into)]);
+        list7.Barrier(&[barrier_group(&into)]);
         l.SetDescriptorHeaps(&[Some(pass.views.clone())]);
         l.SetComputeRootSignature(&pass.root);
         l.SetPipelineState(&pass.clear);
-        l.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
+        l.SetComputeRoot32BitConstants(0, constants.len() as u32, constants.as_ptr().cast(), 0);
         l.SetComputeRootDescriptorTable(1, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu + u64::from(slot * pass.step) });
         l.Dispatch(width.div_ceil(BLOCK), height.div_ceil(BLOCK), 1);
-        list7.Barrier(&[group(&out)]);
+        list7.Barrier(&[barrier_group(&out)]);
     }
     list.keep(&target.texture);
+    if let Some(mask) = mask {
+        list.keep(mask);
+    }
     state.after_foreign(list);
+}
+
+/// The mask's dwords to a row for a stencil `width` texels wide: a byte a
+/// cell of 2 x 2 texels, four cells to a dword.
+fn mask_words(width: u32) -> u32 {
+    width.div_ceil(2).div_ceil(4)
+}
+
+/// The interior mask's buffer, made on first use (none if the host gives no
+/// memory for it, said once): [`MASK_BYTES`] on the card, as unordered
+/// access for [`make_mask`] and read by [`scale_reflections`].
+fn mask_buffer(device: &ID3D12Device) -> Option<&'static ID3D12Resource> {
+    static MADE: OnceLock<Option<ID3D12Resource>> = OnceLock::new();
+    MADE.get_or_init(|| {
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: MASK_BYTES,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let mut made: Option<ID3D12Resource> = None;
+        // SAFETY: plain creation of a buffer (buffers start common and are
+        // promoted at their first use in a list).
+        let r = unsafe {
+            device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut made)
+        };
+        match (r, made) {
+            (Ok(()), Some(buffer)) => {
+                crate::hostmem::committed(crate::hostmem::Pool::Bind, &heap, &buffer);
+                Some(buffer)
+            }
+            (r, _) => {
+                tracing::warn!(error = ?r.err(), "interior mask: no buffer for it, the misses are scaled everywhere");
+                None
+            }
+        }
+    })
+    .as_ref()
+}
+
+/// The interior mask from [`STENCIL`]'s stencil plane, once a frame, behind
+/// a dispatch of the title's that read that plane (so the title has it in a
+/// layout shaders read; [`stencil_read`]): for each cell of 2 x 2 stencil
+/// texels, how many have one of [`interior_bits`] (0 to 4, a byte a cell).
+fn make_mask(list: &HostList, state: &mut crate::draw::State) {
+    let Some((stencil, view)) = STENCIL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|(k, view)| Some((k.upgrade()?, *view)))
+    else {
+        return;
+    };
+    // SAFETY: a live resource.
+    let d = unsafe { stencil.texture.GetDesc() };
+    let (width, height) = (d.Width as u32, d.Height);
+    let (words, rows) = (mask_words(width), height.div_ceil(2));
+    if width == 0 || height == 0 || u64::from(words) * 4 * u64::from(rows) > MASK_BYTES {
+        static SAID: OnceLock<()> = OnceLock::new();
+        SAID.get_or_init(|| {
+            tracing::warn!(size = format_args!("{width}x{height}"), "interior mask: the stencil is too large for its buffer");
+        });
+        return;
+    }
+    let Some(host) = crate::host::host() else { return };
+    let Some(pass) = pass(&host.device) else { return };
+    let Some(pipeline) = &pass.mask else { return };
+    let Some(mask) = mask_buffer(&host.device) else { return };
+    // Once a frame: the first list to get here in it makes it.
+    let frame = crate::frame::current() + 1;
+    if MASKED.swap(frame, Relaxed) == frame {
+        return;
+    }
+    let read = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: view,
+        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            // The stencil is plane 1.
+            Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, PlaneSlice: 1, ResourceMinLODClamp: 0.0 },
+        },
+    };
+    let write = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        Format: DXGI_FORMAT_R32_TYPELESS,
+        ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+            Buffer: D3D12_BUFFER_UAV {
+                FirstElement: 0,
+                NumElements: (MASK_BYTES / 4) as u32,
+                StructureByteStride: 0,
+                CounterOffsetInBytes: 0,
+                Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+            },
+        },
+    };
+    let constants = [interior_bits(), width, height, words, rows, 0, 0, 0];
+    let slot = (PASSES.fetch_add(1, Relaxed) % u64::from(VIEWS / 3)) as u32 * 3;
+    let cpu = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + ((slot + at) * pass.step) as usize };
+    let into = our_barrier(D3D12_BARRIER_SYNC_ALL_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING);
+    let out = our_barrier(D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_ALL_SHADING);
+    let Ok(list7) = list.list.cast::<ID3D12GraphicsCommandList7>() else { return };
+    crate::cardzones::own(list, "layer: interior mask");
+    let l = &list.list;
+    // SAFETY: an open list; slots of our heap; a live texture the list's
+    // uses hold, whose stencil plane the title's dispatch just read; our own
+    // buffer; our heap, root signature and pipeline, live for the process.
+    unsafe {
+        host.device.CreateShaderResourceView(&stencil.texture, Some(&read), cpu(0));
+        host.device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&NULL_TEXTURE), cpu(1));
+        host.device.CreateUnorderedAccessView(mask, None::<&ID3D12Resource>, Some(&write), cpu(2));
+        list7.Barrier(&[barrier_group(&into)]);
+        l.SetDescriptorHeaps(&[Some(pass.views.clone())]);
+        l.SetComputeRootSignature(&pass.root);
+        l.SetPipelineState(pipeline);
+        l.SetComputeRoot32BitConstants(0, constants.len() as u32, constants.as_ptr().cast(), 0);
+        l.SetComputeRootDescriptorTable(1, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu + u64::from(slot * pass.step) });
+        l.Dispatch(words.div_ceil(BLOCK), rows.div_ceil(BLOCK), 1);
+        list7.Barrier(&[barrier_group(&out)]);
+    }
+    list.keep(&stencil.texture);
+    list.keep(mask);
+    state.after_foreign(list);
+    if MASK_SIZE.swap(u64::from(width) | u64::from(height) << 32, Relaxed) == 0 {
+        tracing::info!(
+            size = format_args!("{width}x{height}"),
+            bits = interior_bits(),
+            "interior mask: made from the scene's stencil; the misses' reflection is scaled inside rooms only \
+             (LARP_RT_MISS_INTERIOR)"
+        );
+    }
 }
 
 const SOURCE: &str = r"
@@ -475,10 +786,18 @@ void main(uint3 id : SV_DispatchThreadID)
 /// 0 clears it without reading it). With `finite` a texel whose colour holds
 /// an infinity or a NaN is written as zero ([`finite_only`]); the test is on
 /// the bits, every exponent bit set, as the compiler may take `isnan` and
-/// `isfinite` for false.
+/// `isfinite` for false. With `masked` (flag 2) the scale is blended from
+/// itself inside rooms to 1 outside by the interior mask ([`make_mask`]):
+/// the stencil texel under the pixel's centre (the stencil may be larger
+/// than the reflections' image), its cell of 2 x 2, the share of them
+/// inside.
 const CLEAR: &str = r"
 RWTexture2D<float4> target : register(u0);
-cbuffer C : register(b0) { float scale; uint width; uint height; uint finite; };
+ByteAddressBuffer mask : register(t1);
+cbuffer C : register(b0) {
+    float scale; uint width; uint height; uint flags;
+    uint stencil_width; uint stencil_height; uint words; uint unused;
+};
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID)
 {
@@ -488,9 +807,48 @@ void main(uint3 id : SV_DispatchThreadID)
         return;
     }
     float4 c = target[id.xy];
-    if (finite != 0 && any((asuint(c.rgb) & 0x7f800000u) == 0x7f800000u))
+    if ((flags & 1u) != 0 && any((asuint(c.rgb) & 0x7f800000u) == 0x7f800000u))
         c = float4(0.0, 0.0, 0.0, 0.0);
-    target[id.xy] = c * scale;
+    float k = scale;
+    if ((flags & 2u) != 0) {
+        float2 at = (float2(id.xy) + 0.5) * float2(stencil_width, stencil_height) / float2(width, height);
+        uint2 s = min(uint2(at), uint2(stencil_width - 1, stencil_height - 1));
+        uint2 cell = s / 2;
+        uint word = mask.Load((cell.y * words + cell.x / 4) * 4);
+        float inside = float((word >> (8 * (cell.x & 3))) & 0xffu) / 4.0;
+        k = lerp(1.0, scale, saturate(inside));
+    }
+    target[id.xy] = c * k;
+}
+";
+
+/// The interior mask ([`make_mask`]): a thread a dword of the mask, four
+/// cells of 2 x 2 stencil texels, each cell's byte the count of its texels
+/// with one of `bits` (the stencil is in the green channel of both views of
+/// the plane; texels past the edge repeat the last).
+const MASK: &str = r"
+Texture2D<uint2> stencil : register(t0);
+RWByteAddressBuffer mask : register(u0);
+cbuffer C : register(b0) {
+    uint bits; uint width; uint height; uint words;
+    uint rows; uint unused0; uint unused1; uint unused2;
+};
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= words || id.y >= rows) return;
+    uint2 last = uint2(width - 1, height - 1);
+    uint word = 0;
+    for (uint k = 0; k < 4; k++) {
+        uint2 cell = uint2(id.x * 4 + k, id.y) * 2;
+        uint n = 0;
+        for (uint j = 0; j < 4; j++) {
+            uint2 p = min(cell + uint2(j & 1, j >> 1), last);
+            n += (stencil.Load(int3(int2(p), 0)).g & bits) != 0 ? 1u : 0u;
+        }
+        word |= n << (8 * k);
+    }
+    mask.Store((id.y * words + id.x) * 4, word);
 }
 ";
 
@@ -505,6 +863,9 @@ struct Pass {
     pipeline: ID3D12PipelineState,
     /// [`CLEAR`]'s, with the same root signature.
     clear: ID3D12PipelineState,
+    /// [`MASK`]'s, with the same root signature; none where it could not be
+    /// made (said once: the misses are scaled everywhere, the rest goes on).
+    mask: Option<ID3D12PipelineState>,
 }
 
 // SAFETY: D3D12 objects are free-threaded.
@@ -539,7 +900,8 @@ impl Pass {
         let srvs = D3D12_DESCRIPTOR_RANGE { NumDescriptors: 2, ..range(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 0) };
         let ranges = [srvs, range(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 2)];
         let params = [
-            crate::host::root_param_constants(0, 4),
+            // Eight: the fill sets four, the scaling and the mask eight.
+            crate::host::root_param_constants(0, 8),
             D3D12_ROOT_PARAMETER {
                 ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
                 Anonymous: D3D12_ROOT_PARAMETER_0 {
@@ -579,6 +941,19 @@ impl Pass {
                 CS: D3D12_SHADER_BYTECODE { pShaderBytecode: clear_code.as_ptr().cast(), BytecodeLength: clear_code.len() },
                 ..Default::default()
             })?;
+            let mask = interior_on()
+                .then(|| {
+                    let code = crate::host::compile(MASK, s!("main"), s!("cs_5_1"))?;
+                    device.CreateComputePipelineState::<ID3D12PipelineState>(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                        pRootSignature: std::mem::transmute_copy(&root),
+                        CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+                        ..Default::default()
+                    })
+                })
+                .and_then(|made| {
+                    made.map_err(|e| tracing::warn!(error = %e, "interior mask: no pipeline for it, the misses are scaled everywhere"))
+                        .ok()
+                });
             let views: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                 Type: kind,
                 NumDescriptors: VIEWS,
@@ -593,6 +968,7 @@ impl Pass {
                 root,
                 pipeline,
                 clear,
+                mask,
             })
         }
     }
@@ -616,14 +992,42 @@ fn usable(device: &ID3D12Device) -> bool {
 mod tests {
     use windows::core::s;
 
-    /// The fill's and the scaling's programs compile for the profile the
-    /// pass makes them with (a program that does not compile gives the pass
-    /// up for the run, only in a game).
+    /// The fill's, the scaling's and the interior mask's programs compile
+    /// for the profile the pass makes them with (a program that does not
+    /// compile gives the pass up for the run, only in a game).
     #[test]
     fn the_passes_programs_compile() {
-        for (what, source) in [("fill", super::SOURCE), ("scale", super::CLEAR)] {
+        for (what, source) in [("fill", super::SOURCE), ("scale", super::CLEAR), ("mask", super::MASK)] {
             let code = crate::host::compile(source, s!("main"), s!("cs_5_1"));
             assert!(code.is_ok_and(|c| !c.is_empty()), "{what} did not compile");
         }
+    }
+
+    /// A mask row holds every cell of 2 x 2 stencil texels, four to a
+    /// dword, and the largest stencil the buffer is for fits.
+    #[test]
+    fn mask_rows_cover_the_stencil() {
+        for width in [1u32, 2, 7, 8, 9, 960, 1280, 1920, 2560, 3840, 4096] {
+            let cells = width.div_ceil(2);
+            assert!(super::mask_words(width) * 4 >= cells, "width {width}");
+            assert!((super::mask_words(width) - 1) * 4 < cells, "width {width}");
+        }
+        let largest = u64::from(super::mask_words(4096)) * 4 * u64::from(4096u32.div_ceil(2));
+        assert!(largest <= super::MASK_BYTES);
+    }
+
+    /// The stencil plane is viewed in the format of the texture's family,
+    /// and only where the title's view is of the plane.
+    #[test]
+    fn stencil_views_by_family() {
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        assert_eq!(
+            super::stencil_view(DXGI_FORMAT_R32G8X24_TYPELESS, 22),
+            Some(DXGI_FORMAT_X32_TYPELESS_G8X24_UINT)
+        );
+        assert_eq!(super::stencil_view(DXGI_FORMAT_R24G8_TYPELESS, 47), Some(DXGI_FORMAT_X24_TYPELESS_G8_UINT));
+        assert_eq!(super::stencil_view(DXGI_FORMAT_R32G8X24_TYPELESS, 21), None);
+        assert_eq!(super::stencil_view(DXGI_FORMAT_R24G8_TYPELESS, 22), None);
+        assert_eq!(super::stencil_view(DXGI_FORMAT_R32_TYPELESS, 22), None);
     }
 }
