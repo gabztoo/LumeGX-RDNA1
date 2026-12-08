@@ -184,6 +184,18 @@ fn miss_scale() -> f32 {
     })
 }
 
+/// Whether the misses' scaling also turns what is not a number black
+/// (`LARP_RT_FINITE`, on unless `0`): a texel of the reflections' colour
+/// holding an infinity or a NaN is written as zero instead of scaled. A NaN
+/// times the scale stays a NaN, and the spatial filter behind it and the
+/// temporal resolve after it would carry it on into blocks that stay. Old
+/// Wolf v0.3.3 (bymsec/victory-rx580 6f69333, 7def546) guards the lighting
+/// images it writes so. Finite texels are scaled as before.
+fn finite_only() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("LARP_RT_FINITE").is_ok_and(|v| v.trim() == "0"))
+}
+
 /// For the window's title: the fill and the misses' scale while sweeping.
 pub(crate) fn title() -> String {
     let mut t = String::new();
@@ -374,7 +386,8 @@ fn reflections_cleared() -> bool {
 
 /// The reflections' colour times `scale`: 0 behind the spatial filter (cleared
 /// for the next frame), the misses' scale behind `CS_RayMiss` (the same root
-/// signature, null views for its two textures, the scaling pipeline).
+/// signature, null views for its two textures, the scaling pipeline), which
+/// writes a texel that is not a number as zero ([`finite_only`]).
 fn scale_reflections(list: &HostList, state: &mut crate::draw::State, scale: f32) {
     let target = REFLECTIONS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(Weak::upgrade);
     let Some(target) = target else { return };
@@ -398,7 +411,7 @@ fn scale_reflections(list: &HostList, state: &mut crate::draw::State, scale: f32
         ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
         Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV { MipSlice: 0, PlaneSlice: 0 } },
     };
-    let constants = [scale.to_bits(), width, height, 0];
+    let constants = [scale.to_bits(), width, height, u32::from(scale > 0.0 && finite_only())];
     let barrier = |before: D3D12_BARRIER_SYNC, after: D3D12_BARRIER_SYNC| D3D12_GLOBAL_BARRIER {
         SyncBefore: before,
         SyncAfter: after,
@@ -459,15 +472,25 @@ void main(uint3 id : SV_DispatchThreadID)
 ";
 
 /// Scales every texel of `u0` (the reflections' colour, [`scale_reflections`];
-/// 0 clears it without reading it).
+/// 0 clears it without reading it). With `finite` a texel whose colour holds
+/// an infinity or a NaN is written as zero ([`finite_only`]); the test is on
+/// the bits, every exponent bit set, as the compiler may take `isnan` and
+/// `isfinite` for false.
 const CLEAR: &str = r"
 RWTexture2D<float4> target : register(u0);
-cbuffer C : register(b0) { float scale; uint width; uint height; float unused; };
+cbuffer C : register(b0) { float scale; uint width; uint height; uint finite; };
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID)
 {
     if (id.x >= width || id.y >= height) return;
-    target[id.xy] = scale > 0.0 ? target[id.xy] * scale : float4(0.0, 0.0, 0.0, 0.0);
+    if (scale <= 0.0) {
+        target[id.xy] = float4(0.0, 0.0, 0.0, 0.0);
+        return;
+    }
+    float4 c = target[id.xy];
+    if (finite != 0 && any((asuint(c.rgb) & 0x7f800000u) == 0x7f800000u))
+        c = float4(0.0, 0.0, 0.0, 0.0);
+    target[id.xy] = c * scale;
 }
 ";
 
@@ -587,4 +610,20 @@ fn usable(device: &ID3D12Device) -> bool {
         && support.Support1.0 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0 != 0
         && support.Support2.0 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD.0 != 0
         && support.Support2.0 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE.0 != 0
+}
+
+#[cfg(test)]
+mod tests {
+    use windows::core::s;
+
+    /// The fill's and the scaling's programs compile for the profile the
+    /// pass makes them with (a program that does not compile gives the pass
+    /// up for the run, only in a game).
+    #[test]
+    fn the_passes_programs_compile() {
+        for (what, source) in [("fill", super::SOURCE), ("scale", super::CLEAR)] {
+            let code = crate::host::compile(source, s!("main"), s!("cs_5_1"));
+            assert!(code.is_ok_and(|c| !c.is_empty()), "{what} did not compile");
+        }
+    }
 }

@@ -154,8 +154,7 @@ default because character shadows flickered. **Here: no.** larp-gpu skips no dra
 
 - `ambient: LARP_RT_FINITE` (separate commit): the guard above, a test that the pass's two programs compile, the switch
   in `docs/environment-variables.md`.
-- Not done: no game run (nothing here is checked on screen). `cargo test -p larp-gpu -p larp-shader`: see the commit
-  message.
+- Not done: no game run, so nothing here is checked on screen.
 
 Follow-ups outside these four items: Old Wolf lowers the title's "highest" threads
 (`VICTORY_TITLE_HIGHEST`, `VICTORY_TITLE_PRIORITY_MAX`, its `victory-hle/src/modules/kernel.rs:428-497`) against
