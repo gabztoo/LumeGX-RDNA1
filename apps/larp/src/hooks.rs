@@ -2040,6 +2040,32 @@ pub fn rain_height_range(blake3_hex: &str, base: usize) {
 /// among them the frame-rate cap of `LARP_FRAME_RATE`) reach the title
 /// at its own points. Call before the title runs, after the settings are
 /// loaded.
+/// Holds the title's world LOD scale at the value the layer's `lod_scale`
+/// option asked for, in the image at `base` (`larp_game::hooks::LodScale`):
+/// the title's LOD start-up stores 1.0 into it and a subsystem init 0.0, so
+/// the setting was ignored after the first seconds. The check runs inside
+/// the settings manager update's condition, every frame in the world; when
+/// that is not hooked, a thread every half second. Call after `settings`,
+/// before the title runs. (larpcity 58a733cb, #1937.)
+pub fn lod_scale(blake3_hex: &str, base: usize) {
+    let Some(r) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.lod_scale.as_ref()) else {
+        tracing::warn!("hook: none for this build (lod scale hold): the title's LOD start-up wins after it runs");
+        return;
+    };
+    larp_hle::settings::lod_scale_at(base + r.scale);
+    if larp_hle::settings::live() {
+        return;
+    }
+    tracing::info!("settings: the update's condition is not watched: object detail distance held by a thread");
+    let started = std::thread::Builder::new().name("larp-lod".to_owned()).spawn(|| loop {
+        larp_hle::settings::lod_scale_once();
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    });
+    if let Err(error) = started {
+        tracing::warn!("settings: object detail distance is not held, its thread did not start: {error}");
+    }
+}
+
 pub fn settings(blake3_hex: &str, base: usize) {
     let Some(m) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.settings.as_ref()) else {
         tracing::warn!("hook: none for this build (frame_settings_mgr_apply): the title's settings are not changed");
