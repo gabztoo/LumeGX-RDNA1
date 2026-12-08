@@ -119,7 +119,10 @@ pub(crate) fn placed(waited: bool) {
 }
 
 /// Whether a mesh pipeline whose compute pass writes an index list draws its records indexed
-/// (`LARP_MESH_RECORDS_INDEXED`, on unless `0` or `off`): the card shades each vertex of a
+/// (`LARP_MESH_RECORDS_INDEXED=1`; off by default: play29 on an RX 5700 XT drew the street's
+/// records slower so, 27 ms a frame against 22, the transitions of the list a part adding to
+/// what costs there, some 3,750 parts a frame of 12 us each whatever they draw): the card
+/// shades each vertex of a
 /// group once and reuses it for every primitive that names it
 /// (`larp_shader::emit::mesh_records_vs_indexed`), where the plain draw shades three corners of
 /// every primitive the program may declare (on an RX 5700 XT the records' draws were the
@@ -128,12 +131,10 @@ pub(crate) fn placed(waited: bool) {
 pub(crate) fn indexed_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("LARP_MESH_RECORDS_INDEXED")
-            .map(|v| {
-                let v = v.trim();
-                v != "0" && !v.eq_ignore_ascii_case("off")
-            })
-            .unwrap_or(true);
+        let on = std::env::var("LARP_MESH_RECORDS_INDEXED").is_ok_and(|v| {
+            let v = v.trim();
+            v == "1" || v.eq_ignore_ascii_case("on")
+        });
         tracing::info!(on, "mesh records: drawn indexed, each vertex shaded once (LARP_MESH_RECORDS_INDEXED)");
         on
     })
@@ -242,6 +243,34 @@ pub(crate) fn barriers(list: &ID3D12GraphicsCommandList, barriers: &[Option<D3D1
         // SAFETY: an open list; the buffers live as long as the process.
         unsafe { list.ResourceBarrier(&some) };
     }
+}
+
+/// Parts of mesh dispatches run as records: of direct dispatches, of indirect executions (every
+/// part of every record up to the execution's most, run whether its groups are there or not),
+/// indirect executions, and the largest most of one.
+static PARTS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// A part of a mesh dispatch run as records was recorded (`indirect`: of an indirect execution).
+pub(crate) fn part(indirect: bool) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let n = PARTS[usize::from(indirect)].fetch_add(1, Relaxed) + 1;
+    let all = n + PARTS[usize::from(!indirect)].load(Relaxed);
+    if all % 250_000 == 0 {
+        tracing::info!(
+            direct = PARTS[0].load(Relaxed),
+            indirect = PARTS[1].load(Relaxed),
+            indirect_executions = PARTS[2].load(Relaxed),
+            largest_most = PARTS[3].load(Relaxed),
+            "mesh records: parts so far, of direct dispatches and of indirect executions (each record's parts up to their most)"
+        );
+    }
+}
+
+/// An indirect execution of mesh dispatches run as records, of at most `most` records.
+pub(crate) fn indirect_execution(most: u32) {
+    use std::sync::atomic::Ordering::Relaxed;
+    PARTS[2].fetch_add(1, Relaxed);
+    PARTS[3].fetch_max(u64::from(most), Relaxed);
 }
 
 /// A UAV barrier on the records' buffer.

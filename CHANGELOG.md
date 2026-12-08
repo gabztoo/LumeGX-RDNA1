@@ -13,7 +13,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   culled whole). Programs with per-primitive outputs, or whose pixel shader reads the primitive id,
   keep the plain draw. Measured before it (play27, play28): the street's frame stayed at 83 ms with a
   third of the pixels, and the records' draws were 22 ms of the frame against 15 for their compute.
-  `LARP_MESH_RECORDS_INDEXED=0` keeps the plain draw; `LARP_MESH_INDICES_MB` sizes the list.
+  Off by default (`LARP_MESH_RECORDS_INDEXED=1`): in play29 the street drew slower with it, 27 ms a
+  frame of records' draws against 22, its transitions adding to what costs there, some 3,750 parts a
+  frame of about 12 us each whatever they draw. `LARP_MESH_INDICES_MB` sizes the list.
 - **Mesh records in a ring** (cards without mesh shaders, RX 5700 XT): each part of a mesh dispatch
   writes its records at a place of its own in the records' buffer, so its compute pass no longer
   waits for the draw before it: one GPU drain a mesh dispatch instead of two. Measured before it

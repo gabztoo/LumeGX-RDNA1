@@ -4934,12 +4934,15 @@ impl State {
                 let (at, wait) = self.records_place(list, buffer, u64::from(n) * u64::from(r.record_bytes));
                 // (after the last use of the place: a draw of the list's, or one before it; the
                 // list's draw before has read the index list)
-                let to_write = ix.and_then(|ix| {
+                // (drawn plain, the list is only ever written: promoted to an unordered access
+                // view by its first write, no transitions)
+                let to_write = ix.filter(|_| indexed).and_then(|ix| {
                     let t = crate::meshrecords::transition(ix, ix_state, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
                     ix_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
                     t
                 });
                 crate::meshrecords::barriers(l, &[wait.then(|| crate::meshrecords::uav(buffer)), to_write]);
+                crate::meshrecords::part(false);
                 self.records_at(list, p, r, buffer.gpu + at);
                 // (with the card's time summed: the records' compute pass apart from their draw)
                 crate::cardzones::mark(list, r.cs.pso.as_raw() as u64, || crate::cardzones::pipeline(&r.cs));
@@ -5161,16 +5164,18 @@ impl State {
                 }));
             }
             let mut ix_state = D3D12_RESOURCE_STATE_COMMON;
+            crate::meshrecords::indirect_execution(max);
             for record in 0..max {
                 for k in 0..parts {
                     let off = at + u64::from(record * written + k) * crate::indirect::RECORD_PART_BYTES;
                     let (place, wait) = self.records_place(list, buffer, part_bytes);
-                    let to_write = ix.and_then(|ix| {
+                    let to_write = ix.filter(|_| indexed).and_then(|ix| {
                         let t = crate::meshrecords::transition(ix, ix_state, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
                         ix_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
                         t
                     });
                     crate::meshrecords::barriers(l, &[wait.then(|| crate::meshrecords::uav(buffer)), to_write]);
+                    crate::meshrecords::part(true);
                     self.records_at(list, p, r, buffer.gpu + place);
                     crate::cardzones::mark(list, r.cs.pso.as_raw() as u64, || crate::cardzones::pipeline(&r.cs));
                     l.SetPipelineState(&r.cs.pso);
