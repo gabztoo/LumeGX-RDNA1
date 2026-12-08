@@ -3,9 +3,13 @@
 //! whose groups each write a record of what they output (`larp_shader::emit::mesh_records`) into
 //! one buffer of ours, then a draw of ours reads the records back: one instance a group, three
 //! vertices a primitive (`crate::pipeline::host::MeshRecords`, `crate::draw`). The buffer stays
-//! an unordered access view for both: a UAV barrier orders the compute pass before the draw and
-//! the draw before the next pass that writes it. A dispatch whose records do not fit runs in
-//! parts.
+//! an unordered access view for both: a UAV barrier orders the compute pass before the draw.
+//! Each part of a dispatch writes at a place of its own in the buffer, taken in turn as a ring
+//! through a host list ([`ring_on`], `crate::draw::State::records_place`): the next part's
+//! compute pass needs no barrier behind the draw before it, only at the list's first part and
+//! when the ring goes round. Before, every part wrote at the start, and a barrier before each
+//! compute pass made the card finish the draw before (two drains a mesh dispatch, which were
+//! most of the card's time on an RX 5700 XT). A dispatch whose records do not fit runs in parts.
 
 use std::sync::OnceLock;
 
@@ -81,6 +85,37 @@ pub(crate) fn records() -> Option<&'static Records> {
         Some(Records { buffer, gpu, bytes: size })
     })
     .as_ref()
+}
+
+/// Whether parts of mesh dispatches take places of their own in the records' buffer
+/// (`LARP_MESH_RECORDS_RING`, on unless `0` or `off`), so that the draw before a part's compute
+/// pass is not waited for. Off: every part at the start, with a barrier before it.
+pub(crate) fn ring_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_MESH_RECORDS_RING")
+            .map(|v| {
+                let v = v.trim();
+                v != "0" && !v.eq_ignore_ascii_case("off")
+            })
+            .unwrap_or(true);
+        tracing::info!(on, "mesh records: each part at a place of its own in the buffer, no wait for the draw before (LARP_MESH_RECORDS_RING)");
+        on
+    })
+}
+
+/// Parts placed in the ring and those of them that waited (a list's first, or the ring going
+/// round), for the line every few thousand parts.
+static PLACED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// A part took its place in the ring ([`ring_on`]); `waited`: with a barrier before it.
+pub(crate) fn placed(waited: bool) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let n = PLACED[0].fetch_add(1, Relaxed) + 1;
+    let w = PLACED[1].fetch_add(u64::from(waited), Relaxed) + u64::from(waited);
+    if n == 1_000 || n % 200_000 == 0 {
+        tracing::info!(parts = n, waited = w, "mesh records: parts placed in the ring, those after a barrier");
+    }
 }
 
 /// A UAV barrier on the records' buffer.

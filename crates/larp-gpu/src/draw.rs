@@ -417,6 +417,11 @@ pub(crate) struct State {
     /// asked the list about: a bind of the same takes no lock of the list's.
     /// Cached `(list_id, heaps, gpu)` for `heap_buffers` ([0]) and `view_shifts` ([1]).
     heap_tables: [(u64, [usize; 2], u64); 2],
+    /// The mesh records' ring in the host list ([`HostList::id`], the next free byte of the
+    /// records' buffer): each part of a mesh dispatch run as records writes at a place of its
+    /// own, so no barrier stands between a part's draw and the next part's compute pass
+    /// ([`State::records_place`], `crate::meshrecords::ring_on`).
+    records_ring: (u64, u64),
     /// The dynamic slots the list holds: title heap, first, count; given
     /// back when the list has run, is reset or released.
     dynamic: Vec<(usize, u32, u32)>,
@@ -2095,6 +2100,7 @@ impl State {
             sent: _,
             host_heaps,
             heap_tables,
+            records_ring,
             dynamic,
             held,
             live,
@@ -2154,6 +2160,7 @@ impl State {
         *host_roots = [0; 2];
         *host_heaps = [0; 2];
         *heap_tables = [(0, [0; 2], 0); 2];
+        *records_ring = (0, 0);
         dynamic.reuse();
         held.reuse();
         live.end();
@@ -4898,8 +4905,12 @@ impl State {
             let mut first = 0;
             while first < x {
                 let n = (x - first).min(per_part);
-                // (after the last use of the buffer: a draw of the list's, or one before it)
-                crate::meshrecords::barrier(l, buffer);
+                let (at, wait) = self.records_place(list, buffer, u64::from(n) * u64::from(r.record_bytes));
+                if wait {
+                    // (after the last use of the place: a draw of the list's, or one before it)
+                    crate::meshrecords::barrier(l, buffer);
+                }
+                self.records_at(list, p, r, buffer.gpu + at);
                 l.SetPipelineState(&r.cs.pso);
                 if let Some((param, dword)) = base {
                     l.SetComputeRoot32BitConstant(param, first, dword);
@@ -4957,6 +4968,53 @@ impl State {
         }
         #[cfg(feature = "diagnostics")]
         self.note_views(list, false, None);
+    }
+
+    /// Where in the records' buffer the next part of a mesh dispatch run as records writes its
+    /// `bytes` of records, and whether a UAV barrier must come before its compute pass: at the
+    /// list's first part (the list's last use of the buffer, or one before the list, may still
+    /// read anywhere), and when the ring goes round to the start. Elsewhere the place is one no
+    /// command of the list has used since the last barrier: the barrier between a part's
+    /// compute pass and its draw orders it, and the draw before needs no wait. With the ring off
+    /// (`LARP_MESH_RECORDS_RING=0`) every part writes at the start after a barrier, as before.
+    fn records_place(&mut self, list: &HostList, buffer: &crate::meshrecords::Records, bytes: u64) -> (u64, bool) {
+        if !crate::meshrecords::ring_on() {
+            return (0, true);
+        }
+        let id = list.id();
+        let (ring_list, next) = &mut self.records_ring;
+        let mut wait = false;
+        if *ring_list != id {
+            *ring_list = id;
+            *next = 0;
+            wait = true;
+        }
+        if next.saturating_add(bytes) > buffer.bytes {
+            *next = 0;
+            wait = true;
+        }
+        let at = *next;
+        // (root views of raw buffers want 4-byte addresses; a line apart keeps parts in caches
+        // of their own)
+        *next = at.saturating_add(bytes).next_multiple_of(256);
+        crate::meshrecords::placed(wait);
+        (at, wait)
+    }
+
+    /// The records' root views of both passes of a mesh pipeline run as records (`r`'s compute
+    /// pass, `p`'s draw) at `gpu`, a part's place in the records' buffer.
+    fn records_at(&mut self, list: &HostList, p: &HostPipeline, r: &MeshRecords, gpu: u64) {
+        for (pipeline, compute) in [(&r.cs, true), (p, false)] {
+            for stage in &pipeline.stages {
+                for &(slot, param) in &stage.root_uavs {
+                    if slot == larp_shader::emit::SLOT_MESH_RECORDS {
+                        // SAFETY: an open list with both pipelines' root signatures set
+                        // (`State::bind_mesh_records`); the buffer lives as long as the process.
+                        unsafe { self.sent.set(list, compute, param, Arg::Uav, gpu) };
+                    }
+                }
+            }
+        }
     }
 
     /// An indirect execution of mesh dispatches (`max` records `stride` bytes apart at `src`,
@@ -5024,10 +5082,16 @@ impl State {
         // its parts written before the clamp's barrier; the signatures are cached.
         unsafe {
             l.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(4));
+            // A part runs at most this many groups: its records' place.
+            let part_bytes = u64::from(per_part.min(crate::indirect::most_record_groups())) * u64::from(r.record_bytes);
             for record in 0..max {
                 for k in 0..parts {
                     let off = at + u64::from(record * written + k) * crate::indirect::RECORD_PART_BYTES;
-                    crate::meshrecords::barrier(l, buffer);
+                    let (place, wait) = self.records_place(list, buffer, part_bytes);
+                    if wait {
+                        crate::meshrecords::barrier(l, buffer);
+                    }
+                    self.records_at(list, p, r, buffer.gpu + place);
                     l.SetPipelineState(&r.cs.pso);
                     if let Some((param, dword)) = base {
                         l.SetComputeRoot32BitConstant(param, k * per_part, dword);

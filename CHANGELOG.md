@@ -6,6 +6,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Added
+- **Mesh records in a ring** (cards without mesh shaders, RX 5700 XT): each part of a mesh dispatch
+  writes its records at a place of its own in the records' buffer, so its compute pass no longer
+  waits for the draw before it: one GPU drain a mesh dispatch instead of two. Measured before it
+  (play24, `LARP_CARD_TIMES`): the card 90% busy, mesh record draws 19 of the 32 ms named a frame.
+  `LARP_MESH_RECORDS_RING=0` keeps the old order.
 - **The title's graphics heap written straight into card memory** where the host has CPU-visible card
   heaps (Resizable BAR / Smart Access Memory): no copy-queue copies of the heap (some 28 MB in about
   3,600 copies a frame) and no submission waiting on them; fewer long frames. `LARP_FED_MAPPED=0` keeps
