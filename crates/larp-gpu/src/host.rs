@@ -697,6 +697,21 @@ pub(crate) fn references(object: &impl Interface) -> u32 {
     }
 }
 
+/// One sweep at a time ([`Host::sweep_before_submit`]): `None` while another
+/// thread sweeps.
+fn try_enter_sweep(flag: &std::sync::atomic::AtomicBool) -> Option<SweepGuard<'_>> {
+    if flag.swap(true, Ordering::Acquire) { None } else { Some(SweepGuard(flag)) }
+}
+
+/// Lets the sweep's flag go when dropped (also on a panic).
+struct SweepGuard<'a>(&'a std::sync::atomic::AtomicBool);
+
+impl Drop for SweepGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 /// Once a second, before a submission starts: lets go of what nothing
 /// names any more (copies of windows of title memory).
 fn sweep() {
@@ -9420,6 +9435,25 @@ impl Host {
     /// queue `queue` (the graphics queue without `late`), behind the flights
     /// `after` names, and what is to be done once they have run comes back
     /// with the submission lock still held.
+    /// Runs [`sweep`] before a submission, outside the submission lock
+    /// (`self.submitted`): at once when no flights are in the air, else after
+    /// [`SWEEP_SETTLE_MS`] (`stage::sweep` and `shadow::let_go_idle` guard
+    /// in-flight resources by idle frames, references and deferred
+    /// retirement). One thread sweeps at a time; another submission meanwhile
+    /// goes on without it. From larpcity e33e3692 (#3986), where the sweep
+    /// ran under the lock and every other thread's submission waited.
+    fn sweep_before_submit(&self, late: bool) {
+        tick();
+        let behind = late && flying();
+        static SWEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        static SWEEPING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        let due = !behind || now_ms() > SWEPT.load(Ordering::Relaxed) + SWEEP_SETTLE_MS;
+        if due && let Some(_guard) = try_enter_sweep(&SWEEPING) {
+            sweep();
+            SWEPT.store(now_ms(), Ordering::Relaxed);
+        }
+    }
+
     fn submit<'a>(
         &'a self,
         runs: &[&HostList],
@@ -9441,6 +9475,10 @@ impl Host {
         crate::copystat::submission_begins();
         // Diagnostics: the phases of the submission (`crate::vmcalls`).
         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::Begin);
+        // The sweep, before the submission lock (larpcity e33e3692, #3986):
+        // other threads' submissions no longer wait behind it.
+        crate::submitzones::to(crate::submitzones::Place::Sweep);
+        self.sweep_before_submit(late);
         // One submission at a time from preparation to copy-back: snapshots
         // and the ranges shaders write are per host copy, not per submission.
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
@@ -9472,24 +9510,6 @@ impl Host {
             } else {
                 self.settle(&mut submitted, why);
             }
-        }
-        crate::submitzones::to(crate::submitzones::Place::Sweep);
-        tick();
-        let behind = late && flying();
-        // Before this submission counts as started: what the sweep lets go
-        // of is named by no list, and nothing runs now (behind flights the
-        // sweep waits for a submission that finds none in the air: there is
-        // one at every present).
-        static SWEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        if !behind {
-            sweep();
-            SWEPT.store(now_ms(), Ordering::Relaxed);
-        } else if now_ms() > SWEPT.load(Ordering::Relaxed) + SWEEP_SETTLE_MS {
-            // Run sweep without draining the GPU pipeline: stage::sweep and
-            // shadow::let_go_idle guard in-flight resources via IDLE_FRAMES,
-            // refcounts, and deferred retirement (`retire_release`).
-            sweep();
-            SWEPT.store(now_ms(), Ordering::Relaxed);
         }
         crate::submitzones::to(crate::submitzones::Place::Begin);
         let behind = late && flying();
