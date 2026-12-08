@@ -164,22 +164,74 @@ fn record_times() -> bool {
     *ON.get_or_init(|| std::env::var("LARP_RECORD_TIMES").is_ok_and(|v| v.trim() == "1"))
 }
 
-/// Nanoseconds the title's threads spent in the layer's commands and the
-/// commands, since the last report ([`record_times`]).
-static RECORDED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+/// The kinds of the title's commands [`record_times`] sums apart.
+pub(crate) const SITES: [&str; 9] = [
+    "root arguments, pipeline and other setters",
+    "draws",
+    "indexed draws",
+    "dispatches",
+    "mesh dispatches",
+    "indirect executions",
+    "targets, viewports and other states set at once",
+    "of all those, the gathered mesh executions run (State::flush_mesh)",
+    "other commands",
+];
+pub(crate) const SITE_SETTER: usize = 0;
+pub(crate) const SITE_DRAW: usize = 1;
+pub(crate) const SITE_INDEXED: usize = 2;
+pub(crate) const SITE_DISPATCH: usize = 3;
+pub(crate) const SITE_MESH: usize = 4;
+pub(crate) const SITE_INDIRECT: usize = 5;
+pub(crate) const SITE_STATE: usize = 6;
+pub(crate) const SITE_FLUSH: usize = 7;
+pub(crate) const SITE_OTHER: usize = 8;
 
-/// What [`RECORDED`] holds, zeroed: nanoseconds and commands.
-pub(crate) fn take_record_times() -> Option<(u64, u64)> {
+/// Nanoseconds the title's threads spent in the layer's commands and the
+/// commands, by kind ([`SITES`]), since the last report ([`record_times`]).
+static RECORDED: [[std::sync::atomic::AtomicU64; 2]; 9] =
+    [const { [const { std::sync::atomic::AtomicU64::new(0) }; 2] }; 9];
+
+/// What [`RECORDED`] holds, zeroed: by kind, nanoseconds and commands.
+pub(crate) fn take_record_times() -> Option<[(u64, u64); 9]> {
     use std::sync::atomic::Ordering::Relaxed;
-    record_times().then(|| (RECORDED[0].swap(0, Relaxed), RECORDED[1].swap(0, Relaxed)))
+    record_times().then(|| std::array::from_fn(|k| (RECORDED[k][0].swap(0, Relaxed), RECORDED[k][1].swap(0, Relaxed))))
+}
+
+/// Adds `started`'s time to kind `site` ([`record_times`]).
+pub(crate) fn recorded(site: usize, started: std::time::Instant) {
+    use std::sync::atomic::Ordering::Relaxed;
+    RECORDED[site][0].fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
+    RECORDED[site][1].fetch_add(1, Relaxed);
+}
+
+/// Whether [`record_times`] is on (for the layer's own timed parts).
+pub(crate) fn timing() -> bool {
+    record_times()
+}
+
+/// [`with_state`] of a command of kind `site` ([`SITES`]).
+pub(crate) fn with_state_at(
+    this: This,
+    site: usize,
+    f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State),
+) {
+    with_state_as_at(this, true, site, f);
 }
 
 fn with_state_as(this: This, flush: bool, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
+    with_state_as_at(this, flush, if flush { SITE_OTHER } else { SITE_SETTER }, f);
+}
+
+fn with_state_as_at(
+    this: This,
+    flush: bool,
+    site: usize,
+    f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State),
+) {
     if record_times() {
         let started = std::time::Instant::now();
         with_state_timed(this, flush, f);
-        RECORDED[0].fetch_add(started.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
-        RECORDED[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        recorded(site, started);
     } else {
         with_state_timed(this, flush, f);
     }
@@ -2073,7 +2125,7 @@ extern "system" fn ignored_state(_: This) {}
 /// The title's draw state (decision 0007, step 3), kept for its draws or
 /// set on the host list at once. Without a host GPU these do nothing.
 mod state {
-    use super::{This, with_state, with_state_lazy};
+    use super::{This, with_state, with_state_at, with_state_lazy};
     use crate::draw::{IndexView, VertexView};
     use windows::Win32::Foundation::RECT;
     use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
@@ -2088,7 +2140,7 @@ mod state {
     }
 
     pub(super) extern "system" fn topology(this: This, topology: u32) {
-        with_state(this, |list, s| s.set_topology(list, topology));
+        with_state_at(this, super::SITE_STATE, |list, s| s.set_topology(list, topology));
     }
     pub(super) extern "system" fn viewports(
         this: This,
@@ -2097,10 +2149,10 @@ mod state {
     ) {
         // (Through the draw state, which keeps them for the host list
         // that continues this one after a cut: `State::replay`.)
-        with_state(this, |list, s| s.set_viewports(list, items(viewports, count)));
+        with_state_at(this, super::SITE_STATE, |list, s| s.set_viewports(list, items(viewports, count)));
     }
     pub(super) extern "system" fn scissors(this: This, count: u32, rects: *const RECT) {
-        with_state(this, |list, s| s.set_scissors(list, items(rects, count)));
+        with_state_at(this, super::SITE_STATE, |list, s| s.set_scissors(list, items(rects, count)));
     }
     pub(super) extern "system" fn blend_factor(this: This, factor: *const [f32; 4]) {
         with_state(this, |list, s| {
@@ -2109,10 +2161,10 @@ mod state {
         });
     }
     pub(super) extern "system" fn stencil_ref(this: This, reference: u32) {
-        with_state(this, |list, s| s.set_stencil_ref(list, reference));
+        with_state_at(this, super::SITE_STATE, |list, s| s.set_stencil_ref(list, reference));
     }
     pub(super) extern "system" fn depth_bounds(this: This, min: f32, max: f32) {
-        with_state(this, |list, s| s.set_depth_bounds(list, min, max));
+        with_state_at(this, super::SITE_STATE, |list, s| s.set_depth_bounds(list, min, max));
     }
     pub(super) extern "system" fn quad_mask(this: This, mask: u64) {
         with_state_lazy(this, |_, s| s.set_quad_mask(mask));
@@ -2278,7 +2330,7 @@ mod state {
         };
         // SAFETY: the title passes a handle or null.
         let depth = unsafe { depth.as_ref() }.copied().unwrap_or(0);
-        with_state(this, |list, s| s.set_targets(list, &handles, depth));
+        with_state_at(this, super::SITE_STATE, |list, s| s.set_targets(list, &handles, depth));
     }
     pub(super) extern "system" fn draw(
         this: This,
@@ -2289,19 +2341,19 @@ mod state {
     ) {
         let _zone = larp_tracy::zone_fine!("list: draw");
         super::count_draw();
-        with_state(this, |list, s| {
+        with_state_at(this, super::SITE_DRAW, |list, s| {
             s.draw(list, vertices, instances, first, first_instance)
         });
     }
     pub(super) extern "system" fn dispatch(this: This, x: u32, y: u32, z: u32) {
         let _zone = larp_tracy::zone_fine!("list: dispatch");
         super::count_dispatch();
-        with_state(this, |list, s| s.dispatch(list, x, y, z, false));
+        with_state_at(this, super::SITE_DISPATCH, |list, s| s.dispatch(list, x, y, z, false));
     }
     /// `DispatchX`; `threads`: x, y and z count threads.
     pub(super) fn dispatch_x(this: This, x: u32, y: u32, z: u32, threads: bool) {
         super::count_dispatch();
-        with_state(this, |list, s| s.dispatch(list, x, y, z, threads));
+        with_state_at(this, super::SITE_DISPATCH, |list, s| s.dispatch(list, x, y, z, threads));
     }
     /// `DispatchMesh(x, y, z)` (the PC method of List6); the title's mesh
     /// programs take `x` groups only.
@@ -2312,7 +2364,7 @@ mod state {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!(x, y, z, "mesh dispatches: one with y or z groups; only x is run (said once)"));
         }
-        with_state(this, |list, s| s.dispatch_mesh(list, x));
+        with_state_at(this, super::SITE_MESH, |list, s| s.dispatch_mesh(list, x));
     }
     /// `DispatchMeshX(x, flags, indirect arguments, payload)`.
     /// shortcut: dispatches whose group count is in GPU memory (indirect)
@@ -2331,7 +2383,7 @@ mod state {
             ONCE.call_once(|| tracing::warn!("mesh dispatches: an indirect one dropped (said once)"));
             return;
         }
-        with_state(this, |list, s| s.dispatch_mesh(list, x));
+        with_state_at(this, super::SITE_MESH, |list, s| s.dispatch_mesh(list, x));
     }
     pub(super) extern "system" fn draw_indexed(
         this: This,
@@ -2343,7 +2395,7 @@ mod state {
     ) {
         let _zone = larp_tracy::zone_fine!("list: draw");
         super::count_draw();
-        with_state(this, |list, s| {
+        with_state_at(this, super::SITE_INDEXED, |list, s| {
             s.draw_indexed(list, indices, instances, first, base, first_instance)
         });
     }
@@ -2389,7 +2441,7 @@ extern "system" fn execute_indirect(
         const DISPATCH_SINGLE: u32 = 105;
         let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
         // (a non-mesh execution runs the gathered mesh ones first itself)
-        with_state_lazy(this, |list, s| {
+        with_state_as_at(this, false, SITE_INDIRECT, |list, s| {
             ran = s.execute_indirect(list, (kind, stride, max), address, counter);
             if kind != DISPATCH {
                 s.queried(list, ran);

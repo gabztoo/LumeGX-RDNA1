@@ -5248,6 +5248,7 @@ impl State {
         let Some(buffer) = crate::meshrecords::records() else {
             return;
         };
+        let timed = crate::list::timing().then(std::time::Instant::now);
         let l = &list.list;
         crate::cardzones::own(list, "layer: mesh records batch, clamps");
         // What read or wrote the records before; then the place back to 0, before the clamps.
@@ -5329,6 +5330,9 @@ impl State {
         // A direct mesh dispatch after the batch waits for its draws before writing the
         // records' buffer again (`State::records_place`: as a list's first part).
         self.records_ring = (0, 0);
+        if let Some(started) = timed {
+            crate::list::recorded(crate::list::SITE_FLUSH, started);
+        }
     }
 
     /// An indirect execution of mesh dispatches (`max` records `stride` bytes apart at `src`,
