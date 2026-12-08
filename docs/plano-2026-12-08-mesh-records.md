@@ -22,6 +22,25 @@ de quadros desligada.
 - Ainda são uns 2.700 pedaços de desenho por quadro na rua, a uns 5 µs cada. Juntar pedaços
   (item 3) continua sendo o maior ganho possível do lado da GPU.
 
+## Resultado de 08/12 (noite): play34 a play40
+
+| Teste | Mudança | Resultado |
+|---|---|---|
+| play34 | Draws indiretos de mesh em lote (`LARP_MESH_RECORDS_BATCH`, 32, `c8237a76`) | mesh shaders na rua ~21 → ~15 ms; placa 63-66 → 46-54 ms; **agora o limite é a CPU** (88%) |
+| play35/36 | Medição de CPU por thread | o jogo usa ~5,7 dos 8 processadores lógicos; o app do Claude ~0,4 |
+| play37 | `LARP_RECORD_TIMES=1` | as threads do jogo passam ~160 ms de CPU por quadro dentro dos comandos do layer (28.500 comandos, 5,6 µs cada) |
+| play38 | Por tipo de comando | draws indiretos ~75 ms (4.060, 19 µs cada), dispatches ~25 ms; com binóculo/tiro: 43.500 comandos, 190-250 ms |
+| play39 | Partes do bind | binds 86 ms (8.354, 10,5 µs): tabelas e listas 44,5 ms (4,1 µs por estágio), views de raiz 20 ms |
+| play40 | Amostrador externo (`tools/rip-sampler.ps1`) | trabalho real (sem esperas): jogo ~37%, layer gráfico ~18%, driver AMD + D3D12 ~10%, áudio ~8%, arquivos/descompressão ~5%, memcpy/alocador ~7% |
+
+- O custo do layer está **espalhado**: não há uma função que sozinha pese mais que ~1,5% do
+  trabalho. O maior grupo é a montagem das tabelas de descritores (`stage_lists`, `list_entry`,
+  `descriptor::stage::{quick,take,take_entry,staged_record}`, `shape_number`), ~2-3% do trabalho.
+- `NtReadFile` aparece com 16% das amostras "de trabalho", mas são threads paradas em leitura de
+  arquivo (streaming), não CPU.
+- O amostrador: `tools/rip-sampler.ps1 -Out <arq> -Seconds 60 -Hz 100` com o jogo aberto; nomeia as
+  funções do `larp.exe` pelo `larp.pdb` e as do Windows e do driver pelas exportações (aproximado).
+
 ## Onde estávamos de manhã
 
 O jogo fica entre 10 e 12 fps na rua e entre 21 e 27 fps em lugar fechado. Na rua, a placa
