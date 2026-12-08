@@ -32,7 +32,7 @@ rem i3-10105 a run was still on the loading screen after 15 minutes.
 rem
 rem Usage: play-rx5700xt.cmd [path\to\game_scarlett_master.exe]
 rem   LARP_STREAM_BUDGET  streamed memory budget in MB (default 2500; 2000 if VRAM runs out)
-rem   LARP_MESH_RECORDS_MB  the mesh records buffer in MB (default 64)
+rem   LARP_MESH_RECORDS_MB  the mesh records buffer in MB (default 128)
 rem   LARP_FSR_PATH       folder of amd_fidelityfx_loader_dx12.dll (default target\release\fsr)
 rem   LARP_PIPELINE_HOLD  drawn (default here: the menu waits for the pipelines drawn before),
 rem                       none (no wait at the menu; a slow loading screen, see above), all (the

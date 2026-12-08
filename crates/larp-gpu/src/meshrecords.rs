@@ -28,13 +28,16 @@ unsafe impl Send for Records {}
 // SAFETY: as above; nothing here changes after it is made.
 unsafe impl Sync for Records {}
 
-/// Bytes of the buffer: `LARP_MESH_RECORDS_MB` (16 to 1024), else 64 MiB. A part of a dispatch
+/// Bytes of the buffer: `LARP_MESH_RECORDS_MB` (16 to 1024), else 128 MiB (64 before: in play31
+/// on an RX 5700 XT a quarter of the street's parts were records' extra parts, run whether their
+/// groups were there or not, which 128 MiB left out, play32: its compute passes 11.5 to 5.2 ms a
+/// frame, the whole card's 70 to 59). A part of a dispatch
 /// takes as many groups as fit.
 fn bytes() -> u64 {
     let mb = std::env::var("LARP_MESH_RECORDS_MB")
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
-        .map_or(64, |mb| mb.clamp(16, 1024));
+        .map_or(128, |mb| mb.clamp(16, 1024));
     mb << 20
 }
 

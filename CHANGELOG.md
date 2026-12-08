@@ -6,6 +6,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Added
+- **Faster mesh records on the RX 5700 XT** (08/12/2026): the barriers between a part's compute pass
+  and its draw name their stages (`LARP_MESH_RECORDS_SYNC`; the street from 12.0 to 13.5 fps, a
+  draw part 6.0 to 4.1 us, play31), and the records' buffer is 128 MB by default (a quarter of the
+  parts were extra parts of large records; the card's time in the street 70 to 59 ms, play32). With
+  `lod_scale` 0.5, now held (larpcity #1937), the same spot went from 14.8 to 18-20 fps.
 - **Mesh records drawn indexed** (cards without mesh shaders, RX 5700 XT): the compute form of a mesh
   program also writes an index list, and its records are drawn with one indexed draw, so the card
   shades each vertex of a group once instead of three corners of every primitive the program may
