@@ -156,7 +156,36 @@ pub(crate) fn with_state_lazy(this: This, f: impl FnOnce(&crate::host::HostList,
     with_state_as(this, false, f);
 }
 
+/// `LARP_RECORD_TIMES=1`: the time the title's threads spend in the layer's
+/// commands ([`with_state`]), summed for the frame report
+/// ([`take_record_times`]). Off by default (two clock reads a command).
+fn record_times() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_RECORD_TIMES").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// Nanoseconds the title's threads spent in the layer's commands and the
+/// commands, since the last report ([`record_times`]).
+static RECORDED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// What [`RECORDED`] holds, zeroed: nanoseconds and commands.
+pub(crate) fn take_record_times() -> Option<(u64, u64)> {
+    use std::sync::atomic::Ordering::Relaxed;
+    record_times().then(|| (RECORDED[0].swap(0, Relaxed), RECORDED[1].swap(0, Relaxed)))
+}
+
 fn with_state_as(this: This, flush: bool, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
+    if record_times() {
+        let started = std::time::Instant::now();
+        with_state_timed(this, flush, f);
+        RECORDED[0].fetch_add(started.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        RECORDED[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    } else {
+        with_state_timed(this, flush, f);
+    }
+}
+
+fn with_state_timed(this: This, flush: bool, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
     let Some(list) = host_list(this) else { return };
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();

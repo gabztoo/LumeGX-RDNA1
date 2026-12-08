@@ -13046,6 +13046,15 @@ impl Meter {
         let dropped = crate::draw::take_dropped() as f64 / frames;
         self.plots.taken(&TAKEN_EACH_SECOND);
         let indirect = crate::list::take_indirect() as f64 / frames;
+        if let Some((ns, commands)) = crate::list::take_record_times() {
+            tracing::info!(
+                "the title's threads in the layer's commands (LARP_RECORD_TIMES): {:.1} ms a frame over {:.0} commands a frame \
+                 ({:.2} us a command), all threads together",
+                ns as f64 / 1e6 / frames,
+                commands as f64 / frames,
+                if commands > 0 { ns as f64 / 1e3 / commands as f64 } else { 0.0 }
+            );
+        }
         let mesh_largest = MESH_GROUPS[0].swap(0, Ordering::Relaxed);
         let mesh_groups = MESH_GROUPS[1].swap(0, Ordering::Relaxed) as f64 / frames;
         let batch_dropped = MESH_GROUPS[2].swap(0, Ordering::Relaxed);
