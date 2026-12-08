@@ -69,6 +69,32 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   those of mesh programs run as records.
 
 ### Fixed
+- **Interiors black or washed out on a card without ray tracing** (RX 5700 XT; seen in the prologue's
+  interview room). Three causes, one after another:
+  - The console's structure walks of the programs not in the site table read title memory where
+    nothing builds a structure, and found hits in what lay there (the glasses reflected a beach,
+    the bounce light read garbage). On a host without ray queries a node test of title memory now
+    answers as a node of an empty structure (`larp_shader` `empty_walks`, `LARP_EMPTY_WALKS`): every
+    such walk misses.
+  - Four of the local lights' shadow-ray passes (`CS_TraceShadowRays_Full`, `_Half`, `_Quarter`,
+    `_Eighth`) did not translate (a structure view picked from the heap by index, read only for its
+    address) and were dropped, leaving their shadow mask stale: the room's air and walls took a
+    milky veil. With the walks empty that view's address is taken as 0 (an empty structure), and
+    the passes run.
+  - What remained is the light the title's global illumination bounces into what the sun does not
+    reach, which comes from rays alone: everything outside the window's beam was black (a coat rack,
+    the clothes on it, frames, a painting: all drawn, the G-buffer has them). A pass of ours behind
+    `CS_ApplyCombinedDeferred` adds to each pixel its G-buffer colour times a fill, times the
+    title's own screen-space ambient occlusion (its bent cones, made without rays), into the
+    shadows only (`crates/larp-gpu/src/ambient.rs`, `LARP_AMBIENT_FILL`, default 0.3 on such a
+    card; `LARP_AMBIENT_AO`; `LARP_AMBIENT_FILL_SWEEP=1` steps through fills shown in the window's
+    title). Not the console's light: a fill, chosen by eye against the console's picture.
+  - Reflections: eyes sparkled and glasses showed a beach, the hit shading of the ray-traced
+    reflections (`CS_RaytracingResolve_<material>`) shading the stale hits other scenes left in its
+    buffers (no ray hits on such a card). Those passes are left out there (`LARP_RT_RESOLVES=1` keeps
+    them), the reflections' colour is cleared behind its filter each frame, and the misses' reflection
+    (the sky, for every ray on such a card, which made eyes in a room's shadow shine) is scaled by
+    0.25 (`LARP_RT_MISS_SCALE`, `LARP_RT_MISS_SWEEP=1`); the screen-space reflections stay whole.
 - **Card memory lost at every change of a setting that rebuilds the frame** (the upscaler, its mode,
   TAA, motion blur, shadow and mirror quality... in the layer's menu, F10). The title then gives its
   alias pool back and makes every target in a new one; the host copies of the earlier pool stayed

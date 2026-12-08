@@ -3043,6 +3043,7 @@ impl State {
             list.keep(&p.root);
         }
         for stage in &p.stages {
+            crate::ambient::binding(Some(&stage.shader.hash));
             let t = stage.translated();
             let plan = &stage.plan;
             // Diagnostics, with the fed heap's check: what the stage's roots
@@ -3298,6 +3299,7 @@ impl State {
                 crate::nullviews::root_made(stage.shader.stage, &stage.shader.hash);
             }
         }
+        crate::ambient::binding(None);
         #[cfg(feature = "diagnostics")]
         if CAST_USE.with_borrow(|c| c.both) {
             crate::formatviews::both_ways(&p.name);
@@ -4007,6 +4009,9 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.note_views(list, true, None);
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
+        if let Some(stage) = p.stages.first() {
+            crate::ambient::dispatched(list, self, &stage.shader.hash);
+        }
     }
 
     /// With the pass recorder on (`crate::passrec`), before an execution of
@@ -7301,6 +7306,7 @@ fn readable(
             #[cfg(not(feature = "diagnostics"))]
             let _ = aliased;
             if let Some(copy) = &side.copy {
+                crate::ambient::seen(copy, false);
                 // Read through a view in another format by a command that
                 // also writes it (`CS_ScreenProbes_PrefilterRadianceMips`):
                 // the command's use of it is the write, as the console
@@ -7353,6 +7359,7 @@ fn readable(
                 crate::skinstat::written(*resource as usize, &d);
             }
             if let Some(copy) = &side.copy {
+                crate::ambient::seen(copy, true);
                 list.uses(*resource as This, copy, UNORDERED_ACCESS);
                 match &side.twin {
                     // Unordered access to a depth texture is its colour

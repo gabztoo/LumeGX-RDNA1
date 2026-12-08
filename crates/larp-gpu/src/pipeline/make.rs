@@ -2022,6 +2022,24 @@ fn leave_out_named() -> &'static [String] {
     })
 }
 
+/// The programs that shade the hits of the title's ray-traced reflections
+/// (`CS_RaytracingResolve_<material>`, one for each kind of material its
+/// shader binning sorts hits into), on a host without ray queries: every
+/// walk there is a walk of an empty structure (`larp_shader` `empty_walks`),
+/// so no ray hits, and the hit buffers keep what earlier frames' screen-space
+/// passes left in them (a car's interior in an office, a beach in a pair of
+/// glasses, sparkles in eyes). Left out, the reflections are the screen-space
+/// pass's and the misses' (`CS_RayMiss`, `CS_ResolveScreenSpace`), and the
+/// colour they write is cleared behind its filter each frame
+/// (`crate::ambient`). `LARP_RT_RESOLVES=1` keeps them.
+fn rt_resolve_left_out(shaders: &[Arc<Shader>]) -> bool {
+    const RESOLVE: &str = "CS_RaytracingResolve_";
+    static KEEP: OnceLock<bool> = OnceLock::new();
+    !*KEEP.get_or_init(|| std::env::var("LARP_RT_RESOLVES").is_ok_and(|v| v.trim() == "1"))
+        && !larp_shader::emit::host_ray_queries()
+        && shaders.iter().any(|s| s.stage == "compute" && entry_name(&s.container).is_some_and(|n| n.starts_with(RESOLVE)))
+}
+
 fn named_left_out(shaders: &[Arc<Shader>]) -> bool {
     let parts = leave_out_named();
     !parts.is_empty()
@@ -2103,6 +2121,12 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
     }
     if decal_cut_left_out(shaders) {
         return Some("decal cut on a host without mesh shaders: its page fault (LARP_DECAL_CUT=1 keeps it)");
+    }
+    if rt_resolve_left_out(shaders) {
+        return Some(
+            "a ray-traced reflection's hit shading on a host without ray tracing: there are no hits, it shaded the \
+             stale hits of other scenes into reflections (LARP_RT_RESOLVES=1 keeps it)",
+        );
     }
     if skinned_left_out(shaders) {
         return Some(

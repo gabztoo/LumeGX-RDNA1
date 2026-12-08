@@ -1,0 +1,590 @@
+//! An ambient fill on a host without ray tracing: the light the title's
+//! global illumination would have bounced into what the sun does not reach,
+//! as a constant, times each pixel's colour.
+//!
+//! The title's indirect light comes from rays (its screen probes, primary
+//! probes and irradiance cache trace them through its structures). On a
+//! host without ray queries nothing builds a structure and every walk is a
+//! walk of an empty one (`larp_shader` `empty_walks`): every ray misses, the
+//! irradiance cache stays black and the final gather nearly so, and a room
+//! is lit by its direct light alone. In the prologue's interview room on an
+//! RX 5700 XT everything the sun from the window did not reach was black
+//! (a coat rack, the clothes on it, the frames and the painting, all drawn:
+//! the G-buffer's colour has them).
+//!
+//! So after the pass that writes the lit scene's colour
+//! (`CS_ApplyCombinedDeferred`, [`COMBINE`]), a pass of ours adds to each
+//! pixel its colour from the G-buffer (squared, near enough to linear for a
+//! fill) times the fill ([`fill`]) times its ambient occlusion, into the
+//! shadows only (a pixel already as bright as the fill gets less of it, one
+//! twice as bright none: a constant added everywhere made the whole room a
+//! flat grey-green, the sun's patch through the window included). The
+//! occlusion is the title's own, made without rays: its screen-space bent
+//! cones (`CS_ScreenSpaceBentConesCheckerboard`, written before the combine),
+//! whose bent normal is shorter where less of the hemisphere is open
+//! (crevices, corners, behind things: in the interview room 0.9 on open
+//! walls and down to a few hundredths in the creases), raised to
+//! [`ao_power`] for contrast. The colour is the texture the final gather
+//! reads ([`GATHER`]: the only one of its format there), the bent cones the
+//! one their pass writes ([`BENT_CONES`]); all are known by the views those
+//! programs bind ([`seen`]) and held
+//! weakly (a frame reset makes them anew, and the old ones must go with their
+//! pool, `crate::poolheap`). Root signature, pipeline and views are ours; the
+//! title's next draw or dispatch sets its own again
+//! (`crate::draw::State::after_foreign`).
+//!
+//! `LARP_AMBIENT_FILL=<value>` sets the fill (0: off); by default it is on
+//! where the walks are empty, at [`DEFAULT_FILL`] (chosen by eye in the
+//! interview room, against the console's picture). With
+//! `LARP_AMBIENT_FILL_SWEEP=1` the fill steps through [`SWEEP`] every few
+//! seconds, shown in the window's title, for finding one by eye.
+//! `LARP_AMBIENT_AO=<power>` sets the occlusion's power (0: no occlusion).
+
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::{Mutex, OnceLock, Weak};
+
+use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::Common::*;
+use windows::core::Interface;
+
+use crate::host::HostList;
+use crate::resource::HostTexture;
+
+/// `CS_ApplyCombinedDeferred_1e5750b4`: writes the lit scene's colour (its
+/// unordered view of a 16-bit float RGBA texture).
+const COMBINE: &str = "577248728544d74b";
+/// `CS_FinalGather_1_1_1_0_a1d0fa7d`: reads the G-buffer's colour (its one
+/// view of an RGBA8 typeless texture; the RGBA8 unorm ones it reads are
+/// normals and material values: added, they tinted faces blue) and the
+/// screen-space bent cones (its one view of an R10G10B10A2 texture).
+const GATHER: &str = "940c2635dc1312f4";
+/// `CS_ScreenSpaceBentConesCheckerboard_d66945e6`: writes the bent cones
+/// (its unordered view of an R10G10B10A2 texture). Known where written: the
+/// final gather's view of them is one the list resolved already, which the
+/// layer does not resolve again.
+const BENT_CONES: &str = "117143a278e9a631";
+/// `CS_RayMiss_de6b91a6`: writes the colour of the opaque reflections (its
+/// unordered view of an R11G11B10 texture), which the spatial filter reads.
+const RAY_MISS: &str = "06bb6e728c7c99bf";
+/// `CS_SpatialFilter_be0b86ce`: the last reader of that colour in a frame.
+/// Behind it the colour is cleared on a host without ray queries
+/// ([`reflections_cleared`]): with the hit shading left out
+/// (`crate::pipeline::make` `rt_resolve_left_out`) what no pass writes in a
+/// frame would otherwise keep what an earlier one left.
+const SPATIAL_FILTER: &str = "ff6fdf23ce0b9048";
+
+/// What the misses' reflection keeps on a host without ray queries
+/// ([`miss_scale`]): every reflected ray misses there, and a miss reflects
+/// the sky, so eyes and glass in a room's shadow shone with the sky where on
+/// the console they reflect the room. Behind `CS_RayMiss` (and ahead of the
+/// screen-space pass, which writes its own hits at full strength) the colour
+/// is scaled by this.
+const DEFAULT_MISS_SCALE: f32 = 0.25;
+/// The scales a sweep of it steps through (`LARP_RT_MISS_SWEEP=1`).
+const MISS_SWEEP: [f32; 4] = [0.0, 0.25, 0.5, 1.0];
+
+/// The fill where nothing asks for another (found by eye in the interview
+/// room, `LARP_AMBIENT_FILL_SWEEP`).
+const DEFAULT_FILL: f32 = 0.3;
+/// The occlusion's power where `LARP_AMBIENT_AO` asks for no other.
+const DEFAULT_AO_POWER: f32 = 2.0;
+/// The fills a sweep steps through, one every [`SWEEP_SECONDS`].
+const SWEEP: [f32; 5] = [0.0, 0.1, 0.2, 0.3, 0.5];
+const SWEEP_SECONDS: u64 = 4;
+
+/// 8 by 8 pixels to a group.
+const BLOCK: u32 = 8;
+/// Views in our heap, used as a ring: a pass writes three.
+const VIEWS: u32 = 66;
+
+thread_local! {
+    /// The program of the stage whose views are being bound now (`crate::draw`).
+    static CURRENT: std::cell::Cell<u8> = const { std::cell::Cell::new(NONE) };
+}
+const NONE: u8 = 0;
+const IS_COMBINE: u8 = 1;
+const IS_GATHER: u8 = 2;
+const IS_BENT_CONES: u8 = 3;
+const IS_RAY_MISS: u8 = 4;
+
+/// The textures the pass works on: the scene's colour and the G-buffer's.
+static SCENE: Mutex<Option<Weak<HostTexture>>> = Mutex::new(None);
+static ALBEDO: Mutex<Option<Weak<HostTexture>>> = Mutex::new(None);
+static BENT: Mutex<Option<Weak<HostTexture>>> = Mutex::new(None);
+static REFLECTIONS: Mutex<Option<Weak<HostTexture>>> = Mutex::new(None);
+/// Passes recorded since the start.
+static PASSES: AtomicU64 = AtomicU64::new(0);
+static GIVEN_UP: OnceLock<String> = OnceLock::new();
+
+fn give_up(why: String) {
+    if GIVEN_UP.set(why.clone()).is_ok() {
+        tracing::warn!("ambient fill: given up for the run: {why}");
+    }
+}
+
+/// Whether the fill is asked for at all (`LARP_AMBIENT_FILL`, the sweep, or
+/// the default on a host whose walks are empty).
+fn on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| sweeping() || asked().map_or(DEFAULT_FILL > 0.0 && !larp_shader::emit::host_ray_queries(), |f| f > 0.0))
+}
+
+fn asked() -> Option<f32> {
+    static ASKED: OnceLock<Option<f32>> = OnceLock::new();
+    *ASKED.get_or_init(|| std::env::var("LARP_AMBIENT_FILL").ok().and_then(|v| v.trim().parse::<f32>().ok()).filter(|f| f.is_finite()))
+}
+
+fn sweeping() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_AMBIENT_FILL_SWEEP").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// The fill now.
+pub(crate) fn fill() -> f32 {
+    if sweeping() {
+        static START: OnceLock<std::time::Instant> = OnceLock::new();
+        let step = START.get_or_init(std::time::Instant::now).elapsed().as_secs() / SWEEP_SECONDS;
+        return SWEEP[(step as usize) % SWEEP.len()];
+    }
+    asked().unwrap_or(DEFAULT_FILL)
+}
+
+/// The power the occlusion is raised to (`LARP_AMBIENT_AO`; 0: none).
+fn ao_power() -> f32 {
+    static POWER: OnceLock<f32> = OnceLock::new();
+    *POWER.get_or_init(|| {
+        std::env::var("LARP_AMBIENT_AO")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|p| p.is_finite() && *p >= 0.0)
+            .unwrap_or(DEFAULT_AO_POWER)
+    })
+}
+
+fn miss_sweeping() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_RT_MISS_SWEEP").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// The scale of the misses' reflection now (`LARP_RT_MISS_SCALE`, the sweep,
+/// or [`DEFAULT_MISS_SCALE`]).
+fn miss_scale() -> f32 {
+    if miss_sweeping() {
+        static START: OnceLock<std::time::Instant> = OnceLock::new();
+        let step = START.get_or_init(std::time::Instant::now).elapsed().as_secs() / SWEEP_SECONDS;
+        return MISS_SWEEP[(step as usize) % MISS_SWEEP.len()];
+    }
+    static ASKED: OnceLock<f32> = OnceLock::new();
+    *ASKED.get_or_init(|| {
+        std::env::var("LARP_RT_MISS_SCALE")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|f| f.is_finite() && *f >= 0.0)
+            .unwrap_or(DEFAULT_MISS_SCALE)
+    })
+}
+
+/// For the window's title: the fill and the misses' scale while sweeping.
+pub(crate) fn title() -> String {
+    let mut t = String::new();
+    if sweeping() {
+        t += &format!(" | ambient {}", fill());
+    }
+    if miss_sweeping() {
+        t += &format!(" | reflexo {}", miss_scale());
+    }
+    t
+}
+
+/// The stage of program `hash` has its views bound now (`crate::draw`);
+/// `None` when that is over.
+pub(crate) fn binding(hash: Option<&str>) {
+    if !on() && !reflections_cleared() {
+        return;
+    }
+    let now = match hash {
+        Some(COMBINE) if on() => IS_COMBINE,
+        Some(GATHER) if on() => IS_GATHER,
+        Some(BENT_CONES) if on() => IS_BENT_CONES,
+        Some(RAY_MISS) if reflections_cleared() => IS_RAY_MISS,
+        _ => NONE,
+    };
+    CURRENT.set(now);
+}
+
+/// A view of `copy` is bound (`crate::draw` `readable`): `unordered`, an
+/// unordered access view. Kept if it is one the pass works on.
+pub(crate) fn seen(copy: &std::sync::Arc<HostTexture>, unordered: bool) {
+    let now = CURRENT.get();
+    if now == NONE {
+        return;
+    }
+    // SAFETY: a live resource.
+    let format = unsafe { copy.texture.GetDesc() }.Format;
+    let slot = match (now, unordered, format) {
+        (IS_COMBINE, true, DXGI_FORMAT_R16G16B16A16_FLOAT) => &SCENE,
+        (IS_GATHER, false, DXGI_FORMAT_R8G8B8A8_TYPELESS) => &ALBEDO,
+        (IS_BENT_CONES, true, DXGI_FORMAT_R10G10B10A2_TYPELESS | DXGI_FORMAT_R10G10B10A2_UNORM) => &BENT,
+        (IS_RAY_MISS, true, DXGI_FORMAT_R11G11B10_FLOAT) => &REFLECTIONS,
+        _ => return,
+    };
+    let mut kept = slot.lock().unwrap_or_else(|e| e.into_inner());
+    if kept.as_ref().and_then(Weak::upgrade).is_some_and(|k| std::sync::Arc::ptr_eq(&k, copy)) {
+        return;
+    }
+    *kept = Some(std::sync::Arc::downgrade(copy));
+    // SAFETY: a live resource.
+    let d = unsafe { copy.texture.GetDesc() };
+    tracing::info!(
+        what = if now == IS_BENT_CONES {
+            "the bent cones"
+        } else if now == IS_RAY_MISS {
+            "the reflections' colour"
+        } else if unordered {
+            "the scene's colour"
+        } else {
+            "the G-buffer's colour"
+        },
+        size = format_args!("{}x{}", d.Width, d.Height),
+        format = d.Format.0,
+        texture = ?copy.texture.as_raw(),
+        "ambient fill: a texture of its pass found"
+    );
+}
+
+/// A dispatch of program `hash` was recorded into `list` (`crate::draw`):
+/// behind the one that writes the scene's colour, the fill.
+pub(crate) fn dispatched(list: &HostList, state: &mut crate::draw::State, hash: &str) {
+    if hash == SPATIAL_FILTER && reflections_cleared() && GIVEN_UP.get().is_none() {
+        scale_reflections(list, state, 0.0);
+        return;
+    }
+    if hash == RAY_MISS && reflections_cleared() && GIVEN_UP.get().is_none() {
+        let scale = miss_scale();
+        if scale < 1.0 {
+            scale_reflections(list, state, scale);
+        }
+        return;
+    }
+    if hash != COMBINE || !on() || GIVEN_UP.get().is_some() {
+        return;
+    }
+    let fill = fill();
+    if fill <= 0.0 {
+        return;
+    }
+    let upgrade = |m: &Mutex<Option<Weak<HostTexture>>>| m.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(Weak::upgrade);
+    let (Some(scene), Some(albedo)) = (upgrade(&SCENE), upgrade(&ALBEDO)) else { return };
+    // SAFETY: live resources.
+    let (sd, ad) = unsafe { (scene.texture.GetDesc(), albedo.texture.GetDesc()) };
+    if (sd.Width, sd.Height) != (ad.Width, ad.Height) {
+        return;
+    }
+    // The occlusion where its texture is there at the same size; else none
+    // (the colour stands in its view, read with a power of 0).
+    let bent = upgrade(&BENT).filter(|b| {
+        // SAFETY: a live resource.
+        let bd = unsafe { b.texture.GetDesc() };
+        (bd.Width, bd.Height) == (sd.Width, sd.Height)
+    });
+    let power = if bent.is_some() { ao_power() } else { 0.0 };
+    let Some(host) = crate::host::host() else { return };
+    let Some(pass) = pass(&host.device) else { return };
+    let (width, height) = (sd.Width as u32, sd.Height);
+    let slot = (PASSES.fetch_add(1, Relaxed) % u64::from(VIEWS / 3)) as u32 * 3;
+    let cpu = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + ((slot + at) * pass.step) as usize };
+    let read = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, ..Default::default() },
+        },
+    };
+    let write = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        Format: DXGI_FORMAT_R16G16B16A16_FLOAT,
+        ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV { MipSlice: 0, PlaneSlice: 0 } },
+    };
+    let bent_read = D3D12_SHADER_RESOURCE_VIEW_DESC { Format: DXGI_FORMAT_R10G10B10A2_UNORM, ..read };
+    let constants = [fill.to_bits(), width, height, power.to_bits()];
+    // The title's pass wrote the scene's colour as unordered access: its
+    // writes before ours, ours before what follows.
+    let barrier = |before: D3D12_BARRIER_SYNC, after: D3D12_BARRIER_SYNC| D3D12_GLOBAL_BARRIER {
+        SyncBefore: before,
+        SyncAfter: after,
+        AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+        AccessAfter: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS | D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+    };
+    let into = barrier(D3D12_BARRIER_SYNC_ALL_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING);
+    let out = barrier(D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_ALL_SHADING);
+    let group = |g: &D3D12_GLOBAL_BARRIER| D3D12_BARRIER_GROUP {
+        Type: D3D12_BARRIER_TYPE_GLOBAL,
+        NumBarriers: 1,
+        Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: g },
+    };
+    let Ok(list7) = list.list.cast::<ID3D12GraphicsCommandList7>() else { return };
+    crate::cardzones::own(list, "layer: ambient fill");
+    let l = &list.list;
+    // SAFETY: an open list; slots of our heap; live textures the list's uses
+    // hold; our heap, root signature and pipeline, live for the process.
+    unsafe {
+        host.device.CreateShaderResourceView(&albedo.texture, Some(&read), cpu(0));
+        match &bent {
+            Some(b) => host.device.CreateShaderResourceView(&b.texture, Some(&bent_read), cpu(1)),
+            None => host.device.CreateShaderResourceView(&albedo.texture, Some(&read), cpu(1)),
+        }
+        host.device.CreateUnorderedAccessView(&scene.texture, None::<&ID3D12Resource>, Some(&write), cpu(2));
+        list7.Barrier(&[group(&into)]);
+        l.SetDescriptorHeaps(&[Some(pass.views.clone())]);
+        l.SetComputeRootSignature(&pass.root);
+        l.SetPipelineState(&pass.pipeline);
+        l.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
+        l.SetComputeRootDescriptorTable(1, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu + u64::from(slot * pass.step) });
+        l.Dispatch(width.div_ceil(BLOCK), height.div_ceil(BLOCK), 1);
+        list7.Barrier(&[group(&out)]);
+    }
+    list.keep(&scene.texture);
+    list.keep(&albedo.texture);
+    if let Some(b) = &bent {
+        list.keep(&b.texture);
+    }
+    state.after_foreign(list);
+    if PASSES.load(Relaxed) == 1 {
+        tracing::info!(
+            size = format_args!("{width}x{height}"),
+            fill,
+            occlusion_power = power,
+            sweep = sweeping(),
+            "ambient fill: the scene's colour gets the G-buffer's colour times the fill behind CS_ApplyCombinedDeferred \
+             (LARP_AMBIENT_FILL)"
+        );
+    }
+}
+
+/// Whether the reflections' colour is cleared behind its filter each frame
+/// ([`SPATIAL_FILTER`]): on a host without ray queries, unless
+/// `LARP_RT_RESOLVES=1` keeps the hit shading.
+fn reflections_cleared() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !larp_shader::emit::host_ray_queries() && !std::env::var("LARP_RT_RESOLVES").is_ok_and(|v| v.trim() == "1")
+    })
+}
+
+/// The reflections' colour times `scale`: 0 behind the spatial filter (cleared
+/// for the next frame), the misses' scale behind `CS_RayMiss` (the same root
+/// signature, null views for its two textures, the scaling pipeline).
+fn scale_reflections(list: &HostList, state: &mut crate::draw::State, scale: f32) {
+    let target = REFLECTIONS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(Weak::upgrade);
+    let Some(target) = target else { return };
+    let Some(host) = crate::host::host() else { return };
+    let Some(pass) = pass(&host.device) else { return };
+    // SAFETY: a live resource.
+    let d = unsafe { target.texture.GetDesc() };
+    let (width, height) = (d.Width as u32, d.Height);
+    let slot = (PASSES.fetch_add(1, Relaxed) % u64::from(VIEWS / 3)) as u32 * 3;
+    let cpu = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + ((slot + at) * pass.step) as usize };
+    let null = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, ..Default::default() },
+        },
+    };
+    let write = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        Format: DXGI_FORMAT_R11G11B10_FLOAT,
+        ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV { MipSlice: 0, PlaneSlice: 0 } },
+    };
+    let constants = [scale.to_bits(), width, height, 0];
+    let barrier = |before: D3D12_BARRIER_SYNC, after: D3D12_BARRIER_SYNC| D3D12_GLOBAL_BARRIER {
+        SyncBefore: before,
+        SyncAfter: after,
+        AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS | D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+        AccessAfter: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS | D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+    };
+    let into = barrier(D3D12_BARRIER_SYNC_ALL_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING);
+    let out = barrier(D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_ALL_SHADING);
+    let group = |g: &D3D12_GLOBAL_BARRIER| D3D12_BARRIER_GROUP {
+        Type: D3D12_BARRIER_TYPE_GLOBAL,
+        NumBarriers: 1,
+        Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: g },
+    };
+    let Ok(list7) = list.list.cast::<ID3D12GraphicsCommandList7>() else { return };
+    crate::cardzones::own(list, "layer: reflections scaled");
+    let l = &list.list;
+    // SAFETY: an open list; slots of our heap; a live texture the list's
+    // uses hold; our heap, root signature and pipeline, live for the process.
+    unsafe {
+        host.device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&null), cpu(0));
+        host.device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&null), cpu(1));
+        host.device.CreateUnorderedAccessView(&target.texture, None::<&ID3D12Resource>, Some(&write), cpu(2));
+        list7.Barrier(&[group(&into)]);
+        l.SetDescriptorHeaps(&[Some(pass.views.clone())]);
+        l.SetComputeRootSignature(&pass.root);
+        l.SetPipelineState(&pass.clear);
+        l.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
+        l.SetComputeRootDescriptorTable(1, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu + u64::from(slot * pass.step) });
+        l.Dispatch(width.div_ceil(BLOCK), height.div_ceil(BLOCK), 1);
+        list7.Barrier(&[group(&out)]);
+    }
+    list.keep(&target.texture);
+    state.after_foreign(list);
+}
+
+const SOURCE: &str = r"
+RWTexture2D<float4> scene : register(u0);
+Texture2D<float4> albedo : register(t0);
+Texture2D<float4> bent : register(t1);
+cbuffer C : register(b0) { float fill; uint width; uint height; float power; };
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= width || id.y >= height) return;
+    float3 a = albedo[id.xy].rgb;
+    float ao = 1.0;
+    if (power > 0.0)
+        ao = pow(saturate(length(bent[id.xy].rgb * 2.0 - 1.0)), power);
+    float4 c = scene[id.xy];
+    // Into the shadows only: a pixel already as bright as the fill gets
+    // less of it, one twice as bright none (the sun's patches, the window,
+    // the light the title has stay as it made them).
+    float lit = dot(c.rgb, float3(0.2126, 0.7152, 0.0722));
+    float into = saturate(1.0 - lit / (2.0 * fill));
+    c.rgb += a * a * (fill * ao * into);
+    scene[id.xy] = c;
+}
+";
+
+/// Scales every texel of `u0` (the reflections' colour, [`scale_reflections`];
+/// 0 clears it without reading it).
+const CLEAR: &str = r"
+RWTexture2D<float4> target : register(u0);
+cbuffer C : register(b0) { float scale; uint width; uint height; float unused; };
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= width || id.y >= height) return;
+    target[id.xy] = scale > 0.0 ? target[id.xy] * scale : float4(0.0, 0.0, 0.0, 0.0);
+}
+";
+
+/// What the pass records with: the heap of its views, the root signature
+/// and the pipeline.
+struct Pass {
+    views: ID3D12DescriptorHeap,
+    cpu: usize,
+    gpu: u64,
+    step: u32,
+    root: ID3D12RootSignature,
+    pipeline: ID3D12PipelineState,
+    /// [`CLEAR`]'s, with the same root signature.
+    clear: ID3D12PipelineState,
+}
+
+// SAFETY: D3D12 objects are free-threaded.
+unsafe impl Send for Pass {}
+// SAFETY: as above.
+unsafe impl Sync for Pass {}
+
+fn pass(device: &ID3D12Device) -> Option<&'static Pass> {
+    static PASS: OnceLock<Option<Pass>> = OnceLock::new();
+    PASS.get_or_init(|| Pass::new(device).map_err(|e| give_up(format!("its heap, root signature or pipeline ({e})"))).ok())
+        .as_ref()
+}
+
+impl Pass {
+    fn new(device: &ID3D12Device) -> windows::core::Result<Pass> {
+        use windows::core::s;
+        if !usable(device) {
+            return Err(windows::core::Error::new(
+                windows::Win32::Foundation::E_NOTIMPL,
+                "16-bit float RGBA cannot be loaded and stored through a typed unordered access view on this host",
+            ));
+        }
+        let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+        let range = |kind, at| D3D12_DESCRIPTOR_RANGE {
+            RangeType: kind,
+            NumDescriptors: 1,
+            BaseShaderRegister: 0,
+            RegisterSpace: 0,
+            OffsetInDescriptorsFromTableStart: at,
+        };
+        // t0 and t1, then u0.
+        let srvs = D3D12_DESCRIPTOR_RANGE { NumDescriptors: 2, ..range(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 0) };
+        let ranges = [srvs, range(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 2)];
+        let params = [
+            crate::host::root_param_constants(0, 4),
+            D3D12_ROOT_PARAMETER {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                Anonymous: D3D12_ROOT_PARAMETER_0 {
+                    DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE {
+                        NumDescriptorRanges: ranges.len() as u32,
+                        pDescriptorRanges: ranges.as_ptr(),
+                    },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            },
+        ];
+        let desc = D3D12_ROOT_SIGNATURE_DESC {
+            NumParameters: params.len() as u32,
+            pParameters: params.as_ptr(),
+            NumStaticSamplers: 0,
+            pStaticSamplers: std::ptr::null(),
+            Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
+        };
+        let code = crate::host::compile(SOURCE, s!("main"), s!("cs_5_1"))?;
+        let clear_code = crate::host::compile(CLEAR, s!("main"), s!("cs_5_1"))?;
+        // SAFETY: the descriptions point at live parameters, ranges and code;
+        // the blob's bytes are used before it is dropped; plain creations
+        // and queries.
+        unsafe {
+            let mut blob: Option<windows::Win32::Graphics::Direct3D::ID3DBlob> = None;
+            D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None)?;
+            let blob = blob.ok_or_else(windows::core::Error::empty)?;
+            let bytes = std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
+            let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes)?;
+            let pipeline: ID3D12PipelineState = device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&root),
+                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+                ..Default::default()
+            })?;
+            let clear: ID3D12PipelineState = device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&root),
+                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: clear_code.as_ptr().cast(), BytecodeLength: clear_code.len() },
+                ..Default::default()
+            })?;
+            let views: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: kind,
+                NumDescriptors: VIEWS,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                NodeMask: 0,
+            })?;
+            Ok(Pass {
+                cpu: views.GetCPUDescriptorHandleForHeapStart().ptr,
+                gpu: views.GetGPUDescriptorHandleForHeapStart().ptr,
+                step: device.GetDescriptorHandleIncrementSize(kind),
+                views,
+                root,
+                pipeline,
+                clear,
+            })
+        }
+    }
+}
+
+/// Whether shaders on the host can load and store 16-bit float RGBA through
+/// a typed unordered access view.
+fn usable(device: &ID3D12Device) -> bool {
+    let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT { Format: DXGI_FORMAT_R16G16B16A16_FLOAT, ..Default::default() };
+    // SAFETY: a plain query into a struct of its size.
+    let asked = unsafe {
+        device.CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, (&raw mut support).cast(), size_of_val(&support) as u32)
+    };
+    asked.is_ok()
+        && support.Support1.0 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0 != 0
+        && support.Support2.0 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD.0 != 0
+        && support.Support2.0 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE.0 != 0
+}
