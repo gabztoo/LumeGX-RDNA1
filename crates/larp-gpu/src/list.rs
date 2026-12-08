@@ -165,7 +165,7 @@ fn record_times() -> bool {
 }
 
 /// The kinds of the title's commands [`record_times`] sums apart.
-pub(crate) const SITES: [&str; 14] = [
+pub(crate) const SITES: [&str; SITE_COUNT] = [
     "root arguments, pipeline and other setters",
     "draws",
     "indexed draws",
@@ -180,7 +180,20 @@ pub(crate) const SITES: [&str; 14] = [
     "of the binds, title memory by address",
     "of the binds, user data",
     "of the binds, root views",
+    "of the binds, what comes before the stages (heaps, root signature, pipeline)",
+    "of the tables, lists built at a fill's first bind (State::stand)",
+    "of the tables, standing lists with entries made readable",
+    "of the tables, standing lists with nothing owed",
+    "of the tables, standing lists taken again (a staged slot may have moved)",
+    "of the tables, the stage's lists put in one scratch chunk",
+    "of the lists built, entries found anew (State::list_entry)",
+    "of the standing lists, entries made readable (State::read_entry)",
+    "of the root views, root SRVs",
+    "of the root views, root CBVs",
+    "of the root views, root UAVs",
 ];
+/// How many kinds [`SITES`] names.
+pub(crate) const SITE_COUNT: usize = 25;
 /// The first of [`SITES`] that are parts of others (not summed).
 pub(crate) const SITE_PARTS: usize = 9;
 pub(crate) const SITE_SETTER: usize = 0;
@@ -197,14 +210,25 @@ pub(crate) const SITE_BIND_TABLES: usize = 10;
 pub(crate) const SITE_BIND_MEMORY: usize = 11;
 pub(crate) const SITE_BIND_USER: usize = 12;
 pub(crate) const SITE_BIND_ROOTS: usize = 13;
+pub(crate) const SITE_BIND_HEAD: usize = 14;
+pub(crate) const SITE_TABLES_BUILT: usize = 15;
+pub(crate) const SITE_TABLES_WORKED: usize = 16;
+pub(crate) const SITE_TABLES_FOUND: usize = 17;
+pub(crate) const SITE_TABLES_RETAKEN: usize = 18;
+pub(crate) const SITE_TABLES_PUT: usize = 19;
+pub(crate) const SITE_LIST_ENTRY: usize = 20;
+pub(crate) const SITE_READ_ENTRY: usize = 21;
+pub(crate) const SITE_ROOT_SRV: usize = 22;
+pub(crate) const SITE_ROOT_CBV: usize = 23;
+pub(crate) const SITE_ROOT_UAV: usize = 24;
 
 /// Nanoseconds the title's threads spent in the layer's commands and the
 /// commands, by kind ([`SITES`]), since the last report ([`record_times`]).
-static RECORDED: [[std::sync::atomic::AtomicU64; 2]; 14] =
-    [const { [const { std::sync::atomic::AtomicU64::new(0) }; 2] }; 14];
+static RECORDED: [[std::sync::atomic::AtomicU64; 2]; SITE_COUNT] =
+    [const { [const { std::sync::atomic::AtomicU64::new(0) }; 2] }; SITE_COUNT];
 
 /// What [`RECORDED`] holds, zeroed: by kind, nanoseconds and commands.
-pub(crate) fn take_record_times() -> Option<[(u64, u64); 14]> {
+pub(crate) fn take_record_times() -> Option<[(u64, u64); SITE_COUNT]> {
     use std::sync::atomic::Ordering::Relaxed;
     record_times().then(|| std::array::from_fn(|k| (RECORDED[k][0].swap(0, Relaxed), RECORDED[k][1].swap(0, Relaxed))))
 }

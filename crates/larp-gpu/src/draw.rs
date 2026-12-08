@@ -1126,6 +1126,43 @@ impl SlotTable {
     }
 }
 
+/// What a bind found of a table's list ([`State::stand`]), for the times
+/// `LARP_RECORD_TIMES` sums apart: built (at a fill's first bind, or from
+/// the list of the fill before), standing with entries made readable,
+/// standing with nothing owed, or standing and taken again.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stood {
+    Built,
+    Worked,
+    Found,
+    Retaken,
+}
+
+impl Stood {
+    /// The kind of `crate::list::SITES` its time is summed under.
+    fn site(self) -> usize {
+        match self {
+            Stood::Built => crate::list::SITE_TABLES_BUILT,
+            Stood::Worked => crate::list::SITE_TABLES_WORKED,
+            Stood::Found => crate::list::SITE_TABLES_FOUND,
+            Stood::Retaken => crate::list::SITE_TABLES_RETAKEN,
+        }
+    }
+}
+
+/// `started`'s time summed under kind `site` (`LARP_RECORD_TIMES`), if it
+/// was taken.
+fn took_at(site: usize, started: Option<std::time::Instant>) {
+    if let Some(started) = started {
+        crate::list::recorded(site, started);
+    }
+}
+
+/// Now, if `LARP_RECORD_TIMES` sums the layer's parts.
+fn time_now() -> Option<std::time::Instant> {
+    crate::list::timing().then(std::time::Instant::now)
+}
+
 /// What an entry's word in a list is, for a walk again of the list
 /// ([`State::list_entry`]): a staged view's slot or the null slot, found
 /// again at every walk; or the list's own, which stands: a single slot
@@ -3083,11 +3120,8 @@ impl State {
         let _zone = larp_tracy::zone_fine!("draw: bind (pipeline, roots, tables)");
         let timing = crate::list::timing();
         let at = || timing.then(std::time::Instant::now);
-        let took = |site: usize, started: Option<std::time::Instant>| {
-            if let Some(started) = started {
-                crate::list::recorded(site, started);
-            }
-        };
+        let took = took_at;
+        let head_at = at();
         // The pass that gave a depth plane what shaders wrote to its twin
         // (`HostList::twin_out`) left the list with state of its own.
         if list.pass_state_left() {
@@ -3147,6 +3181,7 @@ impl State {
             list.keep(&p.pso);
             list.keep(&p.root);
         }
+        took(crate::list::SITE_BIND_HEAD, head_at);
         for stage in &p.stages {
             crate::ambient::binding(Some(&stage.shader.hash));
             let t = stage.translated();
@@ -3332,17 +3367,20 @@ impl State {
                     if srv {
                         #[cfg(feature = "diagnostics")]
                         crate::nullviews::clear();
+                        let srv_at = at();
                         // The shader adds the bytes a raw view begins early by.
                         let gpu = self.root_srv(list, address, size, plan.biased(slot));
                         if !root_srv_at(&mut self.sent, list, gpu, param, compute) {
                             return false;
                         }
+                        took(crate::list::SITE_ROOT_SRV, srv_at);
                         #[cfg(feature = "diagnostics")]
                         crate::nullviews::root_made(stage.shader.stage, &stage.shader.hash);
                         continue;
                     }
                     // A constant buffer view inside a block the list handed
                     // out: the block's bytes (on 256 bytes of it only).
+                    let cbv_at = at();
                     let block = self
                         .upload_view(list, address)
                         .map(|(_, _, gpu, _)| gpu)
@@ -3352,6 +3390,7 @@ impl State {
                     };
                     // SAFETY: an open list; the address is in live memory.
                     unsafe { self.sent.set(list, compute, param, Arg::Cbv, gpu) };
+                    took(crate::list::SITE_ROOT_CBV, cbv_at);
                 }
             }
             for &(slot, param) in &stage.root_uavs {
@@ -3412,9 +3451,11 @@ impl State {
                 };
                 #[cfg(feature = "diagnostics")]
                 crate::nullviews::clear();
+                let uav_at = at();
                 if !self.root_uav(list, address, param, compute, writes) {
                     return false;
                 }
+                took(crate::list::SITE_ROOT_UAV, uav_at);
                 #[cfg(feature = "diagnostics")]
                 crate::nullviews::root_made(stage.shader.stage, &stage.shader.hash);
             }
@@ -5740,7 +5781,11 @@ impl State {
             let reads = Reads { named: &table_plan.named, bits: &table_plan.named_bits, picks };
             let lent = self.lent.take().unwrap_or_default();
             let mut built = std::mem::replace(self.built_mut(compute, at), lent);
+            let stand_at = time_now();
             let stood = self.stand(list, host, heap, heap_key, staged_here, (table, first, described), now, reads, &mut built);
+            if let Some(stood) = stood {
+                took_at(stood.site(), stand_at);
+            }
             self.lent = Some(std::mem::replace(self.built_mut(compute, at), built));
             stood?;
             let reach = (table_plan.named.len() as u32).max(picks.last().map_or(0, |&k| k + 1));
@@ -5831,6 +5876,7 @@ impl State {
             }
         }
         // A stage that reads no view table here still reads its view.
+        let put_at = time_now();
         let lone = starts.is_empty();
         if lone {
             words.push(host.title_null());
@@ -5902,6 +5948,7 @@ impl State {
         if !lone {
             made.extend(starts.iter().map(|p| (p.slot, (p.offset * 8) as u32)));
         }
+        took_at(crate::list::SITE_TABLES_PUT, put_at);
         Some(host.gpu_handle(view))
     }
 
@@ -5932,7 +5979,7 @@ impl State {
         now: Counts,
         reads: Reads<'_>,
         built: &mut Built,
-    ) -> Option<()> {
+    ) -> Option<Stood> {
         use crate::tablefill::{self, N};
         let writes = match described {
             Described::Persistent(i) => tablefill::writes(i),
@@ -6047,7 +6094,11 @@ impl State {
                         Entry { word, owed: false, lasts: Lasts::List, own: Own::Place }
                     }
                     None => {
-                        self.list_entry(list, title(k), host, heap_key, staged_here, handle(k), entry_kind(e), reads.has(k), kept)?
+                        let entry_at = time_now();
+                        let entry =
+                            self.list_entry(list, title(k), host, heap_key, staged_here, handle(k), entry_kind(e), reads.has(k), kept)?;
+                        took_at(crate::list::SITE_LIST_ENTRY, entry_at);
+                        entry
                     }
                 };
                 changed |= entry.word != built.words[k as usize];
@@ -6067,7 +6118,7 @@ impl State {
             tablefill::add(N::Entries, built.entries.len() as u64);
             tablefill::add(N::Bytes, built.bytes.len() as u64);
             if !from_before {
-                return Some(());
+                return Some(Stood::Built);
             }
             tablefill::add(N::Carries, 1);
             tablefill::add(N::Carried, carried);
@@ -6112,7 +6163,7 @@ impl State {
                 (built.chunk, built.offset) = place;
             }
             built.counts = now;
-            return Some(());
+            return Some(Stood::Retaken);
         }
         if built.counts != now {
             // What lasted until a count that moved is owed again: bits
@@ -6142,7 +6193,7 @@ impl State {
                 tablefill::add(N::Found, 1);
                 tablefill::add(N::Skipped, 1);
             }
-            return Some(());
+            return Some(if stands { Stood::Found } else { Stood::Built });
         }
         // The work owed by the entries this stage reads: those it names,
         // then those the bind selects beside them.
@@ -6151,7 +6202,10 @@ impl State {
             let i = usize::from(built.at[k as usize]) - 1;
             let e = built.entries[i];
             worked += 1;
-            if let Some(lasts) = state.read_entry(list, title(k), built.words[k as usize], handle(k), entry_kind(e)) {
+            let read_at = time_now();
+            let read = state.read_entry(list, title(k), built.words[k as usize], handle(k), entry_kind(e));
+            took_at(crate::list::SITE_READ_ENTRY, read_at);
+            if let Some(lasts) = read {
                 built.entries[i] = e & !(OWED | 3 << LASTS_SHIFT) | (lasts as u32) << LASTS_SHIFT;
                 built.owed -= 1;
                 built.owing[k as usize / 64] &= !(1 << (k % 64));
@@ -6172,13 +6226,15 @@ impl State {
         built.found.clear();
         if !stands {
             // (A list just built: not a bind of a standing list.)
+            Some(Stood::Built)
         } else if worked == 0 {
             tablefill::add(N::Found, 1);
+            Some(Stood::Found)
         } else {
             tablefill::add(N::Worked, 1);
             tablefill::add(N::WorkedEntries, worked);
+            Some(Stood::Worked)
         }
-        Some(())
     }
 
     /// Diagnostics builds: the word a build finds
