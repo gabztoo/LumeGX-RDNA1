@@ -6,6 +6,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Added
+- **Table lists built from the best of the recent ones** (09/12/2026): a root slot keeps the lists
+  of its last four fills (`LARP_TABLE_SHELF`), and a new fill's list is built from the one that names
+  most of its records, under the same rules as a build from the list of the fill before. Measured
+  before it (play43, the street by car at night, 5-7 thousand draws): of the layer's 199 ms a frame
+  over all the title's threads, binds were 124 ms, and lists built at a fill's first bind 43 ms (8,900
+  a frame, 4.8 us each). `LARP_RECORD_TIMES` now splits the binds into their parts, the tables by
+  how each list was had and the root views by kind.
 - **Faster mesh records on the RX 5700 XT** (08/12/2026): the barriers between a part's compute pass
   and its draw name their stages (`LARP_MESH_RECORDS_SYNC`; the street from 12.0 to 13.5 fps, a
   draw part 6.0 to 4.1 us, play31), and the records' buffer is 128 MB by default (a quarter of the

@@ -176,24 +176,31 @@ pub(crate) const SITES: [&str; SITE_COUNT] = [
     "of all those, the gathered mesh executions run (State::flush_mesh)",
     "other commands",
     "of all those, binds (State::bind)",
+    "of the binds, what comes before the stages (heaps, root signature, pipeline)",
     "of the binds, tables and their lists",
     "of the binds, title memory by address",
     "of the binds, user data",
     "of the binds, root views",
-    "of the binds, what comes before the stages (heaps, root signature, pipeline)",
-    "of the tables, lists built at a fill's first bind (State::stand)",
+    "of the tables, lists built anew at a fill's first bind (State::stand)",
+    "of the tables, lists built from the list of the fill before",
+    "of the tables, lists built from one kept on the root slot's shelf (LARP_TABLE_SHELF)",
     "of the tables, standing lists with entries made readable",
     "of the tables, standing lists with nothing owed",
     "of the tables, standing lists taken again (a staged slot may have moved)",
     "of the tables, the stage's lists put in one scratch chunk",
     "of the lists built, entries found anew (State::list_entry)",
     "of the standing lists, entries made readable (State::read_entry)",
-    "of the root views, root SRVs",
-    "of the root views, root CBVs",
-    "of the root views, root UAVs",
+    "of the root views, the title's root SRVs",
+    "of the root views, the title's root CBVs",
+    "of the root views, the title's root UAVs",
+    "of the root views, ones the title did not set",
+    "of the root views, the heap's buffer views picked by index (State::heap_buffers)",
+    "of the root views, the view heap's shifts (State::view_shifts)",
+    "of the root views, structure views (crate::rt::structure)",
+    "of the root views, the layer's other own (title memory's directory, table lists, mesh records, positions, faults)",
 ];
 /// How many kinds [`SITES`] names.
-pub(crate) const SITE_COUNT: usize = 25;
+pub(crate) const SITE_COUNT: usize = 32;
 /// The first of [`SITES`] that are parts of others (not summed).
 pub(crate) const SITE_PARTS: usize = 9;
 pub(crate) const SITE_SETTER: usize = 0;
@@ -206,21 +213,28 @@ pub(crate) const SITE_STATE: usize = 6;
 pub(crate) const SITE_FLUSH: usize = 7;
 pub(crate) const SITE_OTHER: usize = 8;
 pub(crate) const SITE_BIND: usize = 9;
-pub(crate) const SITE_BIND_TABLES: usize = 10;
-pub(crate) const SITE_BIND_MEMORY: usize = 11;
-pub(crate) const SITE_BIND_USER: usize = 12;
-pub(crate) const SITE_BIND_ROOTS: usize = 13;
-pub(crate) const SITE_BIND_HEAD: usize = 14;
+pub(crate) const SITE_BIND_HEAD: usize = 10;
+pub(crate) const SITE_BIND_TABLES: usize = 11;
+pub(crate) const SITE_BIND_MEMORY: usize = 12;
+pub(crate) const SITE_BIND_USER: usize = 13;
+pub(crate) const SITE_BIND_ROOTS: usize = 14;
 pub(crate) const SITE_TABLES_BUILT: usize = 15;
-pub(crate) const SITE_TABLES_WORKED: usize = 16;
-pub(crate) const SITE_TABLES_FOUND: usize = 17;
-pub(crate) const SITE_TABLES_RETAKEN: usize = 18;
-pub(crate) const SITE_TABLES_PUT: usize = 19;
-pub(crate) const SITE_LIST_ENTRY: usize = 20;
-pub(crate) const SITE_READ_ENTRY: usize = 21;
-pub(crate) const SITE_ROOT_SRV: usize = 22;
-pub(crate) const SITE_ROOT_CBV: usize = 23;
-pub(crate) const SITE_ROOT_UAV: usize = 24;
+pub(crate) const SITE_TABLES_CARRIED: usize = 16;
+pub(crate) const SITE_TABLES_SHELVED: usize = 17;
+pub(crate) const SITE_TABLES_WORKED: usize = 18;
+pub(crate) const SITE_TABLES_FOUND: usize = 19;
+pub(crate) const SITE_TABLES_RETAKEN: usize = 20;
+pub(crate) const SITE_TABLES_PUT: usize = 21;
+pub(crate) const SITE_LIST_ENTRY: usize = 22;
+pub(crate) const SITE_READ_ENTRY: usize = 23;
+pub(crate) const SITE_ROOT_SRV: usize = 24;
+pub(crate) const SITE_ROOT_CBV: usize = 25;
+pub(crate) const SITE_ROOT_UAV: usize = 26;
+pub(crate) const SITE_ROOT_UNSET: usize = 27;
+pub(crate) const SITE_ROOT_HEAP_BUFFERS: usize = 28;
+pub(crate) const SITE_ROOT_SHIFTS: usize = 29;
+pub(crate) const SITE_ROOT_STRUCTURES: usize = 30;
+pub(crate) const SITE_ROOT_OURS: usize = 31;
 
 /// Nanoseconds the title's threads spent in the layer's commands and the
 /// commands, by kind ([`SITES`]), since the last report ([`record_times`]).

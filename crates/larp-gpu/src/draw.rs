@@ -907,7 +907,7 @@ impl State {
         self.root_uav_slots.clear();
         // The lists name the slots given back: built again at their next
         // bind (the tables stay described).
-        self.table_slots.iter_mut().flatten().for_each(|s| s.built.reuse());
+        self.table_slots.iter_mut().flatten().for_each(SlotTable::reuse_lists);
         for (_, mut b) in self.persistent.drain() {
             b.reuse();
             if self.built_pool.len() < BUILT_POOL_MOST {
@@ -985,7 +985,11 @@ const _: () = assert!(crate::tablefill::INDEX <= TableSlot::MAX as u32);
 /// memory): only constants the card reads in place are carried, since a
 /// fill is at another point of the list than the fill before. A single
 /// slot of the list's own is taken again for the same record, as at a walk
-/// again. A list no word of which changed keeps its place too.
+/// again. A list no word of which changed keeps its place too. The root
+/// slot also keeps the lists of fills further before ([`SlotTable::shelf`]):
+/// one that would stand as the list before would and names more of the new
+/// fill's records is built from in its place (the title binds a few
+/// materials' tables in turn at a slot).
 #[derive(Default)]
 struct Built {
     /// It holds a list.
@@ -1084,6 +1088,20 @@ struct SlotTable {
     table: u64,
     described: Described,
     built: Box<Built>,
+    /// Lists of fills before at this root slot, kept for a build from the
+    /// one that names most of a new fill's records ([`State::stand`],
+    /// `LARP_TABLE_SHELF`): the oldest first; one not `made` holds none.
+    shelf: Vec<Box<Built>>,
+}
+
+/// How many lists of fills before a root slot keeps for a build from them
+/// ([`SlotTable::shelf`]): `LARP_TABLE_SHELF`, 4 unless set; 0 keeps none,
+/// and a build is from the list of the fill just before alone.
+fn shelf_most() -> usize {
+    static MOST: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| {
+        std::env::var("LARP_TABLE_SHELF").ok().and_then(|v| v.trim().parse::<usize>().ok()).map_or(4, |n| n.min(16))
+    })
 }
 
 /// Max capacity kept per vector inside a [`Built`] across list resets.
@@ -1116,23 +1134,50 @@ impl Built {
         reuse_built_vec(&mut self.before_bytes);
         reuse_built_vec(&mut self.found);
     }
+
+    /// `other`'s list, in this one's room: where it stands, its entries,
+    /// words and records (a build's own vectors left empty).
+    fn copy_from(&mut self, other: &Built) {
+        (self.made, self.part, self.list, self.live, self.heap, self.writes) =
+            (other.made, other.part, other.list, other.live, other.heap, other.writes);
+        (self.counts, self.count, self.owed, self.chunk, self.offset, self.prior, self.layout) =
+            (other.counts, other.count, other.owed, other.chunk, other.offset, other.prior, other.layout);
+        self.entries.clone_from(&other.entries);
+        self.owing.clone_from(&other.owing);
+        self.at.clone_from(&other.at);
+        self.words.clone_from(&other.words);
+        self.bytes.clone_from(&other.bytes);
+        self.records.clone_from(&other.records);
+        self.before.clear();
+        self.before_bytes.clear();
+        self.found.clear();
+    }
 }
 
 impl SlotTable {
     fn forget(&mut self) {
         self.table = 0;
         self.described = Described::None;
+        self.reuse_lists();
+    }
+
+    /// Its list and those on its shelf emptied ([`Built::reuse`]).
+    fn reuse_lists(&mut self) {
         self.built.reuse();
+        self.shelf.iter_mut().for_each(|b| b.reuse());
     }
 }
 
 /// What a bind found of a table's list ([`State::stand`]), for the times
-/// `LARP_RECORD_TIMES` sums apart: built (at a fill's first bind, or from
-/// the list of the fill before), standing with entries made readable,
-/// standing with nothing owed, or standing and taken again.
+/// `LARP_RECORD_TIMES` sums apart: built at a fill's first bind (anew, from
+/// the list of the fill before, or from one kept on the root slot's shelf),
+/// standing with entries made readable, standing with nothing owed, or
+/// standing and taken again.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Stood {
     Built,
+    Carried,
+    Shelved,
     Worked,
     Found,
     Retaken,
@@ -1143,6 +1188,8 @@ impl Stood {
     fn site(self) -> usize {
         match self {
             Stood::Built => crate::list::SITE_TABLES_BUILT,
+            Stood::Carried => crate::list::SITE_TABLES_CARRIED,
+            Stood::Shelved => crate::list::SITE_TABLES_SHELVED,
             Stood::Worked => crate::list::SITE_TABLES_WORKED,
             Stood::Found => crate::list::SITE_TABLES_FOUND,
             Stood::Retaken => crate::list::SITE_TABLES_RETAKEN,
@@ -3299,6 +3346,7 @@ impl State {
             let mut arrays = [None; larp_shader::emit::sites::RTAS_VIEWS as usize];
             for (views, srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {
                 for &(slot, param) in views {
+                    let view_at = at();
                     if srv && slot == larp_shader::emit::SLOT_MEMORY {
                         // Ours: the directory of title memory by address.
                         if let Some(m) = &memory {
@@ -3306,6 +3354,7 @@ impl State {
                             // long as the process and the list holds it.
                             unsafe { self.sent.set(list, compute, param, Arg::Srv, m.directory) };
                         }
+                        took(crate::list::SITE_ROOT_OURS, view_at);
                         continue;
                     }
                     if srv && larp_shader::emit::sites::is_rtas_slot(slot) {
@@ -3321,6 +3370,7 @@ impl State {
                         arrays[k as usize] = Some(array);
                         // SAFETY: an open list; the structure lives while the list holds it.
                         unsafe { self.sent.set(list, compute, param, Arg::Srv, gpu) };
+                        took(crate::list::SITE_ROOT_STRUCTURES, view_at);
                         continue;
                     }
                     if srv && slot == larp_shader::emit::SLOT_TABLES {
@@ -3331,6 +3381,7 @@ impl State {
                             // view heap and the list holds the chunk.
                             unsafe { self.sent.set(list, compute, param, Arg::Table, handle.ptr) };
                         }
+                        took(crate::list::SITE_ROOT_OURS, view_at);
                         continue;
                     }
                     if srv && slot == larp_shader::emit::SLOT_STRIDES {
@@ -3342,6 +3393,7 @@ impl State {
                             Some(gpu) => unsafe { self.sent.set(list, compute, param, Arg::Srv, gpu) },
                             None => once!("view heap: a shader picks buffers from one that is not set"),
                         }
+                        took(crate::list::SITE_ROOT_HEAP_BUFFERS, view_at);
                         continue;
                     }
                     if srv && slot == larp_shader::emit::SLOT_SHIFTS {
@@ -3353,6 +3405,7 @@ impl State {
                             Some(gpu) => unsafe { self.sent.set(list, compute, param, Arg::Srv, gpu) },
                             None => once!("view heap: a shader reads buffers through one that is not set"),
                         }
+                        took(crate::list::SITE_ROOT_SHIFTS, view_at);
                         continue;
                     }
                     let Some(&Root::View(address, size)) = self.roots_ref(compute).get(usize::from(slot))
@@ -3362,25 +3415,24 @@ impl State {
                         if srv && !root_srv_at(&mut self.sent, list, None, param, compute) {
                             return false;
                         }
+                        took(crate::list::SITE_ROOT_UNSET, view_at);
                         continue;
                     };
                     if srv {
                         #[cfg(feature = "diagnostics")]
                         crate::nullviews::clear();
-                        let srv_at = at();
                         // The shader adds the bytes a raw view begins early by.
                         let gpu = self.root_srv(list, address, size, plan.biased(slot));
                         if !root_srv_at(&mut self.sent, list, gpu, param, compute) {
                             return false;
                         }
-                        took(crate::list::SITE_ROOT_SRV, srv_at);
+                        took(crate::list::SITE_ROOT_SRV, view_at);
                         #[cfg(feature = "diagnostics")]
                         crate::nullviews::root_made(stage.shader.stage, &stage.shader.hash);
                         continue;
                     }
                     // A constant buffer view inside a block the list handed
                     // out: the block's bytes (on 256 bytes of it only).
-                    let cbv_at = at();
                     let block = self
                         .upload_view(list, address)
                         .map(|(_, _, gpu, _)| gpu)
@@ -3390,16 +3442,18 @@ impl State {
                     };
                     // SAFETY: an open list; the address is in live memory.
                     unsafe { self.sent.set(list, compute, param, Arg::Cbv, gpu) };
-                    took(crate::list::SITE_ROOT_CBV, cbv_at);
+                    took(crate::list::SITE_ROOT_CBV, view_at);
                 }
             }
             for &(slot, param) in &stage.root_uavs {
+                let view_at = at();
                 if slot == larp_shader::emit::SLOT_MESH_INDICES {
                     // Ours: the index list a mesh program run as records writes
                     // (`crate::meshrecords::indices`).
                     let Some(ix) = crate::meshrecords::indices() else { return false };
                     // SAFETY: an open list; the buffer lives as long as the process.
                     unsafe { self.sent.set(list, compute, param, Arg::Uav, ix.gpu) };
+                    took(crate::list::SITE_ROOT_OURS, view_at);
                     continue;
                 }
                 if slot == larp_shader::emit::SLOT_MESH_RECORDS {
@@ -3408,6 +3462,7 @@ impl State {
                     let Some(r) = crate::meshrecords::records() else { return false };
                     // SAFETY: an open list; the buffer lives as long as the process.
                     unsafe { self.sent.set(list, compute, param, Arg::Uav, r.gpu) };
+                    took(crate::list::SITE_ROOT_OURS, view_at);
                     continue;
                 }
                 if crate::rt::is_positions_slot(slot) {
@@ -3424,6 +3479,7 @@ impl State {
                     // SAFETY: an open list; the pool lives as long as the process, the array
                     // while the list holds it.
                     unsafe { self.sent.set(list, compute, param, Arg::Uav, gpu) };
+                    took(crate::list::SITE_ROOT_OURS, view_at);
                     continue;
                 }
                 if slot == larp_shader::emit::sites::SLOT_RT_COUNTS {
@@ -3431,6 +3487,7 @@ impl State {
                     let Some(gpu) = crate::rt::counters() else { return false };
                     // SAFETY: an open list; the buffer lives as long as the process.
                     unsafe { self.sent.set(list, compute, param, Arg::Uav, gpu) };
+                    took(crate::list::SITE_ROOT_OURS, view_at);
                     continue;
                 }
                 if slot == larp_shader::emit::SLOT_FAULTS {
@@ -3440,6 +3497,7 @@ impl State {
                         // the process and the list holds it.
                         unsafe { self.sent.set(list, compute, param, Arg::Uav, m.faults) };
                     }
+                    took(crate::list::SITE_ROOT_OURS, view_at);
                     continue;
                 }
                 let address = match self.roots_ref(compute).get(usize::from(slot)) {
@@ -3451,11 +3509,10 @@ impl State {
                 };
                 #[cfg(feature = "diagnostics")]
                 crate::nullviews::clear();
-                let uav_at = at();
                 if !self.root_uav(list, address, param, compute, writes) {
                     return false;
                 }
-                took(crate::list::SITE_ROOT_UAV, uav_at);
+                took(crate::list::SITE_ROOT_UAV, view_at);
                 #[cfg(feature = "diagnostics")]
                 crate::nullviews::root_made(stage.shader.stage, &stage.shader.hash);
             }
@@ -5781,10 +5838,19 @@ impl State {
             let reads = Reads { named: &table_plan.named, bits: &table_plan.named_bits, picks };
             let lent = self.lent.take().unwrap_or_default();
             let mut built = std::mem::replace(self.built_mut(compute, at), lent);
+            // A transient table's root slot lends its shelf too.
+            let mut shelf = match at {
+                At::Slot(slot) => std::mem::take(&mut self.table_slots[usize::from(compute)][usize::from(slot)].shelf),
+                At::Persistent(_) => Vec::new(),
+            };
             let stand_at = time_now();
-            let stood = self.stand(list, host, heap, heap_key, staged_here, (table, first, described), now, reads, &mut built);
+            let stood =
+                self.stand(list, host, heap, heap_key, staged_here, (table, first, described), now, reads, &mut built, &mut shelf);
             if let Some(stood) = stood {
                 took_at(stood.site(), stand_at);
+            }
+            if let At::Slot(slot) = at {
+                self.table_slots[usize::from(compute)][usize::from(slot)].shelf = shelf;
             }
             self.lent = Some(std::mem::replace(self.built_mut(compute, at), built));
             stood?;
@@ -5979,6 +6045,7 @@ impl State {
         now: Counts,
         reads: Reads<'_>,
         built: &mut Built,
+        shelf: &mut Vec<Box<Built>>,
     ) -> Option<Stood> {
         use crate::tablefill::{self, N};
         let writes = match described {
@@ -5995,6 +6062,8 @@ impl State {
         let in_heap = entries_in(heap, table);
         let title = |k: u32| (k < in_heap).then_some(first + k);
         let handle = |k: u32| table + u64::from(k) * 32;
+        // What a build was built from (a list that stands: no build).
+        let mut how = Stood::Built;
         if !stands {
             // Built from the list of the fill before at this root slot
             // ([`Built`]), where that list would stand now but for the new
@@ -6006,6 +6075,65 @@ impl State {
                 Described::Transient(layout) => layout,
                 _ => 0,
             };
+            // Or from a list of a fill further before, kept on the root
+            // slot's shelf, that would stand now as that one would and names
+            // more of this fill's records than it does: the list before
+            // takes its place on the shelf. Where the list before is built
+            // from and this fill is not all of its records, a copy of it is
+            // kept there (the oldest list's room taken when the shelf is
+            // full).
+            let most = shelf_most();
+            let mut shelved = false;
+            if layout != 0 && most > 0 {
+                let (part, id, live, moved) = (self.part, list.id(), self.live.serial(), now.moved);
+                let alive = |b: &Built| b.part == part && b.list == id && b.live == live && b.heap == heap_key && b.counts.moved == moved;
+                // How many of a list's entries were found from the record
+                // this fill has at their slot.
+                let alike = |b: &Built| {
+                    b.entries
+                        .iter()
+                        .zip(&b.records)
+                        .filter(|&(&e, r)| {
+                            let k = e & tablefill::INDEX;
+                            // SAFETY: an entry of the table in the view heap, 32 bytes.
+                            *r == title(k).map(|_| unsafe { (handle(k) as *const [u64; 4]).read_unaligned() })
+                        })
+                        .count()
+                };
+                // The list before: None if it would not stand now; then
+                // whether its layout is this fill's, and if so how many of
+                // its entries this fill has the records of.
+                let before = (built.prior && alive(built)).then(|| (built.layout == layout).then(|| alike(built)));
+                let here = before.flatten();
+                let best = shelf
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, b)| b.made && b.layout == layout && alive(b))
+                    .map(|(j, b)| (alike(b), j))
+                    .max();
+                match best {
+                    Some((alike_there, j)) if here.is_none_or(|h| alike_there > h) => {
+                        std::mem::swap(built, &mut *shelf[j]);
+                        let mut was = shelf.remove(j);
+                        if before.is_some() {
+                            (was.made, was.prior) = (true, false);
+                            shelf.push(was);
+                        } else {
+                            was.made = false;
+                            shelf.insert(0, was);
+                        }
+                        built.prior = true;
+                        shelved = true;
+                    }
+                    _ if before.is_some() && here != Some(built.entries.len()) => {
+                        let mut kept = if shelf.len() >= most { shelf.remove(0) } else { Box::default() };
+                        kept.copy_from(built);
+                        (kept.made, kept.prior) = (true, false);
+                        shelf.push(kept);
+                    }
+                    _ => {}
+                }
+            }
             let from_before = std::mem::take(&mut built.prior)
                 && layout != 0
                 && built.layout == layout
@@ -6025,6 +6153,11 @@ impl State {
                 && count == built.count
                 && built.entries.len() == built.before.len()
                 && built.entries.iter().zip(&built.before).all(|(e, old)| (e ^ old) & SHAPE == 0);
+            how = match (from_before, shelved) {
+                (false, _) => Stood::Built,
+                (true, false) => Stood::Carried,
+                (true, true) => Stood::Shelved,
+            };
             if !from_before {
                 built.words.clear();
                 built.words.resize(count.max(1) as usize, host.title_null());
@@ -6193,7 +6326,7 @@ impl State {
                 tablefill::add(N::Found, 1);
                 tablefill::add(N::Skipped, 1);
             }
-            return Some(if stands { Stood::Found } else { Stood::Built });
+            return Some(if stands { Stood::Found } else { how });
         }
         // The work owed by the entries this stage reads: those it names,
         // then those the bind selects beside them.
@@ -6226,7 +6359,7 @@ impl State {
         built.found.clear();
         if !stands {
             // (A list just built: not a bind of a standing list.)
-            Some(Stood::Built)
+            Some(how)
         } else if worked == 0 {
             tablefill::add(N::Found, 1);
             Some(Stood::Found)
