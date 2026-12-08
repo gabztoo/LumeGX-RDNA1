@@ -4911,6 +4911,8 @@ impl State {
                     crate::meshrecords::barrier(l, buffer);
                 }
                 self.records_at(list, p, r, buffer.gpu + at);
+                // (with the card's time summed: the records' compute pass apart from their draw)
+                crate::cardzones::mark(list, r.cs.pso.as_raw() as u64, || crate::cardzones::pipeline(&r.cs));
                 l.SetPipelineState(&r.cs.pso);
                 if let Some((param, dword)) = base {
                     l.SetComputeRoot32BitConstant(param, first, dword);
@@ -4920,6 +4922,7 @@ impl State {
                 }
                 l.Dispatch(n, 1, 1);
                 crate::meshrecords::barrier(l, buffer);
+                crate::cardzones::mark(list, p.pso.as_raw() as u64, || crate::cardzones::pipeline(p));
                 l.SetPipelineState(&p.pso);
                 if r.draw {
                     l.DrawInstanced(r.corners, n, 0, 0);
@@ -5092,12 +5095,14 @@ impl State {
                         crate::meshrecords::barrier(l, buffer);
                     }
                     self.records_at(list, p, r, buffer.gpu + place);
+                    crate::cardzones::mark(list, r.cs.pso.as_raw() as u64, || crate::cardzones::pipeline(&r.cs));
                     l.SetPipelineState(&r.cs.pso);
                     if let Some((param, dword)) = base {
                         l.SetComputeRoot32BitConstant(param, k * per_part, dword);
                     }
                     l.ExecuteIndirect(&dispatch, 1, &args, off, None, 0);
                     crate::meshrecords::barrier(l, buffer);
+                    crate::cardzones::mark(list, p.pso.as_raw() as u64, || crate::cardzones::pipeline(p));
                     l.SetPipelineState(&p.pso);
                     if r.draw {
                         l.ExecuteIndirect(&draw, 1, &args, off + 12, None, 0);
