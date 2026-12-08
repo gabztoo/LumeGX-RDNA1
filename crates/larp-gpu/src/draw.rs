@@ -3069,7 +3069,25 @@ impl State {
     /// False if the draw or dispatch must not run: a root SRV it reads
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        match crate::list::timing().then(std::time::Instant::now) {
+            Some(started) => {
+                let bound = self.bind_timed(list, p, compute);
+                crate::list::recorded(crate::list::SITE_BIND, started);
+                bound
+            }
+            None => self.bind_timed(list, p, compute),
+        }
+    }
+
+    fn bind_timed(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
         let _zone = larp_tracy::zone_fine!("draw: bind (pipeline, roots, tables)");
+        let timing = crate::list::timing();
+        let at = || timing.then(std::time::Instant::now);
+        let took = |site: usize, started: Option<std::time::Instant>| {
+            if let Some(started) = started {
+                crate::list::recorded(site, started);
+            }
+        };
         // The pass that gave a depth plane what shaders wrote to its twin
         // (`HostList::twin_out`) left the list with state of its own.
         if list.pass_state_left() {
@@ -3159,6 +3177,7 @@ impl State {
             crate::nullviews::begin();
             // A stage that reads a view descriptor through a table reads
             // its view tables through lists (`t<SLOT_TABLES>`).
+            let tables_at = at();
             let mut made = std::mem::take(&mut self.scratch.made);
             made.clear();
             let list_view = if plan.lists {
@@ -3180,6 +3199,7 @@ impl State {
             };
             #[cfg(feature = "diagnostics")]
             crate::nullviews::end(stage.shader.stage, &stage.shader.hash);
+            took(crate::list::SITE_BIND_TABLES, tables_at);
             STORES.set(true);
             if made.iter().any(|m| m.1 == u32::MAX) {
                 once!(
@@ -3192,6 +3212,7 @@ impl State {
             // copied back into title memory afterwards.
             let writes = t.stores;
             // Title memory by address: what the shader finds it by.
+            let memory_at = at();
             let memory = if plan.memory {
                 // A shader that stores only through its views declares no copy of title memory
                 // by address written (every one was, each list: GBs a frame compared on the
@@ -3205,6 +3226,8 @@ impl State {
             } else {
                 None
             };
+            took(crate::list::SITE_BIND_MEMORY, memory_at);
+            let user_at = at();
             if let Some((param, dwords)) = stage.user_data {
                 let mut values = std::mem::take(&mut self.scratch.values);
                 values.clear();
@@ -3235,6 +3258,8 @@ impl State {
                 self.scratch.values = values;
             }
             self.scratch.made = made;
+            took(crate::list::SITE_BIND_USER, user_at);
+            let roots_at = at();
             // The instance arrays of the top levels bound to the structure views (`crate::rt`).
             let mut arrays = [None; larp_shader::emit::sites::RTAS_VIEWS as usize];
             for (views, srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {
@@ -3393,6 +3418,7 @@ impl State {
                 #[cfg(feature = "diagnostics")]
                 crate::nullviews::root_made(stage.shader.stage, &stage.shader.hash);
             }
+            took(crate::list::SITE_BIND_ROOTS, roots_at);
         }
         crate::ambient::binding(None);
         #[cfg(feature = "diagnostics")]

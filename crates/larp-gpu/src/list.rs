@@ -165,7 +165,7 @@ fn record_times() -> bool {
 }
 
 /// The kinds of the title's commands [`record_times`] sums apart.
-pub(crate) const SITES: [&str; 9] = [
+pub(crate) const SITES: [&str; 14] = [
     "root arguments, pipeline and other setters",
     "draws",
     "indexed draws",
@@ -175,7 +175,14 @@ pub(crate) const SITES: [&str; 9] = [
     "targets, viewports and other states set at once",
     "of all those, the gathered mesh executions run (State::flush_mesh)",
     "other commands",
+    "of all those, binds (State::bind)",
+    "of the binds, tables and their lists",
+    "of the binds, title memory by address",
+    "of the binds, user data",
+    "of the binds, root views",
 ];
+/// The first of [`SITES`] that are parts of others (not summed).
+pub(crate) const SITE_PARTS: usize = 9;
 pub(crate) const SITE_SETTER: usize = 0;
 pub(crate) const SITE_DRAW: usize = 1;
 pub(crate) const SITE_INDEXED: usize = 2;
@@ -185,14 +192,19 @@ pub(crate) const SITE_INDIRECT: usize = 5;
 pub(crate) const SITE_STATE: usize = 6;
 pub(crate) const SITE_FLUSH: usize = 7;
 pub(crate) const SITE_OTHER: usize = 8;
+pub(crate) const SITE_BIND: usize = 9;
+pub(crate) const SITE_BIND_TABLES: usize = 10;
+pub(crate) const SITE_BIND_MEMORY: usize = 11;
+pub(crate) const SITE_BIND_USER: usize = 12;
+pub(crate) const SITE_BIND_ROOTS: usize = 13;
 
 /// Nanoseconds the title's threads spent in the layer's commands and the
 /// commands, by kind ([`SITES`]), since the last report ([`record_times`]).
-static RECORDED: [[std::sync::atomic::AtomicU64; 2]; 9] =
-    [const { [const { std::sync::atomic::AtomicU64::new(0) }; 2] }; 9];
+static RECORDED: [[std::sync::atomic::AtomicU64; 2]; 14] =
+    [const { [const { std::sync::atomic::AtomicU64::new(0) }; 2] }; 14];
 
 /// What [`RECORDED`] holds, zeroed: by kind, nanoseconds and commands.
-pub(crate) fn take_record_times() -> Option<[(u64, u64); 9]> {
+pub(crate) fn take_record_times() -> Option<[(u64, u64); 14]> {
     use std::sync::atomic::Ordering::Relaxed;
     record_times().then(|| std::array::from_fn(|k| (RECORDED[k][0].swap(0, Relaxed), RECORDED[k][1].swap(0, Relaxed))))
 }

@@ -13047,8 +13047,8 @@ impl Meter {
         self.plots.taken(&TAKEN_EACH_SECOND);
         let indirect = crate::list::take_indirect() as f64 / frames;
         if let Some(sites) = crate::list::take_record_times() {
-            let all: u64 = sites.iter().enumerate().filter(|(k, _)| *k != crate::list::SITE_FLUSH).map(|(_, s)| s.0).sum();
-            let commands: u64 = sites.iter().enumerate().filter(|(k, _)| *k != crate::list::SITE_FLUSH).map(|(_, s)| s.1).sum();
+            let all: u64 = sites.iter().enumerate().filter(|(k, _)| *k != crate::list::SITE_FLUSH && *k < crate::list::SITE_PARTS).map(|(_, s)| s.0).sum();
+            let commands: u64 = sites.iter().enumerate().filter(|(k, _)| *k != crate::list::SITE_FLUSH && *k < crate::list::SITE_PARTS).map(|(_, s)| s.1).sum();
             let mut parts: Vec<String> = Vec::new();
             for (k, (ns, n)) in sites.iter().enumerate() {
                 if *n > 0 {
