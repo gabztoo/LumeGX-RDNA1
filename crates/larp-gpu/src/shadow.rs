@@ -149,6 +149,9 @@ struct Lines {
     /// end. Made at the first view that needs it and kept while the copy
     /// stands.
     made: Mutex<Vec<(u64, ID3D12Resource)>>,
+    /// The copy's buffer as the CPU maps it (its first byte), where its heap
+    /// is card memory the CPU maps (`LARP_FED_MAPPED`); 0 where not.
+    mapped: usize,
 }
 
 /// Bytes of a fed heap's host heap below its copy's buffer: two 64 KiB
@@ -2050,7 +2053,18 @@ impl Shadow {
     /// the copies of memory the GPU owns.
     fn fed_copy(start: u64, len: u64) -> Option<Shadow> {
         let size = len.next_multiple_of(1 << 16);
-        let (buffer, heap) = host()?.uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, size, LEAD)?;
+        let host = host()?;
+        // In card memory the CPU maps where asked and the host has it: fed by the CPU's writes.
+        let mapped = crate::perf_flags::fed_mapped()
+            .then(|| host.uav_buffer_in_mapped_heap(crate::hostmem::Pool::FedHeap, size, LEAD))
+            .flatten();
+        let (buffer, heap, mapped) = match mapped {
+            Some((buffer, heap, data)) => (buffer, heap, data as usize),
+            None => {
+                let (buffer, heap) = host.uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, size, LEAD)?;
+                (buffer, heap, 0)
+            }
+        };
         crate::host::name(&buffer, || format!("the title's graphics heap {start:#x}+{len:#x}, fed in the card's memory"));
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -2058,8 +2072,15 @@ impl Shadow {
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
         shadow.fed = true;
-        shadow.lines = Some(Lines { heap, bytes: size, made: Mutex::new(Vec::new()) });
+        shadow.lines = Some(Lines { heap, bytes: size, made: Mutex::new(Vec::new()), mapped });
         Some(shadow)
+    }
+
+    /// The fed heap's card buffer as the CPU maps it (its first byte, the
+    /// title buffer's first byte), where it lies in card memory the CPU maps
+    /// (`LARP_FED_MAPPED`).
+    pub(crate) fn fed_mapped(&self) -> Option<*mut u8> {
+        self.lines.as_ref().map(|l| l.mapped).filter(|&m| m != 0).map(|m| m as *mut u8)
     }
 
     /// Whether the copy's bytes can be had in a buffer on another element
