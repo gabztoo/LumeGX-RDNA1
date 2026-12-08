@@ -266,12 +266,38 @@ fn stencil_view(texture: DXGI_FORMAT, view: u32) -> Option<DXGI_FORMAT> {
     }
 }
 
+/// Whether a stencil of `width` x `height` is the screen's for reflections
+/// traced at `reflections` (width, height): at least as large and of the
+/// same shape within 2 % (the reflections are traced at the render size or
+/// a fraction of it: 560 x 312 for a scene of 1120 x 624). The title reads
+/// stencil planes of other textures too: a 1024 x 1024 one in the menus,
+/// which a choice by size alone took for the screen's (play25).
+fn screen_shaped(width: u32, height: u32, reflections: (u32, u32)) -> bool {
+    let (rw, rh) = reflections;
+    if rw == 0 || rh == 0 || width < rw || height < rh {
+        return false;
+    }
+    let a = u64::from(width) * u64::from(rh);
+    let b = u64::from(height) * u64::from(rw);
+    a.abs_diff(b) * 50 <= a.max(b)
+}
+
+/// The size of the reflections' colour now (`CS_RayMiss`'s image), if known.
+fn reflections_size() -> Option<(u32, u32)> {
+    let target = REFLECTIONS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(Weak::upgrade)?;
+    // SAFETY: a live resource.
+    let d = unsafe { target.texture.GetDesc() };
+    Some((d.Width as u32, d.Height))
+}
+
 /// A shader view of `copy` in the title's format `format` is bound
-/// (`crate::draw` `readable`). A view of a depth-stencil texture's stencil
-/// plane makes the texture [`STENCIL`] if it is the largest seen so far (or
-/// the one kept is gone), and marks the program as one that reads it: the
+/// (`crate::draw` `readable`). A view of the stencil plane of a
+/// depth-stencil texture of the screen's shape ([`screen_shaped`]) makes the
+/// texture [`STENCIL`] if none is kept (or the one kept is gone or no
+/// longer of that shape), and marks the program as one that reads it: the
 /// title has the plane readable for it, so the mask is made behind its
-/// dispatch ([`dispatched`]).
+/// dispatch ([`dispatched`]). Each texture of another size or format whose
+/// plane is read is said once (up to 16), with whether it is taken.
 pub(crate) fn stencil_read(copy: &std::sync::Arc<HostTexture>, format: u32) {
     let format = crate::resource::pc_format(format);
     if !matches!(format, 22 | 47) || !interior_on() || GIVEN_UP.get().is_some() {
@@ -283,6 +309,29 @@ pub(crate) fn stencil_read(copy: &std::sync::Arc<HostTexture>, format: u32) {
     if d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || d.DepthOrArraySize != 1 {
         return;
     }
+    // Until the reflections are known, no stencil is the screen's.
+    let Some(reflections) = reflections_size() else { return };
+    let (width, height) = (d.Width as u32, d.Height);
+    let fits = screen_shaped(width, height, reflections);
+    {
+        static SAID: Mutex<Vec<(u32, u32, i32, bool)>> = Mutex::new(Vec::new());
+        let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+        let key = (width, height, d.Format.0, fits);
+        if said.len() < 16 && !said.contains(&key) {
+            said.push(key);
+            tracing::info!(
+                size = format_args!("{width}x{height}"),
+                format = d.Format.0,
+                view = view.0,
+                reflections = format_args!("{}x{}", reflections.0, reflections.1),
+                screen_shaped = fits,
+                "interior mask: a program reads a stencil plane (LARP_RT_MISS_INTERIOR)"
+            );
+        }
+    }
+    if !fits {
+        return;
+    }
     let mut kept = STENCIL.lock().unwrap_or_else(|e| e.into_inner());
     let alive = kept.as_ref().and_then(|(k, _)| k.upgrade());
     let take = match &alive {
@@ -290,7 +339,7 @@ pub(crate) fn stencil_read(copy: &std::sync::Arc<HostTexture>, format: u32) {
         Some(k) => {
             // SAFETY: a live resource.
             let kd = unsafe { k.texture.GetDesc() };
-            d.Width * u64::from(d.Height) > kd.Width * u64::from(kd.Height)
+            !screen_shaped(kd.Width as u32, kd.Height, reflections)
         }
         None => true,
     };
@@ -577,9 +626,11 @@ fn scale_reflections(list: &HostList, state: &mut crate::draw::State, scale: f32
     // SAFETY: a live resource.
     let d = unsafe { target.texture.GetDesc() };
     let (width, height) = (d.Width as u32, d.Height);
-    // The mask, where one is made and the scale is one to blend.
+    // The mask, where one is made of a stencil of these reflections' shape
+    // (not one of an earlier render size) and the scale is one to blend.
     let size = MASK_SIZE.load(Relaxed);
-    let mask = (scale > 0.0 && interior_on() && size != 0).then(|| mask_buffer(&host.device)).flatten();
+    let shaped = size != 0 && screen_shaped(size as u32, (size >> 32) as u32, (width, height));
+    let mask = (scale > 0.0 && interior_on() && shaped).then(|| mask_buffer(&host.device)).flatten();
     if scale > 0.0 && interior_on() && mask.is_none() && UNMASKED.fetch_add(1, Relaxed) == 600 {
         tracing::warn!(
             "interior mask: none made yet (no program read the scene's stencil plane, or no buffer for it): the \
@@ -760,7 +811,9 @@ fn make_mask(list: &HostList, state: &mut crate::draw::State) {
     list.keep(&stencil.texture);
     list.keep(mask);
     state.after_foreign(list);
-    if MASK_SIZE.swap(u64::from(width) | u64::from(height) << 32, Relaxed) == 0 {
+    let size = u64::from(width) | u64::from(height) << 32;
+    static SAID: AtomicU64 = AtomicU64::new(0);
+    if MASK_SIZE.swap(size, Relaxed) != size && SAID.fetch_add(1, Relaxed) < 8 {
         tracing::info!(
             size = format_args!("{width}x{height}"),
             bits = interior_bits(),
@@ -1026,6 +1079,22 @@ mod tests {
         }
         let largest = u64::from(super::mask_words(4096)) * 4 * u64::from(4096u32.div_ceil(2));
         assert!(largest <= super::MASK_BYTES);
+    }
+
+    /// The screen's stencil is the one of the reflections' shape: play25's
+    /// scene (1120 x 624, reflections 560 x 312) is, the 1024 x 1024 stencil
+    /// read in the menus is not, nor one smaller than the reflections.
+    #[test]
+    fn the_screens_stencil_has_the_reflections_shape() {
+        use super::screen_shaped;
+        assert!(screen_shaped(1120, 624, (560, 312)));
+        assert!(screen_shaped(1120, 624, (1120, 624)));
+        assert!(screen_shaped(1921, 1081, (960, 540)));
+        assert!(screen_shaped(3840, 2160, (1920, 1080)));
+        assert!(!screen_shaped(1024, 1024, (560, 312)));
+        assert!(!screen_shaped(560, 312, (1120, 624)));
+        assert!(!screen_shaped(1120, 624, (0, 0)));
+        assert!(!screen_shaped(2560, 1080, (960, 540)));
     }
 
     /// The stencil plane is viewed in the format of the texture's family,
