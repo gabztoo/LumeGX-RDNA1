@@ -233,6 +233,18 @@ pub(crate) fn seen(copy: &std::sync::Arc<HostTexture>, unordered: bool) {
         return;
     }
     *kept = Some(std::sync::Arc::downgrade(copy));
+    drop(kept);
+    // Said once a texture: the title swaps two or three reflection textures every frame, which
+    // made some 30 lines a second of the log.
+    static SAID: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+    {
+        let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+        let raw = copy.texture.as_raw() as usize;
+        if said.contains(&raw) || said.len() >= 64 {
+            return;
+        }
+        said.push(raw);
+    }
     // SAFETY: a live resource.
     let d = unsafe { copy.texture.GetDesc() };
     tracing::info!(
