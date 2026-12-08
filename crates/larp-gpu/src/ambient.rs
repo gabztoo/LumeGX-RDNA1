@@ -222,17 +222,40 @@ fn finite_only() -> bool {
 }
 
 /// Whether the misses' reflection is scaled inside rooms only
-/// (`LARP_RT_MISS_INTERIOR`, on unless `0`, where the reflections are
-/// cleared at all, [`reflections_cleared`]). The title marks a pixel inside
-/// a room in its stencil ([`interior_bits`]); [`make_mask`] keeps that as a
-/// mask, and the scaling behind `CS_RayMiss` blends from the scale inside to
-/// none outside. Outside, a reflected ray that misses reflects the sky on
-/// the console too (wet roads, car paint, windows); inside, it shone where
-/// the console reflects the room (eyes, floors). Until a mask is made, and
-/// with `0`, the misses are scaled everywhere, as before.
+/// (`LARP_RT_MISS_INTERIOR=1`, or `show`, where the reflections are cleared
+/// at all, [`reflections_cleared`]). The title marks a pixel inside a room
+/// in its stencil ([`interior_bits`], as Old Wolf reads it); [`make_mask`]
+/// keeps that as a mask, and the scaling behind `CS_RayMiss` blends from the
+/// scale inside to none outside. Outside, a reflected ray that misses
+/// reflects the sky on the console too (wet roads, car paint, windows);
+/// inside, it shone where the console reflects the room (eyes, floors).
+///
+/// Off unless asked for: in the second game test (play26, the prologue's
+/// interview room) the mask was made of the scene's stencil, and still the
+/// eyes shone and the glasses showed a beach, so bit 3 is not set on the
+/// faces there (or is not "inside"). Off, and until a mask is made, the
+/// misses are scaled everywhere, as before.
 fn interior_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| reflections_cleared() && !std::env::var("LARP_RT_MISS_INTERIOR").is_ok_and(|v| v.trim() == "0"))
+    *ON.get_or_init(|| reflections_cleared() && interior_asked() != Interior::Off)
+}
+
+/// What `LARP_RT_MISS_INTERIOR` asks for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Interior {
+    Off,
+    On,
+    /// On, and the mask shown over the scene ([`show_mask`]).
+    Show,
+}
+
+fn interior_asked() -> Interior {
+    static ASKED: OnceLock<Interior> = OnceLock::new();
+    *ASKED.get_or_init(|| match std::env::var("LARP_RT_MISS_INTERIOR").as_deref().map(str::trim) {
+        Ok("1") => Interior::On,
+        Ok("show") => Interior::Show,
+        _ => Interior::Off,
+    })
 }
 
 /// The stencil bits that mark a pixel inside a room (`LARP_RT_INTERIOR_BITS`,
@@ -462,6 +485,9 @@ pub(crate) fn dispatched(list: &HostList, state: &mut crate::draw::State, hash: 
         }
         return;
     }
+    if hash == COMBINE && interior_asked() == Interior::Show && interior_on() && GIVEN_UP.get().is_none() {
+        show_mask(list, state);
+    }
     if hash != COMBINE || !on() || GIVEN_UP.get().is_some() {
         return;
     }
@@ -621,6 +647,34 @@ const MASK_READ: D3D12_SHADER_RESOURCE_VIEW_DESC = D3D12_SHADER_RESOURCE_VIEW_DE
 fn scale_reflections(list: &HostList, state: &mut crate::draw::State, scale: f32) {
     let target = REFLECTIONS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(Weak::upgrade);
     let Some(target) = target else { return };
+    scale_pass(list, state, &target, DXGI_FORMAT_R11G11B10_FLOAT, scale, false);
+}
+
+/// `LARP_RT_MISS_INTERIOR=show`: behind `CS_ApplyCombinedDeferred` the
+/// scene's colour is tinted green where the interior mask says inside, for
+/// seeing which pixels the title's stencil marks (the scaling pass, its
+/// colour left whole elsewhere).
+fn show_mask(list: &HostList, state: &mut crate::draw::State) {
+    let target = SCENE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(Weak::upgrade);
+    let Some(target) = target else { return };
+    static SAID: OnceLock<()> = OnceLock::new();
+    SAID.get_or_init(|| {
+        tracing::info!("interior mask: shown over the scene, green inside (LARP_RT_MISS_INTERIOR=show)");
+    });
+    scale_pass(list, state, &target, DXGI_FORMAT_R16G16B16A16_FLOAT, 1.0, true);
+}
+
+/// The scaling pass ([`CLEAR`]) over `target`, an image the title's last
+/// pass wrote as unordered access, viewed in `format`: times `scale`, or
+/// with `show` the mask's tint ([`show_mask`]).
+fn scale_pass(
+    list: &HostList,
+    state: &mut crate::draw::State,
+    target: &std::sync::Arc<HostTexture>,
+    format: DXGI_FORMAT,
+    scale: f32,
+    show: bool,
+) {
     let Some(host) = crate::host::host() else { return };
     let Some(pass) = pass(&host.device) else { return };
     // SAFETY: a live resource.
@@ -638,7 +692,9 @@ fn scale_reflections(list: &HostList, state: &mut crate::draw::State, scale: f32
         );
     }
     let (stencil_width, stencil_height) = (size as u32, (size >> 32) as u32);
-    let flags = u32::from(scale > 0.0 && finite_only()) | (u32::from(mask.is_some()) << 1);
+    let flags = u32::from(scale > 0.0 && finite_only() && !show)
+        | (u32::from(mask.is_some()) << 1)
+        | (u32::from(show && mask.is_some()) << 2);
     let constants = [
         scale.to_bits(),
         width,
@@ -652,14 +708,14 @@ fn scale_reflections(list: &HostList, state: &mut crate::draw::State, scale: f32
     let slot = (PASSES.fetch_add(1, Relaxed) % u64::from(VIEWS / 3)) as u32 * 3;
     let cpu = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + ((slot + at) * pass.step) as usize };
     let write = D3D12_UNORDERED_ACCESS_VIEW_DESC {
-        Format: DXGI_FORMAT_R11G11B10_FLOAT,
+        Format: format,
         ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
         Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV { MipSlice: 0, PlaneSlice: 0 } },
     };
     let into = our_barrier(D3D12_BARRIER_SYNC_ALL_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING);
     let out = our_barrier(D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_ALL_SHADING);
     let Ok(list7) = list.list.cast::<ID3D12GraphicsCommandList7>() else { return };
-    crate::cardzones::own(list, "layer: reflections scaled");
+    crate::cardzones::own(list, if show { "layer: interior mask shown" } else { "layer: reflections scaled" });
     let l = &list.list;
     // SAFETY: an open list; slots of our heap; a live texture the list's
     // uses hold and our own buffer; our heap, root signature and pipeline,
@@ -855,7 +911,8 @@ void main(uint3 id : SV_DispatchThreadID)
 /// itself inside rooms to 1 outside by the interior mask ([`make_mask`]):
 /// the stencil texel under the pixel's centre (the stencil may be larger
 /// than the reflections' image), its cell of 2 x 2, the share of them
-/// inside.
+/// inside. With `show` (flag 4, [`show_mask`]) the colour is left whole and
+/// tinted green by that share.
 const CLEAR: &str = r"
 RWTexture2D<float4> target : register(u0);
 ByteAddressBuffer mask : register(t1);
@@ -880,8 +937,12 @@ void main(uint3 id : SV_DispatchThreadID)
         uint2 s = min(uint2(at), uint2(stencil_width - 1, stencil_height - 1));
         uint2 cell = s / 2;
         uint word = mask.Load((cell.y * words + cell.x / 4) * 4);
-        float inside = float((word >> (8 * (cell.x & 3))) & 0xffu) / 4.0;
-        k = lerp(1.0, scale, saturate(inside));
+        float inside = saturate(float((word >> (8 * (cell.x & 3))) & 0xffu) / 4.0);
+        if ((flags & 4u) != 0) {
+            target[id.xy] = float4(c.rgb * lerp(float3(1.0, 1.0, 1.0), float3(0.3, 1.6, 0.3), inside), c.a);
+            return;
+        }
+        k = lerp(1.0, scale, inside);
     }
     target[id.xy] = c * k;
 }
