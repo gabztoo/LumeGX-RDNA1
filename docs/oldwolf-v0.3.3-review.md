@@ -139,9 +139,12 @@ shortcut to undo).
   `CS_RayMiss` reads the cell under each pixel at the stencil-to-reflections size ratio (`644f1c2`'s lesson) and
   blends the scale from full inside to none outside. No mask yet, or `0`: scaled everywhere, as before. The first
   game test (play25) chose the stencil by size alone and took a 1024 x 1024 one read in the menus, not the scene's
-  (1120 x 624, reflections 560 x 312); the choice is now by the reflections' shape. Risk: medium until a run shows the
-  scene's stencil taken: the bit's meaning is Old Wolf's reading, and the look must be checked indoors (eyes,
-  floors) and outdoors (car paint, windows, wet roads).
+  (1120 x 624, reflections 560 x 312); the choice is now by the reflections' shape. The second test (play26) took the
+  scene's stencil (1120 x 624, R32G8X24) and still showed shining eyes and a beach in the glasses in the interview
+  room: bit 3 is not set on those faces (peds may not carry it, or it does not mean inside here). So the mask is off
+  by default (`LARP_RT_MISS_INTERIOR=1` turns it on) and `show` tints the scene green where it says inside: one run in
+  it tells whether the walls carry the bit (then a frame-wide "the camera is inside" share can stand in for the
+  faces) or not (then the bit is not Old Wolf's "inside" here, and `LARP_RT_INTERIOR_BITS` can try others).
 - Rough specular: first confirm in a run that the floors come from it (a sweep on that image, as
   `LARP_RT_MISS_SWEEP`); then scale the R9G9B9E5 image behind `CS_ScreenProbes_TemporalResolve` on interior pixels.
   Medium risk; needs the mask.
