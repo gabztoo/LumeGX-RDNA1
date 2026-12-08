@@ -49,6 +49,9 @@ pub const REVISIONS: &[(&str, u32)] = &[
     // Pixel programs' non-uniform heap indices read as one value for the wave
     // (`shader::ps_nonuniform_first_lane`, AMD RDNA 1 by default).
     ("nonuniform_first_lane", 1),
+    // Walks of title memory as walks of an empty structure (`lower::empty_walks`, hosts without
+    // ray queries by default).
+    ("empty_walks", 1),
 ];
 
 /// Whether this host takes the path of the revision named `name`; one not
@@ -64,6 +67,7 @@ fn takes(name: &str) -> bool {
         "mesh_counts_exact" => lower::mesh_counts_exact(),
         "mesh_edge_flags" => super::mesh_edge_flags(),
         "nonuniform_first_lane" => super::shader::ps_nonuniform_first_lane(),
+        "empty_walks" => lower::empty_walks(),
         _ => true,
     }
 }

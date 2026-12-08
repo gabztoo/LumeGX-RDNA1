@@ -2228,6 +2228,24 @@ pub fn host_ray_queries() -> bool {
     !off && HOST_RAY_QUERIES.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Whether a node test of the console's structure walks whose nodes are in title memory answers
+/// as a node of an empty structure: a box node with no children, a leaf that is a miss
+/// (`intersect`). Nothing builds the console's structures in title memory (`larp_gpu::rt` builds
+/// host structures for host queries, and none on a host without ray tracing), so such a walk
+/// read whatever the memory held, and found hits there: on an RX 5700 XT the walls of the
+/// prologue's interview room were black, the bounce light and shadow traces of the room
+/// finding surfaces that are not there. On by default where the host has no ray queries
+/// ([`host_ray_queries`]); `LARP_EMPTY_WALKS=1` or `0` says it for the run.
+pub(super) fn empty_walks() -> bool {
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| match std::env::var("LARP_EMPTY_WALKS").as_deref().map(str::trim) {
+        Ok("1") => Some(true),
+        Ok("0") => Some(false),
+        _ => None,
+    });
+    asked.unwrap_or_else(|| !host_ray_queries())
+}
+
 static HOST_BARYCENTRICS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 /// Tells the translator whether the host GPU has barycentrics in pixel shaders
@@ -9108,6 +9126,33 @@ impl<'a> Lower<'a> {
                                 self.stale.insert(v);
                             }
                         }
+                    }
+                }
+                return Ok(());
+            }
+            // A buffer view picked from the heap by index whose dwords the code only takes the
+            // address of, in a program whose structure walks walk an empty structure
+            // (`empty_walks`): the ray-tracing structure the shadow traces start from
+            // (CS_TraceShadowRays_Full and kin). Its address 0: the structure's header read there
+            // reads 0 (no copy of title memory holds the page), an empty structure, which every
+            // ray misses, as the walks of an empty one do.
+            if count <= 4
+                && empty_walks()
+                && self.x.res.bvh.iter().any(|n| matches!(n.1, crate::resource::BvhNodes::Memory { .. }))
+                && self
+                    .scalar
+                    .get(&site)
+                    .and_then(|a| self.x.native.layout.get(a.param))
+                    .is_some_and(|rp| rp.root == RootType::ResourceHeap)
+            {
+                let zero = self.s.m.i32(0);
+                for k in 0..count {
+                    let reg = Reg::S(code + k as u8);
+                    if k < 2 {
+                        self.write(inst, reg, zero, None);
+                    } else if let Some(v) = inst.write(reg) {
+                        self.vals.insert(v, Val::Missing(OTHER));
+                        self.stale.insert(v);
                     }
                 }
                 return Ok(());
