@@ -338,6 +338,104 @@ pub(crate) fn after_compute(list: &crate::host::HostList, r: &Records, other: Op
     }
 }
 
+/// The most indirect mesh executions run as records gathered into one batch
+/// (`LARP_MESH_RECORDS_BATCH`, 0 to 1024, else 32; 0: none, each runs at
+/// once): their clamps, then their compute passes, then their draws, with
+/// four barriers a batch instead of two or three an execution
+/// (`crate::draw::State::flush_mesh`). Each record's groups take a place in
+/// the records' buffer the clamp gives (`crate::indirect`
+/// `mesh_records_batch_args`); a record the buffer has no room left for in
+/// its batch runs empty, which the frame report says.
+pub(crate) fn batch_size() -> usize {
+    static SIZE: OnceLock<usize> = OnceLock::new();
+    *SIZE.get_or_init(|| {
+        let n = std::env::var("LARP_MESH_RECORDS_BATCH")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map_or(32, |n| n.min(1024));
+        tracing::info!(n, "mesh records: indirect executions gathered into batches of at most this many (LARP_MESH_RECORDS_BATCH)");
+        n
+    })
+}
+
+/// The command signature of a batched record's compute pass (`draw` false:
+/// the records' address into root parameter `param`, then a dispatch) or of
+/// its draw (the address, then a draw), under `root`, made once.
+pub(crate) fn batch_signature(root: &ID3D12RootSignature, param: u32, draw: bool) -> Option<ID3D12CommandSignature> {
+    type Made = Vec<(usize, u32, bool, ID3D12RootSignature, ID3D12CommandSignature)>;
+    static MADE: std::sync::Mutex<Made> = std::sync::Mutex::new(Vec::new());
+    let key = windows::core::Interface::as_raw(root) as usize;
+    let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((.., s)) = made.iter().find(|(k, p, d, ..)| (*k, *p, *d) == (key, param, draw)) {
+        return Some(s.clone());
+    }
+    let arguments = [
+        D3D12_INDIRECT_ARGUMENT_DESC {
+            Type: D3D12_INDIRECT_ARGUMENT_TYPE_UNORDERED_ACCESS_VIEW,
+            Anonymous: D3D12_INDIRECT_ARGUMENT_DESC_0 {
+                UnorderedAccessView: D3D12_INDIRECT_ARGUMENT_DESC_0_4 { RootParameterIndex: param },
+            },
+        },
+        D3D12_INDIRECT_ARGUMENT_DESC {
+            Type: if draw { D3D12_INDIRECT_ARGUMENT_TYPE_DRAW } else { D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH },
+            ..Default::default()
+        },
+    ];
+    let desc = D3D12_COMMAND_SIGNATURE_DESC {
+        ByteStride: crate::indirect::BATCH_RECORD_BYTES as u32,
+        NumArgumentDescs: arguments.len() as u32,
+        pArgumentDescs: arguments.as_ptr(),
+        NodeMask: 0,
+    };
+    let mut signature: Option<ID3D12CommandSignature> = None;
+    // SAFETY: a description of two arguments under `root`, which has `param`.
+    let r = unsafe { crate::host::host()?.device.CreateCommandSignature(&desc, root, &mut signature) };
+    match (r, signature) {
+        (Ok(()), Some(s)) => {
+            made.push((key, param, draw, root.clone(), s.clone()));
+            Some(s)
+        }
+        (r, _) => {
+            tracing::warn!(error = ?r.err(), param, draw, "mesh records: no command signature for a batched record, its draws are dropped");
+            None
+        }
+    }
+}
+
+/// A global barrier from compute shading to compute shading (unordered
+/// access both): the batch's start (`crate::indirect`
+/// `mesh_records_batch_start`) before its clamps.
+pub(crate) fn compute_to_compute(list: &crate::host::HostList) {
+    let b = D3D12_GLOBAL_BARRIER {
+        SyncBefore: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+        SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+        AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+        AccessAfter: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+    };
+    let group = D3D12_BARRIER_GROUP {
+        Type: D3D12_BARRIER_TYPE_GLOBAL,
+        NumBarriers: 1,
+        Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &b },
+    };
+    // SAFETY: an open list.
+    unsafe { list.list7.Barrier(&[group]) };
+}
+
+/// Batches run and the executions in them, and those whose clamp could not be
+/// recorded (dropped), for a line every 1,000 batches.
+static BATCHES: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// A batch of `n` executions ran, `dropped` of them without a clamp.
+pub(crate) fn batched(n: usize, dropped: usize) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let b = BATCHES[0].fetch_add(1, Relaxed) + 1;
+    let all = BATCHES[1].fetch_add(n as u64, Relaxed) + n as u64;
+    let lost = BATCHES[2].fetch_add(dropped as u64, Relaxed) + dropped as u64;
+    if b == 1 || b % 20_000 == 0 {
+        tracing::info!(batches = b, executions = all, without_a_clamp = lost, "mesh records: batches run so far");
+    }
+}
+
 /// A UAV barrier on the records' buffer.
 pub(crate) fn barrier(list: &ID3D12GraphicsCommandList, r: &Records) {
     let b = D3D12_RESOURCE_BARRIER {

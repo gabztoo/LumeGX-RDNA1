@@ -65,6 +65,17 @@ cbuffer Record : register(b0) {
     uint per_part;
     uint corners;
     uint parts;
+    // Bit 6 of has_count, with bit 4: the records batched (`crate::draw`
+    // `State::flush_mesh`): one part a record, its records' place taken
+    // from `alloc[0]` (rb bytes a group, from ring_lo/ring_hi on, at most
+    // ring_bytes), its address written before the dispatch's and the
+    // draw's words, BATCH_WORDS words a record. Bit 7: the batch's start,
+    // `alloc[0]` back to 0.
+    uint rb;
+    uint ring_lo;
+    uint ring_hi;
+    uint ring_bytes;
+    uint spare;
 };
 StructuredBuffer<uint> src_args : register(t0);
 StructuredBuffer<uint> count_buf : register(t1);
@@ -79,6 +90,9 @@ static const uint MOST_DRAW = 1u << 23;
 static const uint GROUPS = 1u << 20;
 static const uint SPLIT = 2;
 static const uint RECORD_WORDS = 8;
+static const uint BATCH_WORDS = 12;
+// The batched records' place in the ring (word 0) of a batch.
+RWStructuredBuffer<uint> alloc : register(u2);
 // Each group charges the budget once: the costs of its records go here,
 // one thread charges their sum, saturating as each record would in lane
 // order, and every thread then reads whether its own record fitted. A
@@ -91,6 +105,12 @@ groupshared uint largest_asked;
 groupshared uint all_asked;
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
+    if ((has_count & 128u) != 0) {
+        if (id.x == 0) {
+            alloc[0] = 0u;
+        }
+        return;
+    }
     uint eff_count = records;
     // Bit 3: the check of one dispatch record executed as made (one group,
     // diagnostics): budget word 7 counts a record that asks more than
@@ -225,13 +245,19 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         InterlockedAdd(budget[2], all_asked, was);
     }
     bool records_mode = (has_count & 16u) != 0;
+    bool batched = records_mode && (has_count & 64u) != 0;
     // Bit 5: the records are drawn indexed, one instance of `corners` indices a group.
     bool indexed = (has_count & 32u) != 0;
     uint record_parts = records_mode ? parts : 0u;
     if (!active) {
         // Records past the count still run (the CPU executes every part of
         // every record): as nothing.
-        if (records_mode && id.x < records) {
+        if (batched && id.x < records) {
+            uint b = id.x * BATCH_WORDS;
+            dst_args[b] = ring_lo; dst_args[b + 1u] = ring_hi; dst_args[b + 2u] = 0u; dst_args[b + 3u] = 0u; dst_args[b + 4u] = 0u;
+            dst_args[b + 5u] = ring_lo; dst_args[b + 6u] = ring_hi; dst_args[b + 7u] = corners; dst_args[b + 8u] = 0u;
+            dst_args[b + 9u] = 0u; dst_args[b + 10u] = 0u; dst_args[b + 11u] = 0u;
+        } else if (records_mode && id.x < records) {
             for (uint k = 0; k < record_parts; k++) {
                 uint w = (id.x * record_parts + k) * RECORD_WORDS;
                 dst_args[w] = 0u; dst_args[w + 1u] = 0u; dst_args[w + 2u] = 0u;
@@ -271,6 +297,31 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     } else {
         if (over) {
             groups = uint3(0, 0, 0);
+        }
+        if (batched) {
+            // One part: its groups' place in the ring, taken here; a record
+            // the ring has no room left for runs empty (budget word 10).
+            uint n = min(groups.y * groups.z == 0u ? 0u : groups.x, per_part);
+            uint size = (n * rb + 255u) & ~255u;
+            uint lo = ring_lo;
+            uint hi = ring_hi;
+            if (n > 0u) {
+                uint off;
+                InterlockedAdd(alloc[0], size, off);
+                if (off > ring_bytes || ring_bytes - off < size) {
+                    n = 0u;
+                    uint was;
+                    InterlockedAdd(budget[10], 1u, was);
+                } else {
+                    lo = ring_lo + off;
+                    hi = ring_hi + (lo < ring_lo ? 1u : 0u);
+                }
+            }
+            uint b = id.x * BATCH_WORDS;
+            dst_args[b] = lo; dst_args[b + 1u] = hi; dst_args[b + 2u] = n; dst_args[b + 3u] = 1u; dst_args[b + 4u] = 1u;
+            dst_args[b + 5u] = lo; dst_args[b + 6u] = hi; dst_args[b + 7u] = corners; dst_args[b + 8u] = n;
+            dst_args[b + 9u] = 0u; dst_args[b + 10u] = 0u; dst_args[b + 11u] = 0u;
+            return;
         }
         if (records_mode) {
             uint all = groups.y * groups.z == 0u ? 0u : groups.x;
@@ -400,7 +451,7 @@ fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp
     }
 }
 
-/// Constants b0 ([`CONSTANTS`] words), SRVs t0..t1, and UAVs u0..u1.
+/// Constants b0 ([`CONSTANTS`] words), SRVs t0..t1, and UAVs u0..u2.
 fn root_signature(device: &ID3D12Device) -> windows::core::Result<ID3D12RootSignature> {
     crate::host::root_signature_from_params(
         device,
@@ -410,6 +461,7 @@ fn root_signature(device: &ID3D12Device) -> windows::core::Result<ID3D12RootSign
             crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 1),
             crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 0),
             crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 1),
+            crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 2),
         ],
     )
 }
@@ -464,7 +516,7 @@ pub(crate) fn bound_split(list: &HostList, src: (&ID3D12Resource, u64)) -> Optio
     let (c, budget) = (clamp()?, list.budget()?);
     let bytes = u64::from(SPLIT) * PART_BYTES;
     let (dst, at) = list.indirect_slot(bytes)?;
-    clamp_into_at(list, c, (&dst, at), budget, src, None, spec, IN_PARTS, [0, 0, 0]).then_some((dst, at))
+    clamp_into_at(list, c, (&dst, at), budget, src, None, spec, IN_PARTS, [0; 8]).then_some((dst, at))
 }
 
 /// `LARP_INDIRECT_CLAMP=1`: the records an indirect execution would read as
@@ -506,7 +558,7 @@ pub(crate) fn clamped(
     let bytes = validate_layout(spec, src.1, count.map(|(_, off)| off))?;
     let (c, budget) = (clamp()?, list.budget()?);
     let (dst, at) = list.indirect_slot(bytes)?;
-    clamp_into_at(list, c, (&dst, at), budget, src, count, spec, 0, [0, 0, 0]).then_some((dst, at))
+    clamp_into_at(list, c, (&dst, at), budget, src, count, spec, 0, [0; 8]).then_some((dst, at))
 }
 
 /// Bytes the clamp writes for one part of a mesh record run as records
@@ -562,12 +614,114 @@ pub(crate) fn mesh_records_args(
     let bytes = u64::from(records) * u64::from(parts) * RECORD_PART_BYTES;
     let (dst, at) = list.indirect_slot(bytes)?;
     let how = if indexed { RECORDS | RECORDS_INDEXED } else { RECORDS };
-    clamp_into_at(list, c, (&dst, at), budget, src, count, spec, how, [per_part, corners, parts]).then_some((dst, at))
+    clamp_into_at(list, c, (&dst, at), budget, src, count, spec, how, [per_part, corners, parts, 0, 0, 0, 0, 0])
+        .then_some((dst, at))
 }
 
-/// Words of the clamp's constants (`b0`): the mesh records' three last
-/// ([`mesh_records_args`]: groups a part, vertices a draw, parts a record).
-const CONSTANTS: usize = 9;
+/// Bytes of a batched record's arguments ([`mesh_records_batch_args`]): the
+/// records' place (8 bytes) and the dispatch's three words, then the place
+/// again and the draw's four words, then a spare word.
+pub(crate) const BATCH_RECORD_BYTES: u64 = 48;
+/// Where in those the draw's place and words start.
+pub(crate) const BATCH_DRAW_AT: u64 = 20;
+
+/// The batched records' allocation words (word 0: the bytes of the ring a
+/// batch has taken), made on first use: 64 KiB, zeroed by D3D12.
+fn alloc_gpu() -> Option<u64> {
+    static MADE: std::sync::OnceLock<Option<(ID3D12Resource, u64)>> = std::sync::OnceLock::new();
+    MADE.get_or_init(|| {
+        let host = host()?;
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: 1 << 16,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let mut made: Option<ID3D12Resource> = None;
+        // SAFETY: plain creation of a buffer.
+        let r = unsafe {
+            host.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut made)
+        };
+        let buffer = r.ok().and(made)?;
+        crate::host::name(&buffer, || "mesh records' batch allocation".to_owned());
+        // SAFETY: a plain query of a live buffer.
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        Some((buffer, gpu))
+    })
+    .as_ref()
+    .map(|(_, gpu)| *gpu)
+}
+
+/// Records, in `list`, the start of a batch of mesh records: the ring's
+/// place back to 0 (the caller orders it before the batch's clamps).
+pub(crate) fn mesh_records_batch_start(list: &HostList) -> bool {
+    let (Some(c), Some(budget), Some(alloc)) = (clamp(), list.budget(), alloc_gpu()) else {
+        return false;
+    };
+    let mut constants = [0u32; CONSTANTS];
+    constants[4] = BATCH_START;
+    // SAFETY: an open list; our root signature and pipeline; live buffers.
+    unsafe {
+        let l = &list.list;
+        l.SetComputeRootSignature(&c.root);
+        l.SetPipelineState(&c.pso);
+        l.SetComputeRoot32BitConstants(0, CONSTANTS as u32, constants.as_ptr().cast(), 0);
+        l.SetComputeRootShaderResourceView(1, budget);
+        l.SetComputeRootShaderResourceView(2, budget);
+        l.SetComputeRootUnorderedAccessView(3, budget);
+        l.SetComputeRootUnorderedAccessView(4, budget);
+        l.SetComputeRootUnorderedAccessView(5, alloc);
+        l.Dispatch(1, 1, 1);
+    }
+    true
+}
+
+/// Records, in `list`, the clamp of one mesh dispatch record at `src`
+/// (`count` bounds it) of a pipeline run as records, batched
+/// (`crate::draw` `State::flush_mesh`): its groups (at most
+/// [`most_record_groups`]) take a place of `rb` bytes each in the ring at
+/// `ring` (`ring_bytes`), and the place's address with the dispatch's
+/// words, then with the draw's (`corners` vertices, the groups as
+/// instances), go into a place of the scratch buffer ([`BATCH_RECORD_BYTES`]);
+/// at most `per_part` groups. No barrier: the caller orders the batch's
+/// clamps before its executions.
+pub(crate) fn mesh_records_batch_args(
+    list: &HostList,
+    src: (&ID3D12Resource, u64),
+    count: Option<(&ID3D12Resource, u64)>,
+    stride: u32,
+    (per_part, corners, rb): (u32, u32, u32),
+    (ring, ring_bytes): (u64, u64),
+) -> Option<(ID3D12Resource, u64)> {
+    let spec = (10, stride, 1);
+    validate_layout(spec, src.1, count.map(|(_, off)| off))?;
+    let (c, budget) = (clamp()?, list.budget()?);
+    let (dst, at) = list.indirect_slot(BATCH_RECORD_BYTES)?;
+    let words = [
+        per_part.min(most_record_groups()),
+        corners,
+        1,
+        rb,
+        ring as u32,
+        (ring >> 32) as u32,
+        ring_bytes.min(u64::from(u32::MAX)) as u32,
+        0,
+    ];
+    record_clamp_at(c, &list.list, (&dst, at), budget, src, count, spec, RECORDS | RECORDS_BATCHED, words)
+        .then_some((dst, at))
+}
+
+/// Words of the clamp's constants (`b0`): the mesh records' three
+/// ([`mesh_records_args`]: groups a part, vertices a draw, parts a record),
+/// then the batched records' five ([`mesh_records_batch_args`]: bytes a
+/// group, the ring's address and bytes, one spare).
+const CONSTANTS: usize = 14;
 
 /// Bits of the clamp's `has_count`.
 const IN_PARTS: u32 = 4;
@@ -575,6 +729,10 @@ const IN_PARTS: u32 = 4;
 const RECORDS: u32 = 16;
 /// With [`RECORDS`]: each part's draw is indexed, `corners` indices a group in one instance.
 const RECORDS_INDEXED: u32 = 32;
+/// With [`RECORDS`]: batched records ([`mesh_records_batch_args`]).
+const RECORDS_BATCHED: u32 = 64;
+/// The start of a batch: the ring's place back to 0 ([`mesh_records_batch_start`]).
+const BATCH_START: u32 = 128;
 /// The check of a record executed as made ([`record_check`]).
 #[cfg(feature = "diagnostics")]
 const CHECK: u32 = 8;
@@ -739,7 +897,7 @@ pub(crate) fn record_check(list: &HostList, (src, src_offset): (&ID3D12Resource,
         return false;
     }
     list.note_op(|| "check (ours, the group counts of a record executed as made by its count's bound)".to_owned());
-    let constants = [2u32, 12, 1, args_offset, CHECK, tag, 0, 0, 0];
+    let constants = [2u32, 12, 1, args_offset, CHECK, tag, 0, 0, 0, 0, 0, 0, 0, 0];
     // SAFETY: an open list; our root signature and pipeline; the record's
     // buffer and the list's budget words, live. Nothing is written but the
     // budget's words 7 and 8, by atomics.
@@ -748,6 +906,7 @@ pub(crate) fn record_check(list: &HostList, (src, src_offset): (&ID3D12Resource,
         l.SetComputeRootSignature(&c.root);
         l.SetPipelineState(&c.pso);
         l.SetComputeRootUnorderedAccessView(4, budget);
+        l.SetComputeRootUnorderedAccessView(5, alloc_gpu().unwrap_or(budget));
         l.SetComputeRoot32BitConstants(0, CONSTANTS as u32, constants.as_ptr().cast(), 0);
         l.SetComputeRootShaderResourceView(1, src_gpu);
         l.SetComputeRootShaderResourceView(2, src_gpu);
@@ -781,7 +940,7 @@ fn clamp_into_at(
     count: Option<(&ID3D12Resource, u64)>,
     spec: (u32, u32, u32),
     how: u32,
-    records_words: [u32; 3],
+    records_words: [u32; 8],
 ) -> bool {
     let recorded = record_clamp_at(c, &list.list, (dst, at), budget, src, count, spec, how, records_words);
     if recorded {
@@ -805,7 +964,7 @@ fn record_clamp_at(
     count: Option<(&ID3D12Resource, u64)>,
     (kind, stride, records): (u32, u32, u32),
     how: u32,
-    records_words: [u32; 3],
+    records_words: [u32; 8],
 ) -> bool {
     let Some(bytes) = validate_layout(
         (kind, stride, records),
@@ -850,8 +1009,23 @@ fn record_clamp_at(
         }
         None => (src_gpu, 0u32, 0u32),
     };
-    let [per_part, corners, parts] = records_words;
-    let constants = [kind, stride, records, args_offset, has_count | how, count_offset, per_part, corners, parts];
+    let [per_part, corners, parts, rb, ring_lo, ring_hi, ring_bytes, spare] = records_words;
+    let constants = [
+        kind,
+        stride,
+        records,
+        args_offset,
+        has_count | how,
+        count_offset,
+        per_part,
+        corners,
+        parts,
+        rb,
+        ring_lo,
+        ring_hi,
+        ring_bytes,
+        spare,
+    ];
     record_passes(c, l, budget, &[(src_gpu, count_gpu, dst_gpu, constants, records)]);
     true
 }
@@ -880,6 +1054,7 @@ fn record_passes(c: &Clamp, l: &ID3D12GraphicsCommandList, budget: u64, passes: 
                 l.SetComputeRootSignature(&c.root);
                 l.SetPipelineState(&c.pso);
                 l.SetComputeRootUnorderedAccessView(4, budget);
+                l.SetComputeRootUnorderedAccessView(5, alloc_gpu().unwrap_or(budget));
                 bound = true;
             }
             l.SetComputeRoot32BitConstants(0, CONSTANTS as u32, constants.as_ptr().cast(), 0);

@@ -340,6 +340,76 @@ fn every_rebound_stride_table_lives_until_the_list_is_released() {
     }
 }
 
+/// An indirect mesh execution run as records, waiting for its batch
+/// ([`State::flush_mesh`]): its compute pass and draw, the root arguments the
+/// bind gave each, and its record.
+struct DeferredMesh {
+    cs: (ID3D12PipelineState, ID3D12RootSignature),
+    /// None where the records are not drawn (`MeshRecords::draw`).
+    draw: Option<(ID3D12PipelineState, ID3D12RootSignature)>,
+    compute_args: Vec<Had>,
+    graphics_args: Vec<Had>,
+    /// The records' root parameter of the compute pass and of the draw.
+    records_cs: u32,
+    records_vs: Option<u32>,
+    /// The group base's parameter and dword (`group_base`).
+    base: Option<(u32, u32)>,
+    src: (ID3D12Resource, u64),
+    count: Option<(ID3D12Resource, u64)>,
+    stride: u32,
+    /// Groups a part at most, vertices a draw, bytes a group.
+    per_part: u32,
+    corners: u32,
+    rb: u32,
+}
+
+/// The records' root parameter of a pipeline's stages, if one reads them.
+fn records_param(p: &HostPipeline) -> Option<u32> {
+    p.stages
+        .iter()
+        .flat_map(|s| s.root_uavs.iter())
+        .find(|&&(slot, _)| slot == larp_shader::emit::SLOT_MESH_RECORDS)
+        .map(|&(_, param)| param)
+}
+
+/// Sets the root arguments `args` (by parameter) on the bind point
+/// (`compute`) of `l`, but `skip`'s.
+///
+/// # Safety
+/// An open list with the root signature the arguments were sent under set.
+unsafe fn replay_args(l: &ID3D12GraphicsCommandList, compute: bool, args: &[Had], skip: Option<u32>) {
+    for (param, h) in args.iter().enumerate() {
+        let param = param as u32;
+        if h.kind == 0 || Some(param) == skip {
+            continue;
+        }
+        // SAFETY: the caller's.
+        unsafe {
+            match (h.kind, compute) {
+                (k, false) if k == Arg::Srv as u8 => l.SetGraphicsRootShaderResourceView(param, h.value),
+                (k, true) if k == Arg::Srv as u8 => l.SetComputeRootShaderResourceView(param, h.value),
+                (k, false) if k == Arg::Cbv as u8 => l.SetGraphicsRootConstantBufferView(param, h.value),
+                (k, true) if k == Arg::Cbv as u8 => l.SetComputeRootConstantBufferView(param, h.value),
+                (k, false) if k == Arg::Uav as u8 => l.SetGraphicsRootUnorderedAccessView(param, h.value),
+                (k, true) if k == Arg::Uav as u8 => l.SetComputeRootUnorderedAccessView(param, h.value),
+                (k, false) if k == Arg::Table as u8 => {
+                    l.SetGraphicsRootDescriptorTable(param, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: h.value })
+                }
+                (k, true) if k == Arg::Table as u8 => {
+                    l.SetComputeRootDescriptorTable(param, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: h.value })
+                }
+                (k, false) if k == Arg::Constants as u8 => {
+                    l.SetGraphicsRoot32BitConstants(param, h.words.len() as u32, h.words.as_ptr().cast(), 0)
+                }
+                (k, true) if k == Arg::Constants as u8 => {
+                    l.SetComputeRoot32BitConstants(param, h.words.len() as u32, h.words.as_ptr().cast(), 0)
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
 /// What one title list has set, and what its host list was last given.
 #[derive(Default)]
 pub(crate) struct State {
@@ -468,6 +538,11 @@ pub(crate) struct State {
     list_views: crate::host::FastMap<(usize, usize), u32>,
     /// The list ran and its dynamic slots were given back.
     tables_gone: bool,
+    /// Indirect mesh executions run as records, gathered to run as one batch
+    /// (`crate::meshrecords::batch_size`, [`State::flush_mesh`]), and the
+    /// title's heaps they were bound with.
+    deferred: Vec<DeferredMesh>,
+    deferred_heaps: [usize; 2],
     /// The blocks the list handed out to the title (`list.rs`,
     /// `allocate_upload`) since its reset.
     upload_blocks: Vec<UploadBlock>,
@@ -1921,7 +1996,7 @@ enum Arg {
 }
 
 /// One root parameter's argument as the host list has it.
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Had {
     /// 0 while not known, else the [`Arg`].
     kind: u8,
@@ -2113,6 +2188,8 @@ impl State {
             singles,
             list_views,
             tables_gone,
+            deferred,
+            deferred_heaps,
             upload_blocks,
             part,
             scratch,
@@ -2161,6 +2238,9 @@ impl State {
         *host_heaps = [0; 2];
         *heap_tables = [(0, [0; 2], 0); 2];
         *records_ring = (0, 0);
+        // (a list cleared with executions still gathered drops them: its recording ended)
+        deferred.clear();
+        *deferred_heaps = [0; 2];
         dynamic.reuse();
         held.reuse();
         live.end();
@@ -5073,6 +5153,184 @@ impl State {
         }
     }
 
+    /// An indirect execution of one mesh dispatch record with a pipeline run as records, gathered
+    /// into the list's batch ([`State::flush_mesh`]): bound now (so its root arguments are what
+    /// the title has set now), run with the batch. False if it could not be bound.
+    fn defer_mesh(
+        &mut self,
+        list: &HostList,
+        p: &HostPipeline,
+        r: &MeshRecords,
+        src: (&ID3D12Resource, u64),
+        count: Option<(&ID3D12Resource, u64)>,
+        stride: u32,
+    ) -> bool {
+        // A batch is drawn with one set of the title's heaps.
+        if !self.deferred.is_empty() && self.deferred_heaps != self.heaps {
+            self.flush_mesh(list);
+        }
+        let Some(records_cs) = records_param(&r.cs) else {
+            return false;
+        };
+        let Some(buffer) = crate::meshrecords::records() else {
+            return false;
+        };
+        // A part's groups fit the records' buffer and the index list, where the compute pass
+        // writes one.
+        let mut per_part = (buffer.bytes / u64::from(r.record_bytes.max(1))).min(65_535) as u32;
+        if r.writes_indices {
+            let Some(ix) = crate::meshrecords::indices() else {
+                return false;
+            };
+            per_part = per_part.min((ix.bytes / (u64::from(r.corners.max(1)) * 4)).min(65_535) as u32);
+        }
+        if per_part == 0 {
+            once!("mesh records: a group's record or index list is larger than its buffer, dispatch dropped");
+            return false;
+        }
+        // (an earlier pass of the layer's may have bound its own compute pipeline and root)
+        self.host_pipeline = 0;
+        self.host_roots[1] = 0;
+        if !self.bind_mesh_records(list, p, r) {
+            return false;
+        }
+        #[cfg(feature = "diagnostics")]
+        list.note_op(|| self.op_text("indirect mesh max 1 as records, batched".to_owned(), false));
+        #[cfg(not(feature = "diagnostics"))]
+        list.note_program(|| self.program_text("indirect mesh"));
+        let item = DeferredMesh {
+            cs: (r.cs.pso.clone(), r.cs.root.clone()),
+            draw: r.draw.then(|| (p.pso.clone(), p.root.clone())),
+            compute_args: self.sent.had[1].clone(),
+            graphics_args: self.sent.had[0].clone(),
+            records_cs,
+            records_vs: records_param(p),
+            base: group_base(&r.cs),
+            src: (src.0.clone(), src.1),
+            count: count.map(|(b, at)| (b.clone(), at)),
+            stride,
+            per_part,
+            corners: r.corners,
+            rb: r.record_bytes,
+        };
+        list.keep(&r.cs.pso);
+        list.keep(&r.cs.root);
+        list.keep(&p.pso);
+        list.keep(&p.root);
+        list.keep(src.0);
+        if let Some((b, _)) = count {
+            list.keep(b);
+        }
+        self.deferred.push(item);
+        self.deferred_heaps = self.heaps;
+        // What the binds sent stands on the host list; the title's topology is set again.
+        if self.topology_set {
+            self.set_topology(list, self.topology);
+        }
+        if self.deferred.len() >= crate::meshrecords::batch_size() {
+            self.flush_mesh(list);
+        }
+        true
+    }
+
+    /// Runs the gathered mesh executions ([`State::defer_mesh`]) as one batch: the records'
+    /// buffer is let go by what read it before, the batch's place in it back to 0, then every
+    /// execution's clamp (which gives its record's groups a place in the buffer and writes the
+    /// place's address beside its arguments), then every compute pass, then every draw, each
+    /// with its own pipeline and the root arguments its bind gave. Four barriers a batch, where
+    /// each execution alone took two or three. Called before anything else is recorded into
+    /// the list (`crate::list`), and when a batch is full.
+    pub(crate) fn flush_mesh(&mut self, list: &HostList) {
+        if self.deferred.is_empty() {
+            return;
+        }
+        let items = std::mem::take(&mut self.deferred);
+        let Some(buffer) = crate::meshrecords::records() else {
+            return;
+        };
+        let l = &list.list;
+        crate::cardzones::own(list, "layer: mesh records batch, clamps");
+        // What read or wrote the records before; then the place back to 0, before the clamps.
+        crate::meshrecords::before_compute(list, buffer, true, None);
+        if !crate::indirect::mesh_records_batch_start(list) {
+            once!("mesh records: a batch could not start (no clamp), its executions dropped");
+            return;
+        }
+        crate::meshrecords::compute_to_compute(list);
+        let args: Vec<Option<(ID3D12Resource, u64)>> = items
+            .iter()
+            .map(|it| {
+                crate::indirect::mesh_records_batch_args(
+                    list,
+                    (&it.src.0, it.src.1),
+                    it.count.as_ref().map(|(b, at)| (b, *at)),
+                    it.stride,
+                    (it.per_part, it.corners, it.rb),
+                    (buffer.gpu, buffer.bytes),
+                )
+            })
+            .collect();
+        crate::barriers::wait(list, crate::barriers::Wait::ClampAfter);
+        crate::cardzones::own(list, "layer: mesh records batch, compute");
+        // SAFETY: an open list; the pipelines and root signatures are held by the items (and
+        // the list keeps them), the arguments' places are the list's scratch; each item's root
+        // arguments were sent under its own root signature, set again here.
+        unsafe {
+            let mut root = 0usize;
+            for (it, a) in items.iter().zip(&args) {
+                let Some((res, at)) = a else { continue };
+                let Some(signature) = crate::meshrecords::batch_signature(&it.cs.1, it.records_cs, false) else {
+                    continue;
+                };
+                if it.cs.1.as_raw() as usize != root {
+                    l.SetComputeRootSignature(&it.cs.1);
+                    root = it.cs.1.as_raw() as usize;
+                }
+                replay_args(l, true, &it.compute_args, Some(it.records_cs));
+                if let Some((param, dword)) = it.base {
+                    l.SetComputeRoot32BitConstant(param, 0, dword);
+                }
+                l.SetPipelineState(&it.cs.0);
+                l.ExecuteIndirect(&signature, 1, res, *at, None, 0);
+            }
+        }
+        crate::meshrecords::after_compute(list, buffer, None);
+        crate::cardzones::own(list, "layer: mesh records batch, draws");
+        // SAFETY: as above.
+        unsafe {
+            l.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(4));
+            let mut root = 0usize;
+            for (it, a) in items.iter().zip(&args) {
+                let (Some((res, at)), Some((pso, rs)), Some(param)) = (a, &it.draw, it.records_vs) else {
+                    continue;
+                };
+                let Some(signature) = crate::meshrecords::batch_signature(rs, param, true) else {
+                    continue;
+                };
+                if rs.as_raw() as usize != root {
+                    l.SetGraphicsRootSignature(rs);
+                    root = rs.as_raw() as usize;
+                }
+                replay_args(l, false, &it.graphics_args, Some(param));
+                l.SetPipelineState(pso);
+                l.ExecuteIndirect(&signature, 1, res, *at + crate::indirect::BATCH_DRAW_AT, None, 0);
+            }
+        }
+        crate::meshrecords::batched(items.len(), args.iter().filter(|a| a.is_none()).count());
+        // The host list's pipeline, root signatures and arguments are the batch's now: the
+        // next bind sets the title's again.
+        self.host_pipeline = 0;
+        self.host_roots = [0, 0];
+        self.sent.begin(false);
+        self.sent.begin(true);
+        if self.topology_set {
+            self.set_topology(list, self.topology);
+        }
+        // A direct mesh dispatch after the batch waits for its draws before writing the
+        // records' buffer again (`State::records_place`: as a list's first part).
+        self.records_ring = (0, 0);
+    }
+
     /// An indirect execution of mesh dispatches (`max` records `stride` bytes apart at `src`,
     /// bounded by `count`) with a pipeline run as records: the clamp writes each record's
     /// parts as a dispatch and a draw (`crate::indirect::mesh_records_args`), executed part
@@ -5096,6 +5354,10 @@ impl State {
         let Some(buffer) = crate::meshrecords::records() else {
             return false;
         };
+        if max == 1 && !r.indexed && crate::meshrecords::batch_size() > 0 {
+            return self.defer_mesh(list, p, r, src, count, stride);
+        }
+        self.flush_mesh(list);
         let mut per_part = (buffer.bytes / u64::from(r.record_bytes.max(1))).min(65_535) as u32;
         // The index list, where the compute pass writes one: a part's groups fit it too.
         let ix = if r.writes_indices {
@@ -6798,6 +7060,11 @@ impl State {
             crate::pipeline::note_drop(self.pipeline as This);
             return false;
         };
+        // Gathered mesh executions run before any other execution
+        // (`State::flush_mesh`); a mesh one run as records may join them.
+        if !(kind == MESH && p.records.is_some()) {
+            self.flush_mesh(list);
+        }
         // Indirect rectangles (the title's tiled lighting, 256
         // indirect draws a frame, makes their corners from the vertex
         // number) are completed by the pipeline's geometry stage: the
