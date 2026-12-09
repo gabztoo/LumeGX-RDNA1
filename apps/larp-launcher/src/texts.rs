@@ -7,7 +7,7 @@ pub enum Lang {
     Pt,
 }
 
-static EN: [(&str, &str); 222] = [
+static EN: [(&str, &str); 228] = [
     ("agility_missing", "missing (required)"),
     ("all_pipes", "Make every known pipeline at the start"),
     ("all_pipes_note", "Fewer hitches; a slower start and more memory"),
@@ -78,6 +78,8 @@ static EN: [(&str, &str); 222] = [
     ("input_note", "Automatic: mouse and keyboard until a pad is used"),
     ("invert", "Invert the vertical axis"),
     ("invert_note", "Moving the mouse up looks down"),
+    ("keyboard", "Keyboard scheme"),
+    ("keyboard_note", "Classic PC: Space jumps, Shift runs (the game's own scheme). Keys can be changed in F10 > Controls > Keys"),
     ("lang_tip", "Language of this window"),
     ("live_note", "These are written into the game's settings: F10 in the game still changes them; F9 shows the performance panel."),
     ("m_agility", "bin\\D3D12 has no D3D12Core.dll: no device can be made. Start anyway?"),
@@ -207,6 +209,10 @@ static EN: [(&str, &str); 222] = [
     ("v_full", "Full"),
     ("v_fullscreen", "Fullscreen"),
     ("v_game_taa", "The game's own TAA"),
+    ("v_kb_classic", "Classic PC (default)"),
+    ("v_kb_custom", "Custom (your keys)"),
+    ("v_kb_darner", "Darner (its bindings.ini)"),
+    ("v_kb_modern", "Modern PC"),
     ("v_keys", "Keyboard keys"),
     ("v_lang_auto", "Automatic (Windows' language)"),
     ("v_max", "strongest"),
@@ -232,7 +238,7 @@ static EN: [(&str, &str); 222] = [
     ("xess_missing", "not there: Get it (73 MB) for the Intel XeSS frame generation choices"),
 ];
 
-static PT: [(&str, &str); 222] = [
+static PT: [(&str, &str); 228] = [
     ("agility_missing", "faltando (obrigatório)"),
     ("all_pipes", "Criar todos os pipelines conhecidos na abertura"),
     ("all_pipes_note", "Menos engasgos; abre mais devagar e usa mais memória"),
@@ -303,6 +309,8 @@ static PT: [(&str, &str); 222] = [
     ("input_note", "Automático: mouse e teclado até um controle ser usado"),
     ("invert", "Inverter o eixo vertical"),
     ("invert_note", "Mover o mouse para cima olha para baixo"),
+    ("keyboard", "Esquema de teclado"),
+    ("keyboard_note", "PC clássico: Espaço pula, Shift corre (o esquema do próprio jogo). As teclas se trocam no F10 > Controles > Teclas"),
     ("lang_tip", "Idioma desta janela"),
     ("live_note", "Estes vão para os ajustes do jogo: no jogo, o F10 ainda os muda; o F9 mostra o painel de desempenho."),
     ("m_agility", "bin\\D3D12 não tem o D3D12Core.dll: nenhum dispositivo pode ser criado. Abrir mesmo assim?"),
@@ -432,6 +440,10 @@ static PT: [(&str, &str); 222] = [
     ("v_full", "Completo"),
     ("v_fullscreen", "Tela cheia"),
     ("v_game_taa", "TAA do próprio jogo"),
+    ("v_kb_classic", "PC clássico (padrão)"),
+    ("v_kb_custom", "Personalizado (as suas teclas)"),
+    ("v_kb_darner", "Darner (o bindings.ini dele)"),
+    ("v_kb_modern", "PC moderno"),
     ("v_keys", "Teclas do teclado"),
     ("v_lang_auto", "Automático (idioma do Windows)"),
     ("v_max", "máxima"),

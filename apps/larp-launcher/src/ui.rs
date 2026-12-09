@@ -681,6 +681,12 @@ impl App {
             "texture_detail" => vec![("full".into(), t("v_full")), ("1 level down".into(), t("v_1down")), ("2 levels down".into(), t("v_2down"))],
             "stream_budget" => vec![("default".into(), t("v_default")), ("3000".into(), "3000 MB".into()), ("2500".into(), "2500 MB".into()), ("2000".into(), "2000 MB".into())],
             "input" => vec![("auto".into(), t("v_auto")), ("mnk".into(), t("v_mnk")), ("pad".into(), t("v_pad"))],
+            "keyboard" => vec![
+                ("classic".into(), t("v_kb_classic")),
+                ("modern".into(), t("v_kb_modern")),
+                ("custom".into(), t("v_kb_custom")),
+                ("darner".into(), t("v_kb_darner")),
+            ],
             "mouse_sens" => ["0.5", "0.75", "1.0", "1.25", "1.5", "2.0"]
                 .iter()
                 .map(|v| ((*v).to_owned(), if *v == "1.0" { format!("{} ({})", self.num(v), t("v_sens_default")) } else { self.num(v) }))
@@ -1501,9 +1507,9 @@ impl App {
     fn page_controls(&mut self, ui: &mut egui::Ui) {
         head(ui, self.t("grp_input"), true);
         self.picker_card(ui, "input", "input", "input_note", true);
+        self.picker_card(ui, "keyboard", "keyboard", "keyboard_note", true);
         self.toggle_card(ui, "first_person", "first_person", "first_person_note", true);
         head(ui, self.t("grp_mouse"), false);
-        self.toggle_card(ui, "darner_mouse", "mouse_camera", "mouse_camera_note", true);
         self.picker_card(ui, "mouse_sens", "sens", "", true);
         self.toggle_card(ui, "invert_y", "invert", "invert_note", true);
         head(ui, self.t("grp_pad"), false);

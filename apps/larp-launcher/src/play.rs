@@ -110,13 +110,81 @@ pub fn menu_choices(s: &Settings, layer: Option<&Layer>) -> (Values, Values) {
     file.push(("first_person", s.get("first_person").into()));
     // The F10 menu keeps its own switch in the same file and applies it over LARP_MNK: the
     // launcher's choice goes there too.
-    file.push(("darner_mouse", s.get("darner_mouse").into()));
+    file.push(("darner_mouse", if s.get("keyboard") == "darner" { "on" } else { "off" }.into()));
     file.push(("borderless", if s.get("window_mode") == "windowed" { "off" } else { "on" }.into()));
     menu.push(("prompts", s.get("prompts").into()));
     menu.push(("controls", s.get("input").into()));
     menu.push(("ds_triggers", if s.on("ds_triggers") { "1" } else { "0" }.into()));
     menu.push(("perf_overlay", if s.on("perf_panel") { "1" } else { "0" }.into()));
     (file, menu)
+}
+
+/// The built-in keyboard's `controls.ini`, where the layer saves it when no other place is asked
+/// for: beside `bin` in a release folder, beside `larp.exe` in a build tree.
+pub fn controls_ini(layer: &Layer) -> std::path::PathBuf {
+    let bin = &layer.bin;
+    match bin.parent() {
+        Some(root) if bin.file_name().is_some_and(|n| n.eq_ignore_ascii_case("bin")) => root.join("controls.ini"),
+        _ => bin.join("controls.ini"),
+    }
+}
+
+/// The options of `controls.ini` that are not keys: kept when a profile replaces every key.
+const CONTROL_OPTIONS: &[&str] = &[
+    "profile",
+    "enabled",
+    "sensitivity",
+    "invert_y",
+    "wheel_invert",
+    "vehicle_auto_center",
+    "keyboard_driving",
+    "walk_scale",
+    "ads_sensitivity",
+    "lmb_melee",
+    "stick_drag_range",
+    "flight_mouse",
+];
+
+/// The keyboard's scheme chosen (`keyboard`), as the built-in keyboard takes it: its profile in
+/// `controls.ini` ([`controls_ini`]). Classic or Modern PC where the file has another: every key
+/// line taken out (the layer puts the profile's in), the options kept, the file before kept as
+/// `controls.before-<profile>.ini` when it had keys. Custom: the profile's line alone. Darner's
+/// scheme leaves the file as it is. Whether the file was written.
+pub fn apply_keyboard(s: &Settings, layer: &Layer) -> std::io::Result<bool> {
+    let profile = match s.get("keyboard") {
+        p @ ("classic" | "modern" | "custom") => p,
+        _ => return Ok(false),
+    };
+    let path = controls_ini(layer);
+    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    let values = ini_values(&path);
+    if values.get("profile").map(String::as_str) == Some(profile) {
+        return Ok(false);
+    }
+    let is_key = |line: &str| {
+        let l = line.trim().trim_start_matches('\u{FEFF}');
+        if l.is_empty() || l.starts_with(';') || l.starts_with('#') || l.starts_with('[') {
+            return false;
+        }
+        l.split_once('=').is_some_and(|(k, _)| !CONTROL_OPTIONS.contains(&k.trim().to_ascii_lowercase().as_str()))
+    };
+    let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
+    if profile != "custom" && lines.iter().any(|l| is_key(l)) {
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::write(dir.join(format!("controls.before-{profile}.ini")), &text);
+        }
+        lines.retain(|l| !is_key(l));
+    }
+    let mut out = lines.join("\r\n");
+    if !out.is_empty() {
+        out.push_str("\r\n");
+    }
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(&path, out)?;
+    set_ini_values(&path, &vec![("profile", profile.to_owned())])?;
+    Ok(true)
 }
 
 /// The values of an ini file by key (lower case; the last line of a key wins; comments,
@@ -201,10 +269,24 @@ pub fn sync_from_game(s: &mut Settings, layer: Option<&Layer>) -> Vec<&'static s
             _ => {}
         }
     }
-    for key in ["first_person", "darner_mouse"] {
-        if let Some(v) = get(&file, key).filter(|v| matches!(*v, "on" | "off")) {
-            put(s, key, v.to_owned());
+    if let Some(v) = get(&file, "first_person").filter(|v| matches!(*v, "on" | "off")) {
+        put(s, "first_person", v.to_owned());
+    }
+    // The keyboard's scheme: Darner's where its switch is on, else the built-in keyboard's
+    // profile in its file (F10 > Controls > Keys changes it).
+    match get(&file, "darner_mouse") {
+        Some("on") => put(s, "keyboard", "darner".to_owned()),
+        Some("off") => {
+            let controls = ini_values(&controls_ini(layer));
+            let profile = match get(&controls, "profile") {
+                Some(p @ ("classic" | "modern" | "custom")) => p.to_owned(),
+                // A file with no profile line reads as Classic PC (the layer's default) unless it binds keys.
+                _ if controls.keys().all(|k| CONTROL_OPTIONS.contains(&k.as_str())) => "classic".to_owned(),
+                _ => "custom".to_owned(),
+            };
+            put(s, "keyboard", profile);
         }
+        _ => {}
     }
     match get(&file, "borderless") {
         Some("off") => put(s, "window_mode", "windowed".to_owned()),
@@ -329,7 +411,9 @@ pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
             }
         }
     }
-    set(&mut e, "LARP_MNK", if s.on("darner_mouse") { "1" } else { "0" }.into());
+    set(&mut e, "LARP_MNK", if s.get("keyboard") == "darner" { "1" } else { "0" }.into());
+    // The built-in keyboard's file, the one the scheme chosen was written to ([`apply_keyboard`]).
+    set(&mut e, "LARP_CONTROLS_INI", controls_ini(layer).display().to_string());
     if s.get("mouse_sens") != "1.0" {
         set(&mut e, "LARP_MOUSE_SENS", s.get("mouse_sens").into());
     }
@@ -387,6 +471,7 @@ pub fn start(s: &Settings, layer: &Layer) -> anyhow::Result<()> {
     for d in ["data", "cache", "logs"] {
         std::fs::create_dir_all(layer.home.join(d))?;
     }
+    apply_keyboard(s, layer)?;
     let id = crate::paths::title_id(s.get("game_dir"));
     if let Some(id) = &id {
         let (file, menu) = menu_choices(s, Some(layer));
@@ -573,5 +658,39 @@ mod tests {
         sync_from_game(&mut s, Some(&layer));
         assert_eq!(s.get("frame_generation"), "xess 2x");
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_keyboard_scheme_chosen_writes_the_profile_and_keeps_the_options() {
+        let d = scratch("keyboard");
+        let layer = layer_in(&d, true, false);
+        let path = controls_ini(&layer);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "sensitivity = 0.25\r\nkeyboard_driving = 1\r\njump = J\r\nprofile = custom\r\n").unwrap();
+        let mut s = Settings::default();
+        assert_eq!(s.get("keyboard"), "classic");
+        assert!(apply_keyboard(&s, &layer).unwrap());
+        let t = std::fs::read_to_string(&path).unwrap();
+        assert!(t.contains("sensitivity = 0.25") && t.contains("keyboard_driving = 1") && t.contains("profile = classic"), "{t}");
+        assert!(!t.contains("jump"), "{t}");
+        assert!(path.parent().unwrap().join("controls.before-classic.ini").is_file());
+        // Already Classic: nothing written.
+        assert!(!apply_keyboard(&s, &layer).unwrap());
+        // Darner's: the file is left alone, and its switch goes on.
+        s.set("keyboard", "darner");
+        assert!(!apply_keyboard(&s, &layer).unwrap());
+        let (file, _) = menu_choices(&s, Some(&layer));
+        assert!(file.contains(&("darner_mouse", "on".into())));
+        let e = environment(&s, &layer, true, "x");
+        assert!(e.iter().any(|(n, v)| n == "LARP_MNK" && v == "1"));
+        assert!(e.iter().any(|(n, v)| n == "LARP_CONTROLS_INI" && *v == path.display().to_string()));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn an_older_launcher_file_keeps_darners_scheme() {
+        assert_eq!(Settings::parse("darner_mouse = on\r\n").get("keyboard"), "darner");
+        assert_eq!(Settings::parse("darner_mouse = off\r\n").get("keyboard"), "classic");
+        assert_eq!(Settings::parse("darner_mouse = on\r\nkeyboard = modern\r\n").get("keyboard"), "modern");
     }
 }

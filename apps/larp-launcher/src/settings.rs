@@ -24,6 +24,7 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("texture_detail", "full"),
     ("stream_budget", "2500"),
     ("input", "auto"),
+    ("keyboard", "classic"),
     ("darner_mouse", "off"),
     ("mouse_sens", "1.0"),
     ("invert_y", "off"),
@@ -78,6 +79,7 @@ impl Settings {
     /// The defaults with every line of `text` that names a known key (`key = value`).
     pub fn parse(text: &str) -> Settings {
         let mut s = Settings::default();
+        let mut keyboard = false;
         for line in text.lines() {
             let line = line.trim_start_matches('\u{feff}');
             let Some((key, value)) = line.split_once('=') else { continue };
@@ -85,7 +87,12 @@ impl Settings {
             if key.is_empty() || !key.bytes().all(|b| b.is_ascii_lowercase() || b == b'_') {
                 continue;
             }
+            keyboard |= key == "keyboard";
             s.set(key, value.trim());
+        }
+        // A file from before the keyboard's scheme was chosen: Darner's where its switch was on.
+        if !keyboard && !text.trim().is_empty() {
+            s.set("keyboard", if s.on("darner_mouse") { "darner" } else { "classic" });
         }
         s
     }
