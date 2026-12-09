@@ -34,8 +34,10 @@
 //! (`crate::draw::State::after_foreign`).
 //!
 //! The fill is a share ([`fill`]) of the mean light of the surfaces in view,
-//! which a first dispatch of ours works out ([`AVERAGE`]): the light a room
-//! bounces follows the light that comes into it. It was a constant once, in
+//! which a first dispatch of ours works out ([`AVERAGE`]) with their mean
+//! colour: the light a room bounces follows the light that comes into it,
+//! and a white room bounces it again and again, so the share is divided by
+//! 1 - the mean colour (at most 0.8: five times). It was a constant once, in
 //! the scene's own units, and the title's auto exposure, which does not see
 //! it, opened over it in rooms the sun lights through a window: any fill
 //! blew such a room out white, none left it dark but for the sun's patch
@@ -92,14 +94,14 @@ const DEFAULT_MISS_SCALE: f32 = 0.25;
 const MISS_SWEEP: [f32; 4] = [0.0, 0.25, 0.5, 1.0];
 
 /// The fill's share of the surfaces' mean light where nothing asks for
-/// another (0.3 was found by eye in the interview room when the fill was a
-/// constant; kept until a sweep in a room in daylight picks one,
-/// `LARP_AMBIENT_FILL_SWEEP`).
-const DEFAULT_FILL: f32 = 0.3;
+/// another: play50 found 0.3 right in a green kitchen before the fill was
+/// divided by 1 - the mean colour (some 0.45 there), so some 0.15 now
+/// (`LARP_AMBIENT_FILL_SWEEP` to pick one by eye).
+const DEFAULT_FILL: f32 = 0.15;
 /// The occlusion's power where `LARP_AMBIENT_AO` asks for no other.
 const DEFAULT_AO_POWER: f32 = 2.0;
 /// The fills a sweep steps through, one every [`SWEEP_SECONDS`].
-const SWEEP: [f32; 5] = [0.0, 0.1, 0.2, 0.3, 0.5];
+const SWEEP: [f32; 5] = [0.0, 0.1, 0.15, 0.2, 0.3];
 const SWEEP_SECONDS: u64 = 4;
 
 /// 8 by 8 pixels to a group.
@@ -908,8 +910,11 @@ void main(uint3 id : SV_DispatchThreadID)
 {
     if (id.x >= width || id.y >= height) return;
     // The fill: the factor times the mean light of the surfaces in view
-    // ([`AVERAGE`]), as the light a room bounces follows what comes in.
-    float fill = factor * asfloat(level.Load(0));
+    // ([`AVERAGE`]), as the light a room bounces follows what comes in, times
+    // 1 / (1 - their mean colour): a white room bounces it again and again
+    // (a white bathroom stayed dark where a green kitchen was right).
+    float mean_colour = min(asfloat(level.Load(4)), 0.8);
+    float fill = factor * asfloat(level.Load(0)) / (1.0 - mean_colour);
     if (!(fill > 0.0)) return;
     float3 a = albedo[id.xy].rgb;
     float ao = 1.0;
@@ -930,19 +935,22 @@ void main(uint3 id : SV_DispatchThreadID)
 /// group, its threads on a grid of the scene's colour every 8 texels, the
 /// texels whose G-buffer colour is black left out (the sky, the window's
 /// view, what the G-buffer does not hold), and any not finite. Written as a
-/// float at byte 0 of `u1` (0 with nothing counted).
+/// float at byte 0 of `u1` (0 with nothing counted), and their mean colour
+/// (luminance of the colour squared) at byte 4.
 const AVERAGE: &str = r"
 RWTexture2D<float4> scene : register(u0);
 Texture2D<float4> albedo : register(t0);
 RWByteAddressBuffer level : register(u1);
 cbuffer C : register(b0) { float factor; uint width; uint height; float power; };
 groupshared float sums[256];
+groupshared float colours[256];
 groupshared float counts[256];
 [numthreads(16, 16, 1)]
 void main(uint3 t : SV_GroupThreadID)
 {
     uint i = t.y * 16 + t.x;
     float s = 0.0;
+    float r = 0.0;
     float n = 0.0;
     for (uint y = t.y * 8 + 4; y < height; y += 128) {
         for (uint x = t.x * 8 + 4; x < width; x += 128) {
@@ -952,21 +960,27 @@ void main(uint3 t : SV_GroupThreadID)
             // Not finite, or a texel the title wrote no light into: out.
             if (!(lit >= 0.0 && lit < 65504.0)) continue;
             s += lit;
+            // The colour squared, near enough to linear (as the fill takes it).
+            r += dot(a * a, float3(0.2126, 0.7152, 0.0722));
             n += 1.0;
         }
     }
     sums[i] = s;
+    colours[i] = r;
     counts[i] = n;
     GroupMemoryBarrierWithGroupSync();
     for (uint k = 128; k > 0; k >>= 1) {
         if (i < k) {
             sums[i] += sums[i + k];
+            colours[i] += colours[i + k];
             counts[i] += counts[i + k];
         }
         GroupMemoryBarrierWithGroupSync();
     }
-    if (i == 0)
+    if (i == 0) {
         level.Store(0, asuint(counts[0] > 0.0 ? sums[0] / counts[0] : 0.0));
+        level.Store(4, asuint(counts[0] > 0.0 ? colours[0] / counts[0] : 0.0));
+    }
 }
 ";
 

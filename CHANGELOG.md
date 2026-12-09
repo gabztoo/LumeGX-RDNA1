@@ -123,8 +123,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   stands in for ray-traced bounce light was a constant in the scene's units, and the title's auto
   exposure, which does not measure it, opened over it in rooms a window lights: any fill made them
   white, none left them dark but for the sun's patch (play49). The fill is now a share
-  (`LARP_AMBIENT_FILL`) of the mean light of the surfaces in view, worked out on the card by a
-  dispatch of ours before it.
+  (`LARP_AMBIENT_FILL`, 0.15) of the mean light of the surfaces in view divided by 1 - their mean
+  colour (a white bathroom stayed dark where a green kitchen was right at a plain share, play50),
+  worked out on the card by a dispatch of ours before it.
 - **Keyboard prompts show Darner's keys** (09/12/2026): with mouse and keyboard on, the key caps
   showed the stand-in pad's keys ("press Tab to open the map", where Tab is the weapon wheel and V
   the map in Darner's bindings): the hand-over of the bound keys to the prompts had been lost, and it came before the settings switched mouse and keyboard on. The prompts now ask for the bound keys when
