@@ -125,6 +125,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   those of mesh programs run as records.
 
 ### Fixed
+- **Fixes and CPU cuts from larpcity and larp-amd 4.6.1** (09/12/2026, the ones Larp-Fall v3.0.0 lists
+  for the RX 5700 XT): enhanced barrier scopes normalized (#2389), sparse unmaps after the copy
+  queue's writes (#2378) and the graphics queue behind the copies before tile mappings (issue 698),
+  the local placement budget reserved atomically (pull request 727), a reallocated big block's
+  entry dropped first (#2537); redundant fixed-function state calls left out (#1557), untouched empty command lists not submitted (#1230, `LARP_OPT_SKIP_UNTOUCHED_LISTS=0` turns it off), small
+  GPU-owned host copies placed in shared 16 MB heaps (#1717).
 - **Rooms in daylight no longer blow out white** (09/12/2026, RX 5700 XT): the ambient fill that
   stands in for ray-traced bounce light was a constant in the scene's units, and the title's auto
   exposure, which does not measure it, opened over it in rooms a window lights: any fill made them

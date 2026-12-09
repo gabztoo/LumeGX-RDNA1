@@ -2030,9 +2030,11 @@ impl Shadow {
         let mut slab = None;
         let pooled = pooled.or_else(|| {
             let (heap, offset, placed) = crate::ownedslab::place(size)?;
+            // (Placed as the alias pool's buffers are; held as a buffer, which
+            // the pool's letting go of stale textures leaves alone.)
             let buffer = host()?
-                .owned_title_buffer(size, Some((&heap, offset)))
-                .filter(|buffer| crate::poolheap::hold(buffer, &heap))?;
+                .uav_buffer_from(&heap, offset, size)
+                .filter(|buffer| crate::poolheap::hold(buffer, &heap, crate::poolheap::Kind::Buffer))?;
             slab = Some(placed);
             Some(buffer)
         });
