@@ -1850,7 +1850,9 @@ fn look_at_slot(
 ) -> (Option<View>, Option<Picked>) {
     let index = slots[n];
     let handle = heap.handle(index);
+    let mirror_at = time_now();
     let view = handle.and_then(|handle| host.mirror(index, handle, true));
+    took_at(crate::list::SITE_LOOK_MIRROR, mirror_at);
     let now = match (&view, handle) {
         (Some(view), Some(handle)) => {
             // Every 64 views while the device lives (a cheap query).
@@ -1870,7 +1872,10 @@ fn look_at_slot(
             }
             // The copy the slot shows (`buffer_copy`), not the one
             // the view's range alone would find.
-            crate::descriptor::host::buffer_copy_watched(view).map(|(found, watch)| {
+            let copy_at = time_now();
+            let found = crate::descriptor::host::buffer_copy_watched(view);
+            took_at(crate::list::SITE_LOOK_COPY, copy_at);
+            found.map(|(found, watch)| {
                 let copy = found.map(|((shadow, address, len), _)| {
                     #[cfg(feature = "diagnostics")]
                     if host.shows(index, &shadow.buffer) == Some(false) {
@@ -3914,6 +3919,7 @@ impl State {
         }
         let started = std::time::Instant::now();
         let pass_at = time_now();
+        let find_at = time_now();
         // Diagnostics: the pass is a phase of its own (`crate::vmcalls`).
         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::HeapPass);
         // Per host heap: what each slot's buffer view reads, kept from pass
@@ -4004,6 +4010,7 @@ impl State {
         // Whether the device was there before the pass: a view that removes
         // it is named below.
         static GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        took_at(crate::list::SITE_HEAP_PASS_FIND, find_at);
         let alive = std::sync::atomic::AtomicBool::new(
             !GONE.load(Ordering::Relaxed) && crate::descriptor::host::device_removed().is_none(),
         );

@@ -201,9 +201,12 @@ pub(crate) const SITES: [&str; SITE_COUNT] = [
     "of the heap's buffer views picked by index, the pass once a frame",
     "of the pass, slots looked at (their views made, the copies they read found)",
     "of the pass, host copies asked to be brought up to date",
+    "of the pass, the slots to look at found",
+    "of the slots looked at, their host views made (HostHeap::mirror)",
+    "of the slots looked at, the copies their views read found (buffer_copy_watched)",
 ];
 /// How many kinds [`SITES`] names.
-pub(crate) const SITE_COUNT: usize = 35;
+pub(crate) const SITE_COUNT: usize = 38;
 /// The first of [`SITES`] that are parts of others (not summed).
 pub(crate) const SITE_PARTS: usize = 9;
 pub(crate) const SITE_SETTER: usize = 0;
@@ -241,6 +244,9 @@ pub(crate) const SITE_ROOT_OURS: usize = 31;
 pub(crate) const SITE_HEAP_PASS: usize = 32;
 pub(crate) const SITE_HEAP_PASS_SLOTS: usize = 33;
 pub(crate) const SITE_HEAP_PASS_ASKS: usize = 34;
+pub(crate) const SITE_HEAP_PASS_FIND: usize = 35;
+pub(crate) const SITE_LOOK_MIRROR: usize = 36;
+pub(crate) const SITE_LOOK_COPY: usize = 37;
 
 /// Nanoseconds the title's threads spent in the layer's commands and the
 /// commands, by kind ([`SITES`]), since the last report ([`record_times`]).
