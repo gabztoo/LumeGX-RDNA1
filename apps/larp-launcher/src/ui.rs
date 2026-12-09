@@ -259,12 +259,20 @@ pub struct App {
     dialogs: VecDeque<Dialog>,
     /// The folder picker's answer, while it is open (on a thread of its own).
     folder_rx: Option<Receiver<Option<PathBuf>>>,
+    /// Whether the game ran at the last look ([`App::poll`]), and when that was: when it ends
+    /// while the launcher is open, what its F10 menu changed is taken back.
+    game_was_running: bool,
+    game_checked: Option<std::time::Instant>,
 }
 
 impl App {
     pub fn new(root: Root, lang_arg: Option<String>, page_arg: Option<usize>) -> App {
         let first_open = !root.ini().is_file();
-        let s = Settings::load(&root.ini());
+        let loaded = Settings::load(&root.ini());
+        // What the F10 menu changed in the game's files since the last PLAY (saved as the
+        // launcher's own at the first frame: `saved` is the file as it was).
+        let mut s = loaded.clone();
+        play::sync_from_game(&mut s, root.layer.as_ref());
         let lang = Self::lang_of(lang_arg.as_deref().unwrap_or(s.get("ui_language")));
         let page = page_arg.filter(|&p| p < PAGES.len()).unwrap_or_else(|| PAGES.iter().position(|p| p.0 == s.get("last_tab")).unwrap_or(0));
         let layer = root.layer.clone();
@@ -274,7 +282,9 @@ impl App {
         });
         let check = if !root.packaged { Check::Dev } else { Check::Idle };
         App {
-            saved: s.clone(),
+            saved: loaded,
+            game_was_running: false,
+            game_checked: None,
             s,
             lang,
             has_nvidia: system::has_nvidia(),
@@ -809,6 +819,16 @@ impl App {
     }
 
     fn poll(&mut self, ctx: &egui::Context) {
+        // Every two seconds: the game ended since the last look? Then its F10 menu's changes.
+        if self.game_checked.is_none_or(|t| t.elapsed().as_secs() >= 2) {
+            self.game_checked = Some(std::time::Instant::now());
+            let running = paths::game_running();
+            if self.game_was_running && !running {
+                play::sync_from_game(&mut self.s, self.root.layer.as_ref());
+            }
+            self.game_was_running = running;
+        }
+        ctx.request_repaint_after(std::time::Duration::from_secs(2));
         if let Some(rx) = &self.hw_rx
             && let Ok(hw) = rx.try_recv()
         {

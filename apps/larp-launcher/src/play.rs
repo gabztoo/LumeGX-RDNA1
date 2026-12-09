@@ -119,6 +119,117 @@ pub fn menu_choices(s: &Settings, layer: Option<&Layer>) -> (Values, Values) {
     (file, menu)
 }
 
+/// The values of an ini file by key (lower case; the last line of a key wins; comments,
+/// sections and a byte-order mark skipped); none without the file.
+fn ini_values(path: &Path) -> std::collections::HashMap<String, String> {
+    let mut out = std::collections::HashMap::new();
+    let Ok(text) = std::fs::read_to_string(path) else { return out };
+    for line in text.trim_start_matches('\u{FEFF}').lines() {
+        let l = line.trim();
+        if l.is_empty() || l.starts_with(';') || l.starts_with('#') || l.starts_with('[') {
+            continue;
+        }
+        if let Some((k, v)) = l.split_once('=') {
+            out.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
+        }
+    }
+    out
+}
+
+/// What the game's own files hold of the launcher's choices ([`menu_choices`] in reverse): a
+/// change made in the F10 menu, which writes them while the game runs, is taken into `s`, so
+/// that the launcher shows it and PLAY does not write it back over. A value the launcher has no
+/// choice for (a sharpening of 0.3, an upscaler mode of ultra performance, `default`) leaves the
+/// launcher's own. Intel XeSS frame generation, which the game's files do not hold, stays while
+/// they say the game's own is off. The keys changed, in order.
+pub fn sync_from_game(s: &mut Settings, layer: Option<&Layer>) -> Vec<&'static str> {
+    let Some(layer) = layer else { return Vec::new() };
+    let Some(id) = crate::paths::title_id(s.get("game_dir")) else { return Vec::new() };
+    let data = layer.home.join("data").join(id);
+    let file = ini_values(&data.join("settings.ini"));
+    let menu = ini_values(&data.join("menu_style.ini"));
+    fn get<'a>(m: &'a std::collections::HashMap<String, String>, k: &str) -> Option<&'a str> {
+        m.get(k).map(String::as_str).filter(|v| !v.is_empty())
+    }
+    let mut changed = Vec::new();
+    let mut put = |s: &mut Settings, key: &'static str, value: String| {
+        if s.get(key) != value {
+            s.set(key, value);
+            changed.push(key);
+        }
+    };
+    if let Some(v) = get(&file, "language") {
+        put(s, "language", if v == "default" { "auto".to_owned() } else { v.to_owned() });
+    }
+    if let Some(v) = get(&file, "resolution") {
+        put(s, "resolution", v.to_owned());
+    }
+    if let Some(v) = get(&file, "frame_rate").filter(|v| matches!(*v, "30" | "40" | "60")) {
+        put(s, "frame_rate", v.to_owned());
+    }
+    match (get(&file, "upscaler"), get(&file, "upscaler_mode")) {
+        (Some(up @ ("fsr" | "dlss")), Some(mode)) if mode_of(&format!("x {mode}"), "x ").is_some() => {
+            put(s, "upscaler", format!("{up} {mode}"));
+        }
+        (Some("off"), _) => put(s, "upscaler", "game taa".to_owned()),
+        _ => {}
+    }
+    if let Some(v) = get(&file, "upscaler_sharpening").filter(|v| matches!(*v, "default" | "off" | "0.2" | "0.4" | "0.6" | "0.8" | "1")) {
+        put(s, "sharpening", v.to_owned());
+    }
+    match (get(&file, "frame_generation"), get(&file, "frame_generator")) {
+        (Some("off"), _) if !s.get("frame_generation").starts_with("xess") => put(s, "frame_generation", "off".to_owned()),
+        (Some(n @ ("2x" | "3x" | "4x")), Some(g @ ("fsr" | "dlss" | "mvfg"))) if g == "mvfg" || n == "2x" => {
+            put(s, "frame_generation", format!("{g} {n}"));
+        }
+        _ => {}
+    }
+    if let Some(v) = get(&file, "exposure") {
+        let ev = if v == "default" { Some(0.0) } else { v.parse::<f64>().ok().filter(|e| e.is_finite() && e.abs() <= 2.0) };
+        if let Some(ev) = ev {
+            // As the launcher's slider keeps it: tenths, `0` for none.
+            let now = s.get("exposure").parse::<f64>().unwrap_or(0.0);
+            if exposure(&ev.to_string()) != exposure(&now.to_string()) {
+                put(s, "exposure", if ev == 0.0 { "0".to_owned() } else { format!("{ev:.2}") });
+            }
+        }
+    }
+    if let Some(v) = get(&file, "texture_detail") {
+        match v {
+            "default" | "full" => put(s, "texture_detail", "full".to_owned()),
+            "1 level down" | "2 levels down" => put(s, "texture_detail", v.to_owned()),
+            _ => {}
+        }
+    }
+    for key in ["first_person", "darner_mouse"] {
+        if let Some(v) = get(&file, key).filter(|v| matches!(*v, "on" | "off")) {
+            put(s, key, v.to_owned());
+        }
+    }
+    match get(&file, "borderless") {
+        Some("off") => put(s, "window_mode", "windowed".to_owned()),
+        Some("on") if s.get("window_mode") == "windowed" => put(s, "window_mode", "borderless".to_owned()),
+        _ => {}
+    }
+    if let Some(v) = get(&menu, "prompts").filter(|v| matches!(*v, "xbox" | "auto" | "playstation" | "keys")) {
+        put(s, "prompts", v.to_owned());
+    }
+    if let Some(v) = get(&menu, "controls").filter(|v| matches!(*v, "auto" | "mnk" | "pad")) {
+        put(s, "input", v.to_owned());
+    }
+    match get(&menu, "ds_triggers") {
+        Some("1") => put(s, "ds_triggers", "on".to_owned()),
+        Some("0") => put(s, "ds_triggers", "off".to_owned()),
+        _ => {}
+    }
+    match get(&menu, "perf_overlay") {
+        Some("0") => put(s, "perf_panel", "off".to_owned()),
+        Some("1" | "mini") => put(s, "perf_panel", "on".to_owned()),
+        _ => {}
+    }
+    changed
+}
+
 /// `values` set in the ini file at `path`, every other line kept: the last line of a key
 /// replaced (case ignored), a key with none appended. UTF-8 with no byte-order mark.
 pub fn set_ini_values(path: &Path, values: &Values) -> std::io::Result<()> {
@@ -414,6 +525,53 @@ mod tests {
         let a = arguments(&s);
         assert_eq!(a[0], "run");
         assert_eq!(a[3..5], ["--console".to_owned(), "series-s".to_owned()]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn what_the_f10_menu_changed_is_taken_back_and_unknown_values_leave_the_launchers() {
+        let d = scratch("sync");
+        let game = d.join("game");
+        std::fs::create_dir_all(&game).unwrap();
+        std::fs::write(game.join("MicrosoftGame.config"), "<Game><TitleId>7952987A</TitleId></Game>").unwrap();
+        let layer = layer_in(&d, true, false);
+        let mut s = Settings::default();
+        s.set("game_dir", game.display().to_string());
+        let data = layer.home.join("data").join("7952987A");
+        let (file, menu) = menu_choices(&s, Some(&layer));
+        set_ini_values(&data.join("settings.ini"), &file).unwrap();
+        set_ini_values(&data.join("menu_style.ini"), &menu).unwrap();
+        // What the launcher wrote reads back as it is.
+        assert!(sync_from_game(&mut s.clone(), Some(&layer)).is_empty());
+        // The F10 menu's changes.
+        set_ini_values(
+            &data.join("settings.ini"),
+            &vec![
+                ("upscaler_mode", "quality".into()),
+                ("frame_rate", "60".into()),
+                ("borderless", "on".into()),
+                ("upscaler_sharpening", "0.3".into()),
+                ("exposure", "-1.0".into()),
+                ("texture_detail", "1 level down".into()),
+            ],
+        )
+        .unwrap();
+        set_ini_values(&data.join("menu_style.ini"), &vec![("perf_overlay", "mini".into()), ("prompts", "xbox".into())]).unwrap();
+        let before_sharp = s.get("sharpening").to_owned();
+        let changed = sync_from_game(&mut s, Some(&layer));
+        assert_eq!(s.get("upscaler"), "fsr quality");
+        assert_eq!(s.get("frame_rate"), "60");
+        assert_eq!(s.get("window_mode"), "borderless");
+        assert_eq!(s.get("sharpening"), before_sharp, "0.3 is no launcher choice");
+        assert_eq!(exposure(s.get("exposure")), "-1.0");
+        assert_eq!(s.get("texture_detail"), "1 level down");
+        assert_eq!(s.get("perf_panel"), "on");
+        assert_eq!(s.get("prompts"), "xbox");
+        assert!(changed.contains(&"upscaler") && !changed.contains(&"sharpening"));
+        // Intel's frame generation is not in the game's files: kept while they say off.
+        s.set("frame_generation", "xess 2x");
+        sync_from_game(&mut s, Some(&layer));
+        assert_eq!(s.get("frame_generation"), "xess 2x");
         let _ = std::fs::remove_dir_all(&d);
     }
 }
