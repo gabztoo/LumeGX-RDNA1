@@ -216,21 +216,28 @@ pub fn use_printed_letters(printed: [u8; 26]) -> bool {
     PRINTED.set(printed).is_ok()
 }
 
-/// The keys F1's MOUSE AND KEYBOARD binds to each control (`bindings.ini`),
-/// when it is on: the prompts show those in place of the stand-in pad's.
-static BOUND_KEYS: OnceLock<Vec<(PadControl, Vec<u8>)>> = OnceLock::new();
+/// The keys mouse and keyboard binds to each control (`bindings.ini`), each
+/// control's keys first choice first; `None` while mouse and keyboard is off.
+pub type BoundKeys = fn() -> Option<Vec<(PadControl, Vec<u8>)>>;
 
-/// Has the prompts show `keys` (each control's keys, first choice first)
-/// instead of the stand-in pad's. Called before the hook is placed; `false`
-/// when keys were given already. A control that none of its keys can name
+/// Where the prompts ask for the keys mouse and keyboard binds ([`BoundKeys`]):
+/// while it is on they show those in place of the stand-in pad's.
+static BOUND_KEYS: OnceLock<BoundKeys> = OnceLock::new();
+
+/// Has the prompts show the keys `keys` gives (each control's keys, first
+/// choice first) instead of the stand-in pad's, whenever it gives some: it
+/// is asked when the icon movie is redrawn, after the settings have said
+/// whether mouse and keyboard is on. Called before the hook is placed;
+/// `false` when given already. A control that none of its keys can name
 /// (bound to the mouse wheel, or not at all: the right stick is the mouse)
 /// keeps its gamepad picture.
-pub fn use_bound_keys(keys: Vec<(PadControl, Vec<u8>)>) -> bool {
+pub fn use_bound_keys(keys: BoundKeys) -> bool {
     BOUND_KEYS.set(keys).is_ok()
 }
 
 fn input_labels(controls: &[PadControl]) -> Option<Vec<&'static str>> {
-    labels_for(BOUND_KEYS.get().map(Vec::as_slice), controls)
+    let bound = BOUND_KEYS.get().and_then(|keys| keys());
+    labels_for(bound.as_deref(), controls)
 }
 
 /// [`input_labels`] with the bound keys given: with them, a control shows

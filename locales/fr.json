@@ -202,6 +202,8 @@
     "setting.exposure.label": "Exposition (EV)",
     "setting.first_person.about": "Vue depuis les yeux du personnage, à pied et en conduisant (présente dans le jeu, sans commande pour l'activer). F7 la bascule aussi. Version du jeu 1.0.2.1 uniquement.",
     "setting.first_person.label": "Vue à la première personne",
+    "setting.darner_mouse.about": "La souris tourne la caméra en 1:1 et les touches viennent de bindings.ini (format de Darner). Cliquez dans la fenêtre pour capturer la souris ; F6 la relâche ; [ et ] changent la sensibilité. Désactivé : la souris déplace le stick droit, comme avant.",
+    "setting.darner_mouse.label": "Souris et clavier (Darner)",
     "setting.frame_generation.about": "Images générées entre chaque image du titre : 1 à 3 (2x à 4x ; FSR en génère 1). Nécessite DLSS ou FSR.",
     "setting.frame_generation.label": "Génération d'images",
     "setting.frame_generator.about": "Générateur d'images intermédiaires : NVIDIA DLSS ou AMD FSR. Compatible avec les deux upscalers.",

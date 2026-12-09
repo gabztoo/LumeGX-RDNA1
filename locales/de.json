@@ -202,6 +202,8 @@
     "setting.exposure.label": "Belichtung (EV)",
     "setting.first_person.about": "Sicht aus den Augen der Figur, zu Fuß und im Fahrzeug (im Spiel vorhanden, aber ohne Taste). F7 schaltet sie ebenfalls um. Nur Spielversion 1.0.2.1.",
     "setting.first_person.label": "Ego-Perspektive",
+    "setting.darner_mouse.about": "Die Maus dreht die Kamera 1:1, die Tasten kommen aus bindings.ini (Darners Format). In das Fenster klicken, um die Maus einzufangen; F6 gibt sie frei; [ und ] ändern die Empfindlichkeit. Aus: Die Maus bewegt wie bisher den rechten Stick.",
+    "setting.darner_mouse.label": "Maus und Tastatur (Darner)",
     "setting.frame_generation.about": "Zwischenbilder pro Titelframe: eins bis drei (2x bis 4x; FSR erzeugt eins). Benötigt DLSS oder FSR.",
     "setting.frame_generation.label": "Frame-Generierung",
     "setting.frame_generator.about": "Erzeuger für Zwischenbilder: NVIDIA DLSS oder AMD FSR. Beide funktionieren mit jedem Upscaler.",

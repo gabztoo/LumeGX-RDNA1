@@ -152,6 +152,12 @@ pub fn run(
                 larp_game::prompts::Style::PlayStation => "PlayStation symbols",
                 larp_game::prompts::Style::KeyCaps => "Keyboard key caps",
             };
+            // Key caps of the keys mouse and keyboard binds while it is on (Darner's
+            // bindings.ini: Tab the weapon wheel, V the map), asked when the icon movie is
+            // drawn, after the settings have switched it; else the stand-in pad's.
+            if style == larp_game::prompts::Style::KeyCaps {
+                larp_game::prompts::use_bound_keys(larp_hle::modules::gameinput::mnk::prompt_keys);
+            }
             if let Some(b) = build {
                 match unsafe { larp_game::prompts::hook::install(&image, b.key_prompts, style) } {
                     Ok(()) => println!("prompts        {label}: hook placed"),

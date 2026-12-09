@@ -202,6 +202,8 @@
     "setting.exposure.label": "Ekspozycja (EV)",
     "setting.first_person.about": "Widok oczami postaci, pieszo i w pojeździe (gra go ma, ale żadne sterowanie go nie włącza). F7 też go przełącza. Tylko wersja gry 1.0.2.1.",
     "setting.first_person.label": "Widok z pierwszej osoby",
+    "setting.darner_mouse.about": "Mysz obraca kamerę 1:1, a klawisze pochodzą z bindings.ini (format Darnera). Kliknij w okno, aby przechwycić mysz; F6 ją zwalnia; [ i ] zmieniają czułość. Wyłączone: mysz porusza prawą gałką, jak wcześniej.",
+    "setting.darner_mouse.label": "Mysz i klawiatura (Darner)",
     "setting.frame_generation.about": "Dodatkowe klatki generowane między klatkami gry: 1 do 3 (2x do 4x; FSR robi 1). Wymaga DLSS lub FSR.",
     "setting.frame_generation.label": "Generowanie klatek",
     "setting.frame_generator.about": "Generator klatek pośrednich: NVIDIA DLSS lub AMD FSR. Działa z każdym upscalerem.",

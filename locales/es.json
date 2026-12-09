@@ -202,6 +202,8 @@
     "setting.exposure.label": "Exposición (EV)",
     "setting.first_person.about": "La vista desde los ojos del personaje, a pie y conduciendo (el título la tiene, pero ningún control la alcanza). F7 también la activa. Solo build 1.0.2.1.",
     "setting.first_person.label": "Vista en primera persona",
+    "setting.darner_mouse.about": "El ratón gira la cámara 1:1 y las teclas vienen de bindings.ini (formato de Darner). Haz clic en la ventana para capturar el ratón; F6 lo suelta; [ y ] cambian la sensibilidad. Desactivado: el ratón mueve el stick derecho, como antes.",
+    "setting.darner_mouse.label": "Ratón y teclado (Darner)",
     "setting.frame_generation.about": "Imágenes generadas entre los fotogramas del juego: una, dos o tres por cada uno (2x a 4x; FSR genera una). Necesita escalado DLSS o FSR.",
     "setting.frame_generation.label": "Generación de fotogramas",
     "setting.frame_generator.about": "Qué genera las imágenes entre fotogramas: la generación de NVIDIA DLSS o la de AMD FSR. Cualquiera funciona con cualquier escalador.",

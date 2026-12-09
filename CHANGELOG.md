@@ -108,6 +108,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   those of mesh programs run as records.
 
 ### Fixed
+- **Keyboard prompts show Darner's keys** (09/12/2026): with mouse and keyboard on, the key caps
+  showed the stand-in pad's keys ("press Tab to open the map", where Tab is the weapon wheel and V
+  the map in Darner's bindings): the hand-over of the bound keys to the prompts had been lost, and it came before the settings switched mouse and keyboard on. The prompts now ask for the bound keys when
+  the icon movie is drawn. The F10 option "Mouse and keyboard (Darner)" has its text in every
+  language.
 - **Interiors black or washed out on a card without ray tracing** (RX 5700 XT; seen in the prologue's
   interview room). Three causes, one after another:
   - The console's structure walks of the programs not in the site table read title memory where
