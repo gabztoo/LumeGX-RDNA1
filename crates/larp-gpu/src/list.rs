@@ -198,9 +198,12 @@ pub(crate) const SITES: [&str; SITE_COUNT] = [
     "of the root views, the view heap's shifts (State::view_shifts)",
     "of the root views, structure views (crate::rt::structure)",
     "of the root views, the layer's other own (title memory's directory, table lists, mesh records, positions, faults)",
+    "of the heap's buffer views picked by index, the pass once a frame",
+    "of the pass, slots looked at (their views made, the copies they read found)",
+    "of the pass, host copies asked to be brought up to date",
 ];
 /// How many kinds [`SITES`] names.
-pub(crate) const SITE_COUNT: usize = 32;
+pub(crate) const SITE_COUNT: usize = 35;
 /// The first of [`SITES`] that are parts of others (not summed).
 pub(crate) const SITE_PARTS: usize = 9;
 pub(crate) const SITE_SETTER: usize = 0;
@@ -235,6 +238,9 @@ pub(crate) const SITE_ROOT_HEAP_BUFFERS: usize = 28;
 pub(crate) const SITE_ROOT_SHIFTS: usize = 29;
 pub(crate) const SITE_ROOT_STRUCTURES: usize = 30;
 pub(crate) const SITE_ROOT_OURS: usize = 31;
+pub(crate) const SITE_HEAP_PASS: usize = 32;
+pub(crate) const SITE_HEAP_PASS_SLOTS: usize = 33;
+pub(crate) const SITE_HEAP_PASS_ASKS: usize = 34;
 
 /// Nanoseconds the title's threads spent in the layer's commands and the
 /// commands, by kind ([`SITES`]), since the last report ([`record_times`]).
@@ -249,9 +255,14 @@ pub(crate) fn take_record_times() -> Option<[(u64, u64); SITE_COUNT]> {
 
 /// Adds `started`'s time to kind `site` ([`record_times`]).
 pub(crate) fn recorded(site: usize, started: std::time::Instant) {
+    recorded_n(site, started, 1);
+}
+
+/// [`recorded`] of `n` things at once (the report divides the time by them).
+pub(crate) fn recorded_n(site: usize, started: std::time::Instant, n: u64) {
     use std::sync::atomic::Ordering::Relaxed;
     RECORDED[site][0].fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
-    RECORDED[site][1].fetch_add(1, Relaxed);
+    RECORDED[site][1].fetch_add(n, Relaxed);
 }
 
 /// Whether [`record_times`] is on (for the layer's own timed parts).

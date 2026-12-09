@@ -1205,6 +1205,13 @@ fn took_at(site: usize, started: Option<std::time::Instant>) {
     }
 }
 
+/// [`took_at`] of `n` things at once.
+fn took_n(site: usize, started: Option<std::time::Instant>, n: u64) {
+    if let Some(started) = started {
+        crate::list::recorded_n(site, started, n);
+    }
+}
+
 /// Now, if `LARP_RECORD_TIMES` sums the layer's parts.
 fn time_now() -> Option<std::time::Instant> {
     crate::list::timing().then(std::time::Instant::now)
@@ -1826,6 +1833,127 @@ struct Picked {
     watch: (u64, u64),
     /// The view table's entry the slot's record names, if it names one.
     entry: Option<u32>,
+}
+
+/// What the heap pass finds at `slots[n]` of view heap `heap` (its host heap
+/// `host`): the view the title's record there names, the host slot made from
+/// it, and what the view reads ([`Picked`]). Every 64th look asks whether the
+/// device lives while `alive` says it did; a removal is said once, with the
+/// views of the 64 slots before it (and `gone` set for the passes after).
+fn look_at_slot(
+    heap: &crate::descriptor::Heap,
+    host: &crate::descriptor::host::HostHeap,
+    slots: &[u32],
+    n: usize,
+    alive: &std::sync::atomic::AtomicBool,
+    gone: &std::sync::atomic::AtomicBool,
+) -> (Option<View>, Option<Picked>) {
+    let index = slots[n];
+    let handle = heap.handle(index);
+    let view = handle.and_then(|handle| host.mirror(index, handle, true));
+    let now = match (&view, handle) {
+        (Some(view), Some(handle)) => {
+            // Every 64 views while the device lives (a cheap query).
+            if n % 64 == 63
+                && alive.load(Ordering::Relaxed)
+                && let Some(why) = crate::descriptor::host::device_removed()
+                && alive.swap(false, Ordering::Relaxed)
+            {
+                gone.store(true, Ordering::Relaxed);
+                let last: Vec<String> = slots[n - 63..=n]
+                    .iter()
+                    .filter_map(|&i| crate::descriptor::view(heap.handle(i)?).map(|v| format!("{i}: {v:?}")))
+                    .map(|s| s.chars().take(200).collect())
+                    .collect();
+                tracing::error!(why, slot = index, "host device: removed while buffer views of the heap were made; one of: {last:#?}");
+                crate::host::log_removal_context();
+            }
+            // The copy the slot shows (`buffer_copy`), not the one
+            // the view's range alone would find.
+            crate::descriptor::host::buffer_copy_watched(view).map(|(found, watch)| {
+                let copy = found.map(|((shadow, address, len), _)| {
+                    #[cfg(feature = "diagnostics")]
+                    if host.shows(index, &shadow.buffer) == Some(false) {
+                        HEAP_VIEWS_ELSEWHERE.fetch_add(1, Ordering::Relaxed);
+                    }
+                    (shadow.shared(), address, address + len)
+                });
+                Picked { copy, watch, entry: crate::descriptor::entry_at(handle) }
+            })
+        }
+        _ => None,
+    };
+    (view, now)
+}
+
+/// How many threads the heap pass looks at its slots on, its own among them
+/// (`LARP_HEAP_PASS_THREADS`, 4 unless set; 1: on its own, as before).
+#[cfg(not(feature = "diagnostics"))]
+fn heap_pass_threads() -> usize {
+    static THREADS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *THREADS.get_or_init(|| {
+        std::env::var("LARP_HEAP_PASS_THREADS").ok().and_then(|v| v.trim().parse::<usize>().ok()).map_or(4, |n| n.clamp(1, 16))
+    })
+}
+
+/// The fewest slots a thread of the heap pass is given: fewer are looked at
+/// on fewer threads (a thread costs some tens of microseconds to start).
+#[cfg(not(feature = "diagnostics"))]
+const HEAP_PASS_LEAST: usize = 512;
+
+/// The title's view heap, for the heap pass's helper threads ([`look_at_slots`]).
+#[cfg(not(feature = "diagnostics"))]
+struct SharedHeap<'a>(&'a crate::descriptor::Heap);
+
+// SAFETY: the title's view heap is one object every title thread uses at once
+// through its pointer (`descriptor::heap`), and the pass's helpers use it as they
+// do: they read slots' records and make host slots under those slots' locks
+// (`HostHeap::mirror`). The helpers end before the pass returns.
+#[cfg(not(feature = "diagnostics"))]
+unsafe impl Sync for SharedHeap<'_> {}
+
+#[cfg(not(feature = "diagnostics"))]
+impl SharedHeap<'_> {
+    fn get(&self) -> &crate::descriptor::Heap {
+        self.0
+    }
+}
+
+/// [`look_at_slot`] of every one of `slots`, in their order, each thread
+/// ([`heap_pass_threads`]) given a run of them; what each slot's view reads.
+/// A look takes only that slot's lock of the host heap (`HostHeap::mirror`)
+/// and the copies' own (`buffer_copy_watched`), as title threads writing
+/// slots at the same time do.
+#[cfg(not(feature = "diagnostics"))]
+fn look_at_slots(
+    heap: &crate::descriptor::Heap,
+    host: &crate::descriptor::host::HostHeap,
+    slots: &[u32],
+    alive: &std::sync::atomic::AtomicBool,
+    gone: &std::sync::atomic::AtomicBool,
+) -> Vec<Option<Picked>> {
+    let threads = heap_pass_threads().min(slots.len() / HEAP_PASS_LEAST).max(1);
+    let heap = SharedHeap(heap);
+    let look = |n: usize| look_at_slot(heap.get(), host, slots, n, alive, gone).1;
+    if threads == 1 {
+        return (0..slots.len()).map(look).collect();
+    }
+    let share = slots.len().div_ceil(threads);
+    std::thread::scope(|scope| {
+        let look = &look;
+        let helpers: Vec<_> = (1..threads)
+            .map(|t| scope.spawn(move || (t * share..((t + 1) * share).min(slots.len())).map(look).collect::<Vec<_>>()))
+            .collect();
+        let mut found: Vec<Option<Picked>> = Vec::with_capacity(slots.len());
+        found.extend((0..share.min(slots.len())).map(look));
+        for helper in helpers {
+            match helper.join() {
+                Ok(part) => found.extend(part),
+                Err(panic) => std::panic::resume_unwind(panic),
+            }
+        }
+        found
+    })
 }
 
 /// The pass's slots of one host heap, with what names the ones to look at
@@ -3765,6 +3893,7 @@ impl State {
             return Some(gpu);
         }
         let started = std::time::Instant::now();
+        let pass_at = time_now();
         // Diagnostics: the pass is a phase of its own (`crate::vmcalls`).
         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::HeapPass);
         // Per host heap: what each slot's buffer view reads, kept from pass
@@ -3855,7 +3984,23 @@ impl State {
         // Whether the device was there before the pass: a view that removes
         // it is named below.
         static GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-        let mut alive = !GONE.load(Ordering::Relaxed) && crate::descriptor::host::device_removed().is_none();
+        let alive = std::sync::atomic::AtomicBool::new(
+            !GONE.load(Ordering::Relaxed) && crate::descriptor::host::device_removed().is_none(),
+        );
+        let slots_at = time_now();
+        // What each slot shows now. Without the sweep (a diagnostics build's),
+        // the slots are looked at on helper threads too when there are many
+        // ([`heap_pass_threads`]): a look makes the slot's host view under that
+        // slot's lock and finds the copy it reads, as a title thread's write
+        // of a slot does; the pass's own record of them is kept here, in order.
+        #[cfg(not(feature = "diagnostics"))]
+        for (&index, now) in slots.iter().zip(look_at_slots(heap, host, &slots, &alive, &GONE)) {
+            picks.take(index);
+            if let Some(now) = now {
+                picks.put(index, now);
+            }
+        }
+        #[cfg(feature = "diagnostics")]
         for (n, &index) in slots.iter().enumerate() {
             let _before = picks.take(index);
             // For a slot of the sweep's share: whether the title wrote it
@@ -3864,40 +4009,7 @@ impl State {
             #[cfg(feature = "diagnostics")]
             let swept = (n >= named)
                 .then(|| (host.buffer_changed(index), crate::descriptor::stage::seq(), crate::descriptor::ended_count()));
-            let handle = heap.handle(index);
-            let view = handle.and_then(|handle| host.mirror(index, handle, true));
-            let now = match (&view, handle) {
-                (Some(view), Some(handle)) => {
-                    // Every 64 views while the device lives (a cheap query).
-                    if alive
-                        && n % 64 == 63
-                        && let Some(why) = crate::descriptor::host::device_removed()
-                    {
-                        alive = false;
-                        GONE.store(true, Ordering::Relaxed);
-                        let last: Vec<String> = slots[n - 63..=n]
-                            .iter()
-                            .filter_map(|&i| crate::descriptor::view(heap.handle(i)?).map(|v| format!("{i}: {v:?}")))
-                            .map(|s| s.chars().take(200).collect())
-                            .collect();
-                        tracing::error!(why, slot = index, "host device: removed while buffer views of the heap were made; one of: {last:#?}");
-                        crate::host::log_removal_context();
-                    }
-                    // The copy the slot shows (`buffer_copy`), not the one
-                    // the view's range alone would find.
-                    crate::descriptor::host::buffer_copy_watched(view).map(|(found, watch)| {
-                        let copy = found.map(|((shadow, address, len), _)| {
-                            #[cfg(feature = "diagnostics")]
-                            if host.shows(index, &shadow.buffer) == Some(false) {
-                                HEAP_VIEWS_ELSEWHERE.fetch_add(1, Ordering::Relaxed);
-                            }
-                            (shadow.shared(), address, address + len)
-                        });
-                        Picked { copy, watch, entry: crate::descriptor::entry_at(handle) }
-                    })
-                }
-                _ => None,
-            };
+            let (view, now) = look_at_slot(heap, host, &slots, n, &alive, &GONE);
             #[cfg(feature = "diagnostics")]
             if let Some((written, seq_then, ended_then)) = swept
                 && let before = &_before
@@ -3944,7 +4056,9 @@ impl State {
                 picks.put(index, now);
             }
         }
+        took_n(crate::list::SITE_HEAP_PASS_SLOTS, slots_at, slots.len() as u64);
         // Per host copy, the span its picked views cover ([`Picks`]' own).
+        let asks_at = time_now();
         let views = picks.views;
         let spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> = picks
             .spans
@@ -3979,10 +4093,12 @@ impl State {
             }
             shadow.refresh(list, *from, to - from, Ask::sized(Who::HeapViews, to - from));
         }
+        took_n(crate::list::SITE_HEAP_PASS_ASKS, asks_at, spans.len() as u64);
         HEAP_PASS_VIEWS[0].fetch_add(slots.len() as u64, Ordering::Relaxed);
         HEAP_PASS_VIEWS[1].fetch_add(spans.len() as u64, Ordering::Relaxed);
         HEAP_BUFFER_PASSES.fetch_add(1, Ordering::Relaxed);
         HEAP_BUFFER_MICROS.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+        took_at(crate::list::SITE_HEAP_PASS, pass_at);
         static LOGGED: AtomicU64 = AtomicU64::new(0);
         // The first pass and every growth of the set by half.
         let seen = LOGGED.load(Ordering::Relaxed);
