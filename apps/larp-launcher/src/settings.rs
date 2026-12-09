@@ -24,7 +24,7 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("texture_detail", "full"),
     ("stream_budget", "2500"),
     ("input", "auto"),
-    ("darner_mouse", "on"),
+    ("darner_mouse", "off"),
     ("mouse_sens", "1.0"),
     ("invert_y", "off"),
     ("prompts", "keys"),

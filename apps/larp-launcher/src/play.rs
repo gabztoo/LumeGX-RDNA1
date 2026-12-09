@@ -407,7 +407,8 @@ mod tests {
         assert_eq!(get("LARP_GAME_DIR"), Some("D:\\G"));
         assert_eq!(get("LARP_AUDIO_LOCK"), Some("1"));
         assert_eq!(get("LARP_X"), Some("y"));
-        assert_eq!(get("LARP_MNK"), Some("1"));
+        // Darner's mouse and keyboard is off by default: the built-in one (Classic PC) is the keyboard.
+        assert_eq!(get("LARP_MNK"), Some("0"));
         assert_eq!(e.iter().filter(|(n, _)| n.eq_ignore_ascii_case("LARP_AUDIO_LOCK")).count(), 1);
         assert!(get("BAD").is_none() && get("LARP_").is_none());
         let a = arguments(&s);

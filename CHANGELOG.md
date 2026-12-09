@@ -32,14 +32,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   folder.
 - **Upstream's mouse and keyboard controls, as Larp-Fall's `controls.ini` has them** (09/12/2026):
   the built-in mouse and keyboard (`gameinput::mouse`, `vehicle`, `mapmouse`) brought up to
-  gamingwithhomie/larp main: Modern PC / Classic PC / Custom profiles (Modern PC the default, as in
-  Larp-Fall), keyboard driving, mouse buttons Mouse1-Mouse5 as keys, several keys per action, horn /
+  gamingwithhomie/larp main: Classic PC / Modern PC / Custom profiles (Classic PC the default: the game's
+  own scheme, Space jumps, Shift runs, Ctrl crouches), keyboard driving, mouse buttons Mouse1-Mouse5 as keys, several keys per action, horn /
   radio / headlights at the wheel, walk, aim sensitivity, puzzle stick drag, pilot-seat flight keys
   and `flight_mouse`, the mouse on the world map, and F10 -> Controls (keyboard driving, controls
   mode, the classic menu's rebinding and export / import). Darner's mouse and keyboard stays as the
   other mode: while it is on the built-in one takes no window message; the 1:1 camera hook serves
   whichever is on. Left out: upstream's HUD panels, virtual HUD, Alt+Enter display mode, the
-  performance preset and the DualSense rows of F10. `docs/controls.example.ini` is Larp-Fall's.
+  performance preset and the DualSense rows of F10. Larp-Fall's own `controls.ini` (the Modern
+  layout) reads as written: its `sprint` presses A, which this title's Default scheme makes jump.
 - **No white glare from windows indoors** (09/12/2026, RX 5700 XT): on a host without ray queries
   the title's local fog volumes (`PS_FogVolumeProxy`) are left out. The haze inside houses lit up as
   if no wall held the sun back, and facing a window or a door the sun came through the whole room went

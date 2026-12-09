@@ -6,7 +6,7 @@
 
 Stock `larp` only supported keyboard-as-gamepad buttons with no mouse input. Our **Enhanced Fork (v2+)** adds Raw Input (`WM_INPUT`) mouse camera look, mouse triggers, scroll-wheel cycling, PC keyboard key-cap prompts, and customizable `controls.ini` keybinds.
 
-> **larp-amd:** Darner's mouse and keyboard (`LARP_MNK=1`, F10 → Controls → *Darner mouse and keyboard*) is a separate mode with its own `bindings.ini`. While it is on, the built-in mouse and keyboard described here takes no window messages and captures nothing; the 1:1 mouse camera serves whichever of the two is on.
+> **larp-amd:** Darner's mouse and keyboard (`LARP_MNK=1`, F10 -> Controls -> *Darner mouse and keyboard*) is a separate mode with its own `bindings.ini`. While it is on, the built-in mouse and keyboard described here takes no window messages and captures nothing; the 1:1 mouse camera serves whichever of the two is on. The LumeGX launcher starts the game with Darner's off, so the Classic PC layout below is the keyboard.
 
 ### Capturing & Releasing the Mouse
 - In `auto`, an active physical controller takes priority. Keyboard/mouse mapping returns after the last active pad has been idle for 300 ms, or immediately when it disconnects. `mnk` keeps the configured bindings available regardless of past controller input.
@@ -14,7 +14,7 @@ Stock `larp` only supported keyboard-as-gamepad buttons with no mouse input. Our
 - **Capture mouse:** Wait for startup shader compilation to finish, then **left-click inside the game window** (when no controller is active, or anytime when `LARP_CONTROLS=mnk`).
 - **Release mouse:** Press **`F10`** (opens the settings overlay) or **`Alt+Tab`** out of the window.
 
-### Classic PC Keyboard & Mouse Bindings
+### Default PC Keyboard & Mouse Bindings
 
 | Action | Default Key / Mouse Button | Xbox Equivalent |
 |---|---|---|
@@ -42,9 +42,9 @@ Stock `larp` only supported keyboard-as-gamepad buttons with no mouse input. Our
 | **Borderless Window Toggle** | **`Alt + Enter`** | — |
 
 ### Controls profiles
-`F10` → Controls starts with a **Controls profile** row. **Modern PC**, the built-in layout, is the default here (as in Larp-Fall's controls file); **Classic PC** is the table above and uses the game's **Default** controller scheme. Picking a preset replaces the bindings and keeps the mouse options. Editing a binding saves the layout as **Custom**.
+`F10` → Controls starts with a **Controls profile** row. **Classic PC** is the default above and uses the game's **Default** controller scheme. **Modern PC** is the previous built-in layout. Picking a preset replaces the bindings and keeps the mouse options. Editing a binding saves the layout as **Custom**.
 
-Use `profile = classic`, `profile = modern` or `profile = custom` in `controls.ini`. A file without bindings loads as Modern PC. A file with an older or unknown profile name is recognised by its layout: the Classic PC layout loads as Classic PC, anything else as Custom. Existing Classic PC preset files pick up the inventory and puzzle shortcuts automatically. Edited layouts retain their bindings. Some INI names predate the game's Default layout. For example, `sprint` sends Xbox A, `crouch` sends L3, and `reload` sends Xbox B. The table above lists what those buttons do in the game.
+Use `profile = classic`, `profile = modern` or `profile = custom` in `controls.ini`. A file with an older or unknown profile name is recognised by its layout: the Classic PC layout loads as Classic PC, anything else as Custom. Existing Classic PC preset files pick up the inventory and puzzle shortcuts automatically. Edited layouts retain their bindings. Some INI names predate the game's Default layout. For example, `sprint` sends Xbox A, `crouch` sends L3, and `reload` sends Xbox B. The table above lists what those buttons do in the game.
 
 ### Sharing `F10` settings (export / import)
 `F10` → Picture → **Export settings** writes every `F10` setting to `larp-settings-export.ini` beside `settings.ini` and shows it in Explorer; **Import settings** (same tab; `F10` → Display → Menu in the new look) reads such a file chosen in the Windows file dialog and applies it through the menu's own save. The file has `[larp-settings]` (`format`, `version = 1`), `[settings]` (the `settings.ini` options), `[menu]` (the menu's own options and start options) and `[controls]` (profile, mouse options, keyboard driving and, for a Custom profile, every binding). Unknown keys are ignored; invalid values are skipped, and the result line says how many were applied, skipped and ignored and whether some wait for the next start. Never exported or imported: folders and paths (`pipeline_cache_dir`, anything `*_dir` / path / DLL / device-like), and the memory budgets (`stream_budget`, `card_budget`), which depend on the machine. An option fixed by an environment variable or the command line is skipped.

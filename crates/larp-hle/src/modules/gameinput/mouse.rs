@@ -1582,8 +1582,8 @@ impl Profile {
 
     pub(crate) fn label(self) -> &'static str {
         match self {
-            Profile::Modern => "Modern PC (default)",
-            Profile::Classic => "Classic PC",
+            Profile::Modern => "Modern PC",
+            Profile::Classic => "Classic PC (default)",
             Profile::Custom => "Custom",
         }
     }
@@ -1806,16 +1806,17 @@ fn matches_classic_before_drag_update(
 }
 
 /// Read presets by name or exact layout. Keep edited and explicitly custom
-/// files as they are. A file with only non-binding options uses Modern PC,
-/// the built-in layout (the default here, as in Larp-Fall's controls file);
-/// `profile = classic` takes Classic PC.
+/// files as they are. A file with only non-binding options uses Classic PC.
 fn infer_profile(entries: &HashMap<String, String>) -> Profile {
     let no_bindings = || !binding_key_names().iter().any(|key| entries.contains_key(*key));
-    let classic = || matches_preset(entries, Profile::Classic) || matches_previous_classic(entries);
+    let classic = || {
+        no_bindings()
+            || matches_preset(entries, Profile::Classic)
+            || matches_previous_classic(entries)
+    };
     match entries.get("profile").and_then(|v| Profile::parse(v)) {
-        Some(Profile::Classic) if no_bindings() || classic() => Profile::Classic,
-        Some(Profile::Modern) | None if no_bindings() || matches_preset(entries, Profile::Modern) => Profile::Modern,
-        None if classic() => Profile::Classic,
+        Some(Profile::Classic) | None if classic() => Profile::Classic,
+        Some(Profile::Modern) | None if matches_preset(entries, Profile::Modern) => Profile::Modern,
         _ => Profile::Custom,
     }
 }
@@ -1909,8 +1910,8 @@ pub(crate) fn reset_defaults() -> Result<PathBuf, String> {
         s.wheel_invert = false;
         s.vehicle_auto_center = AutoCenterMode::On;
         s.enabled = controls_mode() != ControlsMode::Pad;
-        apply_profile_to(&mut s.raw_text, &mut s.entries, Profile::Modern);
-        s.profile = Profile::Modern;
+        apply_profile_to(&mut s.raw_text, &mut s.entries, Profile::Classic);
+        s.profile = Profile::Classic;
     })
 }
 
@@ -3571,15 +3572,9 @@ mod tests {
     fn profile_of_a_file_without_the_key_keeps_existing_files_working() {
         let mut text = "sensitivity = 2.0\n".to_owned();
         let mut entries = parse_ini_text(&text);
-        // Modern PC (the built-in layout) is the default: nothing is added.
-        assert_eq!(load_profile(&mut text, &mut entries), Profile::Modern);
+        assert_eq!(load_profile(&mut text, &mut entries), Profile::Classic);
         assert_eq!(entries.get("sensitivity").map(String::as_str), Some("2.0"));
         assert_eq!(parse_ini_text(&text), entries);
-        assert!(matches_preset(&entries, Profile::Modern));
-        // `profile = classic` with no bindings yet takes Classic PC.
-        let mut text = "profile = classic\n".to_owned();
-        let mut entries = parse_ini_text(&text);
-        assert_eq!(load_profile(&mut text, &mut entries), Profile::Classic);
         assert!(matches_preset(&entries, Profile::Classic));
         // Bindings from before profiles: Custom, nothing is rewritten.
         assert_eq!(infer_profile(&parse_ini_text("sprint = Ctrl\n")), Profile::Custom);
