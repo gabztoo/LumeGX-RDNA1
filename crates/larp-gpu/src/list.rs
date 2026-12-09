@@ -295,17 +295,24 @@ fn with_state_as_at(
     site: usize,
     f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State),
 ) {
-    if record_times() {
+    let census = crate::census::wanted(site);
+    if record_times() || census {
         let started = std::time::Instant::now();
-        with_state_timed(this, flush, f);
-        recorded(site, started);
+        let pipeline = with_state_timed(this, flush, f);
+        if record_times() {
+            recorded(site, started);
+        }
+        if census {
+            crate::census::note(site, pipeline, started);
+        }
     } else {
         with_state_timed(this, flush, f);
     }
 }
 
-fn with_state_timed(this: This, flush: bool, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
-    let Some(list) = host_list(this) else { return };
+/// Runs `f` on the list's state; the pipeline bound after it (for the census).
+fn with_state_timed(this: This, flush: bool, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) -> usize {
+    let Some(list) = host_list(this) else { return 0 };
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
     // SAFETY: the title passes one of our lists.
@@ -317,6 +324,7 @@ fn with_state_timed(this: This, flush: bool, f: impl FnOnce(&crate::host::HostLi
     f(list, &mut state);
     #[cfg(feature = "diagnostics")]
     crate::copystat::recorded(started);
+    state.pipeline_this()
 }
 
 /// The submission of `lists` has run: each gives its descriptor tables'

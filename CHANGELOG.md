@@ -41,6 +41,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   whichever is on. Left out: upstream's HUD panels, virtual HUD, Alt+Enter display mode, the
   performance preset and the DualSense rows of F10. Larp-Fall's own `controls.ini` (the Modern
   layout) reads as written: its `sprint` presses A, which this title's Default scheme makes jump.
+- **A census of the layer's time by pipeline** (09/12/2026, `LARP_CENSUS=1`): the street on the RX 5700 XT
+  is bound by the processor, the layer's recording some 180 ms a frame summed over the title's threads,
+  dispatches (1,223 a frame) and indirect executions (5,205) the largest parts. Every ten seconds the log
+  names the forty heaviest pipelines and splits an indirect execution's time into its steps.
 - **No white glare from windows indoors** (09/12/2026, RX 5700 XT): on a host without ray queries
   the title's local fog volumes (`PS_FogVolumeProxy`) are left out. The haze inside houses lit up as
   if no wall held the sun back, and facing a window or a door the sun came through the whole room went

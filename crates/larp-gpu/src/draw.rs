@@ -7485,6 +7485,11 @@ impl State {
     /// record count at `count` if the title gives one: the GPU reads them
     /// from the buffer's host copy, where earlier dispatches may have
     /// written them. False if it cannot run on the host.
+    /// The pipeline bound (the title's object, as a number), for the census (`crate::census`).
+    pub(crate) fn pipeline_this(&self) -> usize {
+        self.pipeline
+    }
+
     pub(crate) fn execute_indirect(
         &mut self,
         list: &HostList,
@@ -7518,10 +7523,13 @@ impl State {
             crate::pipeline::note_drop(self.pipeline as This);
             return false;
         };
+        // The census's steps (`LARP_CENSUS`): the time up to here is no step's.
+        let mut laps = crate::census::Laps::start();
         // Gathered mesh executions run before any other execution
         // (`State::flush_mesh`); a mesh one run as records may join them.
         if !(kind == MESH && p.records.is_some()) {
             self.flush_mesh(list);
+            laps.lap(crate::census::STEP_FLUSH);
         }
         // Indirect rectangles (the title's tiled lighting, 256
         // indirect draws a frame, makes their corners from the vertex
@@ -7577,6 +7585,7 @@ impl State {
             return false;
         };
         let offset = args.offset(arguments);
+        laps.lap(crate::census::STEP_FIND);
         // A dispatch by a program that takes the number of its first group,
         // which may have more groups than the host runs in one dimension:
         // in parts if its program's record can pass that
@@ -7650,10 +7659,12 @@ impl State {
             // scratch buffer, or in the host copy itself.
             (bounded, at)
         };
+        laps.lap(crate::census::STEP_BOUND);
         if kind == MESH && p.records.is_some() {
             // A mesh pipeline run as records (`crate::meshrecords`): its own passes.
             let count = counter.as_ref().map(|(s, at)| (&s.buffer, s.offset(*at)));
             let ran = self.mesh_records_indirect(list, (&bounded, at), count, stride, max);
+            laps.lap(crate::census::STEP_RECORDS);
             if ran {
                 DRAWN.fetch_add(1, Ordering::Relaxed);
             } else {
@@ -7671,6 +7682,7 @@ impl State {
             why("prepare failed");
             return false;
         }
+        laps.lap(crate::census::STEP_BIND);
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
             self.op_text(format!("indirect kind {kind} max {max} at {arguments:#x}"), kind == DISPATCH)
@@ -7694,6 +7706,7 @@ impl State {
         );
         #[cfg(feature = "diagnostics")]
         let cells = if kind == DISPATCH { None } else { self.cells_before(list) };
+        laps.skip();
         #[cfg(feature = "diagnostics")]
         let recorded = self.record_before(list, kind == DISPATCH, || {
             format!("indirect kind {kind} max {max} stride {stride} at {arguments:#x}{}", if parts.is_some() { " in parts" } else { "" })
@@ -7720,6 +7733,7 @@ impl State {
                 )
             }
         };
+        laps.lap(crate::census::STEP_CALL);
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);
         #[cfg(feature = "diagnostics")]
