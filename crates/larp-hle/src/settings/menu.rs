@@ -119,6 +119,36 @@ enum ControlRow {
     ResetDefaults,
 }
 
+/// Listens for the key of action `control_idx` of `mouse::CONTROLS` (a row of the classic
+/// panel's Controls page, or of the new look's, `super::look`): the next key or mouse button
+/// pressed is its key, Esc cancels, Delete clears it.
+pub(super) fn start_rebind(s: &mut State, control_idx: usize) {
+    mouse::set_capturing_rebind(true);
+    s.menu.rebind = Some(Rebind { control_idx, wait_release: true });
+    s.menu.note = Some(larp_core::i18n::text("controls.bind.press").to_owned());
+}
+
+/// The action whose key is listened for, if one is.
+pub(super) fn rebinding(s: &State) -> Option<usize> {
+    s.menu.rebind.as_ref().map(|r| r.control_idx)
+}
+
+/// An action's name in the language shown (its English label where the catalog has none).
+pub(super) fn bind_label(control_idx: usize) -> String {
+    let meta = mouse::CONTROLS[control_idx];
+    let key = format!("controls.bind.{}.label", meta.key);
+    let text = larp_core::i18n::text(&key);
+    if text == key { meta.label.to_owned() } else { text.to_owned() }
+}
+
+/// An action's help in the language shown (its English note where the catalog has none).
+pub(super) fn bind_about(control_idx: usize) -> String {
+    let meta = mouse::CONTROLS[control_idx];
+    let key = format!("controls.bind.{}.about", meta.key);
+    let text = larp_core::i18n::text(&key);
+    if text == key { meta.about.to_owned() } else { text.to_owned() }
+}
+
 fn control_rows() -> Vec<ControlRow> {
     let mut rows = vec![
         ControlRow::Profile,
@@ -424,19 +454,17 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
             s.menu.rebind_swallow = Some(Swallow::start(held, pad_buttons, raw_vks, now));
             s.menu.held = held;
             let meta = mouse::CONTROLS[rb.control_idx];
+            let label = bind_label(rb.control_idx);
             if vk == 0x1B {
-                s.menu.note = Some("Rebind cancelled.".to_owned());
+                s.menu.note = Some(larp_core::i18n::text("controls.bind.cancelled").to_owned());
             } else if vk == 0x2E {
                 match mouse::clear_control(meta.key) {
                     Ok(path) => {
-                        s.menu.note = Some(format!(
-                            "Cleared {} (saved to {}).",
-                            meta.label,
-                            path.file_name().unwrap_or_default().to_string_lossy()
-                        ));
+                        let file = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                        s.menu.note = Some(larp_core::i18n::format("controls.bind.cleared", &[&label, &file]));
                     }
                     Err(e) => {
-                        s.menu.note = Some(format!("Cleared {} (save failed: {e}).", meta.label));
+                        s.menu.note = Some(larp_core::i18n::format("controls.bind.unsaved", &[&label, &e]));
                     }
                 }
             } else {
@@ -448,17 +476,11 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
                             name,
                             path.display()
                         );
-                        s.menu.note = Some(format!(
-                            "Bound {} -> {name} (saved to {}).",
-                            meta.label,
-                            path.file_name().unwrap_or_default().to_string_lossy()
-                        ));
+                        let file = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                        s.menu.note = Some(larp_core::i18n::format("controls.bind.bound", &[&label, &name, &file]));
                     }
                     Err(e) => {
-                        s.menu.note = Some(format!(
-                            "Bound {} live, but could not save controls.ini ({e}).",
-                            meta.label
-                        ));
+                        s.menu.note = Some(larp_core::i18n::format("controls.bind.unsaved", &[&label, &e]));
                     }
                 }
             }
@@ -847,16 +869,7 @@ fn act_on_controls(s: &mut State, act: u32) {
                     "Fixed by LARP_CONTROLS=pad in the environment: not changed here.".to_owned(),
                 );
             }
-            ControlRow::Bind(control_idx) => {
-                mouse::set_capturing_rebind(true);
-                s.menu.rebind = Some(Rebind {
-                    control_idx,
-                    wait_release: true,
-                });
-                s.menu.note = Some(
-                    "Press any keyboard key or Mouse3/4/5 (Esc cancels, Del clears).".to_owned(),
-                );
-            }
+            ControlRow::Bind(control_idx) => start_rebind(s, control_idx),
             _ => {
                 s.menu.edit = Some(control_current_edit_idx(cur));
             }

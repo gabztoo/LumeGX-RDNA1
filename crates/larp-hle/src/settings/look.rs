@@ -55,6 +55,12 @@ pub(super) enum Item {
     Restart,
     /// Keyboard driving (takes effect after a restart).
     KeyboardDriving,
+    /// The controls' profile (Classic PC, Modern PC, custom).
+    Profile,
+    /// An action's key (`mouse::CONTROLS`): Enter listens for a new one.
+    Bind(usize),
+    /// Every action's key back to the profile's.
+    ResetBinds,
 }
 
 struct Section {
@@ -86,6 +92,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             ("look.section.mouse", &["darner_mouse", "+sensitivity", "+invert_y", "+wheel_invert"]),
             ("look.section.camera", &["first_person", "+vehicle_auto_center"]),
             ("look.section.vehicle", &["*keyboard_driving"]),
+            ("look.section.keys", &["*profile", "*binds", "*reset_binds"]),
             ("look.section.pad", &["+controls", "+prompts", "+ds_triggers"]),
         ],
     ),
@@ -176,6 +183,16 @@ fn tabs(s: &State) -> Vec<Tab> {
                             if k == "*keyboard_driving" {
                                 return Some(Item::KeyboardDriving);
                             }
+                            if k == "*profile" {
+                                return Some(Item::Profile);
+                            }
+                            if k == "*binds" {
+                                // Stands for every action's row (below).
+                                return Some(Item::Bind(usize::MAX));
+                            }
+                            if k == "*reset_binds" {
+                                return Some(Item::ResetBinds);
+                            }
                             if let Some(key) = k.strip_prefix('+') {
                                 return super::extra::start(key).map(Item::Start);
                             }
@@ -205,6 +222,17 @@ fn tabs(s: &State) -> Vec<Tab> {
     }
     for (name, items) in UNTESTED_TABS.iter().zip(untested) {
         tabs.push(Tab { name, sections: vec![Section { title: "look.section.untested", items }] });
+    }
+    // Every action of the keyboard, each a row.
+    for tab in &mut tabs {
+        for section in &mut tab.sections {
+            if section.items.contains(&Item::Bind(usize::MAX)) {
+                section.items = std::mem::take(&mut section.items)
+                    .into_iter()
+                    .flat_map(|i| if i == Item::Bind(usize::MAX) { (0..mouse::CONTROLS.len()).map(Item::Bind).collect() } else { vec![i] })
+                    .collect();
+            }
+        }
     }
     for t in &mut tabs {
         t.sections.retain(|s| !s.items.is_empty());
@@ -237,6 +265,7 @@ fn values_of(s: &State, item: &Item) -> Option<(usize, usize)> {
         Item::See => Some((menu::SEES.len(), menu::SEES.iter().position(|&v| v == menu::see(s)).unwrap_or(0))),
         Item::Console if !menu::console_fixed() => Some((2, usize::from(menu::series_s(s)))),
         Item::KeyboardDriving => Some((2, usize::from(mouse::keyboard_driving_wanted()))),
+        Item::Profile => Some((mouse::Profile::ALL.len(), mouse::Profile::ALL.iter().position(|&p| p == mouse::profile()).unwrap_or(0))),
         _ => None,
     }
 }
@@ -274,8 +303,34 @@ fn set_to(s: &mut State, item: Item, to: usize) {
             }
         }
         Item::KeyboardDriving => menu::set_keyboard_driving(s, to != 0),
-        Item::Restart => {}
+        Item::Profile => set_profile(s, mouse::Profile::ALL[to.min(mouse::Profile::ALL.len() - 1)]),
+        Item::Restart | Item::Bind(_) | Item::ResetBinds => {}
     }
+}
+
+/// The controls' profile `p`, saved: every action's key is the profile's (Custom keeps them).
+fn set_profile(s: &mut State, p: mouse::Profile) {
+    if p == mouse::profile() {
+        return;
+    }
+    s.menu.note = Some(match mouse::set_profile(p) {
+        Ok(_) => larp_core::i18n::format("controls.profile.set", &[&profile_name(p)]),
+        Err(e) => larp_core::i18n::format("controls.bind.unsaved", &[&profile_name(p), &e]),
+    });
+}
+
+/// A profile's name in the language shown.
+fn profile_name(p: mouse::Profile) -> String {
+    t(&format!("controls.profile.{}", p.as_str())).to_owned()
+}
+
+/// An action's keys as the row shows them.
+fn bind_value(s: &State, i: usize) -> String {
+    if menu::rebinding(s) == Some(i) {
+        return t("controls.bind.waiting").to_owned();
+    }
+    let keys = mouse::format_binding(mouse::CONTROLS[i].key);
+    if keys == "(unbound)" { t("controls.bind.none").to_owned() } else { keys }
 }
 
 /// The new look's share of a press: `act`, the actions pressed or repeating.
@@ -409,6 +464,25 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                     menu::set_keyboard_driving(s, to != 0);
                 }
             }
+            Some(Item::Profile) => {
+                let all = mouse::Profile::ALL;
+                let now = all.iter().position(|&p| p == mouse::profile()).unwrap_or(0);
+                let to = if act & RESET != 0 { 0 } else if back { (now + all.len() - 1) % all.len() } else { (now + 1) % all.len() };
+                set_profile(s, all[to]);
+            }
+            Some(&Item::Bind(i)) => {
+                if act & CONFIRM != 0 {
+                    menu::start_rebind(s, i);
+                }
+            }
+            Some(Item::ResetBinds) => {
+                if act & CONFIRM != 0 {
+                    s.menu.note = Some(match mouse::reset_defaults() {
+                        Ok(_) => t("controls.bind.reset.done").to_owned(),
+                        Err(e) => larp_core::i18n::format("controls.bind.unsaved", &[&t("controls.bind.reset.label"), &e]),
+                    });
+                }
+            }
             Some(&Item::Opt(o)) => match s.opts[o].def.env.filter(|_| s.opts[o].env.is_some()) {
                 Some(var) => s.menu.note = Some(larp_core::i18n::format("menu.note.fixed_by_env", &[&var])),
                 None if act & RESET != 0 => menu::change(s, o, None),
@@ -540,6 +614,36 @@ fn view(s: &State) -> View {
                     dim: false,
                     pending: false,
                 },
+                Item::Profile => {
+                    let names: Vec<String> = mouse::Profile::ALL.iter().map(|&p| profile_name(p)).collect();
+                    Line::Row {
+                        label: t("controls.profile.label").to_owned(),
+                        value: profile_name(mouse::profile()),
+                        values: names,
+                        control: Control::Choice,
+                        dim: false,
+                        pending: false,
+                    }
+                }
+                Item::Bind(i) => {
+                    let value = bind_value(s, i);
+                    Line::Row {
+                        label: menu::bind_label(i),
+                        values: vec![value.clone()],
+                        value,
+                        control: Control::Choice,
+                        dim: false,
+                        pending: menu::rebinding(s) == Some(i),
+                    }
+                }
+                Item::ResetBinds => Line::Row {
+                    label: t("controls.bind.reset.label").to_owned(),
+                    value: t("controls.bind.reset.value").to_owned(),
+                    values: vec![t("controls.bind.reset.value").to_owned()],
+                    control: Control::Choice,
+                    dim: false,
+                    pending: false,
+                },
                 Item::Restart => Line::Row {
                     label: t("look.restart.label").to_owned(),
                     value: t("look.restart.value").to_owned(),
@@ -662,6 +766,24 @@ fn view(s: &State) -> View {
         Some(Item::Restart) => (
             t("look.restart.label").to_owned(),
             t("look.restart.about").to_owned(),
+            Vec::new(),
+            Vec::new(),
+        ),
+        Some(Item::Profile) => (
+            t("controls.profile.label").to_owned(),
+            t("controls.profile.about").to_owned(),
+            mouse::Profile::ALL.iter().map(|&p| (profile_name(p), p == mouse::profile())).collect(),
+            Vec::new(),
+        ),
+        Some(&Item::Bind(i)) => (
+            menu::bind_label(i),
+            menu::bind_about(i),
+            Vec::new(),
+            vec![t("controls.bind.how").to_owned(), format!("\t{}", larp_core::i18n::format("controls.bind.now", &[&bind_value(s, i)]))],
+        ),
+        Some(Item::ResetBinds) => (
+            t("controls.bind.reset.label").to_owned(),
+            t("controls.bind.reset.about").to_owned(),
             Vec::new(),
             Vec::new(),
         ),
