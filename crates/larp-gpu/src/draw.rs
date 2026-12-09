@@ -3365,6 +3365,10 @@ impl State {
             crate::ambient::binding(Some(&stage.shader.hash));
             let t = stage.translated();
             let plan = &stage.plan;
+            // The title's exposure: its upper bound lowered where asked (`crate::exposure`).
+            if stage.shader.hash == crate::exposure::CALCULATE {
+                self.exposure_constants(plan, compute);
+            }
             // Diagnostics, with the fed heap's check: what the stage's roots
             // and tables ask of the fed heap is this program's.
             #[cfg(feature = "diagnostics")]
@@ -3656,6 +3660,18 @@ impl State {
             crate::formatviews::both_ways(&p.name);
         }
         true
+    }
+
+    /// The constants of the title's exposure program (`crate::exposure`),
+    /// found as the constants view at its tables' [`crate::exposure::ENTRY`].
+    fn exposure_constants(&self, plan: &crate::pipeline::host::Plan, compute: bool) {
+        for table_plan in &plan.tables {
+            if let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(table_plan.slot))
+                && let Some(View::Constant(address, size)) = crate::descriptor::view(table + crate::exposure::ENTRY * 32)
+            {
+                crate::exposure::bound(address, size);
+            }
+        }
     }
 
     /// Binds a root UAV: a raw unordered access view of the title buffer's

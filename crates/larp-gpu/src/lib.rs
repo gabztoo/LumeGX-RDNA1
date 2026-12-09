@@ -109,6 +109,7 @@ mod shader_manifest;
 pub mod shader_replace;
 pub mod sharpen;
 mod ambient;
+mod exposure;
 mod memory;
 mod shadow;
 mod safecopy;

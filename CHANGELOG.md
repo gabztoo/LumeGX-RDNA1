@@ -6,6 +6,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Added
+- **A ceiling for the title's auto exposure** (09/12/2026, RX 5700 XT): rooms in daylight blew out
+  white, the exposure opening without the bounce light ray tracing gives them (F10 Exposure -2 put
+  them right and darkened the street). `LARP_EXPOSURE_DROP` lowers the upper bound in
+  `PS_CalculateExposure`'s constants by some EV, so the title's own shader clamps to it;
+  `LARP_EXPOSURE_SWEEP=1` steps 0-3 EV for choosing by eye.
 - **The heap pass can look at its slots on several threads** (09/12/2026, `LARP_HEAP_PASS_THREADS`,
   off by default): the once-a-frame pass over the view heap's buffer views (shaders that pick buffers
   by an index) was 17 ms a frame on one of the title's recording threads (play45: some 800 slots at
