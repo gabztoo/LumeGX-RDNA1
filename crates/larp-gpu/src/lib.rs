@@ -111,6 +111,7 @@ pub mod shader_replace;
 pub mod sharpen;
 mod ambient;
 mod exposure;
+mod postsweep;
 mod memory;
 mod shadow;
 mod safecopy;

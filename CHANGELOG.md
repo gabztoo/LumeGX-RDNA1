@@ -16,7 +16,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   white, the exposure opening without the bounce light ray tracing gives them (F10 Exposure -2 put
   them right and darkened the street). `LARP_EXPOSURE_DROP` lowers the upper bound in
   `PS_CalculateExposure`'s constants by some EV, so the title's own shader clamps to it;
-  `LARP_EXPOSURE_SWEEP=1` steps 0-3 EV for choosing by eye.
+  `LARP_EXPOSURE_SWEEP=1` steps 0-5 EV for choosing by eye.
+- **A sweep over the passes that add light to the finished frame** (09/12/2026, test switch
+  `LARP_POST_SWEEP=1`): a house in daylight stood under a white veil with streaks of light on the
+  RX 5700 XT, with the ambient fill at 0 and with the exposure 5 EV lower alike (play63, play64).
+  Every five seconds one group is left out (fog, the diffusion in-scattering, volumetric light,
+  the wide bloom, the glare), named in the window's title.
 - **The heap pass can look at its slots on several threads** (09/12/2026, `LARP_HEAP_PASS_THREADS`,
   off by default): the once-a-frame pass over the view heap's buffer views (shaders that pick buffers
   by an index) was 17 ms a frame on one of the title's recording threads (play45: some 800 slots at

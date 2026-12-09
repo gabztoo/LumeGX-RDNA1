@@ -682,6 +682,9 @@ fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
         let value = std::env::var("LARP_SKIP_PIPELINES").unwrap_or_default();
         parse_skip_hashes(&value)
     });
+    if let Some(hash) = crate::postsweep::left_out(shaders.iter().map(|s| s.hash.as_str())) {
+        return Some(hash);
+    }
     if hashes.is_empty() {
         return None;
     }
