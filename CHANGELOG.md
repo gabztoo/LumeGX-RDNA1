@@ -6,11 +6,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Added
-- **The heap pass on four threads** (09/12/2026): the once-a-frame pass over the view heap's buffer
-  views (shaders that pick buffers by an index) looks at its slots on up to four threads
-  (`LARP_HEAP_PASS_THREADS`, at least 64 slots a thread), still before the bind that ran it goes on. Measured before it (play44):
-  the pass was 19.5 ms a frame on one of the title's recording threads, nearly all of the root views'
-  time.
+- **The heap pass can look at its slots on several threads** (09/12/2026, `LARP_HEAP_PASS_THREADS`,
+  off by default): the once-a-frame pass over the view heap's buffer views (shaders that pick buffers
+  by an index) was 17 ms a frame on one of the title's recording threads (play45: some 800 slots at
+  11.5 us, 6,000 copies asked at 0.7 us). On four threads the RX 5700 XT's i3 made it slower (play46:
+  26 us a slot, the pass 33 ms), so one thread stays the default. `LARP_RECORD_TIMES` sums the pass
+  and its parts.
 - **Table lists built from the best of the recent ones** (09/12/2026): a root slot keeps the lists
   of its last four fills (`LARP_TABLE_SHELF`), and a new fill's list is built from the one that names
   most of its records, under the same rules as a build from the list of the fill before. Measured

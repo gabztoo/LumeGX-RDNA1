@@ -1887,12 +1887,15 @@ fn look_at_slot(
 }
 
 /// How many threads the heap pass looks at its slots on, its own among them
-/// (`LARP_HEAP_PASS_THREADS`, 4 unless set; 1: on its own, as before).
+/// (`LARP_HEAP_PASS_THREADS`, 1 unless set: on its own). On the RX 5700 XT's
+/// four-core i3 four threads made the looks slower (play46: 26 us a slot against
+/// 11.5 on one, the pass 33 ms a frame against 17): the cores are busy with the
+/// title's own threads, and the looks share locks.
 #[cfg(not(feature = "diagnostics"))]
 fn heap_pass_threads() -> usize {
     static THREADS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *THREADS.get_or_init(|| {
-        std::env::var("LARP_HEAP_PASS_THREADS").ok().and_then(|v| v.trim().parse::<usize>().ok()).map_or(4, |n| n.clamp(1, 16))
+        std::env::var("LARP_HEAP_PASS_THREADS").ok().and_then(|v| v.trim().parse::<usize>().ok()).map_or(1, |n| n.clamp(1, 16))
     })
 }
 
