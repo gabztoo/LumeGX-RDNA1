@@ -94,10 +94,11 @@ const DEFAULT_MISS_SCALE: f32 = 0.25;
 const MISS_SWEEP: [f32; 4] = [0.0, 0.25, 0.5, 1.0];
 
 /// The fill's share of the surfaces' mean light where nothing asks for
-/// another: play50 found 0.3 right in a green kitchen before the fill was
-/// divided by 1 - the mean colour (some 0.45 there), so some 0.15 now
+/// another: 0.15 was right in a kitchen and a bathroom with the opaque
+/// screen-space reflections on (play51); with them left out (they held the
+/// title's exposure down) the user picked 0.1 (play63)
 /// (`LARP_AMBIENT_FILL_SWEEP` to pick one by eye).
-const DEFAULT_FILL: f32 = 0.15;
+const DEFAULT_FILL: f32 = 0.1;
 /// The occlusion's power where `LARP_AMBIENT_AO` asks for no other.
 const DEFAULT_AO_POWER: f32 = 2.0;
 /// The fills a sweep steps through, one every [`SWEEP_SECONDS`].

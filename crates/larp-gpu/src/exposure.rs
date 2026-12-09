@@ -42,7 +42,7 @@ const BLEND: u64 = 896;
 const LEAST: u32 = 1072;
 
 /// The drops a sweep steps through, in EV.
-const SWEEP: [f32; 4] = [0.0, 1.0, 2.0, 3.0];
+const SWEEP: [f32; 6] = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0];
 const SWEEP_SECONDS: u64 = 4;
 /// How often the bounds are said.
 const SAY_SECONDS: u64 = 5;
