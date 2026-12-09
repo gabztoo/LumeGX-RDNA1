@@ -17,6 +17,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   them right and darkened the street). `LARP_EXPOSURE_DROP` lowers the upper bound in
   `PS_CalculateExposure`'s constants by some EV, so the title's own shader clamps to it;
   `LARP_EXPOSURE_SWEEP=1` steps 0-5 EV for choosing by eye.
+- **LumeGX launcher** (09/12/2026, `apps/larp-launcher`, `crates/larp-net`): Clancy's native
+  launcher (ka1qux/clancy-larp v1.6.2, `clancy-launcher` and `clancy-net`) ported: a window for the
+  game folder, the options, the downloads (Agility SDK, FSR, DLSS, Intel XeSS frame generation from
+  Intel's XeSS SDK v3.0.2 release, checked by SHA-256 and signature) and PLAY. The XeSS picker (2x to
+  4x) sets `LARP_XESS_FG` and `LARP_XESS_PATH` (`crates/larp-gpu/src/xefg.rs`, already here). Beside
+  `larp.exe` in `targetelease` it uses the layer's own folder (`%LOCALAPPDATA%\larp`: settings,
+  pipelines and logs kept) and starts the game as `play-rx5700xt.cmd` does (Series S, stream budget
+  2500, `LARP_PIPELINE_HOLD=drawn`, two background workers, the replacement shaders, FSR from
+  `binsr`). Its defaults are the RX 5700 XT's (FSR balanced, 40 FPS, sharpening 1, key prompts, a
+  framed window), and its recommendation keeps a card without mesh shaders (RX 5000, Vega,
+  Polaris, GTX) at FSR balanced and 40 FPS at most. Left out: Clancy's intro skip, screen-size,
+  HDR and metrics rows (no such switches in this layer); updates are only offered to a packaged
+  folder.
 - **Upstream's mouse and keyboard controls, as Larp-Fall's `controls.ini` has them** (09/12/2026):
   the built-in mouse and keyboard (`gameinput::mouse`, `vehicle`, `mapmouse`) brought up to
   gamingwithhomie/larp main: Modern PC / Classic PC / Custom profiles (Modern PC the default, as in

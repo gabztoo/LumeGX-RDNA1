@@ -1,0 +1,338 @@
+//! The PC as the launcher reads it: the graphics card the layer runs on and its memory, an NVIDIA
+//! card anywhere in it, the screen and its refresh rate, the RAM and the page files; the
+//! suggestion of options for it, and the warning when Windows cannot give a run enough memory.
+
+use crate::paths::{Layer, wide};
+use crate::texts::{Lang, fmt, text};
+
+/// The sizes `larp.exe` takes (`larp-game`'s resolution option): 16:9, then wide and 16:10.
+pub const RES_SIZES: [&str; 12] =
+    ["3840x2160", "2560x1440", "1920x1080", "1664x936", "1600x900", "1280x720", "5120x2160", "3840x1600", "3440x1440", "2560x1080", "5120x1440", "3840x1080"];
+
+#[derive(Clone, Debug)]
+pub struct Hardware {
+    pub gpu: String,
+    pub vram_gb: f64,
+    pub screen_w: u32,
+    pub screen_h: u32,
+    pub hz: u32,
+    pub ram_gb: f64,
+}
+
+/// A registry value's text, or `None`.
+fn reg_text(key: &str, name: &str) -> Option<String> {
+    use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_MULTI_SZ, RRF_RT_REG_SZ, RegGetValueW};
+    let (k, n) = (wide(key), wide(name));
+    let mut buf = vec![0u16; 8192];
+    let mut size = (buf.len() * 2) as u32;
+    // SAFETY: terminated names; a buffer of `size` bytes.
+    let ok = unsafe {
+        RegGetValueW(HKEY_LOCAL_MACHINE, k.as_ptr(), n.as_ptr(), RRF_RT_REG_SZ | RRF_RT_REG_MULTI_SZ, std::ptr::null_mut(), buf.as_mut_ptr().cast(), &mut size)
+    } == 0;
+    ok.then(|| String::from_utf16_lossy(&buf[..(size as usize / 2).saturating_sub(1)]))
+}
+
+fn reg_u64(key: &str, name: &str) -> Option<u64> {
+    use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_ANY, RegGetValueW};
+    let (k, n) = (wide(key), wide(name));
+    let mut buf = [0u8; 8];
+    let mut size = 8u32;
+    // SAFETY: terminated names; eight bytes.
+    let ok = unsafe { RegGetValueW(HKEY_LOCAL_MACHINE, k.as_ptr(), n.as_ptr(), RRF_RT_ANY, std::ptr::null_mut(), buf.as_mut_ptr().cast(), &mut size) } == 0;
+    ok.then(|| match size {
+        4 => u64::from(u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]])),
+        8 => u64::from_le_bytes(buf),
+        _ => 0,
+    })
+}
+
+const DISPLAY_CLASS: &str = r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}";
+
+/// The display adapters the registry lists: (name, provider, memory bytes).
+fn adapters() -> Vec<(String, String, u64)> {
+    (0..32)
+        .filter_map(|i| {
+            let key = format!(r"{DISPLAY_CLASS}\{i:04}");
+            let name = reg_text(&key, "DriverDesc")?;
+            let provider = reg_text(&key, "ProviderName").unwrap_or_default();
+            let mem = reg_u64(&key, "HardwareInformation.qwMemorySize").or_else(|| reg_u64(&key, "HardwareInformation.MemorySize")).unwrap_or(0);
+            Some((name, provider, mem))
+        })
+        .collect()
+}
+
+/// An NVIDIA card in this PC (`LARP_LAUNCHER_NVIDIA=1` says yes, for testing).
+pub fn has_nvidia() -> bool {
+    std::env::var("LARP_LAUNCHER_NVIDIA").is_ok_and(|v| v.trim() == "1")
+        || adapters().iter().any(|(n, p, _)| n.to_ascii_uppercase().contains("NVIDIA") || p.to_ascii_uppercase().contains("NVIDIA"))
+}
+
+/// The RAM in bytes, and the commit limit (RAM and page files) in bytes.
+pub fn memory() -> (u64, u64) {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut m = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+    // SAFETY: a sized structure.
+    if unsafe { GlobalMemoryStatusEx(&mut m) } == 0 {
+        return (0, 0);
+    }
+    (m.ullTotalPhys, m.ullTotalPageFile)
+}
+
+/// The primary screen's size in pixels and its refresh rate.
+fn screen() -> (u32, u32, u32) {
+    use windows_sys::Win32::Graphics::Gdi::{DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW};
+    let mut mode = DEVMODEW { dmSize: size_of::<DEVMODEW>() as u16, ..Default::default() };
+    // SAFETY: the primary display's current mode, a sized structure.
+    if unsafe { EnumDisplaySettingsW(std::ptr::null(), ENUM_CURRENT_SETTINGS, &mut mode) } == 0 {
+        return (1920, 1080, 60);
+    }
+    (mode.dmPelsWidth.max(1), mode.dmPelsHeight.max(1), if mode.dmDisplayFrequency > 1 { mode.dmDisplayFrequency } else { 60 })
+}
+
+/// What `larp.exe adapter` says: the card the layer runs on (`name\tMiB\t0xVVVV`).
+fn layer_adapter(layer: &Layer) -> Option<(String, f64)> {
+    use std::os::windows::process::CommandExt;
+    let out = std::process::Command::new(&layer.exe).arg("adapter").creation_flags(0x0800_0000).output().ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let line = text.lines().rev().find(|l| l.contains('\t'))?;
+    let mut parts = line.split('\t');
+    let name = parts.next()?.trim().to_owned();
+    let mib = parts.next()?.trim().parse::<f64>().ok()?;
+    Some((name, mib / 1024.0))
+}
+
+pub fn hardware(layer: Option<&Layer>) -> Hardware {
+    let (mut gpu, mut vram_gb) = layer.and_then(layer_adapter).unwrap_or_else(|| ("?".to_owned(), 0.0));
+    if vram_gb <= 0.0
+        && let Some((name, _, mem)) = adapters().into_iter().max_by_key(|a| a.2)
+        && mem > 0
+    {
+        gpu = name;
+        vram_gb = mem as f64 / f64::from(1u32 << 30);
+    }
+    let (w, h, hz) = screen();
+    let (ram, _) = memory();
+    Hardware { gpu, vram_gb, screen_w: w, screen_h: h, hz, ram_gb: ram as f64 / f64::from(1u32 << 30) }
+}
+
+/// The suggestion for `hw`: (resolution, upscaler, frame rate, texture detail).
+pub fn recommendation(hw: &Hardware) -> [(&'static str, String); 4] {
+    let screen = format!("{}x{}", hw.screen_w, hw.screen_h);
+    let sizes: Vec<(&str, u32, u32)> = RES_SIZES
+        .iter()
+        .map(|s| {
+            let (w, h) = s.split_once('x').unwrap_or(("0", "0"));
+            (*s, w.parse().unwrap_or(0), h.parse().unwrap_or(0))
+        })
+        .collect();
+    let res = if RES_SIZES.contains(&screen.as_str()) {
+        screen
+    } else {
+        let aspect = f64::from(hw.screen_w) / f64::from(hw.screen_h.max(1));
+        let fit: Vec<_> = sizes.iter().filter(|s| s.1 <= hw.screen_w && s.2 <= hw.screen_h).collect();
+        let largest = |want: f64| {
+            fit.iter()
+                .filter(|s| (f64::from(s.1) / f64::from(s.2) - want).abs() < 0.05)
+                .max_by_key(|s| u64::from(s.1) * u64::from(s.2))
+                .map(|s| s.0.to_owned())
+        };
+        largest(aspect).or_else(|| largest(16.0 / 9.0)).unwrap_or_else(|| "1280x720".to_owned())
+    };
+    let h: u32 = res.split_once('x').and_then(|(_, h)| h.parse().ok()).unwrap_or(1080);
+    let v = hw.vram_gb;
+    let mut upscaler = if v >= 15.0 {
+        if h <= 1440 { "fsr native" } else { "fsr quality" }
+    } else if v >= 11.0 {
+        if h <= 1080 {
+            "fsr native"
+        } else if h <= 1440 {
+            "fsr quality"
+        } else {
+            "fsr balanced"
+        }
+    } else if v >= 7.0 {
+        if h <= 1080 {
+            "fsr quality"
+        } else if h <= 1440 {
+            "fsr balanced"
+        } else {
+            "fsr performance"
+        }
+    } else {
+        "fsr performance"
+    }
+    .to_owned();
+    let g = hw.gpu.to_ascii_uppercase();
+    if g.contains("NVIDIA") && g.contains("RTX") {
+        upscaler = upscaler.replacen("fsr ", "dlss ", 1);
+    }
+    let mut rate = if hw.hz >= 59 {
+        "60"
+    } else if hw.hz >= 40 {
+        "40"
+    } else {
+        "30"
+    };
+    // A card without mesh shaders (RX 5000, Vega, Polaris, GTX): the layer runs the mesh
+    // programs as compute passes (mesh records), and an RX 5700 XT plays at 15 to 20 frames a
+    // second in the street. At most FSR balanced and 40 frames a second (the RX 5700 XT's own).
+    if no_mesh_shaders(&g) {
+        if matches!(upscaler.as_str(), "fsr native" | "fsr quality") {
+            upscaler = "fsr balanced".to_owned();
+        }
+        if rate == "60" {
+            rate = "40";
+        }
+    }
+    let texture = if v > 0.0 && v < 9.0 { "1 level down" } else { "full" };
+    [("resolution", res), ("upscaler", upscaler), ("frame_rate", rate.to_owned()), ("texture_detail", texture.to_owned())]
+}
+
+/// A card the layer draws without mesh shaders, by its name: AMD's RX 5000 (RDNA 1), Vega and
+/// the RX 400 / 500 (Polaris), NVIDIA's GTX (Pascal, Turing without RTX).
+pub fn no_mesh_shaders(gpu_upper: &str) -> bool {
+    let g = gpu_upper;
+    if g.contains("NVIDIA") {
+        return g.contains("GTX");
+    }
+    if !(g.contains("RADEON") || g.contains("AMD")) {
+        return false;
+    }
+    if g.contains("VEGA") {
+        return true;
+    }
+    // "RX 5700 XT", "RX 5600", "RX 580", "RX 470": the model number after "RX".
+    let Some(at) = g.find("RX ") else { return false };
+    let digits: String = g[at + 3..].chars().take_while(char::is_ascii_digit).collect();
+    match digits.len() {
+        4 => digits.starts_with('5'),
+        3 => digits.starts_with('4') || digits.starts_with('5'),
+        _ => false,
+    }
+}
+
+/// A number as .NET's `N0` gives it in `lang`: rounded, thousands by `,` (English) or `.`.
+pub fn n0(value: f64, lang: Lang) -> String {
+    let sep = if lang == Lang::Pt { '.' } else { ',' };
+    crate::paths::thousands(value.max(0.0).round() as u64, sep)
+}
+
+fn free_and_total(drive: &str) -> Option<(f64, f64)> {
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    let root = wide(&format!("{drive}\\"));
+    let (mut free, mut total) = (0u64, 0u64);
+    // SAFETY: a terminated root path; two outputs.
+    let ok = unsafe { GetDiskFreeSpaceExW(root.as_ptr(), &mut free, &mut total, std::ptr::null_mut()) } != 0;
+    ok.then(|| (free as f64 / f64::from(1u32 << 30), total as f64 / f64::from(1u32 << 30)))
+}
+
+/// The warning when Windows can commit less than a run needs (RAM and page files, 40 GB), or
+/// `None`. A file of a fixed size counts at its maximum; one Windows manages grows only as far
+/// as the drive's free space and Windows' own cap for it (three times the RAM, at least 4 GB, at
+/// most an eighth of the drive). Mixed or unreadable: not judged.
+pub fn memory_warning(lang: Lang) -> Option<String> {
+    const NEED_GB: f64 = 40.0;
+    let (ram, limit) = memory();
+    if ram == 0 {
+        return None;
+    }
+    let ram_gb = ram as f64 / f64::from(1u32 << 30);
+    let files = reg_text(r"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management", "PagingFiles")?;
+    let mut fixed_gb = 0.0;
+    let mut managed: Vec<String> = Vec::new();
+    for entry in files.split('\0') {
+        let p: Vec<&str> = entry.split_whitespace().collect();
+        let Some(first) = p.first() else { continue };
+        let (min, max) = (p.get(1).and_then(|v| v.parse::<i64>().ok()), p.get(2).and_then(|v| v.parse::<i64>().ok()));
+        let is_managed = first.starts_with('?') || p.len() < 3 || (min == Some(0) && max == Some(0));
+        if is_managed {
+            let drive = if first.starts_with('?') {
+                std::env::var("SystemDrive").unwrap_or_else(|_| "C:".to_owned())
+            } else {
+                first.chars().take(2).collect()
+            }
+            .to_ascii_uppercase();
+            if !managed.contains(&drive) {
+                managed.push(drive);
+            }
+        } else {
+            fixed_gb += max.unwrap_or(0) as f64 / 1024.0;
+        }
+    }
+    let t = |k| text(lang, k);
+    if !managed.is_empty() {
+        if fixed_gb > 0.0 {
+            return None;
+        }
+        let now_gb = (limit.saturating_sub(ram)) as f64 / f64::from(1u32 << 30);
+        let (mut free, mut cap) = (0.0, 0.0);
+        for d in &managed {
+            let (f, total) = free_and_total(d)?;
+            free += f;
+            cap += (3.0 * ram_gb).max(4.0).min(total / 8.0);
+        }
+        let reach = ram_gb + (now_gb + free).min(cap);
+        if reach >= NEED_GB {
+            return None;
+        }
+        let by_disk = now_gb + free < cap && ram_gb + cap >= NEED_GB;
+        let fix = if by_disk {
+            fmt(t("m_memory_disk"), &[&n0((NEED_GB - reach).ceil(), lang), &managed.join(", ")])
+        } else {
+            fmt(t("m_memory_fixed"), &[&n0((NEED_GB - ram_gb).ceil() * 1024.0, lang)])
+        };
+        let now = fmt(t("m_memory_now"), &[&n0((now_gb + free).min(cap), lang)]);
+        return Some(fmt(t("m_memory"), &[&n0(reach, lang), &n0(ram_gb, lang), &now, &fix]));
+    }
+    let reach = ram_gb + fixed_gb;
+    if reach >= NEED_GB {
+        return None;
+    }
+    let now = fmt(t("m_memory_now"), &[&n0(fixed_gb, lang)]);
+    let fix = fmt(t("m_memory_fixed"), &[&n0((NEED_GB - ram_gb).ceil() * 1024.0, lang)]);
+    Some(fmt(t("m_memory"), &[&n0(reach, lang), &n0(ram_gb, lang), &now, &fix]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hw(gpu: &str, vram: f64, w: u32, h: u32, hz: u32) -> Hardware {
+        Hardware { gpu: gpu.into(), vram_gb: vram, screen_w: w, screen_h: h, hz, ram_gb: 32.0 }
+    }
+
+    #[test]
+    fn the_suggestion_follows_the_card_and_the_screen() {
+        let r = recommendation(&hw("AMD Radeon RX 7800 XT", 16.0, 2560, 1440, 165));
+        assert_eq!(r.iter().map(|x| x.1.as_str()).collect::<Vec<_>>(), ["2560x1440", "fsr native", "60", "full"]);
+        let r = recommendation(&hw("NVIDIA GeForce RTX 4060", 8.0, 1920, 1080, 60));
+        assert_eq!(r.iter().map(|x| x.1.as_str()).collect::<Vec<_>>(), ["1920x1080", "dlss quality", "60", "1 level down"]);
+        // 1366x768 is in no list: the largest 16:9 that fits.
+        let r = recommendation(&hw("Intel Arc", 6.0, 1366, 768, 50));
+        assert_eq!(r.iter().map(|x| x.1.as_str()).collect::<Vec<_>>(), ["1280x720", "fsr performance", "40", "1 level down"]);
+        // 2560x1600 (16:10): no 16:10 size fits, the largest 16:9 does.
+        let r = recommendation(&hw("AMD", 12.0, 2560, 1600, 60));
+        assert_eq!(r[0].1, "2560x1440");
+        assert_eq!(r[1].1, "fsr quality");
+    }
+
+    #[test]
+    fn numbers_as_n0() {
+        assert_eq!(n0(31.6, Lang::En), "32");
+        assert_eq!(n0(12288.0, Lang::En), "12,288");
+        assert_eq!(n0(12288.0, Lang::Pt), "12.288");
+    }
+
+    #[test]
+    fn cards_without_mesh_shaders_are_known_by_name() {
+        use super::no_mesh_shaders as n;
+        assert!(n("AMD RADEON RX 5700 XT"));
+        assert!(n("AMD RADEON RX 580 2048SP"));
+        assert!(n("RADEON RX VEGA 56"));
+        assert!(n("NVIDIA GEFORCE GTX 1660 SUPER"));
+        assert!(!n("AMD RADEON RX 6700 XT"));
+        assert!(!n("AMD RADEON RX 7800 XT"));
+        assert!(!n("NVIDIA GEFORCE RTX 3060"));
+        assert!(!n("INTEL(R) ARC(TM) A770 GRAPHICS"));
+    }
+}

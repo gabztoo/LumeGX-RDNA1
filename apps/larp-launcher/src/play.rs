@@ -1,0 +1,418 @@
+//! PLAY: the choices as the game's own files take them (`settings.ini`, `menu_style.ini` in the
+//! title's data folder), the environment `larp.exe` is started with, and the start.
+
+use std::path::Path;
+
+use crate::paths::{GAME_EXE, Layer};
+use crate::settings::Settings;
+
+pub fn has_fsr(layer: Option<&Layer>) -> bool {
+    layer.is_some_and(|l| l.bin.join("fsr").join("amd_fidelityfx_loader_dx12.dll").is_file())
+}
+
+pub fn has_dlss(layer: Option<&Layer>) -> bool {
+    layer.is_some_and(|l| l.bin.join("dlss").join("nvngx_dlss.dll").is_file())
+}
+
+pub fn has_xess(layer: Option<&Layer>) -> bool {
+    layer.is_some_and(|l| l.bin.join("xess").join("libxess_fg.dll").is_file() && l.bin.join("xess").join("libxell.dll").is_file())
+}
+
+/// Intel's frame generation's multiplier for a choice of the picker (`xess 2x` to `4x`).
+fn xess_factor(choice: &str) -> Option<&'static str> {
+    match choice {
+        "xess 2x" => Some("2"),
+        "xess 3x" => Some("3"),
+        "xess 4x" => Some("4"),
+        _ => None,
+    }
+}
+
+pub fn has_agility(layer: Option<&Layer>) -> bool {
+    layer.is_some_and(|l| l.bin.join("D3D12").join("D3D12Core.dll").is_file())
+}
+
+/// An ordered list of `key = value` choices.
+pub type Values = Vec<(&'static str, String)>;
+
+fn mode_of(upscaler: &str, prefix: &str) -> Option<&'static str> {
+    let mode = upscaler.strip_prefix(prefix)?;
+    ["native", "quality", "balanced", "performance"].into_iter().find(|m| *m == mode)
+}
+
+fn frame_generation(file: &mut Values, choice: &str) {
+    let (generator, factor) = match choice {
+        "dlss 2x" => ("dlss", "2x"),
+        "fsr 2x" => ("fsr", "2x"),
+        "mvfg 2x" => ("mvfg", "2x"),
+        "mvfg 3x" => ("mvfg", "3x"),
+        "mvfg 4x" => ("mvfg", "4x"),
+        _ => {
+            file.push(("frame_generation", "off".into()));
+            return;
+        }
+    };
+    file.push(("frame_generator", generator.into()));
+    file.push(("frame_generation", factor.into()));
+}
+
+/// The menu's exposure steps; the slider's value goes to the nearest (the first of two as near).
+fn exposure(value: &str) -> String {
+    const STEPS: [f64; 13] = [-2.0, -1.5, -1.0, -0.75, -0.5, -0.25, 0.0, 0.25, 0.5, 0.75, 1.0, 1.5, 2.0];
+    let v: f64 = value.trim().parse().unwrap_or(0.0);
+    let mut near = STEPS[0];
+    for s in STEPS {
+        if (s - v).abs() < (near - v).abs() {
+            near = s;
+        }
+    }
+    if near == 0.0 {
+        return "default".into();
+    }
+    // `+0.0#;-0.0#`: one decimal at least, two at most, the sign always.
+    let two = format!("{:.2}", near.abs());
+    let shown = if two.ends_with('0') { format!("{:.1}", near.abs()) } else { two };
+    format!("{}{shown}", if near < 0.0 { '-' } else { '+' })
+}
+
+/// What `settings.ini` (`file`) and `menu_style.ini` (`menu`) of the title's data take.
+pub fn menu_choices(s: &Settings, layer: Option<&Layer>) -> (Values, Values) {
+    let mut file: Values = Vec::new();
+    let mut menu: Values = Vec::new();
+    file.push(("language", if s.get("language") == "auto" { "default".into() } else { s.get("language").into() }));
+    file.push(("resolution", s.get("resolution").into()));
+    file.push(("frame_rate", s.get("frame_rate").into()));
+    // A DLSS choice with no DLSS here (the DLL not fetched, or another card now): the same mode by FSR.
+    let mut up = s.get("upscaler").to_owned();
+    if let Some(mode) = mode_of(&up, "dlss ")
+        && !has_dlss(layer)
+    {
+        up = format!("fsr {mode}");
+    }
+    if let Some(mode) = mode_of(&up, "dlss ") {
+        file.push(("upscaler", "dlss".into()));
+        file.push(("upscaler_mode", mode.into()));
+        file.push(("upscaler_sharpening", s.get("sharpening").into()));
+        frame_generation(&mut file, s.get("frame_generation"));
+    } else if let Some(mode) = mode_of(&up, "fsr ")
+        && has_fsr(layer)
+    {
+        file.push(("upscaler", "fsr".into()));
+        file.push(("upscaler_mode", mode.into()));
+        file.push(("upscaler_sharpening", s.get("sharpening").into()));
+        frame_generation(&mut file, s.get("frame_generation"));
+    } else {
+        file.push(("upscaler", "off".into()));
+        file.push(("frame_generation", "off".into()));
+    }
+    file.push(("exposure", exposure(s.get("exposure"))));
+    file.push(("texture_detail", s.get("texture_detail").into()));
+    file.push(("first_person", s.get("first_person").into()));
+    // The F10 menu keeps its own switch in the same file and applies it over LARP_MNK: the
+    // launcher's choice goes there too.
+    file.push(("darner_mouse", s.get("darner_mouse").into()));
+    file.push(("borderless", if s.get("window_mode") == "windowed" { "off" } else { "on" }.into()));
+    menu.push(("prompts", s.get("prompts").into()));
+    menu.push(("controls", s.get("input").into()));
+    menu.push(("ds_triggers", if s.on("ds_triggers") { "1" } else { "0" }.into()));
+    menu.push(("perf_overlay", if s.on("perf_panel") { "1" } else { "0" }.into()));
+    (file, menu)
+}
+
+/// `values` set in the ini file at `path`, every other line kept: the last line of a key
+/// replaced (case ignored), a key with none appended. UTF-8 with no byte-order mark.
+pub fn set_ini_values(path: &Path, values: &Values) -> std::io::Result<()> {
+    let mut lines: Vec<String> = std::fs::read_to_string(path).map(|t| t.lines().map(str::to_owned).collect()).unwrap_or_default();
+    for (k, v) in values {
+        let line = format!("{k} = {v}");
+        let at = lines.iter().rposition(|l| {
+            let t = l.trim_start();
+            t.len() >= k.len() && t[..k.len()].eq_ignore_ascii_case(k) && t[k.len()..].trim_start().starts_with('=')
+        });
+        match at {
+            Some(i) => lines[i] = line,
+            None => lines.push(line),
+        }
+    }
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let mut text = lines.join("\r\n");
+    text.push_str("\r\n");
+    std::fs::write(path, text)
+}
+
+/// The environment `larp.exe` starts with, in order (a later name replaces an earlier one, the
+/// case of names ignored).
+pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str) -> Vec<(String, String)> {
+    let mut e: Vec<(String, String)> = Vec::new();
+    let set = |e: &mut Vec<(String, String)>, k: &str, v: String| {
+        e.retain(|(n, _)| !n.eq_ignore_ascii_case(k));
+        e.push((k.to_owned(), v));
+    };
+    let bin = &layer.bin;
+    set(&mut e, "LARP_GAME_DIR", s.get("game_dir").trim().to_owned());
+    set(&mut e, "LARP_DATA_DIR", layer.home.join("data").display().to_string());
+    set(&mut e, "LARP_CACHE_DIR", layer.home.join("cache").display().to_string());
+    if let Some(r) = &layer.replace {
+        set(&mut e, "LARP_SHADER_REPLACE", r.display().to_string());
+    }
+    // The window: borderless over its monitor (`LARP_DISPLAY_MODE`), or a window with its frame.
+    if matches!(s.get("window_mode"), "borderless" | "fullscreen") {
+        set(&mut e, "LARP_DISPLAY_MODE", "borderless".into());
+    }
+    if has_dlss(Some(layer)) {
+        set(&mut e, "LARP_DLSS_PATH", bin.join("dlss").display().to_string());
+    }
+    // Intel's frame generation is a swap chain of its own, asked for by variable; the game's
+    // own frame generation stays off with it (`frame_generation`'s `_` arm).
+    if let Some(factor) = xess_factor(s.get("frame_generation"))
+        && has_xess(Some(layer))
+    {
+        set(&mut e, "LARP_XESS_FG", factor.into());
+        set(&mut e, "LARP_XESS_PATH", bin.join("xess").display().to_string());
+    }
+    if has_fsr(Some(layer)) {
+        set(&mut e, "LARP_FSR_PATH", bin.join("fsr").display().to_string());
+        if s.get("fsr_version") == "3.1" {
+            set(&mut e, "LARP_FSR_VERSION", "3".into());
+        }
+    }
+    if !files_written {
+        // No title id to find the game's files by: the choices as variables.
+        let (file, menu) = menu_choices(s, Some(layer));
+        let names = [
+            ("language", "LARP_LANGUAGE"),
+            ("resolution", "LARP_RESOLUTION"),
+            ("upscaler", "LARP_UPSCALER"),
+            ("frame_rate", "LARP_FRAME_RATE"),
+            ("output", "LARP_HDR"),
+            ("upscaler_sharpening", "LARP_SHARPENING"),
+            ("exposure", "LARP_EXPOSURE"),
+            ("frame_generation", "LARP_FRAME_GENERATION"),
+            ("frame_generator", "LARP_FRAME_GENERATOR"),
+            ("texture_detail", "LARP_TEXTURE_DETAIL"),
+            ("first_person", "LARP_FIRST_PERSON"),
+            ("display_mode", "LARP_DISPLAY_MODE"),
+            ("prompts", "LARP_PROMPTS"),
+            ("controls", "LARP_CONTROLS"),
+            ("ds_triggers", "LARP_DS_TRIGGERS"),
+            ("perf_overlay", "LARP_PERF_OVERLAY"),
+        ];
+        for (k, v) in file.iter().chain(menu.iter()) {
+            if *k == "upscaler_mode" {
+                let scale = match v.as_str() {
+                    "native" => "1",
+                    "quality" => "0.667",
+                    "balanced" => "0.58",
+                    "performance" => "0.5",
+                    _ => continue,
+                };
+                set(&mut e, "LARP_UPSCALER_SCALE", scale.into());
+                continue;
+            }
+            if v != "default"
+                && let Some((_, name)) = names.iter().find(|(n, _)| n == k)
+            {
+                set(&mut e, name, v.clone());
+            }
+        }
+    }
+    set(&mut e, "LARP_MNK", if s.on("darner_mouse") { "1" } else { "0" }.into());
+    if s.get("mouse_sens") != "1.0" {
+        set(&mut e, "LARP_MOUSE_SENS", s.get("mouse_sens").into());
+    }
+    if s.on("invert_y") {
+        set(&mut e, "LARP_MOUSE_INVERT_Y", "1".into());
+    }
+    match s.get("audio_lock") {
+        "on" => set(&mut e, "LARP_AUDIO_LOCK", "1".into()),
+        "off" => set(&mut e, "LARP_AUDIO_LOCK", "0".into()),
+        _ => {}
+    }
+    let _ = stamp;
+    // The pipelines (`play-rx5700xt.cmd`): the menu waits for the ones earlier runs drew, and two
+    // workers make the rest beside the game (more take the cores a 4-core CPU's game needs); or
+    // the menu waits for every one of them.
+    set(&mut e, "LARP_PIPELINE_HOLD", if s.on("pipelines_all") { "all" } else { "drawn" }.into());
+    set(&mut e, "LARP_PIPELINE_BACKGROUND_THREADS", "2".into());
+    if s.get("pipeline_wait") != "off" {
+        set(&mut e, "LARP_PIPELINE_WAIT_MS", s.get("pipeline_wait").into());
+    }
+    for piece in s.get("extra").split(';') {
+        let Some((name, value)) = piece.split_once('=') else { continue };
+        let name = name.trim();
+        let ok = name.len() > 5
+            && name[..5].eq_ignore_ascii_case("LARP_")
+            && name[5..].bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+        if ok {
+            set(&mut e, &name.to_ascii_uppercase(), value.trim().to_owned());
+        }
+    }
+    e
+}
+
+/// The game's command line after `larp.exe`.
+pub fn arguments(s: &Settings) -> Vec<String> {
+    let mut a = vec![
+        "run".to_owned(),
+        Path::new(s.get("game_dir").trim()).join(GAME_EXE).display().to_string(),
+        "--execute".to_owned(),
+        "--console".to_owned(),
+        s.get("console").to_owned(),
+    ];
+    if matches!(s.get("stream_budget"), "3000" | "2500" | "2000") {
+        a.push("--stream-budget".to_owned());
+        a.push(s.get("stream_budget").to_owned());
+    }
+    a
+}
+
+/// Writes the game's files (where the title id is known) and starts `larp.exe` with the
+/// environment, its output into `logs\play.log` and `logs\play-out.log`, no console window.
+pub fn start(s: &Settings, layer: &Layer) -> anyhow::Result<()> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    for d in ["data", "cache", "logs"] {
+        std::fs::create_dir_all(layer.home.join(d))?;
+    }
+    let id = crate::paths::title_id(s.get("game_dir"));
+    if let Some(id) = &id {
+        let (file, menu) = menu_choices(s, Some(layer));
+        let data = layer.home.join("data").join(id);
+        set_ini_values(&data.join("settings.ini"), &file)?;
+        set_ini_values(&data.join("menu_style.ini"), &menu)?;
+    }
+    let env = environment(s, layer, id.is_some(), &crate::paths::stamp_now());
+    let logs = layer.home.join("logs");
+    let err = std::fs::File::create(logs.join("play.log"))?;
+    let out = std::fs::File::create(logs.join("play-out.log"))?;
+    let mut cmd = std::process::Command::new(&layer.exe);
+    cmd.args(arguments(s)).current_dir(&layer.home).stdout(out).stderr(err).creation_flags(CREATE_NO_WINDOW);
+    // The launcher's own LARP_* variables are not passed on: only what it sets.
+    for (k, _) in std::env::vars_os() {
+        if k.to_string_lossy().to_ascii_uppercase().starts_with("LARP_") {
+            cmd.env_remove(&k);
+        }
+    }
+    for (k, v) in &env {
+        cmd.env(k, v);
+    }
+    cmd.spawn()?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn layer_in(dir: &Path, fsr: bool, dlss: bool) -> Layer {
+        let bin = dir.join("bin");
+        if fsr {
+            std::fs::create_dir_all(bin.join("fsr")).unwrap();
+            std::fs::write(bin.join("fsr").join("amd_fidelityfx_loader_dx12.dll"), b"x").unwrap();
+        }
+        if dlss {
+            std::fs::create_dir_all(bin.join("dlss")).unwrap();
+            std::fs::write(bin.join("dlss").join("nvngx_dlss.dll"), b"x").unwrap();
+        }
+        Layer { exe: bin.join("larp.exe"), bin, replace: None, home: dir.to_path_buf() }
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("larp-play-test-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn exposure_goes_to_the_nearest_menu_step() {
+        assert_eq!(exposure("0"), "default");
+        assert_eq!(exposure("0.1"), "default");
+        assert_eq!(exposure("0.3"), "+0.25");
+        assert_eq!(exposure("1.2"), "+1.0");
+        assert_eq!(exposure("-2.0"), "-2.0");
+        assert_eq!(exposure("0.6"), "+0.5");
+    }
+
+    #[test]
+    fn dlss_without_its_dll_is_the_same_fsr_mode_and_no_fsr_is_off() {
+        let d = scratch("dlss");
+        let mut s = Settings::default();
+        s.set("upscaler", "dlss quality");
+        s.set("frame_generation", "mvfg 3x");
+        let (file, _) = menu_choices(&s, Some(&layer_in(&d, true, false)));
+        let get = |k: &str| file.iter().find(|(n, _)| *n == k).map(|(_, v)| v.as_str());
+        assert_eq!(get("upscaler"), Some("fsr"));
+        assert_eq!(get("upscaler_mode"), Some("quality"));
+        assert_eq!(get("frame_generator"), Some("mvfg"));
+        assert_eq!(get("frame_generation"), Some("3x"));
+        let d2 = scratch("nofsr");
+        let (file, menu) = menu_choices(&s, Some(&layer_in(&d2, false, false)));
+        assert!(file.contains(&("upscaler", "off".into())));
+        assert!(file.contains(&("frame_generation", "off".into())));
+        assert!(menu.iter().all(|(k, _)| *k != "display_mode"));
+        // The window is our layer's `borderless` switch: off for a window with its frame (the default).
+        assert!(file.contains(&("borderless", "off".into())));
+        let _ = std::fs::remove_dir_all(&d);
+        let _ = std::fs::remove_dir_all(&d2);
+    }
+
+    #[test]
+    fn ini_values_replace_the_last_line_of_a_key_and_keep_the_rest() {
+        let d = scratch("ini");
+        let p = d.join("x").join("settings.ini");
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, "keep = 1\nResolution = a\nresolution = b\n").unwrap();
+        set_ini_values(&p, &vec![("resolution", "2560x1440".into()), ("hdr", "1".into())]).unwrap();
+        let t = std::fs::read_to_string(&p).unwrap();
+        assert_eq!(t, "keep = 1\r\nResolution = a\r\nresolution = 2560x1440\r\nhdr = 1\r\n");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn intel_frame_generation_is_asked_for_by_variable_once_got() {
+        let d = scratch("xess");
+        let mut s = Settings::default();
+        s.set("frame_generation", "xess 3x");
+        // Not got: nothing asked of the layer, and the game's own frame generation is off.
+        let e = environment(&s, &layer_in(&d, true, false), true, "20260101-000000");
+        assert!(!e.iter().any(|(n, _)| n == "LARP_XESS_FG"));
+        let mut file = Values::new();
+        frame_generation(&mut file, s.get("frame_generation"));
+        assert_eq!(file, vec![("frame_generation", "off".to_owned())]);
+        // Got: its multiplier and its folder.
+        let xess = d.join("bin").join("xess");
+        std::fs::create_dir_all(&xess).unwrap();
+        std::fs::write(xess.join("libxess_fg.dll"), b"x").unwrap();
+        std::fs::write(xess.join("libxell.dll"), b"x").unwrap();
+        let e = environment(&s, &layer_in(&d, true, false), true, "20260101-000000");
+        let get = |k: &str| e.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+        assert_eq!(get("LARP_XESS_FG"), Some("3"));
+        assert_eq!(get("LARP_XESS_PATH"), Some(xess.display().to_string().as_str()));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn extra_variables_come_last_and_replace_earlier_ones() {
+        let d = scratch("env");
+        let mut s = Settings::default();
+        s.set("game_dir", "D:\\G");
+        s.set("audio_lock", "off");
+        s.set("extra", "larp_audio_lock=1; LARP_X = y ;bad=1; LARP_=z");
+        let e = environment(&s, &layer_in(&d, false, false), true, "20260101-000000");
+        let get = |k: &str| e.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+        assert_eq!(get("LARP_GAME_DIR"), Some("D:\\G"));
+        assert_eq!(get("LARP_AUDIO_LOCK"), Some("1"));
+        assert_eq!(get("LARP_X"), Some("y"));
+        assert_eq!(get("LARP_MNK"), Some("1"));
+        assert_eq!(e.iter().filter(|(n, _)| n.eq_ignore_ascii_case("LARP_AUDIO_LOCK")).count(), 1);
+        assert!(get("BAD").is_none() && get("LARP_").is_none());
+        let a = arguments(&s);
+        assert_eq!(a[0], "run");
+        assert_eq!(a[3..5], ["--console".to_owned(), "series-s".to_owned()]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
