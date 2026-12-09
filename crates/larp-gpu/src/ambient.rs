@@ -132,6 +132,44 @@ const IS_COMBINE: u8 = 1;
 const IS_GATHER: u8 = 2;
 const IS_BENT_CONES: u8 = 3;
 const IS_RAY_MISS: u8 = 4;
+const IS_PROBES: u8 = 5;
+
+/// The screen probes' temporal resolves (`CS_ScreenProbes_TemporalResolve`,
+/// its `_ReflectiveCaustics` and `_CB` forms, of both its source versions):
+/// with empty walks every probe ray misses and brings the sky's light, also
+/// the rough specular light rough floors indoors show (Old Wolf v0.3.3).
+const PROBES: [&str; 6] = [
+    "2fc5d11ece80c884",
+    "34fb51b8a0312e82",
+    "5053352ac4370ca1",
+    "2bed88a03a2f5558",
+    "cf76630573822d04",
+    "3b4f6eb5edb79848",
+];
+
+/// The images the probes' resolves write as unordered access, in the order
+/// first seen ([`seen`]), each with its format: what [`probe_sweeping`]
+/// clears one at a time. At most [`PROBE_OUTS_MOST`].
+static PROBE_OUTS: Mutex<Vec<(Weak<HostTexture>, DXGI_FORMAT)>> = Mutex::new(Vec::new());
+const PROBE_OUTS_MOST: usize = 8;
+
+/// `LARP_RT_PROBE_SWEEP=1`: behind the screen probes' resolve, its images
+/// cleared one at a time, four seconds each (none first), shown in the
+/// window's title: for finding the one that holds the light rough floors
+/// indoors shine with. An image of the frame before that is read again
+/// (its history) only dips while cleared.
+fn probe_sweeping() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_RT_PROBE_SWEEP").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// The probes' image the sweep clears now (none: `None`).
+fn probe_step() -> Option<usize> {
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    let n = PROBE_OUTS.lock().unwrap_or_else(|e| e.into_inner()).len().max(1);
+    let step = (START.get_or_init(std::time::Instant::now).elapsed().as_secs() / SWEEP_SECONDS) as usize % (n + 1);
+    step.checked_sub(1)
+}
 
 /// The textures the pass works on: the scene's colour and the G-buffer's.
 static SCENE: Mutex<Option<Weak<HostTexture>>> = Mutex::new(None);
@@ -396,6 +434,22 @@ pub(crate) fn stencil_read(copy: &std::sync::Arc<HostTexture>, format: u32) {
     }
 }
 
+/// Whether an image in `format` can be cleared by the scaling pass (a typed
+/// unordered view it stores four floats through).
+fn clearable(format: DXGI_FORMAT) -> bool {
+    matches!(
+        format,
+        DXGI_FORMAT_R16G16B16A16_FLOAT
+            | DXGI_FORMAT_R11G11B10_FLOAT
+            | DXGI_FORMAT_R32G32B32A32_FLOAT
+            | DXGI_FORMAT_R16G16_FLOAT
+            | DXGI_FORMAT_R32_FLOAT
+            | DXGI_FORMAT_R16_FLOAT
+            | DXGI_FORMAT_R8G8B8A8_UNORM
+            | DXGI_FORMAT_R10G10B10A2_UNORM
+    )
+}
+
 /// For the window's title: the fill and the misses' scale while sweeping.
 pub(crate) fn title() -> String {
     let mut t = String::new();
@@ -405,13 +459,19 @@ pub(crate) fn title() -> String {
     if miss_sweeping() {
         t += &format!(" | reflexo {}", miss_scale());
     }
+    if probe_sweeping() {
+        t += &match probe_step() {
+            Some(k) => format!(" | sondas: imagem {} zerada", k + 1),
+            None => " | sondas: nenhuma zerada".to_owned(),
+        };
+    }
     t
 }
 
 /// The stage of program `hash` has its views bound now (`crate::draw`);
 /// `None` when that is over.
 pub(crate) fn binding(hash: Option<&str>) {
-    if !on() && !reflections_cleared() {
+    if !on() && !reflections_cleared() && !probe_sweeping() {
         return;
     }
     if hash.is_some() {
@@ -422,9 +482,30 @@ pub(crate) fn binding(hash: Option<&str>) {
         Some(GATHER) if on() => IS_GATHER,
         Some(BENT_CONES) if on() => IS_BENT_CONES,
         Some(RAY_MISS) if reflections_cleared() => IS_RAY_MISS,
+        Some(h) if probe_sweeping() && PROBES.contains(&h) => IS_PROBES,
         _ => NONE,
     };
     CURRENT.set(now);
+}
+
+/// An image the probes' resolve writes ([`PROBE_OUTS`]), kept if new and said.
+fn probe_out(copy: &std::sync::Arc<HostTexture>) {
+    let mut outs = PROBE_OUTS.lock().unwrap_or_else(|e| e.into_inner());
+    outs.retain(|(w, _)| w.strong_count() > 0);
+    if outs.iter().any(|(w, _)| w.upgrade().is_some_and(|k| std::sync::Arc::ptr_eq(&k, copy))) || outs.len() >= PROBE_OUTS_MOST {
+        return;
+    }
+    // SAFETY: a live resource.
+    let d = unsafe { copy.texture.GetDesc() };
+    outs.push((std::sync::Arc::downgrade(copy), d.Format));
+    tracing::info!(
+        image = outs.len(),
+        size = format_args!("{}x{}", d.Width, d.Height),
+        format = d.Format.0,
+        levels = d.MipLevels,
+        layers = d.DepthOrArraySize,
+        "screen probes: an image their resolve writes (LARP_RT_PROBE_SWEEP)"
+    );
 }
 
 /// A view of `copy` is bound (`crate::draw` `readable`): `unordered`, an
@@ -432,6 +513,12 @@ pub(crate) fn binding(hash: Option<&str>) {
 pub(crate) fn seen(copy: &std::sync::Arc<HostTexture>, unordered: bool) {
     let now = CURRENT.get();
     if now == NONE {
+        return;
+    }
+    if now == IS_PROBES {
+        if unordered {
+            probe_out(copy);
+        }
         return;
     }
     // SAFETY: a live resource.
@@ -485,6 +572,18 @@ pub(crate) fn seen(copy: &std::sync::Arc<HostTexture>, unordered: bool) {
 pub(crate) fn dispatched(list: &HostList, state: &mut crate::draw::State, hash: &str) {
     if READS_STENCIL.replace(false) && GIVEN_UP.get().is_none() {
         make_mask(list, state);
+    }
+    if probe_sweeping() && PROBES.contains(&hash) && GIVEN_UP.get().is_none() {
+        if let Some(k) = probe_step() {
+            let out = PROBE_OUTS.lock().unwrap_or_else(|e| e.into_inner()).get(k).cloned();
+            if let Some((weak, format)) = out
+                && let Some(target) = weak.upgrade()
+                && clearable(format)
+            {
+                scale_pass(list, state, &target, format, 0.0, false);
+            }
+        }
+        return;
     }
     if hash == SPATIAL_FILTER && reflections_cleared() && GIVEN_UP.get().is_none() {
         scale_reflections(list, state, 0.0);
