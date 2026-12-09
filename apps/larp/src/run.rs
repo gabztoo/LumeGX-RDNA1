@@ -153,10 +153,11 @@ pub fn run(
                 larp_game::prompts::Style::KeyCaps => "Keyboard key caps",
             };
             // Key caps of the keys mouse and keyboard binds while it is on (Darner's
-            // bindings.ini: Tab the weapon wheel, V the map), asked when the icon movie is
-            // drawn, after the settings have switched it; else the stand-in pad's.
+            // bindings.ini, or the built-in mouse and keyboard's controls.ini), asked when
+            // the icon movie is drawn, after the settings have switched it; else the
+            // stand-in pad's.
             if style == larp_game::prompts::Style::KeyCaps {
-                larp_game::prompts::use_bound_keys(larp_hle::modules::gameinput::mnk::prompt_keys);
+                larp_game::prompts::use_bound_keys(larp_hle::modules::gameinput::prompt_keys);
             }
             if let Some(b) = build {
                 match unsafe { larp_game::prompts::hook::install(&image, b.key_prompts, style) } {
@@ -229,6 +230,9 @@ pub fn run(
     crate::hooks::first_person(&hash, image.base());
     crate::hooks::population(&hash, image.base());
     crate::hooks::rain_height_range(&hash, image.base());
+    // The mouse on the world map (build 1.0.2.1 only), before the title runs.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::mapmouse::install(image.base()) };
     crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     #[cfg(feature = "diagnostics")]
     crate::hooks::mip_counts(&hash, image.base());
@@ -239,6 +243,10 @@ pub fn run(
     // Mouse and keyboard (`LARP_MNK=1`): the mouse camera hook, before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::mousehook::install(image.base()) };
+    // Keyboard driving, flight keys and the vehicle camera auto-center switch
+    // (`controls.ini`), after the camera hook it checks for.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::vehicle::install(&hash, image.base()) };
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),

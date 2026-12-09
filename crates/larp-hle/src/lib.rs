@@ -33,10 +33,13 @@ mod host;
 pub mod modules;
 pub mod mousehook;
 pub mod population;
+pub mod inputnames;
+pub mod mapmouse;
 mod registry;
 pub mod rainrange;
 pub mod runtime;
 pub mod settings;
+pub mod vehicle;
 
 pub use host::HostPolicy;
 pub use registry::{HleExport, HleModule, registry};

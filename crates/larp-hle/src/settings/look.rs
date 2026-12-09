@@ -18,6 +18,8 @@ use std::sync::Arc;
 
 use larp_game::settings::{Page, When};
 
+use crate::modules::gameinput::mouse;
+
 use super::State;
 use super::menu::{self, BACK, CONFIRM, DOWN, LEFT, NEXT_PAGE, PREV_PAGE, RESET, RESET_ALL, RIGHT, UP};
 
@@ -51,6 +53,8 @@ pub(super) enum Item {
     Start(usize),
     /// Starts the game again (two presses).
     Restart,
+    /// Keyboard driving (takes effect after a restart).
+    KeyboardDriving,
 }
 
 struct Section {
@@ -81,7 +85,8 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         &[
             ("look.section.mouse", &["darner_mouse", "+sensitivity", "+invert_y", "+wheel_invert"]),
             ("look.section.camera", &["first_person", "+vehicle_auto_center"]),
-            ("look.section.pad", &["+prompts", "+ds_triggers"]),
+            ("look.section.vehicle", &["*keyboard_driving"]),
+            ("look.section.pad", &["+controls", "+prompts", "+ds_triggers"]),
         ],
     ),
     (
@@ -128,6 +133,7 @@ fn untested_tab(key: &str) -> usize {
         || key.contains("mip")
         || key.contains("cull")
         || key.contains("decoration")
+        || key == "object_detail_distance"
     {
         2
     } else {
@@ -166,6 +172,9 @@ fn tabs(s: &State) -> Vec<Tab> {
                             }
                             if k == "*restart" {
                                 return Some(Item::Restart);
+                            }
+                            if k == "*keyboard_driving" {
+                                return Some(Item::KeyboardDriving);
                             }
                             if let Some(key) = k.strip_prefix('+') {
                                 return super::extra::start(key).map(Item::Start);
@@ -227,6 +236,7 @@ fn values_of(s: &State, item: &Item) -> Option<(usize, usize)> {
         Item::Start(i) if !super::extra::fixed(i) => Some((super::extra::STARTS[i].values.len(), super::extra::current(s, i))),
         Item::See => Some((menu::SEES.len(), menu::SEES.iter().position(|&v| v == menu::see(s)).unwrap_or(0))),
         Item::Console if !menu::console_fixed() => Some((2, usize::from(menu::series_s(s)))),
+        Item::KeyboardDriving => Some((2, usize::from(mouse::keyboard_driving_wanted()))),
         _ => None,
     }
 }
@@ -263,6 +273,7 @@ fn set_to(s: &mut State, item: Item, to: usize) {
                 menu::switch_console(s);
             }
         }
+        Item::KeyboardDriving => menu::set_keyboard_driving(s, to != 0),
         Item::Restart => {}
     }
 }
@@ -391,6 +402,13 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                     menu::switch_console(s);
                 }
             }
+            Some(Item::KeyboardDriving) => {
+                let now = usize::from(mouse::keyboard_driving_wanted());
+                let to = if act & RESET != 0 { 0 } else { 1 - now };
+                if to != now {
+                    menu::set_keyboard_driving(s, to != 0);
+                }
+            }
             Some(&Item::Opt(o)) => match s.opts[o].def.env.filter(|_| s.opts[o].env.is_some()) {
                 Some(var) => s.menu.note = Some(larp_core::i18n::format("menu.note.fixed_by_env", &[&var])),
                 None if act & RESET != 0 => menu::change(s, o, None),
@@ -473,6 +491,16 @@ fn text_size(s: &State) -> (&'static str, &'static str, f32) {
     TEXTS.iter().copied().find(|t| Some(t.0) == kept.as_deref()).unwrap_or(TEXTS[0])
 }
 
+/// The text size kept in the menu's file, by its name (`small` when none).
+pub(super) fn text_name(s: &State) -> &'static str {
+    text_size(s).0
+}
+
+/// The names of the text sizes, the default first.
+pub(super) fn text_names() -> Vec<&'static str> {
+    TEXTS.iter().map(|t| t.0).collect()
+}
+
 fn heap_name(mb: Option<u32>) -> String {
     match mb {
         Some(mb) => format!("{mb} MiB"),
@@ -520,6 +548,19 @@ fn view(s: &State) -> View {
                     dim: false,
                     pending: false,
                 },
+                Item::KeyboardDriving => {
+                    let on = mouse::keyboard_driving_wanted();
+                    let pending = on != crate::vehicle::keyboard_driving();
+                    pending_any |= pending;
+                    Line::Row {
+                        label: t("controls.keyboard_driving.label").to_owned(),
+                        value: t(if on { "menu.choice.on" } else { "menu.choice.off" }).to_owned(),
+                        values: vec![t("menu.choice.off").to_owned(), t("menu.choice.on").to_owned()],
+                        control: Control::Switch(on),
+                        dim: false,
+                        pending,
+                    }
+                }
                 Item::Text => Line::Row {
                     label: t("look.text.label").to_owned(),
                     value: t(text_size(s).1).to_owned(),
@@ -622,6 +663,15 @@ fn view(s: &State) -> View {
             t("look.restart.label").to_owned(),
             t("look.restart.about").to_owned(),
             Vec::new(),
+            Vec::new(),
+        ),
+        Some(Item::KeyboardDriving) => (
+            t("controls.keyboard_driving.label").to_owned(),
+            t("controls.about.keyboard_driving").to_owned(),
+            vec![
+                (t("menu.choice.off").to_owned(), !mouse::keyboard_driving_wanted()),
+                (t("menu.choice.on").to_owned(), mouse::keyboard_driving_wanted()),
+            ],
             Vec::new(),
         ),
         Some(Item::Text) => (
@@ -1624,7 +1674,8 @@ mod tests {
         assert_eq!(untested_tab("shadow_soft_shadows"), 1);
         assert_eq!(untested_tab("rt_local_shadows"), 1);
         assert_eq!(untested_tab("water_quality"), 3);
-        assert_eq!(untested_tab("tex_lod_scale_hd"), 2);
+        assert_eq!(untested_tab("texture_distance_hd_models"), 2);
+        assert_eq!(untested_tab("object_detail_distance"), 2);
         assert_eq!(untested_tab("lighting_quality"), 0);
     }
 
@@ -1637,6 +1688,20 @@ mod tests {
         assert!(perf.1.iter().any(|(_, items)| items.contains(&"draw_scale")));
         assert!(perf.1.iter().any(|(_, items)| items.contains(&"crowd_density")));
         assert!(perf.1.iter().any(|(_, items)| items.contains(&"traffic_density")));
+    }
+
+    #[test]
+    fn controls_tab_includes_keyboard_driving_toggle() {
+        let controls = LAYOUT
+            .iter()
+            .find(|(tab, _)| *tab == "look.tab.controls")
+            .expect("controls tab");
+        assert!(
+            controls
+                .1
+                .iter()
+                .any(|(_, items)| items.contains(&"*keyboard_driving"))
+        );
     }
 
     fn sample(ask_reset: bool) -> View {

@@ -1,6 +1,9 @@
 //! Native 1:1 mouse camera for the title (build 1.0.2.1; RVAs from the
-//! preferred base `0x140000000`), on with mouse and keyboard (`LARP_MNK=1`;
-//! `LARP_NATIVE_MOUSE=0` leaves the camera to the pad).
+//! preferred base `0x140000000`): with Darner's mouse and keyboard
+//! (`LARP_MNK=1`; `LARP_NATIVE_MOUSE=0` leaves the camera to the pad), or
+//! with the built-in one (`gameinput::mouse`, `LARP_MOUSE_CAMERA=direct`,
+//! default on when it is active; `LARP_MOUSE_CAMERA=stick` (or `0`/`off`)
+//! restores the emulated right-stick camera).
 //!
 //! Ported from Darner (`crates/darner-hle/src/mousehook.rs`, GPL-3.0,
 //! TrustNo1, git.gtahub.st/trustno1/Darner, release v2026.12.04.01): the look
@@ -17,11 +20,14 @@
 //! waits for the hook's prologue to match that build's bytes.
 
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{LazyLock, Mutex};
+use std::time::Instant;
 
 use larp_loader::callhook::{self, Regs};
 
 use crate::modules::gameinput::mnk;
+use crate::modules::gameinput::mouse;
 
 const PREFERRED: usize = 0x1_4000_0000;
 const LOOK_PULL: usize = 0x00e4_e3d0;
@@ -61,12 +67,59 @@ const HUD_QUICK_SELECT: u32 = 0x2c79_0e9c; // joaat("hud_quick_select"): weapon 
 const HUD_PAUSE_MENU: u32 = 0x01c4_6ad2; // joaat("pause_menu")
 const HUD_SHOP_MENU: u32 = 0x4ce0_2008; // joaat("shop_menu")
 
+/// Radians per mouse count at `sensitivity = 1.0` (Darner's default).
+const DEFAULT_CAMERA_SENS: f32 = 0.0015;
+/// The camera counts as live while the title asked for it this recently.
+const LIVE_US: u64 = 100_000;
+/// A second look camera that asks within this time gets the same motion.
+const BLEND_US: u64 = 1_500;
+/// Maximum age of the cached radial-wheel hint before falling back to a live HUD check.
+const RADIAL_HINT_MAX_AGE_US: u64 = 50_000;
+
 /// The image, once the look hook is in (0: not hooked).
 static BASE: AtomicUsize = AtomicUsize::new(0);
 /// The image, once its bytes are known to be build 1.0.2.1 (for the read-only checks).
 static READ_BASE: AtomicUsize = AtomicUsize::new(0);
 static AFTER: AtomicUsize = AtomicUsize::new(0);
 static LAST_LOGGED_SEAT: AtomicU8 = AtomicU8::new(0);
+/// Cached radial-wheel flag refreshed on the 8 ms poll so `look_returned` avoids
+/// walking the HUD table on the camera thread.
+static RADIAL_WHEEL_CACHED: AtomicBool = AtomicBool::new(false);
+static RADIAL_WHEEL_CACHED_US: AtomicU64 = AtomicU64::new(0);
+/// Mouse counts not yet given to the camera.
+static CAM_DX: AtomicI32 = AtomicI32::new(0);
+static CAM_DY: AtomicI32 = AtomicI32::new(0);
+/// When the title last asked for the camera (µs since [`START`]; 0: never).
+static LAST_LOOK_US: AtomicU64 = AtomicU64::new(0);
+/// `(block, when, dx, dy)` of the last hand-out, for the second camera.
+static BLEND_LATCH: Mutex<(usize, u64, i32, i32)> = Mutex::new((0, 0, 0, 0));
+static START: LazyLock<Instant> = LazyLock::new(Instant::now);
+
+fn now_us() -> u64 {
+    START.elapsed().as_micros() as u64 + 1
+}
+
+fn parse_direct_camera(value: Option<&str>) -> bool {
+    match value.map(|v| v.trim().to_ascii_lowercase()) {
+        None => true,
+        Some(v) if v.is_empty() => true,
+        Some(v) => !matches!(v.as_str(), "0" | "off" | "false" | "no" | "stick" | "emulated"),
+    }
+}
+
+/// Direct 1:1 mouse camera is on by default when mouse and keyboard are active,
+/// unless opted out via `LARP_MOUSE_CAMERA=stick|0|off|false|emulated`.
+static WANTED: LazyLock<bool> = LazyLock::new(|| {
+    mouse::mnk_enabled() && parse_direct_camera(std::env::var("LARP_MOUSE_CAMERA").ok().as_deref())
+});
+/// Radians per count at `sensitivity = 1.0` (`LARP_MOUSE_CAMERA_SENS`).
+static CAMERA_SENS: LazyLock<f32> = LazyLock::new(|| {
+    std::env::var("LARP_MOUSE_CAMERA_SENS")
+        .ok()
+        .and_then(|v| v.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite() && (0.00005..=0.05).contains(v))
+        .unwrap_or(DEFAULT_CAMERA_SENS)
+});
 
 thread_local! {
     /// Calls of `look_pull` under way on this thread: `(real_ret, block)`.
@@ -109,6 +162,71 @@ fn bytes(base: usize, rva: usize, n: usize) -> Vec<u8> {
     unsafe { std::slice::from_raw_parts((base + rva) as *const u8, n) }.to_vec()
 }
 
+/// Whether the direct 1:1 mouse camera hook is installed (`LARP_MOUSE_CAMERA=direct`).
+pub fn active() -> bool {
+    BASE.load(Ordering::Acquire) != 0
+}
+
+/// Refreshes the cached radial-wheel state from the 8 ms input poll thread.
+pub fn refresh_radial_wheel_cache() -> bool {
+    let open = is_radial_wheel_active();
+    RADIAL_WHEEL_CACHED.store(open, Ordering::Relaxed);
+    RADIAL_WHEEL_CACHED_US.store(now_us(), Ordering::Release);
+    open
+}
+
+fn cached_radial_wheel_active() -> bool {
+    let last = RADIAL_WHEEL_CACHED_US.load(Ordering::Acquire);
+    if last != 0 && now_us().saturating_sub(last) <= RADIAL_HINT_MAX_AGE_US {
+        RADIAL_WHEEL_CACHED.load(Ordering::Relaxed)
+    } else {
+        is_radial_wheel_active()
+    }
+}
+
+/// Raw mouse motion (counts), from `WM_INPUT` while the mouse is captured.
+pub fn add_motion(dx: i32, dy: i32) {
+    if BASE.load(Ordering::Relaxed) != 0 {
+        CAM_DX.fetch_add(dx, Ordering::Relaxed);
+        CAM_DY.fetch_add(dy, Ordering::Relaxed);
+    }
+}
+
+/// Drops motion not yet given to the camera (the mouse was let go).
+pub fn clear_motion() {
+    CAM_DX.store(0, Ordering::Relaxed);
+    CAM_DY.store(0, Ordering::Relaxed);
+}
+
+/// Whether the mouse turns the camera directly now: the hook is in, the
+/// title asked for the camera lately, and no weapon / radio wheel is open.
+/// Otherwise the mouse goes to the right stick.
+pub fn camera_live() -> bool {
+    if BASE.load(Ordering::Relaxed) == 0 || !*WANTED || mnk::enabled() || mouse::right_stick_mouse_active() {
+        return false;
+    }
+    let last = LAST_LOOK_US.load(Ordering::Relaxed);
+    last != 0 && now_us().saturating_sub(last) < LIVE_US && !cached_radial_wheel_active()
+}
+
+/// The motion since the last hand-out; repeated for the second camera that
+/// asks within [`BLEND_US`]. Motion gathered while the camera was not asked
+/// for (menus, the map) is dropped, so the view does not jump afterwards.
+fn take_motion(block: usize) -> (i32, i32) {
+    let now = now_us();
+    let last = LAST_LOOK_US.swap(now, Ordering::Relaxed);
+    let mut latch = BLEND_LATCH.lock().unwrap_or_else(|e| e.into_inner());
+    let (last_block, last_us, last_dx, last_dy) = *latch;
+    if block != last_block && last_block != 0 && now.saturating_sub(last_us) < BLEND_US {
+        return (last_dx, last_dy);
+    }
+    let dx = CAM_DX.swap(0, Ordering::AcqRel);
+    let dy = CAM_DY.swap(0, Ordering::AcqRel);
+    let (dx, dy) = if last == 0 || now.saturating_sub(last) >= LIVE_US { (0, 0) } else { (dx, dy) };
+    *latch = (block, now, dx, dy);
+    (dx, dy)
+}
+
 unsafe extern "C" fn look_entered(regs: *mut Regs) {
     // SAFETY: `callhook`'s saved volatile registers and stack return slot.
     let regs = unsafe { &mut *regs };
@@ -127,17 +245,40 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     // SAFETY: `after_code`'s return-address slot on the stack.
     unsafe { *slot = ret };
 
-    if !mnk::native_mouse_enabled() || is_radial_wheel_active() {
-        return;
-    }
-    let (dx, dy) = mnk::take_mouse_delta_for_block(block as usize);
+    // Darner's mouse and keyboard (`mnk`) or the built-in one (`gameinput::mouse`):
+    // only one of them takes the mouse at a time (the window's messages go to
+    // Darner's while it is on).
+    let darner = mnk::enabled();
+    let (dx, dy) = if darner {
+        if !mnk::native_mouse_enabled() || is_radial_wheel_active() {
+            return;
+        }
+        mnk::take_mouse_delta_for_block(block as usize)
+    } else {
+        if !*WANTED {
+            return;
+        }
+        if !mouse::mouse_captured() {
+            clear_motion();
+            LAST_LOOK_US.store(now_us(), Ordering::Relaxed);
+            return;
+        }
+        if cached_radial_wheel_active() || mouse::right_stick_mouse_active() {
+            clear_motion();
+            return;
+        }
+        take_motion(block as usize)
+    };
     if dx == 0 && dy == 0 {
         return;
     }
     let _ = std::panic::catch_unwind(|| {
         let base = BASE.load(Ordering::Relaxed);
-        let sens = mnk::mouse_sensitivity();
-        let invert_y = mnk::mouse_invert_y();
+        let (sens, invert_y) = if darner {
+            (mnk::mouse_sensitivity(), mnk::mouse_invert_y())
+        } else {
+            (*CAMERA_SENS * mouse::camera_look_sensitivity(), mouse::look_invert_y())
+        };
         // SAFETY: `block` is the live `LookInputBlock` whose callee just
         // filled `+0x00..+0x38`; `base + ENGINE_TIME_MS` lies inside mapped `.data`.
         unsafe {
@@ -578,5 +719,25 @@ pub unsafe fn install(base: usize) {
             BASE.store(0, Ordering::Release);
             tracing::warn!(error = %e, "mouse and keyboard: mouse camera hook not placed");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_direct_camera;
+
+    #[test]
+    fn direct_camera_defaults_on_with_stick_opt_out() {
+        assert!(parse_direct_camera(None));
+        assert!(parse_direct_camera(Some("")));
+        assert!(parse_direct_camera(Some("direct")));
+        assert!(parse_direct_camera(Some("1")));
+        assert!(parse_direct_camera(Some("native")));
+        assert!(!parse_direct_camera(Some("stick")));
+        assert!(!parse_direct_camera(Some("emulated")));
+        assert!(!parse_direct_camera(Some("0")));
+        assert!(!parse_direct_camera(Some("off")));
+        assert!(!parse_direct_camera(Some("false")));
+        assert!(!parse_direct_camera(Some(" OFF ")));
     }
 }

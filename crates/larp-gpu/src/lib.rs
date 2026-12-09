@@ -139,7 +139,10 @@ pub mod wcdemand;
 #[cfg(feature = "diagnostics")]
 mod writers;
 
-pub use host::{alt_enter, ask_borderless, dred_after_crash, borderless_status, on_every_report, on_failure, on_frame_thread, on_report};
+pub use host::{
+    WindowMessageHandler, alt_enter, ask_borderless, borderless_status, dispatch_presenter_message, dred_after_crash, on_every_report,
+    on_failure, on_frame_thread, on_presenter_message, on_report,
+};
 pub use hostmem::title_wc_heap;
 pub use titleviews::title_memory_view;
 /// For the runtime's changes of mapping (`larp-hle` xmem): `f`, a call
