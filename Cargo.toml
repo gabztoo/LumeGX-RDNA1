@@ -71,11 +71,7 @@ opt-level = 2
 debug = "line-tables-only"
 # Across crates: every title call enters `larp-hle` and crosses into
 # `larp-gpu`, and without this nothing is inlined over that line.
-lto = "fat"
-# One unit a crate: the layer's time is spread thin over many small
-# functions (none over ~1.5% on the i3-10105), which only whole-crate
-# inlining and layout reach. The link takes several minutes longer.
-codegen-units = 1
+lto = "thin"
 
 # The development build: release code generation plus the `diagnostics`
 # feature (`cargo build --profile diag -p larp --features diagnostics`),
