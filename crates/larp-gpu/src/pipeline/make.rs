@@ -2040,6 +2040,24 @@ fn rt_resolve_left_out(shaders: &[Arc<Shader>]) -> bool {
         && shaders.iter().any(|s| s.stage == "compute" && entry_name(&s.container).is_some_and(|n| n.starts_with(RESOLVE)))
 }
 
+/// The screen-space reflections of opaque surfaces (`CS_RayPrePass_Opaque_SSR`,
+/// its rays, and `CS_ResolveScreenSpace_GBufferSSR`, which adds their hits),
+/// on a host without ray queries: the reflections' filtered colour is
+/// cleared there behind its filter (`crate::ambient`), and the resolve
+/// added the screen-space hits raw, unfiltered: a bright window made white
+/// specks along a wooden floor indoors and on a kitchen counter (play58,
+/// play59; play60 left both out and the floors were clean). Water keeps its
+/// own (`CS_RayPrePass_Water_SSR`). `LARP_SSR=1` keeps them.
+fn ssr_left_out(shaders: &[Arc<Shader>]) -> bool {
+    const SSR: [&str; 2] = ["CS_RayPrePass_Opaque_SSR", "CS_ResolveScreenSpace_GBufferSSR"];
+    static KEEP: OnceLock<bool> = OnceLock::new();
+    !*KEEP.get_or_init(|| std::env::var("LARP_SSR").is_ok_and(|v| v.trim() == "1"))
+        && !larp_shader::emit::host_ray_queries()
+        && shaders.iter().any(|s| {
+            s.stage == "compute" && entry_name(&s.container).is_some_and(|n| SSR.iter().any(|p| n.starts_with(p)))
+        })
+}
+
 fn named_left_out(shaders: &[Arc<Shader>]) -> bool {
     let parts = leave_out_named();
     !parts.is_empty()
@@ -2126,6 +2144,12 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
         return Some(
             "a ray-traced reflection's hit shading on a host without ray tracing: there are no hits, it shaded the \
              stale hits of other scenes into reflections (LARP_RT_RESOLVES=1 keeps it)",
+        );
+    }
+    if ssr_left_out(shaders) {
+        return Some(
+            "screen-space reflections of opaque surfaces on a host without ray tracing: their raw hits made white \
+             specks on floors indoors (LARP_SSR=1 keeps them)",
         );
     }
     if skinned_left_out(shaders) {

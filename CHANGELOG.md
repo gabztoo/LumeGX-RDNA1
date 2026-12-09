@@ -125,6 +125,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   those of mesh programs run as records.
 
 ### Fixed
+- **No more white specks on floors indoors** (09/12/2026, RX 5700 XT): on a host without ray tracing
+  the screen-space reflections of opaque surfaces are left out (`LARP_SSR=1` keeps them). The
+  reflections' filtered colour is cleared there, and their resolve added the raw screen-space hits
+  of bright windows on wooden floors and counters. Found by elimination: clearing each of the screen probes' eight images changed nothing (`LARP_RT_PROBE_SWEEP`), leaving the two SSR passes out
+  cleaned the floors (play60).
 - **Fixes and CPU cuts from larpcity and larp-amd 4.6.1** (09/12/2026, the ones Larp-Fall v3.0.0 lists
   for the RX 5700 XT): enhanced barrier scopes normalized (#2389), sparse unmaps after the copy
   queue's writes (#2378) and the graphics queue behind the copies before tile mappings (issue 698),
