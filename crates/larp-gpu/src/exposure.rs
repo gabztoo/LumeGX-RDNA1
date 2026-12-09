@@ -13,7 +13,9 @@
 //! the sun lights itself, needed nothing.
 //!
 //! So at each bind of that program the upper bound in its constants, in title
-//! memory, can be lowered (`LARP_EXPOSURE_DROP`, EV): the title's own shader
+//! memory, can be lowered (`LARP_EXPOSURE_DROP`, EV; the block lies in the fed
+//! heap, so the written float is sent up again, `crate::heapfeed::layer_wrote`):
+//! the title's own shader
 //! then clamps to it, and what it derives from the exposure (the tone curve
 //! it blends by it, the adaptation from the frame before) follows. A scene
 //! whose exposure stays under the lowered bound (daylight outside) is not
@@ -142,6 +144,11 @@ pub(crate) fn bound(address: u64, size: u32) {
     if want.to_bits() != now.to_bits() {
         // SAFETY: as above; one float of the same block.
         unsafe { at.add(upper).write_unaligned(want) };
+        // The block lies in the fed heap, whose card copy took the title's
+        // bytes when it announced them: the written float goes up again ahead
+        // of the next submission (play47 wrote title memory alone, and the
+        // card read the title's bound).
+        crate::heapfeed::layer_wrote((address + LIMITS) as usize + upper * 4, 4);
     }
     if kept.bounds.len() > 64 {
         kept.bounds.clear();
@@ -161,6 +168,8 @@ pub(crate) fn bound(address: u64, size: u32) {
             more = ?read(LIMITS + 8, 2),
             curves = ?read(CURVES, 8),
             blend = read(BLEND, 1)[0],
+            fixed = ?read(1008, 8),
+            manual = read(1040, 1)[0],
             fed = crate::heapfeed::holds(address, u64::from(size)),
             "exposure: the title's bounds of its exposure (log2) and the upper one written (LARP_EXPOSURE_DROP, \
              LARP_EXPOSURE_SWEEP)"
