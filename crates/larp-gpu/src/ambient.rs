@@ -82,6 +82,12 @@ const RAY_MISS: &str = "06bb6e728c7c99bf";
 /// (`crate::pipeline::make` `rt_resolve_left_out`) what no pass writes in a
 /// frame would otherwise keep what an earlier one left.
 const SPATIAL_FILTER: &str = "ff6fdf23ce0b9048";
+/// `CS_SpatialFilterAlpha_08e7839f`: the filter of the reflections of
+/// transparent surfaces (glass, an aquarium, a glass table top). On a host without ray queries every one of their rays misses and brings the sky,
+/// and nothing scaled it: glass indoors shone white (play60, play61; with
+/// its screen-space rays left out too). Behind it the images it writes are
+/// scaled by [`alpha_scale`].
+const SPATIAL_FILTER_ALPHA: &str = "0b922bb75dab88ed";
 
 /// What the misses' reflection keeps on a host without ray queries
 /// ([`miss_scale`]): every reflected ray misses there, and a miss reflects
@@ -133,6 +139,25 @@ const IS_GATHER: u8 = 2;
 const IS_BENT_CONES: u8 = 3;
 const IS_RAY_MISS: u8 = 4;
 const IS_PROBES: u8 = 5;
+const IS_ALPHA_FILTER: u8 = 6;
+
+/// The images the transparent surfaces' reflection filter writes
+/// ([`SPATIAL_FILTER_ALPHA`]), as [`PROBE_OUTS`] are kept.
+static ALPHA_OUTS: Mutex<Vec<(Weak<HostTexture>, DXGI_FORMAT)>> = Mutex::new(Vec::new());
+
+/// What the transparent surfaces' filtered reflections keep behind their
+/// filter on a host without ray queries (`LARP_RT_ALPHA_SCALE`, 0 unless
+/// set: cleared; 1: as the title made them), where [`reflections_cleared`].
+fn alpha_scale() -> f32 {
+    static SCALE: OnceLock<f32> = OnceLock::new();
+    *SCALE.get_or_init(|| {
+        std::env::var("LARP_RT_ALPHA_SCALE")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|s| s.is_finite() && *s >= 0.0)
+            .unwrap_or(0.0)
+    })
+}
 
 /// The screen probes' temporal resolves (`CS_ScreenProbes_TemporalResolve`,
 /// its `_ReflectiveCaustics` and `_CB` forms, of both its source versions):
@@ -491,6 +516,7 @@ pub(crate) fn binding(hash: Option<&str>) {
         Some(BENT_CONES) if on() => IS_BENT_CONES,
         Some(RAY_MISS) if reflections_cleared() => IS_RAY_MISS,
         Some(h) if probe_sweeping() && PROBES.contains(&h) => IS_PROBES,
+        Some(SPATIAL_FILTER_ALPHA) if reflections_cleared() && alpha_scale() < 1.0 => IS_ALPHA_FILTER,
         _ => NONE,
     };
     CURRENT.set(now);
@@ -498,7 +524,13 @@ pub(crate) fn binding(hash: Option<&str>) {
 
 /// An image the probes' resolve writes ([`PROBE_OUTS`]), kept if new and said.
 fn probe_out(copy: &std::sync::Arc<HostTexture>) {
-    let mut outs = PROBE_OUTS.lock().unwrap_or_else(|e| e.into_inner());
+    keep_out(&PROBE_OUTS, copy, "screen probes: an image their resolve writes (LARP_RT_PROBE_SWEEP)");
+}
+
+/// `copy` kept in `outs` if new (at most [`PROBE_OUTS_MOST`]), and said
+/// with `what`.
+fn keep_out(outs: &Mutex<Vec<(Weak<HostTexture>, DXGI_FORMAT)>>, copy: &std::sync::Arc<HostTexture>, what: &str) {
+    let mut outs = outs.lock().unwrap_or_else(|e| e.into_inner());
     outs.retain(|(w, _)| w.strong_count() > 0);
     if outs.iter().any(|(w, _)| w.upgrade().is_some_and(|k| std::sync::Arc::ptr_eq(&k, copy))) || outs.len() >= PROBE_OUTS_MOST {
         return;
@@ -512,7 +544,7 @@ fn probe_out(copy: &std::sync::Arc<HostTexture>) {
         format = d.Format.0,
         levels = d.MipLevels,
         layers = d.DepthOrArraySize,
-        "screen probes: an image their resolve writes (LARP_RT_PROBE_SWEEP)"
+        "{what}"
     );
 }
 
@@ -526,6 +558,12 @@ pub(crate) fn seen(copy: &std::sync::Arc<HostTexture>, unordered: bool) {
     if now == IS_PROBES {
         if unordered {
             probe_out(copy);
+        }
+        return;
+    }
+    if now == IS_ALPHA_FILTER {
+        if unordered {
+            keep_out(&ALPHA_OUTS, copy, "transparent reflections: an image their filter writes, scaled behind it (LARP_RT_ALPHA_SCALE)");
         }
         return;
     }
@@ -580,6 +618,17 @@ pub(crate) fn seen(copy: &std::sync::Arc<HostTexture>, unordered: bool) {
 pub(crate) fn dispatched(list: &HostList, state: &mut crate::draw::State, hash: &str) {
     if READS_STENCIL.replace(false) && GIVEN_UP.get().is_none() {
         make_mask(list, state);
+    }
+    if hash == SPATIAL_FILTER_ALPHA && reflections_cleared() && alpha_scale() < 1.0 && GIVEN_UP.get().is_none() {
+        let outs: Vec<_> = ALPHA_OUTS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        for (weak, format) in outs {
+            if let Some(target) = weak.upgrade()
+                && clearable(format)
+            {
+                scale_pass(list, state, &target, format, alpha_scale(), false);
+            }
+        }
+        return;
     }
     if probe_sweeping() && PROBES.contains(&hash) && GIVEN_UP.get().is_none() {
         if let Some(k) = probe_step() {
