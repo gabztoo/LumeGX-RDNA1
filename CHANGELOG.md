@@ -17,10 +17,6 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   them right and darkened the street). `LARP_EXPOSURE_DROP` lowers the upper bound in
   `PS_CalculateExposure`'s constants by some EV, so the title's own shader clamps to it;
   `LARP_EXPOSURE_SWEEP=1` steps 0-5 EV for choosing by eye.
-- **No white veil over rooms in daylight** (09/12/2026, RX 5700 XT): on a host without ray queries
-  the diffusion in-scattering (`CS_ApplyDiffusionInScattering`, the light the air scatters) is left
-  out; with it every room in daylight stood under a white veil, and left out in turn by the sweep
-  below the room came out clear (play65). `LARP_DIFFUSION=1` keeps it.
 - **A sweep over the passes that add light to the finished frame** (09/12/2026, test switch
   `LARP_POST_SWEEP=1`): a house in daylight stood under a white veil with streaks of light on the
   RX 5700 XT, with the ambient fill at 0 and with the exposure 5 EV lower alike (play63, play64).
