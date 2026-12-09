@@ -2058,6 +2058,23 @@ fn ssr_left_out(shaders: &[Arc<Shader>]) -> bool {
         })
 }
 
+/// The fog volumes' proxies (`PS_FogVolumeProxy`: each of the title's local
+/// fog volumes put into the froxel grid the scattering volume lights), on a
+/// host without ray queries: the haze the title puts inside houses lit up as
+/// if no wall held the sun back, and facing a window or a door the sun came
+/// through the whole room went white (play63-play72, RX 5700 XT). Left out
+/// alone the white was gone and the world's fog stayed (play73); the bloom,
+/// glare, flares, volumetric light and in-scattering left out did not take
+/// it away. Why the volume lights it so is not known. `LARP_FOG_VOLUMES=1`
+/// keeps them.
+fn fog_volumes_left_out(shaders: &[Arc<Shader>]) -> bool {
+    const PROXY: &str = "PS_FogVolumeProxy";
+    static KEEP: OnceLock<bool> = OnceLock::new();
+    !*KEEP.get_or_init(|| std::env::var("LARP_FOG_VOLUMES").is_ok_and(|v| v.trim() == "1"))
+        && !larp_shader::emit::host_ray_queries()
+        && shaders.iter().any(|s| entry_name(&s.container).is_some_and(|n| n.starts_with(PROXY)))
+}
+
 fn named_left_out(shaders: &[Arc<Shader>]) -> bool {
     let parts = leave_out_named();
     !parts.is_empty()
@@ -2150,6 +2167,12 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
         return Some(
             "screen-space reflections of opaque surfaces on a host without ray tracing: their raw hits made white \
              specks on floors indoors (LARP_SSR=1 keeps them)",
+        );
+    }
+    if fog_volumes_left_out(shaders) {
+        return Some(
+            "the fog volumes' proxies on a host without ray tracing: the haze in houses lit up as if no wall held \r
+             the sun back and a window in view turned the room white (LARP_FOG_VOLUMES=1 keeps them)",
         );
     }
     if skinned_left_out(shaders) {
