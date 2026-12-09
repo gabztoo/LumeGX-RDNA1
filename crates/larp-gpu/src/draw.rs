@@ -1897,9 +1897,10 @@ fn heap_pass_threads() -> usize {
 }
 
 /// The fewest slots a thread of the heap pass is given: fewer are looked at
-/// on fewer threads (a thread costs some tens of microseconds to start).
+/// on fewer threads (a thread costs some tens of microseconds to start, a
+/// slot some 11 us: play45 looked at 800 a frame).
 #[cfg(not(feature = "diagnostics"))]
-const HEAP_PASS_LEAST: usize = 512;
+const HEAP_PASS_LEAST: usize = 64;
 
 /// The title's view heap, for the heap pass's helper threads ([`look_at_slots`]).
 #[cfg(not(feature = "diagnostics"))]
