@@ -1,6 +1,9 @@
 //! The LumeGX launcher (`LumeGX Launcher.exe`): what `launcher.ps1` did, as a native window with
 //! no script behind it.
 //!
+//! Based on the Clancy launcher (ka1qux/clancy-larp v1.6.2, `clancy-launcher` and `clancy-net`,
+//! GPL-3.0-or-later as this project); its own look here (`ui.rs`).
+//!
 //! Arguments: `--lang en|pt` (the launcher's language, over `launcher.ini`); `--page 0..5` (the
 //! page it opens on); `--dry-run` (no window: prints what PLAY would write and start, to the
 //! console it was started from); `--update` (no window: what the update button does, told
