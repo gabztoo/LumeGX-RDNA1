@@ -437,9 +437,11 @@ pub(crate) fn stencil_read(copy: &std::sync::Arc<HostTexture>, format: u32) {
 /// Whether an image in `format` can be cleared by the scaling pass (a typed
 /// unordered view it stores four floats through).
 fn clearable(format: DXGI_FORMAT) -> bool {
-    matches!(
+    whole_number(format)
+        || matches!(
         format,
         DXGI_FORMAT_R16G16B16A16_FLOAT
+            | DXGI_FORMAT_R8G8_UNORM
             | DXGI_FORMAT_R11G11B10_FLOAT
             | DXGI_FORMAT_R32G32B32A32_FLOAT
             | DXGI_FORMAT_R16G16_FLOAT
@@ -448,6 +450,12 @@ fn clearable(format: DXGI_FORMAT) -> bool {
             | DXGI_FORMAT_R8G8B8A8_UNORM
             | DXGI_FORMAT_R10G10B10A2_UNORM
     )
+}
+
+/// Whether `format` is one of whole numbers the scaling pass clears
+/// ([`CLEAR_UINT`]): light packed as R9G9B9E5 into R32_UINT, counters.
+fn whole_number(format: DXGI_FORMAT) -> bool {
+    matches!(format, DXGI_FORMAT_R32_UINT | DXGI_FORMAT_R16_UINT | DXGI_FORMAT_R8_UINT)
 }
 
 /// For the window's title: the fill and the misses' scale while sweeping.
@@ -796,6 +804,11 @@ fn scale_pass(
 ) {
     let Some(host) = crate::host::host() else { return };
     let Some(pass) = pass(&host.device) else { return };
+    // Whole numbers are only cleared ([`CLEAR_UINT`]).
+    let whole = whole_number(format);
+    if whole && (scale > 0.0 || show) {
+        return;
+    }
     // SAFETY: a live resource.
     let d = unsafe { target.texture.GetDesc() };
     let (width, height) = (d.Width as u32, d.Height);
@@ -847,7 +860,7 @@ fn scale_pass(
         list7.Barrier(&[barrier_group(&into)]);
         l.SetDescriptorHeaps(&[Some(pass.views.clone())]);
         l.SetComputeRootSignature(&pass.root);
-        l.SetPipelineState(&pass.clear);
+        l.SetPipelineState(if whole { &pass.clear_uint } else { &pass.clear });
         l.SetComputeRoot32BitConstants(0, constants.len() as u32, constants.as_ptr().cast(), 0);
         l.SetComputeRootDescriptorTable(1, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu + u64::from(slot * pass.step) });
         l.Dispatch(width.div_ceil(BLOCK), height.div_ceil(BLOCK), 1);
@@ -1128,6 +1141,23 @@ void main(uint3 id : SV_DispatchThreadID)
 }
 ";
 
+/// [`CLEAR`] for an image of whole numbers (light the title packs as
+/// R9G9B9E5 into R32_UINT, its R16 and R8 counters): zeros, with the same
+/// root signature and constants.
+const CLEAR_UINT: &str = r"
+RWTexture2D<uint> target : register(u0);
+cbuffer C : register(b0) {
+    float scale; uint width; uint height; uint flags;
+    uint stencil_width; uint stencil_height; uint words; uint unused;
+};
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= width || id.y >= height) return;
+    target[id.xy] = 0u;
+}
+";
+
 /// The interior mask ([`make_mask`]): a thread a dword of the mask, four
 /// cells of 2 x 2 stencil texels, each cell's byte the count of its texels
 /// with one of `bits` (the stencil is in the green channel of both views of
@@ -1171,6 +1201,8 @@ struct Pass {
     /// the surfaces' mean light into for the fill.
     average: ID3D12PipelineState,
     level: ID3D12Resource,
+    /// [`CLEAR_UINT`]'s, with the same root signature.
+    clear_uint: ID3D12PipelineState,
     /// [`CLEAR`]'s, with the same root signature.
     clear: ID3D12PipelineState,
     /// [`MASK`]'s, with the same root signature; none where it could not be
@@ -1241,6 +1273,7 @@ impl Pass {
         let code = crate::host::compile(SOURCE, s!("main"), s!("cs_5_1"))?;
         let average_code = crate::host::compile(AVERAGE, s!("main"), s!("cs_5_1"))?;
         let clear_code = crate::host::compile(CLEAR, s!("main"), s!("cs_5_1"))?;
+        let clear_uint_code = crate::host::compile(CLEAR_UINT, s!("main"), s!("cs_5_1"))?;
         // SAFETY: the descriptions point at live parameters, ranges and code;
         // the blob's bytes are used before it is dropped; plain creations
         // and queries.
@@ -1281,6 +1314,14 @@ impl Pass {
                 &mut level,
             )?;
             let level = level.ok_or_else(windows::core::Error::empty)?;
+            let clear_uint: ID3D12PipelineState = device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&root),
+                CS: D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: clear_uint_code.as_ptr().cast(),
+                    BytecodeLength: clear_uint_code.len(),
+                },
+                ..Default::default()
+            })?;
             let clear: ID3D12PipelineState = device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 pRootSignature: std::mem::transmute_copy(&root),
                 CS: D3D12_SHADER_BYTECODE { pShaderBytecode: clear_code.as_ptr().cast(), BytecodeLength: clear_code.len() },
@@ -1315,6 +1356,7 @@ impl Pass {
                 average,
                 level,
                 clear,
+                clear_uint,
                 mask,
             })
         }
