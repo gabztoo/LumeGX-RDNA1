@@ -6,6 +6,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Added
+- **Crowd, traffic and draw distance in F10** (09/12/2026, from larpcity a55161f6): a Performance
+  tab with live sliders for pedestrian density, vehicle density (the title's density getters'
+  results scaled, build 1.0.2.1) and a draw distance scale over the object and grass detail
+  distances and the small object cull size (`LARP_CROWD_DENSITY`, `LARP_TRAFFIC_DENSITY`,
+  `LARP_DRAW_SCALE`). On the RX 5700 XT the frame grows some 10 ms per thousand draws on the CPU
+  and the card alike (play52), so fewer things on screen is the largest lever left.
 - **A ceiling for the title's auto exposure** (09/12/2026, RX 5700 XT): rooms in daylight blew out
   white, the exposure opening without the bounce light ray tracing gives them (F10 Exposure -2 put
   them right and darkened the street). `LARP_EXPOSURE_DROP` lowers the upper bound in
