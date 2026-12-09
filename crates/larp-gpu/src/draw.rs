@@ -1981,8 +1981,11 @@ struct Picks {
     slots: crate::host::FastMap<u32, Picked>,
     /// (entry, slot) of the slots whose record names a table entry.
     by_entry: std::collections::BTreeSet<(u32, u32)>,
-    /// The slots of each watched range.
-    by_watch: crate::host::FastMap<(u64, u64), std::collections::BTreeSet<u32>>,
+    /// The slots of each watched range: those of at most [`SHORT_WATCH`]
+    /// bytes in the order of their start, so that a change of copies finds its own by a range (a look at every watch of the heap, some 80,000, was
+    /// a few ms of every pass); the longer ones apart, looked at each.
+    short_watch: std::collections::BTreeMap<(u64, u64), std::collections::BTreeSet<u32>>,
+    long_watch: crate::host::FastMap<(u64, u64), std::collections::BTreeSet<u32>>,
     /// Per host copy that slots' views read (by the copy's address): what
     /// they read of it ([`Span`]). Kept as slots are taken and put: a pass
     /// refreshes each copy over the span its views cover, and working the
@@ -1993,6 +1996,9 @@ struct Picks {
     views: u32,
 }
 
+/// The longest watched range [`Picks`] finds by its start ([`Picks::short_watch`]).
+const SHORT_WATCH: u64 = 4 << 20;
+
 /// The views of [`Picks`]' slots that read one host copy: where they begin
 /// and end in title memory, each with the number of views there. The span
 /// they cover is from the lowest beginning to the highest end.
@@ -2000,6 +2006,19 @@ struct Span {
     shadow: std::sync::Arc<crate::shadow::Shadow>,
     from: std::collections::BTreeMap<u64, u32>,
     to: std::collections::BTreeMap<u64, u32>,
+}
+
+impl Picked {
+    /// Whether it is what `other` is: the same copy and range of it, the
+    /// same watch, the same table entry.
+    fn same_as(&self, other: &Picked) -> bool {
+        let copy = match (&self.copy, &other.copy) {
+            (None, None) => true,
+            (Some(a), Some(b)) => std::sync::Arc::ptr_eq(&a.0, &b.0) && (a.1, a.2) == (b.1, b.2),
+            _ => false,
+        };
+        copy && self.watch == other.watch && self.entry == other.entry
+    }
 }
 
 impl Picks {
@@ -2025,10 +2044,17 @@ impl Picks {
                 self.views -= 1;
             }
         }
-        if let Some(at) = self.by_watch.get_mut(&was.watch) {
+        if was.watch.1 - was.watch.0 <= SHORT_WATCH {
+            if let Some(at) = self.short_watch.get_mut(&was.watch) {
+                at.remove(&slot);
+                if at.is_empty() {
+                    self.short_watch.remove(&was.watch);
+                }
+            }
+        } else if let Some(at) = self.long_watch.get_mut(&was.watch) {
             at.remove(&slot);
             if at.is_empty() {
-                self.by_watch.remove(&was.watch);
+                self.long_watch.remove(&was.watch);
             }
         }
         Some(was)
@@ -2048,7 +2074,11 @@ impl Picks {
             *span.to.entry(*to).or_default() += 1;
             self.views += 1;
         }
-        self.by_watch.entry(picked.watch).or_default().insert(slot);
+        if picked.watch.1 - picked.watch.0 <= SHORT_WATCH {
+            self.short_watch.entry(picked.watch).or_default().insert(slot);
+        } else {
+            self.long_watch.entry(picked.watch).or_default().insert(slot);
+        }
         self.slots.insert(slot, picked);
     }
 
@@ -3954,7 +3984,18 @@ impl State {
                 let released = slots.len();
                 if !changes.is_empty() {
                     let changes = joined(changes);
-                    for (watch, at) in &picks.by_watch {
+                    // A short watch that meets a change begins less than its
+                    // length before it ends; its slots, once per change met
+                    // (made unique below).
+                    for &(start, end) in &changes {
+                        let first = (start.saturating_sub(SHORT_WATCH), 0);
+                        for (watch, at) in picks.short_watch.range(first..(end, 0)) {
+                            if watch.1 > start {
+                                slots.extend(at.iter().copied());
+                            }
+                        }
+                    }
+                    for (watch, at) in &picks.long_watch {
                         if meets(&changes, *watch) {
                             slots.extend(at.iter().copied());
                         }
@@ -4022,6 +4063,13 @@ impl State {
         // of a slot does; the pass's own record of them is kept here, in order.
         #[cfg(not(feature = "diagnostics"))]
         for (&index, now) in slots.iter().zip(look_at_slots(heap, host, &slots, &alive, &GONE)) {
+            // A slot whose view reads what it read (the title wrote the same
+            // record again, most of them): the pass's record of it stands.
+            if let (Some(now), Some(was)) = (&now, picks.slots.get(&index))
+                && now.same_as(was)
+            {
+                continue;
+            }
             picks.take(index);
             if let Some(now) = now {
                 picks.put(index, now);
@@ -4087,12 +4135,11 @@ impl State {
         // Per host copy, the span its picked views cover ([`Picks`]' own).
         let asks_at = time_now();
         let views = picks.views;
-        let spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> = picks
+        let spans: Vec<(&std::sync::Arc<crate::shadow::Shadow>, u64, u64)> = picks
             .spans
             .values()
-            .filter_map(|span| Some((span.shadow.clone(), *span.from.keys().next()?, *span.to.keys().next_back()?)))
+            .filter_map(|span| Some((&span.shadow, *span.from.keys().next()?, *span.to.keys().next_back()?)))
             .collect();
-        drop(kept);
         let bytes: u64 = spans.iter().map(|s| s.2 - s.1).sum();
         // Memory that is not write-watched is copied whole by every refresh.
         // It was once refreshed only every 120 frames (unmapped pages read
@@ -4104,7 +4151,8 @@ impl State {
         static WHOLE: std::sync::Mutex<Option<crate::host::FastMap<usize, u64>>> = std::sync::Mutex::new(None);
         let mut whole = WHOLE.lock().unwrap_or_else(|e| e.into_inner());
         let whole = whole.get_or_insert_with(Default::default);
-        for (shadow, from, to) in &spans {
+        let mut asks = Vec::with_capacity(spans.len());
+        for &(shadow, from, to) in &spans {
             if shadow.unwatched() {
                 // By the copy's number: a copy made where one let go was
                 // (`shadow::let_go_idle`) has never been refreshed.
@@ -4118,11 +4166,16 @@ impl State {
                     }
                 }
             }
-            shadow.refresh(list, *from, to - from, Ask::sized(Who::HeapViews, to - from));
+            asks.push((shadow, from, to - from, Ask::sized(Who::HeapViews, to - from)));
         }
-        took_n(crate::list::SITE_HEAP_PASS_ASKS, asks_at, spans.len() as u64);
+        // Taken into the list under one lock of its deferred steps.
+        crate::shadow::Shadow::refresh_many(list, &asks);
+        drop(asks);
+        let spans = spans.len();
+        drop(kept);
+        took_n(crate::list::SITE_HEAP_PASS_ASKS, asks_at, spans as u64);
         HEAP_PASS_VIEWS[0].fetch_add(slots.len() as u64, Ordering::Relaxed);
-        HEAP_PASS_VIEWS[1].fetch_add(spans.len() as u64, Ordering::Relaxed);
+        HEAP_PASS_VIEWS[1].fetch_add(spans as u64, Ordering::Relaxed);
         HEAP_BUFFER_PASSES.fetch_add(1, Ordering::Relaxed);
         HEAP_BUFFER_MICROS.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
         took_at(crate::list::SITE_HEAP_PASS, pass_at);
@@ -4134,7 +4187,7 @@ impl State {
             tracing::debug!(
                 slots = slots.len(),
                 views,
-                copies = spans.len(),
+                copies = spans,
                 mb = bytes >> 20,
                 ms = started.elapsed().as_millis(),
                 "buffer views picked by index: those of the heap made ready"

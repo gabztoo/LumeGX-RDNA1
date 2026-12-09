@@ -11231,6 +11231,21 @@ impl HostList {
         }
     }
 
+    /// [`HostList::defer_refresh`] of each of `asks` (copy, address, length,
+    /// who asks), under one lock of the list's deferred steps.
+    pub(crate) fn defer_refreshes(&self, asks: &[(&std::sync::Arc<crate::shadow::Shadow>, usize, usize, Ask)]) {
+        if asks.is_empty() {
+            return;
+        }
+        let mut deferred = self.deferred();
+        for &(shadow, address, len, ask) in asks {
+            let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
+            if deferred.refreshed.insert(key) {
+                deferred.copies.push(Step::Refresh(shadow.clone(), address, len, ask));
+            }
+        }
+    }
+
     /// Brings exactly `[address, address + len)` of a buffer's host copy up
     /// to date when the list is submitted, copied whole (`Step::Exact`),
     /// once per range until a title copy intervenes; keeps the copy alive

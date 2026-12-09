@@ -1834,6 +1834,24 @@ impl Shadow {
         list.defer_refresh(self, address as usize, len as usize, ask);
     }
 
+    /// [`Shadow::refresh`] of many ranges of copies by `list`, each
+    /// `(copy, address, len, ask)`: the steps of those whose card buffer is
+    /// not the layer's taken into the list under one lock
+    /// (`HostList::defer_refreshes`).
+    pub(crate) fn refresh_many(list: &HostList, asks: &[(&Arc<Self>, u64, u64, crate::askwhy::Ask)]) {
+        let _zone = larp_tracy::zone_fine!("mirror: refreshes asked together");
+        let mut steps = Vec::with_capacity(asks.len());
+        for &(shadow, address, len, ask) in asks {
+            if shadow.owned {
+                shadow.owned_use(list, address, len, ask);
+                continue;
+            }
+            let len = len.min(shadow.start + shadow.len - address);
+            steps.push((shadow, address as usize, len as usize, ask));
+        }
+        list.defer_refreshes(&steps);
+    }
+
     /// Diagnostics (the bind path's repeat check, `crate::draw`): whether
     /// [`Shadow::refresh`] of `len` bytes at `address` in `list` would push
     /// nothing now: the list asked it since its refreshes were last emptied,
