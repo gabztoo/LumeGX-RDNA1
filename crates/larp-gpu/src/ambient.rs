@@ -15,7 +15,7 @@
 //! So after the pass that writes the lit scene's colour
 //! (`CS_ApplyCombinedDeferred`, [`COMBINE`]), a pass of ours adds to each
 //! pixel its colour from the G-buffer (squared, near enough to linear for a
-//! fill) times the fill ([`fill`]) times its ambient occlusion, into the
+//! fill) times the fill times its ambient occlusion, into the
 //! shadows only (a pixel already as bright as the fill gets less of it, one
 //! twice as bright none: a constant added everywhere made the whole room a
 //! flat grey-green, the sun's patch through the window included). The
@@ -33,7 +33,15 @@
 //! title's next draw or dispatch sets its own again
 //! (`crate::draw::State::after_foreign`).
 //!
-//! `LARP_AMBIENT_FILL=<value>` sets the fill (0: off); by default it is on
+//! The fill is a share ([`fill`]) of the mean light of the surfaces in view,
+//! which a first dispatch of ours works out ([`AVERAGE`]): the light a room
+//! bounces follows the light that comes into it. It was a constant once, in
+//! the scene's own units, and the title's auto exposure, which does not see
+//! it, opened over it in rooms the sun lights through a window: any fill
+//! blew such a room out white, none left it dark but for the sun's patch
+//! (play49, RX 5700 XT).
+//!
+//! `LARP_AMBIENT_FILL=<value>` sets the share (0: off); by default it is on
 //! where the walks are empty, at [`DEFAULT_FILL`] (chosen by eye in the
 //! interview room, against the console's picture). With
 //! `LARP_AMBIENT_FILL_SWEEP=1` the fill steps through [`SWEEP`] every few
@@ -83,8 +91,10 @@ const DEFAULT_MISS_SCALE: f32 = 0.25;
 /// The scales a sweep of it steps through (`LARP_RT_MISS_SWEEP=1`).
 const MISS_SWEEP: [f32; 4] = [0.0, 0.25, 0.5, 1.0];
 
-/// The fill where nothing asks for another (found by eye in the interview
-/// room, `LARP_AMBIENT_FILL_SWEEP`).
+/// The fill's share of the surfaces' mean light where nothing asks for
+/// another (0.3 was found by eye in the interview room when the fill was a
+/// constant; kept until a sweep in a room in daylight picks one,
+/// `LARP_AMBIENT_FILL_SWEEP`).
 const DEFAULT_FILL: f32 = 0.3;
 /// The occlusion's power where `LARP_AMBIENT_AO` asks for no other.
 const DEFAULT_AO_POWER: f32 = 2.0;
@@ -540,6 +550,8 @@ pub(crate) fn dispatched(list: &HostList, state: &mut crate::draw::State, hash: 
     };
     let into = barrier(D3D12_BARRIER_SYNC_ALL_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING);
     let out = barrier(D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_ALL_SHADING);
+    // The mean written before the fill reads it.
+    let between = barrier(D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING);
     let group = |g: &D3D12_GLOBAL_BARRIER| D3D12_BARRIER_GROUP {
         Type: D3D12_BARRIER_TYPE_GLOBAL,
         NumBarriers: 1,
@@ -563,6 +575,12 @@ pub(crate) fn dispatched(list: &HostList, state: &mut crate::draw::State, hash: 
         l.SetPipelineState(&pass.pipeline);
         l.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
         l.SetComputeRootDescriptorTable(1, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu + u64::from(slot * pass.step) });
+        l.SetComputeRootUnorderedAccessView(2, pass.level.GetGPUVirtualAddress());
+        // The surfaces' mean light, then the fill that reads it.
+        l.SetPipelineState(&pass.average);
+        l.Dispatch(1, 1, 1);
+        list7.Barrier(&[group(&between)]);
+        l.SetPipelineState(&pass.pipeline);
         l.Dispatch(width.div_ceil(BLOCK), height.div_ceil(BLOCK), 1);
         list7.Barrier(&[group(&out)]);
     }
@@ -883,11 +901,16 @@ const SOURCE: &str = r"
 RWTexture2D<float4> scene : register(u0);
 Texture2D<float4> albedo : register(t0);
 Texture2D<float4> bent : register(t1);
-cbuffer C : register(b0) { float fill; uint width; uint height; float power; };
+RWByteAddressBuffer level : register(u1);
+cbuffer C : register(b0) { float factor; uint width; uint height; float power; };
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID)
 {
     if (id.x >= width || id.y >= height) return;
+    // The fill: the factor times the mean light of the surfaces in view
+    // ([`AVERAGE`]), as the light a room bounces follows what comes in.
+    float fill = factor * asfloat(level.Load(0));
+    if (!(fill > 0.0)) return;
     float3 a = albedo[id.xy].rgb;
     float ao = 1.0;
     if (power > 0.0)
@@ -900,6 +923,50 @@ void main(uint3 id : SV_DispatchThreadID)
     float into = saturate(1.0 - lit / (2.0 * fill));
     c.rgb += a * a * (fill * ao * into);
     scene[id.xy] = c;
+}
+";
+
+/// The mean light of the surfaces in view, for the fill ([`SOURCE`]): one
+/// group, its threads on a grid of the scene's colour every 8 texels, the
+/// texels whose G-buffer colour is black left out (the sky, the window's
+/// view, what the G-buffer does not hold), and any not finite. Written as a
+/// float at byte 0 of `u1` (0 with nothing counted).
+const AVERAGE: &str = r"
+RWTexture2D<float4> scene : register(u0);
+Texture2D<float4> albedo : register(t0);
+RWByteAddressBuffer level : register(u1);
+cbuffer C : register(b0) { float factor; uint width; uint height; float power; };
+groupshared float sums[256];
+groupshared float counts[256];
+[numthreads(16, 16, 1)]
+void main(uint3 t : SV_GroupThreadID)
+{
+    uint i = t.y * 16 + t.x;
+    float s = 0.0;
+    float n = 0.0;
+    for (uint y = t.y * 8 + 4; y < height; y += 128) {
+        for (uint x = t.x * 8 + 4; x < width; x += 128) {
+            float3 a = albedo[uint2(x, y)].rgb;
+            if (max(a.r, max(a.g, a.b)) < 0.02) continue;
+            float lit = dot(scene[uint2(x, y)].rgb, float3(0.2126, 0.7152, 0.0722));
+            // Not finite, or a texel the title wrote no light into: out.
+            if (!(lit >= 0.0 && lit < 65504.0)) continue;
+            s += lit;
+            n += 1.0;
+        }
+    }
+    sums[i] = s;
+    counts[i] = n;
+    GroupMemoryBarrierWithGroupSync();
+    for (uint k = 128; k > 0; k >>= 1) {
+        if (i < k) {
+            sums[i] += sums[i + k];
+            counts[i] += counts[i + k];
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+    if (i == 0)
+        level.Store(0, asuint(counts[0] > 0.0 ? sums[0] / counts[0] : 0.0));
 }
 ";
 
@@ -987,6 +1054,10 @@ struct Pass {
     step: u32,
     root: ID3D12RootSignature,
     pipeline: ID3D12PipelineState,
+    /// [`AVERAGE`]'s, with the same root signature, and the buffer it writes
+    /// the surfaces' mean light into for the fill.
+    average: ID3D12PipelineState,
+    level: ID3D12Resource,
     /// [`CLEAR`]'s, with the same root signature.
     clear: ID3D12PipelineState,
     /// [`MASK`]'s, with the same root signature; none where it could not be
@@ -1038,6 +1109,14 @@ impl Pass {
                 },
                 ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
             },
+            // u1: the surfaces' mean light ([`AVERAGE`]), a buffer of ours.
+            D3D12_ROOT_PARAMETER {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV,
+                Anonymous: D3D12_ROOT_PARAMETER_0 {
+                    Descriptor: D3D12_ROOT_DESCRIPTOR { ShaderRegister: 1, RegisterSpace: 0 },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            },
         ];
         let desc = D3D12_ROOT_SIGNATURE_DESC {
             NumParameters: params.len() as u32,
@@ -1047,6 +1126,7 @@ impl Pass {
             Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
         };
         let code = crate::host::compile(SOURCE, s!("main"), s!("cs_5_1"))?;
+        let average_code = crate::host::compile(AVERAGE, s!("main"), s!("cs_5_1"))?;
         let clear_code = crate::host::compile(CLEAR, s!("main"), s!("cs_5_1"))?;
         // SAFETY: the descriptions point at live parameters, ranges and code;
         // the blob's bytes are used before it is dropped; plain creations
@@ -1062,6 +1142,32 @@ impl Pass {
                 CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
                 ..Default::default()
             })?;
+            let average: ID3D12PipelineState = device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&root),
+                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: average_code.as_ptr().cast(), BytecodeLength: average_code.len() },
+                ..Default::default()
+            })?;
+            // The mean's buffer: one float, written and read on the card alone.
+            let mut level: Option<ID3D12Resource> = None;
+            device.CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                D3D12_HEAP_FLAG_NONE,
+                &D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                    Width: 256,
+                    Height: 1,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                    Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                    ..Default::default()
+                },
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &mut level,
+            )?;
+            let level = level.ok_or_else(windows::core::Error::empty)?;
             let clear: ID3D12PipelineState = device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 pRootSignature: std::mem::transmute_copy(&root),
                 CS: D3D12_SHADER_BYTECODE { pShaderBytecode: clear_code.as_ptr().cast(), BytecodeLength: clear_code.len() },
@@ -1093,6 +1199,8 @@ impl Pass {
                 views,
                 root,
                 pipeline,
+                average,
+                level,
                 clear,
                 mask,
             })
