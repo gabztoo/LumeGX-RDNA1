@@ -811,6 +811,16 @@ fn scale_pass(
     }
     // SAFETY: a live resource.
     let d = unsafe { target.texture.GetDesc() };
+    // A view of one 2D image only: an array's or a volume's view of that
+    // kind is an invalid call, which removes the device (play62: a filter
+    // taken for the transparent reflections' wrote 32x16 arrays of 64).
+    if d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || d.DepthOrArraySize != 1 {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::warn!(layers = d.DepthOrArraySize, "scaling pass: an image of several layers is left as it is (said once)");
+        });
+        return;
+    }
     let (width, height) = (d.Width as u32, d.Height);
     // The mask, where one is made of a stencil of these reflections' shape
     // (not one of an earlier render size) and the scale is one to blend.
