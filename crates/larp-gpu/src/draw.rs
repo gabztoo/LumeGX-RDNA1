@@ -5376,7 +5376,8 @@ impl State {
         if x == 0 {
             return true;
         }
-        if !self.bind_mesh_records(list, p, r) {
+        let mut laps = crate::census::Laps::start();
+        if !self.bind_mesh_records(list, p, r, &mut laps) {
             return false;
         }
         #[cfg(feature = "diagnostics")]
@@ -5457,6 +5458,7 @@ impl State {
             // (the title's index buffer is set again at its next indexed draw)
             self.input_index = None;
         }
+        laps.lap(crate::census::STEP_R_RECORD);
         self.mesh_records_done(list, p, r, base);
         true
     }
@@ -5466,16 +5468,24 @@ impl State {
     /// (and their tables) in the compute ones' place, then the draw's (our vertex shader and
     /// the title's pixel stage), which leaves the draw's pipeline set. False if either cannot
     /// run.
-    fn bind_mesh_records(&mut self, list: &HostList, p: &HostPipeline, r: &MeshRecords) -> bool {
+    fn bind_mesh_records(
+        &mut self,
+        list: &HostList,
+        p: &HostPipeline,
+        r: &MeshRecords,
+        laps: &mut crate::census::Laps,
+    ) -> bool {
         std::mem::swap(&mut self.graphics, &mut self.compute);
         self.table_slots.swap(0, 1);
         let bound = self.bind(list, &r.cs, true);
         std::mem::swap(&mut self.graphics, &mut self.compute);
         self.table_slots.swap(0, 1);
+        laps.lap(crate::census::STEP_R_BIND_CS);
         if !bound || !self.bind(list, p, false) || !self.input_buffers(list, p.slots, false) {
             return false;
         }
         self.targets_used(list);
+        laps.lap(crate::census::STEP_R_BIND_DRAW);
         true
     }
 
@@ -5587,7 +5597,8 @@ impl State {
         // (an earlier pass of the layer's may have bound its own compute pipeline and root)
         self.host_pipeline = 0;
         self.host_roots[1] = 0;
-        if !self.bind_mesh_records(list, p, r) {
+        let mut laps = crate::census::Laps::start();
+        if !self.bind_mesh_records(list, p, r, &mut laps) {
             return false;
         }
         #[cfg(feature = "diagnostics")]
@@ -5623,6 +5634,7 @@ impl State {
         if self.topology_set {
             self.set_topology(list, self.topology);
         }
+        laps.lap(crate::census::STEP_R_DEFER);
         if self.deferred.len() >= crate::meshrecords::batch_size() {
             self.flush_mesh(list);
         }
@@ -5640,6 +5652,7 @@ impl State {
         if self.deferred.is_empty() {
             return;
         }
+        let mut laps = crate::census::Laps::start();
         let items = std::mem::take(&mut self.deferred);
         let Some(buffer) = crate::meshrecords::records() else {
             return;
@@ -5724,6 +5737,7 @@ impl State {
         // A direct mesh dispatch after the batch waits for its draws before writing the
         // records' buffer again (`State::records_place`: as a list's first part).
         self.records_ring = (0, 0);
+        laps.lap(crate::census::STEP_R_FLUSH);
         if let Some(started) = timed {
             crate::list::recorded(crate::list::SITE_FLUSH, started);
         }
@@ -5782,12 +5796,14 @@ impl State {
         if base.is_none() && per_part < 65_535 {
             once!("mesh records: an indirect mesh dispatch with no group base, its groups past one part dropped");
         }
+        let mut laps = crate::census::Laps::start();
         let Some((args, at)) =
             crate::indirect::mesh_records_args(list, src, count, stride, max, per_part, r.corners, indexed)
         else {
             once!("mesh records: indirect mesh dispatches dropped (no clamp or a layout it does not take)");
             return false;
         };
+        laps.lap(crate::census::STEP_R_CLAMP);
         let written = crate::indirect::record_parts(per_part);
         let (Some(dispatch), Some(draw)) = (
             host_signature(2, crate::indirect::RECORD_PART_BYTES as u32),
@@ -5799,7 +5815,7 @@ impl State {
         // (The clamp bound its own compute pipeline and root.)
         self.host_pipeline = 0;
         self.host_roots[1] = 0;
-        if !self.bind_mesh_records(list, p, r) {
+        if !self.bind_mesh_records(list, p, r, &mut laps) {
             return false;
         }
         #[cfg(feature = "diagnostics")]
@@ -5867,6 +5883,7 @@ impl State {
             self.input_index = None;
         }
         list.keep(&args);
+        laps.lap(crate::census::STEP_R_RECORD);
         self.mesh_records_done(list, p, r, base);
         true
     }
