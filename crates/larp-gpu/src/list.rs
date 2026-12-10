@@ -267,8 +267,15 @@ pub(crate) fn recorded(site: usize, started: std::time::Instant) {
 /// [`recorded`] of `n` things at once (the report divides the time by them).
 pub(crate) fn recorded_n(site: usize, started: std::time::Instant, n: u64) {
     use std::sync::atomic::Ordering::Relaxed;
-    RECORDED[site][0].fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
+    let nanos = started.elapsed().as_nanos() as u64;
+    RECORDED[site][0].fetch_add(nanos, Relaxed);
     RECORDED[site][1].fetch_add(n, Relaxed);
+    if crate::census::on() {
+        crate::census::part(site, nanos, n);
+        if site < SITE_PARTS && site != SITE_FLUSH {
+            crate::census::thread_time(nanos);
+        }
+    }
 }
 
 /// Whether [`record_times`] is on (for the layer's own timed parts).

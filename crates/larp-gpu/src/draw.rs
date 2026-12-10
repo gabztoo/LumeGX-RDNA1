@@ -1904,6 +1904,12 @@ fn heap_pass_threads() -> usize {
     })
 }
 
+/// `LARP_HEAP_PASS_ALTERNATE=n` (2 or more): the experiment of [`State::heap_buffers`].
+fn heap_pass_alternate() -> Option<u64> {
+    static N: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("LARP_HEAP_PASS_ALTERNATE").ok().and_then(|v| v.trim().parse::<u64>().ok()).filter(|&n| n >= 2))
+}
+
 /// The fewest slots a thread of the heap pass is given: fewer are looked at
 /// on fewer threads (a thread costs some tens of microseconds to start, a
 /// slot some 11 us: play45 looked at 800 a frame).
@@ -3363,6 +3369,7 @@ impl State {
     /// False if the draw or dispatch must not run: a root SRV it reads
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        let _census = crate::census::binding(self.pipeline);
         match crate::list::timing().then(std::time::Instant::now) {
             Some(started) => {
                 let bound = self.bind_timed(list, p, compute);
@@ -3987,6 +3994,20 @@ impl State {
         // of one frame is seen a frame late.
         static FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
         let frame = crate::frame::current();
+        // An experiment (`LARP_HEAP_PASS_ALTERNATE=n`): every other 20 seconds the pass runs in
+        // one frame of `n` only, to see in one run what the frame's time owes to it. What the
+        // title writes into such buffers is then seen up to `n` frames late.
+        if let Some(n) = heap_pass_alternate() {
+            static SINCE: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+            static PHASE: AtomicU64 = AtomicU64::new(u64::MAX);
+            let phase = SINCE.get_or_init(std::time::Instant::now).elapsed().as_secs() / 20 % 2;
+            if PHASE.swap(phase, Ordering::Relaxed) != phase {
+                tracing::info!("heap pass experiment: from now {}", if phase == 1 { format!("one frame of {n}") } else { "every frame".to_owned() });
+            }
+            if phase == 1 && !frame.is_multiple_of(n) {
+                return Some(gpu);
+            }
+        }
         if FRAME.swap(frame, Ordering::Relaxed) == frame {
             return Some(gpu);
         }
@@ -6397,6 +6418,20 @@ impl State {
                 (true, false) => Stood::Carried,
                 (true, true) => Stood::Shelved,
             };
+            // The census: whether a list of these very records was built before (a count only).
+            if crate::census::on() {
+                use std::hash::{Hash, Hasher};
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                (layout, count, heap_key).hash(&mut h);
+                for &e in &built.entries {
+                    let k = e & tablefill::INDEX;
+                    (e & SHAPE).hash(&mut h);
+                    // SAFETY: an entry of the table in the view heap, 32 bytes.
+                    title(k).map(|_| unsafe { (handle(k) as *const [u64; 4]).read_unaligned() }).hash(&mut h);
+                }
+                let scope = (list.id() as u64, self.part as u64, self.live.serial() as u64, now.moved as u64);
+                crate::census::list_built(scope, h.finish(), usize::from(from_before) + usize::from(from_before && shelved), built.entries.len() as u64);
+            }
             if !from_before {
                 built.words.clear();
                 built.words.resize(count.max(1) as usize, host.title_null());

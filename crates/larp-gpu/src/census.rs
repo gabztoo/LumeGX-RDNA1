@@ -58,6 +58,158 @@ pub(crate) fn note(site: usize, pipeline: usize, started: Instant) {
     e.nanos += nanos;
 }
 
+/// The pipeline whose bind this thread is in (0: none), for [`part`].
+thread_local! {
+    static BINDING: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Until dropped, this thread's timed parts ([`part`]) go to `pipeline`.
+pub(crate) struct Binding(usize);
+
+/// A bind of `pipeline` begins on this thread (`None` with the census off).
+pub(crate) fn binding(pipeline: usize) -> Option<Binding> {
+    on().then(|| Binding(BINDING.replace(pipeline)))
+}
+
+impl Drop for Binding {
+    fn drop(&mut self) {
+        BINDING.set(self.0);
+    }
+}
+
+/// The binds' timed parts by pipeline: nanoseconds and how many.
+static PARTS: Mutex<Option<HashMap<(usize, usize), Entry>>> = Mutex::new(None);
+
+/// `nanos` of the timed part `site` ([`crate::list::SITES`], with
+/// `LARP_RECORD_TIMES`) of `n` things, in the bind this thread is in.
+pub(crate) fn part(site: usize, nanos: u64, n: u64) {
+    let pipeline = BINDING.get();
+    if pipeline == 0 {
+        return;
+    }
+    let mut parts = PARTS.lock().unwrap_or_else(|e| e.into_inner());
+    let e = parts.get_or_insert_with(HashMap::new).entry((pipeline, site)).or_default();
+    e.count += n;
+    e.nanos += nanos;
+}
+
+/// The eight pipelines whose binds took the most time among those over 100 us
+/// a bind, each with its bind's timed parts.
+fn heavy_binds(frames: f64) -> String {
+    let taken = PARTS.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
+    let mut by: HashMap<String, HashMap<usize, Entry>> = HashMap::new();
+    let mut names: HashMap<usize, String> = HashMap::new();
+    for ((pipeline, site), e) in taken {
+        let name = names.entry(pipeline).or_insert_with(|| programs(pipeline)).clone();
+        let s = by.entry(name).or_default().entry(site).or_default();
+        s.count += e.count;
+        s.nanos += e.nanos;
+    }
+    let bind = |parts: &HashMap<usize, Entry>| parts.get(&crate::list::SITE_BIND).copied().unwrap_or_default();
+    let mut rows: Vec<(String, HashMap<usize, Entry>)> =
+        by.into_iter().filter(|(_, parts)| bind(parts).nanos > 100_000 * bind(parts).count.max(1)).collect();
+    rows.sort_by(|a, b| bind(&b.1).nanos.cmp(&bind(&a.1).nanos));
+    let rows: Vec<String> = rows
+        .iter()
+        .take(8)
+        .map(|(name, parts)| {
+            let mut sites: Vec<(&usize, &Entry)> = parts.iter().filter(|(_, e)| e.nanos > 0).collect();
+            sites.sort_by_key(|(site, _)| **site);
+            let sites: Vec<String> = sites
+                .iter()
+                .map(|(site, e)| format!("{} {:.2} ms ({:.1} a frame)", crate::list::SITES[**site], e.nanos as f64 / 1e6 / frames, e.count as f64 / frames))
+                .collect();
+            format!("{name}: {}", sites.join(", "))
+        })
+        .collect();
+    if rows.is_empty() { "none (they need LARP_RECORD_TIMES=1)".to_owned() } else { rows.join(" | ") }
+}
+
+/// Table lists built ([`crate::draw`]'s `stand`), by how (anew, from the list
+/// of the fill before, from the shelf): how many, their entries, and how many
+/// (and their entries) had the very records of a list built before in the
+/// same host list and state, and in the same frame on any list.
+static LISTS: [[AtomicU64; 6]; 3] = [const { [const { AtomicU64::new(0) }; 6] }; 3];
+
+thread_local! {
+    static LISTS_SEEN: std::cell::RefCell<((u64, u64, u64, u64), std::collections::HashSet<u64>)> =
+        std::cell::RefCell::new(((0, 0, 0, 0), std::collections::HashSet::new()));
+}
+static FRAME_SEEN: Mutex<(u64, Option<std::collections::HashSet<u64>>)> = Mutex::new((0, None));
+
+/// A table list of `entries` entries was built (`how`: 0 anew, 1 from the list
+/// before, 2 from the shelf) in the scope `scope` (host list, part, live
+/// serial, staged slots moved) from records that hash to `hash`.
+pub(crate) fn list_built(scope: (u64, u64, u64, u64), hash: u64, how: usize, entries: u64) {
+    let how = how.min(2);
+    let in_list = LISTS_SEEN.with_borrow_mut(|(of, seen)| {
+        if *of != scope {
+            *of = scope;
+            seen.clear();
+        }
+        !seen.insert(hash)
+    });
+    let frame = crate::frame::current();
+    let in_frame = {
+        let mut seen = FRAME_SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        if seen.0 != frame {
+            *seen = (frame, None);
+        }
+        !seen.1.get_or_insert_with(Default::default).insert(hash)
+    };
+    let add = |i: usize, n: u64| LISTS[how][i].fetch_add(n, Ordering::Relaxed);
+    add(0, 1);
+    add(1, entries);
+    if in_list {
+        add(2, 1);
+        add(3, entries);
+    }
+    if in_frame {
+        add(4, 1);
+        add(5, entries);
+    }
+}
+
+fn lists_line(frames: f64) -> String {
+    ["anew", "from the list before", "from the shelf"]
+        .iter()
+        .enumerate()
+        .map(|(how, name)| {
+            let v: [f64; 6] = std::array::from_fn(|i| LISTS[how][i].swap(0, Ordering::Relaxed) as f64 / frames);
+            format!(
+                "{name} {:.0} a frame ({:.0} entries), seen before in the same list and state {:.0} ({:.0} entries), in the same frame {:.0} ({:.0} entries)",
+                v[0], v[1], v[2], v[3], v[4], v[5]
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// Each thread's time in the layer's commands since the last line.
+static THREADS: Mutex<Vec<std::sync::Arc<AtomicU64>>> = Mutex::new(Vec::new());
+
+thread_local! {
+    static MINE: std::sync::Arc<AtomicU64> = {
+        let mine = std::sync::Arc::new(AtomicU64::new(0));
+        THREADS.lock().unwrap_or_else(|e| e.into_inner()).push(mine.clone());
+        mine
+    };
+}
+
+/// `nanos` of this thread in one of the layer's commands.
+pub(crate) fn thread_time(nanos: u64) {
+    MINE.with(|mine| mine.fetch_add(nanos, Ordering::Relaxed));
+}
+
+/// The threads' time in the layer's commands a frame, the busiest first.
+fn threads_line(frames: f64) -> String {
+    let threads = THREADS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut ms: Vec<f64> = threads.iter().map(|t| t.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames).filter(|&ms| ms >= 0.05).collect();
+    ms.sort_by(|a, b| b.total_cmp(a));
+    let all: f64 = ms.iter().sum();
+    format!("{} threads, {all:.1} ms together: {}", ms.len(), ms.iter().take(12).map(|ms| format!("{ms:.1}")).collect::<Vec<_>>().join(" "))
+}
+
 /// The steps of an indirect execution ([`crate::draw::State::execute_indirect`]).
 pub(crate) const STEPS: [&str; 6] = [
     "the gathered mesh executions run first (flush_mesh)",
@@ -174,8 +326,11 @@ pub(crate) fn report(frames: f64) {
         frames = frames as u64,
         pipelines = rows.len(),
         "census (LARP_CENSUS): {all_ms:.1} ms a frame in draws, dispatches and indirect executions; the heaviest forty: {}; \
-         the indirect executions' steps: {}",
+         the indirect executions' steps: {}; the heaviest binds over 100 us each, by their parts: {}; table lists built: {}; the layer's commands by thread, ms a frame: {}",
         top.join("; "),
-        steps.join("; ")
+        steps.join("; "),
+        heavy_binds(frames),
+        lists_line(frames),
+        threads_line(frames)
     );
 }
