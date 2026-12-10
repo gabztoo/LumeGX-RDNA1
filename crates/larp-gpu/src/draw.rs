@@ -5483,11 +5483,18 @@ impl State {
         list.keep(&r.cs.pso);
         list.keep(&r.cs.root);
         self.host_pipeline = p.pso.as_raw() as usize;
-        if self.topology_set {
-            self.set_topology(list, self.topology);
-        }
+        self.title_topology_again(list);
         #[cfg(feature = "diagnostics")]
         self.note_views(list, false, None);
+    }
+
+    /// After passes of ours that left a triangle list on the host list (a mesh pipeline run
+    /// as records): the title's topology on the list again, where it maps to another one.
+    /// [`Self::set_topology`] would skip it, its cache still holding the title's.
+    fn title_topology_again(&mut self, list: &HostList) {
+        if self.topology_set && host_topology(self.topology) != TRIANGLE_LIST {
+            emit_topology(list, self.topology);
+        }
     }
 
     /// Where in the records' buffer the next part of a mesh dispatch run as records writes its
@@ -5708,9 +5715,7 @@ impl State {
         self.host_roots = [0, 0];
         self.sent.begin(false);
         self.sent.begin(true);
-        if self.topology_set {
-            self.set_topology(list, self.topology);
-        }
+        self.title_topology_again(list);
         // A direct mesh dispatch after the batch waits for its draws before writing the
         // records' buffer again (`State::records_place`: as a list's first part).
         self.records_ring = (0, 0);
@@ -8452,15 +8457,42 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
     }
 }
 
-fn emit_topology(list: &HostList, topology: u32) {
-    let host = match topology {
-        RECTANGLES => 4,
-        TRIANGLE_FAN | LINE_LOOP | QUADS | QUAD_STRIP => {
-            once!(topology, "topology: a console topology is drawn as a triangle list");
-            4
-        }
+/// D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST.
+const TRIANGLE_LIST: u32 = 4;
+
+/// The host topology title topology `topology` is drawn with: the console-only ones as a
+/// triangle list (see [`crate::primitive`]).
+fn host_topology(topology: u32) -> u32 {
+    match topology {
+        RECTANGLES | TRIANGLE_FAN | LINE_LOOP | QUADS | QUAD_STRIP => TRIANGLE_LIST,
         t => t,
-    };
+    }
+}
+
+#[cfg(test)]
+mod topology_tests {
+    use super::*;
+
+    /// The console-only topologies are drawn as a triangle list, the others as they are: a
+    /// title topology of another kind is set on the host list again after a mesh pipeline run
+    /// as records ([`State::title_topology_again`]).
+    #[test]
+    fn console_topologies_are_triangle_lists() {
+        for t in [RECTANGLES, TRIANGLE_FAN, LINE_LOOP, QUADS, QUAD_STRIP, TRIANGLE_LIST] {
+            assert_eq!(host_topology(t), TRIANGLE_LIST, "{t}");
+        }
+        // point list, line list, line strip, triangle strip
+        for t in [1, 2, 3, 5] {
+            assert_eq!(host_topology(t), t);
+        }
+    }
+}
+
+fn emit_topology(list: &HostList, topology: u32) {
+    if matches!(topology, TRIANGLE_FAN | LINE_LOOP | QUADS | QUAD_STRIP) {
+        once!(topology, "topology: a console topology is drawn as a triangle list");
+    }
+    let host = host_topology(topology);
     // SAFETY: an open list.
     unsafe {
         list.list
