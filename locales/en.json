@@ -205,7 +205,7 @@
     "look.start.mfg_unlocker.label": "MFG Unlocker",
     "look.start.perf_overlay.about": "Shows the performance panel from the start; F9 still shows or hides it.",
     "look.start.perf_overlay.label": "Performance panel at start (F9)",
-    "look.start.prompts.about": "Which buttons the game shows, chosen at the start: automatic (keyboard keys with mouse and keyboard or no controller; the controller's with the controller input or one connected, PlayStation for a DualSense or DualShock 4), Xbox, PlayStation or keyboard keys. With the input automatic as well, they follow the device used last: screens and prompts that open after a switch show its buttons. Takes effect at the next start.",
+    "look.start.prompts.about": "Which buttons the game shows, chosen at the start: automatic (keyboard keys with mouse and keyboard or no controller; the controller's with the controller input or one connected, PlayStation for a DualSense or DualShock 4), Xbox, PlayStation or keyboard keys. Takes effect at the next start.",
     "look.start.prompts.label": "Button icons",
     "look.start.sensitivity.about": "How far the camera turns for the mouse’s movement (1 is the layer’s default).",
     "look.start.sensitivity.label": "Mouse sensitivity",

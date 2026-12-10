@@ -264,30 +264,6 @@ impl PadState {
 /// something since the start.
 static HOST_PAD_USED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// A host pad was used last (`true`), or mouse and keyboard (`false`): what
-/// the icon movie follows when the button pictures are automatic
-/// (`larp_game::prompts::hook::follow_device`).
-static PAD_LAST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Whether mouse and keyboard were used last: a key, a mouse button, the
-/// wheel or the mouse moving, after the last press on a host pad.
-pub fn keys_in_use() -> bool {
-    !PAD_LAST.load(Ordering::Relaxed)
-}
-
-/// The device taken as used last before any input: a pad (`true`) when one
-/// was connected at the start.
-pub fn start_with_pad(pad: bool) {
-    PAD_LAST.store(pad, Ordering::Relaxed);
-}
-
-/// Mouse or keyboard was used (`mouse::handle_window_message`).
-pub(crate) fn note_keys_used() {
-    if PAD_LAST.load(Ordering::Relaxed) {
-        PAD_LAST.store(false, Ordering::Relaxed);
-    }
-}
-
 struct PadActivity([AtomicU64; PADS]);
 
 impl PadActivity {
@@ -296,9 +272,6 @@ impl PadActivity {
     fn observe(&self, slot: usize, pad: &PadState, now: u64) {
         if pad.pressed() {
             self.0[slot].store(now.saturating_add(300_000), Ordering::Relaxed);
-            if !PAD_LAST.load(Ordering::Relaxed) {
-                PAD_LAST.store(true, Ordering::Relaxed);
-            }
         }
     }
 
