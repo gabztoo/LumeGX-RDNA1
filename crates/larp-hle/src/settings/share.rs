@@ -43,8 +43,12 @@ const MENU_SECTION: &str = "menu";
 const CONTROLS_SECTION: &str = "controls";
 
 /// Keys that are never exported and never imported: the memory budgets, which depend on the machine's
-/// card and memory.
-const EXCLUDED: &[&str] = &["stream_budget", "card_budget"];
+/// card and memory; the menus' language and the output size, the player's own and their monitor's
+/// (a shared file would put someone else's on them).
+const EXCLUDED: &[&str] = &["stream_budget", "card_budget", "language", "resolution"];
+/// The options of `settings.ini` among them.
+#[cfg(test)]
+const PERSONAL: &[&str] = &["language", "resolution"];
 
 /// Whether `key` is machine-specific: by name, or by looking like a folder,
 /// a path, a library or a device.
@@ -121,8 +125,9 @@ pub(super) fn snapshot(s: &State) -> Vec<Entry> {
 /// The export's text.
 pub(super) fn render(entries: &[Entry]) -> String {
     let mut out = String::from(
-        "; LarpCity settings export (F10 menu). Share this file and import it with\n\
-         ; F10 > Import settings (Picture tab; Display tab in the new look).\n\
+        "; LumeGX settings export (F10 menu). Share this file and import it with\n\
+         ; F10 > Import settings (Display tab; Picture tab in the classic panel)\n\
+         ; or the LumeGX launcher's Tools tab > Import.\n\
          ; Never in it: folders (pipeline cache), paths, DLLs, device names,\n\
          ; memory budgets. Unknown keys are ignored and invalid values skipped.\n\n",
     );
@@ -452,29 +457,30 @@ pub(super) fn apply(s: &mut State, mut plan: Plan) -> Outcome {
     Outcome { applied, skipped: plan.skipped, ignored: plan.ignored.len(), restart }
 }
 
+/// Reads `path` as an export and applies it: what was done, or why nothing was.
+pub(super) fn import_checked(s: &mut State, path: &Path) -> Result<Outcome, String> {
+    let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
+    if meta.len() > MAX_BYTES {
+        return Err("the file is too large to be a settings file".to_owned());
+    }
+    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    let lines = parse(&mouse::decode_controls(&bytes))?;
+    let outcome = apply(s, plan(&lines));
+    println!(
+        "settings       import: {}: {} applied, {} skipped, {} ignored{}",
+        path.display(),
+        outcome.applied,
+        outcome.skipped.len(),
+        outcome.ignored,
+        if outcome.restart { ", some at the next start" } else { "" }
+    );
+    Ok(outcome)
+}
+
 /// Reads `path` as an export and applies it; the note says what happened.
 pub(super) fn import_file(s: &mut State, path: &Path) -> String {
-    let result = (|| -> Result<Outcome, String> {
-        let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
-        if meta.len() > MAX_BYTES {
-            return Err("the file is too large to be a settings file".to_owned());
-        }
-        let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
-        let lines = parse(&mouse::decode_controls(&bytes))?;
-        Ok(apply(s, plan(&lines)))
-    })();
-    match result {
-        Ok(outcome) => {
-            println!(
-                "settings       import: {}: {} applied, {} skipped, {} ignored{}",
-                path.display(),
-                outcome.applied,
-                outcome.skipped.len(),
-                outcome.ignored,
-                if outcome.restart { ", some at the next start" } else { "" }
-            );
-            outcome.note()
-        }
+    match import_checked(s, path) {
+        Ok(outcome) => outcome.note(),
         Err(e) => {
             println!("settings       import: {} not imported ({e})", path.display());
             larp_core::i18n::format("share.import_failed", &[&e])
@@ -536,6 +542,16 @@ pub(super) fn export(s: &State) -> String {
             larp_core::i18n::format("share.export_failed", &[&e])
         }
     }
+}
+
+/// Writes the export to `path` (`larp settings export`, the game not running);
+/// the note says how many and where.
+pub(super) fn export_to(s: &State, path: &Path) -> Result<String, String> {
+    let entries = snapshot(s);
+    save(path, &render(&entries)).map_err(|e| e.to_string())?;
+    let full = absolute_clean(path);
+    println!("settings       export: {} values written to {}", entries.len(), full.display());
+    Ok(larp_core::i18n::format("share.exported", &[&entries.len(), &full.to_string_lossy()]))
 }
 
 /// Selects `file` in Explorer, from a thread of its own (nothing waits).
@@ -774,8 +790,8 @@ mod tests {
 
     #[test]
     fn a_choice_of_every_option_round_trips() {
-        // Each option's every value, as the export would write it.
-        for def in SETTINGS.iter() {
+        // Each option's every value, as the export would write it (the personal ones never are).
+        for def in SETTINGS.iter().filter(|d| !excluded(d.key)) {
             let mut texts = vec!["default"];
             texts.extend(def.choices.iter().map(|c| c.text));
             for (n, text) in texts.iter().enumerate() {
@@ -824,7 +840,7 @@ mod tests {
             assert!(excluded(key), "{key}");
         }
         for def in SETTINGS.iter() {
-            assert!(!excluded(def.key), "{} would never be exported", def.key);
+            assert_eq!(excluded(def.key), PERSONAL.contains(&def.key), "{}", def.key);
         }
         for st in STARTS {
             assert_eq!(excluded(st.key), matches!(st.key, "stream_budget" | "card_budget"), "{}", st.key);
@@ -891,7 +907,7 @@ mod tests {
 
     #[test]
     fn a_key_written_twice_counts_once_and_the_last_line_wins() {
-        let def = &SETTINGS[0];
+        let def = SETTINGS.iter().find(|d| !excluded(d.key)).expect("a shared option");
         let first = def.choices[0].text;
         let adv = STARTS.iter().position(|d| d.key == "advisor").expect("advisor start option");
         let (v0, v1) = (STARTS[adv].values[0].0, STARTS[adv].values[1].0);

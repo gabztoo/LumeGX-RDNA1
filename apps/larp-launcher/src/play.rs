@@ -479,6 +479,49 @@ pub fn arguments(s: &Settings) -> Vec<String> {
     a
 }
 
+/// `larp.exe`'s command line for the F10 menu's export (`export`, into `file`) or import (of
+/// `file`) of the settings at `settings_ini`, its notes in `lang`.
+pub fn share_args(settings_ini: &Path, file: &Path, export: bool, lang: &str) -> Vec<std::ffi::OsString> {
+    let mut a: Vec<std::ffi::OsString> = vec!["--lang".into(), lang.into(), "settings".into()];
+    a.push(if export { "export" } else { "import" }.into());
+    a.push("--settings".into());
+    a.push(settings_ini.into());
+    a.push(if export { "--out" } else { "--file" }.into());
+    a.push(file.into());
+    a
+}
+
+/// The F10 menu's export or import, run by `larp.exe` with the game not running (the same
+/// file the menu writes, each value checked as the menu checks it): the note it ends with, or
+/// why not. `Err(None)`: no game folder chosen, so no title's settings.
+pub fn share(layer: &Layer, game_dir: &str, file: &Path, export: bool, lang: &str) -> Result<String, Option<String>> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let id = crate::paths::title_id(game_dir).ok_or(None)?;
+    let data = layer.home.join("data");
+    let settings_ini = data.join(&id).join("settings.ini");
+    let mut cmd = std::process::Command::new(&layer.exe);
+    cmd.args(share_args(&settings_ini, file, export, lang))
+        .current_dir(&layer.home)
+        .stdin(std::process::Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW);
+    for (k, _) in std::env::vars_os() {
+        if k.to_string_lossy().to_ascii_uppercase().starts_with("LARP_") {
+            cmd.env_remove(&k);
+        }
+    }
+    // The files PLAY's run uses.
+    cmd.env("LARP_DATA_DIR", &data).env("LARP_CONTROLS_INI", controls_ini(layer));
+    let out = cmd.output().map_err(|e| Some(format!("{}: {e}", layer.exe.display())))?;
+    let last = |bytes: &[u8]| String::from_utf8_lossy(bytes).lines().map(str::trim).filter(|l| !l.is_empty()).last().unwrap_or_default().to_owned();
+    if out.status.success() {
+        Ok(last(&out.stdout))
+    } else {
+        let why = last(&out.stderr);
+        Err(Some(why.strip_prefix("Error: ").unwrap_or(&why).to_owned()))
+    }
+}
+
 /// Writes the game's files (where the title id is known) and starts `larp.exe` with the
 /// environment, its output into `logs\play.log` and `logs\play-out.log`, no console window.
 pub fn start(s: &Settings, layer: &Layer) -> anyhow::Result<()> {
@@ -582,6 +625,17 @@ mod tests {
         let t = std::fs::read_to_string(&p).unwrap();
         assert_eq!(t, "keep = 1\r\nResolution = a\r\nresolution = 2560x1440\r\nhdr = 1\r\n");
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn f10_settings_are_shared_by_larps_own_command() {
+        let ini = Path::new("H\\data\\7952987A\\settings.ini");
+        let file = Path::new("C:\\x\\LumeGX-config.ini");
+        let words = |export: bool| -> Vec<String> {
+            share_args(ini, file, export, "pt-BR").iter().map(|a| a.to_string_lossy().into_owned()).collect()
+        };
+        assert_eq!(words(true), ["--lang", "pt-BR", "settings", "export", "--settings", "H\\data\\7952987A\\settings.ini", "--out", "C:\\x\\LumeGX-config.ini"]);
+        assert_eq!(words(false), ["--lang", "pt-BR", "settings", "import", "--settings", "H\\data\\7952987A\\settings.ini", "--file", "C:\\x\\LumeGX-config.ini"]);
     }
 
     #[test]

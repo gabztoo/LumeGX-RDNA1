@@ -167,6 +167,13 @@ enum Command {
     /// Bundle the latest logs and settings into a `.zip` with the Windows
     /// username stripped out for safe bug reports.
     ZipLogs,
+    /// Export or import the F10 menu's settings as F10 > Export settings and
+    /// Import settings do, with the game not running (the launcher's buttons).
+    /// `controls.ini` is the one a run finds (`LARP_CONTROLS_INI` first).
+    Settings {
+        #[command(subcommand)]
+        action: SettingsAction,
+    },
     /// Inspect or set NVIDIA's shader heap (driver setting `0x001ABC0F`) to
     /// 1024 or 2048 MiB to prevent `0x887A0005` Device Lost crashes.
     #[cfg(windows)]
@@ -180,6 +187,29 @@ enum Command {
         /// Extra executable names to include alongside `larp.exe`.
         #[arg(long = "exe", value_name = "EXE")]
         exes: Vec<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum SettingsAction {
+    /// Write the export (the menu's three sections) to a file.
+    Export {
+        /// The title's layer settings (`<LARP_DATA_DIR>\<title id>\settings.ini`).
+        #[arg(long, value_name = "INI")]
+        settings: PathBuf,
+        /// The file to write.
+        #[arg(long, value_name = "FILE")]
+        out: PathBuf,
+    },
+    /// Apply an export: unknown keys ignored, invalid values, folders and
+    /// paths skipped, each value saved where the menu saves it.
+    Import {
+        /// The title's layer settings (`<LARP_DATA_DIR>\<title id>\settings.ini`).
+        #[arg(long, value_name = "INI")]
+        settings: PathBuf,
+        /// The export to apply.
+        #[arg(long, value_name = "FILE")]
+        file: PathBuf,
     },
 }
 
@@ -263,6 +293,16 @@ fn main() -> Result<()> {
         }
         Command::Config => show_config(),
         Command::ZipLogs => ziplogs::run(),
+        Command::Settings { action } => {
+            // The note is the last line printed: the launcher shows it.
+            let note = match action {
+                SettingsAction::Export { settings, out } => larp_hle::settings::export_to(settings, &out),
+                SettingsAction::Import { settings, file } => larp_hle::settings::import_from(settings, &file),
+            }
+            .map_err(|e| anyhow::anyhow!(e))?;
+            println!("{note}");
+            Ok(())
+        }
         #[cfg(windows)]
         Command::NvProfile { mb, remove, exes } => {
             let own = std::env::current_exe()

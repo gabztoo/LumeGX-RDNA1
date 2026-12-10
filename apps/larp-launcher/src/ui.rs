@@ -259,6 +259,9 @@ pub struct App {
     dialogs: VecDeque<Dialog>,
     /// The folder picker's answer, while it is open (on a thread of its own).
     folder_rx: Option<Receiver<Option<PathBuf>>>,
+    /// F10's settings exported (`true`) or imported from here, while its file dialog and
+    /// `larp.exe` run (on a thread of their own): the file and how it went, none if cancelled.
+    share_rx: Option<(bool, Receiver<Option<(PathBuf, Result<String, Option<String>>)>>)>,
     /// Whether the game ran at the last look ([`App::poll`]), and when that was: when it ends
     /// while the launcher is open, what its F10 menu changed is taken back.
     game_was_running: bool,
@@ -299,6 +302,7 @@ impl App {
             lang_arg,
             dialogs: VecDeque::new(),
             folder_rx: None,
+            share_rx: None,
             root,
         }
     }
@@ -790,6 +794,39 @@ impl App {
 
     // ---- background work ----
 
+    /// F10's export (`export`) or import from here: Windows' file dialog, then `larp.exe
+    /// settings` ([`play::share`]), on a thread of their own; [`App::poll`] says how it went. An
+    /// import waits for the game to be closed (it writes the files the game keeps).
+    fn start_share(&mut self, export: bool) {
+        if self.share_rx.is_some() {
+            return;
+        }
+        let Some(layer) = self.root.layer.clone() else { return };
+        if !export && paths::game_running() {
+            self.say(self.t("m_close_game"), Kind::Warning);
+            return;
+        }
+        let game_dir = self.s.get("game_dir").trim().to_owned();
+        if paths::title_id(&game_dir).is_none() {
+            self.say(self.t("m_share_no_game"), Kind::Warning);
+            return;
+        }
+        let title = self.t(if export { "t_export" } else { "t_import" });
+        let lang = match self.lang {
+            Lang::Pt => "pt-BR",
+            Lang::En => "en",
+        };
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let done = paths::pick_ini(title, "LumeGX-config.ini", export).map(|file| {
+                let result = play::share(&layer, &game_dir, &file, export, lang);
+                (file, result)
+            });
+            let _ = tx.send(done);
+        });
+        self.share_rx = Some((export, rx));
+    }
+
     fn start_task(&mut self, work: Work) {
         if self.task.is_some() {
             return;
@@ -878,6 +915,27 @@ impl App {
                 _ => {}
             }
         }
+        if let Some((export, rx)) = &self.share_rx
+            && let Ok(done) = rx.try_recv()
+        {
+            let export = *export;
+            self.share_rx = None;
+            match done {
+                // The dialog cancelled.
+                None => {}
+                Some((file, Ok(note))) if export => {
+                    paths::show_in_folder(&file);
+                    self.say(note, Kind::Info);
+                }
+                Some((_, Ok(note))) => {
+                    // What the files now hold becomes the launcher's, so that PLAY keeps it.
+                    play::sync_from_game(&mut self.s, self.root.layer.as_ref());
+                    self.say(fmt(self.t("m_imported"), &[&note]), Kind::Info);
+                }
+                Some((_, Err(None))) => self.say(self.t("m_share_no_game"), Kind::Warning),
+                Some((_, Err(Some(e)))) => self.say(fmt(self.t("m_share_failed"), &[&e]), Kind::Warning),
+            }
+        }
         if let Some(rx) = &self.folder_rx
             && let Ok(picked) = rx.try_recv()
         {
@@ -886,7 +944,7 @@ impl App {
                 self.s.set("game_dir", p.display().to_string().trim_end_matches('\\'));
             }
         }
-        if self.task.is_some() || matches!(self.check, Check::Checking(_)) || self.hw_rx.is_some() || self.folder_rx.is_some() {
+        if self.task.is_some() || matches!(self.check, Check::Checking(_)) || self.hw_rx.is_some() || self.folder_rx.is_some() || self.share_rx.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(200));
         }
     }
@@ -1556,7 +1614,7 @@ impl App {
     }
 
     fn page_tools(&mut self, ui: &mut egui::Ui) {
-        let keys = ["b_open", "b_zip", "b_clear", "b_reset", "b_check"];
+        let keys = ["b_open", "b_zip", "b_clear", "b_reset", "b_check", "b_export", "b_import"];
         let bw = keys.iter().map(|k| ui.fonts_mut(|f| f.layout_no_wrap(self.t(k).to_owned(), body(), c::TEXT).size().x) + 36.0).fold(120.0, f32::max);
         let layer = self.root.layer.clone();
         head(ui, self.t("grp_files"), true);
@@ -1579,6 +1637,19 @@ impl App {
         card(ui, self.t("t_cache"), self.t("t_cache_note"), true, |ui| {
             if button(ui, self.t("b_clear"), false, bw, 32.0).clicked() {
                 act = "cache";
+            }
+        });
+        // F10's settings as one .ini to share, the same file F10 > Export settings writes.
+        head(ui, self.t("grp_share"), false);
+        let sharing = self.share_rx.is_some();
+        card(ui, self.t("t_export"), self.t("t_export_note"), true, |ui| {
+            if ui.add_enabled_ui(!sharing, |ui| button(ui, self.t("b_export"), false, bw, 32.0)).inner.clicked() {
+                act = "export";
+            }
+        });
+        card(ui, self.t("t_import"), self.t("t_import_note"), true, |ui| {
+            if ui.add_enabled_ui(!sharing, |ui| button(ui, self.t("b_import"), false, bw, 32.0)).inner.clicked() {
+                act = "import";
             }
         });
         head(ui, self.t("grp_launcher"), false);
@@ -1622,7 +1693,7 @@ impl App {
             let p = task.progress.lock().map(|p| p.clone()).unwrap_or_default();
             banner(ui, &format!("… {p}"), false);
         }
-        if matches!(act, "logs" | "saves" | "zip" | "cache") && layer.is_none() {
+        if matches!(act, "logs" | "saves" | "zip" | "cache" | "export" | "import") && layer.is_none() {
             self.say(self.t("m_no_layer"), Kind::Warning);
             return;
         }
@@ -1652,6 +1723,7 @@ impl App {
                 }
             }
             "reset" => self.ask(self.t("m_reset"), Kind::Question, Then::Reset),
+            "export" | "import" => self.start_share(act == "export"),
             "page" => paths::open(paths::REPO_URL),
             "update" => self.on_update(),
             _ => {}

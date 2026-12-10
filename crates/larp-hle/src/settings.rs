@@ -682,6 +682,39 @@ pub fn load(path: PathBuf) {
     larp_gpu::on_presenter_message(Some(presenter_message));
 }
 
+/// The title's layer settings at `settings` read as a run reads them, with no
+/// title running (`larp settings`): the title's storage beside them, so that
+/// `controls.ini` is looked for where a run looks.
+fn load_offline(settings: PathBuf) {
+    crate::runtime::set_title(crate::runtime::Title { storage: settings.with_file_name("storage"), ..Default::default() });
+    load(settings);
+}
+
+/// `larp settings export`: what F10 > Export settings writes, for the title
+/// whose layer settings are `settings` (the menu's file beside them, its
+/// `controls.ini` where a run finds it), written to `out` with the game not
+/// running. The note the menu shows.
+pub fn export_to(settings: PathBuf, out: &Path) -> Result<String, String> {
+    load_offline(settings);
+    let guard = state();
+    let s = guard.as_ref().ok_or("the settings were not read")?;
+    share::export_to(s, out)
+}
+
+/// `larp settings import`: `file`, an export, applied as F10 > Import
+/// settings applies it (each value saved where the menu saves it), with the
+/// game not running. The note the menu shows.
+pub fn import_from(settings: PathBuf, file: &Path) -> Result<String, String> {
+    load_offline(settings);
+    let mut guard = state();
+    let s = guard.as_mut().ok_or("the settings were not read")?;
+    // No title runs: all of it is taken at the next start, so nothing "needs a restart".
+    share::import_checked(s, file).map(|mut outcome| {
+        outcome.restart = false;
+        outcome.note()
+    })
+}
+
 /// The layer's own window's messages for the built-in mouse and keyboard
 /// (`gameinput::mouse`), as the title's window gives them (`lifecycle`):
 /// none while Darner's mouse and keyboard is on.

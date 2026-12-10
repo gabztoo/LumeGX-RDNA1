@@ -6,6 +6,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Added
+- **F10 settings exported and imported from the new look and the launcher** (09/12/2026): the
+  export/import the classic panel had (`settings/share.rs`: F10's options, the menu's and the keys in
+  one `.ini`, checked value by value on import) gets its two rows in the new look's Display tab, Menu
+  section. `larp.exe settings export --settings <settings.ini> --out <file>` and `settings import
+  --settings <settings.ini> --file <file>` do the same with the game not running, and the LumeGX
+  launcher's Tools tab calls them from Export... and Import... (Windows' file dialogs), then takes the
+  imported values in so PLAY keeps them. The menus' language and the output size are no longer in an
+  export (someone else's would land on the player), nor taken from one.
 - **DLSS on the RX 5700 XT through HelixSR** (09/12/2026): `LARP_NGX_CORE` names an NGX core to load
   before NVIDIA's, and [HelixSR](https://github.com/lonewolf0622/HelixSR)'s `helixsr.dll` is one (NGX's
   D3D12 exports, DLSS's network run as compute shaders on cards without Tensor Cores). The LumeGX

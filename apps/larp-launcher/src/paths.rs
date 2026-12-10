@@ -293,6 +293,42 @@ pub enum Kind {
     Error,
 }
 
+/// A settings `.ini` the user picks in Windows' file dialog: one to write (`save`: `name`
+/// offered, a file already there asked about) or one to read (it must exist).
+pub fn pick_ini(title: &str, name: &str, save: bool) -> Option<PathBuf> {
+    use windows_sys::Win32::UI::Controls::Dialogs::{
+        GetOpenFileNameW, GetSaveFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST,
+        OPENFILENAMEW,
+    };
+    let title = wide(title);
+    // Pairs of a name and its pattern, each ended by a zero, the list by one more.
+    let filter: Vec<u16> = "Settings (*.ini)\0*.ini\0All files (*.*)\0*.*\0\0".encode_utf16().collect();
+    let ext = wide("ini");
+    let mut file = vec![0u16; 1024];
+    for (at, c) in name.encode_utf16().take(file.len() - 1).enumerate() {
+        file[at] = c;
+    }
+    // SAFETY: a zeroed description is the dialog's "nothing set"; every pointer set in it lives
+    // through the call, and `file` is as long as `nMaxFile` says.
+    unsafe {
+        let mut ofn: OPENFILENAMEW = std::mem::zeroed();
+        ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+        ofn.lpstrFilter = filter.as_ptr();
+        ofn.nFilterIndex = 1;
+        ofn.lpstrFile = file.as_mut_ptr();
+        ofn.nMaxFile = file.len() as u32;
+        ofn.lpstrTitle = title.as_ptr();
+        ofn.lpstrDefExt = ext.as_ptr();
+        ofn.Flags = OFN_EXPLORER | OFN_NOCHANGEDIR | OFN_PATHMUSTEXIST | if save { OFN_OVERWRITEPROMPT } else { OFN_FILEMUSTEXIST };
+        let ok = if save { GetSaveFileNameW(&mut ofn) } else { GetOpenFileNameW(&mut ofn) };
+        if ok == 0 {
+            return None;
+        }
+    }
+    let len = file.iter().position(|&c| c == 0).unwrap_or(file.len());
+    Some(PathBuf::from(String::from_utf16_lossy(&file[..len])))
+}
+
 /// The folder the user picks (Windows' folder dialog), starting at `start` if it exists.
 pub fn pick_folder(title: &str, start: &str) -> Option<PathBuf> {
     use windows_sys::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree};
