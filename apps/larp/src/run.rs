@@ -131,7 +131,9 @@ pub fn run(
 
     // Native PlayStation button prompts (Cross / Circle / Square / Triangle / L1-R2 / Touchpad)
     // and PC Keyboard key-cap prompts:
-    //   LARP_PROMPTS=auto (default): PlayStation prompts if a DualSense/DS4 pad is connected
+    //   LARP_PROMPTS=auto (default): by the input asked for and the pads connected at the start
+    //     ([`auto_prompt_style`]): key caps for mouse & keyboard or with no pad, PlayStation
+    //     symbols for a DualSense/DS4, else the stock Xbox prompts
     //   LARP_PROMPTS=playstation|ps|dualsense: force PlayStation prompts
     //   LARP_PROMPTS=keys|keycaps|keyboard|kb: force PC keyboard key-cap prompts
     //   LARP_PROMPTS=xbox: keep stock Xbox prompts
@@ -142,10 +144,7 @@ pub fn run(
             Some("xbox") => None,
             Some("playstation" | "ps" | "dualsense") => Some(larp_game::prompts::Style::PlayStation),
             Some("keys" | "keycaps" | "keyboard" | "kb") => Some(larp_game::prompts::Style::KeyCaps),
-            _ if larp_hle::modules::gameinput::playstation_pad_present() => {
-                Some(larp_game::prompts::Style::PlayStation)
-            }
-            _ => None,
+            _ => auto_prompt_style(),
         };
         if let Some(style) = style {
             let label = match style {
@@ -584,6 +583,87 @@ fn quiet_title_watchdog(base: usize, hash: &blake3::Hash) -> Option<QuietTitleWa
             );
             None
         }
+    }
+}
+
+/// The prompt style `LARP_PROMPTS=auto` picks, once at start (the icon movie
+/// is redrawn once): key caps when mouse & keyboard is asked for
+/// (`LARP_CONTROLS=mnk`) or no controller is connected, PlayStation symbols
+/// for a DualSense/DS4, else the stock Xbox prompts (`None`). From upstream
+/// larp's `auto_prompt_style`.
+fn auto_prompt_style() -> Option<larp_game::prompts::Style> {
+    use larp_hle::modules::gameinput::{self, mouse::ControlsMode};
+    let mode = gameinput::mouse::controls_mode();
+    let style = pick_prompt_style(mode, gameinput::playstation_pad_present, gameinput::xinput_pad_present);
+    tracing::info!(
+        controls = match mode {
+            ControlsMode::Mnk => "mnk",
+            ControlsMode::Pad => "pad",
+            ControlsMode::Auto => "auto",
+        },
+        style = match style {
+            Some(larp_game::prompts::Style::KeyCaps) => "key caps",
+            Some(larp_game::prompts::Style::PlayStation) => "PlayStation",
+            None => "Xbox",
+        },
+        "prompts: LARP_PROMPTS=auto picked the button style"
+    );
+    style
+}
+
+/// [`auto_prompt_style`]'s choice; the pad checks are asked only when needed
+/// (an empty XInput slot is slow to answer).
+fn pick_prompt_style(
+    mode: larp_hle::modules::gameinput::mouse::ControlsMode,
+    playstation_pad: impl FnOnce() -> bool,
+    xinput_pad: impl FnOnce() -> bool,
+) -> Option<larp_game::prompts::Style> {
+    use larp_game::prompts::Style;
+    use larp_hle::modules::gameinput::mouse::ControlsMode;
+    if mode == ControlsMode::Mnk {
+        Some(Style::KeyCaps)
+    } else if playstation_pad() {
+        Some(Style::PlayStation)
+    } else if mode == ControlsMode::Pad || xinput_pad() {
+        None
+    } else {
+        Some(Style::KeyCaps)
+    }
+}
+
+#[cfg(test)]
+mod prompt_style_tests {
+    use super::pick_prompt_style;
+    use larp_game::prompts::Style;
+    use larp_hle::modules::gameinput::mouse::ControlsMode;
+
+    #[test]
+    fn mouse_and_keyboard_shows_keys_whatever_is_connected() {
+        assert_eq!(pick_prompt_style(ControlsMode::Mnk, || true, || true), Some(Style::KeyCaps));
+    }
+
+    #[test]
+    fn a_playstation_pad_shows_its_symbols() {
+        assert_eq!(pick_prompt_style(ControlsMode::Auto, || true, || false), Some(Style::PlayStation));
+        assert_eq!(pick_prompt_style(ControlsMode::Pad, || true, || false), Some(Style::PlayStation));
+    }
+
+    #[test]
+    fn the_pad_input_or_an_xbox_pad_shows_the_xbox_buttons() {
+        assert_eq!(pick_prompt_style(ControlsMode::Pad, || false, || false), None, "pad asked for, none connected");
+        assert_eq!(pick_prompt_style(ControlsMode::Auto, || false, || true), None, "an XInput pad connected");
+    }
+
+    #[test]
+    fn automatic_with_no_pad_shows_keys() {
+        assert_eq!(pick_prompt_style(ControlsMode::Auto, || false, || false), Some(Style::KeyCaps));
+    }
+
+    #[test]
+    fn the_pad_checks_are_not_asked_for_mouse_and_keyboard() {
+        let asked = std::cell::Cell::new(false);
+        let _ = pick_prompt_style(ControlsMode::Mnk, || { asked.set(true); true }, || { asked.set(true); true });
+        assert!(!asked.get());
     }
 }
 

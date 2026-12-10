@@ -28,7 +28,7 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("darner_mouse", "off"),
     ("mouse_sens", "1.0"),
     ("invert_y", "off"),
-    ("prompts", "keys"),
+    ("prompts", "auto"),
     ("ds_triggers", "off"),
     ("first_person", "off"),
     ("perf_panel", "off"),
