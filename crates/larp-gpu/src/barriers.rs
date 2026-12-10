@@ -1144,17 +1144,22 @@ const MIN_EXTENDED_CLEAR_WIDTH: u64 = 256;
 const MIN_EXTENDED_CLEAR_HEIGHT: u32 = 128;
 
 /// Mode for extended alias-pool discard clearing (`LARP_ALIAS_CLEAR_UAV`,
-/// ported from Imontlaji/larp 69f09456 + cff10e37). Off by default here (an
-/// A/B switch while it is measured: each UAV clear sets a heap of its own,
-/// so the next bind sets the title's again); `1`/`on`/`color` is `Color2D`,
-/// `read` limits it to `-> READ`, `all` clears broadly. (Upstream's default
-/// was `Color2D` with a shared pool and no DXR 1.1.)
+/// ported from Imontlaji/larp 69f09456 + cff10e37). `Color2D` by default on a
+/// card that shares the alias pool and has no ray queries (the RX 5700 XT:
+/// it takes away the dark blocks over water at night, for about 0.5 ms of
+/// the CPU's frame, since each UAV clear sets a heap of its own and the next
+/// bind sets the title's again); `0`/`off`/`false` turns it off,
+/// `1`/`on`/`color` on anywhere, `read` limits it to `-> READ`, `all` clears
+/// broadly.
 fn alias_clear_uav_mode() -> AliasClearMode {
     static MODE: std::sync::OnceLock<AliasClearMode> = std::sync::OnceLock::new();
     *MODE.get_or_init(|| {
         let share_pool = crate::cardmem::share_pool();
         let ray_queries = larp_shader::emit::host_ray_queries();
-        let mode = alias_clear_uav_for(std::env::var("LARP_ALIAS_CLEAR_UAV").ok().as_deref());
+        let mode = alias_clear_uav_for(
+            share_pool && !ray_queries,
+            std::env::var("LARP_ALIAS_CLEAR_UAV").ok().as_deref(),
+        );
         if mode != AliasClearMode::Off {
             tracing::info!(
                 ?mode,
@@ -1167,7 +1172,9 @@ fn alias_clear_uav_mode() -> AliasClearMode {
     })
 }
 
-fn alias_clear_uav_for(override_val: Option<&str>) -> AliasClearMode {
+/// [`alias_clear_uav_mode`] for a card that shares the pool with no ray
+/// queries (`by_default`) and the switch's value.
+fn alias_clear_uav_for(by_default: bool, override_val: Option<&str>) -> AliasClearMode {
     match override_val.map(str::trim) {
         Some(v) if v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false") => {
             AliasClearMode::Off
@@ -1182,6 +1189,7 @@ fn alias_clear_uav_for(override_val: Option<&str>) -> AliasClearMode {
         {
             AliasClearMode::Color2D
         }
+        _ if by_default => AliasClearMode::Color2D,
         _ => AliasClearMode::Off,
     }
 }
@@ -2383,25 +2391,33 @@ mod tests {
         );
     }
 
-    /// Off unless asked for (an A/B switch here); the words each mode takes.
+    /// On by default for a card that shares the pool with no ray queries,
+    /// off elsewhere; the words each mode takes.
     #[test]
     fn alias_clear_uav_switch_policy_table() {
-        for (override_val, expected) in [
-            (None, AliasClearMode::Off),
-            (Some(""), AliasClearMode::Off),
-            (Some("0"), AliasClearMode::Off),
-            (Some("off"), AliasClearMode::Off),
-            (Some("false"), AliasClearMode::Off),
-            (Some("1"), AliasClearMode::Color2D),
-            (Some("on"), AliasClearMode::Color2D),
-            (Some("true"), AliasClearMode::Color2D),
-            (Some("color"), AliasClearMode::Color2D),
-            (Some(" Color "), AliasClearMode::Color2D),
-            (Some("read"), AliasClearMode::ReadOnly),
-            (Some("all"), AliasClearMode::All),
-            (Some("invalid"), AliasClearMode::Off),
+        for (by_default, override_val, expected) in [
+            (false, None, AliasClearMode::Off),
+            (true, None, AliasClearMode::Color2D),
+            (true, Some(""), AliasClearMode::Color2D),
+            (false, Some(""), AliasClearMode::Off),
+            (true, Some("0"), AliasClearMode::Off),
+            (true, Some("off"), AliasClearMode::Off),
+            (true, Some("false"), AliasClearMode::Off),
+            (false, Some("1"), AliasClearMode::Color2D),
+            (false, Some("on"), AliasClearMode::Color2D),
+            (false, Some("true"), AliasClearMode::Color2D),
+            (false, Some("color"), AliasClearMode::Color2D),
+            (false, Some(" Color "), AliasClearMode::Color2D),
+            (true, Some("read"), AliasClearMode::ReadOnly),
+            (false, Some("all"), AliasClearMode::All),
+            (true, Some("invalid"), AliasClearMode::Color2D),
+            (false, Some("invalid"), AliasClearMode::Off),
         ] {
-            assert_eq!(alias_clear_uav_for(override_val), expected, "override={override_val:?}");
+            assert_eq!(
+                alias_clear_uav_for(by_default, override_val),
+                expected,
+                "by_default={by_default} override={override_val:?}"
+            );
         }
     }
 
