@@ -237,13 +237,53 @@ fn placed_alive() -> std::sync::MutexGuard<'static, BTreeMap<usize, (u64, Kind, 
     PLACED_ALIVE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// The private data under which a placed resource holds its heap ([`hold`]).
+// {8E0B2F64-6C1D-4E57-9A33-51D0C7A4E2B9}
+const KEY: windows::core::GUID = windows::core::GUID::from_u128(0x8e0b2f64_6c1d_4e57_9a33_51d0c7a4e2b9);
+
+/// Whether host resource `resource` was placed in a pool's heap ([`hold`]):
+/// its memory is other members' too, so what it held before the title took
+/// it into use again is not what it was left with (#4307, from the
+/// Imontlaji/larp RDNA 1 line).
+pub(crate) fn pooled(resource: &ID3D12Resource) -> bool {
+    let mut size = 0u32;
+    // SAFETY: a plain query on a live object; no data is asked for, only its size.
+    let asked = unsafe { resource.GetPrivateData(&KEY, &mut size, None) };
+    held(&asked, size)
+}
+
+/// Whether a size query of private data ([`pooled`]) found some: the runtime
+/// answers it with S_OK and the size; an answer of DXGI_ERROR_MORE_DATA (the
+/// contract of a buffer too small) with a size is taken as found too, so the
+/// answer does not hang on which of the two a runtime gives.
+fn held(asked: &windows::core::Result<()>, size: u32) -> bool {
+    use windows::Win32::Graphics::Dxgi::DXGI_ERROR_MORE_DATA;
+    size != 0 && asked.as_ref().map_or_else(|e| e.code() == DXGI_ERROR_MORE_DATA, |()| true)
+}
+
+#[cfg(test)]
+mod held_tests {
+    use super::held;
+    use windows::Win32::Graphics::Dxgi::{DXGI_ERROR_MORE_DATA, DXGI_ERROR_NOT_FOUND};
+
+    /// A size query that found data says so by either answer, with a size; none
+    /// found (DXGI_ERROR_NOT_FOUND, or no size) is not held.
+    #[test]
+    fn found_by_either_answer_with_a_size() {
+        assert!(held(&Ok(()), 8));
+        assert!(held(&Err(DXGI_ERROR_MORE_DATA.into()), 8));
+        assert!(!held(&Ok(()), 0));
+        assert!(!held(&Err(DXGI_ERROR_MORE_DATA.into()), 0));
+        assert!(!held(&Err(DXGI_ERROR_NOT_FOUND.into()), 0));
+        assert!(!held(&Err(DXGI_ERROR_NOT_FOUND.into()), 8));
+    }
+}
+
 /// `resource`, a host copy of `kind` placed in `heap`, holds it until the
 /// host destroys it, and is in [`PLACED_ALIVE`] till then.
 /// `false` where it cannot be made to (said once): the caller lets the
 /// resource go and makes the copy on its own.
 pub(crate) fn hold(resource: &ID3D12Resource, heap: &ID3D12Heap, kind: Kind) -> bool {
-    // {8E0B2F64-6C1D-4E57-9A33-51D0C7A4E2B9}
-    const KEY: windows::core::GUID = windows::core::GUID::from_u128(0x8e0b2f64_6c1d_4e57_9a33_51d0c7a4e2b9);
     let holder = Box::into_raw(Box::new(Holder { methods: &HOLDER_METHODS, refs: AtomicU32::new(1), _heap: heap.clone() }));
     placed_alive().insert(holder as usize, (crate::regions::pool_placements(), kind, resource.as_raw() as usize));
     // SAFETY: a COM object of ours, its first field its method table; the
