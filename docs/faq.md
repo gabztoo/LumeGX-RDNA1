@@ -74,3 +74,8 @@ Yes — once unpacked, both contain the same Xbox Series `game_scarlett_master.e
 - The original `src.zip` (`commit 1c2a608`, `GPL-3.0-or-later`) was published by CNF in Fluxer announcements.
 - The [`stock-original`](https://github.com/gamingwithhomie/larp/tree/stock-original) branch is the **exact, unmodified** source archive.
 - Every single line added in our Enhanced Fork (`main`) is public and auditable via GitHub commit diffs. If you never run prebuilt `.exe` binaries from the internet (good security practice!), simply install Rust + Visual Studio C++ Build Tools + Windows SDK and run `cargo build --release -p larp` yourself.
+
+---
+
+### 10. `sync_interval = 0` is rejected in `settings.ini`. How do I turn V-Sync off?
+`sync_interval` is the title's own V-Sync: how many display refreshes each frame is shown for, `1` to `4` (or `default`). The title has no `0`, so the layer refuses it with `'0' is not a value of sync_interval (default, 1, 2, 3, 4), ignored` in `play.log` and keeps the title's value. The frame rate itself is `frame_rate` (`30`, `40` or `60`, the launcher's **Frame rate**); `sync_interval` only sets it while the title's frame-rate cap is 0. To see what any option takes, look at its comment in `settings.ini` or at the warning `play.log` prints for a value it refuses.

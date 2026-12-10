@@ -12,6 +12,8 @@
 | `larp.exe nv-profile --remove` | Removes the `"Larp (shader heap)"` NVIDIA profile (requires Administrator). |
 | `larp.exe zip-logs` | Bundles `logs/*.log`, `options.ini`, `controls.ini`, `crashes.log`, and `settings.ini` into `Larp\logs\larp-logs-<timestamp>.zip` with your Windows username stripped out. |
 | `larp.exe config` | Displays active `LARP_GAME_DIR`, `LARP_CACHE_DIR`, and `LARP_DATA_DIR` paths. |
+| `larp.exe settings export --settings <settings.ini> --out <file>` | Writes the F10 menu's export (its options, the menu's own and the keys, from `settings.ini`, `menu_style.ini` and the `controls.ini` a run finds) as **F10 > Display > Export settings** does, with the game not running. The menus' language, the output size, folders, paths and memory budgets are left out. The LumeGX launcher's **Tools > F10 settings > Export...** runs it. |
+| `larp.exe settings import --settings <settings.ini> --file <file>` | Applies such an export as **F10 > Import settings** does: unknown keys ignored, invalid values, folders and paths skipped, each value saved where the menu saves it. Close the game first. The launcher's **Tools > F10 settings > Import...** runs it. |
 
 ---
 
