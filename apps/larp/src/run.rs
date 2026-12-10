@@ -140,14 +140,22 @@ pub fn run(
     {
         let prompts_env = std::env::var("LARP_PROMPTS").ok();
         let env_lc = prompts_env.as_deref().map(|s| s.trim().to_ascii_lowercase());
+        // Automatic pictures with automatic input: they follow the device in use.
+        let follow = !matches!(
+            env_lc.as_deref(),
+            Some("xbox" | "playstation" | "ps" | "dualsense" | "keys" | "keycaps" | "keyboard" | "kb")
+        ) && larp_hle::modules::gameinput::mouse::controls_mode()
+            == larp_hle::modules::gameinput::mouse::ControlsMode::Auto;
         let style = match env_lc.as_deref() {
             Some("xbox") => None,
             Some("playstation" | "ps" | "dualsense") => Some(larp_game::prompts::Style::PlayStation),
             Some("keys" | "keycaps" | "keyboard" | "kb") => Some(larp_game::prompts::Style::KeyCaps),
+            _ if follow => follow_prompt_device(),
             _ => auto_prompt_style(),
         };
         if let Some(style) = style {
             let label = match style {
+                _ if follow => "Key caps and the pad's buttons, by the device in use",
                 larp_game::prompts::Style::PlayStation => "PlayStation symbols",
                 larp_game::prompts::Style::KeyCaps => "Keyboard key caps",
             };
@@ -609,6 +617,27 @@ fn auto_prompt_style() -> Option<larp_game::prompts::Style> {
         "prompts: LARP_PROMPTS=auto picked the button style"
     );
     style
+}
+
+/// `LARP_PROMPTS=auto` with `LARP_CONTROLS=auto`: the icon movie follows the
+/// device in use (`larp_game::prompts::hook::follow_device`). The hook draws
+/// the key caps; a PlayStation pad connected at the start gets its symbols
+/// drawn as well, any other pad the title's own Xbox pictures. Each movie that
+/// loads the icon movie gets the pictures of the device used last; one loaded
+/// before keeps its own. The hook's style: key caps.
+fn follow_prompt_device() -> Option<larp_game::prompts::Style> {
+    use larp_hle::modules::gameinput;
+    let playstation = gameinput::playstation_pad_present();
+    let pad_at_start = playstation || gameinput::xinput_pad_present();
+    let pad = playstation.then_some(larp_game::prompts::Style::PlayStation);
+    larp_game::prompts::hook::follow_device(pad, gameinput::keys_in_use);
+    gameinput::start_with_pad(pad_at_start);
+    tracing::info!(
+        pad = if playstation { "PlayStation" } else { "Xbox" },
+        pad_at_start,
+        "prompts: LARP_PROMPTS=auto with LARP_CONTROLS=auto: the button pictures follow the device in use"
+    );
+    Some(larp_game::prompts::Style::KeyCaps)
 }
 
 /// [`auto_prompt_style`]'s choice; the pad checks are asked only when needed

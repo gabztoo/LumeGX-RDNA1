@@ -205,7 +205,7 @@
     "look.start.mfg_unlocker.label": "MFG Unlocker",
     "look.start.perf_overlay.about": "Mostra o painel de desempenho desde o início; F9 continua mostrando ou ocultando.",
     "look.start.perf_overlay.label": "Painel de desempenho ao iniciar (F9)",
-    "look.start.prompts.about": "Quais botões o jogo mostra, escolhidos ao abrir: automático (teclas com mouse e teclado ou sem controle; os do controle com a entrada Controle ou um controle ligado, PlayStation para DualSense ou DualShock 4), Xbox, PlayStation ou teclas do teclado. Vale na próxima abertura.",
+    "look.start.prompts.about": "Quais botões o jogo mostra, escolhidos ao abrir: automático (teclas com mouse e teclado ou sem controle; os do controle com a entrada Controle ou um controle ligado, PlayStation para DualSense ou DualShock 4), Xbox, PlayStation ou teclas do teclado. Com a entrada também no Automático, eles seguem o dispositivo usado por último: telas e avisos que abrirem depois da troca mostram os botões dele. Vale na próxima abertura.",
     "look.start.prompts.label": "Ícones de botões",
     "look.start.sensitivity.about": "Quanto a câmera gira com o movimento do mouse (1 é o padrão da camada).",
     "look.start.sensitivity.label": "Sensibilidade do mouse",

@@ -2587,6 +2587,24 @@ pub fn handle_window_message(
 ) -> bool {
     use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
+    // Mouse and keyboard used: what the button pictures follow when automatic
+    // (`super::keys_in_use`). Raw input is the mouse's alone here; a plain
+    // WM_MOUSEMOVE is not counted, since recentring the captured cursor sends
+    // it as well.
+    if matches!(
+        message,
+        wm::WM_KEYDOWN
+            | wm::WM_SYSKEYDOWN
+            | wm::WM_LBUTTONDOWN
+            | wm::WM_RBUTTONDOWN
+            | wm::WM_MBUTTONDOWN
+            | wm::WM_XBUTTONDOWN
+            | wm::WM_MOUSEWHEEL
+            | wm::WM_INPUT
+    ) {
+        super::note_keys_used();
+    }
+
     reconcile_thread_cursor();
 
     let target = hwnd as usize;
