@@ -34,7 +34,8 @@
 //!   title retry refused loads tens of thousands of times a frame and shed
 //!   slowly, so nothing here moves it; the player can ask for coarser
 //!   streamed textures (the texture detail, [`ask_texture_drop`]), which the
-//!   title then streams by its own level choice;
+//!   title then streams by its own level choice; on a card that stays full
+//!   the layer takes a level off by itself, for the run ([`second`]);
 //! - the rest is required and is never refused.
 //!
 //! What was given up is counted in every build and said with the account's
@@ -253,10 +254,146 @@ pub fn ask_texture_drop(levels: u32) {
 /// coarsest stays.
 const MOST_TEXTURE_DROP: u32 = 2;
 
-/// The levels below the title's choice; read at every band the title
-/// chooses.
+/// The levels below the title's choice, the player's and those the layer
+/// took off by itself for a full card ([`second`]); read at every band the
+/// title chooses.
 pub fn texture_drop() -> u32 {
-    TEXTURE_DROP.load(Relaxed) as u32
+    ((TEXTURE_DROP.load(Relaxed) + AUTO_DROP.load(Relaxed)) as u32).min(MOST_TEXTURE_DROP)
+}
+
+/// The levels the layer took off by itself this run, past the player's
+/// ([`second`]). Never given back in the run: the textures that come back
+/// with a level fill the card again, and each change is streamed anew.
+static AUTO_DROP: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the card is full now ([`Watch::full`]), for the panel.
+static FULL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The use this far past the system's budget is a full card. The system
+/// moves what is past its budget to the PC's memory, and how far past
+/// decides the frame: on an RX 5700 XT of 8 GB (LumeGX-RDNA1 issue 2) 20 and
+/// 37 MB past ran as under it (16 to 21 frames a second), 193 MB past ran at
+/// 4 to 5 with 150 to 190 ms of the card's time a frame.
+const FULL_PAST: u64 = 128 << 20;
+/// The seconds in a row past it that make a full card: a load passes it for
+/// a moment and comes back.
+const FULL_SECONDS: u32 = 5;
+/// The seconds a level taken off is given to show in the use, before
+/// another is: the title drops the levels through its own jobs.
+const SETTLE_SECONDS: u32 = 30;
+
+/// The watch on a full card, a step a second ([`Watch::step`]).
+#[derive(Debug, Default)]
+struct Watch {
+    /// Seconds in a row the use was [`FULL_PAST`] past the budget.
+    past: u32,
+    /// Seconds left of [`SETTLE_SECONDS`].
+    settle: u32,
+    /// Whether this full card was said with nothing left to take off; again
+    /// once the use was back under the budget.
+    said: bool,
+}
+
+/// What a second of the watch asks for.
+#[derive(Debug, PartialEq, Eq)]
+enum Act {
+    Nothing,
+    /// A level off the streamed textures.
+    Drop,
+    /// The card is full and there is nothing to take off: say it.
+    Say,
+}
+
+impl Watch {
+    /// Whether the card counts as full.
+    fn full(&self) -> bool {
+        self.past >= FULL_SECONDS
+    }
+
+    /// A second with `used` of the system's `budget` in use; `may_drop`:
+    /// a level can be taken off the streamed textures.
+    fn step(&mut self, used: u64, budget: u64, may_drop: bool) -> Act {
+        self.settle = self.settle.saturating_sub(1);
+        if used <= budget.saturating_add(FULL_PAST) {
+            self.past = 0;
+            if used <= budget {
+                self.said = false;
+            }
+            return Act::Nothing;
+        }
+        self.past = self.past.saturating_add(1);
+        if !self.full() || self.settle > 0 {
+            return Act::Nothing;
+        }
+        if may_drop {
+            self.settle = SETTLE_SECONDS;
+            self.said = false;
+            return Act::Drop;
+        }
+        if std::mem::replace(&mut self.said, true) { Act::Nothing } else { Act::Say }
+    }
+}
+
+static WATCH: Mutex<Watch> = Mutex::new(Watch { past: 0, settle: 0, said: false });
+
+/// Whether the layer takes levels off the streamed textures by itself on a
+/// full card (`LARP_TEXTURE_AUTO`, on unless `0` / `off`).
+fn auto_drop_asked() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::perf_flags::env_bool(&ON, "LARP_TEXTURE_AUTO", "a level off the streamed textures by itself on a full card")
+}
+
+/// Once a second (`crate::hostmem` `second`), with the system's count of the
+/// card's own memory, `used` of `budget`: a card full for [`FULL_SECONDS`]
+/// has a level taken off the streamed textures for the run, and another
+/// [`SETTLE_SECONDS`] later while it stays full; with none left to take (or
+/// `LARP_TEXTURE_AUTO=0`, or a build without the band choice) it is said
+/// once, with what the player can lower. The system's own budget, not the
+/// launch's (`--card-budget`): past that one nothing slows.
+pub(crate) fn second(used: u64, budget: u64) {
+    let may_drop = TEXTURE_DROP_PLACED.load(Relaxed) && texture_drop() < MOST_TEXTURE_DROP && auto_drop_asked();
+    let (act, past) = {
+        let mut w = WATCH.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let act = w.step(used, budget, may_drop);
+        FULL.store(w.full(), Relaxed);
+        (act, w.past)
+    };
+    let mb = |b: u64| b >> 20;
+    match act {
+        Act::Nothing => {}
+        Act::Drop => {
+            AUTO_DROP.fetch_add(1, Relaxed);
+            tracing::warn!(
+                "card memory: full, {} MB in use of a budget of {} MB for {past} s: the system moves what is past the budget to \
+                 the PC's memory and the card's frames take many times longer. Streamed textures are now {} levels below the \
+                 title's choice, for this run (LARP_TEXTURE_AUTO=0 leaves them as set); a lower upscaler mode or texture \
+                 detail in the settings keeps the card under its budget",
+                mb(used),
+                mb(budget),
+                texture_drop(),
+            );
+        }
+        Act::Say => tracing::warn!(
+            "card memory: full, {} MB in use of a budget of {} MB for {past} s: the system moves what is past the budget to the \
+             PC's memory and the card's frames take many times longer. Nothing is taken off by the layer ({}); a lower \
+             upscaler mode, output resolution or texture detail takes less of the card",
+            mb(used),
+            mb(budget),
+            if !TEXTURE_DROP_PLACED.load(Relaxed) {
+                "the texture detail does nothing on this build"
+            } else if texture_drop() >= MOST_TEXTURE_DROP {
+                "the streamed textures are at their coarsest"
+            } else {
+                "LARP_TEXTURE_AUTO=0"
+            },
+        ),
+    }
+}
+
+/// For the panel: the levels the layer took off by itself this run, and
+/// whether the card is full now.
+pub(crate) fn full_card() -> (u32, bool) {
+    (AUTO_DROP.load(Relaxed) as u32, FULL.load(Relaxed))
 }
 
 /// The title's band choice is the layer's: [`ask_texture_drop`] reaches it.
@@ -267,7 +404,10 @@ pub fn texture_drop_placed() {
 /// The texture detail's line for the menu: empty when it takes effect.
 pub fn texture_drop_status() -> String {
     if TEXTURE_DROP_PLACED.load(Relaxed) {
-        String::new()
+        match AUTO_DROP.load(Relaxed) {
+            0 => String::new(),
+            _ => larp_core::i18n::format("status.texture_drop_auto", &[&texture_drop()]),
+        }
     } else {
         larp_core::i18n::text("status.texture_drop_inactive").to_owned()
     }
@@ -472,6 +612,64 @@ mod tests {
         let reads: u64 = readers.into_iter().map(|r| r.join().expect("a reader held")).sum();
         assert!(reads > 0);
         assert_eq!(read_room(&WORD), (200_000, Some(room_of(200_000))));
+    }
+}
+
+#[cfg(test)]
+mod full_card_tests {
+    use super::*;
+
+    const BUDGET: u64 = 6803 << 20;
+
+    /// `seconds` steps at `past` MB past the budget; the acts that were not
+    /// [`Act::Nothing`], with the second of each.
+    fn run(w: &mut Watch, seconds: u32, past: i64, may_drop: bool) -> Vec<(u32, Act)> {
+        let used = (BUDGET as i64 + past * (1 << 20)) as u64;
+        (1..=seconds).map(|s| (s, w.step(used, BUDGET, may_drop))).filter(|(_, a)| *a != Act::Nothing).collect()
+    }
+
+    #[test]
+    fn a_little_past_the_budget_is_not_a_full_card() {
+        // Issue 2's FSR performance and balanced runs: 37 and 20 MB past.
+        let mut w = Watch::default();
+        assert_eq!(run(&mut w, 600, 37, true), []);
+        assert!(!w.full());
+    }
+
+    #[test]
+    fn a_full_card_drops_a_level_and_waits_for_it_to_show() {
+        // Issue 2's FSR quality run: 193 MB past.
+        let mut w = Watch::default();
+        assert_eq!(run(&mut w, 70, 193, true), [(5, Act::Drop), (35, Act::Drop), (65, Act::Drop)]);
+        assert!(w.full());
+    }
+
+    #[test]
+    fn a_load_that_passes_the_budget_for_a_moment_drops_nothing() {
+        let mut w = Watch::default();
+        for _ in 0..20 {
+            assert_eq!(run(&mut w, 4, 400, true), []);
+            assert_eq!(run(&mut w, 1, -100, true), []);
+        }
+    }
+
+    #[test]
+    fn with_nothing_to_drop_it_is_said_once_until_the_card_was_under_its_budget() {
+        let mut w = Watch::default();
+        assert_eq!(run(&mut w, 120, 193, false), [(5, Act::Say)]);
+        // Between the budget and the margin: not full, the same full card.
+        assert_eq!(run(&mut w, 10, 50, false), []);
+        assert_eq!(run(&mut w, 60, 193, false), []);
+        assert_eq!(run(&mut w, 1, -1, false), []);
+        assert_eq!(run(&mut w, 60, 193, false), [(5, Act::Say)]);
+    }
+
+    #[test]
+    fn the_last_level_dropped_is_followed_by_the_word_once() {
+        let mut w = Watch::default();
+        assert_eq!(run(&mut w, 5, 193, true), [(5, Act::Drop)]);
+        // Still full after the level had its time, none left.
+        assert_eq!(run(&mut w, 120, 193, false), [(30, Act::Say)]);
     }
 }
 

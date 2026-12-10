@@ -6,6 +6,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Added
+- **A full card says so, and gives up a texture level by itself** (10/12/2026, LumeGX-RDNA1 issue 2):
+  with the card's memory more than 128 MB past the system's budget for five seconds in a row (an RX
+  5700 XT with FSR Quality at 1080p: 6,996 of 6,803 MB, 4 to 5 frames a second with 150 to 190 ms of
+  the card's time a frame, where 20 and 37 MB past ran as under it), the layer takes one level off the
+  streamed textures for the run, another 30 seconds later while the card stays full, and says so in
+  the log (a warning), under the panel's VRAM row (F9) and in the texture detail's line of the menu.
+  With no level left, or on a build where the texture detail does nothing, the warning names what the
+  player can lower. `LARP_TEXTURE_AUTO=0` leaves the textures as set and only warns. `settings.ini`
+  is not changed. Not run on a card yet: the watch's steps are tested, the thresholds are from that
+  one report.
 - **F10 settings exported and imported from the new look and the launcher** (09/12/2026): the
   export/import the classic panel had (`settings/share.rs`: F10's options, the menu's and the keys in
   one `.ini`, checked value by value on import) gets its two rows in the new look's Display tab, Menu

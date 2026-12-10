@@ -290,6 +290,8 @@
     "perf.title_own": "o do próprio jogo",
     "perf.unnamed_vram": "não nomeada por nenhum pool",
     "perf.upscaler": "upscaler",
+    "perf.vram_full": "placa cheia: reduza o upscaler",
+    "perf.vram_full_textures": "texturas {0} abaixo por placa cheia",
     "pool.alias_pool": "pool alias compart.",
     "pool.bind": "bind scratch/tabelas",
     "pool.copies": "cópias de memória",
@@ -537,6 +539,7 @@
     "status.sharpen_off": "Desativada.",
     "status.sharpen_title_unsupported": "O upscaler próprio do jogo não tem nitidez aplicada.",
     "status.taken_next_start": "Aplicado na próxima inicialização.",
+    "status.texture_drop_auto": "Baixado pela camada para {0} níveis abaixo nesta execução: a memória da placa encheu.",
     "status.texture_drop_inactive": "sem efeito: a escolha de banda do jogo não é a da camada nesta build",
     "status.upscaler_missing": "{0} ausente: {1}.",
     "status.waits_frame_reset": "Aguardando a reinicialização de quadros do jogo."

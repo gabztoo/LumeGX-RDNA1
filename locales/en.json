@@ -290,6 +290,8 @@
     "perf.title_own": "the title's own",
     "perf.unnamed_vram": "named by no pool",
     "perf.upscaler": "upscaler",
+    "perf.vram_full": "card full: lower the upscaler mode",
+    "perf.vram_full_textures": "textures {0} down for a full card",
     "pool.alias_pool": "alias pool, shared",
     "pool.bind": "bind scratch, tables",
     "pool.copies": "title memory copies",
@@ -537,6 +539,7 @@
     "status.sharpen_off": "Off.",
     "status.sharpen_title_unsupported": "The title's own upscaler is not sharpened.",
     "status.taken_next_start": "Taken at the next start.",
+    "status.texture_drop_auto": "Lowered by the layer to {0} levels down for this run: the card's memory was full.",
     "status.texture_drop_inactive": "not in effect: the title's band choice is not the layer's on this build",
     "status.upscaler_missing": "{0} not there: {1}.",
     "status.waits_frame_reset": "Waits for the title's frame reset."

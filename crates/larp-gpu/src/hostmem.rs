@@ -393,6 +393,9 @@ pub(crate) fn second() {
     let over = groups.is_some_and(|[own, _]| own[1] > own[0]);
     let was_over = OVER.swap(over, Ordering::Relaxed);
     let passed = over && !was_over;
+    if let Some([own, _]) = groups {
+        crate::cardmem::second(own[1], own[0]);
+    }
     crate::poolheap::let_go_stale();
     if passed || now >= CARD_WRITTEN.load(Ordering::Relaxed) + CARD_EVERY.as_millis() as u64 {
         CARD_WRITTEN.store(now, Ordering::Relaxed);
