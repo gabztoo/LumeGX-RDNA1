@@ -573,7 +573,8 @@ impl App {
         let Some(hw) = self.hw.clone() else { return };
         let mut lines = Vec::new();
         let mut changes = Vec::new();
-        for (key, want) in system::recommendation(&hw) {
+        let helixsr = play::helixsr_dll(self.root.layer.as_ref()).is_some();
+        for (key, want) in system::recommendation(&hw, helixsr) {
             let now = self.s.get(key).to_owned();
             if now != want {
                 let name = match key {
@@ -588,6 +589,10 @@ impl App {
         }
         if hw.ram_gb > 0.0 && hw.ram_gb < 15.5 {
             lines.push(self.t("reco_ram").to_owned());
+        }
+        // No DLSS on this PC yet: where the cleaner picture is got.
+        if !self.has_nvidia && !helixsr {
+            lines.push(self.t("reco_helixsr").to_owned());
         }
         let pc = format!("{}, {:.0} GB", hw.gpu, hw.vram_gb);
         if changes.is_empty() {
@@ -699,6 +704,7 @@ impl App {
                 .map(|v| ((*v).to_owned(), if *v == "1.0" { format!("{} ({})", self.num(v), t("v_sens_default")) } else { self.num(v) }))
                 .collect(),
             "audio_lock" => vec![("auto".into(), t("v_auto")), ("on".into(), t("v_on")), ("off".into(), t("v_off"))],
+            "mesh_batch" => vec![("32".into(), format!("32 ({})", t("v_default"))), ("64".into(), "64".into()), ("128".into(), "128".into())],
             "pipeline_wait" => vec![("off".into(), t("v_off_f")), ("4".into(), "4 ms".into()), ("8".into(), "8 ms".into()), ("16".into(), "16 ms".into())],
             _ => Vec::new(),
         };
@@ -1601,6 +1607,8 @@ impl App {
         head(ui, self.t("grp_pipelines"), false);
         self.toggle_card(ui, "pipelines_all", "all_pipes", "all_pipes_note", true);
         self.picker_card(ui, "pipeline_wait", "wait", "wait_note", true);
+        head(ui, self.t("grp_draws"), false);
+        self.picker_card(ui, "mesh_batch", "mesh_batch", "mesh_batch_note", true);
         head(ui, self.t("grp_extra"), false);
         let mut extra = self.s.get("extra").to_owned();
         egui::Frame::new().fill(c::CARD).stroke(Stroke::new(1.0, c::CARD_LINE)).corner_radius(CornerRadius::same(12)).inner_margin(egui::Margin::symmetric(16, 10)).show(ui, |ui| {

@@ -7,7 +7,7 @@ pub enum Lang {
     Pt,
 }
 
-static EN: [(&str, &str); 243] = [
+static EN: [(&str, &str); 247] = [
     ("agility_missing", "missing (required)"),
     ("all_pipes", "Make every known pipeline at the start"),
     ("all_pipes_note", "Fewer hitches; a slower start and more memory"),
@@ -60,6 +60,7 @@ static EN: [(&str, &str); 243] = [
     ("grp_aa", "Anti-aliasing and upscaling"),
     ("grp_audio", "Audio"),
     ("grp_debug", "Diagnostics"),
+    ("grp_draws", "Draws"),
     ("grp_extra", "More variables"),
     ("grp_files", "Logs and files"),
     ("grp_frame", "Frames and light"),
@@ -122,6 +123,8 @@ static EN: [(&str, &str); 243] = [
     ("m_update", "Update LumeGX from v{0} to v{1}?\n\nThe zip (about {2} MB) comes from this project's GitHub Releases and is checked against its published SHA-256 before anything is replaced. Your saves, settings, shader cache and the DirectX/FSR DLLs stay."),
     ("m_update_bad", "The update was not installed: {0}"),
     ("m_update_done", "LumeGX is now v{0}. The launcher opens again."),
+    ("mesh_batch", "Mesh draw batch"),
+    ("mesh_batch_note", "For testing: 64 and 128 measured the same frame rate as 32 on an i3-10105"),
     ("metrics", "Record frame times and memory"),
     ("metrics_note", "Into logs\\metrics-<time>.csv"),
     ("missing", "Something is missing: see Game"),
@@ -149,6 +152,7 @@ static EN: [(&str, &str); 243] = [
     ("rate_note", "The console's own steps"),
     ("ready", "Ready to play"),
     ("reco", "Recommended settings"),
+    ("reco_helixsr", "DLSS by HelixSR (Game page, Status: Get it) gives a cleaner picture at the frame rate of FSR balanced."),
     ("reco_note", "For {0} ({1} GB), a {2}x{3} screen at {4} Hz and {5} GB of RAM"),
     ("reco_ram", "Under 16 GB of RAM: close other programs while playing."),
     ("reco_wait", "Reading this PC..."),
@@ -194,7 +198,7 @@ static EN: [(&str, &str); 243] = [
     ("tab_quality", "Quality"),
     ("tab_tools", "Tools"),
     ("texture", "Texture detail"),
-    ("texture_note", "Lower: for cards of 8-10 GB"),
+    ("texture_note", "Lower: for cards under 8 GB. On a full card the game takes a level off by itself"),
     ("triggers", "DualSense adaptive triggers"),
     ("triggers_note", "Only with a DualSense (PlayStation 5) pad"),
     ("upd_banner", "v{0} is out: Tools > Updates"),
@@ -253,7 +257,7 @@ static EN: [(&str, &str); 243] = [
     ("xess_missing", "not there: Get it (73 MB) for the Intel XeSS frame generation choices"),
 ];
 
-static PT: [(&str, &str); 243] = [
+static PT: [(&str, &str); 247] = [
     ("agility_missing", "faltando (obrigatório)"),
     ("all_pipes", "Criar todos os pipelines conhecidos na abertura"),
     ("all_pipes_note", "Menos engasgos; abre mais devagar e usa mais memória"),
@@ -306,6 +310,7 @@ static PT: [(&str, &str); 243] = [
     ("grp_aa", "Antialiasing e upscaling"),
     ("grp_audio", "Áudio"),
     ("grp_debug", "Diagnóstico"),
+    ("grp_draws", "Desenho"),
     ("grp_extra", "Mais variáveis"),
     ("grp_files", "Logs e arquivos"),
     ("grp_frame", "Quadros e luz"),
@@ -368,6 +373,8 @@ static PT: [(&str, &str); 243] = [
     ("m_update", "Atualizar o LumeGX da v{0} para a v{1}?\n\nO zip (uns {2} MB) vem das Releases deste projeto no GitHub e é conferido pelo SHA-256 publicado antes de qualquer arquivo ser trocado. Os seus saves, configurações, cache de shaders e as DLLs do DirectX/FSR ficam."),
     ("m_update_bad", "A atualização não foi instalada: {0}"),
     ("m_update_done", "O LumeGX agora está na v{0}. O launcher vai abrir de novo."),
+    ("mesh_batch", "Lote de desenho de malhas"),
+    ("mesh_batch_note", "Para teste: 64 e 128 deram o mesmo frame rate que 32 num i3-10105"),
     ("metrics", "Gravar tempos de frame e memória"),
     ("metrics_note", "Em logs\\metrics-<hora>.csv"),
     ("missing", "Falta algo: veja Jogo"),
@@ -395,6 +402,7 @@ static PT: [(&str, &str); 243] = [
     ("rate_note", "Os passos do próprio console"),
     ("ready", "Pronto para jogar"),
     ("reco", "Configurações recomendadas"),
+    ("reco_helixsr", "O DLSS pelo HelixSR (página Jogo, Status: Baixar) dá uma imagem mais limpa no frame rate do FSR Equilibrado."),
     ("reco_note", "Para {0} ({1} GB), tela de {2}x{3} a {4} Hz e {5} GB de RAM"),
     ("reco_ram", "Menos de 16 GB de RAM: feche outros programas enquanto joga."),
     ("reco_wait", "Lendo este PC..."),
@@ -440,7 +448,7 @@ static PT: [(&str, &str); 243] = [
     ("tab_quality", "Qualidade"),
     ("tab_tools", "Ferramentas"),
     ("texture", "Detalhe de textura"),
-    ("texture_note", "Menor: para placas de 8-10 GB"),
+    ("texture_note", "Menor: para placas com menos de 8 GB. Com a placa cheia, o jogo tira um nível sozinho"),
     ("triggers", "Gatilhos adaptativos do DualSense"),
     ("triggers_note", "Só com um controle DualSense (PlayStation 5)"),
     ("upd_banner", "Saiu a v{0}: Ferramentas > Atualizações"),

@@ -6,6 +6,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Added
+- **The launcher's recommended settings for cards without mesh shaders** (10/12/2026): with
+  HelixSR built, DLSS (at most quality) in place of FSR, as on an RTX card: on the RX 5700 XT DLSS
+  quality ran at FSR balanced's frame rate with a cleaner picture (LumeGX-RDNA1 issue 2); without it,
+  FSR balanced as before, and the suggestion says where HelixSR is got. A frame-rate cap of 30 in
+  place of 40, which these cards did not reach. Streamed textures full on cards of 8 GB (1 level
+  down under that), now that the layer takes a level off by itself on a card that stays full.
+- **Mesh draw batch in the LumeGX launcher** (10/12/2026): the Advanced page's Draws group picks 32
+  (the layer's own), 64 or 128 for `LARP_MESH_RECORDS_BATCH`; `launcher.ini` keeps it as `mesh_batch`,
+  and a `LARP_MESH_RECORDS_BATCH` in More variables still wins. For measuring on other processors: on
+  an i3-10105 the three gave the same frame rate.
 - **A full card says so, and gives up a texture level by itself** (10/12/2026, LumeGX-RDNA1 issue 2):
   with the card's memory more than 128 MB past the system's budget for five seconds in a row (an RX
   5700 XT with FSR Quality at 1080p: 6,996 of 6,803 MB, 4 to 5 frames a second with 150 to 190 ms of

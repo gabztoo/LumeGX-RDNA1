@@ -36,6 +36,7 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("metrics", "off"),
     ("pipelines_all", "off"),
     ("pipeline_wait", "off"),
+    ("mesh_batch", "32"),
     ("extra", ""),
     ("close_on_play", "on"),
     ("last_tab", "game"),

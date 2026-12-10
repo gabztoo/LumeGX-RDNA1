@@ -115,8 +115,9 @@ pub fn hardware(layer: Option<&Layer>) -> Hardware {
     Hardware { gpu, vram_gb, screen_w: w, screen_h: h, hz, ram_gb: ram as f64 / f64::from(1u32 << 30) }
 }
 
-/// The suggestion for `hw`: (resolution, upscaler, frame rate, texture detail).
-pub fn recommendation(hw: &Hardware) -> [(&'static str, String); 4] {
+/// The suggestion for `hw`: (resolution, upscaler, frame rate, texture detail). `helixsr`:
+/// HelixSR's DLSS is built in `bin\helixsr`, so DLSS runs here without an RTX card.
+pub fn recommendation(hw: &Hardware, helixsr: bool) -> [(&'static str, String); 4] {
     let screen = format!("{}x{}", hw.screen_w, hw.screen_h);
     let sizes: Vec<(&str, u32, u32)> = RES_SIZES
         .iter()
@@ -163,7 +164,7 @@ pub fn recommendation(hw: &Hardware) -> [(&'static str, String); 4] {
     }
     .to_owned();
     let g = hw.gpu.to_ascii_uppercase();
-    if g.contains("NVIDIA") && g.contains("RTX") {
+    if (g.contains("NVIDIA") && g.contains("RTX")) || helixsr {
         upscaler = upscaler.replacen("fsr ", "dlss ", 1);
     }
     let mut rate = if hw.hz >= 59 {
@@ -174,17 +175,25 @@ pub fn recommendation(hw: &Hardware) -> [(&'static str, String); 4] {
         "30"
     };
     // A card without mesh shaders (RX 5000, Vega, Polaris, GTX): the layer runs the mesh
-    // programs as compute passes (mesh records), and an RX 5700 XT plays at 15 to 20 frames a
-    // second in the street. At most FSR balanced and 40 frames a second (the RX 5700 XT's own).
+    // programs as compute passes (mesh records), and the frame is the processor's: an RX 5700 XT
+    // played at a median of 11 frames a second on an i3-10105 and 21 to 24 on a Ryzen 5 5600
+    // (LumeGX-RDNA1 issue 2). With DLSS at most quality: HelixSR's DLSS quality (720p to 1080p)
+    // ran at the frame rate FSR balanced did there, with a cleaner picture and inside the card's
+    // 8 GB, where FSR quality went past them. With FSR at most balanced. A cap of 30, which these
+    // cards come near and which divides a 60 or 120 Hz screen's refreshes evenly; 40 was not
+    // reached.
     if no_mesh_shaders(&g) {
-        if matches!(upscaler.as_str(), "fsr native" | "fsr quality") {
-            upscaler = "fsr balanced".to_owned();
+        upscaler = match upscaler.as_str() {
+            "dlss native" => "dlss quality",
+            "fsr native" | "fsr quality" => "fsr balanced",
+            other => other,
         }
-        if rate == "60" {
-            rate = "40";
-        }
+        .to_owned();
+        rate = "30";
     }
-    let texture = if v > 0.0 && v < 9.0 { "1 level down" } else { "full" };
+    // Full on cards of 8 GB: on a card that stays full the layer takes a level off the streamed
+    // textures by itself (`LARP_TEXTURE_AUTO`), so the suggestion no longer does it ahead.
+    let texture = if v > 0.0 && v < 7.5 { "1 level down" } else { "full" };
     [("resolution", res), ("upscaler", upscaler), ("frame_rate", rate.to_owned()), ("texture_detail", texture.to_owned())]
 }
 
@@ -303,17 +312,30 @@ mod tests {
 
     #[test]
     fn the_suggestion_follows_the_card_and_the_screen() {
-        let r = recommendation(&hw("AMD Radeon RX 7800 XT", 16.0, 2560, 1440, 165));
-        assert_eq!(r.iter().map(|x| x.1.as_str()).collect::<Vec<_>>(), ["2560x1440", "fsr native", "60", "full"]);
-        let r = recommendation(&hw("NVIDIA GeForce RTX 4060", 8.0, 1920, 1080, 60));
-        assert_eq!(r.iter().map(|x| x.1.as_str()).collect::<Vec<_>>(), ["1920x1080", "dlss quality", "60", "1 level down"]);
+        let values = |r: [(&str, String); 4]| r.map(|x| x.1);
+        let r = recommendation(&hw("AMD Radeon RX 7800 XT", 16.0, 2560, 1440, 165), false);
+        assert_eq!(values(r), ["2560x1440", "fsr native", "60", "full"]);
+        let r = recommendation(&hw("NVIDIA GeForce RTX 4060", 8.0, 1920, 1080, 60), false);
+        assert_eq!(values(r), ["1920x1080", "dlss quality", "60", "full"]);
         // 1366x768 is in no list: the largest 16:9 that fits.
-        let r = recommendation(&hw("Intel Arc", 6.0, 1366, 768, 50));
-        assert_eq!(r.iter().map(|x| x.1.as_str()).collect::<Vec<_>>(), ["1280x720", "fsr performance", "40", "1 level down"]);
+        let r = recommendation(&hw("Intel Arc", 6.0, 1366, 768, 50), false);
+        assert_eq!(values(r), ["1280x720", "fsr performance", "40", "1 level down"]);
         // 2560x1600 (16:10): no 16:10 size fits, the largest 16:9 does.
-        let r = recommendation(&hw("AMD", 12.0, 2560, 1600, 60));
+        let r = recommendation(&hw("AMD", 12.0, 2560, 1600, 60), false);
         assert_eq!(r[0].1, "2560x1440");
         assert_eq!(r[1].1, "fsr quality");
+    }
+
+    #[test]
+    fn an_rx_5700_xt_gets_dlss_quality_where_helixsr_is_built() {
+        // The card's memory as `larp.exe adapter` gives it: a little under 8 GB.
+        let card = hw("AMD Radeon RX 5700 XT", 7.98, 1920, 1080, 120);
+        assert_eq!(recommendation(&card, true).map(|x| x.1), ["1920x1080", "dlss quality", "30", "full"]);
+        assert_eq!(recommendation(&card, false).map(|x| x.1), ["1920x1080", "fsr balanced", "30", "full"]);
+        // More memory and a smaller screen: still no native without mesh shaders.
+        let vii = hw("Radeon RX Vega 64", 16.0, 1920, 1080, 60);
+        assert_eq!(recommendation(&vii, true)[1].1, "dlss quality");
+        assert_eq!(recommendation(&vii, false)[1].1, "fsr balanced");
     }
 
     #[test]
