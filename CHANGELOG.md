@@ -6,6 +6,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Added
+- **DLSS on the RX 5700 XT through HelixSR** (09/12/2026): `LARP_NGX_CORE` names an NGX core to load
+  before NVIDIA's, and [HelixSR](https://github.com/lonewolf0622/HelixSR)'s `helixsr.dll` is one (NGX's
+  D3D12 exports, DLSS's network run as compute shaders on cards without Tensor Cores). The LumeGX
+  launcher finds it in `bin\helixsr\` (the folder HelixSR's setup builds on the PC; not shipped, its
+  license and NVIDIA's do not allow it), lists the DLSS modes as "(HelixSR)" and passes the variable.
+  On the RX 5700 XT, DLSS Quality (720p to 1080p) at the frame rate FSR Balanced had, and a cleaner
+  picture.
 - **Crowd, traffic and draw distance in F10** (09/12/2026, from larpcity a55161f6): a Performance
   tab with live sliders for pedestrian density, vehicle density (the title's density getters'
   results scaled, build 1.0.2.1) and a draw distance scale over the object and grass detail

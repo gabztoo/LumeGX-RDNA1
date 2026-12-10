@@ -14,6 +14,18 @@ pub fn has_dlss(layer: Option<&Layer>) -> bool {
     layer.is_some_and(|l| l.bin.join("dlss").join("nvngx_dlss.dll").is_file())
 }
 
+/// HelixSR's DLSS (`bin\helixsr\helixsr.dll`, the HelixSR folder its setup built on this PC; not
+/// in the package: neither its license nor NVIDIA's network allow that): NGX's exports, so the
+/// layer runs DLSS through it on cards without NVIDIA's (`LARP_NGX_CORE`).
+pub fn helixsr_dll(layer: Option<&Layer>) -> Option<std::path::PathBuf> {
+    layer.map(|l| l.bin.join("helixsr").join("helixsr.dll")).filter(|p| p.is_file())
+}
+
+/// DLSS can run: NVIDIA's DLL fetched, or HelixSR's.
+pub fn dlss_runs(layer: Option<&Layer>) -> bool {
+    has_dlss(layer) || helixsr_dll(layer).is_some()
+}
+
 pub fn has_xess(layer: Option<&Layer>) -> bool {
     layer.is_some_and(|l| l.bin.join("xess").join("libxess_fg.dll").is_file() && l.bin.join("xess").join("libxell.dll").is_file())
 }
@@ -82,10 +94,11 @@ pub fn menu_choices(s: &Settings, layer: Option<&Layer>) -> (Values, Values) {
     file.push(("language", if s.get("language") == "auto" { "default".into() } else { s.get("language").into() }));
     file.push(("resolution", s.get("resolution").into()));
     file.push(("frame_rate", s.get("frame_rate").into()));
-    // A DLSS choice with no DLSS here (the DLL not fetched, or another card now): the same mode by FSR.
+    // A DLSS choice with no DLSS here (neither NVIDIA's DLL nor HelixSR's, or another card now): the
+    // same mode by FSR.
     let mut up = s.get("upscaler").to_owned();
     if let Some(mode) = mode_of(&up, "dlss ")
-        && !has_dlss(layer)
+        && !dlss_runs(layer)
     {
         up = format!("fsr {mode}");
     }
@@ -356,6 +369,9 @@ pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
     }
     if has_dlss(Some(layer)) {
         set(&mut e, "LARP_DLSS_PATH", bin.join("dlss").display().to_string());
+    } else if let Some(dll) = helixsr_dll(Some(layer)) {
+        // No NVIDIA DLSS here: HelixSR's DLL is NGX's core, its network built into it.
+        set(&mut e, "LARP_NGX_CORE", dll.display().to_string());
     }
     // Intel's frame generation is a swap chain of its own, asked for by variable; the game's
     // own frame generation stays off with it (`frame_generation`'s `_` arm).
@@ -565,6 +581,31 @@ mod tests {
         set_ini_values(&p, &vec![("resolution", "2560x1440".into()), ("hdr", "1".into())]).unwrap();
         let t = std::fs::read_to_string(&p).unwrap();
         assert_eq!(t, "keep = 1\r\nResolution = a\r\nresolution = 2560x1440\r\nhdr = 1\r\n");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn helixsr_runs_a_dlss_choice_as_ngx_core_without_nvidia_dlss() {
+        let d = scratch("helixsr");
+        let mut s = Settings::default();
+        s.set("game_dir", "D:\\G");
+        s.set("upscaler", "dlss quality");
+        let layer = layer_in(&d, true, false);
+        // Not there: the same mode by FSR, nothing asked of NGX.
+        let (file, _) = menu_choices(&s, Some(&layer));
+        assert!(file.contains(&("upscaler", "fsr".into())));
+        assert!(!environment(&s, &layer, true, "20260101-000000").iter().any(|(n, _)| n == "LARP_NGX_CORE"));
+        // There: DLSS, run by HelixSR's DLL as NGX's core.
+        let dll = d.join("bin").join("helixsr").join("helixsr.dll");
+        std::fs::create_dir_all(dll.parent().unwrap()).unwrap();
+        std::fs::write(&dll, b"x").unwrap();
+        let (file, _) = menu_choices(&s, Some(&layer));
+        assert!(file.contains(&("upscaler", "dlss".into())));
+        assert!(file.contains(&("upscaler_mode", "quality".into())));
+        let e = environment(&s, &layer, true, "20260101-000000");
+        let get = |k: &str| e.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+        assert_eq!(get("LARP_NGX_CORE"), Some(dll.display().to_string().as_str()));
+        assert_eq!(get("LARP_DLSS_PATH"), None);
         let _ = std::fs::remove_dir_all(&d);
     }
 

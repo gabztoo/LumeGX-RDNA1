@@ -638,10 +638,13 @@ impl App {
             "frame_rate" => ["30", "40", "60"].iter().map(|v| ((*v).to_owned(), format!("{v} FPS"))).collect(),
             "upscaler" => {
                 let mut v = Vec::new();
-                if self.has_nvidia {
+                // HelixSR's DLSS on cards without NVIDIA's: the same modes, marked as its.
+                let helixsr = !self.has_nvidia && play::helixsr_dll(self.root.layer.as_ref()).is_some();
+                if self.has_nvidia || helixsr {
                     for m in ["native", "quality", "balanced", "performance"] {
                         let key = format!("v_dlss_{m}");
-                        v.push((format!("dlss {m}"), self.t(&key).to_owned()));
+                        let text = self.t(&key).to_owned();
+                        v.push((format!("dlss {m}"), if helixsr { format!("{text} (HelixSR)") } else { text }));
                     }
                 }
                 for m in ["native", "quality", "balanced", "performance"] {

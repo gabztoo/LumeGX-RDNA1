@@ -569,12 +569,15 @@ fn registry_text(key: &str, value: &str) -> Option<String> {
     Some(String::from_utf16_lossy(&buffer[..len]))
 }
 
-/// Loads NGX's core: from the registry's folders, else by name.
+/// Loads NGX's core: the one `LARP_NGX_CORE` names (a DLL with NGX's
+/// exports in place of NVIDIA's, HelixSR's `helixsr.dll` on cards without
+/// DLSS), else from the registry's folders, else by name.
 fn load_core() -> Result<(usize, String), String> {
     use windows_sys::Win32::System::LibraryLoader::LoadLibraryW;
     let mut tried = Vec::new();
+    let asked = std::env::var("LARP_NGX_CORE").ok().map(|p| p.trim().to_owned()).filter(|p| !p.is_empty());
     let named = core_folders().into_iter().map(|folder| format!(r"{}\_nvngx.dll", folder.trim_end_matches('\\')));
-    for path in named.chain(["_nvngx.dll".to_owned(), "nvngx.dll".to_owned()]) {
+    for path in asked.into_iter().chain(named).chain(["_nvngx.dll".to_owned(), "nvngx.dll".to_owned()]) {
         let w = wide(&path);
         // SAFETY: a terminated path.
         let module = unsafe { LoadLibraryW(w.as_ptr()) };
