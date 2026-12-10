@@ -12644,6 +12644,7 @@ pub(crate) fn read_into(src: *const u8, dst: &mut [u8]) -> bool {
 /// [`read_into`] with no count of reads inside buffers the GPU owns: for
 /// the one reader that is meant to read them, the upload of a taken
 /// buffer's bytes to its copy on the card (`crate::shadow`).
+#[track_caller]
 pub(crate) fn read_title(src: *const u8, dst: &mut [u8]) -> bool {
     #[cfg(feature = "diagnostics")]
     crate::regions::read_any(src as usize, dst.len());
@@ -12652,12 +12653,14 @@ pub(crate) fn read_title(src: *const u8, dst: &mut [u8]) -> bool {
 
 /// Copies `len` bytes from `src` to `dst` unless a source page is not
 /// readable.
+#[track_caller]
 fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
     read_to(src, dst, len, true)
 }
 
 /// [`read`]; in place ([`crate::safecopy`]) only with `in_place` (the
 /// destination is memory of ours) and where the source is known readable.
+#[track_caller]
 fn read_to(src: *const u8, dst: *mut u8, len: usize, in_place: bool) -> bool {
     use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
@@ -13157,6 +13160,7 @@ impl Meter {
         self.plots.taken(&TAKEN_EACH_SECOND);
         let indirect = crate::list::take_indirect() as f64 / frames;
         crate::census::report(frames);
+        crate::safecopy::sizes::report(frames);
         if let Some(sites) = crate::list::take_record_times() {
             let all: u64 = sites.iter().enumerate().filter(|(k, _)| *k != crate::list::SITE_FLUSH && *k < crate::list::SITE_PARTS).map(|(_, s)| s.0).sum();
             let commands: u64 = sites.iter().enumerate().filter(|(k, _)| *k != crate::list::SITE_FLUSH && *k < crate::list::SITE_PARTS).map(|(_, s)| s.1).sum();

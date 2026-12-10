@@ -260,6 +260,200 @@ pub(crate) fn steps_line(frames: f64) {
     }
 }
 
+/// `LARP_COPY_SIZES=1`: the reads in place counted by caller and size (calls, bytes, time),
+/// said with each frame-rate line. For deciding what the copy routine should be good at.
+pub(crate) mod sizes {
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
+
+    /// The size classes' upper bounds; one more class for what is larger.
+    const BOUNDS: [usize; 8] = [16, 64, 256, 1024, 4096, 16384, 65536, 262_144];
+    const CALLERS: usize = 12;
+    /// By caller (its line in the source, 0 while free) and size class: calls, bytes, nanoseconds.
+    static LINES: [AtomicU32; CALLERS] = [const { AtomicU32::new(0) }; CALLERS];
+    static FILES: [std::sync::Mutex<&'static str>; CALLERS] = [const { std::sync::Mutex::new("") }; CALLERS];
+    static COUNTS: [[[AtomicU64; 4]; BOUNDS.len() + 1]; CALLERS] =
+        [const { [const { [const { AtomicU64::new(0) }; 4] }; BOUNDS.len() + 1] }; CALLERS];
+
+    pub(crate) fn on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| {
+            let on = std::env::var("LARP_COPY_SIZES").is_ok_and(|v| v.trim() == "1");
+            if on {
+                tracing::info!("copy sizes: reads of title memory in place by caller and size, with each frame-rate line (LARP_COPY_SIZES)");
+            }
+            on
+        })
+    }
+
+    /// `source`: of the time, the nanoseconds reading the source into cached memory (large reads, split in two).
+    pub(crate) fn count(at: &'static std::panic::Location<'static>, len: usize, started: std::time::Instant, source: u64) {
+        let nanos = started.elapsed().as_nanos() as u64;
+        let line = at.line();
+        let Some(row) = (0..CALLERS).find(|&i| {
+            let had = LINES[i].load(Relaxed);
+            had == line || (had == 0 && LINES[i].compare_exchange(0, line, Relaxed, Relaxed).map_or_else(|now| now == line, |_| {
+                *FILES[i].lock().unwrap_or_else(|e| e.into_inner()) = at.file();
+                true
+            }))
+        }) else {
+            return;
+        };
+        let class = BOUNDS.iter().position(|&b| len <= b).unwrap_or(BOUNDS.len());
+        let c = &COUNTS[row][class];
+        c[0].fetch_add(1, Relaxed);
+        c[1].fetch_add(len as u64, Relaxed);
+        c[2].fetch_add(nanos, Relaxed);
+        c[3].fetch_add(source, Relaxed);
+    }
+
+    pub(crate) fn report(frames: f64) {
+        if !on() || frames < 1.0 {
+            return;
+        }
+        for row in 0..CALLERS {
+            let line = LINES[row].load(Relaxed);
+            if line == 0 {
+                continue;
+            }
+            let file = *FILES[row].lock().unwrap_or_else(|e| e.into_inner());
+            let mut text = String::new();
+            let (mut calls, mut bytes, mut nanos) = (0.0, 0.0, 0.0);
+            for (class, c) in COUNTS[row].iter().enumerate() {
+                let (n, b, t) = (c[0].swap(0, Relaxed) as f64, c[1].swap(0, Relaxed) as f64, c[2].swap(0, Relaxed) as f64);
+                let source = c[3].swap(0, Relaxed) as f64;
+                if n == 0.0 {
+                    continue;
+                }
+                calls += n;
+                bytes += b;
+                nanos += t;
+                let bound = BOUNDS.get(class).map_or("more".to_owned(), |b| format!("<={b}"));
+                text += &format!("; {bound}: {:.0} a frame, {:.1} KB, {:.3} ms ({:.0} ns each, source {:.3} ms)", n / frames, b / 1024.0 / frames, t / 1e6 / frames, t / n, source / 1e6 / frames);
+            }
+            if calls > 0.0 {
+                tracing::info!(
+                    "copy sizes: {file}:{line}: {:.0} reads a frame, {:.1} KB, {:.3} ms{text}",
+                    calls / frames,
+                    bytes / 1024.0 / frames,
+                    nanos / 1e6 / frames
+                );
+            }
+        }
+    }
+}
+
+/// A large read in place split over threads: one core copies at some 4.5 GB a second here
+/// (title memory not in the cache, card or upload memory written), and the frame heaps' flip
+/// alone reads some 14 MB a frame in four ranges, buffer objects' closes as much.
+/// `LARP_COPY_WIDE`: the threads that share a read of [`wide::LEAST`] bytes or more, the
+/// caller's among them (1: the caller's alone, as before).
+#[cfg(target_arch = "x86_64")]
+mod wide {
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::mpsc::{Sender, channel};
+
+    /// Reads shorter than this are the caller's alone.
+    pub(super) const LEAST: usize = 512 * 1024;
+
+    /// A part of a read, and where its end is told: parts left, and whether one faulted.
+    struct Part {
+        dst: usize,
+        src: usize,
+        len: usize,
+        left: *const AtomicU32,
+        faulted: *const AtomicU32,
+    }
+    // SAFETY: the pointers are of the caller's read, which waits for every part.
+    unsafe impl Send for Part {}
+
+    fn helpers() -> &'static [std::sync::Mutex<Sender<Part>>] {
+        static HELPERS: OnceLock<Vec<std::sync::Mutex<Sender<Part>>>> = OnceLock::new();
+        HELPERS.get_or_init(|| {
+            let threads = std::env::var("LARP_COPY_WIDE").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(1).clamp(1, 8);
+            tracing::info!("reads in place of {LEAST} bytes or more are shared by {threads} threads (LARP_COPY_WIDE)");
+            (1..threads)
+                .filter_map(|i| {
+                    let (to, from) = channel::<Part>();
+                    std::thread::Builder::new()
+                        .name(format!("larp copy {i}"))
+                        .spawn(move || {
+                            for part in from {
+                                // SAFETY: the part is of a read whose caller waits for it: its
+                                // memory and its counters live until `left` says so.
+                                unsafe {
+                                    if super::larp_read_in_place(part.dst as *mut u8, part.src as *const u8, part.len) != 0 {
+                                        (*part.faulted).store(1, Ordering::Relaxed);
+                                    }
+                                    (*part.left).fetch_sub(1, Ordering::Release);
+                                }
+                            }
+                        })
+                        .ok()
+                        .map(|_| std::sync::Mutex::new(to))
+                })
+                .collect()
+        })
+    }
+
+    /// As `larp_read_in_place`, a large read shared with the helper threads.
+    ///
+    /// # Safety
+    /// As `larp_read_in_place`.
+    pub(super) unsafe fn copy(dst: *mut u8, src: *const u8, len: usize) -> u32 {
+        if len < LEAST {
+            // SAFETY: the caller's.
+            return unsafe { super::larp_read_in_place(dst, src, len) };
+        }
+        let helpers = helpers();
+        // Parts of whole cache lines; the caller's is the last, with the rest.
+        let part = (len / (helpers.len() + 1)) & !63;
+        let (left, faulted) = (AtomicU32::new(0), AtomicU32::new(0));
+        let mut at = 0;
+        for helper in helpers {
+            left.fetch_add(1, Ordering::Relaxed);
+            let sent = helper.lock().unwrap_or_else(|e| e.into_inner()).send(Part {
+                dst: dst as usize + at,
+                src: src as usize + at,
+                len: part,
+                left: &left,
+                faulted: &faulted,
+            });
+            if sent.is_err() {
+                // The helper is gone: its part is the caller's.
+                left.fetch_sub(1, Ordering::Relaxed);
+                break;
+            }
+            at += part;
+        }
+        // SAFETY: the caller's, the range's rest.
+        let mine = unsafe { super::larp_read_in_place(dst.add(at), src.add(at), len - at) };
+        while left.load(Ordering::Acquire) != 0 {
+            std::hint::spin_loop();
+        }
+        mine | faulted.load(Ordering::Relaxed)
+    }
+}
+
+/// The routine, with the call counted by caller and size where asked ([`sizes`]).
+///
+/// # Safety
+/// As `larp_read_in_place`.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+unsafe fn in_place(dst: *mut u8, src: *const u8, len: usize, at: &'static std::panic::Location<'static>) -> u32 {
+    if !sizes::on() {
+        // SAFETY: the caller's.
+        return unsafe { wide::copy(dst, src, len) };
+    }
+    let started = std::time::Instant::now();
+    // SAFETY: the caller's.
+    let r = unsafe { wide::copy(dst, src, len) };
+    sizes::count(at, len, started, 0);
+    r
+}
+
 /// Copies `len` bytes of title memory at `src` to `dst` with the routine's
 /// one instruction and nothing asked first: for a source the caller knows
 /// committed (the fed heap's memory, `crate::heapfeed`, shown whole by the
@@ -270,13 +464,15 @@ pub(crate) fn steps_line(frames: f64) {
 /// faulted (the vectored handler's backstop; part of `dst` may be
 /// written): the caller then reads through the kernel or gives up. `dst`
 /// is mapped writable memory of ours of `len` bytes.
+#[track_caller]
 pub(crate) fn copy_known(src: *const u8, dst: *mut u8, len: usize) -> bool {
     #[cfg(target_arch = "x86_64")]
     {
+        let at = std::panic::Location::caller();
         install();
         // SAFETY: `dst` is the caller's mapped writable memory of `len`
         // bytes; a fault reading the source goes to the failure return.
-        unsafe { larp_read_in_place(dst, src, len) == 0 }
+        unsafe { in_place(dst, src, len, at) == 0 }
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
@@ -309,9 +505,11 @@ pub(crate) fn copy_known(src: *const u8, dst: *mut u8, len: usize) -> bool {
 /// mapping and protection only through the runtime. If not, the copy
 /// faults, the vectored handler sends it to the failure return, and the
 /// kernel reads the range (counted as "the copy faulted").
+#[track_caller]
 pub(crate) fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
     #[cfg(target_arch = "x86_64")]
     {
+        let at = std::panic::Location::caller();
         install();
         // A heap the title committed at its reservation: no view of the
         // runtime's, so nothing there is remapped or guarded and neither is
@@ -321,7 +519,7 @@ pub(crate) fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
             // bytes; the source is committed readable memory of the
             // title's for the run (a fault goes to the failure return).
             let done = crate::vmcalls::timed(
-                || unsafe { larp_read_in_place(dst, src, len) } == 0,
+                || unsafe { in_place(dst, src, len, at) } == 0,
                 |_| crate::vmcalls::Vm::ReadInPlace,
             );
             step_read(if done { how::HEAPS } else { how::FAULTED });
@@ -354,7 +552,7 @@ pub(crate) fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
         // hand, or shown by views the runtime mapped committed, and stay
         // committed while `_held` is held.
         let done = crate::vmcalls::timed(
-            || unsafe { larp_read_in_place(dst, src, len) } == 0,
+            || unsafe { in_place(dst, src, len, at) } == 0,
             |_| crate::vmcalls::Vm::ReadInPlace,
         );
         step_read(if done { taken } else { how::FAULTED });
