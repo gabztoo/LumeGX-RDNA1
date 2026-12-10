@@ -1364,6 +1364,12 @@ impl App {
             } else {
                 rows.push(("st_dlss", Dot::Warn, self.t("dlss_missing").to_owned(), String::new(), Some(deps::Set::Dlss)));
             }
+        } else {
+            // DLSS on another card: HelixSR's, built on this PC when asked.
+            match play::helixsr_dll(l) {
+                Some(dll) => rows.push(("st_helixsr", Dot::Good, found.clone(), dll.display().to_string(), None)),
+                None => rows.push(("st_helixsr", Dot::Warn, self.t("helixsr_missing").to_owned(), String::new(), Some(deps::Set::Helixsr))),
+            }
         }
         if play::has_xess(l) {
             rows.push(("st_xess", Dot::Good, found.clone(), l.map(|l| l.bin.join("xess").display().to_string()).unwrap_or_default(), None));
@@ -1414,9 +1420,11 @@ impl App {
                                 deps::Set::Fsr => paths::FSR_PAGE,
                                 deps::Set::Dlss => paths::DLSS_PAGE,
                                 deps::Set::Xess => paths::XESS_PAGE,
+                                deps::Set::Helixsr => paths::HELIXSR_PAGE,
                             };
+                            let tip = if *set == deps::Set::Helixsr { "helixsr_tip" } else { "get_it_tip" };
                             let r = ui.add_enabled_ui(!busy && self.root.layer.is_some(), |ui| button(ui, self.t("get_it"), false, 60.0, 26.0)).inner;
-                            if r.on_hover_text(format!("{}\n{url}", self.t("get_it_tip"))).clicked() {
+                            if r.on_hover_text(format!("{}\n{url}", self.t(tip))).clicked() {
                                 get = Some(*set);
                             }
                         }
@@ -1436,7 +1444,12 @@ impl App {
             banner(ui, &format!("… {p}"), false);
         }
         if let Some(set) = get {
-            self.start_task(Work::Deps(vec![set]));
+            if set == deps::Set::Helixsr {
+                // Someone else's program, NVIDIA's DLL under NVIDIA's license, a long build: asked first.
+                self.ask(self.t("m_helixsr"), Kind::Question, Then::Deps(vec![set]));
+            } else {
+                self.start_task(Work::Deps(vec![set]));
+            }
         }
     }
 
@@ -1491,7 +1504,9 @@ impl App {
             });
         });
         ui.add_space(4.0);
-        self.picker_card(ui, "upscaler", "upscaler", "upscaler_note", true);
+        // No DLSS on this card yet: where HelixSR's is got.
+        let note = if !self.has_nvidia && play::helixsr_dll(self.root.layer.as_ref()).is_none() { "upscaler_note_hx" } else { "upscaler_note" };
+        self.picker_card(ui, "upscaler", "upscaler", note, true);
         let uses_fsr = fsr && self.s.get("upscaler") != "game taa";
         self.picker_card(ui, "fsr_version", "fsr_version", "fsr_version_note", uses_fsr);
         self.picker_card(ui, "sharpening", "sharpening", "sharpening_note", uses_fsr);

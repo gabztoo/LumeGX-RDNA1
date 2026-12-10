@@ -12,6 +12,7 @@ pub const AGILITY_PAGE: &str = "https://www.nuget.org/packages/Microsoft.Direct3
 pub const FSR_PAGE: &str = "https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/tree/main/Kits/FidelityFX/signedbin";
 pub const DLSS_PAGE: &str = "https://github.com/NVIDIA/DLSS";
 pub const XESS_PAGE: &str = "https://github.com/intel/xess/releases/tag/v3.0.2";
+pub const HELIXSR_PAGE: &str = "https://github.com/lonewolf0622/HelixSR/releases/tag/v3.4.1";
 pub const GAME_EXE: &str = "game_scarlett_master.exe";
 /// The launcher's own file name in a packaged folder (not `larp.exe`: a process of that name
 /// is the game to [`game_running`]).

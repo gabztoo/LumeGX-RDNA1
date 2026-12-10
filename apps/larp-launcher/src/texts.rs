@@ -7,7 +7,7 @@ pub enum Lang {
     Pt,
 }
 
-static EN: [(&str, &str); 228] = [
+static EN: [(&str, &str); 233] = [
     ("agility_missing", "missing (required)"),
     ("all_pipes", "Make every known pipeline at the start"),
     ("all_pipes_note", "Fewer hitches; a slower start and more memory"),
@@ -72,6 +72,8 @@ static EN: [(&str, &str); 228] = [
     ("grp_window", "Window and picture"),
     ("hdr", "HDR10 output"),
     ("hdr_note", "Rec.2100 PQ; needs HDR on in Windows. Off: SDR, gamma 2.4"),
+    ("helixsr_missing", "not there: Get it (about 400 MB, 10 to 20 minutes) for DLSS on this card"),
+    ("helixsr_tip", "Downloads HelixSR 3.4.1 from its GitHub release (SHA-256 checked) and builds DLSS's network on this PC"),
     ("home_upd", "New version: v{0}"),
     ("home_upd_note", "Update downloads it from GitHub, checks it and installs it over this folder; your saves, settings and cache stay"),
     ("input", "Input"),
@@ -92,6 +94,7 @@ static EN: [(&str, &str); 228] = [
     ("m_folder", "Choose the folder of your copy of the game (the one with game_scarlett_master.exe)."),
     ("m_game_cloud", "game_scarlett_master.exe in this folder is a cloud file (OneDrive or similar) that is not on this PC. Right-click the game folder > Always keep on this device, or copy it to a folder outside the cloud."),
     ("m_game_empty", "game_scarlett_master.exe in this folder is {0}: the game was not copied whole (a copy or an extraction cut short). Copy the game folder again."),
+    ("m_helixsr", "Download HelixSR and build its DLSS?\n\nHelixSR (github.com/lonewolf0622/HelixSR) is free software from an independent developer, closed source, not from NVIDIA or AMD. It runs NVIDIA DLSS's network on cards without DLSS, such as the RX 5000.\n\nThe launcher will:\n• download HelixSR 3.4.1 from its GitHub release (281 MB, SHA-256 checked);\n• download Python, numpy and Microsoft's shader compiler into %LOCALAPPDATA%\\HelixSR, as HelixSR's own setup does (about 50 MB, each checked);\n• run HelixSR's setup, which downloads NVIDIA's DLSS DLL from NVIDIA's GitHub, under NVIDIA's license, and builds the network on this PC (10 to 20 minutes; PLAY waits until it ends).\n\nGoing on accepts HelixSR's license and NVIDIA's for the DLSS DLL. What is built is for this PC only: do not share it. No game on this PC is changed."),
     ("m_memory", "Windows can give programs at most about {0:N0} GB of memory on this PC ({1:N0} GB of RAM and the page file{2}). The game commits up to about 30 GB, and Windows and other programs need their share: when it runs out, the game closes (often with \"Failed to allocate\").\n\nFix: {3}, then restart Windows.\n\nPlay anyway?"),
     ("m_memory_disk", "free at least {0:N0} GB on {1}, where Windows grows the page file, or move the page file to a drive with more space (Start, type \"View advanced system settings\", Performance: Settings, Advanced, Virtual memory: Change)"),
     ("m_memory_fixed", "Start, type \"View advanced system settings\", Performance: Settings, Advanced, Virtual memory: Change; set a page file with a maximum of at least {0:N0} MB (or tick \"Automatically manage\")"),
@@ -157,6 +160,7 @@ static EN: [(&str, &str); 228] = [
     ("st_dlss", "NVIDIA DLSS, optional"),
     ("st_fsr", "AMD FidelityFX (FSR), optional"),
     ("st_game", "Game folder"),
+    ("st_helixsr", "DLSS by HelixSR, optional"),
     ("st_layer", "Layer (larp.exe)"),
     ("st_xess", "Intel XeSS frame generation, optional"),
     ("subtitle", "RDNA 1 edition · built for cards without mesh shaders"),
@@ -192,6 +196,7 @@ static EN: [(&str, &str); 228] = [
     ("upd_new", "v{0} is out: Update downloads it from GitHub, checks it and installs it over this folder (your saves, settings, cache and the DLLs stay)."),
     ("upscaler", "Anti-aliasing / upscaler"),
     ("upscaler_note", "Native: anti-aliasing only. %: the render size per side"),
+    ("upscaler_note_hx", "Native: anti-aliasing only. %: the render size per side. DLSS on this card: Game tab, DLSS by HelixSR, Get it"),
     ("upscaling_note", "Upscaling renders below the output size: faster, a little softer."),
     ("v_1down", "1 level lower"),
     ("v_2down", "2 levels lower"),
@@ -238,7 +243,7 @@ static EN: [(&str, &str); 228] = [
     ("xess_missing", "not there: Get it (73 MB) for the Intel XeSS frame generation choices"),
 ];
 
-static PT: [(&str, &str); 228] = [
+static PT: [(&str, &str); 233] = [
     ("agility_missing", "faltando (obrigatório)"),
     ("all_pipes", "Criar todos os pipelines conhecidos na abertura"),
     ("all_pipes_note", "Menos engasgos; abre mais devagar e usa mais memória"),
@@ -303,6 +308,8 @@ static PT: [(&str, &str); 228] = [
     ("grp_window", "Janela e imagem"),
     ("hdr", "Saída HDR10"),
     ("hdr_note", "Rec.2100 PQ; precisa do HDR ligado no Windows. Desligado: SDR, gama 2,4"),
+    ("helixsr_missing", "ausente: Baixar (uns 400 MB, 10 a 20 minutos) para ter DLSS nesta placa"),
+    ("helixsr_tip", "Baixa o HelixSR 3.4.1 da release no GitHub (SHA-256 conferido) e monta a rede do DLSS neste PC"),
     ("home_upd", "Nova versão disponível: v{0}"),
     ("home_upd_note", "Atualizar baixa do GitHub, confere e instala por cima desta pasta; os saves, as configurações e o cache ficam"),
     ("input", "Entrada"),
@@ -323,6 +330,7 @@ static PT: [(&str, &str); 228] = [
     ("m_folder", "Escolha a pasta da sua cópia do jogo (a que tem o game_scarlett_master.exe)."),
     ("m_game_cloud", "O game_scarlett_master.exe desta pasta é um arquivo da nuvem (OneDrive ou parecido) que não está neste PC. Clique com o botão direito na pasta do jogo > Sempre manter neste dispositivo, ou copie-a para uma pasta fora da nuvem."),
     ("m_game_empty", "O game_scarlett_master.exe desta pasta tem {0}: o jogo não foi copiado inteiro (uma cópia ou extração interrompida). Copie a pasta do jogo de novo."),
+    ("m_helixsr", "Baixar o HelixSR e montar o DLSS dele?\n\nO HelixSR (github.com/lonewolf0622/HelixSR) é um programa gratuito de um desenvolvedor independente, de código fechado, que não é da NVIDIA nem da AMD. Ele roda a rede do DLSS da NVIDIA em placas sem DLSS, como as RX 5000.\n\nO launcher vai:\n• baixar o HelixSR 3.4.1 da release no GitHub (281 MB, SHA-256 conferido);\n• baixar o Python, o numpy e o compilador de shaders da Microsoft em %LOCALAPPDATA%\\HelixSR, como o próprio setup do HelixSR faz (uns 50 MB, cada um conferido);\n• rodar o setup do HelixSR, que baixa a DLL do DLSS do GitHub da NVIDIA, sob a licença da NVIDIA, e monta a rede neste PC (10 a 20 minutos; o JOGAR espera terminar).\n\nContinuar aceita a licença do HelixSR e a da NVIDIA para a DLL do DLSS. O que for montado serve só para este PC: não compartilhe. Nenhum jogo deste PC é alterado."),
     ("m_memory", "O Windows pode dar aos programas no máximo uns {0:N0} GB de memória neste PC ({1:N0} GB de RAM e o arquivo de paginação{2}). O jogo usa até uns 30 GB, e o Windows e os outros programas precisam da parte deles: quando acaba, o jogo fecha (muitas vezes com \"Failed to allocate\").\n\nComo resolver: {3}, depois reinicie o Windows.\n\nJogar mesmo assim?"),
     ("m_memory_disk", "libere pelo menos {0:N0} GB em {1}, onde o Windows aumenta o arquivo de paginação, ou mude o arquivo de paginação para um disco com mais espaço (Iniciar, digite \"Exibir configurações avançadas do sistema\", Desempenho: Configurações, Avançado, Memória virtual: Alterar)"),
     ("m_memory_fixed", "Iniciar, digite \"Exibir configurações avançadas do sistema\", Desempenho: Configurações, Avançado, Memória virtual: Alterar; defina um arquivo de paginação com máximo de pelo menos {0:N0} MB (ou marque \"Gerenciar automaticamente\")"),
@@ -388,6 +396,7 @@ static PT: [(&str, &str); 228] = [
     ("st_dlss", "NVIDIA DLSS, opcional"),
     ("st_fsr", "AMD FidelityFX (FSR), opcional"),
     ("st_game", "Pasta do jogo"),
+    ("st_helixsr", "DLSS pelo HelixSR, opcional"),
     ("st_layer", "Camada (larp.exe)"),
     ("st_xess", "Geração de quadros Intel XeSS, opcional"),
     ("subtitle", "Edição RDNA 1 · feita para placas sem mesh shaders"),
@@ -423,6 +432,7 @@ static PT: [(&str, &str); 228] = [
     ("upd_new", "Saiu a v{0}: Atualizar baixa do GitHub, confere e instala por cima desta pasta (os saves, as configurações, o cache e as DLLs ficam)."),
     ("upscaler", "Antialiasing / upscaler"),
     ("upscaler_note", "Nativo: só antialiasing. %: o tamanho do render por lado"),
+    ("upscaler_note_hx", "Nativo: só antialiasing. %: o tamanho do render por lado. DLSS nesta placa: aba Jogo, DLSS pelo HelixSR, Baixar"),
     ("upscaling_note", "O upscaling renderiza abaixo da saída: mais rápido, um pouco mais suave."),
     ("v_1down", "1 nível abaixo"),
     ("v_2down", "2 níveis abaixo"),

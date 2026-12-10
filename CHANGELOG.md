@@ -12,7 +12,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   launcher finds it in `bin\helixsr\` (the folder HelixSR's setup builds on the PC; not shipped, its
   license and NVIDIA's do not allow it), lists the DLSS modes as "(HelixSR)" and passes the variable.
   On the RX 5700 XT, DLSS Quality (720p to 1080p) at the frame rate FSR Balanced had, and a cleaner
-  picture.
+  picture. On a card without NVIDIA's DLSS, the Game tab's status has "DLSS by HelixSR, Get it": after
+  a question that says what is fetched from where, NVIDIA's license and the build time, the launcher
+  fetches HelixSR 3.4.1's release (SHA-256 pinned), Python, numpy and DXC as HelixSR's setup does (same
+  sources and SHA-256, into `%LOCALAPPDATA%\HelixSR`), runs `setup\helixsr_setup.py --no-fg --no-hlx
+  --yes` (the network alone; not `helixsr-setup.ps1`, whose game installer would update the games that
+  have HelixSR), checks `--status` and puts the built `HelixSR` folder in `bin\helixsr`. The build's
+  output stays in `bin\helixsr\setup.log`.
 - **Crowd, traffic and draw distance in F10** (09/12/2026, from larpcity a55161f6): a Performance
   tab with live sliders for pedestrian density, vehicle density (the title's density getters'
   results scaled, build 1.0.2.1) and a draw distance scale over the object and grass detail

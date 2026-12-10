@@ -8,11 +8,16 @@
 //!   GitHub, `signedbin`);
 //! - `bin\dlss\`: NVIDIA DLSS v310.9.16 (NVIDIA's GitHub), on a PC with an NVIDIA card;
 //! - `bin\xess\`: Intel XeSS frame generation and XeLL from the XeSS SDK v3.0.2 (Intel's GitHub
-//!   release; the whole package, 73 MB, of which two DLLs and Intel's license are kept), when asked.
+//!   release; the whole package, 73 MB, of which two DLLs and Intel's license are kept), when asked;
+//! - `bin\helixsr\`: HelixSR 3.4.1's DLSS (github.com/lonewolf0622/HelixSR, freeware, closed
+//!   source), on a card without NVIDIA's, when asked: its release fetched and checked, then its own
+//!   setup builds DLSS's network on this PC from NVIDIA's DLSS DLL, which that setup fetches from
+//!   NVIDIA. Not signed: only the release's SHA-256 is checked.
 //!
 //! A file already in place with the right SHA-256 is kept; nothing half-written is left.
 
-use std::path::Path;
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 
@@ -43,12 +48,32 @@ const XESS_FILES: [(&str, &str); 2] = [
     ("libxell.dll", "D2030DCD694FDA8F2EC7E044B13E6DB8F0B56D4BA9113A5EFAD334E3F3DED8C7"),
 ];
 
+/// HelixSR 3.4.1's release (its `SHA256SUMS.txt`).
+const HELIXSR_URL: &str = "https://github.com/lonewolf0622/HelixSR/releases/download/v3.4.1/HelixSR-3.4.1.zip";
+const HELIXSR_SHA: &str = "31AB3FCEE0AA385712C123C6717DC579C60AEAEFF40F705DBE91753F96AC46DA";
+/// What HelixSR's own setup (`helixsr-setup.ps1` of 3.4.1) fetches into its data folder
+/// (`%LOCALAPPDATA%\HelixSR`) before it builds, from the same places, checked by the same SHA-256
+/// and put where it puts them, so that HelixSR's setup run later takes them as its own.
+const HELIXSR_PYTHON: (&str, &str) = (
+    "https://www.python.org/ftp/python/3.14.8/python-3.14.8-embed-amd64.zip",
+    "A93ABE456AB01BD96D7A085B3CDB6566B3063F4241360D114142FBDB07F0A310",
+);
+const HELIXSR_NUMPY: (&str, &str) = (
+    "https://files.pythonhosted.org/packages/a4/73/d2c08231e4fde7e415501fd02c715d96e98599b2d8384445933944152984/numpy-2.5.3-cp314-cp314-win_amd64.whl",
+    "2C25DFA72943E4336DDB6B0EE4277B47A0C85BEDE0807530EC68103BF58E2C10",
+);
+const HELIXSR_DXC: (&str, &str) = (
+    "https://github.com/microsoft/DirectXShaderCompiler/releases/download/v1.9.2607/dxc_2026_07_29.zip",
+    "A1DFB116BA3EEAE6A1582291B53A8E7BF65AD760676BD3194685C8F7367CD241",
+);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Set {
     Agility,
     Fsr,
     Dlss,
     Xess,
+    Helixsr,
 }
 
 fn has_sha(path: &Path, sha: &str) -> bool {
@@ -84,10 +109,14 @@ pub fn install(bin: &Path, set: Set, progress: &Progress) -> Result<Vec<String>>
             *p = s;
         }
     };
+    if set == Set::Helixsr {
+        return install_helixsr(bin, &say);
+    }
     let mut done = Vec::new();
     let temp = std::env::temp_dir().join("larp-deps");
     std::fs::create_dir_all(&temp)?;
     match set {
+        Set::Helixsr => unreachable!("installed above"),
         Set::Agility => {
             let dir = bin.join("D3D12");
             std::fs::create_dir_all(&dir)?;
@@ -173,4 +202,253 @@ pub fn install(bin: &Path, set: Set, progress: &Progress) -> Result<Vec<String>>
     }
     let _ = std::fs::remove_dir_all(&temp);
     Ok(done)
+}
+
+/// HelixSR's DLSS into `bin\helixsr`: its release fetched and unpacked beside `bin` (some 700 MB,
+/// on the disk the package is on, gone afterwards), Python, numpy and DXC as its setup has them,
+/// then its build script with the network alone (`--no-fg --no-hlx`) and its questions answered
+/// with their defaults (`--yes`: NVIDIA's DLL fetched, which the launcher asked about first). Not
+/// `helixsr-setup.ps1`: that one goes on to HelixSR's game installer, which with `-Yes` updates the
+/// games that have HelixSR; this changes no game. Its output is kept in `bin\helixsr-setup.log`.
+fn install_helixsr(bin: &Path, say: &dyn Fn(String)) -> Result<Vec<String>> {
+    let dir = bin.join("helixsr");
+    if dir.join("helixsr.dll").is_file() {
+        return Ok(vec![format!("HelixSR: already in {}", dir.display())]);
+    }
+    let work = bin.join("helixsr-build");
+    let _ = std::fs::remove_dir_all(&work);
+    std::fs::create_dir_all(&work)?;
+    let data = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).context("LOCALAPPDATA is not set")?.join("HelixSR");
+    let result = build_helixsr(bin, &work, &data, say);
+    let _ = std::fs::remove_dir_all(&work);
+    result
+}
+
+fn build_helixsr(bin: &Path, work: &Path, data: &Path, say: &dyn Fn(String)) -> Result<Vec<String>> {
+    let zip = work.join("HelixSR-3.4.1.zip");
+    save_checked(HELIXSR_URL, &zip, HELIXSR_SHA, say)?;
+    say("HelixSR: unpacking".to_owned());
+    let x = work.join("x");
+    larp_net::unzip(&zip, &x, &[])?;
+    let _ = std::fs::remove_file(&zip);
+    let release = helixsr_release(&x).context("the HelixSR zip has no setup\\helixsr_setup.py")?;
+    std::fs::create_dir_all(data)?;
+    // Python with numpy: the embeddable package and the wheel unpacked over it, as its setup does.
+    let python_dir = data.join("python");
+    if !python_dir.join("numpy").is_dir() {
+        for (name, (url, sha)) in [("python.zip", HELIXSR_PYTHON), ("numpy.zip", HELIXSR_NUMPY)] {
+            let f = data.join(name);
+            save_checked(url, &f, sha, say)?;
+            larp_net::unzip(&f, &python_dir, &[])?;
+            let _ = std::fs::remove_file(&f);
+        }
+    }
+    let dxc_dir = data.join("dxc");
+    if !dxc_dir.join("dxc.exe").is_file() {
+        let f = data.join("dxc.zip");
+        save_checked(HELIXSR_DXC.0, &f, HELIXSR_DXC.1, say)?;
+        let tmp = data.join("dxc-unpack");
+        let _ = std::fs::remove_dir_all(&tmp);
+        larp_net::unzip(&f, &tmp, &[])?;
+        std::fs::create_dir_all(&dxc_dir)?;
+        for e in std::fs::read_dir(tmp.join("bin").join("x64")).context("DXC's zip has no bin\\x64")? {
+            let e = e?;
+            if e.file_type()?.is_file() {
+                std::fs::copy(e.path(), dxc_dir.join(e.file_name()))?;
+            }
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+        let _ = std::fs::remove_file(&f);
+    }
+    let python = python_dir.join("python.exe");
+    let script = release.join("setup").join("helixsr_setup.py");
+    let out = release.join("HelixSR");
+    let log = bin.join("helixsr-setup.log");
+    say("HelixSR: building DLSS's network on this PC (10 to 20 minutes)".to_owned());
+    let code = run_logged(&python, &script, &helixsr_args(&out, data), &release, &log, say)?;
+    // Its setup takes these as done (3 to 5: a part other than the network not built).
+    if !matches!(code, 0 | 3..=5) {
+        bail!("HelixSR's setup failed (exit {code}); its output is in {}", log.display());
+    }
+    let status = std::process::Command::new(&python)
+        .arg(&script)
+        .arg(&out)
+        .arg("--status")
+        .current_dir(&release)
+        .stdin(std::process::Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .context("asking HelixSR's setup what it built")?;
+    if !String::from_utf8_lossy(&status.stdout).split_whitespace().any(|w| w == "network=1") {
+        bail!("HelixSR's network was not built; its setup's output is in {}", log.display());
+    }
+    // Put in place whole or not at all.
+    let dir = bin.join("helixsr");
+    let new = bin.join("helixsr.new");
+    let _ = std::fs::remove_dir_all(&new);
+    copy_tree(&out, &new)?;
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::rename(&new, &dir)?;
+    let _ = std::fs::rename(&log, dir.join("setup.log"));
+    Ok(vec![format!("HelixSR 3.4.1: DLSS's network built on this PC and put in {} (its release's SHA-256 checked)", dir.display())])
+}
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// The release folder in the unpacked zip: the one with `setup\helixsr_setup.py`, at its top or
+/// one folder down.
+fn helixsr_release(x: &Path) -> Option<PathBuf> {
+    let has = |p: &Path| p.join("setup").join("helixsr_setup.py").is_file();
+    if has(x) {
+        return Some(x.to_path_buf());
+    }
+    std::fs::read_dir(x).ok()?.flatten().map(|e| e.path()).find(|p| p.is_dir() && has(p))
+}
+
+/// `helixsr_setup.py`'s arguments: the network alone, into `out`, with DXC from `data`.
+fn helixsr_args(out: &Path, data: &Path) -> Vec<std::ffi::OsString> {
+    let mut a: Vec<std::ffi::OsString> = vec![out.into()];
+    a.push("--dxc".into());
+    a.push(data.join("dxc").join("dxc.exe").into());
+    a.push("--dxc-dir".into());
+    a.push(data.join("dxc").into());
+    a.push("--dxc2609-dir".into());
+    a.push(data.join("dxc2609").into());
+    for flag in ["--no-fg", "--no-hlx", "--yes"] {
+        a.push(flag.into());
+    }
+    a
+}
+
+/// `python script args` in `cwd` with no input and no window; every line of its output into
+/// `log`, the last of its standard output shown as the progress. Its exit code.
+fn run_logged(python: &Path, script: &Path, args: &[std::ffi::OsString], cwd: &Path, log: &Path, say: &dyn Fn(String)) -> Result<i32> {
+    use std::io::{Read, Write};
+    use std::process::Stdio;
+    let mut child = std::process::Command::new(python)
+        .arg(script)
+        .args(args)
+        .current_dir(cwd)
+        .env("PYTHONUNBUFFERED", "1")
+        .env("PYTHONIOENCODING", "utf-8")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .with_context(|| format!("starting {}", python.display()))?;
+    let file = std::sync::Mutex::new(std::fs::File::create(log).with_context(|| format!("creating {}", log.display()))?);
+    let write = |line: &str| {
+        if let Ok(mut f) = file.lock() {
+            let _ = writeln!(f, "{line}");
+        }
+    };
+    let mut stdout = child.stdout.take().context("no standard output")?;
+    let mut stderr = child.stderr.take().context("no standard error")?;
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            let mut text = String::new();
+            let _ = stderr.read_to_string(&mut text);
+            for line in text.lines() {
+                write(line);
+            }
+        });
+        // Progress bars redraw with a carriage return: a line ends at either.
+        let mut line = Vec::new();
+        let mut buf = [0u8; 4096];
+        while let Ok(n) = stdout.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            for &b in &buf[..n] {
+                if b == b'\n' || b == b'\r' {
+                    let text = String::from_utf8_lossy(&line).trim().to_owned();
+                    if !text.is_empty() {
+                        write(&text);
+                        say(format!("HelixSR: {}", text.chars().take(110).collect::<String>()));
+                    }
+                    line.clear();
+                } else {
+                    line.push(b);
+                }
+            }
+        }
+    });
+    let status = child.wait()?;
+    Ok(status.code().unwrap_or(-1))
+}
+
+fn copy_tree(from: &Path, to: &Path) -> Result<()> {
+    std::fs::create_dir_all(to)?;
+    for e in std::fs::read_dir(from).with_context(|| format!("reading {}", from.display()))? {
+        let e = e?;
+        let target = to.join(e.file_name());
+        if e.file_type()?.is_dir() {
+            copy_tree(&e.path(), &target)?;
+        } else {
+            std::fs::copy(e.path(), &target)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("larp-deps-test-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn helixsr_builds_the_network_alone_and_answers_with_defaults() {
+        let a = helixsr_args(Path::new("R\\HelixSR"), Path::new("D\\HelixSR"));
+        let a: Vec<String> = a.iter().map(|s| s.to_string_lossy().into_owned()).collect();
+        assert_eq!(a[0], "R\\HelixSR");
+        assert!(a.windows(2).any(|w| w[0] == "--dxc" && w[1] == "D\\HelixSR\\dxc\\dxc.exe"));
+        for flag in ["--no-fg", "--no-hlx", "--yes"] {
+            assert!(a.iter().any(|x| x == flag), "{flag}");
+        }
+        // Nothing that names a game: its game installer is not run.
+        assert!(!a.iter().any(|x| x == "--folder"));
+    }
+
+    #[test]
+    fn helixsr_release_is_found_at_the_top_or_one_folder_down() {
+        let d = scratch("release");
+        assert_eq!(helixsr_release(&d), None);
+        let nested = d.join("HelixSR-3.4.1");
+        std::fs::create_dir_all(nested.join("setup")).unwrap();
+        std::fs::write(nested.join("setup").join("helixsr_setup.py"), b"x").unwrap();
+        assert_eq!(helixsr_release(&d), Some(nested.clone()));
+        assert_eq!(helixsr_release(&nested), Some(nested));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn helixsr_in_place_is_kept_and_nothing_is_fetched() {
+        let d = scratch("kept");
+        let dir = d.join("helixsr");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("helixsr.dll"), b"x").unwrap();
+        let lines = install_helixsr(&d, &|_| {}).unwrap();
+        assert!(lines[0].starts_with("HelixSR: already in"));
+        assert!(!d.join("helixsr-build").exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_tree_is_copied_with_its_folders() {
+        let d = scratch("tree");
+        std::fs::create_dir_all(d.join("a").join("k")).unwrap();
+        std::fs::write(d.join("a").join("helixsr.dll"), b"1").unwrap();
+        std::fs::write(d.join("a").join("k").join("helixsr.ini"), b"2").unwrap();
+        copy_tree(&d.join("a"), &d.join("b")).unwrap();
+        assert_eq!(std::fs::read(d.join("b").join("helixsr.dll")).unwrap(), b"1");
+        assert_eq!(std::fs::read(d.join("b").join("k").join("helixsr.ini")).unwrap(), b"2");
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }
