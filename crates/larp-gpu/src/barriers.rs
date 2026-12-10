@@ -594,14 +594,13 @@ pub(crate) struct Read {
     /// Texture entries whose texture has no host texture (the host refused
     /// it): not passed.
     refused: u32,
-    /// The places in `textures` of the entries [`zeroes`] picked: each
-    /// is recorded first as a barrier to RENDER_TARGET, its subresources
-    /// cleared to zero, then taken on to the layout the title named
-    /// ([`title_groups`]).
-    zeroed: Vec<usize>,
-    /// The call is on a direct list, the only kind a target can be cleared
-    /// on ([`zeroes`]).
+    /// The entries in `textures` that [`plan_zero`] picked to clear to zero
+    /// before taking them to the layout the title named ([`title_groups`]).
+    zeroed: Vec<ZeroEntry>,
+    /// The call is on a direct list (`D3D12_COMMAND_LIST_TYPE_DIRECT`).
     direct: bool,
+    /// The call is on a compute list (`D3D12_COMMAND_LIST_TYPE_COMPUTE`).
+    compute: bool,
     /// Diagnostics: what the call's texture entries that name a whole
     /// texture state of its layout, one entry a texture in the title's
     /// order: the resource and the layout its last entry goes to; and the
@@ -792,8 +791,8 @@ impl Read {
                 self.twins.push((false, at, twin, r.sub));
             }
         }
-        if self.direct && zeroes(r, &copy.texture) {
-            self.zeroed.push(self.textures.len());
+        if let Some(method) = plan_zero(r, &copy.texture, self.direct, self.compute) {
+            self.zeroed.push(ZeroEntry { index: self.textures.len(), method });
         }
         self.textures.push(Texture {
             sync: [before.2, after.2],
@@ -1045,7 +1044,9 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
     }
     READ.with_borrow_mut(|read| {
         // SAFETY: a plain query on a live list.
-        read.direct = unsafe { list.list7.GetType() } == windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_DIRECT;
+        let list_type = unsafe { list.list7.GetType() };
+        read.direct = list_type == windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_DIRECT;
+        read.compute = list_type == windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_COMPUTE;
         self::read(count, groups, read);
         read.widen();
         read.host_access();
@@ -1099,91 +1100,515 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
 
 const SYNC_RENDER_TARGET: u32 = 0x40;
 const ACCESS_RENDER_TARGET: u32 = 0x8;
+const SYNC_CLEAR_UAV: u32 = 0x8000;
+const LAYOUT_DIRECT_UNORDERED_ACCESS: u32 = 20;
+const LAYOUT_COMPUTE_UNORDERED_ACCESS: u32 = 26;
 
-/// Whether title entry `r` on host texture `texture` takes it out of the
-/// undefined layout with the discard flag straight into a layout the title
-/// only reads it in, on a render target placed in an alias pool's heap
-/// (`crate::poolheap::pooled`). The title does this to textures it then
-/// reads without having written them (the Series S profile's focus view
-/// samples two 1920x1080 targets so every frame):
-/// the console's discard of a compressed target leaves its metadata
-/// saying cleared, and the reads give zero. The host's discard leaves the
-/// memory as it is, here other members' last writes: the focus view drew
-/// them as green and yellow blocks over the top of the picture. A texture
-/// of memory of its own came out right only because its memory was new.
-/// So such a texture is cleared to zero on the host instead (typed render
-/// targets; a typeless one is left as it was).
-fn zeroes(r: &TextureRecord, texture: &ID3D12Resource) -> bool {
-    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
-    if !discarded_into_read(r.layout, r.flags) {
-        return false;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClearValueKind {
+    Float,
+    Uint,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClearMethod {
+    Rtv(u32),
+    Uav(u32, ClearValueKind),
+}
+
+#[derive(Clone, Copy)]
+struct ZeroEntry {
+    index: usize,
+    method: ClearMethod,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AliasClearMode {
+    /// Baseline `#4307` only (direct typed RTV `UNDEFINED + DISCARD -> READ`).
+    Off,
+    /// Default extended mode: clears large (`>= 256x128`) multi-channel color
+    /// `TEXTURE2D` targets (`R11G11B10_FLOAT`, `R16G16B16A16_*`, `R8G8B8A8_*`,
+    /// `R10G10B10A2_*`, `R32G32B32A32_*`, `B8G8R8A8_*`) on `-> READ` and
+    /// `-> UNORDERED_ACCESS` (RTV, pure UAV, typeless, Compute queue), while
+    /// skipping tiny luminance/exposure pyramids (`1x1`..`140x78`), 1/2-channel
+    /// or integer stats textures (`R32_UINT`, `R32_FLOAT`, `R16_FLOAT`, ...),
+    /// and `TEXTURE3D` volumes.
+    Color2D,
+    /// Like `Color2D`, but only extends `-> READ` (not `-> UNORDERED_ACCESS`).
+    ReadOnly,
+    /// Broad mode for A/B debugging (all non-depth clearable formats & sizes).
+    All,
+}
+
+const MIN_EXTENDED_CLEAR_WIDTH: u64 = 256;
+const MIN_EXTENDED_CLEAR_HEIGHT: u32 = 128;
+
+/// Mode for extended alias-pool discard clearing (`LARP_ALIAS_CLEAR_UAV`,
+/// ported from Imontlaji/larp 69f09456 + cff10e37). Off by default here (an
+/// A/B switch while it is measured: each UAV clear sets a heap of its own,
+/// so the next bind sets the title's again); `1`/`on`/`color` is `Color2D`,
+/// `read` limits it to `-> READ`, `all` clears broadly. (Upstream's default
+/// was `Color2D` with a shared pool and no DXR 1.1.)
+fn alias_clear_uav_mode() -> AliasClearMode {
+    static MODE: std::sync::OnceLock<AliasClearMode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        let share_pool = crate::cardmem::share_pool();
+        let ray_queries = larp_shader::emit::host_ray_queries();
+        let mode = alias_clear_uav_for(std::env::var("LARP_ALIAS_CLEAR_UAV").ok().as_deref());
+        if mode != AliasClearMode::Off {
+            tracing::info!(
+                ?mode,
+                share_pool,
+                ray_queries,
+                "alias pool clear: extended UAV/typeless discard clearing enabled (LARP_ALIAS_CLEAR_UAV)"
+            );
+        }
+        mode
+    })
+}
+
+fn alias_clear_uav_for(override_val: Option<&str>) -> AliasClearMode {
+    match override_val.map(str::trim) {
+        Some(v) if v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false") => {
+            AliasClearMode::Off
+        }
+        Some(v) if v.eq_ignore_ascii_case("read") => AliasClearMode::ReadOnly,
+        Some(v) if v.eq_ignore_ascii_case("all") => AliasClearMode::All,
+        Some(v)
+            if v == "1"
+                || v.eq_ignore_ascii_case("on")
+                || v.eq_ignore_ascii_case("true")
+                || v.eq_ignore_ascii_case("color") =>
+        {
+            AliasClearMode::Color2D
+        }
+        _ => AliasClearMode::Off,
     }
-    // SAFETY: a plain query on a live resource.
-    let desc = unsafe { texture.GetDesc() };
-    desc.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)
-        && desc.SampleDesc.Count <= 1
-        && !typeless(desc.Format.0 as u32)
-        && crate::poolheap::pooled(texture)
 }
 
-/// An entry from the undefined layout, with the discard flag, into a
-/// layout the title only reads a texture in ([`zeroes`]).
-fn discarded_into_read(layout: [u32; 2], flags: u32) -> bool {
-    layout[0] == LAYOUT_UNDEFINED && flags & 1 != 0 && layout[1] != LAYOUT_UNDEFINED && !written_layout(layout[1])
+/// Multi-channel HDR/color formats used by reflection/color targets; excludes
+/// single/2-channel luminance/exposure formats and integer histogram/counter
+/// formats (`R32_UINT`, `R32_FLOAT`, `R16_FLOAT`, `R16G16_FLOAT`, etc.).
+fn is_color_reflection_format(format: u32) -> bool {
+    matches!(format, 1 | 2 | 9 | 10 | 11 | 23 | 24 | 26 | 27 | 28 | 29 | 87 | 90 | 91)
 }
 
-/// A typeless format (`DXGI_FORMAT_*_TYPELESS`), which a render target view
-/// cannot be made in.
+/// Whether `layout` is an unordered-access layout (generic, direct-queue, or
+/// compute-queue).
+fn is_uav_layout(layout: u32) -> bool {
+    matches!(
+        layout,
+        LAYOUT_UNORDERED_ACCESS | LAYOUT_DIRECT_UNORDERED_ACCESS | LAYOUT_COMPUTE_UNORDERED_ACCESS
+    )
+}
+
+/// Depth/stencil or depth-stencil-capable typeless DXGI formats: never cleared
+/// by the alias-pool color/UAV zeroing path.
+fn is_depth_format(format: u32) -> bool {
+    matches!(format, 19 | 20 | 21 | 22 | 40 | 44 | 45 | 46 | 47 | 55)
+}
+
+/// A typeless format (`DXGI_FORMAT_*_TYPELESS`), which a render target or UAV
+/// view cannot be created in directly without mapping to a concrete format.
 fn typeless(format: u32) -> bool {
     matches!(format, 1 | 5 | 9 | 15 | 19 | 23 | 27 | 33 | 39 | 44 | 48 | 53 | 60 | 70 | 73 | 76 | 79 | 82 | 90 | 92 | 94 | 97)
 }
 
-/// Records the call's barriers with the entries [`zeroes`] picked sent to
-/// RENDER_TARGET, clears what those name to zero, and takes them on to the
-/// layout the title named.
+/// Maps a non-depth DXGI format to a concrete format + value kind suitable for
+/// `ClearRenderTargetView` (`for_uav == false`) or
+/// `ClearUnorderedAccessViewFloat`/`Uint` (`for_uav == true`).
+fn resolve_clear_format(format: u32, allow_typeless: bool, for_uav: bool) -> Option<(u32, ClearValueKind)> {
+    if is_depth_format(format) {
+        return None;
+    }
+    if typeless(format) {
+        if !allow_typeless {
+            return None;
+        }
+        let mapped = match format {
+            1 => 2,   // R32G32B32A32_TYPELESS -> R32G32B32A32_FLOAT
+            9 => 10,  // R16G16B16A16_TYPELESS -> R16G16B16A16_FLOAT
+            15 => 16, // R32G32_TYPELESS -> R32G32_FLOAT
+            23 => 24, // R10G10B10A2_TYPELESS -> R10G10B10A2_UNORM
+            27 => 28, // R8G8B8A8_TYPELESS -> R8G8B8A8_UNORM
+            33 => 34, // R16G16_TYPELESS -> R16G16_FLOAT
+            39 => 41, // R32_TYPELESS -> R32_FLOAT
+            48 => 49, // R8G8_TYPELESS -> R8G8_UNORM
+            53 => 54, // R16_TYPELESS -> R16_FLOAT
+            60 => 61, // R8_TYPELESS -> R8_UNORM
+            90 => 87, // B8G8R8A8_TYPELESS -> B8G8R8A8_UNORM
+            _ => return None,
+        };
+        return Some((mapped, ClearValueKind::Float));
+    }
+    if !for_uav {
+        // Typed RTV formats (including sRGB, float, unorm, snorm, uint, sint).
+        return match format {
+            2 | 10 | 11 | 13 | 16 | 24 | 26 | 28 | 29 | 31 | 34 | 35 | 37 | 41 | 49 | 51 | 54 | 56 | 58 | 61 | 63
+            | 87 | 88 | 91 | 93 => Some((format, ClearValueKind::Float)),
+            3 | 4 | 12 | 14 | 17 | 18 | 25 | 30 | 32 | 36 | 38 | 42 | 43 | 50 | 52 | 57 | 59 | 62 | 64 => {
+                Some((format, ClearValueKind::Uint))
+            }
+            _ => None,
+        };
+    }
+    // UAV-compatible concrete formats (no sRGB, no depth).
+    match format {
+        2 | 10 | 11 | 13 | 16 | 24 | 26 | 28 | 31 | 34 | 35 | 37 | 41 | 49 | 51 | 54 | 56 | 58 | 61 | 63 | 87 => {
+            Some((format, ClearValueKind::Float))
+        }
+        3 | 4 | 12 | 14 | 17 | 18 | 25 | 30 | 32 | 36 | 38 | 42 | 43 | 50 | 52 | 57 | 59 | 62 | 64 => {
+            Some((format, ClearValueKind::Uint))
+        }
+        _ => None,
+    }
+}
+
+/// Pure decision helper for [`plan_zero`]: decides whether a pooled texture
+/// transitioning with `layout` / `flags` on a `direct` or `compute` list should
+/// be cleared via RTV, UAV, or skipped (with a reason for diagnostics).
+#[allow(clippy::too_many_arguments)]
+fn plan_zero_desc(
+    layout: [u32; 2],
+    barrier_flags: u32,
+    direct: bool,
+    compute: bool,
+    mode: AliasClearMode,
+    dimension: u32,
+    width: u64,
+    height: u32,
+    resource_flags: u32,
+    sample_count: u32,
+    format: u32,
+) -> Result<ClearMethod, Option<&'static str>> {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+        D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    };
+    let to_read = discarded_into_read(layout, barrier_flags);
+    let allow_uav_target = matches!(mode, AliasClearMode::Color2D | AliasClearMode::All);
+    let to_uav = allow_uav_target && layout[0] == LAYOUT_UNDEFINED && barrier_flags & 1 != 0 && is_uav_layout(layout[1]);
+    if !to_read && !to_uav {
+        return Err(None);
+    }
+    if resource_flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 as u32 != 0 || is_depth_format(format) {
+        return Err(None);
+    }
+    if dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D.0 as u32
+        && dimension != D3D12_RESOURCE_DIMENSION_TEXTURE3D.0 as u32
+    {
+        return Err(Some("unsupported_dimension"));
+    }
+    if sample_count > 1 {
+        return Err(Some("multisampled"));
+    }
+    let has_rtv = resource_flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0 as u32 != 0;
+    let has_uav = resource_flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 as u32 != 0;
+
+    // Baseline `#4307`: direct-queue typed RTV discarded straight into a read layout.
+    if direct && has_rtv && to_read {
+        if let Some((fmt, _)) = resolve_clear_format(format, false, false) {
+            return Ok(ClearMethod::Rtv(fmt));
+        }
+    }
+    if mode == AliasClearMode::Off {
+        if typeless(format) {
+            return Err(Some("typeless_disabled"));
+        }
+        return Err(Some("unsupported_format_or_queue"));
+    }
+    // Narrowed Color2D / ReadOnly scope: only large multi-channel color Texture2D targets
+    // (protects tiny auto-exposure/luminance pyramids, 1/2-channel/integer histograms, and 3D volumes).
+    if matches!(mode, AliasClearMode::Color2D | AliasClearMode::ReadOnly) {
+        if dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D.0 as u32 {
+            return Err(Some("filtered_non_2d"));
+        }
+        if width < MIN_EXTENDED_CLEAR_WIDTH || height < MIN_EXTENDED_CLEAR_HEIGHT {
+            return Err(Some("filtered_small_dim"));
+        }
+        if !is_color_reflection_format(format) {
+            return Err(Some("filtered_non_color_format"));
+        }
+    }
+    // Prefer RTV clear on Direct lists (no descriptor heap switch, lowest cost).
+    if direct && has_rtv {
+        if let Some((fmt, _)) = resolve_clear_format(format, true, false) {
+            return Ok(ClearMethod::Rtv(fmt));
+        }
+    }
+    // Extended path: fall back to UAV clear for pure-UAV textures or Compute lists.
+    if (direct || compute) && has_uav {
+        if let Some((fmt, kind)) = resolve_clear_format(format, true, true) {
+            return Ok(ClearMethod::Uav(fmt, kind));
+        }
+        return Err(Some("unsupported_uav_format"));
+    }
+    if !direct && !compute {
+        return Err(Some("copy_queue"));
+    }
+    if !has_rtv && !has_uav {
+        return Err(Some("no_rtv_or_uav_flag"));
+    }
+    Err(Some("unsupported_format_or_queue"))
+}
+
+/// Whether title entry `r` on host texture `texture` should be cleared to zero
+/// before entering its target layout, and how (`RTV` vs `UAV`).
+fn plan_zero(r: &TextureRecord, texture: &ID3D12Resource, direct: bool, compute: bool) -> Option<ClearMethod> {
+    let mode = alias_clear_uav_mode();
+    let extended = mode != AliasClearMode::Off;
+    let to_read = discarded_into_read(r.layout, r.flags);
+    let allow_uav_target = matches!(mode, AliasClearMode::Color2D | AliasClearMode::All);
+    let to_uav = allow_uav_target && r.layout[0] == LAYOUT_UNDEFINED && r.flags & 1 != 0 && is_uav_layout(r.layout[1]);
+    if !to_read && !to_uav {
+        return None;
+    }
+    if !crate::poolheap::pooled(texture) {
+        return None;
+    }
+    // SAFETY: a plain query on a live resource.
+    let desc = unsafe { texture.GetDesc() };
+    match plan_zero_desc(
+        r.layout,
+        r.flags,
+        direct,
+        compute,
+        mode,
+        desc.Dimension.0 as u32,
+        desc.Width,
+        desc.Height,
+        desc.Flags.0 as u32,
+        desc.SampleDesc.Count,
+        desc.Format.0 as u32,
+    ) {
+        Ok(method) => {
+            if extended {
+                note_alias_clear_hit(
+                    desc.Width,
+                    desc.Height,
+                    desc.Format.0,
+                    desc.Flags.0 as u32,
+                    r.layout[1],
+                    method,
+                    direct,
+                );
+            }
+            Some(method)
+        }
+        Err(Some(reason)) => {
+            if extended {
+                note_alias_clear_skip(
+                    desc.Width,
+                    desc.Height,
+                    desc.Format.0,
+                    desc.Flags.0 as u32,
+                    r.layout[1],
+                    reason,
+                    direct,
+                );
+            }
+            None
+        }
+        Err(None) => None,
+    }
+}
+
+fn note_alias_clear_hit(
+    width: u64,
+    height: u32,
+    dxgi_format: i32,
+    resource_flags: u32,
+    layout_after: u32,
+    method: ClearMethod,
+    direct: bool,
+) {
+    let path = match method {
+        ClearMethod::Rtv(_) => "rtv",
+        ClearMethod::Uav(_, ClearValueKind::Float) => "uav-float",
+        ClearMethod::Uav(_, ClearValueKind::Uint) => "uav-uint",
+    };
+    static LOGGED: std::sync::Mutex<Option<std::collections::HashSet<(u64, u32, i32, u32, u32, &'static str)>>> =
+        std::sync::Mutex::new(None);
+    let mut guard = LOGGED.lock().unwrap_or_else(|e| e.into_inner());
+    let set = guard.get_or_insert_with(std::collections::HashSet::new);
+    if set.len() < 64 && set.insert((width, height, dxgi_format, resource_flags, layout_after, path)) {
+        tracing::info!(
+            width,
+            height,
+            dxgi_format,
+            resource_flags = format_args!("{resource_flags:#x}"),
+            layout_after,
+            clear_path = path,
+            direct,
+            "alias pool clear: zeroed pooled texture (first hit)"
+        );
+    }
+}
+
+fn note_alias_clear_skip(
+    width: u64,
+    height: u32,
+    dxgi_format: i32,
+    resource_flags: u32,
+    layout_after: u32,
+    reason: &'static str,
+    direct: bool,
+) {
+    static LOGGED: std::sync::Mutex<Option<std::collections::HashSet<(u64, u32, i32, u32, u32, &'static str)>>> =
+        std::sync::Mutex::new(None);
+    let mut guard = LOGGED.lock().unwrap_or_else(|e| e.into_inner());
+    let set = guard.get_or_insert_with(std::collections::HashSet::new);
+    if set.len() < 32 && set.insert((width, height, dxgi_format, resource_flags, layout_after, reason)) {
+        tracing::info!(
+            width,
+            height,
+            dxgi_format,
+            resource_flags = format_args!("{resource_flags:#x}"),
+            layout_after,
+            reason,
+            direct,
+            "alias pool clear: skipped pooled texture (first hit)"
+        );
+    }
+}
+
+/// An entry from the undefined layout, with the discard flag, into a
+/// layout the title only reads a texture in ([`plan_zero`]).
+fn discarded_into_read(layout: [u32; 2], flags: u32) -> bool {
+    layout[0] == LAYOUT_UNDEFINED && flags & 1 != 0 && layout[1] != LAYOUT_UNDEFINED && !written_layout(layout[1])
+}
+
+/// Small ring-buffered shader-visible CBV_SRV_UAV descriptor heap (4,096 slots,
+/// ~128 KB) dedicated to [`clear_uav_range`] so GPU reads of `ViewGPUHandleInCurrentHeap`
+/// never race with subsequent CPU recordings on the same or other command lists.
+const CLEAR_UAV_RING_SIZE: u32 = 4096;
+
+struct ClearUavGpuHeap {
+    heap: windows::Win32::Graphics::Direct3D12::ID3D12DescriptorHeap,
+    cpu_start: usize,
+    gpu_start: u64,
+    step: u32,
+    next: std::sync::atomic::AtomicU32,
+}
+
+// SAFETY: `ID3D12DescriptorHeap` is free-threaded and `next` is atomic.
+unsafe impl Send for ClearUavGpuHeap {}
+unsafe impl Sync for ClearUavGpuHeap {}
+
+fn clear_uav_gpu_heap() -> Option<&'static ClearUavGpuHeap> {
+    use windows::Win32::Graphics::Direct3D12::*;
+    static HEAP: std::sync::OnceLock<Option<ClearUavGpuHeap>> = std::sync::OnceLock::new();
+    HEAP.get_or_init(|| {
+        let host = crate::host::host()?;
+        // SAFETY: plain shader-visible CBV_SRV_UAV heap creation.
+        let heap = unsafe {
+            host.device
+                .CreateDescriptorHeap::<ID3D12DescriptorHeap>(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: CLEAR_UAV_RING_SIZE,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    NodeMask: 0,
+                })
+        }
+        .ok()?;
+        // SAFETY: plain queries on a live shader-visible heap and device.
+        let (cpu_start, gpu_start, step) = unsafe {
+            (
+                heap.GetCPUDescriptorHandleForHeapStart().ptr,
+                heap.GetGPUDescriptorHandleForHeapStart().ptr,
+                host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV),
+            )
+        };
+        Some(ClearUavGpuHeap {
+            heap,
+            cpu_start,
+            gpu_start,
+            step,
+            next: std::sync::atomic::AtomicU32::new(0),
+        })
+    })
+    .as_ref()
+}
+
+/// Records the call's barriers with the entries [`plan_zero`] picked sent to
+/// `RENDER_TARGET` or `UNORDERED_ACCESS`, clears what those name to zero, and
+/// takes them on to the layout the title named.
 fn zero_textures(list: &HostList, read: &Read) {
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
     static CLEARED: AtomicU64 = AtomicU64::new(0);
     let mut first = read.textures.clone();
     let mut then = Vec::with_capacity(read.zeroed.len());
-    for &i in &read.zeroed {
-        let t = read.textures[i];
-        first[i].layout[1] = LAYOUT_RENDER_TARGET;
-        first[i].access[1] = ACCESS_RENDER_TARGET;
-        first[i].sync[1] = SYNC_RENDER_TARGET;
-        then.push(Texture {
-            sync: [SYNC_RENDER_TARGET, t.sync[1]],
-            access: [ACCESS_RENDER_TARGET, t.access[1]],
-            layout: [LAYOUT_RENDER_TARGET, t.layout[1]],
-            resource: t.resource,
-            sub: t.sub,
-            flags: 0,
-        });
+    let mut has_uav_clear = false;
+    for entry in &read.zeroed {
+        let t = read.textures[entry.index];
+        match entry.method {
+            ClearMethod::Rtv(_) => {
+                first[entry.index].layout[1] = LAYOUT_RENDER_TARGET;
+                first[entry.index].access[1] = ACCESS_RENDER_TARGET;
+                first[entry.index].sync[1] = SYNC_RENDER_TARGET;
+                then.push(Texture {
+                    sync: [SYNC_RENDER_TARGET, t.sync[1]],
+                    access: [ACCESS_RENDER_TARGET, t.access[1]],
+                    layout: [LAYOUT_RENDER_TARGET, t.layout[1]],
+                    resource: t.resource,
+                    sub: t.sub,
+                    flags: 0,
+                });
+            }
+            ClearMethod::Uav(_, _) => {
+                has_uav_clear = true;
+                first[entry.index].layout[1] = LAYOUT_UNORDERED_ACCESS;
+                first[entry.index].access[1] = ACCESS_UNORDERED_ACCESS;
+                first[entry.index].sync[1] = SYNC_CLEAR_UAV;
+                then.push(Texture {
+                    sync: [SYNC_CLEAR_UAV, t.sync[1]],
+                    access: [ACCESS_UNORDERED_ACCESS, t.access[1]],
+                    layout: [LAYOUT_UNORDERED_ACCESS, t.layout[1]],
+                    resource: t.resource,
+                    sub: t.sub,
+                    flags: 0,
+                });
+            }
+        }
     }
     record(&list.list7, &read.kept, &first);
-    for &i in &read.zeroed {
-        let t = &read.textures[i];
+    let gpu_uav_heap = if has_uav_clear {
+        clear_uav_gpu_heap().inspect(|gpu| {
+            list.keep(&gpu.heap);
+            // SAFETY: an open direct or compute list and a live shader-visible heap.
+            unsafe { list.list7.SetDescriptorHeaps(&[Some(gpu.heap.clone())]) };
+            list.note_heaps_left();
+        })
+    } else {
+        None
+    };
+    for entry in &read.zeroed {
+        let t = &read.textures[entry.index];
         // SAFETY: the texture is borrowed from `read.copies`, live for the call.
         let Some(texture) = (unsafe { ID3D12Resource::from_raw_borrowed(&t.resource) }) else { continue };
-        clear_range(&list.list7, texture, t.sub);
+        match entry.method {
+            ClearMethod::Rtv(view_format) => clear_rtv_range(&list.list7, texture, t.sub, view_format),
+            ClearMethod::Uav(view_format, kind) => {
+                if let Some(gpu) = gpu_uav_heap {
+                    clear_uav_range(&list.list7, gpu, texture, t.sub, view_format, kind);
+                }
+            }
+        }
     }
     record(&list.list7, &[], &then);
     if CLEARED.fetch_add(read.zeroed.len() as u64, Relaxed) == 0 {
         tracing::info!(
-            "alias pool: a render target the title takes to a read layout with discard is cleared to zero, as the console's \
-             discard leaves it (said once)"
+            "alias pool: a pooled texture the title discards is cleared to zero, as the console's discard leaves it (said once)"
         );
     }
 }
 
 /// Clears subresource range `sub` (a [`Texture::sub`]) of render target
-/// `texture`, in RENDER_TARGET, to zero.
-fn clear_range(list: &ID3D12GraphicsCommandList7, texture: &ID3D12Resource, sub: [u32; 6]) {
+/// `texture`, in RENDER_TARGET, to zero using concrete view format `view_format`.
+fn clear_rtv_range(list: &ID3D12GraphicsCommandList7, texture: &ID3D12Resource, sub: [u32; 6], view_format: u32) {
     use windows::Win32::Graphics::Direct3D12::*;
-    // A view a clear: each subresource of the range its own slot of a heap of
-    // this thread's, grown to the most a call has needed. (A clear's view is
-    // read when the clear is recorded, as for every non-shader-visible view, so
-    // the slots are free again once the call returns.)
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
     thread_local! {
         static VIEWS: std::cell::RefCell<Option<(ID3D12DescriptorHeap, u32)>> = const { std::cell::RefCell::new(None) };
     }
@@ -1222,7 +1647,7 @@ fn clear_range(list: &ID3D12GraphicsCommandList7, texture: &ID3D12Resource, sub:
             for slice in slice_range.clone() {
                 let handle = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start.ptr + slot * step as usize };
                 slot += 1;
-                let mut view = D3D12_RENDER_TARGET_VIEW_DESC { Format: desc.Format, ..Default::default() };
+                let mut view = D3D12_RENDER_TARGET_VIEW_DESC { Format: DXGI_FORMAT(view_format as i32), ..Default::default() };
                 match desc.Dimension {
                     D3D12_RESOURCE_DIMENSION_TEXTURE3D => {
                         view.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE3D;
@@ -1244,6 +1669,102 @@ fn clear_range(list: &ID3D12GraphicsCommandList7, texture: &ID3D12Resource, sub:
                 unsafe {
                     host.device.CreateRenderTargetView(texture, Some(&view), handle);
                     list.ClearRenderTargetView(handle, &[0.0; 4], None);
+                }
+            }
+        }
+    });
+}
+
+/// Clears subresource range `sub` of `texture` in `UNORDERED_ACCESS` to zero
+/// using `ClearUnorderedAccessViewFloat`/`Uint` (valid on both Direct and
+/// Compute lists). `gpu` must already be bound on `list`.
+fn clear_uav_range(
+    list: &ID3D12GraphicsCommandList7,
+    gpu: &ClearUavGpuHeap,
+    texture: &ID3D12Resource,
+    sub: [u32; 6],
+    view_format: u32,
+    kind: ClearValueKind,
+) {
+    use std::sync::atomic::Ordering::Relaxed;
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+    thread_local! {
+        static CPU_VIEWS: std::cell::RefCell<Option<(ID3D12DescriptorHeap, u32)>> = const { std::cell::RefCell::new(None) };
+    }
+    // SAFETY: a plain query on a live resource.
+    let desc = unsafe { texture.GetDesc() };
+    let mips = u32::from(desc.MipLevels).max(1);
+    let slices = if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { 1 } else { u32::from(desc.DepthOrArraySize).max(1) };
+    let (mip_range, slice_range) = clear_ranges(mips, slices, sub);
+    let count = mip_range.len() as u32 * slice_range.len() as u32;
+    if count == 0 || count > CLEAR_UAV_RING_SIZE {
+        return;
+    }
+    let Some(host) = crate::host::host() else { return };
+    CPU_VIEWS.with(|views| {
+        let mut views = views.borrow_mut();
+        if views.as_ref().is_none_or(|(_, capacity)| *capacity < count) {
+            let capacity = count.max(16);
+            // SAFETY: non-shader-visible CBV_SRV_UAV heap creation.
+            let made = unsafe {
+                host.device.CreateDescriptorHeap::<ID3D12DescriptorHeap>(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: capacity,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+                    NodeMask: 0,
+                })
+            };
+            let Ok(made) = made else { return };
+            *views = Some((made, capacity));
+        }
+        let Some((cpu_heap, _)) = views.as_ref() else { return };
+        // SAFETY: plain queries on live heap and device.
+        let (cpu_start, step) = unsafe {
+            (
+                cpu_heap.GetCPUDescriptorHandleForHeapStart().ptr,
+                host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize,
+            )
+        };
+        let mut slot = 0usize;
+        for mip in mip_range {
+            for slice in slice_range.clone() {
+                let cpu_handle = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu_start + slot * step };
+                slot += 1;
+                let ring = gpu.next.fetch_add(1, Relaxed) % CLEAR_UAV_RING_SIZE;
+                let gpu_cpu_handle = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: gpu.cpu_start + ring as usize * gpu.step as usize };
+                let gpu_handle = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: gpu.gpu_start + u64::from(ring) * u64::from(gpu.step) };
+                let mut view = D3D12_UNORDERED_ACCESS_VIEW_DESC { Format: DXGI_FORMAT(view_format as i32), ..Default::default() };
+                match desc.Dimension {
+                    D3D12_RESOURCE_DIMENSION_TEXTURE3D => {
+                        view.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE3D;
+                        view.Anonymous.Texture3D = D3D12_TEX3D_UAV { MipSlice: mip, FirstWSlice: 0, WSize: u32::MAX };
+                    }
+                    D3D12_RESOURCE_DIMENSION_TEXTURE2D if desc.DepthOrArraySize > 1 => {
+                        view.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2DARRAY;
+                        view.Anonymous.Texture2DArray =
+                            D3D12_TEX2D_ARRAY_UAV { MipSlice: mip, FirstArraySlice: slice, ArraySize: 1, PlaneSlice: 0 };
+                    }
+                    D3D12_RESOURCE_DIMENSION_TEXTURE2D => {
+                        view.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+                        view.Anonymous.Texture2D = D3D12_TEX2D_UAV { MipSlice: mip, PlaneSlice: 0 };
+                    }
+                    _ => return,
+                }
+                // SAFETY: `cpu_handle` is in a non-shader-visible heap, `gpu_handle`
+                // is in the bound shader-visible ring heap, and `texture` is live in
+                // UNORDERED_ACCESS.
+                unsafe {
+                    host.device.CreateUnorderedAccessView(texture, None::<&ID3D12Resource>, Some(&view), cpu_handle);
+                    host.device.CreateUnorderedAccessView(texture, None::<&ID3D12Resource>, Some(&view), gpu_cpu_handle);
+                    match kind {
+                        ClearValueKind::Float => {
+                            list.ClearUnorderedAccessViewFloat(gpu_handle, cpu_handle, texture, &[0.0; 4], &[]);
+                        }
+                        ClearValueKind::Uint => {
+                            list.ClearUnorderedAccessViewUint(gpu_handle, cpu_handle, texture, &[0; 4], &[]);
+                        }
+                    }
                 }
             }
         }
@@ -1848,6 +2369,179 @@ mod tests {
         assert!(!discarded_into_read([LAYOUT_SHADER_RESOURCE, u], 1));
         // The host's own constants for the clear's barriers (D3D12's).
         assert_eq!((SYNC_RENDER_TARGET, ACCESS_RENDER_TARGET), (0x40, 0x8));
+        assert_eq!(
+            SYNC_CLEAR_UAV,
+            windows::Win32::Graphics::Direct3D12::D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW.0 as u32
+        );
+        assert_eq!(
+            LAYOUT_DIRECT_UNORDERED_ACCESS,
+            windows::Win32::Graphics::Direct3D12::D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_UNORDERED_ACCESS.0 as u32
+        );
+        assert_eq!(
+            LAYOUT_COMPUTE_UNORDERED_ACCESS,
+            windows::Win32::Graphics::Direct3D12::D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_UNORDERED_ACCESS.0 as u32
+        );
+    }
+
+    /// Off unless asked for (an A/B switch here); the words each mode takes.
+    #[test]
+    fn alias_clear_uav_switch_policy_table() {
+        for (override_val, expected) in [
+            (None, AliasClearMode::Off),
+            (Some(""), AliasClearMode::Off),
+            (Some("0"), AliasClearMode::Off),
+            (Some("off"), AliasClearMode::Off),
+            (Some("false"), AliasClearMode::Off),
+            (Some("1"), AliasClearMode::Color2D),
+            (Some("on"), AliasClearMode::Color2D),
+            (Some("true"), AliasClearMode::Color2D),
+            (Some("color"), AliasClearMode::Color2D),
+            (Some(" Color "), AliasClearMode::Color2D),
+            (Some("read"), AliasClearMode::ReadOnly),
+            (Some("all"), AliasClearMode::All),
+            (Some("invalid"), AliasClearMode::Off),
+        ] {
+            assert_eq!(alias_clear_uav_for(override_val), expected, "override={override_val:?}");
+        }
+    }
+
+    #[test]
+    fn resolve_clear_format_maps_typeless_and_rejects_depth_and_uav_srgb() {
+        // Non-depth typeless formats map when allow_typeless=true and reject when false.
+        for (src, dst) in [
+            (1, 2),
+            (9, 10),
+            (15, 16),
+            (23, 24),
+            (27, 28),
+            (33, 34),
+            (39, 41),
+            (48, 49),
+            (53, 54),
+            (60, 61),
+            (90, 87),
+        ] {
+            assert_eq!(resolve_clear_format(src, false, false), None);
+            assert_eq!(resolve_clear_format(src, true, false), Some((dst, ClearValueKind::Float)));
+            assert_eq!(resolve_clear_format(src, true, true), Some((dst, ClearValueKind::Float)));
+        }
+        // Depth/stencil formats (typed and typeless) are never cleared.
+        for depth in [19, 20, 21, 22, 40, 44, 45, 46, 47, 55] {
+            assert_eq!(resolve_clear_format(depth, true, false), None, "depth {depth} RTV");
+            assert_eq!(resolve_clear_format(depth, true, true), None, "depth {depth} UAV");
+        }
+        // sRGB allowed for RTV, rejected for UAV.
+        assert_eq!(resolve_clear_format(29, true, false), Some((29, ClearValueKind::Float)));
+        assert_eq!(resolve_clear_format(29, true, true), None);
+        // Packed radiance integer formats use Uint clear.
+        assert_eq!(resolve_clear_format(42, true, true), Some((42, ClearValueKind::Uint)));
+        assert_eq!(resolve_clear_format(17, true, true), Some((17, ClearValueKind::Uint)));
+        assert_eq!(resolve_clear_format(26, true, true), Some((26, ClearValueKind::Float)));
+    }
+
+    #[test]
+    fn plan_zero_desc_covers_rtv_uav_typeless_and_compute_safely() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        let tex2d = D3D12_RESOURCE_DIMENSION_TEXTURE2D.0 as u32;
+        let tex3d = D3D12_RESOURCE_DIMENSION_TEXTURE3D.0 as u32;
+        let buf = D3D12_RESOURCE_DIMENSION_BUFFER.0 as u32;
+        let rtv = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0 as u32;
+        let uav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 as u32;
+        let dsv = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 as u32;
+        let u = LAYOUT_UNDEFINED;
+
+        // Baseline (#4307, Off): Direct typed RTV -> READ clears via RTV;
+        // -> UAV, typeless, pure UAV, and Compute queue do not.
+        assert_eq!(
+            plan_zero_desc([u, LAYOUT_SHADER_RESOURCE], 1, true, false, AliasClearMode::Off, tex2d, 1920, 1080, rtv, 1, 26),
+            Ok(ClearMethod::Rtv(26))
+        );
+        assert_eq!(
+            plan_zero_desc([u, LAYOUT_UNORDERED_ACCESS], 1, true, false, AliasClearMode::Off, tex2d, 960, 540, rtv | uav, 1, 26),
+            Err(None)
+        );
+        assert_eq!(
+            plan_zero_desc([u, LAYOUT_SHADER_RESOURCE], 1, true, false, AliasClearMode::Off, tex2d, 960, 540, rtv, 1, 9),
+            Err(Some("typeless_disabled"))
+        );
+        assert_eq!(
+            plan_zero_desc([u, LAYOUT_SHADER_RESOURCE], 1, false, true, AliasClearMode::Off, tex2d, 960, 540, uav, 1, 26),
+            Err(Some("unsupported_format_or_queue"))
+        );
+
+        // Default narrowed Color2D mode: clears large multi-channel color Texture2D targets.
+        assert_eq!(
+            plan_zero_desc([u, LAYOUT_UNORDERED_ACCESS], 1, true, false, AliasClearMode::Color2D, tex2d, 960, 540, rtv | uav, 1, 10),
+            Ok(ClearMethod::Rtv(10))
+        );
+        assert_eq!(
+            plan_zero_desc([u, LAYOUT_UNORDERED_ACCESS], 1, true, false, AliasClearMode::Color2D, tex2d, 960, 540, rtv | uav, 1, 9),
+            Ok(ClearMethod::Rtv(10))
+        );
+        assert_eq!(
+            plan_zero_desc([u, LAYOUT_UNORDERED_ACCESS], 1, true, false, AliasClearMode::Color2D, tex2d, 960, 540, uav, 1, 26),
+            Ok(ClearMethod::Uav(26, ClearValueKind::Float))
+        );
+        assert_eq!(
+            plan_zero_desc([u, LAYOUT_COMPUTE_UNORDERED_ACCESS], 1, false, true, AliasClearMode::Color2D, tex2d, 960, 540, rtv | uav, 1, 10),
+            Ok(ClearMethod::Uav(10, ClearValueKind::Float))
+        );
+        // Color2D filters out tiny luminance/exposure pyramids, 1/2-channel & integer stats, and 3D volumes!
+        assert_eq!(
+            plan_zero_desc([u, LAYOUT_UNORDERED_ACCESS], 1, true, false, AliasClearMode::Color2D, tex2d, 1, 1, uav, 1, 10),
+            Err(Some("filtered_small_dim"))
+        );
+        assert_eq!(
+            plan_zero_desc([u, LAYOUT_UNORDERED_ACCESS], 1, true, false, AliasClearMode::Color2D, tex2d, 140, 78, uav, 1, 26),
+            Err(Some("filtered_small_dim"))
+        );
+        assert_eq!(
+            plan_zero_desc([u, LAYOUT_UNORDERED_ACCESS], 1, true, false, AliasClearMode::Color2D, tex2d, 960, 540, uav, 1, 42),
+            Err(Some("filtered_non_color_format"))
+        );
+        assert_eq!(
+            plan_zero_desc([u, LAYOUT_UNORDERED_ACCESS], 1, true, false, AliasClearMode::Color2D, tex2d, 960, 540, uav, 1, 41),
+            Err(Some("filtered_non_color_format"))
+        );
+        assert_eq!(
+            plan_zero_desc([u, LAYOUT_UNORDERED_ACCESS], 1, true, false, AliasClearMode::Color2D, tex3d, 256, 256, uav, 1, 10),
+            Err(Some("filtered_non_2d"))
+        );
+        // ReadOnly mode skips -> UNORDERED_ACCESS, still clears -> READ.
+        assert_eq!(
+            plan_zero_desc([u, LAYOUT_UNORDERED_ACCESS], 1, true, false, AliasClearMode::ReadOnly, tex2d, 960, 540, uav, 1, 26),
+            Err(None)
+        );
+        assert_eq!(
+            plan_zero_desc([u, LAYOUT_SHADER_RESOURCE], 1, true, false, AliasClearMode::ReadOnly, tex2d, 960, 540, uav, 1, 26),
+            Ok(ClearMethod::Uav(26, ClearValueKind::Float))
+        );
+        // All mode still clears R32_UINT / small / 3D for A/B debugging.
+        assert_eq!(
+            plan_zero_desc([u, LAYOUT_UNORDERED_ACCESS], 1, true, false, AliasClearMode::All, tex2d, 960, 540, uav, 1, 42),
+            Ok(ClearMethod::Uav(42, ClearValueKind::Uint))
+        );
+        // Safety rejections: depth flag, depth format, buffer, MSAA, copy queue.
+        assert_eq!(
+            plan_zero_desc([u, LAYOUT_UNORDERED_ACCESS], 1, true, false, AliasClearMode::All, tex2d, 960, 540, dsv | uav, 1, 41),
+            Err(None)
+        );
+        assert_eq!(
+            plan_zero_desc([u, LAYOUT_UNORDERED_ACCESS], 1, true, false, AliasClearMode::All, tex2d, 960, 540, uav, 1, 44),
+            Err(None)
+        );
+        assert_eq!(
+            plan_zero_desc([u, LAYOUT_UNORDERED_ACCESS], 1, true, false, AliasClearMode::All, buf, 960, 540, uav, 1, 42),
+            Err(Some("unsupported_dimension"))
+        );
+        assert_eq!(
+            plan_zero_desc([u, LAYOUT_UNORDERED_ACCESS], 1, true, false, AliasClearMode::Color2D, tex2d, 960, 540, rtv, 4, 10),
+            Err(Some("multisampled"))
+        );
+        assert_eq!(
+            plan_zero_desc([u, LAYOUT_SHADER_RESOURCE], 1, false, false, AliasClearMode::Color2D, tex2d, 960, 540, rtv | uav, 1, 10),
+            Err(Some("copy_queue"))
+        );
     }
 
     #[test]
