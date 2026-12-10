@@ -1,54 +1,93 @@
-name: Crash or bug report
-description: The game crashes, shows something wrong, or does not start.
+name: "Crash ou problema / Crash or bug"
+description: "O jogo fecha, mostra algo errado ou não abre. / The game crashes, shows something wrong or does not start."
+title: "[Bug] "
 labels: ["bug"]
 body:
   - type: markdown
     attributes:
       value: |
-        Thanks for reporting. Before you attach a log: **it is public**. play.log contains your folder paths (for example `C:\Users\YourName\...`). Replace your name in it if you don't want it shown.
+        **Obrigado por relatar!** O que mais ajuda é o **zip dos logs** que o LumeGX Launcher gera:
+        - Depois de um crash, o launcher pergunta, na próxima vez que abre, se você quer relatar: aceite, ele gera o zip e mostra no Explorer.
+        - A qualquer hora: **LumeGX Launcher → Ferramentas → Logs para relatar um bug → Gerar zip**.
+
+        O zip sai **sem o seu usuário do Windows** e não leva nenhum arquivo do jogo. Mesmo assim, esta página é **pública**: não cole nada pessoal.
+
+        ---
+
+        **Thanks for reporting!** What helps most is the **logs zip** the LumeGX Launcher makes:
+        - After a crash, the launcher asks the next time it opens whether to report it: say yes, it makes the zip and shows it in Explorer.
+        - Any time: **LumeGX Launcher → Tools → Logs for a bug report → Make zip**.
+
+        The zip leaves out **your Windows user name** and holds no game file. This page is still **public**: paste nothing personal.
   - type: input
-    id: build
+    id: version
     attributes:
-      label: Build
-      description: The release you use (for example v2026.12.05-amd-4.1). BUILD.txt in the package names it.
+      label: "Versão do LumeGX / LumeGX version"
+      description: "Aparece em Ferramentas → Atualizações (Instalada: v…) e no arquivo VERSION da pasta. / Shown under Tools → Updates (Installed: v…) and in the folder's VERSION file."
+      placeholder: "1.0.1"
     validations:
       required: true
   - type: input
     id: card
     attributes:
-      label: Graphics card and driver
-      description: For example "RX 6800 XT, Adrenalin 26.11.2".
+      label: "Placa de vídeo e driver / Graphics card and driver"
+      placeholder: "RX 5700 XT, Adrenalin 26.11.2"
     validations:
       required: true
   - type: input
     id: system
     attributes:
-      label: CPU, RAM, Windows version
-      description: For example "Ryzen 5 5600X, 32 GB, Windows 11 24H2".
+      label: "Processador, RAM e Windows / CPU, RAM and Windows"
+      placeholder: "Core i3-10105, 16 GB, Windows 11 24H2"
+    validations:
+      required: true
   - type: dropdown
-    id: console
+    id: kind
     attributes:
-      label: Console
+      label: "O que acontece / What happens"
       options:
-        - Xbox Series X
-        - Xbox Series S
+        - "O jogo fecha sozinho / The game closes by itself (crash)"
+        - "O PC trava ou reinicia / The PC freezes or restarts"
+        - "O jogo não abre / The game does not start"
+        - "Imagem errada (preto, piscando, cores, clarão) / Wrong picture (black, flicker, colours, glare)"
+        - "Desempenho / Performance"
+        - "Controles / Controls"
+        - "Launcher"
+        - "Outro / Other"
+    validations:
+      required: true
   - type: textarea
     id: what
     attributes:
-      label: What happens
-      description: What you did, what you saw, where in the game, after how long. The exit code from the console window if there is one (for example exit -2005270523).
+      label: "Conte o que aconteceu / Tell what happened"
+      description: |
+        O que você fazia, onde no jogo, depois de quanto tempo, se acontece sempre. Um print ou vídeo ajuda muito.
+        What you were doing, where in the game, after how long, whether it always happens. A screenshot or video helps a lot.
     validations:
       required: true
   - type: textarea
-    id: options
+    id: logs
     attributes:
-      label: options.ini
-      description: Paste your options.ini, or the lines you changed.
-      render: ini
-  - type: textarea
-    id: log
-    attributes:
-      label: logs\play.log
-      description: For a crash, set "GPU crash data" to On in the launcher (gpu_debug = on), play until it crashes, close the window, then drag logs\play.log into this field.
+      label: "Zip dos logs / Logs zip"
+      description: |
+        Arraste aqui o zip de Ferramentas → Logs para relatar um bug → Gerar zip (ou o que o launcher gerou depois do crash).
+        Drag here the zip from Tools → Logs for a bug report → Make zip (or the one the launcher made after the crash).
+      placeholder: "Arraste o arquivo .zip para cá / Drag the .zip file here"
     validations:
       required: true
+  - type: textarea
+    id: settings
+    attributes:
+      label: "Seus ajustes (opcional) / Your settings (optional)"
+      description: |
+        Ferramentas → Ajustes do F10 → Exportar... (ou F10 → Tela → Exportar ajustes), e arraste o .ini aqui.
+        Tools → F10 settings → Export... (or F10 → Display → Export settings), and drag the .ini here.
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: "Antes de enviar / Before sending"
+      options:
+        - label: "Estou na versão mais nova do LumeGX (Ferramentas → Atualizações). / I am on the newest LumeGX (Tools → Updates)."
+          required: false
+        - label: "Uso a minha própria cópia do jogo; não anexei arquivos do jogo. / I use my own copy of the game; I attached no game files."
+          required: true
