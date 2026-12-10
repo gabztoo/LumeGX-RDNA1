@@ -6,6 +6,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Added
+- **The title's `clzero` loops run natively on an Intel host** (10/12/2026): `clzero` is the console
+  processor's, and on a host without it every zeroing loop of the title's was one illegal-instruction
+  exception done by the vectored handler, with a `VirtualQuery` wherever the thread remembered no
+  region. A sampled profile of a street on an i3-10105 had about 2.7% of the process's busy samples in
+  that path (221 of 9,442 in `VirtualQuery` alone). Before the title runs, the loops of the form the
+  handler knows are now replaced by a call to a stub near the image that zeroes the same lines with
+  plain 32-byte stores (`larp_loader::clzero`; 6 of 6 loops in this build); afterwards the profile has
+  none of those samples. Other `clzero` sites stay with the handler. `LARP_CLZERO_NATIVE=0` leaves all
+  to it. A host with `clzero` (AMD Zen) is not touched.
 - **The launcher's recommended settings for cards without mesh shaders** (10/12/2026): with
   HelixSR built, DLSS (at most quality) in place of FSR, as on an RTX card: on the RX 5700 XT DLSS
   quality ran at FSR balanced's frame rate with a cleaner picture (LumeGX-RDNA1 issue 2); without it,
