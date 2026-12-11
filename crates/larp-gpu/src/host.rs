@@ -14711,7 +14711,7 @@ fn in_flight(history: &[D3D12_AUTO_BREADCRUMB_OP], markers: &[(u32, String)], do
             at + 24 >= from && at <= to + 24 && !(from..to).contains(&at) && s.starts_with("records ")
         })
         .take(16)
-        .map(|(at, s)| format!("note {at}: {}", s.chars().take(900).collect::<String>()))
+        .map(|(at, s)| format!("note {at}: {}", s.chars().take(8000).collect::<String>()))
         .collect();
     if !near.is_empty() {
         text.push_str(&format!("; batched notes around it: {}", near.join("; ")));

@@ -3737,6 +3737,8 @@ impl State {
             }
             STORES.set(t.stores);
             #[cfg(feature = "diagnostics")]
+            self.texture_as_buffer(stage, plan, compute);
+            #[cfg(feature = "diagnostics")]
             crate::nullviews::begin();
             // A stage that reads a view descriptor through a table reads
             // its view tables through lists (`t<SLOT_TABLES>`).
@@ -4020,6 +4022,50 @@ impl State {
             crate::formatviews::both_ways(&p.name);
         }
         true
+    }
+
+    /// Diagnostics: the table entries a stage reads with a buffer's descriptor (4 dwords) whose
+    /// view in the title's table is a texture's (`crate::descriptor::host::is_texture_view`),
+    /// said once per program, table and entry with the view. Such a read takes the texture
+    /// descriptor's words for a buffer's base address and size: an address nothing maps (the
+    /// user's removals in Jason's bathroom mirror, mesh 95a773fcf109943d, 2026-12-11).
+    #[cfg(feature = "diagnostics")]
+    fn texture_as_buffer(&self, stage: &crate::pipeline::host::Stage, plan: &crate::pipeline::host::Plan, compute: bool) {
+        // Only for the program named by `LARP_TEXTURE_AS_BUFFER` (a prefix of its hash): every bind
+        // of every program made the frame take seconds.
+        static WATCHED: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+        let Some(watched) = WATCHED.get_or_init(|| std::env::var("LARP_TEXTURE_AS_BUFFER").ok().filter(|v| !v.is_empty())) else {
+            return;
+        };
+        if !stage.shader.hash.to_string().starts_with(watched.as_str()) {
+            return;
+        }
+        static SAID: std::sync::Mutex<Vec<(String, u8, u32, bool)>> = std::sync::Mutex::new(Vec::new());
+        for table_plan in &plan.tables {
+            let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(table_plan.slot)) else { continue };
+            for u in table_plan.used.iter().filter(|u| u.dwords == 4) {
+                let at = table + u64::from(u.table_offset_dwords) * 4;
+                let Some(view) = crate::descriptor::view(at) else { continue };
+                // (a view of no resource is null, not a texture)
+                let texture = !matches!(view, View::Shader(0, _)) && crate::descriptor::host::is_texture_view(&view);
+                let key = (stage.shader.hash.to_string(), table_plan.slot, u.table_offset_dwords, texture);
+                let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+                if said.contains(&key) {
+                    continue;
+                }
+                said.push(key);
+                if texture {
+                    tracing::warn!(
+                        program = %stage.shader.hash,
+                        entry = format_args!("s{}+{}", table_plan.slot, u.table_offset_dwords),
+                        kind = ?u.kind,
+                        view = %format!("{view:?}").chars().take(200).collect::<String>(),
+                        frame = crate::frame::current(),
+                        "table entry: read as a buffer (4-dword descriptor), the title's view there is a texture's"
+                    );
+                }
+            }
+        }
     }
 
     /// The constants of the title's exposure program (`crate::exposure`),
@@ -5901,6 +5947,11 @@ impl State {
             per_part,
             corners: r.corners,
             rb: r.record_bytes,
+            // (diagnostics: with the state its bind read, each table's views and what the host heap
+            // holds at their slots, `State::op_text`, for a removal in the batch)
+            #[cfg(feature = "diagnostics")]
+            note: crate::host::dred_on().then(|| format!("{} | state at its bind:{}", p.name, self.op_text(String::new(), false))),
+            #[cfg(not(feature = "diagnostics"))]
             note: crate::host::dred_on().then(|| p.name.clone()),
         };
         crate::meshsteps::lap(crate::meshsteps::Step::D_COM);

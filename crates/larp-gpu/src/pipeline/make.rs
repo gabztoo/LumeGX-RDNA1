@@ -1911,6 +1911,25 @@ fn decal_cut_left_out(shaders: &[Arc<Shader>]) -> bool {
     shaders.iter().any(|s| s.hash.eq_ignore_ascii_case(DECAL_CUT)) && super::mesh_records_on()
 }
 
+/// The stencil prepass of a mirror's reflection, `MS_VS_TransformD_PositionOnly` with
+/// `PS_Prepass_StencilCulling`: on a host that runs mesh programs as records (no mesh shaders:
+/// AMD RDNA 1, `super::mesh_records_on`) its batched compute pass reads at addresses no memory
+/// holds and the device is removed: a player's RX 5700 at a trailer in the first mission (issue
+/// 11), the RX 5700 XT entering Jason's bathroom (2026-12-11: four removals, reproduced; not
+/// card memory, a heap slot reused early, a texture read as a buffer, the roots or the card's
+/// lag behind the title). Left out there unless `LARP_MIRROR_PREPASS=1` (what the prepass marks
+/// in the mirror's stencil is not drawn; nothing was seen missing).
+const MIRROR_PREPASS: &str = "95a773fcf109943d";
+
+fn mirror_prepass_left_out(shaders: &[Arc<Shader>]) -> bool {
+    static KEEP: OnceLock<bool> = OnceLock::new();
+    if *KEEP.get_or_init(|| std::env::var_os("LARP_MIRROR_PREPASS").is_some_and(|v| v == "1")) {
+        return false;
+    }
+    super::mesh_records_on()
+        && shaders.iter().any(|s| s.stage == "mesh" && s.hash.eq_ignore_ascii_case(MIRROR_PREPASS))
+}
+
 /// Whether the mesh programs an earlier run on this PC lost the device at, run as records, are
 /// left out (`LARP_RECORDS_LEARNED`: unset or anything but `0`/`off`).
 fn records_learned_on() -> bool {
@@ -2190,6 +2209,9 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
     }
     if amd_glass_left_out(shaders) {
         return Some("AMD amdxc64 breakable-glass prepass crash workaround (LARP_AMD_GLASS_PREPASS=1 keeps it)");
+    }
+    if mirror_prepass_left_out(shaders) {
+        return Some("mirror stencil prepass on a host without mesh shaders: its records' page fault (LARP_MIRROR_PREPASS=1 keeps it)");
     }
     if decal_cut_left_out(shaders) {
         return Some("decal cut on a host without mesh shaders: its page fault (LARP_DECAL_CUT=1 keeps it)");
