@@ -410,9 +410,53 @@ struct DeferredMesh {
 fn note_batched(list: &HostList, it: &DeferredMesh, phase: &str) {
     let Some(name) = &it.note else { return };
     #[cfg(feature = "diagnostics")]
-    list.note_op(|| format!("records {phase}: indirect mesh {name}"));
+    list.note_op(|| format!("records {phase}: indirect mesh {name}{}", batched_detail(it, phase)));
     #[cfg(not(feature = "diagnostics"))]
-    list.note_program(|| format!("records {phase}: indirect mesh {name}"));
+    list.note_program(|| format!("records {phase}: indirect mesh {name}{}", batched_detail(it, phase)));
+}
+
+/// What a batched command of `it` reads by address, for its note ([`note_batched`]): the
+/// clamp's argument and count buffers (address, offset, size), the compute pass's and the
+/// draw's root arguments as replayed (an unknown one is left as the list had it). A device
+/// removal's page fault can then be told against them (the user's removals of 2026-12-11 at
+/// mesh 95a773fcf109943d's batched clamp: a fault at 0xfdb10120000, no buffer named).
+fn batched_detail(it: &DeferredMesh, phase: &str) -> String {
+    // SAFETY: live resources the item holds.
+    let (va, width) = (
+        |r: &ID3D12Resource| unsafe { r.GetGPUVirtualAddress() },
+        |r: &ID3D12Resource| unsafe { r.GetDesc() }.Width,
+    );
+    let roots = |args: &[Had], skip: Option<u32>| {
+        let mut s = String::from(" | roots");
+        for (p, h) in args.iter().enumerate() {
+            if Some(p as u32) == skip {
+                s.push_str(&format!(" {p}:records"));
+                continue;
+            }
+            match h.kind {
+                0 => s.push_str(&format!(" {p}:unknown")),
+                k if k == Arg::Srv as u8 => s.push_str(&format!(" {p}:srv:{:#x}", h.value)),
+                k if k == Arg::Cbv as u8 => s.push_str(&format!(" {p}:cbv:{:#x}", h.value)),
+                k if k == Arg::Uav as u8 => s.push_str(&format!(" {p}:uav:{:#x}", h.value)),
+                k if k == Arg::Table as u8 => s.push_str(&format!(" {p}:table:{:#x}", h.value)),
+                _ => s.push_str(&format!(" {p}:constants[{}]", h.words.len())),
+            }
+        }
+        s
+    };
+    match phase {
+        "clamp" => {
+            let (src, at) = (&it.src.0, it.src.1);
+            let mut s = format!(" | args {:#x} = {:#x}+{at:#x} of {:#x} bytes", va(src) + at, va(src), width(src));
+            if let Some((c, cat)) = &it.count {
+                s.push_str(&format!(", count {:#x} = {:#x}+{cat:#x} of {:#x} bytes", va(c) + cat, va(c), width(c)));
+            }
+            s
+        }
+        "compute" => roots(&it.compute_args, Some(it.records_cs)),
+        "draw" => roots(&it.graphics_args, it.records_vs),
+        _ => String::new(),
+    }
 }
 
 /// The records' root parameter of a pipeline's stages, if one reads them.
