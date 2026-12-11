@@ -84,8 +84,8 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_FEATURE_D3D12_OPTIONS, D3D12_FEATURE_DATA_D3D12_OPTIONS, D3D12_HEAP_DESC, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
     D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES, D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES, D3D12_HEAP_FLAG_NONE,
     D3D12_HEAP_FLAGS, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER,
-    D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_HEAP_TIER_2, ID3D12Heap,
-    ID3D12Resource,
+    D3D12_RESIDENCY_PRIORITY_HIGH, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+    D3D12_RESOURCE_HEAP_TIER_2, ID3D12Device1, ID3D12Heap, ID3D12Pageable, ID3D12Resource,
 };
 
 const PAGE: usize = 64 << 10;
@@ -623,6 +623,23 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         };
         crate::hostmem::heap(crate::hostmem::Pool::AliasPool, &heap);
         crate::host::name(&heap, || format!("the alias pool {:#x}+{:#x}, heap {n}", range.0, range.1 - range.0));
+        // larpcity #3789 / #4650 (also in VODKA 0.5.3): the pool's members are the title's
+        // render targets and depth buffers. Left at WDDM's default priority on a card of
+        // under 10 GiB, this heap is the first thing the system moves to PC memory when a
+        // new heap needs room, and the card then waits ~100 ms a frame on it (#4650: 25.9
+        // -> 7.7 fps). Kept at HIGH (`LARP_RESIDENCY_ALIAS_POOL=0` leaves the default).
+        if alias_pool_high()
+            && let Ok(device) = host.device.cast::<ID3D12Device1>()
+            && let Ok(pageable) = heap.cast::<ID3D12Pageable>()
+        {
+            let objects = [Some(pageable)];
+            let priorities = [D3D12_RESIDENCY_PRIORITY_HIGH];
+            // SAFETY: one live pageable and one priority for it.
+            let asked = unsafe { device.SetResidencyPriority(1, objects.as_ptr(), priorities.as_ptr()) };
+            if let Err(error) = asked {
+                tracing::warn!(?error, heap = n, "alias pool: the heap's residency priority stays the default");
+            }
+        }
         held += desc.SizeInBytes;
         heaps.push(heap);
     }
@@ -648,6 +665,18 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         .map(|(i, o)| (o.address, Place { heap: o.heap, offset: offsets[i], desc: o.desc }))
         .collect();
     Ok(Layout { range, placement, heaps, places })
+}
+
+/// Whether the alias pool's heaps are kept at `D3D12_RESIDENCY_PRIORITY_HIGH`, so the
+/// system pages other memory out first when the card is short of room
+/// (`LARP_RESIDENCY_ALIAS_POOL`: on unless `0`).
+fn alias_pool_high() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        let on = std::env::var("LARP_RESIDENCY_ALIAS_POOL").map_or(true, |v| v.trim() != "0");
+        tracing::info!(on, "alias pool: heaps at HIGH residency priority (LARP_RESIDENCY_ALIAS_POOL)");
+        on
+    });
+    *ON
 }
 
 /// The size and alignment of a texture of `desc` made castable to `casts`,
