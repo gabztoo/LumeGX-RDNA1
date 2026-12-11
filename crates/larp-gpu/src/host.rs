@@ -13563,6 +13563,7 @@ impl Meter {
             crate::threadpol::window();
             crate::bindhead::window();
             crate::recordshortcuts::window();
+            crate::storageworkers::window();
             crate::timeline::window();
             if let Some(report) = ON_EVERY_REPORT.get() {
                 report();

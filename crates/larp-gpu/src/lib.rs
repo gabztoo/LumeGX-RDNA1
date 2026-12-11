@@ -22,6 +22,7 @@ mod tablesteps;
 mod entrysteps;
 mod meshsteps;
 pub mod framewaits;
+pub mod storageworkers;
 pub mod threadpol;
 pub mod timeline;
 #[cfg(feature = "aftermath")]

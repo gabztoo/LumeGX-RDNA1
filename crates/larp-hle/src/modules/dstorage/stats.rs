@@ -47,13 +47,19 @@ pub(super) use off::*;
 mod off {
     use super::{Phase, Served};
 
-    /// When a request or status entry was submitted (nothing kept).
+    /// When a request or status entry was submitted: kept only while the storage workers'
+    /// experiment counts (`larp_gpu::storageworkers`).
     #[derive(Clone, Copy)]
-    pub(crate) struct Stamp;
+    pub(crate) struct Stamp(Option<std::time::Instant>);
 
     impl Stamp {
         pub(crate) fn now() -> Stamp {
-            Stamp
+            Stamp(larp_gpu::storageworkers::counting().then(std::time::Instant::now))
+        }
+
+        /// The time since the stamp (zero when none was kept).
+        pub(crate) fn elapsed(self) -> std::time::Duration {
+            self.0.map_or(std::time::Duration::ZERO, |at| at.elapsed())
         }
     }
 
@@ -84,6 +90,11 @@ mod on {
     impl Stamp {
         pub(crate) fn now() -> Stamp {
             Stamp(Instant::now())
+        }
+
+        /// The time since the stamp.
+        pub(crate) fn elapsed(self) -> std::time::Duration {
+            self.0.elapsed()
         }
     }
 

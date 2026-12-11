@@ -556,10 +556,10 @@ fn scheduler() -> Option<&'static Scheduler> {
             .map(|n| n.clamp(1, 64))
             .unwrap_or(default_workers);
         let started = (0..workers)
-            .filter(|i| {
+            .filter(|&i| {
                 std::thread::Builder::new()
                     .name(format!("dstorage {i}"))
-                    .spawn(|| work(scheduler))
+                    .spawn(move || work(scheduler, i))
                     .is_ok()
             })
             .count();
@@ -595,18 +595,33 @@ fn depth_now() -> (usize, usize) {
         .fold((0, 0), |(w, r), l| (w + l.reads.len(), r + l.running.len()))
 }
 
-/// A worker: runs the next read of the most deserving queue.
-fn work(scheduler: &'static Scheduler) {
+/// A worker, numbered `index` from 0: runs the next read of the most deserving queue.
+fn work(scheduler: &'static Scheduler, index: usize) {
     larp_gpu::threadpol::tag(larp_gpu::threadpol::Role::Background);
+    let counting = larp_gpu::storageworkers::counting();
     let mut lanes = scheduler.lock();
     loop {
+        // The storage workers' experiment (`LARP_DSTORAGE_WORKERS_ALTERNATE`) may have this
+        // worker take no reads for now: it looks again at the next wake or soon after.
+        if !larp_gpu::storageworkers::may_take(index) {
+            lanes = scheduler
+                .work
+                .wait_timeout(lanes, std::time::Duration::from_millis(50))
+                .map_or_else(|e| e.into_inner().0, |(lanes, _)| lanes);
+            continue;
+        }
         let Some(mut job) = lanes.start() else {
             lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
             continue;
         };
         drop(lanes);
+        let waited = job.queued.elapsed();
+        let began = counting.then(std::time::Instant::now);
         stats::started(job.queued);
         let result = execute(&job.request, job.into.as_ref());
+        if let Some(began) = began {
+            larp_gpu::storageworkers::served(u64::from(job.request.destination_size), waited, began.elapsed());
+        }
         // A read into a mip handle's transient buffer: its bytes are in
         // (or failed), and the buffer it completes is detiled and its copy
         // queued here, before the status entry after it is written
