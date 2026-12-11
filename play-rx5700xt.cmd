@@ -41,6 +41,9 @@ rem                       4-core CPU)
 rem   LARP_PIPELINE_BACKGROUND_THREADS  workers that make the rest beside the game (default 2:
 rem                       the queue runs all session, and more workers take the 4 cores the
 rem                       game itself needs)
+rem   LARP_DSTORAGE_WORKERS  storage workers that read and inflate (default here 4, the layer's
+rem                       is one per logical processor: run ds1 of 2026-12-11 served the same MB
+rem                       with 4 in half the workers' time, shorter waits and fewer slow frames)
 
 set "HERE=%~dp0"
 set "LARP=%HERE%target\release\larp.exe"
@@ -65,6 +68,7 @@ if not exist "%EXE%" (
 if not defined LARP_STREAM_BUDGET set "LARP_STREAM_BUDGET=2500"
 if not defined LARP_PIPELINE_HOLD set "LARP_PIPELINE_HOLD=drawn"
 if not defined LARP_PIPELINE_BACKGROUND_THREADS set "LARP_PIPELINE_BACKGROUND_THREADS=2"
+if not defined LARP_DSTORAGE_WORKERS set "LARP_DSTORAGE_WORKERS=4"
 if not defined LARP_FSR_PATH if exist "%HERE%target\release\fsr\amd_fidelityfx_loader_dx12.dll" set "LARP_FSR_PATH=%HERE%target\release\fsr"
 if not defined LARP_FSR_PATH (
   echo No FSR: put amd_fidelityfx_loader_dx12.dll and the other amd_fidelityfx_*_dx12.dll in 1>&2
