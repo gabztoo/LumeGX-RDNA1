@@ -204,6 +204,8 @@ pub fn run(
     larp_hle::modules::d3d12x::stacks_at_stall(larp_loader::dump_stacks);
     #[cfg(feature = "diagnostics")]
     diagnostics();
+    // `LARP_SAMPLE`: where the processor's time goes, sampled (any build).
+    larp_loader::sample_on_schedule();
     // Before any hook: it aims the title's instructions at moved arrays, and a detour's copy of some would not follow.
     crate::subrender::recording_threads(&hash, image.base());
     // The title's clzero loops as native code on a host without clzero (an Intel one): no exception a loop.
