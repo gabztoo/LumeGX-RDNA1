@@ -6,6 +6,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Added
+- **Four storage workers on processors of 5 to 8 threads, from the LumeGX launcher** (11/12/2026): the
+  layer starts one DirectStorage worker per logical processor (8 on an i3-10105). In one run on that PC
+  with an RX 5700 XT, 8 workers and 4 taking reads in turn every 10 s (`LARP_DSTORAGE_WORKERS_ALTERNATE`,
+  120 windows in the world), 4 served the same bytes (some 268 MB a window) in half the workers' time
+  (6.5 to 3.6 s a window), reads waited less for a worker (50 to 36 ms on average) and the slow windows
+  were faster (90th percentile 99 to 82 ms). The median frame moved -0.7%, inside the noise. The launcher
+  now asks for 4 on a PC with 5 to 8 logical processors (VODKA runs 4 on PCs with 16 GB or less); a
+  bigger processor keeps one per thread, as nothing was measured there. `extra` still overrides it.
+  `LARP_DSTORAGE_WORKERS_ALTERNATE=<n>` (with `LARP_DSTORAGE_WORKERS_LOW`) is the measuring switch.
 - **The mesh records' batch flush asks for a command signature once per run of equal keys** (11/12/2026):
   `flush_mesh` asked `batch_signature` (a mutex and a linear search) for the signature of every item's
   compute and draw ExecuteIndirect, some 7,000 to 8,000 calls a frame in the street, though most items
@@ -236,6 +245,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   those of mesh programs run as records.
 
 ### Fixed
+- **The alias pool stays in card memory when the card runs full** (11/12/2026, cards of 8 GB): the pool's
+  heaps (the title's render targets and depth buffers) are now at `D3D12_RESIDENCY_PRIORITY_HIGH`, as
+  LarpCity (#3789, #4650) and VODKA 0.5.3 have them: at the default priority they were the first thing
+  Windows moved to PC memory when a new heap needed room, and the card then waited on them every frame.
+  In a run on an RX 5700 XT, each setting change that rebuilds the frame put the card over its budget for
+  some 15 s at 2.5 fps and the game came back to 12-19 fps, where it used to stay at ~5 fps until a
+  restart; a run with the old priority to compare is still to be made. `LARP_RESIDENCY_ALIAS_POOL=0`
+  leaves the default.
 - **A GPU crash in a mesh program run as records leaves its pipelines out at the next start**
   (11/12/2026, a player's RX 5700 on LumeGX 1.0.3): entering a trailer in the first mission (the
   pilot's rescue) removed the device three times, each at `95a773fcf109943d`

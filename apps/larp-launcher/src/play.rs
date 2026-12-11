@@ -359,6 +359,16 @@ pub fn set_ini_values(path: &Path, values: &Values) -> std::io::Result<()> {
     std::fs::write(path, text)
 }
 
+/// The storage workers (`LARP_DSTORAGE_WORKERS`) asked for on a PC with `logical` processors,
+/// where the launcher's choice differs from the layer's own (one worker per logical processor).
+/// On an i3-10105 (4 cores, 8 threads), 4 workers served the same bytes as 8 in half the workers'
+/// time, with shorter waits for a worker and fewer slow frames (run ds1, 11/12/2026, measured
+/// with `LARP_DSTORAGE_WORKERS_ALTERNATE`); VODKA runs 4 on PCs with 16 GB or less. A bigger
+/// processor keeps the layer's choice: nothing was measured there. `extra` still overrides it.
+fn storage_workers(logical: usize) -> Option<usize> {
+    (5..=8).contains(&logical).then_some(4)
+}
+
 /// The environment `larp.exe` starts with, in order (a later name replaces an earlier one, the
 /// case of names ignored).
 pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str) -> Vec<(String, String)> {
@@ -460,6 +470,9 @@ pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
     // the menu waits for every one of them.
     set(&mut e, "LARP_PIPELINE_HOLD", if s.on("pipelines_all") { "all" } else { "drawn" }.into());
     set(&mut e, "LARP_PIPELINE_BACKGROUND_THREADS", "2".into());
+    if let Some(n) = storage_workers(std::thread::available_parallelism().map_or(0, |n| n.get())) {
+        set(&mut e, "LARP_DSTORAGE_WORKERS", n.to_string());
+    }
     if s.get("pipeline_wait") != "off" {
         set(&mut e, "LARP_PIPELINE_WAIT_MS", s.get("pipeline_wait").into());
     }
@@ -734,17 +747,30 @@ mod tests {
     }
 
     #[test]
+    fn four_storage_workers_on_five_to_eight_logical_processors() {
+        assert_eq!(storage_workers(8), Some(4));
+        assert_eq!(storage_workers(5), Some(4));
+        // As many as the layer's own, or more processors than were measured: the layer's choice.
+        assert_eq!(storage_workers(4), None);
+        assert_eq!(storage_workers(12), None);
+        assert_eq!(storage_workers(0), None);
+    }
+
+    #[test]
     fn extra_variables_come_last_and_replace_earlier_ones() {
         let d = scratch("env");
         let mut s = Settings::default();
         s.set("game_dir", "D:\\G");
         s.set("audio_lock", "off");
-        s.set("extra", "larp_audio_lock=1; LARP_X = y ;bad=1; LARP_=z");
+        s.set("extra", "larp_audio_lock=1; LARP_X = y ;bad=1; LARP_=z; LARP_DSTORAGE_WORKERS=6");
         let e = environment(&s, &layer_in(&d, false, false), true, "20260101-000000");
         let get = |k: &str| e.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
         assert_eq!(get("LARP_GAME_DIR"), Some("D:\\G"));
         assert_eq!(get("LARP_AUDIO_LOCK"), Some("1"));
         assert_eq!(get("LARP_X"), Some("y"));
+        // The storage workers the launcher may pick give way to `extra`'s.
+        assert_eq!(get("LARP_DSTORAGE_WORKERS"), Some("6"));
+        assert_eq!(e.iter().filter(|(n, _)| n == "LARP_DSTORAGE_WORKERS").count(), 1);
         // Darner's mouse and keyboard is off by default: the built-in one (Classic PC) is the keyboard.
         assert_eq!(get("LARP_MNK"), Some("0"));
         assert_eq!(e.iter().filter(|(n, _)| n.eq_ignore_ascii_case("LARP_AUDIO_LOCK")).count(), 1);
