@@ -2452,6 +2452,7 @@ mod state {
     ) {
         let _zone = larp_tracy::zone_fine!("list: draw");
         super::count_draw();
+        crate::phases::command(crate::phases::Kind::Draw);
         with_state_at(this, super::SITE_DRAW, |list, s| {
             s.draw(list, vertices, instances, first, first_instance)
         });
@@ -2459,11 +2460,13 @@ mod state {
     pub(super) extern "system" fn dispatch(this: This, x: u32, y: u32, z: u32) {
         let _zone = larp_tracy::zone_fine!("list: dispatch");
         super::count_dispatch();
+        crate::phases::command(crate::phases::Kind::Dispatch);
         with_state_at(this, super::SITE_DISPATCH, |list, s| s.dispatch(list, x, y, z, false));
     }
     /// `DispatchX`; `threads`: x, y and z count threads.
     pub(super) fn dispatch_x(this: This, x: u32, y: u32, z: u32, threads: bool) {
         super::count_dispatch();
+        crate::phases::command(crate::phases::Kind::Dispatch);
         with_state_at(this, super::SITE_DISPATCH, |list, s| s.dispatch(list, x, y, z, threads));
     }
     /// `DispatchMesh(x, y, z)` (the PC method of List6); the title's mesh
@@ -2471,6 +2474,7 @@ mod state {
     pub(super) extern "system" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
         let _zone = larp_tracy::zone_fine!("list: mesh dispatch");
         super::count_draw();
+        crate::phases::command(crate::phases::Kind::Mesh);
         if y * z != 1 {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!(x, y, z, "mesh dispatches: one with y or z groups; only x is run (said once)"));
@@ -2489,6 +2493,7 @@ mod state {
     ) {
         let _zone = larp_tracy::zone_fine!("list: mesh dispatch");
         super::count_draw();
+        crate::phases::command(crate::phases::Kind::Mesh);
         if indirect != 0 {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!("mesh dispatches: an indirect one dropped (said once)"));
@@ -2506,6 +2511,7 @@ mod state {
     ) {
         let _zone = larp_tracy::zone_fine!("list: draw");
         super::count_draw();
+        crate::phases::command(crate::phases::Kind::Draw);
         with_state_at(this, super::SITE_INDEXED, |list, s| {
             s.draw_indexed(list, indices, instances, first, base, first_instance)
         });
@@ -2542,6 +2548,10 @@ extern "system" fn execute_indirect(
     let Some((stride, args)) = crate::signature::layout(signature) else {
         return;
     };
+    if crate::phases::on() {
+        let dispatches = matches!(args, [[2 | 105, ..]]);
+        crate::phases::command(if dispatches { crate::phases::Kind::Dispatch } else { crate::phases::Kind::Indirect });
+    }
     let address = crate::resource::buffer_bytes(arguments).map(|(p, _)| p as u64 + offset);
     let counter = crate::resource::buffer_bytes(count).map(|(p, _)| p as u64 + count_offset);
     let mut ran = false;

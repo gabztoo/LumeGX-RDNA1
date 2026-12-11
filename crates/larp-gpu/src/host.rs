@@ -13263,6 +13263,7 @@ impl Meter {
         self.plots.taken(&TAKEN_EACH_SECOND);
         let indirect = crate::list::take_indirect() as f64 / frames;
         crate::census::report(frames);
+        crate::phases::report(frames);
         crate::safecopy::sizes::report(frames);
         if let Some(sites) = crate::list::take_record_times() {
             let all: u64 = sites.iter().enumerate().filter(|(k, _)| *k != crate::list::SITE_FLUSH && *k < crate::list::SITE_PARTS).map(|(_, s)| s.0).sum();

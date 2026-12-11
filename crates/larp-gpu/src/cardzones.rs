@@ -689,8 +689,21 @@ struct Sum {
 /// [`Sum`]s by mark name, per host queue.
 static SUMS: [Mutex<Option<std::collections::HashMap<String, Sum>>>; 2] = [const { Mutex::new(None) }; 2];
 
+/// The same stretches by the title's render phase they were recorded in ([`title_records`];
+/// named only where the phase hook is placed: a profiler's build or `LARP_PHASE_COUNTS`).
+static PHASE_SUMS: [Mutex<Option<std::collections::HashMap<&'static str, Sum>>>; 2] = [const { Mutex::new(None) }; 2];
+
 /// Adds a landed list's stretches to the sums of `queue`.
 fn sum(queue: usize, marks: &[Mark], t: &[u64]) {
+    {
+        let mut by_phase = PHASE_SUMS[queue].lock().unwrap_or_else(|e| e.into_inner());
+        let by_phase = by_phase.get_or_insert_with(Default::default);
+        for (k, mark) in marks.iter().enumerate() {
+            let s = by_phase.entry(mark.scope.unwrap_or("no phase named")).or_default();
+            s.stretches += 1;
+            s.ticks += t[k + 1].saturating_sub(t[k]);
+        }
+    }
     let mut sums = SUMS[queue].lock().unwrap_or_else(|e| e.into_inner());
     let sums = sums.get_or_insert_with(Default::default);
     for (k, mark) in marks.iter().enumerate() {
@@ -928,6 +941,25 @@ pub(crate) fn report() {
         last_stage.len(),
         draws.join("; ")
     );
+    for queue in 0..2 {
+        let Some(by_phase) = PHASE_SUMS[queue].lock().unwrap_or_else(|e| e.into_inner()).take() else {
+            continue;
+        };
+        let Some(hz) = crate::host::host().and_then(|h| h.queue_clock(queue)).map(|(_, hz)| hz).filter(|&hz| hz != 0)
+        else {
+            continue;
+        };
+        let mut rows: Vec<(f64, f64, &str)> = by_phase
+            .into_iter()
+            .map(|(name, s)| (s.ticks as f64 * 1e3 / hz as f64 / frames, s.stretches as f64 / frames, name))
+            .collect();
+        rows.sort_by(|a, b| b.0.total_cmp(&a.0));
+        tracing::info!(
+            "the card's time by the title's render phase (LARP_CARD_TIMES), {} queue, ms a frame (stretches a frame): {}",
+            ["graphics", "compute"][queue],
+            rows.iter().map(|(ms, n, name)| format!("{name} {ms:.2} ({n:.0})")).collect::<Vec<_>>().join("; ")
+        );
+    }
     crate::framewaits::report(frames);
     crate::tablefill::report(frames);
     crate::descriptor::stage::ways::report(frames);

@@ -888,7 +888,11 @@ extern "system" fn phase_invoke(phase: usize) -> u64 {
     let names = PHASE_NAMES.get().and_then(|names| names.get(id as usize)).copied();
     let _zone = larp_tracy::Zone::named(names.map_or("title records a phase", |n| n.1));
     let before = larp_hle::cardzones::title_records(names.map(|n| n.0));
+    let counted = larp_gpu::phases::on().then(|| larp_gpu::phases::enter(id));
     let result = original(phase);
+    if let Some(entered) = counted {
+        larp_gpu::phases::leave(entered);
+    }
     larp_hle::cardzones::title_records(before);
     result
 }
@@ -898,7 +902,8 @@ extern "system" fn phase_invoke(phase: usize) -> u64 {
 /// so the zones of the card's time are grouped by the phase whose work
 /// they are. Call before the title runs.
 pub fn render_phases(blake3_hex: &str, base: usize) {
-    if !larp_tracy::ON {
+    // (and for the counts by phase, `LARP_PHASE_COUNTS`: larp_gpu `phases`)
+    if !larp_tracy::ON && !larp_gpu::phases::on() {
         return;
     }
     const WITHOUT: &str = "the zones of the card's time are not grouped by the title's phases";
@@ -919,6 +924,9 @@ pub fn render_phases(blake3_hex: &str, base: usize) {
             })
             .collect(),
     );
+    if let Some(names) = PHASE_NAMES.get() {
+        larp_gpu::phases::names(names.iter().map(|n| n.0).collect());
+    }
     let f = phases.invoke;
     // SAFETY: the table is for this exact image (its hash), mapped at
     // `base`, and no title code runs yet.
