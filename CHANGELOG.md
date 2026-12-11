@@ -6,6 +6,27 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Added
+- **The mesh records' batch flush asks for a command signature once per run of equal keys** (11/12/2026):
+  `flush_mesh` asked `batch_signature` (a mutex and a linear search) for the signature of every item's
+  compute and draw ExecuteIndirect, some 7,000 to 8,000 calls a frame in the street, though most items
+  have the key (root signature, root parameter, draw or not) of the item before. Each loop now keeps the
+  last key and signature for the length of one flush and answers an equal key from it. In two 4-minute
+  runs on an RX 5700 XT, with the old and the new path alternating by frame-rate window (windows of
+  3,000 draws a frame and more, 13 and 17 adjacent old/new pairs), the step row of `LARP_MESH_STEPS`
+  fell in every pair: 4.1 to 5.3 ms a frame with the old path, 0.9 to 1.0 ms with the new (paired
+  difference -2.8 ms, sd 1.4, and -4.1 ms, sd 2.4). The frame time is inside the noise (adjacent
+  windows differ by 15 to 20 ms, sd), so no gain in frame rate is claimed. `LARP_RECORD_SHORTCUTS=old`
+  gives the old path back; `LARP_RECORD_SHORTCUTS_ALTERNATE=<n>` alternates them for measuring.
+- **The title's own crash reports in the logs' zip** (10/12/2026): `larp zip-logs` adds the newest
+  three `data\<title>\temp\*.crash.log`, which the title's Breakpad writes at each crash (some 2.5 KB:
+  the script program running, the mission and its stage, the animated scene, the player's position).
+  A crash inside the title's script interpreter (`+0x3de5030`, `+0x3de5cea`, LumeGX-RDNA1 #7, #8)
+  names nothing else. The minidump beside them is left out.
+- **HelixSR's Preset K as the DLSS network in the LumeGX launcher** (10/12/2026): once HelixSR's
+  setup has built its optional Preset K (NVIDIA's DLSS 4 transformer network, `--preset-k`) into
+  `bin\helixsr\k`, the Quality page shows a DLSS network choice: Model E (HelixSR's DLSS network, the
+  default) or Preset K, whose DLL is then NGX's core (`LARP_NGX_CORE`). `launcher.ini` keeps it as
+  `dlss_model`. Without the folder nothing changes, and a `k` choice falls back to Model E.
 - **The title's `clzero` loops run natively on an Intel host** (10/12/2026): `clzero` is the console
   processor's, and on a host without it every zeroing loop of the title's was one illegal-instruction
   exception done by the vectored handler, with a `VirtualQuery` wherever the thread remembered no
@@ -20,7 +41,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   quality ran at FSR balanced's frame rate with a cleaner picture (LumeGX-RDNA1 issue 2); without it,
   FSR balanced as before, and the suggestion says where HelixSR is got. A frame-rate cap of 30 in
   place of 40, which these cards did not reach. Streamed textures full on cards of 8 GB (1 level
-  down under that), now that the layer takes a level off by itself on a card that stays full.
+  down under that), now that the layer takes a level off by itself on a card that stays full (1.0.3;
+  taken back, see Fixed).
 - **Mesh draw batch in the LumeGX launcher** (10/12/2026): the Advanced page's Draws group picks 32
   (the layer's own), 64 or 128 for `LARP_MESH_RECORDS_BATCH`; `launcher.ini` keeps it as `mesh_batch`,
   and a `LARP_MESH_RECORDS_BATCH` in More variables still wins. For measuring on other processors: on
@@ -214,6 +236,41 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   those of mesh programs run as records.
 
 ### Fixed
+- **A GPU crash in a mesh program run as records leaves its pipelines out at the next start**
+  (11/12/2026, a player's RX 5700 on LumeGX 1.0.3): entering a trailer in the first mission (the
+  pilot's rescue) removed the device three times, each at `95a773fcf109943d`
+  (`MS_VS_TransformD_PositionOnly` with `PS_Prepass_StencilCulling`, an interior's stencil prepass) in
+  the batch's clamp or compute pass, reading at an address terabytes past any memory. The removal
+  learning took the pixel program of the stopped command's note for `no-live-quads-learned.txt`, a
+  program the records' compute pass does not run: the next run translated it in the safer form and
+  lost the device at the same command. A stop in a pipeline run as records now writes its mesh program
+  to `records-leave-out-learned.txt` (in `cache\shaders`), and the next start on a card without mesh
+  shaders leaves its pipelines out (`LARP_RECORDS_LEARNED=0` keeps them). With device-removed data on,
+  each clamp, compute pass and draw of a batch of mesh records has a note of its own execution's
+  pipeline: before, every command of a batch stood under the last gathered execution's note, so a
+  batch of several pipelines named the wrong one. Why that prepass reads so far out there is not
+  known yet.
+- **The launcher suggests streamed textures a level down on cards of 8 GB again** (10/12/2026,
+  LumeGX-RDNA1 #6): 1.0.3 suggested full there, leaving the level to the layer's own step
+  (`LARP_TEXTURE_AUTO`), which comes only once the card has stayed full. In #6's log an RX 5700 XT at
+  full and 1440p stayed over its budget for 40 s through both of the layer's steps (one level, then
+  two), and its device was removed 11 s after the second. Under 9 GB the suggestion is 1 level down,
+  as before 1.0.3; a launcher folder opened before keeps its choice until the suggestion is asked for.
+- **A GPU hang no longer ends the run as "WaterTarget"** (10/12/2026, LumeGX-RDNA1 #4, #5, #6): a
+  removed host device refuses every texture made after it, and when the first such texture was one the
+  title's CPU reads (the water's targets, at the first cutscene) the run stopped with `copies back: no
+  readback buffer ... (WaterTarget): no host copy of the texture`, with no removal reason, no
+  device-removed data and no DRED for the next run (#6's log: a 1504x832 texture refused with
+  `0x887A0005` at the hang). Before stopping, the copies back now ask whether the device was removed
+  and, if so, end as a host GPU failure (`copyback::buffers::before_stopping`); otherwise the crash
+  line names the last texture the device refused, its size, format and D3D12 error.
+- **A room no longer turns blue and dark when the camera holds no light, on a card without ray tracing**
+  (10/12/2026): with no lit surface in view the ambient fill (a share of the light in view) was nothing
+  and the title's exposure opened as far as it goes, 6 EV inside the first house, over the haze alone.
+  The exposure's upper bound is now held to 3 EV there (`LARP_EXPOSURE_CEILING`), and the fill has a
+  floor given as what it shows with the exposure that far open (`LARP_AMBIENT_FLOOR`, 0.1;
+  `LARP_AMBIENT_FLOOR_SWEEP=1` to pick one by eye), which fades as the exposure closes. Not yet
+  checked in the game.
 - **No more white specks on floors indoors** (09/12/2026, RX 5700 XT): on a host without ray tracing
   the screen-space reflections of opaque surfaces are left out (`LARP_SSR=1` keeps them). The
   reflections' filtered colour is cleared there, and their resolve added the raw screen-space hits

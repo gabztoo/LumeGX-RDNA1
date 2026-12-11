@@ -976,6 +976,8 @@ static INGAME_TICK: AtomicUsize = AtomicUsize::new(0);
 extern "system" fn ingame_ticking(state: usize) -> usize {
     // SAFETY: the function as it was; its caller passes the state alone.
     let original: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(INGAME_TICK.load(Ordering::Acquire)) };
+    larp_gpu::threadpol::tag(larp_gpu::threadpol::Role::Update);
+    let _tick = larp_gpu::timeline::span(larp_gpu::timeline::TICK);
     #[cfg(windows)]
     larp_hle::antilag::tick_start();
     larp_hle::reflex::tick_begin();
@@ -995,6 +997,7 @@ static POST_FRAME_TOKEN: AtomicUsize = AtomicUsize::new(0);
 extern "system" fn frame_token_posting(token: u64) -> u64 {
     // SAFETY: the function as it was.
     let original: extern "system" fn(u64) -> u64 = unsafe { std::mem::transmute(POST_FRAME_TOKEN.load(Ordering::Acquire)) };
+    larp_gpu::threadpol::tag(larp_gpu::threadpol::Role::Render);
     larp_hle::reflex::frame_posted(token);
     larp_hle::dlss::render_frame_begins();
     original(token)

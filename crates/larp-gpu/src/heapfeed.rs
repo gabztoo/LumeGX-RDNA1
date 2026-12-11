@@ -499,6 +499,33 @@ pub(crate) fn card_buffer() -> Option<(ID3D12Resource, u64, u64)> {
     Some((heap.shadow.buffer.clone(), heap.start as u64, (heap.end - heap.start) as u64))
 }
 
+/// The announcements from this size up are remembered for [`note_repeat`].
+const REPEAT_FROM: usize = 64 * 1024;
+/// How many of a frame's large announcements [`note_repeat`] remembers.
+const REPEAT_RANGES: usize = 16;
+/// `LARP_COPY_SIZES`: the last large announcements since the frame's flip (a ring),
+/// and the next slot to write.
+static RECENT: std::sync::Mutex<([(usize, usize); REPEAT_RANGES], usize)> = std::sync::Mutex::new(([(0, 0); REPEAT_RANGES], 0));
+/// `LARP_COPY_SIZES`: bytes announced again, by [`Event`]: the part of a large
+/// announcement that lies in one of [`RECENT`]'s earlier ranges (each earlier
+/// range counted by itself, so a range that overlaps several may count a byte twice,
+/// never more than the announcement's length), and the announcements that overlapped.
+static REPEATED: [AtomicU64; 2 * EVENTS] = [const { AtomicU64::new(0) }; 2 * EVENTS];
+
+/// `LARP_COPY_SIZES`: a large announcement of `[address, end)`, counted against
+/// the earlier large ones since the frame's flip, then remembered.
+fn note_repeat(address: usize, end: usize, event: Event) {
+    let mut recent = RECENT.lock().unwrap_or_else(|e| e.into_inner());
+    let overlap: usize = recent.0.iter().map(|&(a, b)| end.min(b).saturating_sub(address.max(a))).sum::<usize>().min(end - address);
+    if overlap > 0 {
+        REPEATED[2 * event as usize].fetch_add(1, Ordering::Relaxed);
+        REPEATED[2 * event as usize + 1].fetch_add(overlap as u64, Ordering::Relaxed);
+    }
+    let at = recent.1;
+    recent.0[at % REPEAT_RANGES] = (address, end);
+    recent.1 = at + 1;
+}
+
 /// `[from, to)` without the ranges in `skip` (sorted and apart), in order.
 fn outside(from: usize, to: usize, skip: &[(usize, usize)]) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
@@ -538,6 +565,9 @@ pub fn written(address: usize, len: usize, event: Event) {
     let (start, stop) = (RANGE[0].load(Ordering::Acquire) as usize, RANGE[1].load(Ordering::Acquire) as usize);
     if stop != 0 && (address >= stop || end <= start) {
         return;
+    }
+    if len >= REPEAT_FROM && crate::safecopy::sizes::on() {
+        note_repeat(address, end, event);
     }
     // Where the bytes not yet queued begin, and upload memory made for the
     // range there.
@@ -622,6 +652,10 @@ pub(crate) fn layer_wrote(at: usize, len: usize) {
 /// title's frame heaps 4 and 5) is now `ranges`: what an announcement holds
 /// there is refused ([`written`]). The hooks tell it at each frame flip.
 pub fn cards_own(ranges: &[(usize, usize)]) {
+    if crate::safecopy::sizes::on() {
+        // A new frame (the flip tells the ranges once a frame): `note_repeat`'s ranges are the frame's.
+        *RECENT.lock().unwrap_or_else(|e| e.into_inner()) = ([(0, 0); REPEAT_RANGES], 0);
+    }
     let mut own: Vec<(usize, usize)> = ranges.iter().copied().filter(|&(a, b)| a < b).collect();
     own.sort_unstable();
     let mut joined: Vec<(usize, usize)> = Vec::with_capacity(own.len());
@@ -1541,7 +1575,7 @@ pub(crate) fn line(frames: f64) {
         Event::Layer,
     ]
     .map(e);
-    tracing::debug!(
+    let text = format!(
         "the fed graphics heap per frame: copies queued (MB) at cache write-backs {:.1} ({:.2}), the frame heaps' flip \
          {:.1} ({:.2}), transient releases {:.1} ({:.2}), transient kicks {:.1} ({:.2}), retired transient pages still held at an \
          enqueue {:.1} ({:.2}), the material constants {:.1} \
@@ -1574,6 +1608,18 @@ pub(crate) fn line(frames: f64) {
         n(c[HELD_US]),
         n(c[FAULTED]),
     );
+    if crate::safecopy::sizes::on() {
+        tracing::info!("{text}");
+        let names = ["write-backs", "flips", "transient releases", "transient kicks", "retired transient", "materials", "record pool", "instance lists", "layer"];
+        let repeats: Vec<String> = names
+            .iter()
+            .enumerate()
+            .map(|(i, name)| format!("{name} {:.1} ({:.2} MB)", n(REPEATED[2 * i].swap(0, Ordering::Relaxed)), mb(REPEATED[2 * i + 1].swap(0, Ordering::Relaxed))))
+            .collect();
+        tracing::info!("announced again in the same frame (large announcements, last {REPEAT_RANGES} kept): {}", repeats.join(", "));
+    } else {
+        tracing::debug!("{text}");
+    }
     lie_line(frames);
 }
 

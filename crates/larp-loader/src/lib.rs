@@ -23,6 +23,7 @@
 
 pub mod clzero;
 mod console_insn;
+mod insn_counts;
 mod crash;
 mod detour;
 mod hooks;

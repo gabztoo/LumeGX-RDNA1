@@ -30,6 +30,7 @@ Use this guide to diagnose any startup error, exit code, or mid-game crash in se
   - Delete `Larp\cache` after updating drivers or `larp.exe`.
   - In `options.ini`, set `stream_budget = 2500` (for 8–12 GB cards) to prevent VRAM eviction hangs during world entry.
   - **Removed a few seconds after entering the world, every run (`0x887A0006`):** from v1.1.8-amd the AMD build translates the pixel shaders that triggered this in another form by default (`LARP_NO_LIVE_QUADS`, #353). The log says so at start: `shader translation: killed pixels leave at the kill, not with their quad`. If that line is missing on an AMD card, the wrong build is running (the Stable `larp.exe` does not do this). The first start after updating translates the shaders and recompiles most pipelines once.
+- **On cards without mesh shaders (RX 5000 / RDNA 1), removed at the same place every time:** the run after a GPU failure records where the card stopped (device-removed data). If it stopped in a mesh program the layer runs as compute passes ("records"), that program is written to `cache\shaders\records-leave-out-learned.txt`, and from the next start its pipelines are left out: what they draw is missing there, but the place can be passed. The start log names them (`pipelines left out ... removed the device in an earlier run on this PC`). So a crash at the same spot twice (the second one with device-removed data) is usually followed by a start that goes through. `LARP_RECORDS_LEARNED=0` (launcher **Extra** field) draws them again; deleting a line of that file forgets the program. Example: entering a trailer in the first mission on an RX 5700 (`95a773fcf109943d`, an interior's stencil prepass).
 
 ### B. `exit -1073741819` (`0xC0000005`) on AMD RX 9060 XT / RX 9070 / RX 9070 XT
 - **Cause:** AMD's `amdxc64.dll` shader compiler had two null-pointer crashes on RDNA 3/4 drivers:
@@ -43,6 +44,7 @@ Use this guide to diagnose any startup error, exit code, or mid-game crash in se
 
 ### C. `exit -1073740791` (`WaterTarget: no host copy of the texture; stopping`)
 - **Cause:** `larp` could not allocate the host D3D12 texture/readback copy for `WaterTarget` at startup.
+- **At the first cutscene, it was often a GPU hang:** a removed device refuses every texture made after it, and the water's was the first. Newer builds report that case as `host GPU failure` (with the device-removed data, and DRED on for the next run), and otherwise name the refused texture and its D3D12 error on the crash line. If the card's memory was over its budget before the crash (`card memory: full` in `play.log`), lower `texture_detail` and the output resolution.
 - **Fix 1 (90% of cases — Laptops & Desktop CPUs with iGPUs like Ryzen 7000/9000 or Intel non-F):**
   - Windows routed `larp.exe` to your integrated Radeon/Intel graphics instead of your dedicated GPU!
   - Go to **Windows Settings > System > Display > Graphics**, click **Add desktop app**, browse to `Larp\bin\larp.exe`, and set it to **High Performance**.

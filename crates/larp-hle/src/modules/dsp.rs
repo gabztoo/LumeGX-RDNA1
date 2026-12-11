@@ -434,6 +434,8 @@ pub extern "system" fn XDspSubmitCommand(
     if stream.is_null() || command.is_null() {
         return E_INVALIDARG;
     }
+    larp_gpu::threadpol::tag(larp_gpu::threadpol::Role::TitleAudio);
+    let started = std::time::Instant::now();
     // SAFETY: a stream from `XDspActivate`, the title's command.
     let (stream, command) = unsafe { (&mut *stream, &*command) };
     if !command.output.is_null() {
@@ -471,7 +473,32 @@ pub extern "system" fn XDspSubmitCommand(
         // SAFETY: optional out parameter.
         unsafe { ticket.write(next) };
     }
+    let micros = started.elapsed().as_micros() as u64;
+    DSP_CALLS.fetch_add(1, Ordering::Relaxed);
+    DSP_MICROS.fetch_add(micros, Ordering::Relaxed);
+    DSP_MAX.fetch_max(micros, Ordering::Relaxed);
+    if micros > 5_000 {
+        DSP_LONG.fetch_add(1, Ordering::Relaxed);
+    }
     S_OK
+}
+
+/// Commands run, the microseconds they took, the longest, and those over 5 ms,
+/// since the last [`take_counts`] (the title treats a command that completes late as an overrun).
+static DSP_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DSP_MICROS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DSP_MAX: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DSP_LONG: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The DSP's counts since the last call: commands, milliseconds in them, the
+/// longest in milliseconds, those over 5 ms.
+pub(crate) fn take_counts() -> (u64, f64, f64, u64) {
+    (
+        DSP_CALLS.swap(0, Ordering::Relaxed),
+        DSP_MICROS.swap(0, Ordering::Relaxed) as f64 / 1e3,
+        DSP_MAX.swap(0, Ordering::Relaxed) as f64 / 1e3,
+        DSP_LONG.swap(0, Ordering::Relaxed),
+    )
 }
 
 pub(crate) fn module() -> HleModule {

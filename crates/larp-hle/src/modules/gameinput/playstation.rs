@@ -1269,6 +1269,7 @@ mod host {
     pub(in super::super) fn pads_into(out: &mut Vec<(u64, PadState)>) {
         static STARTED: LazyLock<()> = LazyLock::new(|| {
             std::thread::spawn(|| {
+                larp_gpu::threadpol::name("gameinput: playstation scan");
                 while !RELEASING.load(Ordering::Acquire) {
                     scan();
                     std::thread::sleep(SCAN);

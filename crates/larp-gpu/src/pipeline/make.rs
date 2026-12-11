@@ -1911,6 +1911,35 @@ fn decal_cut_left_out(shaders: &[Arc<Shader>]) -> bool {
     shaders.iter().any(|s| s.hash.eq_ignore_ascii_case(DECAL_CUT)) && super::mesh_records_on()
 }
 
+/// Whether the mesh programs an earlier run on this PC lost the device at, run as records, are
+/// left out (`LARP_RECORDS_LEARNED`: unset or anything but `0`/`off`).
+fn records_learned_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_records_learned(std::env::var("LARP_RECORDS_LEARNED").ok().as_deref()))
+}
+
+fn parse_records_learned(value: Option<&str>) -> bool {
+    !value.map(str::trim).is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("off"))
+}
+
+/// A pipeline whose mesh program an earlier run on this PC lost the device at, run as records
+/// (`crate::records_learned`, from the device-removed data of that run:
+/// `host::in_flight`). On a host without mesh shaders it is left out, its compute pass and its
+/// draw both: a player's RX 5700 lost the device three times at an interior's stencil prepass
+/// (`95a773fcf109943d`, `MS_VS_TransformD_PositionOnly`, 11/12/2026), reading at an address
+/// terabytes past any memory, each time in the batch's clamp or compute pass. What the pipeline
+/// draws is missing there from then on; `LARP_RECORDS_LEARNED=0` draws it again, and deleting
+/// the line in the cache's `shaders\records-leave-out-learned.txt` forgets it.
+fn learned_records_left_out(shaders: &[Arc<Shader>]) -> bool {
+    let learned = crate::records_learned::learned();
+    !learned.is_empty()
+        && records_learned_on()
+        && super::mesh_records_on()
+        && shaders.iter().any(|s| {
+            s.stage == "mesh" && u64::from_str_radix(&s.hash, 16).is_ok_and(|h| learned.binary_search(&h).is_ok())
+        })
+}
+
 /// The part of a mesh program's title name that marks it skinned: peds and vehicles
 /// (`MS_VS_PedTransformPreSkinD`, `MSR_VS_TransformSkinD`, `MSNC_VS_TransformSkin`), 3,867 of the
 /// title's 8,811 mesh programs.
@@ -2097,6 +2126,14 @@ fn say_left_out() {
                 out.push(format!("{h} ({})", amd_leave_out_why(h)));
             }
         }
+        if super::mesh_records_on() && records_learned_on() {
+            for h in crate::records_learned::learned() {
+                out.push(format!(
+                    "{h:016x} (mesh program run as records that removed the device in an earlier run on this PC: \
+                     records-leave-out-learned.txt; LARP_RECORDS_LEARNED=0 keeps it)"
+                ));
+            }
+        }
         if super::mesh_records_on() && skinned_mode() == Skinned::LeftOut {
             out.push(format!(
                 "mesh programs named *{SKINNED}* (peds, vehicles: LARP_SKINNED_RECORDS=0 leaves them out on a host \
@@ -2157,6 +2194,12 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
     if decal_cut_left_out(shaders) {
         return Some("decal cut on a host without mesh shaders: its page fault (LARP_DECAL_CUT=1 keeps it)");
     }
+    if learned_records_left_out(shaders) {
+        return Some(
+            "its mesh program run as records removed the device in an earlier run on this PC \
+             (records-leave-out-learned.txt; LARP_RECORDS_LEARNED=0 keeps it)",
+        );
+    }
     if rt_resolve_left_out(shaders) {
         return Some(
             "a ray-traced reflection's hit shading on a host without ray tracing: there are no hits, it shaded the \
@@ -2198,6 +2241,15 @@ mod tests {
         assert_eq!(parse_skinned(Some(OsStr::new("nops"))), Skinned::NoPixel);
         assert_eq!(parse_skinned(Some(OsStr::new("ps"))), Skinned::OwnPixel);
         assert_eq!(parse_skinned(Some(OsStr::new("0"))), Skinned::LeftOut);
+    }
+
+    #[test]
+    fn records_learned_is_on_unless_turned_off() {
+        assert!(parse_records_learned(None));
+        assert!(parse_records_learned(Some("1")));
+        assert!(parse_records_learned(Some("")));
+        assert!(!parse_records_learned(Some("0")));
+        assert!(!parse_records_learned(Some(" OFF ")));
     }
 
     #[test]

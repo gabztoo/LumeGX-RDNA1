@@ -19,6 +19,7 @@
 use std::alloc::Layout;
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard};
 use std::time::Instant;
 
@@ -895,6 +896,17 @@ impl Xma {
     /// lock between blocks. Reuse the worker's list between passes.
     fn pump(&self, busy: &mut Vec<u32>) {
         let start = Instant::now();
+        // Starvation counts (`health`): how long since the last pass began.
+        {
+            static BASE: OnceLock<Instant> = OnceLock::new();
+            static LAST: AtomicU64 = AtomicU64::new(0);
+            let now = start.duration_since(*BASE.get_or_init(|| start)).as_micros() as u64 + 1;
+            let last = LAST.swap(now, Ordering::Relaxed);
+            XMA_COUNTS[0].fetch_add(1, Ordering::Relaxed);
+            if last != 0 && now - last > 10_000 {
+                XMA_COUNTS[2].fetch_add(1, Ordering::Relaxed);
+            }
+        }
         busy.clear();
         busy.extend(0..self.slots.len() as u32);
         let mut active = 0;
@@ -916,6 +928,7 @@ impl Xma {
         }
         let took = start.elapsed();
         if took.as_millis() >= 4 {
+            XMA_COUNTS[1].fetch_add(1, Ordering::Relaxed);
             tracing::debug!(active, ms = took.as_millis(), "slow XMA decoding pass");
         }
     }
@@ -942,6 +955,10 @@ fn step(context: Context, voice: &mut Voice, ring: &Mutex<Taken>) -> bool {
     // Keep our out-of-range ring-offset fix. Only the decoder moves this
     // write position; samples are ready before the ring lock is taken.
     let write = decoding.field(0, 27, 5) % size;
+    // The title has taken every block there was, though the voice goes on: the decoder fell behind.
+    if write == decoding.field(9, 0, 5) % size && voice.trace.produced > 0 && !voice.ended {
+        XMA_COUNTS[3].fetch_add(1, Ordering::Relaxed);
+    }
     let address = decoding.get(7) as usize + write as usize * BLOCK_BYTES;
     let Some(out) = heap_bytes(address as u32, BLOCK_BYTES) else {
         return false;
@@ -1177,6 +1194,8 @@ fn wake_decoder() {
                         // SAFETY: this thread's own priority.
                         unsafe { SetThreadPriority(GetCurrentThread(), priority) };
                     }
+                    // (After its own priority: that is the base the policy goes back to.)
+                    larp_gpu::threadpol::tag(larp_gpu::threadpol::Role::Audio);
                     let mut busy = Vec::new();
                     loop {
                         #[cfg(feature = "diagnostics")]
@@ -1189,6 +1208,22 @@ fn wake_decoder() {
                 .map_or_else(|_| std::thread::current(), |h| h.thread().clone())
         })
         .unpark();
+}
+
+/// The XMA decoder's starvation counts since the last [`health`]: passes, passes of 4 ms or more,
+/// passes begun more than 10 ms after the one before, and blocks the title had taken all of
+/// before the decoder made the next.
+static XMA_COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// The audio path's starvation counts of the frame-rate window just ended, for the line
+/// `larp_gpu::threadpol` says with it (`LARP_FRAME_THREADS`): the title's DSP commands
+/// (their time, the longest, those over 5 ms) and the XMA decoder's passes.
+pub fn health() -> String {
+    let (calls, ms, max, long) = super::dsp::take_counts();
+    let [passes, slow, late, dry] = std::array::from_fn(|i| XMA_COUNTS[i].swap(0, Ordering::Relaxed));
+    format!(
+        "dsp commands {calls} in {ms:.0} ms (longest {max:.1} ms, {long} over 5 ms); xma passes {passes}, slow(>=4 ms) {slow}, late(>10 ms gap) {late}, dry blocks {dry}"
+    )
 }
 
 /// Runs an XMA command; false for one this does not know.

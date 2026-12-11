@@ -1485,6 +1485,7 @@ fn take_kept(i: u32, generation: u32) -> Got {
         return Got::Staged(Taken { shows: Shows::Kept(kept), found: Found::Table, made: false });
     }
     // Made here, under the entry's lock (once, whoever asks meanwhile).
+    crate::entrysteps::ev(crate::entrysteps::EV_LOCK_KEPT);
     let mut held = e.kept.lock().unwrap_or_else(|e| e.into_inner());
     let key = e.key.load(Acquire);
     if let Some(kept) = held.as_ref().filter(|k| kept_answers(k, key, generation, None)) {
@@ -1508,6 +1509,7 @@ fn take_kept(i: u32, generation: u32) -> Got {
     }
     let new = u64::from(generation | flags) << 32 | u64::from(kept.staged.index);
     let old = {
+        crate::entrysteps::ev(crate::entrysteps::EV_LOCK_RANGED);
         let mut ranged = RANGED.lock().unwrap_or_else(|e| e.into_inner());
         let ranged = ranged.get_or_insert_with(Ranged::default);
         // A change told while it was made (after the stamp) that meets it:
@@ -1558,6 +1560,7 @@ fn take_entry(r: &Record, make: bool) -> Got {
         return Got::Staged(Taken { shows: Shows::Kept(kept), found: Found::Table, made: false });
     }
     // Made here, under the entry's lock (once, whoever asks meanwhile).
+    crate::entrysteps::ev(crate::entrysteps::EV_LOCK_KEPT);
     let mut held = e.kept.lock().unwrap_or_else(|e| e.into_inner());
     let key = e.key.load(Acquire);
     if let Some(kept) = held.as_ref().filter(|k| kept_answers(k, key, generation, Some(words))) {
@@ -1588,6 +1591,7 @@ fn take_entry(r: &Record, make: bool) -> Got {
     }
     let new = u64::from(generation | flags) << 32 | u64::from(kept.staged.index);
     let old = {
+        crate::entrysteps::ev(crate::entrysteps::EV_LOCK_RANGED);
         let mut ranged = RANGED_ENTRIES.lock().unwrap_or_else(|e| e.into_inner());
         let ranged = ranged.get_or_insert_with(Ranged::default);
         // A change told while it was made (after the stamp) that meets it:
@@ -1637,6 +1641,7 @@ fn take_placed(i: u32, generation: u32, make: bool) -> Got {
             return None;
         }
         let heap = heap()?;
+        crate::entrysteps::ev(crate::entrysteps::EV_HASH_FALLBACK);
         if let Some(f) = m.fallback.get(&key)
             && heap.owner[f.slot as usize].load(Acquire) == m.set.serial
         {
@@ -1669,6 +1674,8 @@ fn take_placed(i: u32, generation: u32, make: bool) -> Got {
     // (A placed texture, or a view that runs past the heap: kept across
     // frames, by address.)
     let now = now();
+    crate::entrysteps::ev(crate::entrysteps::EV_LOCK_SHARD);
+    crate::entrysteps::ev(crate::entrysteps::EV_HASH_SHARD);
     let mut shared = shard(key).lock().unwrap_or_else(|e| e.into_inner());
     let shared = shared.get_or_insert_with(Map::default);
     if let Some(found) = shared.get(&key) {
@@ -1696,7 +1703,8 @@ fn take_placed(i: u32, generation: u32, make: bool) -> Got {
     match make_kept(view, key) {
         Ok(kept) => {
             if let Some((start, end)) = kept.range {
-                let mut ranged = RANGED_PLACED.lock().unwrap_or_else(|e| e.into_inner());
+                crate::entrysteps::ev(crate::entrysteps::EV_LOCK_RANGED);
+        let mut ranged = RANGED_PLACED.lock().unwrap_or_else(|e| e.into_inner());
                 // A change told while it was made (after the stamp) that
                 // meets it: this bind uses it, no other finds it, and it
                 // ends now, counted as moved ([`MOVED`]: the list that takes
@@ -1730,6 +1738,7 @@ fn take_placed(i: u32, generation: u32, make: bool) -> Got {
 /// Makes `view`'s host view in a staging slot, as a kept view of record
 /// words `key`; what the list's entry is instead if it cannot.
 fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
+    crate::entrysteps::ev(crate::entrysteps::EV_MADE_KEPT);
     let Some(heap) = heap() else {
         count(N::Direct);
         return Err(Got::Direct(view));
@@ -1946,6 +1955,7 @@ thread_local! {
 /// `f` with the calling thread's own locked (by that thread, and by the
 /// submitting thread's sweep, which only tries).
 fn with_mine<R>(f: impl FnOnce(&mut Mine) -> R) -> R {
+    crate::entrysteps::ev(crate::entrysteps::EV_LOCK_MINE);
     MINE.with(|m| f(&mut m.lock().unwrap_or_else(|e| e.into_inner())))
 }
 

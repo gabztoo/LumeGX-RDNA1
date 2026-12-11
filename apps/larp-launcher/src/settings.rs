@@ -19,6 +19,7 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("exposure", "0"),
     ("upscaler", "fsr balanced"),
     ("fsr_version", "newest"),
+    ("dlss_model", "e"),
     ("sharpening", "1"),
     ("frame_generation", "off"),
     ("texture_detail", "full"),

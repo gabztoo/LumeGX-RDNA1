@@ -370,6 +370,7 @@ unsafe extern "C" fn on_dump(dump: *const c_void, size: u32, _user: *mut c_void)
         Err(why) => tracing::error!("Aftermath: the dump was not decoded: {why}"),
     }
     std::thread::spawn(|| {
+        crate::threadpol::name("larp-aftermath-end");
         std::thread::sleep(Duration::from_secs(END_S));
         crate::host::fail(format_args!(
             "the card driver wrote a fault's dump (Aftermath) {END_S} s ago and the run did not end"

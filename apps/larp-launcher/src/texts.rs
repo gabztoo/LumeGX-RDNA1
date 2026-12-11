@@ -7,7 +7,7 @@ pub enum Lang {
     Pt,
 }
 
-static EN: [(&str, &str); 247] = [
+static EN: [(&str, &str); 250] = [
     ("agility_missing", "missing (required)"),
     ("all_pipes", "Make every known pipeline at the start"),
     ("all_pipes_note", "Fewer hitches; a slower start and more memory"),
@@ -35,6 +35,8 @@ static EN: [(&str, &str); 247] = [
     ("console", "Console"),
     ("console_note", "Series S: less memory, lower settings"),
     ("dlss_missing", "not there: Get it, or the FSR choices"),
+    ("dlss_model", "DLSS network"),
+    ("dlss_model_note", "HelixSR. Preset K: sharper, a little slower, can sparkle on foliage"),
     ("exposure", "Exposure (EV)"),
     ("exposure_note", "Brighter or darker picture; double-click: back to 0"),
     ("extra", "LARP_NAME=value; separated by ;  (docs\\environment-variables.md)"),
@@ -198,7 +200,7 @@ static EN: [(&str, &str); 247] = [
     ("tab_quality", "Quality"),
     ("tab_tools", "Tools"),
     ("texture", "Texture detail"),
-    ("texture_note", "Lower: for cards under 8 GB. On a full card the game takes a level off by itself"),
+    ("texture_note", "Lower: one level down on cards of 8 GB or less. On a card that stays full the game takes a level off by itself"),
     ("triggers", "DualSense adaptive triggers"),
     ("triggers_note", "Only with a DualSense (PlayStation 5) pad"),
     ("upd_banner", "v{0} is out: Tools > Updates"),
@@ -236,6 +238,7 @@ static EN: [(&str, &str); 247] = [
     ("v_lang_auto", "Automatic (Windows' language)"),
     ("v_max", "strongest"),
     ("v_mnk", "Mouse and keyboard"),
+    ("v_model_e", "Model E (default)"),
     ("v_newest", "Newest"),
     ("v_off", "Off"),
     ("v_off_f", "Off"),
@@ -257,7 +260,7 @@ static EN: [(&str, &str); 247] = [
     ("xess_missing", "not there: Get it (73 MB) for the Intel XeSS frame generation choices"),
 ];
 
-static PT: [(&str, &str); 247] = [
+static PT: [(&str, &str); 250] = [
     ("agility_missing", "faltando (obrigatório)"),
     ("all_pipes", "Criar todos os pipelines conhecidos na abertura"),
     ("all_pipes_note", "Menos engasgos; abre mais devagar e usa mais memória"),
@@ -285,6 +288,8 @@ static PT: [(&str, &str); 247] = [
     ("console", "Console"),
     ("console_note", "Series S: menos memória, ajustes menores"),
     ("dlss_missing", "ausente: Baixar, ou as opções de FSR"),
+    ("dlss_model", "Rede do DLSS"),
+    ("dlss_model_note", "HelixSR. Preset K: mais nítido, um pouco mais lento, pode cintilar na folhagem"),
     ("exposure", "Exposição (EV)"),
     ("exposure_note", "Imagem mais clara ou mais escura; clique duplo: volta a 0"),
     ("extra", "LARP_NOME=valor; separados por ;  (docs\\environment-variables.md)"),
@@ -448,7 +453,7 @@ static PT: [(&str, &str); 247] = [
     ("tab_quality", "Qualidade"),
     ("tab_tools", "Ferramentas"),
     ("texture", "Detalhe de textura"),
-    ("texture_note", "Menor: para placas com menos de 8 GB. Com a placa cheia, o jogo tira um nível sozinho"),
+    ("texture_note", "Menor: um nível abaixo em placas de 8 GB ou menos. Se a placa fica cheia, o jogo tira um nível sozinho"),
     ("triggers", "Gatilhos adaptativos do DualSense"),
     ("triggers_note", "Só com um controle DualSense (PlayStation 5)"),
     ("upd_banner", "Saiu a v{0}: Ferramentas > Atualizações"),
@@ -486,6 +491,7 @@ static PT: [(&str, &str); 247] = [
     ("v_lang_auto", "Automático (idioma do Windows)"),
     ("v_max", "máxima"),
     ("v_mnk", "Mouse e teclado"),
+    ("v_model_e", "Model E (padrão)"),
     ("v_newest", "Mais nova"),
     ("v_off", "Desligado"),
     ("v_off_f", "Desligada"),

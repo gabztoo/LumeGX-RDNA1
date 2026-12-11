@@ -10,6 +10,7 @@
 //! and appended to the crash log, with the title's last debug output, which
 //! often states the reason. Panics of ours go to the crash log too.
 
+use crate::insn_counts::Kind;
 use std::ptr::null_mut;
 use windows_sys::Win32::Foundation::{
     EXCEPTION_ACCESS_VIOLATION, EXCEPTION_BREAKPOINT, EXCEPTION_ILLEGAL_INSTRUCTION,
@@ -110,6 +111,7 @@ pub fn report_crashes() {
         AddVectoredExceptionHandler(0, Some(handler));
         SetUnhandledExceptionFilter(Some(filter));
     }
+    crate::insn_counts::start();
     #[cfg(feature = "diagnostics")]
     crate::tls_watch::install();
 }
@@ -139,9 +141,15 @@ unsafe fn emulate_amd_only(info: *mut EXCEPTION_POINTERS) -> bool {
         }
         let code = context.Rip as *const u8;
         match code.cast::<[u8; 3]>().read_unaligned() {
-            [0x0f, 0x01, 0xfc] => ((context.Rax & !63) as *mut u8).write_bytes(0, 64),
-            [0x0f, 0x01, 0xfa] => {}
-            [0x0f, 0x01, 0xfb] => std::thread::yield_now(),
+            [0x0f, 0x01, 0xfc] => {
+                crate::insn_counts::note(Kind::AmdClzero, context.Rip);
+                ((context.Rax & !63) as *mut u8).write_bytes(0, 64)
+            }
+            [0x0f, 0x01, 0xfa] => crate::insn_counts::note(Kind::AmdMonitorx, context.Rip),
+            [0x0f, 0x01, 0xfb] => {
+                crate::insn_counts::note(Kind::AmdMwaitx, context.Rip);
+                std::thread::yield_now()
+            }
             _ => {
                 // Only bytes inside the faulting instruction's page are read: the next page may
                 // not be mapped.
@@ -151,6 +159,7 @@ unsafe fn emulate_amd_only(info: *mut EXCEPTION_POINTERS) -> bool {
                 std::ptr::copy_nonoverlapping(code, bytes.as_mut_ptr(), n);
                 if let Some(pass) = clwb_loop(&bytes[..n]) {
                     // A whole write-back loop in one exception (see `clwb_loop`).
+                    crate::insn_counts::note(Kind::AmdClwbLoop, context.Rip);
                     let limit = *gpr(context, pass.limit);
                     let base = gpr(context, pass.base);
                     *base = if *base <= limit {
@@ -167,12 +176,14 @@ unsafe fn emulate_amd_only(info: *mut EXCEPTION_POINTERS) -> bool {
                     && let Some(len) = clwb_len(bytes[..15].try_into().unwrap_or([0; 15]))
                 {
                     // A write-back hint: the PC's memory is coherent, so it has nothing to do.
+                    crate::insn_counts::note(Kind::AmdClwb, context.Rip);
                     context.Rip += len as u64;
                     return true;
                 }
                 let Some(len) = sse4a(code, &mut context.Anonymous.FltSave.XmmRegisters) else {
                     return false;
                 };
+                crate::insn_counts::note(Kind::AmdSse4a, context.Rip);
                 context.Rip += len as u64;
                 return true;
             }

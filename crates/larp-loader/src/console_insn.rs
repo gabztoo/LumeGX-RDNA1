@@ -23,6 +23,7 @@
 //! The decoding, the bit-field arithmetic and the loop's arithmetic touch no
 //! Windows interface; the rest is compiled for Windows only.
 
+use crate::insn_counts::Kind;
 use iced_x86::{Code, Decoder, DecoderError, DecoderOptions, OpKind, Register};
 #[cfg(windows)]
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
@@ -124,6 +125,22 @@ enum Field {
 }
 
 impl Op {
+    /// The kind [`crate::insn_counts`] counts it as (`LARP_INSN_COUNTS`).
+    fn counted(self) -> Kind {
+        match self {
+            Op::Clzero { .. } => Kind::Clzero,
+            Op::ZeroLoop { .. } => Kind::ZeroLoop,
+            Op::Rdpru => Kind::Rdpru,
+            Op::Rdpid { .. } => Kind::Rdpid,
+            Op::Monitorx => Kind::Monitorx,
+            Op::Mwaitx => Kind::Mwaitx,
+            Op::Clwb { .. } => Kind::Clwb,
+            Op::Extrq { .. } => Kind::Extrq,
+            Op::Insertq { .. } => Kind::Insertq,
+            Op::Replaced => Kind::Replaced,
+        }
+    }
+
     /// The name in the log, and the bit that says it was logged once.
     fn kind(self) -> (&'static str, u32) {
         match self {
@@ -514,6 +531,7 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
     if !unsafe { apply(ctx, op, decoded.next) } {
         return 0;
     }
+    crate::insn_counts::note(op.counted(), rip);
     let (name, bit) = op.kind();
     if LOGGED.fetch_or(bit, Relaxed) & bit == 0 {
         tracing::debug!(
@@ -587,6 +605,7 @@ unsafe fn apply(ctx: &mut CONTEXT, op: Op, next: u64) -> bool {
             let len = next.saturating_sub(ctx.Rip) as usize;
             // SAFETY: the instruction's bytes, which the processor fetched.
             let replaced = unsafe { jump_over(ctx.Rip, len) };
+            crate::insn_counts::note(if replaced { Kind::ClwbPatched } else { Kind::ClwbKept }, ctx.Rip);
             // One that stays faults at every execution, and the title
             // writes whole buffers back with a loop of them: the caller
             // does such a loop in one exception, so it is left to the

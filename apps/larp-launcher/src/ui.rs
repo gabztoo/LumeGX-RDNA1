@@ -664,6 +664,7 @@ impl App {
                 v
             }
             "fsr_version" => vec![("newest".into(), t("v_newest")), ("3.1".into(), "FSR 3.1".into())],
+            "dlss_model" => vec![("e".into(), t("v_model_e")), ("k".into(), "Preset K".into())],
             "sharpening" => {
                 let mut v = vec![("default".to_owned(), t("v_sharp_default")), ("off".to_owned(), t("v_off_f"))];
                 for x in ["0.2", "0.4", "0.6", "0.8"] {
@@ -1571,6 +1572,11 @@ impl App {
         // No DLSS on this card yet: where HelixSR's is got.
         let note = if !self.has_nvidia && play::helixsr_dll(self.root.layer.as_ref()).is_none() { "upscaler_note_hx" } else { "upscaler_note" };
         self.picker_card(ui, "upscaler", "upscaler", note, true);
+        // HelixSR's Preset K, once its setup built it: which of HelixSR's networks runs DLSS.
+        if !self.has_nvidia && play::helixsr_k_dll(self.root.layer.as_ref()).is_some() {
+            let uses_dlss = self.s.get("upscaler").starts_with("dlss ");
+            self.picker_card(ui, "dlss_model", "dlss_model", "dlss_model_note", uses_dlss);
+        }
         let uses_fsr = fsr && self.s.get("upscaler") != "game taa";
         self.picker_card(ui, "fsr_version", "fsr_version", "fsr_version_note", uses_fsr);
         self.picker_card(ui, "sharpening", "sharpening", "sharpening_note", uses_fsr);

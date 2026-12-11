@@ -43,6 +43,20 @@
 //! blew such a room out white, none left it dark but for the sun's patch
 //! (play49, RX 5700 XT).
 //!
+//! A share of the light in view alone left a room without light wherever
+//! the camera held no lit surface (the user's house, RX 5700 XT, 1.0.3): the
+//! title's exposure then opened as far as it goes, 6 EV there, over nothing
+//! but the haze, which filled the picture blue. So the exposure's upper
+//! bound is held down on such a host (`crate::exposure`, 3 EV), and the fill
+//! has a floor ([`floor`], `LARP_AMBIENT_FLOOR`) given as what it shows on
+//! the screen with the exposure that far open: the floor over 2 ^ that
+//! bound, in the scene's units. The exposure cannot open over it (which is
+//! what blew the constant fill out), and in a scene lit enough for the
+//! exposure to close the floor fades to nothing: the street has none of it.
+//! (Dividing by the float the title keeps its exposure in, or by a mean of
+//! the scene, were tried the same day: the first blew the street out white,
+//! the second left a corridor dark with a sunlit door in view.)
+//!
 //! `LARP_AMBIENT_FILL=<value>` sets the share (0: off); by default it is on
 //! where the walks are empty, at [`DEFAULT_FILL`] (chosen by eye in the
 //! interview room, against the console's picture). With
@@ -99,6 +113,12 @@ const MISS_SWEEP: [f32; 4] = [0.0, 0.25, 0.5, 1.0];
 /// title's exposure down) the user picked 0.1 (play63)
 /// (`LARP_AMBIENT_FILL_SWEEP` to pick one by eye).
 const DEFAULT_FILL: f32 = 0.1;
+/// The fill's floor as shown on the screen with the title's exposure as far
+/// open as it goes (linear, before the tone curve, times the pixel's colour
+/// squared) where `LARP_AMBIENT_FLOOR` asks for no other.
+const DEFAULT_FLOOR: f32 = 0.1;
+/// The floors a sweep steps through (`LARP_AMBIENT_FLOOR_SWEEP=1`).
+const FLOOR_SWEEP: [f32; 5] = [0.0, 0.05, 0.1, 0.2, 0.4];
 /// The occlusion's power where `LARP_AMBIENT_AO` asks for no other.
 const DEFAULT_AO_POWER: f32 = 2.0;
 /// The fills a sweep steps through, one every [`SWEEP_SECONDS`].
@@ -223,6 +243,36 @@ pub(crate) fn fill() -> f32 {
         return SWEEP[(step as usize) % SWEEP.len()];
     }
     asked().unwrap_or(DEFAULT_FILL)
+}
+
+fn floor_sweeping() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_AMBIENT_FLOOR_SWEEP").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// The fill's floor now, as shown on the screen (`LARP_AMBIENT_FLOOR`, the
+/// sweep, or [`DEFAULT_FLOOR`]; 0: none).
+fn floor() -> f32 {
+    if floor_sweeping() {
+        static START: OnceLock<std::time::Instant> = OnceLock::new();
+        let step = START.get_or_init(std::time::Instant::now).elapsed().as_secs() / SWEEP_SECONDS;
+        return FLOOR_SWEEP[(step as usize) % FLOOR_SWEEP.len()];
+    }
+    static ASKED: OnceLock<f32> = OnceLock::new();
+    *ASKED.get_or_init(|| {
+        std::env::var("LARP_AMBIENT_FLOOR")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|f| f.is_finite() && *f >= 0.0)
+            .unwrap_or(DEFAULT_FLOOR)
+    })
+}
+
+/// The floor in the scene's units: `floor` over 2 ^ `upper`, the upper bound
+/// of the title's exposure (log2), held to 0 .. 6 EV (a bound read wrong
+/// must not make a floor of light).
+fn floor_at_ceiling(floor: f32, upper: f32) -> f32 {
+    floor * (-upper.clamp(0.0, 6.0)).exp2()
 }
 
 /// The power the occlusion is raised to (`LARP_AMBIENT_AO`; 0: none).
@@ -465,6 +515,9 @@ pub(crate) fn title() -> String {
     if sweeping() {
         t += &format!(" | ambient {}", fill());
     }
+    if floor_sweeping() {
+        t += &format!(" | piso {}", floor());
+    }
     if miss_sweeping() {
         t += &format!(" | reflexo {}", miss_scale());
     }
@@ -649,7 +702,9 @@ pub(crate) fn dispatched(list: &HostList, state: &mut crate::draw::State, hash: 
         Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV { MipSlice: 0, PlaneSlice: 0 } },
     };
     let bent_read = D3D12_SHADER_RESOURCE_VIEW_DESC { Format: DXGI_FORMAT_R10G10B10A2_UNORM, ..read };
-    let constants = [fill.to_bits(), width, height, power.to_bits()];
+    let floor = floor();
+    let ceiling = floor_at_ceiling(floor, crate::exposure::upper());
+    let constants = [fill.to_bits(), width, height, power.to_bits(), ceiling.to_bits()];
     // The title's pass wrote the scene's colour as unordered access: its
     // writes before ours, ours before what follows.
     let barrier = |before: D3D12_BARRIER_SYNC, after: D3D12_BARRIER_SYNC| D3D12_GLOBAL_BARRIER {
@@ -683,7 +738,7 @@ pub(crate) fn dispatched(list: &HostList, state: &mut crate::draw::State, hash: 
         l.SetDescriptorHeaps(&[Some(pass.views.clone())]);
         l.SetComputeRootSignature(&pass.root);
         l.SetPipelineState(&pass.pipeline);
-        l.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
+        l.SetComputeRoot32BitConstants(0, constants.len() as u32, constants.as_ptr().cast(), 0);
         l.SetComputeRootDescriptorTable(1, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu + u64::from(slot * pass.step) });
         l.SetComputeRootUnorderedAccessView(2, pass.level.GetGPUVirtualAddress());
         // The surfaces' mean light, then the fill that reads it.
@@ -704,6 +759,8 @@ pub(crate) fn dispatched(list: &HostList, state: &mut crate::draw::State, hash: 
         tracing::info!(
             size = format_args!("{width}x{height}"),
             fill,
+            floor,
+            floor_in_scene_units = ceiling,
             occlusion_power = power,
             sweep = sweeping(),
             "ambient fill: the scene's colour gets the G-buffer's colour times the fill behind CS_ApplyCombinedDeferred \
@@ -1027,7 +1084,7 @@ RWTexture2D<float4> scene : register(u0);
 Texture2D<float4> albedo : register(t0);
 Texture2D<float4> bent : register(t1);
 RWByteAddressBuffer level : register(u1);
-cbuffer C : register(b0) { float factor; uint width; uint height; float power; };
+cbuffer C : register(b0) { float factor; uint width; uint height; float power; float low; };
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID)
 {
@@ -1038,6 +1095,9 @@ void main(uint3 id : SV_DispatchThreadID)
     // (a white bathroom stayed dark where a green kitchen was right).
     float mean_colour = min(asfloat(level.Load(4)), 0.8);
     float fill = factor * asfloat(level.Load(0)) / (1.0 - mean_colour);
+    // Its floor: what shows as the floor asked for with the title's exposure
+    // as far open as it goes, and as less the further it closes.
+    if (!(fill >= low)) fill = low;
     if (!(fill > 0.0)) return;
     float3 a = albedo[id.xy].rgb;
     float ao = 1.0;
@@ -1397,10 +1457,21 @@ mod tests {
     /// compile gives the pass up for the run, only in a game).
     #[test]
     fn the_passes_programs_compile() {
-        for (what, source) in [("fill", super::SOURCE), ("scale", super::CLEAR), ("mask", super::MASK)] {
+        for (what, source) in [("fill", super::SOURCE), ("mean", super::AVERAGE), ("scale", super::CLEAR), ("mask", super::MASK)] {
             let code = crate::host::compile(source, s!("main"), s!("cs_5_1"));
             assert!(code.is_ok_and(|c| !c.is_empty()), "{what} did not compile");
         }
+    }
+
+    /// The floor shows as the floor asked for where the exposure is as far
+    /// open as it goes, and a bound read wrong makes no floor of light.
+    #[test]
+    fn the_floor_follows_the_exposures_ceiling() {
+        use super::floor_at_ceiling;
+        assert_eq!(floor_at_ceiling(0.04, 3.0), 0.005);
+        assert_eq!(floor_at_ceiling(0.0, 3.0), 0.0);
+        assert_eq!(floor_at_ceiling(0.04, -100.0), 0.04);
+        assert_eq!(floor_at_ceiling(0.04, 100.0), floor_at_ceiling(0.04, 6.0));
     }
 
     /// A mask row holds every cell of 2 x 2 stencil texels, four to a

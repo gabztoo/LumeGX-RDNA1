@@ -22,6 +22,13 @@
 //! touched. `LARP_EXPOSURE_SWEEP=1` steps the drop through [`SWEEP`] every
 //! few seconds, shown in the window's title, for finding one by eye; the
 //! title's bounds are said every few seconds while either is set.
+//!
+//! The bound is not one number: 3 EV in the rooms and street of play64, 6 EV
+//! in the user's house (1.0.3), where a view with no light in it opened the
+//! exposure all the way over the haze alone and the picture went blue. So on
+//! a host without ray queries the upper bound is also held to a ceiling
+//! (`LARP_EXPOSURE_CEILING`, EV; [`DEFAULT_CEILING`]; `off`: none), whatever
+//! the title's own is.
 
 use std::sync::Mutex;
 use std::sync::OnceLock;
@@ -40,6 +47,20 @@ const CURVES: u64 = 864;
 const BLEND: u64 = 896;
 /// The fewest bytes a constants view of the program holds.
 const LEAST: u32 = 1072;
+
+/// The ceiling of the upper bound on a host without ray queries, in EV.
+const DEFAULT_CEILING: f32 = 3.0;
+
+/// The ceiling the upper bound is held to (`LARP_EXPOSURE_CEILING`: EV, or
+/// `off`; unset, [`DEFAULT_CEILING`] on a host without ray queries).
+fn ceiling() -> Option<f32> {
+    static CEILING: OnceLock<Option<f32>> = OnceLock::new();
+    *CEILING.get_or_init(|| match std::env::var("LARP_EXPOSURE_CEILING") {
+        Ok(v) if v.trim().eq_ignore_ascii_case("off") => None,
+        Ok(v) => v.trim().parse::<f32>().ok().filter(|c| c.is_finite()),
+        Err(_) => (!larp_shader::emit::host_ray_queries()).then_some(DEFAULT_CEILING),
+    })
+}
 
 /// The drops a sweep steps through, in EV.
 const SWEEP: [f32; 6] = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0];
@@ -64,8 +85,24 @@ fn asked() -> f32 {
     })
 }
 
-/// Whether the bounds are looked at at all.
+/// The upper bound of the exposure (log2) the title's program last ran with,
+/// as bits: the title's, or the lowered one written in its place. 3.0 until
+/// one is read (the bound of play64's rooms and street).
+static UPPER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x4040_0000);
+
+/// The most the title's exposure opens now (log2), for the ambient fill's
+/// floor (`crate::ambient`).
+pub(crate) fn upper() -> f32 {
+    f32::from_bits(UPPER.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// Whether the bounds are lowered or said at all.
 fn on() -> bool {
+    said() || ceiling().is_some()
+}
+
+/// Whether the bounds are said every few seconds: while a drop is tried.
+fn said() -> bool {
     sweeping() || asked() > 0.0
 }
 
@@ -109,10 +146,11 @@ struct Lowered {
 
 /// The bounds `limits` as read, `kept` what was kept for their block (the
 /// title's upper bound and the one written in its place, as bits), `drop`
-/// the drop now: the upper bound the title wrote (the kept one where the
-/// block still holds the one written), lowered by `drop` but not under the
-/// lower bound. The program clamps between the two in either order.
-fn lowered(limits: [f32; 2], kept: Option<(u32, u32)>, drop: f32) -> Lowered {
+/// the drop now, `ceiling` the ceiling if any: the upper bound the title
+/// wrote (the kept one where the block still holds the one written), lowered
+/// by `drop` and to `ceiling`, but not under the lower bound. The program
+/// clamps between the two in either order.
+fn lowered(limits: [f32; 2], kept: Option<(u32, u32)>, drop: f32, ceiling: Option<f32>) -> Lowered {
     let upper = usize::from(limits[1] >= limits[0]);
     let lower = limits[1 - upper];
     let now = limits[upper];
@@ -120,14 +158,14 @@ fn lowered(limits: [f32; 2], kept: Option<(u32, u32)>, drop: f32) -> Lowered {
         Some((title, ours)) if now.to_bits() == ours => f32::from_bits(title),
         _ => now,
     };
-    Lowered { upper, lower, now, title, want: (title - drop).max(lower) }
+    Lowered { upper, lower, now, title, want: (title - drop).min(ceiling.unwrap_or(f32::INFINITY)).max(lower) }
 }
 
 /// A bind of [`CALCULATE`] whose constants view (its table's [`ENTRY`]) is
 /// `size` bytes at title address `address`: the upper bound of the
 /// exposure there lowered by the drop now, or given back to the title's.
 pub(crate) fn bound(address: u64, size: u32) {
-    if !on() || size < LEAST || address == 0 {
+    if size < LEAST || address == 0 {
         return;
     }
     let at = (address + LIMITS) as *mut f32;
@@ -138,9 +176,27 @@ pub(crate) fn bound(address: u64, size: u32) {
     if !limits.iter().all(|l| l.is_finite()) {
         return;
     }
+    if !on() {
+        // Only what looks like the exposure's bounds (the title's are -12.9 and 3.0): the
+        // program's other tables may hold a constants view at the same entry.
+        let (low, high) = (limits[0].min(limits[1]), limits[0].max(limits[1]));
+        if (-20.0..=0.0).contains(&low) && (0.0..=6.0).contains(&high) {
+            UPPER.store(high.to_bits(), std::sync::atomic::Ordering::Relaxed);
+        }
+        return;
+    }
     let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
     let kept = kept.get_or_insert_with(Kept::default);
-    let Lowered { upper, lower, now, title, want } = lowered(limits, kept.bounds.get(&address).copied(), drop_now());
+    let Lowered { upper, lower, now, title, want } = lowered(limits, kept.bounds.get(&address).copied(), drop_now(), ceiling());
+    static HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if want < title && !said() && !HELD.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        tracing::info!(
+            title,
+            written = want,
+            "exposure: the upper bound of the title's exposure (log2) is held to a ceiling from here on (LARP_EXPOSURE_CEILING)"
+        );
+    }
+    UPPER.store(want.to_bits(), std::sync::atomic::Ordering::Relaxed);
     if want.to_bits() != now.to_bits() {
         // SAFETY: as above; one float of the same block.
         unsafe { at.add(upper).write_unaligned(want) };
@@ -154,7 +210,7 @@ pub(crate) fn bound(address: u64, size: u32) {
         kept.bounds.clear();
     }
     kept.bounds.insert(address, (title.to_bits(), want.to_bits()));
-    if kept.said.is_none_or(|t| t.elapsed().as_secs() >= SAY_SECONDS) {
+    if said() && kept.said.is_none_or(|t| t.elapsed().as_secs() >= SAY_SECONDS) {
         kept.said = Some(std::time::Instant::now());
         let read = |offset: u64, n: usize| -> Vec<f32> {
             // SAFETY: as above, within the block's `LEAST` bytes.
@@ -184,17 +240,22 @@ mod tests {
     #[test]
     fn the_upper_bound_is_lowered_once_and_given_back() {
         // The title's bounds, in either order: the upper one lowered by the drop.
-        assert_eq!(lowered([-4.0, 10.0], None, 2.0), Lowered { upper: 1, lower: -4.0, now: 10.0, title: 10.0, want: 8.0 });
-        assert_eq!(lowered([10.0, -4.0], None, 2.0).upper, 0);
+        assert_eq!(lowered([-4.0, 10.0], None, 2.0, None), Lowered { upper: 1, lower: -4.0, now: 10.0, title: 10.0, want: 8.0 });
+        assert_eq!(lowered([10.0, -4.0], None, 2.0, None).upper, 0);
         // Read again as written: lowered from the title's, not again.
         let kept = Some((10.0f32.to_bits(), 8.0f32.to_bits()));
-        assert_eq!(lowered([-4.0, 8.0], kept, 2.0).want, 8.0);
-        assert_eq!(lowered([-4.0, 8.0], kept, 3.0).want, 7.0);
+        assert_eq!(lowered([-4.0, 8.0], kept, 2.0, None).want, 8.0);
+        assert_eq!(lowered([-4.0, 8.0], kept, 3.0, None).want, 7.0);
         // No drop: the title's own given back.
-        assert_eq!(lowered([-4.0, 8.0], kept, 0.0).want, 10.0);
+        assert_eq!(lowered([-4.0, 8.0], kept, 0.0, None).want, 10.0);
         // A bound the title wrote anew is its own.
-        assert_eq!(lowered([-4.0, 12.0], kept, 2.0).want, 10.0);
+        assert_eq!(lowered([-4.0, 12.0], kept, 2.0, None).want, 10.0);
+        // A ceiling holds the title's bound down, a bound under it is left, and a drop still counts.
+        assert_eq!(lowered([-12.9, 6.0], None, 0.0, Some(3.0)).want, 3.0);
+        assert_eq!(lowered([-12.9, 2.0], None, 0.0, Some(3.0)).want, 2.0);
+        assert_eq!(lowered([-12.9, 6.0], None, 4.0, Some(3.0)).want, 2.0);
+        assert_eq!(lowered([-12.9, 3.0], Some((6.0f32.to_bits(), 3.0f32.to_bits())), 0.0, Some(3.0)).title, 6.0);
         // Never under the lower bound.
-        assert_eq!(lowered([5.0, 6.0], None, 3.0).want, 5.0);
+        assert_eq!(lowered([5.0, 6.0], None, 3.0, None).want, 5.0);
     }
 }

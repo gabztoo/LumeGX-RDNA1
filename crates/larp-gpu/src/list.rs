@@ -302,6 +302,7 @@ fn with_state_as_at(
     site: usize,
     f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State),
 ) {
+    let _hook = crate::timeline::hook(true);
     let census = crate::census::wanted(site);
     if record_times() || census {
         let started = std::time::Instant::now();
@@ -326,6 +327,7 @@ fn with_state_timed(this: This, flush: bool, f: impl FnOnce(&crate::host::HostLi
     let state = unsafe { &(*this.cast::<List>()).state };
     let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
     if flush {
+        crate::meshsteps::reason(crate::meshsteps::Ctr::R_COMMAND);
         state.flush_mesh(list);
     }
     f(list, &mut state);
@@ -647,6 +649,7 @@ fn cut(this: This, wait: ValueWait) {
         return;
     };
     // The gathered mesh executions, in the part they were recorded in.
+    crate::meshsteps::reason(crate::meshsteps::Ctr::R_WAIT_CUT);
     list.state.lock().unwrap_or_else(|e| e.into_inner()).flush_mesh(current);
     // The title's queries open here go on in the next part.
     let open = crate::query::hand_over(current);
@@ -1087,10 +1090,19 @@ extern "system" fn list_type(this: This) -> u32 {
 }
 extern "system" fn close(this: This) -> HRESULT {
     let _zone = larp_tracy::zone!("list: close");
+    let result = {
+        let _hook = crate::timeline::hook(false);
+        close_inside(this)
+    };
+    crate::timeline::list_close();
+    result
+}
+fn close_inside(this: This) -> HRESULT {
     if let Some(host) = host_list(this) {
         // The gathered mesh executions, before the list ends.
         // SAFETY: the title passes one of our lists.
         let state = unsafe { &(*this.cast::<List>()).state };
+        crate::meshsteps::reason(crate::meshsteps::Ctr::R_CLOSE);
         state.lock().unwrap_or_else(|e| e.into_inner()).flush_mesh(host);
         host.close();
     }
@@ -1101,6 +1113,9 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         return E_INVALIDARG;
     }
     larp_tracy::title_thread_name("title: records lists");
+    crate::threadpol::tag(crate::threadpol::Role::Record);
+    crate::timeline::list_begin();
+    let _hook = crate::timeline::hook(false);
     let _zone = larp_tracy::zone!("list: reset");
     // Every submission of the list has run (submissions are waited for).
     // SAFETY: the title passes one of our lists.

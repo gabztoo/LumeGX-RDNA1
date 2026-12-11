@@ -21,6 +21,17 @@ pub fn helixsr_dll(layer: Option<&Layer>) -> Option<std::path::PathBuf> {
     layer.map(|l| l.bin.join("helixsr").join("helixsr.dll")).filter(|p| p.is_file())
 }
 
+/// HelixSR's Preset K (`bin\helixsr\k`, built by its setup with `--preset-k`): NVIDIA's DLSS 4
+/// transformer network, its own DLL beside its shaders and weights; chosen by `dlss_model = k` in
+/// place of the Model E network of `helixsr_dll`.
+pub fn helixsr_k_dll(layer: Option<&Layer>) -> Option<std::path::PathBuf> {
+    let k = layer?.bin.join("helixsr").join("k");
+    let built = ["helixsr.dll", "helixsr_modelk_kernels.pak", "helixsr_modelk_weights.bin"]
+        .iter()
+        .all(|n| std::fs::metadata(k.join(n)).is_ok_and(|m| m.is_file() && m.len() > 0));
+    built.then(|| k.join("helixsr.dll"))
+}
+
 /// DLSS can run: NVIDIA's DLL fetched, or HelixSR's.
 pub fn dlss_runs(layer: Option<&Layer>) -> bool {
     has_dlss(layer) || helixsr_dll(layer).is_some()
@@ -370,8 +381,10 @@ pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
     if has_dlss(Some(layer)) {
         set(&mut e, "LARP_DLSS_PATH", bin.join("dlss").display().to_string());
     } else if let Some(dll) = helixsr_dll(Some(layer)) {
-        // No NVIDIA DLSS here: HelixSR's DLL is NGX's core, its network built into it.
-        set(&mut e, "LARP_NGX_CORE", dll.display().to_string());
+        // No NVIDIA DLSS here: HelixSR's DLL is NGX's core, its network built into it; Preset K's
+        // DLL when it is built and chosen.
+        let k = if s.get("dlss_model") == "k" { helixsr_k_dll(Some(layer)) } else { None };
+        set(&mut e, "LARP_NGX_CORE", k.unwrap_or(dll).display().to_string());
     }
     // Intel's frame generation is a swap chain of its own, asked for by variable; the game's
     // own frame generation stays off with it (`frame_generation`'s `_` arm).
@@ -664,6 +677,36 @@ mod tests {
         let get = |k: &str| e.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
         assert_eq!(get("LARP_NGX_CORE"), Some(dll.display().to_string().as_str()));
         assert_eq!(get("LARP_DLSS_PATH"), None);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn helixsr_preset_k_is_ngx_core_only_when_built_and_chosen() {
+        let d = scratch("helixsr-k");
+        let mut s = Settings::default();
+        s.set("game_dir", "D:\\G");
+        s.set("upscaler", "dlss quality");
+        let layer = layer_in(&d, true, false);
+        let helixsr = d.join("bin").join("helixsr");
+        let k = helixsr.join("k");
+        std::fs::create_dir_all(&k).unwrap();
+        std::fs::write(helixsr.join("helixsr.dll"), b"x").unwrap();
+        let core = |s: &Settings| {
+            environment(s, &layer, true, "20260101-000000").into_iter().find(|(n, _)| n == "LARP_NGX_CORE").map(|(_, v)| v)
+        };
+        let model_e = Some(helixsr.join("helixsr.dll").display().to_string());
+        // Chosen, not built (its DLL without its weights): Model E.
+        s.set("dlss_model", "k");
+        std::fs::write(k.join("helixsr.dll"), b"x").unwrap();
+        std::fs::write(k.join("helixsr_modelk_kernels.pak"), b"x").unwrap();
+        assert_eq!(helixsr_k_dll(Some(&layer)), None);
+        assert_eq!(core(&s), model_e);
+        // Built and chosen: Preset K's DLL.
+        std::fs::write(k.join("helixsr_modelk_weights.bin"), b"x").unwrap();
+        assert_eq!(core(&s), Some(k.join("helixsr.dll").display().to_string()));
+        // Built, Model E chosen (the default).
+        s.set("dlss_model", "e");
+        assert_eq!(core(&s), model_e);
         let _ = std::fs::remove_dir_all(&d);
     }
 

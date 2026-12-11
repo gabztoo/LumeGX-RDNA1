@@ -1554,6 +1554,7 @@ impl HostHeap {
             crate::host::shown_after_let_go(resource, index, "kept by the slot");
         }
         if let Some(slot) = self.kept.get(index as usize) {
+            crate::entrysteps::ev(crate::entrysteps::EV_LOCK_SLOT);
             let old = std::mem::replace(&mut *slot.lock().unwrap_or_else(|e| e.into_inner()), resource);
             // A running submission may still read the old resource through
             // this slot.
@@ -1573,6 +1574,7 @@ impl HostHeap {
         #[cfg(feature = "diagnostics")]
         crate::host::shown_after_let_go(resource, index, "kept by the slot");
         if let Some(slot) = self.kept.get(index as usize) {
+            crate::entrysteps::ev(crate::entrysteps::EV_LOCK_SLOT);
             let mut kept = slot.lock().unwrap_or_else(|e| e.into_inner());
             if kept.as_ref().is_some_and(|k| k.as_raw() == resource.as_raw()) {
                 return;
@@ -3286,6 +3288,7 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
                 SizeInBytes: constant_bytes(size),
             };
             // SAFETY: a slot of our heap; the range lies in the host copy.
+            crate::entrysteps::ev(crate::entrysteps::EV_D3D_CBV);
             unsafe { device.CreateConstantBufferView(Some(&desc), at) };
             crate::shows::wrote(at, Some(&shadow.buffer), "as a constant view");
             Some((Some(shadow.buffer.clone()), 0))
@@ -3328,6 +3331,7 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
                     return None;
                 }
                 // SAFETY: a live texture and a slot of our heap.
+                crate::entrysteps::ev(crate::entrysteps::EV_D3D_SRV);
                 unsafe {
                     device.CreateShaderResourceView(
                         texture,
@@ -3395,6 +3399,7 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
                 return None;
             }
             // SAFETY: a live texture and a slot of our heap.
+            crate::entrysteps::ev(crate::entrysteps::EV_D3D_UAV);
             unsafe {
                 device.CreateUnorderedAccessView(
                     texture,
@@ -3514,6 +3519,7 @@ fn make_event_found(
     #[cfg(feature = "diagnostics")]
     crate::nullviews::made(if hosted.ready() { 0 } else { crate::nullviews::NOT_FILLED });
     // SAFETY: a live texture and a slot of our heap.
+    crate::entrysteps::ev(crate::entrysteps::EV_D3D_SRV);
     unsafe { host.device.CreateShaderResourceView(texture, Some(&desc), at) };
     crate::shows::wrote(at, Some(texture), "as a view of a placed texture");
     Some((Some(texture.clone()), hosted))

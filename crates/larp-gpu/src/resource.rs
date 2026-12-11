@@ -2355,10 +2355,26 @@ fn host_texture(
             Some((t, casts.into_boxed_slice()))
         }
         made => {
-            tracing::warn!(error = ?made.err(), desc = ?d, layout = state, "no host texture");
+            tracing::warn!(error = ?made.as_ref().err(), desc = ?d, layout = state, "no host texture");
+            let error = match made {
+                Err(e) => e.to_string(),
+                Ok(_) => "no texture came back".to_owned(),
+            };
+            *LAST_REFUSAL.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some(format!("{}x{} format {}: {error}", d.width, d.height, d.format));
             None
         }
     }
+}
+
+/// The last host texture the device refused ([`host_texture`]): its size,
+/// format and the D3D12 error, for a report that ends the run without it.
+static LAST_REFUSAL: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// The last host texture the device refused, if any: its size and format
+/// and the D3D12 error (`E_OUTOFMEMORY`, `DXGI_ERROR_DEVICE_REMOVED`, ...).
+pub(crate) fn last_texture_refusal() -> Option<String> {
+    LAST_REFUSAL.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
 /// A texture's console memory and description; `None` for buffers and for

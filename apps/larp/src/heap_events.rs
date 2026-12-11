@@ -205,6 +205,8 @@ extern "system" fn written_back(address: usize, len: usize) -> u64 {
 extern "system" fn flipping() -> u64 {
     // SAFETY: the function as it was.
     let original: extern "system" fn() -> u64 = unsafe { original(FLIP) };
+    larp_gpu::threadpol::tag(larp_gpu::threadpol::Role::Update);
+    let _flip = larp_gpu::timeline::span(larp_gpu::timeline::FLIP);
     // The tick's frame is built: its number goes to the render thread.
     larp_hle::reflex::frame_built();
     if !heapfeed::on() {

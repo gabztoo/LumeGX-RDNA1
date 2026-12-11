@@ -1748,6 +1748,8 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
             log_removal_context();
             let stopped = std::mem::take(&mut *STOPPED_PIXEL_PROGRAMS.lock().unwrap_or_else(|e| e.into_inner()));
             crate::shader_cache::learn_from_removal(&stopped);
+            let stopped = std::mem::take(&mut *STOPPED_RECORDS_PROGRAMS.lock().unwrap_or_else(|e| e.into_inner()));
+            crate::records_learned::learn_from_removal(&stopped);
         }
         match host.log_messages() {
             Some(first) => text.push_str(&format!("; debug layer: {first}")),
@@ -1804,6 +1806,37 @@ fn failure_text_detects_existing_dred_report() {
         assert!(has_dred_report(report), "{report}");
     }
     assert!(!has_dred_report("host GPU device removed after a submission"));
+}
+
+#[cfg(test)]
+#[test]
+fn stopped_program_takes_the_mesh_program_of_records() {
+    // The markers of a player's three removals (11/12/2026): a batch's clamp or compute pass.
+    for marker in [
+        "no marker; under note 7 (command 36): indirect mesh [mesh 95a773fcf109943d, pixel 68954fce6cd4d34e] as records",
+        "records compute: indirect mesh [mesh 95a773fcf109943d, pixel 68954fce6cd4d34e] as records",
+        "mesh [mesh 95a773fcf109943d, pixel 68954fce6cd4d34e] as records",
+    ] {
+        assert_eq!(stopped_program(marker), Some(Stopped::Records(0x95a7_73fc_f109_943d)), "{marker}");
+    }
+    // A mesh pipeline run as records without a pixel stage still names its mesh program.
+    assert_eq!(
+        stopped_program("records clamp: indirect mesh [mesh 95a773fcf109943d] as records"),
+        Some(Stopped::Records(0x95a7_73fc_f109_943d))
+    );
+    // A draw of any other pipeline: its pixel program, as before.
+    assert_eq!(
+        stopped_program("indirect [vertex 5d627391703fcb4c, pixel 4a399c417a239bc8]"),
+        Some(Stopped::Pixel(0x4a39_9c41_7a23_9bc8))
+    );
+    assert_eq!(
+        stopped_program("indirect mesh [mesh 94d3b7adff156e18, pixel 9adf19eb2bcb238a]"),
+        Some(Stopped::Pixel(0x9adf_19eb_2bcb_238a))
+    );
+    // Nothing to learn: a dispatch, a copy of ours, a cut-short hash.
+    assert_eq!(stopped_program("dispatch [compute 3e7c51f5a390d0f0]"), None);
+    assert_eq!(stopped_program("no marker before it"), None);
+    assert_eq!(stopped_program("indirect mesh [mesh 95a773fc] as records"), None);
 }
 
 /// `VKD3D_CONFIG`, if it asks vkd3d-proton for its fault report or its
@@ -2203,6 +2236,13 @@ pub(crate) struct HostList {
     /// them returns with no lock. Written with `deferred` locked, and
     /// emptied with it ([`HostList::clear`]), so a copy found here is held.
     held_lately: [std::sync::atomic::AtomicUsize; HELD_LATELY],
+    /// Objects [`HostList::keep`] has kept for the list (`Deferred::kept_ids`), by pointer, in
+    /// front of its lock (`crate::bindhead`). Written with `deferred` locked after the object is
+    /// in the set, and emptied with it ([`HostList::clear`]).
+    kept_seen: crate::bindhead::Seen,
+    /// The pipelines [`HostList::used_pipeline_by`] has put in `pipelines`, by pointer, in front
+    /// of its lock and its names' hashing. Emptied with `pipelines` ([`HostList::clear`]).
+    pipelines_seen: crate::bindhead::Seen,
     /// Upload memory for data the list's draws make (expanded vertices),
     /// reused after a reset.
     scratch: Mutex<Scratch>,
@@ -6598,6 +6638,8 @@ impl Host {
                 list7,
                 deferred: Mutex::default(),
                 held_lately: Default::default(),
+                kept_seen: Default::default(),
+                pipelines_seen: Default::default(),
                 scratch: Mutex::default(),
                 named: Mutex::default(),
                 entries: Mutex::default(),
@@ -10569,7 +10611,9 @@ impl HostList {
             for held in &self.held_lately {
                 held.store(0, Ordering::Relaxed);
             }
+            self.kept_seen.clear();
         }
+        self.pipelines_seen.clear();
         #[cfg(feature = "diagnostics")]
         crate::texlevels::reset(std::ptr::from_ref(self) as usize);
         crate::query::reset(self);
@@ -11091,6 +11135,23 @@ impl HostList {
         let mut pipelines = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
         if !pipelines.contains(name) {
             pipelines.insert(name.to_owned());
+        }
+    }
+
+    /// [`HostList::used_pipeline`] for a pipeline known by its pointer `id` (the host object's),
+    /// which the caller holds for the list ([`HostList::keep`]) until it is reset, so no other
+    /// object has that address while the list's `pipelines_seen` has it: a pipeline the list
+    /// noted before costs one load, with no lock and no hashing of the name. The name is put in
+    /// `pipelines` as before whenever the filter does not know the pipeline (the first time, or
+    /// after a collision), so the report lists the same names.
+    pub(crate) fn used_pipeline_by(&self, id: usize, name: &str) {
+        let fast = crate::bindhead::fast();
+        if fast && self.pipelines_seen.contains(id) {
+            return;
+        }
+        self.used_pipeline(name);
+        if fast {
+            self.pipelines_seen.note(id);
         }
     }
 
@@ -11787,15 +11848,37 @@ impl HostList {
     }
 
     /// Keeps `object` alive until the list is reset.
+    ///
+    /// With the fast path (`crate::bindhead`) an object the list kept before is found in
+    /// `kept_seen` with no lock. A hit stands for the same object: the reference `kept` holds
+    /// keeps it alive until the reset, so its address is nobody else's meanwhile, and the reset
+    /// empties the filter with the set. (An address that `first` put in `kept_ids` first is not
+    /// kept, as before: the filter only remembers what this function already answered.)
     pub(crate) fn keep(&self, object: &impl Interface) {
+        let id = object.as_raw() as usize;
+        let fast = crate::bindhead::fast();
+        if fast && self.kept_seen.contains(id) {
+            crate::meshsteps::keep(true, true);
+            return;
+        }
         let mut deferred = self.deferred();
         // Once per list: a pipeline and its root signature are named at
         // every change of pipeline, and one hold keeps them.
-        if deferred.kept_ids.insert(object.as_raw() as usize)
+        let inserted = deferred.kept_ids.insert(id);
+        crate::meshsteps::keep(false, !inserted);
+        if inserted
             && let Ok(object) = object.cast::<windows::core::IUnknown>()
         {
             deferred.kept.push(object);
         }
+        if fast {
+            self.kept_seen.note(id);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pipelines_for_test(&self) -> Vec<String> {
+        self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).iter().cloned().collect()
     }
 
     #[cfg(test)]
@@ -13183,6 +13266,14 @@ impl Meter {
                 parts.join("; ")
             );
         }
+        if crate::drawcalls::on() {
+            crate::drawcalls::report(frames);
+            crate::tablesteps::report(frames);
+            crate::tablefill::report(frames);
+            crate::descriptor::stage::ways::report(frames);
+        }
+        crate::entrysteps::report(frames);
+        crate::meshsteps::report(frames);
         let mesh_largest = MESH_GROUPS[0].swap(0, Ordering::Relaxed);
         let mesh_groups = MESH_GROUPS[1].swap(0, Ordering::Relaxed) as f64 / frames;
         let batch_dropped = MESH_GROUPS[2].swap(0, Ordering::Relaxed);
@@ -13449,6 +13540,10 @@ impl Meter {
             );
             crate::cardzones::report();
             crate::shadow::memory_line();
+            crate::threadpol::window();
+            crate::bindhead::window();
+            crate::recordshortcuts::window();
+            crate::timeline::window();
             if let Some(report) = ON_EVERY_REPORT.get() {
                 report();
             }
@@ -14551,17 +14646,18 @@ fn in_flight(history: &[D3D12_AUTO_BREADCRUMB_OP], markers: &[(u32, String)], do
             .and_then(|m| markers.iter().find(|(at, _)| *at as usize == m))
             .map_or_else(|| owner(i), |(_, s)| s.clone());
         text.push_str(&format!("; command {i} (op {}): {marker}", op.0));
-        // The pixel program of the command the list stopped at, for the learned list
-        // (`shader_cache::learn_from_removal`). Only that one: each program learned puts every
-        // pipeline it is in into a form AMD's driver compiler can take minutes on, and two big
-        // pixel programs learned from the commands before a barrier stop held an RX 5700 XT's
-        // loading screen for good on a first start (their pipelines never got made).
-        if i == done
-            && let Some(at) = marker.find("pixel ")
-            && let Some(hex) = marker.get(at + 6..at + 22)
-            && let Ok(h) = u64::from_str_radix(hex, 16)
-        {
-            STOPPED_PIXEL_PROGRAMS.lock().unwrap_or_else(|e| e.into_inner()).push(h);
+        // The program of the command the list stopped at, for the learned lists
+        // (`shader_cache::learn_from_removal`, `records_learned::learn_from_removal`).
+        // Only that one: each pixel program learned puts every pipeline it is in into a form
+        // AMD's driver compiler can take minutes on, and two big pixel programs learned from the
+        // commands before a barrier stop held an RX 5700 XT's loading screen for good on a first
+        // start (their pipelines never got made).
+        if i == done {
+            match stopped_program(&marker) {
+                Some(Stopped::Records(h)) => STOPPED_RECORDS_PROGRAMS.lock().unwrap_or_else(|e| e.into_inner()).push(h),
+                Some(Stopped::Pixel(h)) => STOPPED_PIXEL_PROGRAMS.lock().unwrap_or_else(|e| e.into_inner()).push(h),
+                None => {}
+            }
         }
     }
     // A list that stopped at a barrier: what its barrier stands before (a
@@ -14586,6 +14682,39 @@ fn in_flight(history: &[D3D12_AUTO_BREADCRUMB_OP], markers: &[(u32, String)], do
 /// The pixel programs of the commands lists stopped at, gathered by [`in_flight`] while a
 /// device removal is reported.
 static STOPPED_PIXEL_PROGRAMS: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+
+/// The mesh programs run as records (`crate::meshrecords`) of the commands lists stopped at,
+/// gathered by [`in_flight`] while a device removal is reported.
+static STOPPED_RECORDS_PROGRAMS: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+
+/// What the learned lists take from the marker of the command a list stopped at ([`stopped_program`]).
+#[derive(Debug, PartialEq, Eq)]
+enum Stopped {
+    /// The pixel program of a draw: `no-live-quads-learned.txt`.
+    Pixel(u64),
+    /// The mesh program of a pipeline run as records: `records-leave-out-learned.txt`.
+    Records(u64),
+}
+
+/// The program [`in_flight`] learns from the marker of the command a list stopped at. A
+/// pipeline run as records (`[mesh …, pixel …] as records`) gives its mesh program, never its
+/// pixel program: its clamps and compute passes run no pixel program, and the stop of a player's
+/// RX 5700 at an interior's stencil prepass (`95a773fcf109943d`, 11/12/2026: three removals, the
+/// card at the batch's clamp or compute pass each time) had the pixel program learned, which
+/// changed nothing: the next run lost the device at the same command. Its mesh program's
+/// pipelines are left out at the next start instead, which takes the compute pass and the draw
+/// away together, whichever of them faulted. A draw of any other pipeline gives its pixel program.
+fn stopped_program(marker: &str) -> Option<Stopped> {
+    let hash_after = |key: &str| {
+        let at = marker.find(key)? + key.len();
+        let hex = marker.get(at..at + 16)?;
+        u64::from_str_radix(hex, 16).ok()
+    };
+    if marker.contains("] as records") {
+        return hash_after("[mesh ").map(Stopped::Records);
+    }
+    hash_after("pixel ").map(Stopped::Pixel)
+}
 
 pub(crate) fn transition(
     resource: &ID3D12Resource,

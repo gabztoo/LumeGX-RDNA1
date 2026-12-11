@@ -191,9 +191,11 @@ pub fn recommendation(hw: &Hardware, helixsr: bool) -> [(&'static str, String); 
         .to_owned();
         rate = "30";
     }
-    // Full on cards of 8 GB: on a card that stays full the layer takes a level off the streamed
-    // textures by itself (`LARP_TEXTURE_AUTO`), so the suggestion no longer does it ahead.
-    let texture = if v > 0.0 && v < 7.5 { "1 level down" } else { "full" };
+    // A level off on cards of 8 GB, ahead of the layer's own (`LARP_TEXTURE_AUTO`), which
+    // comes only once the card has stayed full: an RX 5700 XT at full stayed over its budget for
+    // 40 s through both of the layer's steps and its device was removed 11 s after the second
+    // (LumeGX-RDNA1 issue 6, 1440p).
+    let texture = if v > 0.0 && v < 9.0 { "1 level down" } else { "full" };
     [("resolution", res), ("upscaler", upscaler), ("frame_rate", rate.to_owned()), ("texture_detail", texture.to_owned())]
 }
 
@@ -316,7 +318,10 @@ mod tests {
         let r = recommendation(&hw("AMD Radeon RX 7800 XT", 16.0, 2560, 1440, 165), false);
         assert_eq!(values(r), ["2560x1440", "fsr native", "60", "full"]);
         let r = recommendation(&hw("NVIDIA GeForce RTX 4060", 8.0, 1920, 1080, 60), false);
-        assert_eq!(values(r), ["1920x1080", "dlss quality", "60", "full"]);
+        assert_eq!(values(r), ["1920x1080", "dlss quality", "60", "1 level down"]);
+        // 10 GB and more: full.
+        let r = recommendation(&hw("NVIDIA GeForce RTX 3080", 10.0, 1920, 1080, 60), false);
+        assert_eq!(r[3].1, "full");
         // 1366x768 is in no list: the largest 16:9 that fits.
         let r = recommendation(&hw("Intel Arc", 6.0, 1366, 768, 50), false);
         assert_eq!(values(r), ["1280x720", "fsr performance", "40", "1 level down"]);
@@ -330,8 +335,8 @@ mod tests {
     fn an_rx_5700_xt_gets_dlss_quality_where_helixsr_is_built() {
         // The card's memory as `larp.exe adapter` gives it: a little under 8 GB.
         let card = hw("AMD Radeon RX 5700 XT", 7.98, 1920, 1080, 120);
-        assert_eq!(recommendation(&card, true).map(|x| x.1), ["1920x1080", "dlss quality", "30", "full"]);
-        assert_eq!(recommendation(&card, false).map(|x| x.1), ["1920x1080", "fsr balanced", "30", "full"]);
+        assert_eq!(recommendation(&card, true).map(|x| x.1), ["1920x1080", "dlss quality", "30", "1 level down"]);
+        assert_eq!(recommendation(&card, false).map(|x| x.1), ["1920x1080", "fsr balanced", "30", "1 level down"]);
         // More memory and a smaller screen: still no native without mesh shaders.
         let vii = hw("Radeon RX Vega 64", 16.0, 1920, 1080, 60);
         assert_eq!(recommendation(&vii, true)[1].1, "dlss quality");

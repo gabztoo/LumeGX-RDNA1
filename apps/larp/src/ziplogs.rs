@@ -135,6 +135,34 @@ fn write_zip(dest: &Path, entries: &[(String, Vec<u8>)]) -> Result<()> {
     Ok(())
 }
 
+/// How many of the title's own crash reports go into the zip, the newest.
+const CRASH_CONTEXTS: usize = 3;
+
+/// The title's own crash reports in `temp` (its `T:` drive,
+/// `data\<title>\temp`), the newest `n` first: its Breakpad writes one a
+/// crash, `<exe>-<date>-<time>-<pid>.crash.log`, some 2.5 KB naming the
+/// script program running, the mission and its stage, the animated scene
+/// and the player's position. A crash inside the title's script
+/// interpreter names nothing else (gabztoo/LumeGX-RDNA1 #7, #8). The
+/// minidump beside them (tens of MB) is left out.
+fn newest_crash_contexts(temp: &Path, n: usize) -> Vec<PathBuf> {
+    let Ok(rd) = fs::read_dir(temp) else {
+        return Vec::new();
+    };
+    let mut found: Vec<(SystemTime, PathBuf)> = rd
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_file()
+                && p.file_name()
+                    .is_some_and(|name| name.to_string_lossy().to_ascii_lowercase().ends_with(".crash.log"))
+        })
+        .map(|p| (fs::metadata(&p).and_then(|m| m.modified()).unwrap_or(UNIX_EPOCH), p))
+        .collect();
+    found.sort_by(|a, b| b.0.cmp(&a.0));
+    found.into_iter().take(n).map(|(_, p)| p).collect()
+}
+
 pub fn run() -> Result<()> {
     let exe = std::env::current_exe().context("locating larp.exe")?;
     let bin_dir = exe.parent().unwrap_or_else(|| Path::new("."));
@@ -178,6 +206,12 @@ pub fn run() -> Result<()> {
                     let p = sub.join(fname);
                     if p.is_file() {
                         add_file(format!("data/{title_id}/{fname}"), &p);
+                    }
+                }
+                // 4. the title's own crash reports, data\*\temp\*.crash.log
+                for p in newest_crash_contexts(&sub.join("temp"), CRASH_CONTEXTS) {
+                    if let Some(name) = p.file_name().map(|n| n.to_string_lossy().into_owned()) {
+                        add_file(format!("data/{title_id}/temp/{name}"), &p);
                     }
                 }
             }
@@ -261,5 +295,44 @@ mod encoding_tests {
             decode_text(b"caf\xE9 crash at +0x19f4f58"),
             "caf\u{FFFD} crash at +0x19f4f58"
         );
+    }
+}
+
+#[cfg(test)]
+mod crash_context_tests {
+    use super::newest_crash_contexts;
+    use std::time::{Duration, SystemTime};
+
+    /// The title's crash reports in its temp folder, the newest first and at
+    /// most as many as asked; its minidump and other files are left out.
+    #[test]
+    fn the_newest_title_crash_reports_are_taken() {
+        let dir = std::env::temp_dir().join(format!("larp-ziplogs-crash-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a scratch folder");
+        let base = SystemTime::now() - Duration::from_secs(3600);
+        let names = [
+            "game_scarlett_master-20261210-170000-1.crash.log",
+            "game_scarlett_master-20261210-180000-2.crash.log",
+            "game_scarlett_master-20261210-190000-3.CRASH.LOG",
+            "game_scarlett_master-20261210-200000-4.crash.log",
+            "00000000-0000-0000-0000-000000000000.dmp",
+            "telemetrycache.dat",
+            "other.log",
+        ];
+        for (i, name) in names.iter().enumerate() {
+            let path = dir.join(name);
+            std::fs::write(&path, b"x").expect("a file written");
+            let file = std::fs::File::options().write(true).open(&path).expect("the file opened");
+            // The minidump and the others newest of all: still left out.
+            let age = if name.to_ascii_lowercase().contains("crash") { i as u64 } else { 100 };
+            file.set_modified(base + Duration::from_secs(age * 60)).expect("its time set");
+        }
+        let got: Vec<String> = newest_crash_contexts(&dir, 3)
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert!(newest_crash_contexts(&dir.join("none"), 3).is_empty(), "no folder, nothing");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(got, [names[3], names[2], names[1]]);
     }
 }

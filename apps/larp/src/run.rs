@@ -173,6 +173,8 @@ pub fn run(
     larp_hle::modules::xmem::reserve_low4g_cushion();
     // Which processors title threads run on, before anything starts one.
     larp_hle::modules::placement::start();
+    // What the audio path counts, said with the frame-rate line when LARP_FRAME_THREADS is set.
+    larp_gpu::threadpol::on_health(larp_hle::modules::audio::health);
     // The settings file before the hooks that read it.
     larp_hle::settings::load(larp_hle::runtime::title().settings_file());
     if let Some(res) = larp_hle::settings::requested_resolution() {

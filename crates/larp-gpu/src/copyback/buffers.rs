@@ -304,6 +304,25 @@ pub fn texture_buffer(resource: usize, case: Case) -> Result<usize, &'static str
     made
 }
 
+/// What a caller that cannot go on without a buffer or block of this
+/// module's (`what`) asks before it stops the process. A host device that
+/// was removed refuses every texture and buffer made after it, so a GPU
+/// hang reached the title as no buffer for a texture the CPU reads
+/// (WaterTarget at the first cutscene: gabztoo/LumeGX-RDNA1 #4, #5, #6):
+/// such a run ends here as a host GPU failure (`crate::host::fail`: the
+/// removal reason, the device-removed data, and DRED on for the next run).
+/// Otherwise: the last host texture the device refused, with its D3D12
+/// error, if any, for the caller's report.
+pub fn before_stopping(what: &str) -> Option<String> {
+    if let Some(host) = crate::host::host()
+        // SAFETY: a plain query.
+        && unsafe { host.device.GetDeviceRemovedReason() }.is_err()
+    {
+        crate::host::fail(format_args!("{what}, after the host GPU device was removed"));
+    }
+    crate::resource::last_texture_refusal()
+}
+
 fn make_kept(resource: usize, case: Case) -> Result<usize, &'static str> {
     let this = resource as crate::object::This;
     if !crate::resource::is_resource(this) {

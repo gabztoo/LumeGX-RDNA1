@@ -275,6 +275,11 @@ pub(crate) mod sizes {
     static COUNTS: [[[AtomicU64; 4]; BOUNDS.len() + 1]; CALLERS] =
         [const { [const { [const { AtomicU64::new(0) }; 4] }; BOUNDS.len() + 1] }; CALLERS];
 
+    /// Whether a caller's first read over the last bound had its backtrace logged.
+    static BACKTRACED: [std::sync::atomic::AtomicBool; CALLERS] = [const { std::sync::atomic::AtomicBool::new(false) }; CALLERS];
+    /// The threads that made reads over the last bound: name, OS thread id, calls, bytes.
+    static THREADS: std::sync::Mutex<Vec<(String, u32, u64, u64)>> = std::sync::Mutex::new(Vec::new());
+
     pub(crate) fn on() -> bool {
         static ON: OnceLock<bool> = OnceLock::new();
         *ON.get_or_init(|| {
@@ -300,6 +305,27 @@ pub(crate) mod sizes {
             return;
         };
         let class = BOUNDS.iter().position(|&b| len <= b).unwrap_or(BOUNDS.len());
+        if class == BOUNDS.len() {
+            let thread = std::thread::current();
+            let name = thread.name().unwrap_or("?");
+            // SAFETY: no arguments; reads the calling thread's id.
+            let id = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+            {
+                let mut threads = THREADS.lock().unwrap_or_else(|e| e.into_inner());
+                match threads.iter_mut().find(|t| t.0 == name && t.1 == id) {
+                    Some(t) => {
+                        t.2 += 1;
+                        t.3 += len as u64;
+                    }
+                    None => threads.push((name.to_owned(), id, 1, len as u64)),
+                }
+            }
+            if !BACKTRACED[row].swap(true, Relaxed) {
+                // Once a caller: what the calling thread is, by the stack above the read.
+                let trace = std::backtrace::Backtrace::force_capture();
+                tracing::info!("copy sizes: first large read at {}:{line} ({len} bytes) on thread {id} {name:?}: {trace}", at.file());
+            }
+        }
         let c = &COUNTS[row][class];
         c[0].fetch_add(1, Relaxed);
         c[1].fetch_add(len as u64, Relaxed);
@@ -310,6 +336,11 @@ pub(crate) mod sizes {
     pub(crate) fn report(frames: f64) {
         if !on() || frames < 1.0 {
             return;
+        }
+        let threads = std::mem::take(&mut *THREADS.lock().unwrap_or_else(|e| e.into_inner()));
+        if !threads.is_empty() {
+            let text: Vec<String> = threads.iter().map(|(name, id, n, b)| format!("{name} ({id}): {:.1} a frame, {:.2} MB", *n as f64 / frames, *b as f64 / 1e6 / frames)).collect();
+            tracing::info!("copy sizes: reads over 262144 bytes by thread: {}", text.join("; "));
         }
         for row in 0..CALLERS {
             let line = LINES[row].load(Relaxed);
@@ -343,99 +374,6 @@ pub(crate) mod sizes {
     }
 }
 
-/// A large read in place split over threads: one core copies at some 4.5 GB a second here
-/// (title memory not in the cache, card or upload memory written), and the frame heaps' flip
-/// alone reads some 14 MB a frame in four ranges, buffer objects' closes as much.
-/// `LARP_COPY_WIDE`: the threads that share a read of [`wide::LEAST`] bytes or more, the
-/// caller's among them (1: the caller's alone, as before).
-#[cfg(target_arch = "x86_64")]
-mod wide {
-    use std::sync::OnceLock;
-    use std::sync::atomic::{AtomicU32, Ordering};
-    use std::sync::mpsc::{Sender, channel};
-
-    /// Reads shorter than this are the caller's alone.
-    pub(super) const LEAST: usize = 512 * 1024;
-
-    /// A part of a read, and where its end is told: parts left, and whether one faulted.
-    struct Part {
-        dst: usize,
-        src: usize,
-        len: usize,
-        left: *const AtomicU32,
-        faulted: *const AtomicU32,
-    }
-    // SAFETY: the pointers are of the caller's read, which waits for every part.
-    unsafe impl Send for Part {}
-
-    fn helpers() -> &'static [std::sync::Mutex<Sender<Part>>] {
-        static HELPERS: OnceLock<Vec<std::sync::Mutex<Sender<Part>>>> = OnceLock::new();
-        HELPERS.get_or_init(|| {
-            let threads = std::env::var("LARP_COPY_WIDE").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(1).clamp(1, 8);
-            tracing::info!("reads in place of {LEAST} bytes or more are shared by {threads} threads (LARP_COPY_WIDE)");
-            (1..threads)
-                .filter_map(|i| {
-                    let (to, from) = channel::<Part>();
-                    std::thread::Builder::new()
-                        .name(format!("larp copy {i}"))
-                        .spawn(move || {
-                            for part in from {
-                                // SAFETY: the part is of a read whose caller waits for it: its
-                                // memory and its counters live until `left` says so.
-                                unsafe {
-                                    if super::larp_read_in_place(part.dst as *mut u8, part.src as *const u8, part.len) != 0 {
-                                        (*part.faulted).store(1, Ordering::Relaxed);
-                                    }
-                                    (*part.left).fetch_sub(1, Ordering::Release);
-                                }
-                            }
-                        })
-                        .ok()
-                        .map(|_| std::sync::Mutex::new(to))
-                })
-                .collect()
-        })
-    }
-
-    /// As `larp_read_in_place`, a large read shared with the helper threads.
-    ///
-    /// # Safety
-    /// As `larp_read_in_place`.
-    pub(super) unsafe fn copy(dst: *mut u8, src: *const u8, len: usize) -> u32 {
-        if len < LEAST {
-            // SAFETY: the caller's.
-            return unsafe { super::larp_read_in_place(dst, src, len) };
-        }
-        let helpers = helpers();
-        // Parts of whole cache lines; the caller's is the last, with the rest.
-        let part = (len / (helpers.len() + 1)) & !63;
-        let (left, faulted) = (AtomicU32::new(0), AtomicU32::new(0));
-        let mut at = 0;
-        for helper in helpers {
-            left.fetch_add(1, Ordering::Relaxed);
-            let sent = helper.lock().unwrap_or_else(|e| e.into_inner()).send(Part {
-                dst: dst as usize + at,
-                src: src as usize + at,
-                len: part,
-                left: &left,
-                faulted: &faulted,
-            });
-            if sent.is_err() {
-                // The helper is gone: its part is the caller's.
-                left.fetch_sub(1, Ordering::Relaxed);
-                break;
-            }
-            at += part;
-        }
-        // SAFETY: the caller's, the range's rest.
-        let mine = unsafe { super::larp_read_in_place(dst.add(at), src.add(at), len - at) };
-        while left.load(Ordering::Acquire) != 0 {
-            std::hint::spin_loop();
-        }
-        mine | faulted.load(Ordering::Relaxed)
-    }
-}
-
 /// The routine, with the call counted by caller and size where asked ([`sizes`]).
 ///
 /// # Safety
@@ -445,11 +383,11 @@ mod wide {
 unsafe fn in_place(dst: *mut u8, src: *const u8, len: usize, at: &'static std::panic::Location<'static>) -> u32 {
     if !sizes::on() {
         // SAFETY: the caller's.
-        return unsafe { wide::copy(dst, src, len) };
+        return unsafe { larp_read_in_place(dst, src, len) };
     }
     let started = std::time::Instant::now();
     // SAFETY: the caller's.
-    let r = unsafe { wide::copy(dst, src, len) };
+    let r = unsafe { larp_read_in_place(dst, src, len) };
     sizes::count(at, len, started, 0);
     r
 }

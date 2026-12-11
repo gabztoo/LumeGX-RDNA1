@@ -701,8 +701,11 @@ pub(crate) fn mesh_records_batch_args(
 ) -> Option<(ID3D12Resource, u64)> {
     let spec = (10, stride, 1);
     validate_layout(spec, src.1, count.map(|(_, off)| off))?;
+    crate::meshsteps::lap(crate::meshsteps::Step::F_A_VALIDATE);
     let (c, budget) = (clamp()?, list.budget()?);
+    crate::meshsteps::lap(crate::meshsteps::Step::F_A_LOOKUP);
     let (dst, at) = list.indirect_slot(BATCH_RECORD_BYTES)?;
+    crate::meshsteps::lap(crate::meshsteps::Step::F_A_SLOT);
     let words = [
         per_part.min(most_record_groups()),
         corners,
@@ -973,6 +976,7 @@ fn record_clamp_at(
     ) else {
         return false;
     };
+    crate::meshsteps::lap(crate::meshsteps::Step::F_A_VALIDATE);
     // SAFETY: live D3D12 buffer resources.
     let (src_base, dst_gpu) = unsafe { (src.GetGPUVirtualAddress(), dst.GetGPUVirtualAddress() + dst_at) };
     if !src_base.is_multiple_of(4) || !dst_gpu.is_multiple_of(4) || !budget.is_multiple_of(4) {
@@ -1037,6 +1041,7 @@ type Pass = (u64, u64, u64, [u32; CONSTANTS], u32);
 /// Records `passes` into `l`, the passes alone (the caller orders them,
 /// [`clamp_into_at`]).
 fn record_passes(c: &Clamp, l: &ID3D12GraphicsCommandList, budget: u64, passes: &[Pass]) {
+    crate::meshsteps::lap(crate::meshsteps::Step::F_A_PREP);
     // Diagnostics: counted.
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::IndirectBounded, 1);
@@ -1050,18 +1055,24 @@ fn record_passes(c: &Clamp, l: &ID3D12GraphicsCommandList, budget: u64, passes: 
             if records == 0 {
                 continue;
             }
+            if crate::meshsteps::active() {
+                crate::meshsteps::clamp_pass([budget, alloc_gpu().unwrap_or(budget), src_gpu, count_gpu, dst_gpu], &constants);
+            }
             if !bound {
                 l.SetComputeRootSignature(&c.root);
                 l.SetPipelineState(&c.pso);
                 l.SetComputeRootUnorderedAccessView(4, budget);
                 l.SetComputeRootUnorderedAccessView(5, alloc_gpu().unwrap_or(budget));
                 bound = true;
+                crate::meshsteps::lap(crate::meshsteps::Step::F_A_STATE);
             }
             l.SetComputeRoot32BitConstants(0, CONSTANTS as u32, constants.as_ptr().cast(), 0);
             l.SetComputeRootShaderResourceView(1, src_gpu);
             l.SetComputeRootShaderResourceView(2, count_gpu);
             l.SetComputeRootUnorderedAccessView(3, dst_gpu);
+            crate::meshsteps::lap(crate::meshsteps::Step::F_A_CONSTS);
             l.Dispatch(records.div_ceil(64), 1, 1);
+            crate::meshsteps::lap(crate::meshsteps::Step::F_A_DISPATCH);
         }
     }
 }

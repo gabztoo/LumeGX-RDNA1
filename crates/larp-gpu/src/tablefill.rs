@@ -380,7 +380,7 @@ pub(crate) fn add(n: N, by: u64) {
         TOTAL[n as usize].fetch_add(by, Relaxed);
         return;
     }
-    if !(cfg!(feature = "diagnostics") || crate::cardzones::times()) {
+    if !(cfg!(feature = "diagnostics") || crate::cardzones::times() || crate::drawcalls::on()) {
         return;
     }
     LOCAL.with(|l| {

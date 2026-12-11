@@ -17,6 +17,7 @@ use larp_tracy::Zone;
 
 /// A place or stage that has a zone.
 #[derive(Clone, Copy)]
+#[repr(u8)]
 pub(crate) enum Place {
     // `Host::submit`, stage by stage.
     /// Waiting for the submission lock.
@@ -72,8 +73,29 @@ pub(crate) enum Place {
     FrameWait,
 }
 
+/// The places the frame timeline (`crate::timeline`) sums by number.
+pub(crate) const QUEUE: usize = Place::Queue as usize;
+pub(crate) const PRESENT: usize = Place::Present as usize;
+pub(crate) const FRAMEWAIT: usize = Place::FrameWait as usize;
+
+/// Whether a stage of the submit side is a wait (for the frame timeline).
+pub(crate) fn is_wait_stage(arg: u32) -> bool {
+    [Place::Lock, Place::Blocked, Place::Most, Place::Sync].iter().any(|p| *p as u32 == arg)
+}
+
+/// A place's name by its number (the timeline's file).
+pub(crate) fn place_name(arg: u32) -> &'static str {
+    const NAMES: [&str; 26] = [
+        "Lock", "Plan", "Blocked", "Sweep", "Begin", "AskOnce", "Steps", "Preludes", "Flush", "Snapshots", "PiecesSend",
+        "TextureSend", "SmallSend", "CardBefore", "Execute", "After", "Sync", "Queue", "Join", "Most", "Land", "Release",
+        "Present", "Signal", "Wait", "FrameWait",
+    ];
+    NAMES.get(arg as usize).copied().unwrap_or("?")
+}
+
 /// A wait or host call inside a place ([`within`]).
 #[derive(Clone, Copy)]
+#[repr(u8)]
 pub(crate) enum Kind {
     /// Waiting for flights to land, or for the card.
     Landings,
@@ -87,6 +109,8 @@ pub(crate) enum Kind {
 thread_local! {
     /// The zone of the stage this thread is in.
     static STAGE: RefCell<Option<Zone>> = const { RefCell::new(None) };
+    /// The timeline's mark of the stage this thread is in.
+    static STAGE_MARK: RefCell<Option<crate::timeline::Mark>> = const { RefCell::new(None) };
 }
 
 fn of(place: Place) -> Zone {
@@ -129,30 +153,45 @@ fn of(place: Place) -> Zone {
 pub(crate) struct Opened {
     zone: Option<Zone>,
     outer: Option<Zone>,
+    /// The timeline's mark of the place, and whether it owns the stage mark that begins inside it.
+    _tl: crate::timeline::Mark,
+    owns: bool,
+}
+
+fn owns_stage() -> bool {
+    crate::timeline::on() && STAGE_MARK.with(|s| s.borrow().is_none())
 }
 
 /// In `place` until the guard goes.
 pub(crate) fn enter(place: Place) -> Opened {
+    let (tl, owns) = (crate::timeline::mark(crate::timeline::PLACE, place as u32), owns_stage());
     if !larp_tracy::ON {
-        return Opened { zone: None, outer: None };
+        return Opened { zone: None, outer: None, _tl: tl, owns };
     }
     let zone = of(place);
     let outer = STAGE.with(|s| s.take());
-    Opened { zone: Some(zone), outer }
+    Opened { zone: Some(zone), outer, _tl: tl, owns }
 }
 
 /// `Host::submit` until the guard goes: its first stage is the lock.
 pub(crate) fn submission() -> Opened {
+    let owns = owns_stage();
+    if owns {
+        STAGE_MARK.with(|s| *s.borrow_mut() = Some(crate::timeline::mark(crate::timeline::STAGE, Place::Lock as u32)));
+    }
     if !larp_tracy::ON {
-        return Opened { zone: None, outer: None };
+        return Opened { zone: None, outer: None, _tl: crate::timeline::Mark::off(), owns };
     }
     let zone = larp_tracy::zone!("submission");
     let outer = STAGE.with(|s| s.replace(Some(of(Place::Lock))));
-    Opened { zone: Some(zone), outer }
+    Opened { zone: Some(zone), outer, _tl: crate::timeline::Mark::off(), owns }
 }
 
 impl Drop for Opened {
     fn drop(&mut self) {
+        if self.owns {
+            drop(STAGE_MARK.with(|s| s.borrow_mut().take()));
+        }
         if !larp_tracy::ON {
             return;
         }
@@ -167,6 +206,10 @@ impl Drop for Opened {
 
 /// The next stage of a submission (or the next part of a place).
 pub(crate) fn to(place: Place) {
+    if crate::timeline::on() {
+        let next = crate::timeline::mark(crate::timeline::STAGE, place as u32);
+        drop(STAGE_MARK.with(|s| s.borrow_mut().replace(next)));
+    }
     if !larp_tracy::ON {
         return;
     }
@@ -176,16 +219,27 @@ pub(crate) fn to(place: Place) {
 }
 
 /// A wait or host call, a zone until it goes.
-pub(crate) fn within(kind: Kind) -> Zone {
+pub(crate) fn within(kind: Kind) -> Waited {
     use larp_tracy::location as at;
+    let tl = if matches!(kind, Kind::Host) { crate::timeline::Mark::off() } else { crate::timeline::mark(crate::timeline::WITHIN, kind as u32) };
     if !larp_tracy::connected() {
-        return Zone::off();
+        return Waited { _zone: Zone::off(), _tl: tl };
     }
-    Zone::at(match kind {
-        Kind::Landings => at!("wait: landings or the card"),
-        Kind::Lock => at!("wait: the submission lock"),
-        Kind::Host => at!("host call"),
-    })
+    Waited {
+        _zone: Zone::at(match kind {
+            Kind::Landings => at!("wait: landings or the card"),
+            Kind::Lock => at!("wait: the submission lock"),
+            Kind::Host => at!("host call"),
+        }),
+        _tl: tl,
+    }
+}
+
+/// A wait or host call's zone and timeline mark, until it goes.
+#[must_use]
+pub(crate) struct Waited {
+    _zone: Zone,
+    _tl: crate::timeline::Mark,
 }
 
 /// `f`, a host call of the layer's own ([`Kind::Host`]).

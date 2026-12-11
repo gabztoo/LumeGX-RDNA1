@@ -597,6 +597,7 @@ fn depth_now() -> (usize, usize) {
 
 /// A worker: runs the next read of the most deserving queue.
 fn work(scheduler: &'static Scheduler) {
+    larp_gpu::threadpol::tag(larp_gpu::threadpol::Role::Background);
     let mut lanes = scheduler.lock();
     loop {
         let Some(mut job) = lanes.start() else {

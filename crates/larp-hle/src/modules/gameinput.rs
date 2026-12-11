@@ -904,7 +904,7 @@ impl Hub {
         larp_gpu::queue::on_present(stats::presented);
         hub.poll();
         std::thread::spawn(move || {
-            larp_tracy::thread_name("gameinput: poll");
+            larp_gpu::threadpol::name("gameinput: poll");
             super::placement::title_thread();
             loop {
                 std::thread::sleep(POLL);
@@ -912,7 +912,7 @@ impl Hub {
             }
         });
         std::thread::spawn(move || {
-            larp_tracy::thread_name("gameinput: rumble");
+            larp_gpu::threadpol::name("gameinput: rumble");
             loop {
                 std::thread::sleep(POLL);
                 hub.rumble();
@@ -1802,7 +1802,7 @@ mod host {
             EMPTY.call_once(|| {
                 empty_slots();
                 std::thread::spawn(|| {
-                    larp_tracy::thread_name("gameinput: empty slots");
+                    larp_gpu::threadpol::name("gameinput: empty slots");
                     loop {
                         std::thread::sleep(EMPTY_SLOT_RECHECK);
                         empty_slots();

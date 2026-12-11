@@ -72,9 +72,14 @@ unsafe fn put<T>(at: usize, value: T) {
 
 /// The layer could not give a texture or an item what the title reads:
 /// said in the log and the crash log (`abort` runs no handler that writes
-/// it), then the process stops.
+/// it), then the process stops. A host device that was removed ends the
+/// run as a host GPU failure instead (`buffers::before_stopping`); else the
+/// text names the last texture the host device refused and its error.
 fn stop(what: &str, why: &str) -> ! {
-    let text = format!("copies back: {what}: {why}; stopping");
+    let text = match buffers::before_stopping(&format!("copies back: {what}: {why}")) {
+        Some(refused) => format!("copies back: {what}: {why} (the last texture the host device refused: {refused}); stopping"),
+        None => format!("copies back: {what}: {why}; stopping"),
+    };
     tracing::error!("{text}");
     larp_loader::log_crash(&format!("larp: {text}"));
     std::process::abort()

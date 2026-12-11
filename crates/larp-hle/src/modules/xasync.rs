@@ -104,7 +104,7 @@ impl Port {
             // using the port is closed) and nothing is left to run.
             let worker = port.clone();
             std::thread::spawn(move || {
-                larp_tracy::thread_name("xasync: serialized port");
+                larp_gpu::threadpol::name("xasync: serialized port");
                 super::placement::title_thread();
                 loop {
                     match worker.take(1000, || false) {
@@ -169,7 +169,7 @@ impl Pool {
         state.0.push_back(task);
         if state.0.len() > state.1 {
             std::thread::spawn(move || {
-                larp_tracy::thread_name("xasync: worker");
+                larp_gpu::threadpol::name("xasync: worker");
                 super::placement::title_thread();
                 self.work()
             });
@@ -225,6 +225,7 @@ impl Queue {
         } else {
             let queue = self.clone();
             std::thread::spawn(move || {
+                larp_gpu::threadpol::name("xasync: delivery");
                 // (It delivers: the title's monitor callbacks, and an immediate port's task.)
                 super::placement::title_thread();
                 std::thread::sleep(Duration::from_millis(delay_ms.into()));
@@ -818,7 +819,7 @@ pub fn pending_with(
                 let work = unsafe { &*state }.lock().unwrap_or_else(|e| e.into_inner()).0.take();
                 let (block, state) = (data.block as usize, state as usize);
                 std::thread::spawn(move || {
-                    larp_tracy::thread_name("xasync: asynchronous work");
+                    larp_gpu::threadpol::name("xasync: asynchronous work");
                     // (Its completion can run the title's callback on this thread.)
                     super::placement::title_thread();
                     let result = work.map_or(Err(E_ABORT), |work| work());

@@ -1,0 +1,295 @@
+//! Which of the process's threads pace the frame, named and, when asked,
+//! given another scheduling priority than they have.
+//!
+//! On a host with few processors (4 cores, 8 hardware threads in the test
+//! PC) the title's threads, the layer's and the host libraries' together use
+//! some six of the eight in the street, so the threads that pace the
+//! frame may wait for a processor while background work runs. The hypothesis
+//! this tests: running them first shortens the frame.
+//!
+//! Naming ([`tag`]) is unconditional and changes nothing but the thread's
+//! description (`SetThreadDescription`), so that samplers and tables can tell
+//! the threads apart: "title update", "title render", "title record N",
+//! "title submit", "title audio".
+//!
+//! `LARP_FRAME_THREADS=<policy>` (default `off`) changes priorities:
+//! - `frame`: the title's frame threads (update, render, recording, submit) at
+//!   least above normal;
+//! - `frame+bg`: also the layer's background workers (storage inflate and
+//!   streaming) at most below normal;
+//! - `frame+bg+audio`: also the audio emulation threads (the title's mixer,
+//!   which runs the layer's DSP, and the XMA decoder) at most below normal.
+//!
+//! Never above normal's next step and never real-time or time-critical. A
+//! thread's priority when it is first tagged (the title's own, which reaches
+//! Windows unchanged: the layer hooks only affinity and `CreateThread`) is its
+//! base: the policy only raises frame threads above it or lowers the others
+//! below it, and `off` puts the base back. A priority the title sets later
+//! stays until the next change of state.
+//!
+//! `LARP_FRAME_THREADS_ALTERNATE=<seconds>`: the policy is on and off in turn,
+//! each state for that many seconds in whole frame-rate windows (the frame-rate
+//! line's, five seconds), starting off, and the line after the frame-rate
+//! line says which state its window was in ([`window`]).
+
+use std::cell::Cell;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::{Mutex, OnceLock};
+
+/// What a thread is to the frame.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Role {
+    /// A title thread that records command lists.
+    Record,
+    /// The title's submitting and presenting thread.
+    Submit,
+    /// The title's update (simulation) thread.
+    Update,
+    /// The title's render thread.
+    Render,
+    /// The title's audio mixer thread, which runs the layer's DSP.
+    TitleAudio,
+    /// A layer thread of audio emulation (the XMA decoder).
+    Audio,
+    /// A layer worker whose work no frame waits for (storage inflate).
+    Background,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Class {
+    Frame,
+    Audio,
+    Background,
+}
+
+impl Role {
+    /// A thread tagged with several roles keeps the highest.
+    fn rank(self) -> u8 {
+        match self {
+            Role::TitleAudio | Role::Audio | Role::Background => 1,
+            Role::Record => 2,
+            Role::Submit => 3,
+            Role::Update => 4,
+            Role::Render => 5,
+        }
+    }
+    fn class(self) -> Class {
+        match self {
+            Role::TitleAudio | Role::Audio => Class::Audio,
+            Role::Background => Class::Background,
+            _ => Class::Frame,
+        }
+    }
+    fn name(self) -> &'static str {
+        match self {
+            Role::Record => "title record",
+            Role::Submit => "title submit",
+            Role::Update => "title update",
+            Role::Render => "title render",
+            Role::TitleAudio => "title audio",
+            Role::Audio => "audio",
+            Role::Background => "background",
+        }
+    }
+}
+
+/// What `LARP_FRAME_THREADS` asks for.
+#[derive(Clone, Copy, Default)]
+struct Policy {
+    frame: bool,
+    bg: bool,
+    audio: bool,
+}
+
+fn policy() -> Policy {
+    static POLICY: OnceLock<Policy> = OnceLock::new();
+    *POLICY.get_or_init(|| {
+        let text = std::env::var("LARP_FRAME_THREADS").unwrap_or_default();
+        let policy = match text.trim() {
+            "" | "off" => Policy::default(),
+            "frame" => Policy { frame: true, ..Policy::default() },
+            "frame+bg" => Policy { frame: true, bg: true, audio: false },
+            "frame+bg+audio" => Policy { frame: true, bg: true, audio: true },
+            other => {
+                tracing::warn!("LARP_FRAME_THREADS={other} is none of off, frame, frame+bg and frame+bg+audio; off is used");
+                Policy::default()
+            }
+        };
+        if policy.frame {
+            tracing::info!(
+                frame = policy.frame,
+                bg = policy.bg,
+                audio = policy.audio,
+                alternate_s = alternate().unwrap_or(0),
+                "frame threads: scheduling priorities by role (LARP_FRAME_THREADS)"
+            );
+        }
+        policy
+    })
+}
+
+/// `LARP_FRAME_THREADS_ALTERNATE=<seconds>`.
+fn alternate() -> Option<u64> {
+    static N: OnceLock<Option<u64>> = OnceLock::new();
+    *N.get_or_init(|| std::env::var("LARP_FRAME_THREADS_ALTERNATE").ok().and_then(|v| v.trim().parse::<u64>().ok()).filter(|&n| n >= 1))
+}
+
+/// Whether the policy is in force now.
+static ON: AtomicBool = AtomicBool::new(false);
+/// Whether [`ON`] was set from the environment yet.
+static STARTED: std::sync::Once = std::sync::Once::new();
+
+fn on() -> bool {
+    STARTED.call_once(|| {
+        // With an alternation the run starts off.
+        ON.store(policy().frame && alternate().is_none(), Relaxed);
+    });
+    ON.load(Relaxed)
+}
+
+/// A tagged thread: its id, a handle to set its priority from another
+/// thread (0: none), the priority it had when first tagged, and its role.
+struct Entry {
+    id: u32,
+    handle: usize,
+    base: i32,
+    role: Role,
+}
+
+static THREADS: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
+/// Recording threads named so far.
+static RECORDERS: AtomicU64 = AtomicU64::new(0);
+
+/// The priority a thread of this role has now, from its base.
+fn wanted(role: Role, base: i32, active: bool) -> i32 {
+    let p = policy();
+    if !active {
+        return base;
+    }
+    match role.class() {
+        Class::Frame if p.frame => base.max(1),
+        Class::Background if p.bg => base.min(-1),
+        Class::Audio if p.audio => base.min(-1),
+        _ => base,
+    }
+}
+
+#[cfg(windows)]
+fn set_priority(handle: usize, priority: i32) {
+    // SAFETY: a thread handle of ours with the right to set its priority.
+    unsafe { windows_sys::Win32::System::Threading::SetThreadPriority(handle as _, priority) };
+}
+
+/// The calling thread is of this role. Cheap after the first call of a role
+/// (a thread-local read), so the title's hot calls may make it.
+#[inline]
+pub fn tag(role: Role) {
+    thread_local! {
+        static RANK: Cell<u8> = const { Cell::new(0) };
+    }
+    if RANK.with(|r| r.get()) >= role.rank() {
+        return;
+    }
+    RANK.with(|r| r.set(role.rank()));
+    #[cfg(windows)]
+    tagged(role);
+}
+
+#[cfg(windows)]
+#[cold]
+fn tagged(role: Role) {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, GetCurrentThreadId, GetThreadPriority, OpenThread, SetThreadDescription, THREAD_QUERY_LIMITED_INFORMATION,
+        THREAD_SET_INFORMATION,
+    };
+    // SAFETY: the calling thread's own pseudo-handle, id and priority.
+    let (id, own) = unsafe { (GetCurrentThreadId(), GetCurrentThread()) };
+    let name = match role {
+        Role::Record => format!("title record {}", RECORDERS.fetch_add(1, Relaxed)),
+        other => other.name().to_owned(),
+    };
+    // Only the title's threads (and the layer's unnamed ones) are named: a layer thread with a name keeps it.
+    if matches!(role, Role::Record | Role::Submit | Role::Update | Role::Render | Role::TitleAudio) {
+        let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        // SAFETY: this thread, a NUL-terminated text.
+        unsafe { SetThreadDescription(own, wide.as_ptr()) };
+    }
+    let active = on();
+    let mut threads = THREADS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(entry) = threads.iter_mut().find(|e| e.id == id) {
+        entry.role = role;
+        let priority = wanted(role, entry.base, active);
+        set_priority(entry.handle, priority);
+        return;
+    }
+    // SAFETY: a plain query of this thread's priority and a handle for another thread's later use.
+    let (base, handle) = unsafe {
+        (GetThreadPriority(own), OpenThread(THREAD_SET_INFORMATION | THREAD_QUERY_LIMITED_INFORMATION, 0, id) as usize)
+    };
+    if policy().frame {
+        tracing::info!(thread = id, role = role.name(), base_priority = base, "frame threads: thread tagged");
+    }
+    if handle != 0 {
+        set_priority(handle, wanted(role, base, active));
+    }
+    threads.push(Entry { id, handle, base, role });
+}
+
+/// Names the calling thread: its description (which samplers and the
+/// debugger show) and the profiler's name for it. For threads the layer
+/// starts that `std::thread::Builder` did not name.
+pub fn name(name: &str) {
+    larp_tracy::thread_name(name);
+    #[cfg(windows)]
+    {
+        let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        // SAFETY: the calling thread's pseudo-handle and a NUL-terminated text.
+        unsafe { windows_sys::Win32::System::Threading::SetThreadDescription(windows_sys::Win32::System::Threading::GetCurrentThread(), wide.as_ptr()) };
+    }
+}
+
+/// What the audio path counts to show starvation, for the line after the
+/// frame-rate line (`larp-hle` sets it).
+static HEALTH: OnceLock<fn() -> String> = OnceLock::new();
+
+/// Sets what [`window`] says of the audio path's health.
+pub fn on_health(health: fn() -> String) {
+    let _ = HEALTH.set(health);
+}
+
+/// Called by the frame-rate line right after it: says which state the window
+/// it ended was in and the audio path's counters, and changes the state when
+/// the alternation says so. Says nothing with `LARP_FRAME_THREADS` off.
+pub(crate) fn window() {
+    static CHANGED: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    let p = policy();
+    if !p.frame {
+        return;
+    }
+    let state = on();
+    let health = HEALTH.get().map(|h| h()).unwrap_or_default();
+    tracing::info!(
+        "frame threads window: {} ({}); audio {health}",
+        if state { "on" } else { "off" },
+        match (p.frame, p.bg, p.audio) {
+            (_, true, true) => "frame+bg+audio",
+            (_, true, false) => "frame+bg",
+            _ => "frame",
+        }
+    );
+    let Some(seconds) = alternate() else { return };
+    let mut changed = CHANGED.lock().unwrap_or_else(|e| e.into_inner());
+    let since = *changed.get_or_insert_with(std::time::Instant::now);
+    // Whole windows: the state changes at this line once its time is up (a window may be a little over 5 s).
+    if since.elapsed().as_secs_f64() + 1.0 >= seconds as f64 {
+        *changed = Some(std::time::Instant::now());
+        let now = !state;
+        ON.store(now, Relaxed);
+        #[cfg(windows)]
+        for entry in THREADS.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+            if entry.handle != 0 {
+                set_priority(entry.handle, wanted(entry.role, entry.base, now));
+            }
+        }
+    }
+}

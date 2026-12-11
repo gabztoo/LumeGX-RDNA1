@@ -16,7 +16,14 @@
 //! `present` (swap chain).
 
 mod submitzones;
+mod bindhead;
+mod recordshortcuts;
+mod tablesteps;
+mod entrysteps;
+mod meshsteps;
 pub mod framewaits;
+pub mod threadpol;
+pub mod timeline;
 #[cfg(feature = "aftermath")]
 mod aftermath;
 mod allocators;
@@ -98,6 +105,7 @@ pub mod query;
 pub mod queue;
 mod queues;
 pub mod reflex;
+pub mod records_learned;
 pub mod regions;
 pub mod resource;
 pub mod root;
@@ -113,6 +121,7 @@ mod ambient;
 mod exposure;
 mod postsweep;
 mod census;
+mod drawcalls;
 mod memory;
 mod shadow;
 mod safecopy;

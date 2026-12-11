@@ -244,7 +244,7 @@ pub(crate) fn barriers(list: &ID3D12GraphicsCommandList, barriers: &[Option<D3D1
     let some: Vec<D3D12_RESOURCE_BARRIER> = barriers.iter().flatten().cloned().collect();
     if !some.is_empty() {
         // SAFETY: an open list; the buffers live as long as the process.
-        unsafe { list.ResourceBarrier(&some) };
+        unsafe { crate::drawcalls::timed(crate::drawcalls::Call::Barrier, || list.ResourceBarrier(&some)) };
     }
 }
 
