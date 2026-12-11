@@ -6,6 +6,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Added
+- **Counts by the title's render phase** (11/12/2026, diagnostics): `LARP_PHASE_COUNTS=1` prints per frame each
+  phase's draws, mesh dispatches, indirect executions and dispatches, its recording threads' time and the part
+  of it they ran, and per recording thread its time in phases; with `LARP_CARD_TIMES` the card's time by phase.
+  On an i3-10105 the eight recording threads ran only 31 to 53% of their time in phases: the processor, not one
+  thread, sets the frame. Device-removed reports now carry the addresses a batched mesh records command reads.
 - **Four storage workers on processors of 5 to 8 threads, from the LumeGX launcher** (11/12/2026): the
   layer starts one DirectStorage worker per logical processor (8 on an i3-10105). In one run on that PC
   with an RX 5700 XT, 8 workers and 4 taking reads in turn every 10 s (`LARP_DSTORAGE_WORKERS_ALTERNATE`,
@@ -245,6 +250,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   those of mesh programs run as records.
 
 ### Fixed
+- **Jason's bathroom (and a trailer in the first mission) no longer removes the device on cards without mesh
+  shaders** (11/12/2026): entering the bathroom starts the mirror's reflection, whose stencil prepass
+  `95a773fcf109943d` (`MS_VS_TransformD_PositionOnly` with `PS_Prepass_StencilCulling`), run as mesh records,
+  read at an address no memory holds and the card was lost (four removals on an RX 5700 XT, reproduced from the
+  player's save; issue #11 is the same program). It is now left out on such cards from the start
+  (`LARP_MIRROR_PREPASS=1` draws it); nothing was seen missing in the mirror. Ruled out by runs: card memory,
+  heap slots reused early, textures read as buffers, its root arguments, the card running behind the title.
+  The root cause in the shader is still open.
+- **A card that stalls near its budget counts as full** (11/12/2026): the automatic texture drop
+  (`LARP_TEXTURE_AUTO`) waited for 128 MB past the budget for 5 s; it now also acts after 2 s within 160 MB of
+  the budget with the layer waiting 250 ms or more of each second on the card, the sign of the system paging
+  the card's memory. `LARP_TEXTURE_AUTO_STALL=0` leaves this out.
 - **The alias pool stays in card memory when the card runs full** (11/12/2026, cards of 8 GB): the pool's
   heaps (the title's render targets and depth buffers) are now at `D3D12_RESIDENCY_PRIORITY_HIGH`, as
   LarpCity (#3789, #4650) and VODKA 0.5.3 have them: at the default priority they were the first thing
