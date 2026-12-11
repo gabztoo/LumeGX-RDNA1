@@ -14700,6 +14700,22 @@ fn in_flight(history: &[D3D12_AUTO_BREADCRUMB_OP], markers: &[(u32, String)], do
             }
         }
     }
+    // The batched mesh records' notes around the window, whole (their addresses,
+    // `crate::draw` `batched_detail`): a batch's clamps follow a barrier that waits for the
+    // draws before them by their vertex stage only, so those draws' pixel work can run beside
+    // the clamps, and the compute passes after the window read the roots that may be bad.
+    let near: Vec<String> = markers
+        .iter()
+        .filter(|(at, s)| {
+            let at = *at as usize;
+            at + 24 >= from && at <= to + 24 && !(from..to).contains(&at) && s.starts_with("records ")
+        })
+        .take(16)
+        .map(|(at, s)| format!("note {at}: {}", s.chars().take(900).collect::<String>()))
+        .collect();
+    if !near.is_empty() {
+        text.push_str(&format!("; batched notes around it: {}", near.join("; ")));
+    }
     text
 }
 
