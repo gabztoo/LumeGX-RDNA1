@@ -34,8 +34,10 @@
 //!   title retry refused loads tens of thousands of times a frame and shed
 //!   slowly, so nothing here moves it; the player can ask for coarser
 //!   streamed textures (the texture detail, [`ask_texture_drop`]), which the
-//!   title then streams by its own level choice; on a card that stays full
-//!   the layer takes a level off by itself, for the run ([`second`]);
+//!   title then streams by its own level choice; on a card that stays full,
+//!   or stalls near its budget (the layer waiting on it while the system
+//!   pages its memory, [`NEAR`]), the layer takes a level off by itself, for
+//!   the run ([`second`]);
 //! - the rest is required and is never refused.
 //!
 //! What was given up is counted in every build and said with the account's
@@ -282,9 +284,41 @@ const FULL_SECONDS: u32 = 5;
 /// another is: the title drops the levels through its own jobs.
 const SETTLE_SECONDS: u32 = 30;
 
+/// A card that pages before its use is past the budget: the use this close to it, or past
+/// it, with the layer waiting on the card [`STALL_WAIT_MS`] of a second. The system starts
+/// to move memory near the budget, and the card then waits on the PC's memory. The user's
+/// device removal of 2026-12-11 (RX 5700 XT, 13:11 local): the waits on the card were 0.0 ms
+/// a frame for the whole session, then 32 to 39 ms a frame for 15 s with the use 75 to 123
+/// MB under the budget (streamed textures 86 to 1,180 MB in two minutes), the use passed the
+/// budget by 10 MB and the device was removed 6 s later, a full card never seen.
+const NEAR: u64 = 160 << 20;
+/// Milliseconds of a second the layer waited on the card that make a stalled second (the
+/// user's stall: 32 to 39 ms a frame at 9 to 12 frames a second, 300 to 450 ms).
+const STALL_WAIT_MS: u64 = 250;
+/// Stalled seconds in a row that make a full card: a heavy scene that waits on the card for
+/// a moment near the budget is not one.
+const STALL_SECONDS: u32 = 2;
+
+/// Whether a card that stalls near its budget counts as full ([`NEAR`];
+/// `LARP_TEXTURE_AUTO_STALL`, on unless `0` / `off`).
+fn stall_asked() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::perf_flags::env_bool(&ON, "LARP_TEXTURE_AUTO_STALL", "a card that stalls near its budget counts as full")
+}
+
+/// Microseconds the layer waited on the card since the last [`second`] (`crate::host`).
+static WAITED_US: AtomicU64 = AtomicU64::new(0);
+
+/// The layer waited `us` microseconds on the card (a submission's lists to finish).
+pub(crate) fn waited_on_card(us: u64) {
+    WAITED_US.fetch_add(us, Relaxed);
+}
+
 /// The watch on a full card, a step a second ([`Watch::step`]).
 #[derive(Debug, Default)]
 struct Watch {
+    /// Seconds in a row the card stalled near its budget ([`NEAR`]).
+    stalled: u32,
     /// Seconds in a row the use was [`FULL_PAST`] past the budget.
     past: u32,
     /// Seconds left of [`SETTLE_SECONDS`].
@@ -305,23 +339,35 @@ enum Act {
 }
 
 impl Watch {
-    /// Whether the card counts as full.
+    /// Whether the card counts as full: past the budget by [`FULL_PAST`],
+    /// or stalling near it ([`NEAR`]).
     fn full(&self) -> bool {
-        self.past >= FULL_SECONDS
+        self.past >= FULL_SECONDS || self.stalls()
     }
 
-    /// A second with `used` of the system's `budget` in use; `may_drop`:
+    /// Whether the card counts as full by its stalls alone.
+    fn stalls(&self) -> bool {
+        self.stalled >= STALL_SECONDS
+    }
+
+    /// A second with `used` of the system's `budget` in use and `waited_ms`
+    /// of it the layer waited on the card (0 leaves stalls out); `may_drop`:
     /// a level can be taken off the streamed textures.
-    fn step(&mut self, used: u64, budget: u64, may_drop: bool) -> Act {
+    fn step(&mut self, used: u64, budget: u64, waited_ms: u64, may_drop: bool) -> Act {
         self.settle = self.settle.saturating_sub(1);
+        let stalling = used.saturating_add(NEAR) > budget && waited_ms >= STALL_WAIT_MS;
+        self.stalled = if stalling { self.stalled.saturating_add(1) } else { 0 };
         if used <= budget.saturating_add(FULL_PAST) {
             self.past = 0;
-            if used <= budget {
+            if used <= budget && !stalling {
                 self.said = false;
             }
-            return Act::Nothing;
+            if !self.stalls() {
+                return Act::Nothing;
+            }
+        } else {
+            self.past = self.past.saturating_add(1);
         }
-        self.past = self.past.saturating_add(1);
         if !self.full() || self.settle > 0 {
             return Act::Nothing;
         }
@@ -334,7 +380,7 @@ impl Watch {
     }
 }
 
-static WATCH: Mutex<Watch> = Mutex::new(Watch { past: 0, settle: 0, said: false });
+static WATCH: Mutex<Watch> = Mutex::new(Watch { stalled: 0, past: 0, settle: 0, said: false });
 
 /// Whether the layer takes levels off the streamed textures by itself on a
 /// full card (`LARP_TEXTURE_AUTO`, on unless `0` / `off`).
@@ -349,16 +395,29 @@ fn auto_drop_asked() -> bool {
 /// [`SETTLE_SECONDS`] later while it stays full; with none left to take (or
 /// `LARP_TEXTURE_AUTO=0`, or a build without the band choice) it is said
 /// once, with what the player can lower. The system's own budget, not the
-/// launch's (`--card-budget`): past that one nothing slows.
+/// launch's (`--card-budget`): past that one nothing slows. A card that
+/// stalls near its budget for [`STALL_SECONDS`] ([`NEAR`]) counts as full
+/// too: it pages before the use shows it past the budget.
 pub(crate) fn second(used: u64, budget: u64) {
     let may_drop = TEXTURE_DROP_PLACED.load(Relaxed) && texture_drop() < MOST_TEXTURE_DROP && auto_drop_asked();
-    let (act, past) = {
+    let waited_ms = WAITED_US.swap(0, Relaxed) / 1000;
+    let waits = if stall_asked() { waited_ms } else { 0 };
+    let (act, past, stalled) = {
         let mut w = WATCH.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let act = w.step(used, budget, may_drop);
+        let act = w.step(used, budget, waits, may_drop);
         FULL.store(w.full(), Relaxed);
-        (act, w.past)
+        (act, w.past, (w.past < FULL_SECONDS && w.stalls()).then_some(w.stalled))
     };
     let mb = |b: u64| b >> 20;
+    if let (Some(seconds), Act::Drop | Act::Say) = (stalled, &act) {
+        tracing::warn!(
+            "card memory: the card stalls near its budget, {} MB in use of {} MB with the layer waiting on it {waited_ms} ms \
+             of the last second, for {seconds} s: the system pages the card's memory (LARP_TEXTURE_AUTO_STALL=0 leaves this \
+             out)",
+            mb(used),
+            mb(budget),
+        );
+    }
     match act {
         Act::Nothing => {}
         Act::Drop => {
@@ -624,8 +683,16 @@ mod full_card_tests {
     /// `seconds` steps at `past` MB past the budget; the acts that were not
     /// [`Act::Nothing`], with the second of each.
     fn run(w: &mut Watch, seconds: u32, past: i64, may_drop: bool) -> Vec<(u32, Act)> {
+        waiting(w, seconds, past, 0, may_drop)
+    }
+
+    /// [`run`] with the layer waiting `waited_ms` of each second on the card.
+    fn waiting(w: &mut Watch, seconds: u32, past: i64, waited_ms: u64, may_drop: bool) -> Vec<(u32, Act)> {
         let used = (BUDGET as i64 + past * (1 << 20)) as u64;
-        (1..=seconds).map(|s| (s, w.step(used, BUDGET, may_drop))).filter(|(_, a)| *a != Act::Nothing).collect()
+        (1..=seconds)
+            .map(|s| (s, w.step(used, BUDGET, waited_ms, may_drop)))
+            .filter(|(_, a)| *a != Act::Nothing)
+            .collect()
     }
 
     #[test]
@@ -670,6 +737,54 @@ mod full_card_tests {
         assert_eq!(run(&mut w, 5, 193, true), [(5, Act::Drop)]);
         // Still full after the level had its time, none left.
         assert_eq!(run(&mut w, 120, 193, false), [(30, Act::Say)]);
+    }
+
+    #[test]
+    fn the_users_stall_of_2026_12_11_drops_a_level_before_the_removal() {
+        // Waits of 0 ms with the use 300 MB under the budget, then 32 to 39 ms a frame at
+        // 9 to 12 frames a second (about 350 ms a second) 123 to 75 MB under it.
+        let mut w = Watch::default();
+        assert_eq!(waiting(&mut w, 60, -300, 0, true), []);
+        assert_eq!(waiting(&mut w, 1, -123, 350, true), []);
+        assert_eq!(waiting(&mut w, 1, -110, 380, true), [(1, Act::Drop)]);
+        assert!(w.full());
+        // The level is given its time before another.
+        assert_eq!(waiting(&mut w, 29, -75, 350, true), []);
+        assert_eq!(waiting(&mut w, 1, -75, 350, true), [(1, Act::Drop)]);
+    }
+
+    #[test]
+    fn waits_far_from_the_budget_drop_nothing() {
+        // A scene that waits on the card with room to spare is the card's work, not paging.
+        let mut w = Watch::default();
+        assert_eq!(waiting(&mut w, 600, -400, 900, true), []);
+        assert!(!w.full());
+    }
+
+    #[test]
+    fn a_moment_of_waiting_near_the_budget_drops_nothing() {
+        let mut w = Watch::default();
+        for _ in 0..50 {
+            assert_eq!(waiting(&mut w, 1, -50, 400, true), []);
+            assert_eq!(waiting(&mut w, 1, -50, 100, true), []);
+        }
+        assert!(!w.full());
+    }
+
+    #[test]
+    fn short_waits_near_the_budget_drop_nothing() {
+        // Issue 2's runs a little past the budget ran well: their waits stay under a stall's.
+        let mut w = Watch::default();
+        assert_eq!(waiting(&mut w, 600, 37, 120, true), []);
+    }
+
+    #[test]
+    fn a_stall_with_nothing_to_drop_is_said_once_until_it_ends() {
+        let mut w = Watch::default();
+        assert_eq!(waiting(&mut w, 30, -60, 400, false), [(2, Act::Say)]);
+        // Waits end, the use stays under the budget: said again at the next stall.
+        assert_eq!(waiting(&mut w, 1, -60, 0, false), []);
+        assert_eq!(waiting(&mut w, 30, -60, 400, false), [(2, Act::Say)]);
     }
 }
 
