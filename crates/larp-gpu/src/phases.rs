@@ -14,7 +14,7 @@
 
 use std::cell::Cell;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 
 /// The kinds of commands counted.
 #[derive(Clone, Copy)]
@@ -48,24 +48,72 @@ pub fn names(names: Vec<&'static str>) {
     let _ = NAMES.set(names);
 }
 
-/// Per phase: commands of each kind, nanoseconds, and calls.
+/// Per phase: commands of each kind, nanoseconds, the thread's own cycles (the time it ran,
+/// `QueryThreadCycleTime`), and calls.
 struct Totals {
     kinds: [AtomicU64; KINDS],
     ns: AtomicU64,
+    cycles: AtomicU64,
     calls: AtomicU64,
 }
 
 static TOTALS: [Totals; PHASES] = [const {
-    Totals { kinds: [const { AtomicU64::new(0) }; KINDS], ns: AtomicU64::new(0), calls: AtomicU64::new(0) }
+    Totals {
+        kinds: [const { AtomicU64::new(0) }; KINDS],
+        ns: AtomicU64::new(0),
+        cycles: AtomicU64::new(0),
+        calls: AtomicU64::new(0),
+    }
 }; PHASES];
+
+/// Threads told apart (the first this many that record a phase).
+const THREADS: usize = 64;
+/// Per thread: its id, its time and cycles inside phases, and its time by phase.
+static TIDS: [AtomicU32; THREADS] = [const { AtomicU32::new(0) }; THREADS];
+static THREAD_NS: [AtomicU64; THREADS] = [const { AtomicU64::new(0) }; THREADS];
+static THREAD_CYCLES: [AtomicU64; THREADS] = [const { AtomicU64::new(0) }; THREADS];
+static BY_THREAD: [[AtomicU64; PHASES]; THREADS] = [const { [const { AtomicU64::new(0) }; PHASES] }; THREADS];
+static NEXT_SLOT: AtomicUsize = AtomicUsize::new(0);
 
 thread_local! {
     /// The phase this thread records now.
     static NOW: Cell<usize> = const { Cell::new(OUTSIDE) };
-    /// Since when this thread's time goes to [`NOW`] (none before its first phase).
-    static SINCE: Cell<Option<std::time::Instant>> = const { Cell::new(None) };
+    /// Since when this thread's time goes to [`NOW`] (none before its first phase), and its
+    /// cycles then.
+    static SINCE: Cell<Option<(std::time::Instant, u64)>> = const { Cell::new(None) };
     /// This thread's commands since [`SINCE`].
     static COUNTS: [Cell<u64>; KINDS] = const { [const { Cell::new(0) }; KINDS] };
+    /// This thread's slot in the per-thread sums (`usize::MAX`: none yet; past [`THREADS`]: not
+    /// told apart).
+    static SLOT: Cell<usize> = const { Cell::new(usize::MAX) };
+}
+
+/// The cycles this thread has run (`QueryThreadCycleTime`; counted at the timestamp counter's
+/// rate on a host with an invariant one).
+fn thread_cycles() -> u64 {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn QueryThreadCycleTime(thread: *mut std::ffi::c_void, cycles: *mut u64) -> i32;
+    }
+    let mut cycles = 0u64;
+    // SAFETY: the pseudo-handle of the calling thread and a local to write.
+    unsafe { QueryThreadCycleTime(windows_sys::Win32::System::Threading::GetCurrentThread(), &mut cycles) };
+    cycles
+}
+
+/// This thread's slot, taken at its first phase.
+fn slot() -> usize {
+    let s = SLOT.get();
+    if s != usize::MAX {
+        return s;
+    }
+    let s = NEXT_SLOT.fetch_add(1, Relaxed);
+    if s < THREADS {
+        // SAFETY: plain query of the calling thread's id.
+        TIDS[s].store(unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() }, Relaxed);
+    }
+    SLOT.set(s);
+    s
 }
 
 /// A command of `kind` recorded on this thread.
@@ -88,10 +136,37 @@ fn settle(now: std::time::Instant) {
             }
         }
     });
-    if let Some(since) = SINCE.get() {
-        t.ns.fetch_add(now.saturating_duration_since(since).as_nanos() as u64, Relaxed);
+    let cycles = thread_cycles();
+    if let Some((since, since_cycles)) = SINCE.get() {
+        let ns = now.saturating_duration_since(since).as_nanos() as u64;
+        let ran = cycles.saturating_sub(since_cycles);
+        t.ns.fetch_add(ns, Relaxed);
+        t.cycles.fetch_add(ran, Relaxed);
+        if phase != OUTSIDE {
+            let s = slot();
+            if s < THREADS {
+                THREAD_NS[s].fetch_add(ns, Relaxed);
+                THREAD_CYCLES[s].fetch_add(ran, Relaxed);
+                BY_THREAD[s][phase].fetch_add(ns, Relaxed);
+            }
+        }
     }
-    SINCE.set(Some(now));
+    SINCE.set(Some((now, cycles)));
+}
+
+/// The timestamp counter's ticks a millisecond, measured between two reports.
+fn ticks_per_ms() -> Option<f64> {
+    static LAST: std::sync::Mutex<Option<(u64, std::time::Instant)>> = std::sync::Mutex::new(None);
+    // SAFETY: reading the timestamp counter has no preconditions on x86-64.
+    let tsc = unsafe { core::arch::x86_64::_rdtsc() };
+    let now = std::time::Instant::now();
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let rate = last.and_then(|(t0, i0)| {
+        let ms = now.saturating_duration_since(i0).as_secs_f64() * 1e3;
+        (ms > 100.0).then(|| tsc.saturating_sub(t0) as f64 / ms)
+    });
+    *last = Some((tsc, now));
+    rate
 }
 
 /// A phase started on this thread; what it was in before, for [`leave`].
@@ -119,11 +194,17 @@ pub(crate) fn report(frames: f64) {
     }
     let frames = frames.max(1.0);
     let names = NAMES.get();
+    let name_of = |phase: usize| names.and_then(|n| n.get(phase)).map_or_else(|| format!("phase {phase}"), |n| (*n).to_owned());
+    // Cycles to ms; the first report has no rate yet (its cycles are dropped).
+    let rate = ticks_per_ms();
+    let ran_ms = |cycles: u64| rate.map_or(0.0, |r| cycles as f64 / r / frames);
     let mut rows: Vec<(f64, String)> = Vec::new();
     let mut all = [0.0f64; KINDS + 1];
+    let mut all_ran = 0.0f64;
     for (phase, t) in TOTALS.iter().enumerate() {
         let kinds: Vec<f64> = t.kinds.iter().map(|k| k.swap(0, Relaxed) as f64 / frames).collect();
         let ms = t.ns.swap(0, Relaxed) as f64 / 1e6 / frames;
+        let ran = ran_ms(t.cycles.swap(0, Relaxed));
         let calls = t.calls.swap(0, Relaxed) as f64 / frames;
         if ms < 0.05 && kinds.iter().all(|&k| k < 0.5) {
             continue;
@@ -143,15 +224,44 @@ pub(crate) fn report(frames: f64) {
             continue;
         }
         all[KINDS] += ms;
-        let name = names.and_then(|n| n.get(phase)).map_or_else(|| format!("phase {phase}"), |n| (*n).to_owned());
+        all_ran += ran;
+        let name = name_of(phase);
         rows.push((
             ms,
             format!(
-                "{name}: {ms:.1} ms, {:.0} draws, {:.0} mesh, {:.0} indirect, {:.0} dispatches, {calls:.1} calls",
+                "{name}: {ms:.1} ms, {:.0} draws, {:.0} mesh, {:.0} indirect, {:.0} dispatches, {calls:.1} calls, ran \
+                 {ran:.1} ms",
                 kinds[0], kinds[1], kinds[2], kinds[3]
             ),
         ));
     }
+    // By thread: its time inside phases, the part of it it ran, and its heaviest phases.
+    let mut threads: Vec<(f64, String)> = Vec::new();
+    for s in 0..NEXT_SLOT.load(Relaxed).min(THREADS) {
+        let ms = THREAD_NS[s].swap(0, Relaxed) as f64 / 1e6 / frames;
+        let ran = ran_ms(THREAD_CYCLES[s].swap(0, Relaxed));
+        let mut by: Vec<(f64, usize)> = BY_THREAD[s]
+            .iter()
+            .enumerate()
+            .map(|(p, a)| (a.swap(0, Relaxed) as f64 / 1e6 / frames, p))
+            .filter(|&(ms, _)| ms >= 0.5)
+            .collect();
+        if ms < 0.5 {
+            continue;
+        }
+        by.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let heaviest: Vec<String> = by.iter().take(6).map(|(ms, p)| format!("{} {ms:.1}", name_of(*p))).collect();
+        threads.push((
+            ms,
+            format!("thread {} ({s}): {ms:.1} ms, ran {ran:.1} ms [{}]", TIDS[s].load(Relaxed), heaviest.join(", ")),
+        ));
+    }
+    threads.sort_by(|a, b| b.0.total_cmp(&a.0));
+    tracing::info!(
+        "render phases by recording thread per frame (LARP_PHASE_COUNTS; time inside phases, the part the thread ran \
+         by its cycles; all phases ran {all_ran:.1} ms): {}",
+        threads.into_iter().map(|t| t.1).collect::<Vec<_>>().join("; ")
+    );
     rows.sort_by(|a, b| b.0.total_cmp(&a.0));
     tracing::info!(
         "render phases per frame (LARP_PHASE_COUNTS; recording threads' time summed): all {:.1} ms, {:.0} draws, {:.0} \
