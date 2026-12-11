@@ -94,7 +94,8 @@ pub(crate) fn part(site: usize, nanos: u64, n: u64) {
 }
 
 /// The eight pipelines whose binds took the most time among those over 100 us
-/// a bind, each with its bind's timed parts.
+/// a bind, each with its bind's timed parts, and every mesh pipeline run as
+/// records together.
 fn heavy_binds(frames: f64) -> String {
     let taken = PARTS.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
     let mut by: HashMap<String, HashMap<usize, Entry>> = HashMap::new();
@@ -106,12 +107,25 @@ fn heavy_binds(frames: f64) -> String {
         s.nanos += e.nanos;
     }
     let bind = |parts: &HashMap<usize, Entry>| parts.get(&crate::list::SITE_BIND).copied().unwrap_or_default();
+    // Every mesh pipeline run as records together: their binds are under 100 us
+    // each, but thousands a frame.
+    let mut records: HashMap<usize, Entry> = HashMap::new();
+    for (_, parts) in by.iter().filter(|(name, _)| name.ends_with("+records")) {
+        for (site, e) in parts {
+            let s = records.entry(*site).or_default();
+            s.count += e.count;
+            s.nanos += e.nanos;
+        }
+    }
     let mut rows: Vec<(String, HashMap<usize, Entry>)> =
         by.into_iter().filter(|(_, parts)| bind(parts).nanos > 100_000 * bind(parts).count.max(1)).collect();
+    if bind(&records).count > 0 {
+        rows.push(("all mesh pipelines run as records".to_owned(), records));
+    }
     rows.sort_by(|a, b| bind(&b.1).nanos.cmp(&bind(&a.1).nanos));
     let rows: Vec<String> = rows
         .iter()
-        .take(8)
+        .take(9)
         .map(|(name, parts)| {
             let mut sites: Vec<(&usize, &Entry)> = parts.iter().filter(|(_, e)| e.nanos > 0).collect();
             sites.sort_by_key(|(site, _)| **site);
@@ -210,14 +224,23 @@ fn threads_line(frames: f64) -> String {
     format!("{} threads, {all:.1} ms together: {}", ms.len(), ms.iter().take(12).map(|ms| format!("{ms:.1}")).collect::<Vec<_>>().join(" "))
 }
 
-/// The steps of an indirect execution ([`crate::draw::State::execute_indirect`]).
-pub(crate) const STEPS: [&str; 6] = [
+/// The steps of an indirect execution ([`crate::draw::State::execute_indirect`]),
+/// then those of a mesh pipeline run as mesh records, direct, indirect or
+/// gathered into a batch (`State::dispatch_mesh_records`,
+/// `State::mesh_records_indirect`, `State::defer_mesh`, `State::flush_mesh`).
+pub(crate) const STEPS: [&str; 12] = [
     "the gathered mesh executions run first (flush_mesh)",
     "the arguments found (the title's buffer, its counter, the signature)",
     "the arguments bounded (clamped or split into a scratch buffer)",
     "a mesh pipeline run as mesh records (its own passes)",
     "the bind",
     "the driver's call (ExecuteIndirect)",
+    "of the mesh records: the indirect arguments' clamp (indirect::mesh_records_args)",
+    "of the mesh records: the compute pass's bind (the title's mesh-stage roots as its own)",
+    "of the mesh records: the draw's bind (its pipeline, roots, vertex inputs, targets)",
+    "of the mesh records: the passes recorded (barriers, records' place, dispatch, draw)",
+    "of the mesh records: an execution gathered for a batch (defer_mesh, after its binds)",
+    "of the mesh records: a batch run (flush_mesh with executions in it)",
 ];
 pub(crate) const STEP_FLUSH: usize = 0;
 pub(crate) const STEP_FIND: usize = 1;
@@ -225,9 +248,15 @@ pub(crate) const STEP_BOUND: usize = 2;
 pub(crate) const STEP_RECORDS: usize = 3;
 pub(crate) const STEP_BIND: usize = 4;
 pub(crate) const STEP_CALL: usize = 5;
+pub(crate) const STEP_R_CLAMP: usize = 6;
+pub(crate) const STEP_R_BIND_CS: usize = 7;
+pub(crate) const STEP_R_BIND_DRAW: usize = 8;
+pub(crate) const STEP_R_RECORD: usize = 9;
+pub(crate) const STEP_R_DEFER: usize = 10;
+pub(crate) const STEP_R_FLUSH: usize = 11;
 
-static STEP_NANOS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
-static STEP_COUNT: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+static STEP_NANOS: [AtomicU64; STEPS.len()] = [const { AtomicU64::new(0) }; STEPS.len()];
+static STEP_COUNT: [AtomicU64; STEPS.len()] = [const { AtomicU64::new(0) }; STEPS.len()];
 
 /// The time from one step's end to the next's (`None` with the census off).
 pub(crate) struct Laps(Option<Instant>);

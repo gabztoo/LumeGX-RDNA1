@@ -3598,6 +3598,11 @@ impl State {
         if list.pass_state_left() {
             self.set_again(list);
         }
+        // An alias pool clear of ours (`LARP_ALIAS_CLEAR_UAV`) set its own descriptor heap.
+        if list.heaps_left() {
+            self.host_heaps = [0; 2];
+            self.host_roots = [0; 2];
+        }
         if compute || crate::cardzones::draws_by_pipeline() {
             crate::cardzones::mark(list, p.pso.as_raw() as u64, || crate::cardzones::pipeline(p));
         } else {
@@ -5597,7 +5602,8 @@ impl State {
         if x == 0 {
             return true;
         }
-        if !self.bind_mesh_records(list, p, r) {
+        let mut laps = crate::census::Laps::start();
+        if !self.bind_mesh_records(list, p, r, &mut laps) {
             return false;
         }
         #[cfg(feature = "diagnostics")]
@@ -5680,6 +5686,7 @@ impl State {
             // (the title's index buffer is set again at its next indexed draw)
             self.input_index = None;
         }
+        laps.lap(crate::census::STEP_R_RECORD);
         self.mesh_records_done(list, p, r, base);
         true
     }
@@ -5689,16 +5696,24 @@ impl State {
     /// (and their tables) in the compute ones' place, then the draw's (our vertex shader and
     /// the title's pixel stage), which leaves the draw's pipeline set. False if either cannot
     /// run.
-    fn bind_mesh_records(&mut self, list: &HostList, p: &HostPipeline, r: &MeshRecords) -> bool {
+    fn bind_mesh_records(
+        &mut self,
+        list: &HostList,
+        p: &HostPipeline,
+        r: &MeshRecords,
+        laps: &mut crate::census::Laps,
+    ) -> bool {
         std::mem::swap(&mut self.graphics, &mut self.compute);
         self.table_slots.swap(0, 1);
         let bound = self.bind(list, &r.cs, true);
         std::mem::swap(&mut self.graphics, &mut self.compute);
         self.table_slots.swap(0, 1);
+        laps.lap(crate::census::STEP_R_BIND_CS);
         if !bound || !self.bind(list, p, false) || !self.input_buffers(list, p.slots, false) {
             return false;
         }
         self.targets_used(list);
+        laps.lap(crate::census::STEP_R_BIND_DRAW);
         true
     }
 
@@ -5711,11 +5726,18 @@ impl State {
         list.keep(&r.cs.pso);
         list.keep(&r.cs.root);
         self.host_pipeline = p.pso.as_raw() as usize;
-        if self.topology_set {
-            self.set_topology(list, self.topology);
-        }
+        self.title_topology_again(list);
         #[cfg(feature = "diagnostics")]
         self.note_views(list, false, None);
+    }
+
+    /// After passes of ours that left a triangle list on the host list (a mesh pipeline run
+    /// as records): the title's topology on the list again, where it maps to another one.
+    /// [`Self::set_topology`] would skip it, its cache still holding the title's.
+    fn title_topology_again(&mut self, list: &HostList) {
+        if self.topology_set && host_topology(self.topology) != TRIANGLE_LIST {
+            emit_topology(list, self.topology);
+        }
     }
 
     /// Where in the records' buffer the next part of a mesh dispatch run as records writes its
@@ -5807,7 +5829,8 @@ impl State {
         // (an earlier pass of the layer's may have bound its own compute pipeline and root)
         self.host_pipeline = 0;
         self.host_roots[1] = 0;
-        if !self.bind_mesh_records(list, p, r) {
+        let mut laps = crate::census::Laps::start();
+        if !self.bind_mesh_records(list, p, r, &mut laps) {
             return false;
         }
         crate::meshsteps::lap(crate::meshsteps::Step::D_BIND);
@@ -5860,6 +5883,7 @@ impl State {
         }
         crate::meshsteps::lap(crate::meshsteps::Step::D_PUSH);
         drop(_steps);
+        laps.lap(crate::census::STEP_R_DEFER);
         if self.deferred.len() >= crate::meshrecords::batch_size() {
             crate::meshsteps::reason(crate::meshsteps::Ctr::R_FULL);
             self.flush_mesh(list);
@@ -5885,6 +5909,7 @@ impl State {
         let shortcuts = crate::recordshortcuts::on();
         crate::meshsteps::flush_begin(why, self.deferred.len());
         let _ctx = crate::meshsteps::enter(2);
+        let mut laps = crate::census::Laps::start();
         let items = std::mem::take(&mut self.deferred);
         let Some(buffer) = crate::meshrecords::records() else {
             return;
@@ -6018,9 +6043,7 @@ impl State {
         self.host_roots = [0, 0];
         self.sent.begin(false);
         self.sent.begin(true);
-        if self.topology_set {
-            self.set_topology(list, self.topology);
-        }
+        self.title_topology_again(list);
         // A direct mesh dispatch after the batch waits for its draws before writing the
         // records' buffer again (`State::records_place`: as a list's first part).
         self.records_ring = (0, 0);
@@ -6028,6 +6051,7 @@ impl State {
         drop(items);
         drop(args);
         lap(Step::F_DROP);
+        laps.lap(crate::census::STEP_R_FLUSH);
         if let Some(started) = timed {
             crate::list::recorded(crate::list::SITE_FLUSH, started);
         }
@@ -6087,12 +6111,14 @@ impl State {
         if base.is_none() && per_part < 65_535 {
             once!("mesh records: an indirect mesh dispatch with no group base, its groups past one part dropped");
         }
+        let mut laps = crate::census::Laps::start();
         let Some((args, at)) =
             crate::indirect::mesh_records_args(list, src, count, stride, max, per_part, r.corners, indexed)
         else {
             once!("mesh records: indirect mesh dispatches dropped (no clamp or a layout it does not take)");
             return false;
         };
+        laps.lap(crate::census::STEP_R_CLAMP);
         let written = crate::indirect::record_parts(per_part);
         let (Some(dispatch), Some(draw)) = (
             host_signature(2, crate::indirect::RECORD_PART_BYTES as u32),
@@ -6104,7 +6130,7 @@ impl State {
         // (The clamp bound its own compute pipeline and root.)
         self.host_pipeline = 0;
         self.host_roots[1] = 0;
-        if !self.bind_mesh_records(list, p, r) {
+        if !self.bind_mesh_records(list, p, r, &mut laps) {
             return false;
         }
         #[cfg(feature = "diagnostics")]
@@ -6172,6 +6198,7 @@ impl State {
             self.input_index = None;
         }
         list.keep(&args);
+        laps.lap(crate::census::STEP_R_RECORD);
         self.mesh_records_done(list, p, r, base);
         true
     }
@@ -8969,15 +8996,42 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
     }
 }
 
-fn emit_topology(list: &HostList, topology: u32) {
-    let host = match topology {
-        RECTANGLES => 4,
-        TRIANGLE_FAN | LINE_LOOP | QUADS | QUAD_STRIP => {
-            once!(topology, "topology: a console topology is drawn as a triangle list");
-            4
-        }
+/// D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST.
+const TRIANGLE_LIST: u32 = 4;
+
+/// The host topology title topology `topology` is drawn with: the console-only ones as a
+/// triangle list (see [`crate::primitive`]).
+fn host_topology(topology: u32) -> u32 {
+    match topology {
+        RECTANGLES | TRIANGLE_FAN | LINE_LOOP | QUADS | QUAD_STRIP => TRIANGLE_LIST,
         t => t,
-    };
+    }
+}
+
+#[cfg(test)]
+mod topology_tests {
+    use super::*;
+
+    /// The console-only topologies are drawn as a triangle list, the others as they are: a
+    /// title topology of another kind is set on the host list again after a mesh pipeline run
+    /// as records ([`State::title_topology_again`]).
+    #[test]
+    fn console_topologies_are_triangle_lists() {
+        for t in [RECTANGLES, TRIANGLE_FAN, LINE_LOOP, QUADS, QUAD_STRIP, TRIANGLE_LIST] {
+            assert_eq!(host_topology(t), TRIANGLE_LIST, "{t}");
+        }
+        // point list, line list, line strip, triangle strip
+        for t in [1, 2, 3, 5] {
+            assert_eq!(host_topology(t), t);
+        }
+    }
+}
+
+fn emit_topology(list: &HostList, topology: u32) {
+    if matches!(topology, TRIANGLE_FAN | LINE_LOOP | QUADS | QUAD_STRIP) {
+        once!(topology, "topology: a console topology is drawn as a triangle list");
+    }
+    let host = host_topology(topology);
     // SAFETY: an open list.
     unsafe {
         list.list

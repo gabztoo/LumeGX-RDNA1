@@ -2286,6 +2286,10 @@ pub(crate) struct HostList {
     /// signature, pipeline, target, viewport, scissor and topology
     /// ([`HostList::pass_state_left`]).
     pass_state: std::sync::atomic::AtomicBool,
+    /// An alias pool clear of ours (`crate::barriers`, `LARP_ALIAS_CLEAR_UAV`)
+    /// set a descriptor heap of its own on the list
+    /// ([`HostList::note_heaps_left`]).
+    heaps_state: std::sync::atomic::AtomicBool,
     /// How often the last use of a texture the list names changed
     /// ([`HostList::uses_key`]), and how often to one that writes it
     /// ([`HostList::texture_writes`]).
@@ -6650,6 +6654,7 @@ impl Host {
                 dirty: std::sync::atomic::AtomicBool::new(lease.is_some()),
                 twins: Mutex::default(),
                 pass_state: std::sync::atomic::AtomicBool::new(false),
+                heaps_state: std::sync::atomic::AtomicBool::new(false),
                 uses_changed: std::sync::atomic::AtomicU64::new(0),
                 texture_writes: std::sync::atomic::AtomicU64::new(0),
                 prelude,
@@ -10626,6 +10631,7 @@ impl HostList {
         self.dirty.store(false, Ordering::Relaxed);
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pass_state.store(false, Ordering::Relaxed);
+        self.heaps_state.store(false, Ordering::Relaxed);
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.repeat.store(0, Ordering::Relaxed);
@@ -10932,6 +10938,20 @@ impl HostList {
     /// with the title's.
     pub(crate) fn pass_state_left(&self) -> bool {
         self.pass_state.load(Ordering::Relaxed) && self.pass_state.swap(false, Ordering::Relaxed)
+    }
+
+    /// An alias pool clear of ours set a descriptor heap of its own on the
+    /// list: the next draw or dispatch sets the title's heaps and root
+    /// signatures again ([`HostList::heaps_left`]).
+    pub(crate) fn note_heaps_left(&self) {
+        self.heaps_state.store(true, Ordering::Relaxed);
+    }
+
+    /// Before a draw or dispatch sets anything on the list: whether a pass
+    /// of ours changed its descriptor heaps since the last one
+    /// ([`HostList::note_heaps_left`]).
+    pub(crate) fn heaps_left(&self) -> bool {
+        self.heaps_state.load(Ordering::Relaxed) && self.heaps_state.swap(false, Ordering::Relaxed)
     }
 
     /// At submission: the list that runs just before this one with the
