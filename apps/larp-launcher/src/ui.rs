@@ -1148,6 +1148,9 @@ impl App {
             if toggle(ui, &mut v, on, off) {}
         });
         self.s.set(key, if v { "on" } else { "off" });
+        if key == "pipelines_all" {
+            self.s.set("fps_profile", "custom");
+        }
     }
 
     fn picker_card(&mut self, ui: &mut egui::Ui, key: &str, title: &str, note: &str, enabled: bool) -> bool {
@@ -1163,6 +1166,9 @@ impl App {
                 cur = values[0].clone();
             }
             self.s.set(key, cur);
+        }
+        if changed && matches!(key, "frame_rate" | "upscaler" | "texture_detail" | "stream_budget" | "pipeline_wait" | "mesh_batch") {
+            self.s.set("fps_profile", "custom");
         }
         changed
     }
@@ -1548,7 +1554,29 @@ impl App {
         banner(ui, self.t("live_note"), false);
     }
 
+    fn apply_fps_profile(&mut self, profile: &str) {
+        // Only performance-related settings are changed; personal preferences are preserved.
+        let values: &[(&str, &str)] = match profile {
+            "balanced" => &[("frame_rate", "30"), ("upscaler", "fsr balanced"), ("texture_detail", "full"), ("stream_budget", "2500"), ("pipeline_wait", "8"), ("mesh_batch", "32")],
+            "performance" => &[("frame_rate", "30"), ("upscaler", "fsr performance"), ("texture_detail", "1 level down"), ("stream_budget", "2000"), ("pipeline_wait", "8"), ("mesh_batch", "32")],
+            "quality" => &[("frame_rate", "60"), ("upscaler", "fsr quality"), ("texture_detail", "full"), ("stream_budget", "2500"), ("pipeline_wait", "off"), ("mesh_batch", "32")],
+            _ => return,
+        };
+        for (key, value) in values { self.s.set(key, *value); }
+        self.s.set("fps_profile", profile);
+    }
+
     fn page_quality(&mut self, ui: &mut egui::Ui) {
+        head(ui, "FPS PROFILES", true);
+        ui.horizontal_wrapped(|ui| {
+            for (profile, label) in [("balanced", "RX 5700 · Balanced"), ("performance", "Performance"), ("quality", "Quality")] {
+                let selected = self.s.get("fps_profile") == profile;
+                let response = ui.add(egui::Button::new(RichText::new(label).font(body()).color(if selected { c::TEXT } else { c::SUB })).fill(if selected { c::NAV_SEL } else { c::FIELD }).stroke(Stroke::new(if selected { 1.5 } else { 1.0 }, if selected { c::ACCENT } else { c::FIELD_LINE })).corner_radius(CornerRadius::same(9)).min_size(vec2(112.0, 34.0)));
+                if response.clicked() { self.apply_fps_profile(profile); }
+            }
+            if self.s.get("fps_profile") == "custom" { ui.label(RichText::new("Custom settings").font(desc()).color(c::SUB)); }
+        });
+        ui.add_space(4.0);
         let fsr = play::has_fsr(self.root.layer.as_ref());
         ui.horizontal(|ui| {
             ui.add_space(0.0);

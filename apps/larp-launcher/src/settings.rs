@@ -24,6 +24,7 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("frame_generation", "off"),
     ("texture_detail", "full"),
     ("stream_budget", "2500"),
+    ("fps_profile", "custom"),
     ("input", "auto"),
     ("keyboard", "classic"),
     ("darner_mouse", "off"),

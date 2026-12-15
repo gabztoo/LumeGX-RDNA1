@@ -1,0 +1,33 @@
+name: Launcher compile check
+
+on:
+  pull_request:
+    paths:
+      - 'apps/larp-launcher/**'
+      - 'crates/larp-net/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - '.github/workflows/launcher-check.yml'
+  push:
+    branches:
+      - main
+      - 'feature/**'
+    paths:
+      - 'apps/larp-launcher/**'
+      - 'crates/larp-net/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - '.github/workflows/launcher-check.yml'
+
+jobs:
+  check:
+    runs-on: windows-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v5
+      - name: Install Rust toolchain
+        run: rustup show active-toolchain
+      - name: Check launcher
+        run: cargo check --locked --target x86_64-pc-windows-msvc -p larp-launcher
