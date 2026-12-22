@@ -1349,9 +1349,10 @@ fn detile(
             d.misplaced = true;
             continue;
         };
-        total = total.next_multiple_of(PLACEMENT);
-        f.Offset = total;
-        total += n;
+        let Some(at) = total.checked_next_multiple_of(PLACEMENT) else { d.misplaced = true; return d; };
+        let Some(end) = at.checked_add(n) else { d.misplaced = true; return d; };
+        f.Offset = at;
+        total = end;
         parts.push((level, slice, sub, f, rows, row_bytes));
     }
     if parts.is_empty() {
@@ -1379,9 +1380,9 @@ fn detile(
             parts.iter().filter(|p| p.1 == slice).collect();
         let detile_parts: Vec<crate::texture::Part> = these
             .iter()
-            .map(|&&(mip, _, _, footprint, rows, _)| crate::texture::Part { mip: mip - shift, slice: in_layout, footprint, rows })
+            .map(|&&(mip, _, _, footprint, rows, row_bytes)| crate::texture::Part { mip: mip - shift, slice: in_layout, footprint, rows, row_bytes })
             .collect();
-        if !crate::texture::detile_into(r, bytes, data, &detile_parts) {
+        if !crate::texture::detile_into(r, bytes, data, total, &detile_parts) {
             add(NOT_DETILED, 1);
             continue;
         }
