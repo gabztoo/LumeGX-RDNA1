@@ -40,6 +40,13 @@
 //! over, up slowly, and gone again once it has held nothing back for a minute. Memory a texture
 //! gave back leaves the card only with its heap, some seconds later, so a cut is given time before
 //! another, and cuts that do not show on the card end.
+//!
+//! It gives way to what the scene cannot do without: detail the fit does not thin. With the limit
+//! under that, the budget the title reads is the use itself for as long as it lasts, so no level of
+//! any texture fits, however coarse, and the fit's flag stays up, for which the title asks for sets
+//! of textures at 64 texels alone. On a card that is past its target whatever the textures hold (6 GB)
+//! that was for good. So where the detail stays over the limit, the limit goes to what is there and
+//! [`SPARE`], and no cut goes under it again until the card has room ([`Auto::give_way`]).
 
 use super::*;
 
@@ -385,6 +392,11 @@ struct Auto {
     rest: u32,
     /// Seconds in a row the limit held nothing back and the card had room.
     loose: u32,
+    /// Seconds the detail stood over the limit and did not come down, and what it was at first.
+    stuck: u32,
+    stuck_at: u64,
+    /// No cut goes under this: what the limit last gave way to; 0: nothing.
+    floor: u64,
 }
 
 /// Seconds past the target before a cut: a load passes it for a moment.
@@ -403,13 +415,53 @@ const REST_SECONDS: u32 = 60;
 const RISE_ROOM: u64 = 256 * MB;
 const RISE_SECONDS: u32 = 5;
 const RISE: u64 = 32 * MB;
+/// Seconds the detail stays over the limit, coming down by less than [`OVER`], before the limit
+/// gives way: the fit runs several times a frame, so what it can thin is gone sooner.
+const STUCK_SECONDS: u32 = 3;
 /// Seconds of a limit that holds nothing back, with that room, before it goes.
 const LOOSE_SECONDS: u32 = 60;
 
 impl Auto {
-    /// None yet; down to a quarter of `share` at the least, up to `native`.
+    /// None yet; down to half of `share` at the least, which is what the loads leave the textures
+    /// too ([`needed`]), up to `native`.
     fn new(share: u64, native: u64) -> Auto {
-        Auto { limit: 0, least: share / 4, most: native, over: 0, calm: 0, settle: 0, cut: None, idle: 0, rest: 0, loose: 0 }
+        Auto {
+            limit: 0,
+            least: share / 2,
+            most: native,
+            over: 0,
+            calm: 0,
+            settle: 0,
+            cut: None,
+            idle: 0,
+            rest: 0,
+            loose: 0,
+            stuck: 0,
+            stuck_at: 0,
+            floor: 0,
+        }
+    }
+
+    /// A second with `detail` in the pool: true where it stayed over the limit and the limit went
+    /// to it, with [`SPARE`] free (module comment). By less than [`OVER`] too: there is
+    /// nothing free then either.
+    fn give_way(&mut self, detail: u64) -> bool {
+        if self.limit == 0 || detail <= self.limit {
+            self.stuck = 0;
+            return false;
+        }
+        if self.stuck == 0 || detail + OVER <= self.stuck_at {
+            (self.stuck, self.stuck_at) = (1, detail);
+            return false;
+        }
+        self.stuck += 1;
+        if self.stuck < STUCK_SECONDS {
+            return false;
+        }
+        self.limit = ((detail + SPARE + 0xFFFF) & !0xFFFF).min(self.most);
+        self.floor = self.limit;
+        (self.stuck, self.settle, self.cut, self.loose) = (0, 0, None, 0);
+        true
     }
 
     /// A second with `used` of the card in use, aimed to stay under `target`, and `detail` in the
@@ -418,6 +470,12 @@ impl Auto {
         self.rest = self.rest.saturating_sub(1);
         self.over = if used > target { self.over + 1 } else { 0 };
         self.calm = if used + RISE_ROOM < target { self.calm + 1 } else { 0 };
+        if self.calm >= RISE_SECONDS {
+            self.floor = 0;
+        }
+        if self.give_way(detail) {
+            return self.limit;
+        }
         if self.settle > 0 {
             self.settle -= 1;
             if self.settle > 0 {
@@ -433,8 +491,11 @@ impl Auto {
         if self.over >= OVER_SECONDS && self.rest == 0 {
             // From what is there: a limit over it holds nothing back.
             let from = if self.limit == 0 { detail } else { self.limit.min(detail) };
-            let to = from.saturating_sub((used - target).min(CUT)).max(self.least.min(from)) & !0xFFFF;
-            if to < from {
+            // Detail already under the least is left alone: a limit that followed it down would leave
+            // nothing free.
+            let least = self.least.max(self.floor);
+            let to = from.saturating_sub((used - target).min(CUT)).max(least) & !0xFFFF;
+            if from > least && to < from {
                 self.limit = to;
                 (self.settle, self.cut) = (SETTLE_SECONDS, Some((used, from - to)));
             }
@@ -471,6 +532,16 @@ pub(crate) fn second(card: Option<(u64, u64)>) {
         if !t.streaming_pause() && !in_menu() {
             let limit = auto.step(used, target, detail);
             let was = LIMIT.swap(limit, Relaxed);
+            if was != 0 && limit > was && limit == auto.floor {
+                tracing::info!(
+                    was_mb = was >> 20,
+                    limit_mb = limit >> 20,
+                    detail_mb = detail >> 20,
+                    card_mb = used >> 20,
+                    target_mb = target >> 20,
+                    "streamed textures: the scene holds more detail than the limit: the limit gives way"
+                );
+            }
             if (was == 0) != (limit == 0) {
                 tracing::info!(
                     limit_mb = limit >> 20,
@@ -997,8 +1068,83 @@ pub(super) mod tests {
         let cuts = run.windows(2).filter(|w| w[1].0 < w[0].0 || w[0].0 == 0 && w[1].0 != 0).count();
         assert!(cuts <= IDLE_CUTS as usize, "{cuts}");
         assert!(run[59].0 >= WANTED - u64::from(IDLE_CUTS) * CUT);
-        // Never under a quarter of the share, however long.
+        // Never under half of the share, however long.
         let run = drive(&mut a, 6594 * MIB, |_| 6900 * MIB, 0, 3000);
-        assert!(run.iter().all(|r| r.0 >= 1446 * MIB / 4 - 0xFFFF));
+        assert!(run.iter().all(|r| r.0 >= 1446 * MIB / 2 - 0xFFFF));
+    }
+
+    /// A card past its `target` with its `others` alone, whatever the textures hold, and a scene
+    /// that keeps `needs(second)` of detail under any limit. The seconds the title found nothing
+    /// free, and the detail and the limit at the end.
+    fn small_card(
+        a: &mut Auto,
+        (target, others): (u64, u64),
+        needs: impl Fn(u64) -> u64,
+        seconds: u64,
+    ) -> (Vec<u64>, u64, u64) {
+        let wanted = 792 * MIB;
+        let mut nothing_free = Vec::new();
+        let mut detail = wanted;
+        for s in 0..seconds {
+            let limit = a.step(others + detail, target, detail);
+            detail = if limit == 0 { wanted } else { limit.saturating_sub(SPARE).clamp(needs(s), wanted) };
+            let used = 1600 * MIB + detail;
+            if limit != 0 && visible(used, detail, limit, 3977 * MIB) <= used {
+                nothing_free.push(s);
+            }
+        }
+        (nothing_free, detail, a.limit)
+    }
+
+    /// The cards of players' logs: target and what else is on the card, and the textures' share.
+    /// 6 GB is issues 241 and 242, 4 GB an RX 6500 XT.
+    const SIX: ((u64, u64), u64) = ((4321 * MIB, 4850 * MIB), 747 * MIB);
+    const FOUR: ((u64, u64), u64) = ((2972 * MIB, 3750 * MIB), 1101 * MIB);
+
+    #[test]
+    fn a_limit_the_scene_cannot_meet_gives_way() {
+        // What the logs held under the limit, and more than half the share; not in whole 64 KiB too.
+        for (card, share) in [SIX, FOUR] {
+            for needs in [255, 272, 380, 450, 600].into_iter().flat_map(|mb| [mb * MIB, mb * MIB + 0x5000]) {
+                let mut a = Auto::new(share, 3977 * MIB);
+                let (nothing_free, detail, limit) = small_card(&mut a, card, |_| needs, 600);
+                assert!(nothing_free.len() <= STUCK_SECONDS as usize, "{needs:#x}: {nothing_free:?}");
+                assert!(limit >= detail + SPARE - 0xFFFF && limit >= share / 2 - 0xFFFF, "{needs:#x}: {detail} of {limit}");
+            }
+        }
+        // A scene that needs more later: held for as long again and no longer.
+        let mut a = Auto::new(SIX.1, 3977 * MIB);
+        let needs = |s| if s < 100 { 300 * MIB } else { 500 * MIB };
+        let (nothing_free, ..) = small_card(&mut a, SIX.0, needs, 600);
+        assert!(nothing_free.len() <= STUCK_SECONDS as usize && nothing_free.iter().all(|&s| s >= 100), "{nothing_free:?}");
+        // With room on the card cuts may go down again.
+        assert_ne!(a.floor, 0);
+        for _ in 0..RISE_SECONDS {
+            a.step(3000 * MIB, 4321 * MIB, 500 * MIB);
+        }
+        assert_eq!(a.floor, 0);
+    }
+
+    /// The 4 GB log's end: 275 MB of limit, and 272 as the detail fell to that.
+    #[test]
+    fn the_limit_does_not_follow_falling_detail_under_its_least() {
+        let mut a = Auto::new(FOUR.1, 3977 * MIB);
+        a.limit = a.least;
+        for s in 0..300u64 {
+            let detail = (500 - s) * MIB + 0x5000;
+            assert_eq!(a.step(4120 * MIB, FOUR.0.0, detail), a.least, "{s}");
+        }
+        // Nor does one begin under it.
+        let mut a = Auto::new(FOUR.1, 3977 * MIB);
+        assert!((0..60).all(|_| a.step(4120 * MIB, FOUR.0.0, 272 * MIB + 0x5000) == 0));
+    }
+
+    /// Detail that is still coming down is given its time.
+    #[test]
+    fn a_limit_the_fit_is_getting_to_does_not_give_way() {
+        let mut a = Auto::new(747 * MIB, 3977 * MIB);
+        a.limit = 400 * MIB;
+        assert!((0..30).all(|s| !a.give_way((800 - s * 13) * MIB)));
+        assert_eq!((a.limit, a.floor), (400 * MIB, 0));
     }
 }
