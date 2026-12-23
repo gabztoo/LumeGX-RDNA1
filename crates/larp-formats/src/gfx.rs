@@ -8,6 +8,8 @@
 use std::collections::HashMap;
 use std::ops::Range;
 
+mod abc;
+
 /// Tag codes of the SWF tag stream.
 const END: u16 = 0;
 const SHOW_FRAME: u16 = 1;
@@ -21,6 +23,13 @@ const DEFINE_SHAPE_3: u16 = 32;
 const DEFINE_SPRITE: u16 = 39;
 const PLACE_OBJECT_3: u16 = 70;
 const SYMBOL_CLASS: u16 = 76;
+const EXPORT_ASSETS: u16 = 56;
+const DO_ABC: u16 = 82;
+/// The tags that define a character by the id they start with: shapes,
+/// buttons, texts, fonts, bitmaps and sprites.
+const DEFINITIONS: [u16; 24] = [
+    2, 6, 7, 10, 11, 14, 20, 21, 22, 32, 33, 34, 35, 36, 37, 39, 46, 48, 60, 75, 83, 84, 87, 90,
+];
 
 /// A tag header's length field when the real length follows as a `u32`.
 const LONG_TAG: u16 = 0x3F;
@@ -118,6 +127,16 @@ impl<P: Copy> Contour<P> {
 pub struct ShapeBody {
     id: u16,
     bytes: Vec<u8>,
+}
+
+/// A picture to add to a movie under a class name of its own
+/// ([`Movie::with_symbols`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Symbol {
+    /// The class's name, without its package.
+    pub class: String,
+    /// Solid shapes, back to front: a colour and contours each.
+    pub layers: Vec<([u8; 4], Vec<Contour>)>,
 }
 
 /// What one placement tag does at its depth.
@@ -399,6 +418,104 @@ impl<'a> Movie<'a> {
         out.get_mut(4..8)?.copy_from_slice(&len);
         Some(out)
     }
+
+    /// A copy of the movie that also exports `symbols`: each a sprite of its
+    /// own shapes, placed as the sprite of the class `like` places its first
+    /// one, under a class that is a copy of `like` in the same package.
+    /// `None` when the movie does not export `like`, or its sprite or class
+    /// is more than a plain picture.
+    #[must_use]
+    pub fn with_symbols(&self, like: &[u8], symbols: &[Symbol]) -> Option<Vec<u8>> {
+        let (sprite, _) = self.classes()?.into_iter().find(|&(_, name)| name == like)?;
+        let package = like.get(..=like.iter().rposition(|&byte| byte == b'.')?)?;
+        let own_name = like.get(package.len()..)?;
+        let mut body = self.bodies(DEFINE_SPRITE).filter(|body| u16_at(body, 0) == Some(sprite));
+        let (body, None) = (body.next()?, body.next()) else {
+            return None;
+        };
+        // Flags, a depth and a character, then where it is placed.
+        let place = tags(body, 4..body.len())?.into_iter().find(|tag| tag.code == PLACE_OBJECT_2)?;
+        let place = body.get(place.body)?;
+        let (&flags, matrix) = (place.first()?, place.get(5..)?);
+        if flags & (PLACE_MOVES | PLACE_CLIPS) != 0 || flags & PLACE_NAMES_CHARACTER == 0 {
+            return None;
+        }
+
+        let defined = self.tags.iter().filter(|tag| DEFINITIONS.contains(&tag.code));
+        let mut id = defined.filter_map(|tag| u16_at(self.bytes.get(tag.body.clone())?, 0)).max()?;
+        let mut next = || {
+            id = id.checked_add(1)?;
+            Some(id)
+        };
+        let mut pictures = Vec::new();
+        let mut names = Vec::new();
+        for symbol in symbols {
+            let mut placed = Vec::new();
+            for (depth, (rgba, contours)) in (1u16..).zip(&symbol.layers) {
+                let layer = next()?;
+                put_tag(&mut pictures, DEFINE_SHAPE_3, &shape(layer, *rgba, contours)?.bytes)?;
+                let mut place = vec![flags];
+                place.extend(depth.to_le_bytes());
+                place.extend(layer.to_le_bytes());
+                place.extend(matrix);
+                put_tag(&mut placed, PLACE_OBJECT_2, &place)?;
+            }
+            put_tag(&mut placed, END, &[])?;
+            let own = next()?;
+            // The id, then the frame count as the copied sprite has it.
+            let body = [&own.to_le_bytes(), body.get(2..4)?, placed.as_slice()].concat();
+            put_tag(&mut pictures, DEFINE_SPRITE, &body)?;
+            names.extend(own.to_le_bytes());
+            names.extend(package);
+            names.extend(symbol.class.bytes());
+            names.push(0);
+        }
+        let classes: Vec<Vec<u8>> = symbols.iter().map(|symbol| symbol.class.clone().into_bytes()).collect();
+
+        let mut out = Vec::with_capacity(self.bytes.len() + 512 * symbols.len());
+        out.extend(self.bytes.get(..self.first)?);
+        let (mut pictures, mut scripted, mut named) = (Some(pictures), false, false);
+        for tag in &self.tags {
+            let body = self.bytes.get(tag.body.clone())?;
+            if matches!(tag.code, EXPORT_ASSETS | SYMBOL_CLASS | DO_ABC | SHOW_FRAME | END) {
+                out.extend(pictures.take().unwrap_or_default());
+            }
+            match tag.code {
+                EXPORT_ASSETS | SYMBOL_CLASS => {
+                    let count = u16_at(body, 0)?.checked_add(u16::try_from(symbols.len()).ok()?)?;
+                    put_tag(&mut out, tag.code, &[&count.to_le_bytes(), names.as_slice(), body.get(2..)?].concat())?;
+                    named |= tag.code == SYMBOL_CLASS;
+                }
+                DO_ABC => {
+                    // Flags and the script's name come before the script.
+                    let script = 5 + body.get(4..)?.iter().position(|&byte| byte == 0)?;
+                    let (head, script) = body.split_at_checked(script)?;
+                    match abc::with_copies(script, own_name, &classes) {
+                        Some(script) if !scripted => {
+                            put_tag(&mut out, DO_ABC, &[head, &script].concat())?;
+                            scripted = true;
+                        }
+                        _ => out.extend(self.bytes.get(tag.start..tag.body.end)?),
+                    }
+                }
+                _ => out.extend(self.bytes.get(tag.start..tag.body.end)?),
+            }
+        }
+        if !(scripted && named) {
+            return None;
+        }
+        let len = u32::try_from(out.len()).ok()?.to_le_bytes();
+        out.get_mut(4..8)?.copy_from_slice(&len);
+        Some(out)
+    }
+}
+
+/// Appends a tag with a long header.
+fn put_tag(out: &mut Vec<u8>, code: u16, body: &[u8]) -> Option<()> {
+    out.extend(((code << 6) | LONG_TAG).to_le_bytes());
+    out.extend(u32::try_from(body.len()).ok()?.to_le_bytes());
+    out.extend(body);
+    Some(())
 }
 
 /// A defined shape seen from outside: its bounds in twips, and the colour
@@ -589,9 +706,9 @@ mod tests {
     use std::collections::HashMap;
 
     use super::{
-        Change, Contour, DEFINE_SHAPE_3, DEFINE_SPRITE, Depth, END, Edge, Movie, PLACE_OBJECT_2,
-        PLACE_OBJECT_3, Placement, Point, REMOVE_OBJECT_2, SHOW_FRAME, SYMBOL_CLASS, ShapeBody,
-        Sprite, Tag, names_movie, shape, tags,
+        Change, Contour, DEFINE_SHAPE_3, DEFINE_SPRITE, DO_ABC, Depth, END, EXPORT_ASSETS, Edge,
+        Movie, PLACE_OBJECT_2, PLACE_OBJECT_3, Placement, Point, REMOVE_OBJECT_2, SHOW_FRAME,
+        SYMBOL_CLASS, ShapeBody, Sprite, Symbol, Tag, names_movie, shape, tags,
     };
 
     fn tag(code: u16, body: &[u8]) -> Vec<u8> {
@@ -1031,5 +1148,100 @@ mod tests {
         assert!(names_movie(&header, 32));
         assert!(!names_movie(&header, 31));
         assert!(!names_movie(b"CFX\x0b\x20\0\0\0", 32));
+    }
+
+    /// A script of one class, `pkg::Icon_30`, as the title's icon movie has its icons: empty,
+    /// on `Object`, started by a script of its own. Nothing else is in it.
+    fn icon_script() -> Vec<u8> {
+        let mut script = vec![16, 0, 46, 0, 0, 0, 0];
+        // Texts 1 to 3, a package, no sets, the names of the class (1) and its base (2).
+        script.extend(b"\x04\x03pkg\x07Icon_30\x06Object");
+        script.extend([2, 0x16, 1, 0]);
+        script.extend([3, 7, 1, 2, 7, 1, 3]);
+        // Three methods without parameters; no metadata.
+        script.extend([3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        // The class: sealed, its protected things in package 1, started by method 1; its
+        // static half by method 0.
+        script.extend([1, 1, 2, 9, 1, 0, 1, 0, 0, 0]);
+        // Its script, started by method 2: the class 0 under the name 1.
+        script.extend([1, 2, 1, 1, 4, 0, 0]);
+        script.push(3);
+        script.extend([0, 1, 1, 1, 2, 3, 0xD0, 0x30, 0x47, 0, 0]);
+        script.extend([1, 1, 1, 1, 2, 3, 0xD0, 0x30, 0x47, 0, 0]);
+        let start = [0xD0, 0x30, 0x5D, 1, 0x60, 2, 0x30, 0x60, 2, 0x58, 0, 0x1D, 0x68, 1, 0x47];
+        script.extend([2, 2, 1, 1, 3, 15]);
+        script.extend(start);
+        script.extend([0, 0]);
+        script
+    }
+
+    /// A movie that exports the icon of [`icon_script`]: the sprite 9 of the shape 8.
+    fn icon_movie(script: &[u8]) -> Vec<u8> {
+        let place = tag(PLACE_OBJECT_2, &[6, 1, 0, 8, 0, 0xAB]);
+        let sprite = [vec![9, 0, 0, 0], place, tag(END, &[])].concat();
+        let names = b"\x01\0\x09\0pkg.Icon_30\0";
+        movie(&[
+            long_tag(DEFINE_SHAPE_3, &[8, 0, 0xAA]),
+            long_tag(DEFINE_SPRITE, &sprite),
+            long_tag(EXPORT_ASSETS, names),
+            long_tag(DO_ABC, &[b"\x01\0\0\0frame1\0", script].concat()),
+            long_tag(SYMBOL_CLASS, names),
+            tag(SHOW_FRAME, &[]),
+            tag(END, &[]),
+        ])
+    }
+
+    fn symbol(class: &str) -> Symbol {
+        let square = lines(point(0, 0), &[point(20, 0), point(20, 20), point(0, 0)]);
+        Symbol { class: class.to_owned(), layers: vec![([1; 4], vec![square.clone()]), ([2; 4], vec![square])] }
+    }
+
+    #[test]
+    fn added_symbols_are_exported_as_copies_of_one_of_the_movies() {
+        let original = icon_movie(&icon_script());
+
+        let more = Movie::parse(&original)
+            .unwrap()
+            .with_symbols(b"pkg.Icon_30", &[symbol("Icon_100"), symbol("Icon_101")])
+            .unwrap();
+
+        let more = Movie::parse(&more).unwrap();
+        let classes = more.classes().unwrap();
+        let names: Vec<(u16, &str)> = classes.iter().map(|&(id, name)| (id, std::str::from_utf8(name).unwrap())).collect();
+        assert_eq!(names, [(12, "pkg.Icon_100"), (15, "pkg.Icon_101"), (9, "pkg.Icon_30")]);
+        let sprites = more.sprites().unwrap();
+        let placed = |id: u16| -> Vec<Change> {
+            let sprite = sprites.iter().find(|sprite| sprite.id == id).unwrap();
+            sprite.placements.iter().map(|placement| placement.change).collect()
+        };
+        assert_eq!(placed(9), [Change::Place(8)]);
+        assert_eq!(placed(12), [Change::Place(10), Change::Place(11)]);
+        assert_eq!(placed(15), [Change::Place(13), Change::Place(14)]);
+        assert_eq!(more.shape_look(10).unwrap().rgba, Some([1; 4]));
+        // The script has the new classes too: each can be copied again, and none taken twice.
+        let again = |like: &[u8], class: &str| more.with_symbols(like, &[symbol(class)]).is_some();
+        assert!(again(b"pkg.Icon_100", "Icon_102"));
+        assert!(again(b"pkg.Icon_101", "Icon_102"));
+        assert!(!again(b"pkg.Icon_30", "Icon_101"));
+        assert!(!again(b"pkg.Icon_31", "Icon_102"));
+    }
+
+    #[test]
+    fn a_script_that_is_cut_short_or_does_more_takes_no_symbols() {
+        let script = icon_script();
+        let takes = |script: &[u8]| {
+            let movie = icon_movie(script);
+            Movie::parse(&movie).unwrap().with_symbols(b"pkg.Icon_30", &[symbol("Icon_100")]).is_some()
+        };
+        assert!(takes(&script));
+        for len in 0..script.len() {
+            assert!(!takes(&script[..len]), "{len} bytes");
+        }
+        // An instruction the start of a plain class has not (a call).
+        let mut other = script.clone();
+        let at = other.len() - 3;
+        assert_eq!(other[at], 0x47);
+        other[at] = 0x46;
+        assert!(!takes(&other));
     }
 }
