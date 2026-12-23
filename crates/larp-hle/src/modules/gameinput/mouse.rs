@@ -2050,9 +2050,10 @@ fn bound_keys_of(cfg: &Bindings) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(u8)]
 enum Place {
-    /// On foot, in a passenger's seat, or in a menu read as on foot.
     #[default]
     Foot,
+    /// In a vehicle with the keys as on foot: a passenger, or a shop's menu open at the wheel.
+    Seated,
     Wheel,
     /// At the wheel with a radial wheel open: the left mouse button does not fire.
     WheelMenu,
@@ -2065,8 +2066,14 @@ enum Place {
 }
 
 impl Place {
-    const ALL: [Self; 6] =
-        [Self::Foot, Self::Wheel, Self::WheelMenu, Self::Cinematic, Self::Phone, Self::Flight];
+    const ALL: [Self; 7] =
+        [Self::Foot, Self::Seated, Self::Wheel, Self::WheelMenu, Self::Cinematic, Self::Phone, Self::Flight];
+
+    /// The place whose keys a prompt shows, its input being used at `ahead`: on foot those of
+    /// the seat it is about, but in a seat the ones that work there.
+    fn shown(self, ahead: Option<Self>) -> Self {
+        if self == Self::Foot { ahead.unwrap_or(self) } else { self }
+    }
 }
 
 /// The [`Place`] of the last poll, for the prompts.
@@ -2103,7 +2110,7 @@ pub(super) fn first_shown(
 fn keys_at(cfg: &Bindings, place: Place) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
     use larp_core::pad::PadControl as C;
     let mut bound = bound_keys_of(cfg);
-    if place == Place::Foot {
+    if matches!(place, Place::Foot | Place::Seated) {
         return bound;
     }
     let handbrake = if place == Place::Cinematic { 0 } else { cfg.handbrake_vk };
@@ -2143,9 +2150,9 @@ fn keys_at(cfg: &Bindings, place: Place) -> Vec<(larp_core::pad::PadControl, Vec
     // Whether a key bound to the control on foot still presses it there.
     let stays = |control: C, vk: u8| match place {
         Place::Flight => !cfg.flight.claims(vk),
-        // Shift and Ctrl lean, and no tap of theirs is A ([`ShownKeys`]).
+        // Shift and Ctrl lean, and a tap of theirs only goes back ([`ShownKeys`]).
         Place::Wheel | Place::WheelMenu | Place::Cinematic
-            if control == C::A && matches!(vk, 0x10 | 0x11 | 0xA0..=0xA3) => false,
+            if control != C::B && matches!(vk, 0x10 | 0x11 | 0xA0..=0xA3) => false,
         // Up and down lean, or do nothing; the triggers' mouse buttons aim and fire.
         _ if matches!(control, C::LeftStickUp | C::LeftStickDown) => false,
         Place::Cinematic => !vehicle(vk),
@@ -2168,14 +2175,11 @@ pub(super) fn keys_here(controls: &[larp_core::pad::PadControl], input: &str) ->
     let last = PLACE.load(Ordering::Relaxed);
     let here = Place::ALL.into_iter().find(|&place| place as u8 == last).unwrap_or_default();
     let ahead = place_of_input(input).filter(|&place| match place {
+        _ if FORCE_ON_FOOT_MODE.load(Ordering::Relaxed) => false,
         Place::Flight => cfg.flight.any(),
         _ => crate::vehicle::keyboard_driving(),
     });
-    let place = match (here, ahead) {
-        (Place::Foot, Some(ahead)) if !FORCE_ON_FOOT_MODE.load(Ordering::Relaxed) => ahead,
-        _ => here,
-    };
-    first_shown(&keys_at(&cfg, place), controls)
+    first_shown(&keys_at(&cfg, here.shown(ahead)), controls)
 }
 
 /// The sets of keys that do the job of `controls` in one place or another.
@@ -3408,8 +3412,9 @@ const LEAN_TAP_PULSE_US: u64 = 100_000;
 
 /// The game's prompts name one key a button, wherever the player is (its icons are loaded
 /// once), but at the wheel some of those keys have another job. With the phone or a shop's menu
-/// open they press the button they are shown for. Else a tap of a lean key presses it as it is
-/// let go, and holding the key leans.
+/// open they press the button they are shown for. Else a tap of a lean key bound to B goes back
+/// as it is let go, and holding the key leans. No other button is tapped: L3 is the horn there,
+/// and a short lean would sound it.
 /// (A tap of Ctrl, and which HUD component is the phone: ka1qux's Clancy and TrustNo1's Darner,
 /// GPL-3.0-or-later.)
 #[derive(Debug, Default)]
@@ -3436,8 +3441,7 @@ impl ShownKeys {
             if keys.iter().any(|k| k.virtual_key == key.virtual_key) {
                 continue;
             }
-            // A is the handbrake at the wheel: no tap pulls it.
-            let bits = bound_bits(cfg, key) & !A;
+            let bits = bound_bits(cfg, key) & B;
             if *press == WheelPress::Job
                 && !screen
                 && bits != 0
@@ -3730,7 +3734,8 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let cinematic = driving && crate::vehicle::is_cinematic_camera_active();
     let place = match (flying, driving) {
         (true, _) => Place::Flight,
-        (_, false) => Place::Foot,
+        (_, false) if seat == crate::vehicle::Seat::None => Place::Foot,
+        (_, false) => Place::Seated,
         _ if screen == SeatScreen::Phone => Place::Phone,
         _ if cinematic => Place::Cinematic,
         _ if wheel_open => Place::WheelMenu,
@@ -4532,7 +4537,7 @@ mod tests {
         let mb = mouse.iter().find(|(m, _)| *m == vk).map_or(0, |(_, bit)| *bit);
         let held = if mb == 0 { vec![ks(vk)] } else { vec![] };
         let flying = at == Some(Place::Flight);
-        let at_wheel = !matches!(at, Some(Place::Foot | Place::Flight));
+        let at_wheel = !matches!(at, Some(Place::Foot | Place::Seated | Place::Flight));
         let screen = matches!(at, None | Some(Place::Phone));
         let driving = at_wheel && at.is_some();
         let cinematic = at == Some(Place::Cinematic);
@@ -4645,9 +4650,9 @@ mod tests {
     }
 
     #[test]
-    fn holding_a_lean_key_leans_and_a_tap_presses_what_it_is_shown_for() {
+    fn holding_a_lean_key_leans_and_a_tap_only_goes_back() {
         let cfg = build_bindings(&preset_entries(Profile::Classic));
-        for (vk, bit) in [(0xA2, B), (0xA3, B), (0xA0, LEFT_STICK)] {
+        for (vk, bit) in [(0xA2, B), (0xA3, B), (0xA0, 0), (0xA1, 0)] {
             let held = [ks(vk)];
             let mut state = ShownKeys::new();
             assert_eq!(state.step(&cfg, &held, true, false, 1_000), 0);
@@ -4659,13 +4664,37 @@ mod tests {
             state.step(&cfg, &held, true, false, 1_000_000);
             assert_eq!(state.step(&cfg, &[], true, false, 1_000_001 + LEAN_TAP_US), 0);
         }
-        // A tap of Q stays the radio's alone, and none pulls the handbrake (Modern's Shift is A).
+        // A tap of Q stays the radio's alone. In Modern Shift is A, the handbrake, and Ctrl L3,
+        // the horn.
         let mut state = ShownKeys::new();
         state.step(&cfg, &[ks(b'Q')], true, false, 1_000);
         assert_eq!(state.step(&cfg, &[], true, false, 51_000), 0);
         let modern = build_bindings(&preset_entries(Profile::Modern));
-        state.step(&modern, &[ks(0xA0)], true, false, 101_000);
-        assert_eq!(state.step(&modern, &[], true, false, 151_000), 0);
+        for (vk, at) in [(0xA0, 101_000), (0xA2, 201_000)] {
+            state.step(&modern, &[ks(vk)], true, false, at);
+            assert_eq!(state.step(&modern, &[], true, false, at + 50_000), 0, "{vk:#x}");
+        }
+    }
+
+    #[test]
+    fn a_passenger_is_shown_the_keys_of_the_seat_not_the_drivers() {
+        use larp_core::pad::PadControl as C;
+        let cfg = build_bindings(&preset_entries(Profile::Classic));
+        let shown = |here: Place, input, control| {
+            first_shown(&keys_at(&cfg, here.shown(place_of_input(input))), &[control])
+        };
+        for (input, control, driver) in [
+            ("INPUT_VEH_HORN", C::LeftStick, b'G'),
+            ("INPUT_VEH_RADIO_WHEEL", C::Left, b'Q'),
+            ("INPUT_VEH_HEADLIGHT", C::X, b'H'),
+        ] {
+            // On foot, about the vehicle to be entered, and at its wheel.
+            assert_eq!(shown(Place::Foot, input, control), Some(vec![driver]), "{input}");
+            assert_eq!(shown(Place::Wheel, input, control), Some(vec![driver]), "{input}");
+            let seated = shown(Place::Seated, input, control);
+            assert_eq!(seated, first_shown(&bound_keys_of(&cfg), &[control]), "{input}");
+            assert_ne!(seated, Some(vec![driver]), "{input}");
+        }
     }
 
     #[test]

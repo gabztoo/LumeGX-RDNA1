@@ -18,8 +18,9 @@ use crate::modules::gameinput;
 
 /// The build the offsets are for: the first 16 digits of its executable's BLAKE3.
 const BUILD_1_0_2_1: &str = "b99f876b74d4a77f";
-/// The one call that reads a prompt's text for its icons, and the function called:
+/// The call that reads a prompt's text for the icons it shows, and the function called:
 /// `(parser, text, out)`, with the text NUL-terminated and [`Icons`] written to `out`.
+/// (`0x1be_4755` calls it too, and is left alone.)
 const READ_CALL_SITE: usize = 0x1be_3e06;
 const READ_TEXT: usize = 0x5b6_c900;
 
