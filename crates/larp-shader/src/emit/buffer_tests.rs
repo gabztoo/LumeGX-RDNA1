@@ -736,6 +736,27 @@ mod gpu {
         (0..=0xFFFF).step_by(257).chain(edges).collect()
     }
 
+    /// A d16 typed-format load puts two 16-bit channels in a register, low half
+    /// first: floats as halves, integers their low 16 bits.
+    #[test]
+    fn d16_typed_format_loads_pack_two_channels() {
+        // (op, format, stored, v0): xy and d16_xy of 16_16_FLOAT, d16_xy of
+        // 8_8_UINT and 16_16_SINT, d16_x of 16_16_FLOAT (the high half 0).
+        let cases = [
+            (1u8, 29u8, 0x3800_3C00u32, 1.0f32.to_bits()),
+            (9, 29, 0x3800_3C00, 0x3800_3C00),
+            (9, 18, 0x0000_FF7F, 0x00FF_007F),
+            (9, 28, 0xFFFE_0005, 0xFFFE_0005),
+            (8, 29, 0x3800_3C00, 0x0000_3C00),
+        ];
+        for (op, format, stored, want) in cases {
+            let shader = tbuffer_load_of_v1(op, format);
+            run_cases(&shader, &[[stored, 0, 0, 0]], |backend, _, got| {
+                assert_eq!(got, want, "op {op}, format {format} on {backend}: {got:#010x}, want {want:#010x}");
+            });
+        }
+    }
+
     /// A normalized format's ends load as exactly 1.0 and -1.0, the signed
     /// formats' two lowest codes both -1.0.
     #[test]

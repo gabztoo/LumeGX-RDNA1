@@ -14522,17 +14522,11 @@ impl<'a> Lower<'a> {
             // (Kind 9: a cube array, `array_kind`.)
             let cube = kind == 5 || kind == 9;
             let grads = if cube { 2 } else { spatial };
-            let deriv_regs = if op == 63 {
-                if *a16 {
-                    grads.div_ceil(2)
-                } else {
-                    grads
-                }
-            } else {
-                0
-            };
+            // a16 leaves them 32-bit, one a register (only the `_g16` forms,
+            // refused above, pack them).
+            let deriv_regs = if op == 63 { grads } else { 0 };
             let coord_base = first + 2 * deriv_regs;
-            // With a16, sampling coordinates, gradients, LOD and clamp are f16.
+            // With a16, sampling coordinates, LOD and clamp are f16.
             let to_float = |l: &mut Self, x: V| {
                 if *a16 {
                     let f = l.s.t.f32;
@@ -14765,8 +14759,8 @@ impl<'a> Lower<'a> {
                     for (axis, slot) in len.iter_mut().enumerate() {
                         let mut sum = self.s.m.f32(0);
                         for k in 0..2 {
-                            let x = addr_packed(self, first + axis * deriv_regs, k)?;
-                            let x = to_float(self, x);
+                            let x = addr_u32(self, first + axis * deriv_regs + k)?;
+                            let x = self.as_float(x);
                             let sq = self.s.m.bin(c, Bin::Mul, x, x);
                             sum = self.s.m.bin(c, Bin::Add, sum, sq);
                         }
@@ -14801,10 +14795,10 @@ impl<'a> Lower<'a> {
                 63 => {
                     let mut g = vec![fu; 6];
                     for k in 0..spatial {
-                        let x = addr_packed(self, first, k)?;
-                        g[k] = to_float(self, x);
-                        let y = addr_packed(self, first + deriv_regs, k)?;
-                        g[3 + k] = to_float(self, y);
+                        let x = addr_u32(self, first + k)?;
+                        g[k] = self.as_float(x);
+                        let y = addr_u32(self, first + deriv_regs + k)?;
+                        g[3 + k] = self.as_float(y);
                     }
                     args.extend(&os);
                     args.extend(g);
@@ -15231,7 +15225,7 @@ impl<'a> Lower<'a> {
             _ => None,
         };
         // d16: two 16-bit channels per VGPR, low half first.
-        let d16 = name.starts_with("buffer_") && name.contains("_format_d16_");
+        let d16 = name.contains("_format_d16_");
         let plain = name.replace("_format_d16_", "_format_");
         let (typed, count) = match plain
             .strip_prefix("buffer_load_")
@@ -15648,7 +15642,33 @@ impl<'a> Lower<'a> {
             let Some(Operand::Vector { reg, .. }) = *data else {
                 return Err("a buffer result");
             };
-            for (k, x) in self.format_load(h, off, f, count)?.into_iter().enumerate() {
+            let mut channels = self.format_load(h, off, f, count)?;
+            if d16 {
+                // Two 16-bit channels per VGPR (an odd last high half 0): floats
+                // as halves, integers their low 16 bits.
+                let (_, numeric) = buffer_format(f).ok_or("a buffer format")?;
+                let integer = matches!(numeric, Numeric::Uint | Numeric::Sint);
+                let (k16, low) = (self.s.m.i32(16), self.s.m.i32(0xffff));
+                for x in &mut channels {
+                    *x = if integer {
+                        self.s.m.bin(c, Bin::And, *x, low)
+                    } else {
+                        let float = self.as_float(*x);
+                        self.f16_bits(float, false)
+                    };
+                }
+                channels = channels
+                    .chunks(2)
+                    .map(|pair| match *pair {
+                        [lo, hi] => {
+                            let hi = self.s.m.bin(c, Bin::Shl, hi, k16);
+                            self.s.m.bin(c, Bin::Or, lo, hi)
+                        }
+                        _ => pair[0],
+                    })
+                    .collect();
+            }
+            for (k, x) in channels.into_iter().enumerate() {
                 self.write(inst, Reg::V(reg + k as u8), x, guard);
             }
             return Ok(());
@@ -17833,6 +17853,113 @@ mod cube_least_level_tests {
             v.validate(&mut l.dxil).expect("DXIL validation failed");
         }
         l.dxil
+    }
+
+    fn sample_2d_dxil(regs: [u32; 5], sample: [u32; 2]) -> Vec<u8> {
+        let root = |user_data, slot| RootParam {
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            sgprs: 1,
+            base_register: 0,
+            user_data,
+            slot,
+        };
+        let range = |kind, table_offset_dwords, dwords, user_data, slot| UsedResource {
+            kind,
+            root: RootType::Table,
+            table_offset_dwords,
+            lower_bound: 0,
+            stride: 0,
+            dwords,
+            user_data,
+            slot,
+        };
+        let words = [
+            0xBE84_0300u32, // s_mov_b32 s4, s0
+            0xBE85_0380,    // s_mov_b32 s5, 0
+            0xBE86_0301,    // s_mov_b32 s6, s1
+            0xBE87_0380,    // s_mov_b32 s7, 0
+            0xF40C_0202,
+            0xFA00_0000, // s_load_dwordx8 s[8:15], s[4:5], 0
+            0xF408_0403,
+            0xFA00_0000, // s_load_dwordx4 s[16:19], s[6:7], 0
+            0xF408_0502,
+            0xFA00_0040, // s_load_dwordx4 s[20:23], s[4:5], 64
+            // v_mov_b32 v5..v9, regs
+            0x7E0A_02FF,
+            regs[0],
+            0x7E0C_02FF,
+            regs[1],
+            0x7E0E_02FF,
+            regs[2],
+            0x7E10_02FF,
+            regs[3],
+            0x7E12_02FF,
+            regs[4],
+            sample[0],
+            sample[1],
+            0xE070_0000,
+            0x8005_0400, // buffer_store_dword v4, off, s[20:23], 0
+            0xBF81_0000, // s_endpgm
+        ];
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 16,
+            layout: vec![root(0, 0), root(1, 1)],
+            used: vec![
+                range(ResourceType::Srv, 0, 8, 0, 0),
+                range(ResourceType::Sampler, 0, 4, 1, 1),
+                range(ResourceType::Uav, 16, 4, 0, 0),
+            ],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 2 << 1,
+                threads: [1, 1, 1],
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res =
+            resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+        let stage_io = io::raise(&p, &native).expect("io::raise");
+        #[allow(unused_mut)]
+        let mut l = super::lower(&super::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &stage_io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        })
+        .expect("lower");
+        #[cfg(windows)]
+        if let Ok(mut v) = crate::emit::validator::Validator::load(
+            crate::emit::validator::Validator::default_path().as_deref(),
+        ) {
+            v.validate(&mut l.dxil).expect("DXIL validation failed");
+        }
+        l.dxil
+    }
+
+    /// a16 makes the coordinates of `image_sample_d` halves and leaves its
+    /// gradients 32-bit: v5..v8 the four gradients, v9 both coordinates.
+    #[test]
+    fn a16_sample_with_gradients_keeps_them_32_bit() {
+        let g = [0.125f32, 0.25, 0.375, 0.5].map(f32::to_bits);
+        let _ = sample_2d_dxil([g[0], g[1], g[2], g[3], 0x3400_3800], [0xF088_0108, 0x4082_0405]);
+        let listing = super::super::shader::LISTING.with(|l| l.take());
+        let call = listing.lines().find(|l| l.contains("[Int(63),")).expect("a sampleGrad");
+        let gradients = format!("Float({}), Float({}), Undef, Float({}), Float({}), Undef", g[0], g[1], g[2], g[3]);
+        assert!(call.contains(&gradients), "{call}");
+        for half in [0x3800, 0x3400] {
+            assert!(listing.contains(&format!("[Int(131), Int({half})]")), "coordinate {half:#x} is not read: {listing}");
+        }
+        // A cube's too (validated where dxil.dll is there).
+        let _ = sample_dxil([SAMPLE_D, A32 | 0x4000_0000], 13, false);
     }
 
     const SAMPLE_D: u32 = 0xF088_0118;
