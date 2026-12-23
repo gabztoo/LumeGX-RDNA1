@@ -7,8 +7,10 @@
 //! gamepad binds to the icon's control. [`playstation`] redraws the letters
 //! of the buttons as a PlayStation pad's symbols. [`hook`] hands the redrawn
 //! movie to the title. The movie is recognised by its structure, and nothing
-//! of it is kept here. Prompts do not follow rebinding or a device change,
-//! and the title's animated prompts keep their own pictures.
+//! of it is kept here. Beside the title's icons the redrawn movie has one of
+//! every key ([`key_icon`]), so that a prompt can show whichever key does the
+//! control's job as it is made (`larp_hle::promptkeys`). Prompts do not follow
+//! a device change, and the title's animated prompts keep their own pictures.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
@@ -18,7 +20,7 @@ use larp_core::pad::{
     fallback_key,
 };
 use larp_formats::gfx::{
-    self, Change, Contour, Depth, Edge, Movie, Placement, Point, ShapeBody, Sprite,
+    self, Change, Contour, Depth, Edge, Movie, Placement, Point, ShapeBody, Sprite, Symbol,
 };
 
 #[cfg(windows)]
@@ -284,6 +286,76 @@ pub fn use_bound_keys(keys: BoundKeys) -> bool {
     BOUND_KEYS.set(keys).is_ok()
 }
 
+/// The sets of keys that do the job of several controls' one icon somewhere, besides
+/// those [`BoundKeys`] gives (the keys that pitch an aircraft, for the stick's up and down).
+pub type JointKeys = fn(&[PadControl]) -> Vec<Vec<u8>>;
+
+static JOINT_KEYS: OnceLock<JointKeys> = OnceLock::new();
+
+/// Has the icon movie drawn with an icon for each set of keys `keys` gives, besides one
+/// for each key. Called before the hook is placed; `false` when given already.
+pub fn use_joint_keys(keys: JointKeys) -> bool {
+    JOINT_KEYS.set(keys).is_ok()
+}
+
+/// The keys of each icon added to the icon movie; an icon's number is [`FIRST_ADDED`] and its
+/// place here. Unset until the movie is drawn with them.
+static ADDED: OnceLock<Vec<Vec<u8>>> = OnceLock::new();
+
+/// The number of the first added icon: the title's own end at 59.
+const FIRST_ADDED: u32 = 100;
+
+/// The number of the icon that shows `keys`; `None` while the icon movie has none.
+pub fn key_icon(keys: &[u8]) -> Option<u32> {
+    let at = ADDED.get()?.iter().position(|added| added == keys)?;
+    FIRST_ADDED.checked_add(u32::try_from(at).ok()?)
+}
+
+/// The controls one of the title's icons pictures.
+pub fn icon_controls(number: u32) -> Option<&'static [PadControl]> {
+    controls(number)
+}
+
+/// Whether a key cap can show this key.
+pub fn has_label(virtual_key: u8) -> bool {
+    key_label(virtual_key).is_some()
+}
+
+/// The keys of the icons to add: every key with a label, then the joint ones.
+fn added_keys() -> Vec<Vec<u8>> {
+    let mut keys: Vec<Vec<u8>> = (0..=u8::MAX).filter(|&key| has_label(key)).map(|key| vec![key]).collect();
+    if let Some(joint) = JOINT_KEYS.get() {
+        for set in ICONS.iter().filter(|(_, controls)| controls.len() > 1).flat_map(|(_, controls)| joint(controls)) {
+            if !keys.contains(&set) && set.iter().all(|&key| has_label(key)) {
+                keys.push(set);
+            }
+        }
+    }
+    keys
+}
+
+/// `movie`, an icon movie, with an icon for each of `added`, numbered from
+/// [`FIRST_ADDED`]. `None` when one cannot be drawn or the movie takes no more classes.
+fn with_key_icons(movie: &[u8], added: &[Vec<u8>], glyphs: &HashMap<char, Glyph>) -> Option<Vec<u8>> {
+    let movie = Movie::parse(movie)?;
+    // Icon 30 is a plain one of the title's: a cap and a letter.
+    let classes = movie.classes()?;
+    let (_, like) = classes.iter().find(|(_, name)| icon_number(name) == Some(30))?;
+    let own_name = std::str::from_utf8(like.get(like.iter().rposition(|&byte| byte == b'.')? + 1..)?).ok()?;
+    let stem = own_name.strip_suffix("30")?;
+    let symbols = (FIRST_ADDED..)
+        .zip(added)
+        .map(|(number, keys)| {
+            let labels: Vec<&str> = keys.iter().map(|&key| key_label(key)).collect::<Option<_>>()?;
+            Some(Symbol {
+                class: format!("{stem}{number}"),
+                layers: vec![(WHITE, vec![cap()]), (BLACK, label(&labels, glyphs)?)],
+            })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    movie.with_symbols(like, &symbols)
+}
+
 fn input_labels(controls: &[PadControl]) -> Option<Vec<&'static str>> {
     let bound = BOUND_KEYS.get().and_then(|keys| keys());
     labels_for(bound.as_deref(), controls)
@@ -544,10 +616,12 @@ pub(crate) fn key_caps(
     // The font is asked for each character once.
     let mut asked = HashSet::new();
     let mut glyphs: HashMap<char, Glyph> = HashMap::new();
+    let added = added_keys();
     for character in icons
         .iter()
         .filter_map(|&(number, _)| input_labels(controls(number)?))
         .flatten()
+        .chain(added.iter().flatten().filter_map(|&key| key_label(key)))
         .flat_map(str::chars)
     {
         if asked.insert(character)
@@ -581,7 +655,15 @@ pub(crate) fn key_caps(
     if bodies.is_empty() {
         return Err(Refusal::NothingDrawn);
     }
-    movie.replace_shapes(&bodies).ok_or(Refusal::Unreadable)
+    let redrawn = movie.replace_shapes(&bodies).ok_or(Refusal::Unreadable)?;
+    // Without them the title's own icons still show the keys bound as the movie was drawn.
+    Ok(match with_key_icons(&redrawn, &added, &glyphs) {
+        Some(movie) => {
+            let _ = ADDED.set(added);
+            movie
+        }
+        None => redrawn,
+    })
 }
 
 /// Hand-built movies for the tests of this module and of [`hook`].
@@ -720,7 +802,7 @@ pub(crate) mod fixtures {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::Cell;
+    use std::cell::RefCell;
     use std::collections::HashMap;
     use std::time::{Duration, Instant};
 
@@ -1065,16 +1147,21 @@ mod tests {
 
     #[test]
     fn each_character_is_asked_for_once() {
-        let asked = Cell::new(0);
-        let counting = |character| {
-            asked.set(asked.get() + 1);
+        let asked = RefCell::new(Vec::new());
+        let noting = |character| {
+            asked.borrow_mut().push(character);
             square(character)
         };
 
-        key_caps(&icon_movie(&known_icons()), &counting).unwrap();
+        key_caps(&icon_movie(&known_icons()), &noting).unwrap();
 
-        // Arrows 4, letters 16, "Esc" and "Tab" 5 more, Enter and Backspace 2.
-        assert_eq!(asked.get(), 27);
+        // Those of every key, which the stand-in pad's are among.
+        let mut every: Vec<char> = (0..=u8::MAX).filter_map(key_label).flat_map(str::chars).collect();
+        every.sort_unstable();
+        every.dedup();
+        let mut asked = asked.into_inner();
+        asked.sort_unstable();
+        assert_eq!(asked, every);
     }
 
     #[test]

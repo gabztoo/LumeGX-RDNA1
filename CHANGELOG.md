@@ -14,6 +14,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 #### Fixed
 - **No white flash before the world appears.** The first picture of the world after a start was all white for one frame between the loading screen and the fade-in; the loading screen stays up for that frame.
 
+### Controls
+
+#### Fixed
+- **At the wheel the keys the game shows on screen work.** With keyboard driving on, `Ctrl` and `Shift` only leaned in a vehicle, so the phone showed `Ctrl` as the key to leave and nothing happened (`Backspace` did work). A quick tap of `Ctrl` now goes back, and holding it leans; `Shift` only leans, as its button is the horn there. With the phone open these keys and `Q` act as shown at once, and gas, brake and steering stay. In a shop's or workshop's menu opened from the seat, every key works as in a menu on foot (`W` / `S` were still the pedals there). `Q` stays the radio while driving, and `W` / `S` the pedals. Not seen in the game yet. The tap comes from ka1qux's Clancy, and how the phone is read from the game's HUD from Darner by TrustNo1 (both GPL-3.0-or-later).
+
+#### Changed
+- **The game shows the key you have to press, as you have it bound and where you are.** Its prompts named one key a button, the one bound on foot when the game started: at the wheel they showed the mouse for gas and brake and `Shift` for the horn. Now each prompt shows the key that does it there: `W` / `S` at the wheel, your horn, radio, headlights and handbrake keys, the flight keys in the pilot's seat. A key changed in `F10` > Controls shows in the next prompt, without a restart; only icons of several keys at once (`W A S D`) wait for the next start. Seen in the game for a key changed in `F10` (enter vehicle, `F` to `T`); not yet for the change at the wheel or in the pilot's seat.
+
 ### Launcher and `F10` menu
 
 #### Changed
@@ -21,7 +29,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **Automated logs are kept 7 days, not 90.** The project's intake deletes them sooner now, and the note at the switch on the Tools page says so in every language.
 
 #### Fixed
-- **Key caps in the game name the right key.** Keys without a cap of their own (`F1` to `F12`, the numpad, `CapsLock`, `Home`, punctuation) left the Xbox icon or showed another key of the same button; they have one now. A changed aim, shoot or D-pad key is shown before the built-in one, and a trigger bound to a mouse button no longer shows the button it replaced. A key changed in `F10` > Controls still shows from the next start, as the game loads its button icons only once.
+- **Key caps in the game name the right key.** Keys without a cap of their own (`F1` to `F12`, the numpad, `CapsLock`, `Home`, punctuation) left the Xbox icon or showed another key of the same button; they have one now. A changed aim, shoot or D-pad key is shown before the built-in one, and a trigger bound to a mouse button no longer shows the button it replaced.
 
 ## [1.0.13] - 2026-12-23
 

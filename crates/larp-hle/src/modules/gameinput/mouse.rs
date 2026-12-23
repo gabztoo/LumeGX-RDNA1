@@ -24,6 +24,7 @@ use std::sync::atomic::{
 };
 use std::time::Instant;
 
+use crate::mousehook::SeatScreen;
 use super::events::{Clicks, Motion};
 
 use super::{
@@ -2045,6 +2046,148 @@ fn bound_keys_of(cfg: &Bindings) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
     ]
 }
 
+/// Where the player is, as far as it changes what a key does.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+enum Place {
+    #[default]
+    Foot,
+    /// In a vehicle with the keys as on foot: a passenger, or a shop's menu open at the wheel.
+    Seated,
+    Wheel,
+    /// At the wheel with a radial wheel open: the left mouse button does not fire.
+    WheelMenu,
+    /// At the wheel in the cinematic camera.
+    Cinematic,
+    /// At the wheel with the phone out.
+    Phone,
+    /// In the pilot's seat, with flight keys bound.
+    Flight,
+}
+
+impl Place {
+    const ALL: [Self; 7] =
+        [Self::Foot, Self::Seated, Self::Wheel, Self::WheelMenu, Self::Cinematic, Self::Phone, Self::Flight];
+
+    /// The place whose keys a prompt shows, its input being used at `ahead`: on foot those of
+    /// the seat it is about, but in a seat the ones that work there.
+    fn shown(self, ahead: Option<Self>) -> Self {
+        if self == Self::Foot { ahead.unwrap_or(self) } else { self }
+    }
+}
+
+/// The [`Place`] of the last poll, for the prompts.
+static PLACE: AtomicU8 = AtomicU8::new(Place::Foot as u8);
+
+/// The place of the inputs that drive or fly: a prompt may name them before the player
+/// sits down.
+fn place_of_input(name: &str) -> Option<Place> {
+    const PEDALS: [&str; 7] = ["ACCELERATE", "BRAKE", "HORN", "RADIO", "HEADLIGHT", "_TURN_", "BOOST"];
+    let name = name.strip_prefix("INPUT_VEH_")?;
+    if name.starts_with("FLY_") || name.starts_with("PLANE_") {
+        Some(Place::Flight)
+    } else {
+        PEDALS.iter().any(|part| name.contains(part)).then_some(Place::Wheel)
+    }
+}
+
+/// The key each of `controls` shows of `bound`: the first with a label. `None` when one has
+/// none.
+pub(super) fn first_shown(
+    bound: &[(larp_core::pad::PadControl, Vec<u8>)],
+    controls: &[larp_core::pad::PadControl],
+) -> Option<Vec<u8>> {
+    let first = |control| {
+        let (_, keys) = bound.iter().find(|(of, _)| *of == control)?;
+        keys.iter().copied().find(|&vk| larp_game::prompts::has_label(vk))
+    };
+    controls.iter().map(|&control| first(control)).collect()
+}
+
+/// The keys that press each control at `place`, first choice first: [`bound_keys_of`] on foot,
+/// and elsewhere what `eval_buttons`, `apply_driving_overrides` and `apply_flight_overrides`
+/// make of the keys there.
+fn keys_at(cfg: &Bindings, place: Place) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
+    use larp_core::pad::PadControl as C;
+    let mut bound = bound_keys_of(cfg);
+    if matches!(place, Place::Foot | Place::Seated) {
+        return bound;
+    }
+    let handbrake = if place == Place::Cinematic { 0 } else { cfg.handbrake_vk };
+    let vehicle = |vk: u8| [&cfg.horn_vks, &cfg.radio_vks, &cfg.headlights_vks].iter().any(|vks| vks.contains(&vk));
+    // The control's keys there, those first that do its job only there.
+    let job = |control: C| -> Vec<u8> {
+        let one = |vk: u8| if vk == 0 { vec![] } else { vec![vk] };
+        let f = &cfg.flight;
+        match (place, control) {
+            (Place::Flight, C::RightTrigger) => f.throttle_up.clone(),
+            (Place::Flight, C::LeftTrigger) => f.throttle_down.clone(),
+            (Place::Flight, C::X) => f.yaw_left.clone(),
+            (Place::Flight, C::B) => f.yaw_right.clone(),
+            (Place::Flight, C::RightShoulder) => f.fire.clone(),
+            (Place::Flight, C::LeftStick) => f.gear.clone(),
+            (Place::Flight, C::LeftStickUp) => f.pitch_down.clone(),
+            (Place::Flight, C::LeftStickDown) => f.pitch_up.clone(),
+            (Place::Flight, C::LeftStickLeft) => f.roll_left.clone(),
+            (Place::Flight, C::LeftStickRight) => f.roll_right.clone(),
+            (Place::Flight, _) => vec![],
+            (_, C::A) => one(handbrake),
+            // In the cinematic camera the mouse buttons stay the triggers besides.
+            (Place::Cinematic, C::RightTrigger | C::LeftTrigger) => vec![],
+            (_, C::RightTrigger) => cfg.move_up.clone(),
+            (_, C::LeftTrigger) => cfg.move_down.clone(),
+            // The phone's keys press what they are shown for ([`ShownKeys`]), and none leans.
+            (Place::Phone, _) => vec![],
+            (Place::Wheel, C::RightShoulder) => one(0x01),
+            (_, C::LeftStick) => cfg.horn_vks.clone(),
+            (_, C::Left) => cfg.radio_vks.clone(),
+            (_, C::X) => cfg.headlights_vks.clone(),
+            (_, C::LeftStickUp) => one(0x10),
+            (_, C::LeftStickDown) => one(0x11),
+            _ => vec![],
+        }
+    };
+    // Whether a key bound to the control on foot still presses it there.
+    let stays = |control: C, vk: u8| match place {
+        Place::Flight => !cfg.flight.claims(vk),
+        // Shift and Ctrl lean, and a tap of theirs only goes back ([`ShownKeys`]).
+        Place::Wheel | Place::WheelMenu | Place::Cinematic
+            if control != C::B && matches!(vk, 0x10 | 0x11 | 0xA0..=0xA3) => false,
+        // Up and down lean, or do nothing; the triggers' mouse buttons aim and fire.
+        _ if matches!(control, C::LeftStickUp | C::LeftStickDown) => false,
+        Place::Cinematic => !vehicle(vk),
+        _ if matches!(control, C::LeftTrigger | C::RightTrigger) => !is_mouse_vk(vk),
+        Place::Phone => vk != handbrake,
+        _ => !vehicle(vk) && vk != handbrake,
+    };
+    for (control, keys) in &mut bound {
+        let mut there = job(*control);
+        there.extend(keys.iter().copied().filter(|&vk| stays(*control, vk)));
+        *keys = there;
+    }
+    bound
+}
+
+/// The keys that do the job of `controls` where the player is now, or where the input named
+/// `input` is used.
+pub(super) fn keys_here(controls: &[larp_core::pad::PadControl], input: &str) -> Option<Vec<u8>> {
+    let cfg = load_config();
+    let last = PLACE.load(Ordering::Relaxed);
+    let here = Place::ALL.into_iter().find(|&place| place as u8 == last).unwrap_or_default();
+    let ahead = place_of_input(input).filter(|&place| match place {
+        _ if FORCE_ON_FOOT_MODE.load(Ordering::Relaxed) => false,
+        Place::Flight => cfg.flight.any(),
+        _ => crate::vehicle::keyboard_driving(),
+    });
+    first_shown(&keys_at(&cfg, here.shown(ahead)), controls)
+}
+
+/// The sets of keys that do the job of `controls` in one place or another.
+pub(super) fn joint_keys(controls: &[larp_core::pad::PadControl]) -> Vec<Vec<u8>> {
+    let cfg = load_config();
+    Place::ALL.into_iter().filter_map(|place| first_shown(&keys_at(&cfg, place), controls)).collect()
+}
+
 pub fn mouse_captured() -> bool {
     CAPTURED.load(Ordering::Relaxed)
 }
@@ -3226,6 +3369,112 @@ fn apply_driving_overrides(
     *left_y = on(0x10) - on(0x11);
 }
 
+/// The pad buttons `key` is bound to: the ones the game's prompts show it for.
+fn bound_bits(cfg: &Bindings, key: &KeyState) -> u32 {
+    let one = std::slice::from_ref(key);
+    cfg.buttons.iter().filter(|&&(vk, _)| key_held(one, vk)).fold(0, |all, &(_, bit)| all | bit)
+}
+
+/// What `key` does at the wheel in place of the button it is bound to, if anything: lean
+/// (Shift / Ctrl), or one of the vehicle's own keys. The handbrake stays the handbrake.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WheelJob {
+    Lean,
+    Vehicle,
+}
+
+fn wheel_job(cfg: &Bindings, key: &KeyState) -> Option<WheelJob> {
+    let is = |vk: u8| key_held(std::slice::from_ref(key), vk);
+    if bound_bits(cfg, key) == 0 || is(cfg.handbrake_vk) {
+        None
+    } else if [&cfg.horn_vks, &cfg.radio_vks, &cfg.headlights_vks].iter().any(|vks| vks.iter().any(|&vk| is(vk))) {
+        Some(WheelJob::Vehicle)
+    } else {
+        (is(0x10) || is(0x11)).then_some(WheelJob::Lean)
+    }
+}
+
+/// What a press of a key with a [`WheelJob`] does, settled as it goes down.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WheelPress {
+    /// Its job in the vehicle.
+    Job,
+    /// The button the prompts show it for.
+    AsShown,
+    /// Nothing until it is let go: it closed the screen it was pressed in.
+    Spent,
+}
+
+/// A press of a lean key at most this long is a tap.
+const LEAN_TAP_US: u64 = 250_000;
+/// How long a tap holds its button: a few of the title's frames at 30 fps.
+const LEAN_TAP_PULSE_US: u64 = 100_000;
+
+/// The game's prompts name one key a button, wherever the player is (its icons are loaded
+/// once), but at the wheel some of those keys have another job. With the phone or a shop's menu
+/// open they press the button they are shown for. Else a tap of a lean key bound to B goes back
+/// as it is let go, and holding the key leans. No other button is tapped: L3 is the horn there,
+/// and a short lean would sound it.
+/// (A tap of Ctrl, and which HUD component is the phone: ka1qux's Clancy and TrustNo1's Darner,
+/// GPL-3.0-or-later.)
+#[derive(Debug, Default)]
+struct ShownKeys {
+    /// `(virtual key, what this press does, since when)`.
+    held: Vec<(KeyState, WheelPress, u64)>,
+    tapped: u32,
+    tapped_until: u64,
+}
+
+impl ShownKeys {
+    const fn new() -> Self {
+        Self { held: Vec::new(), tapped: 0, tapped_until: 0 }
+    }
+
+    /// One poll: the buttons pressed as shown.
+    fn step(&mut self, cfg: &Bindings, keys: &[KeyState], at_wheel: bool, screen: bool, now: u64) -> u32 {
+        if !at_wheel {
+            self.held.clear();
+            self.tapped_until = 0;
+            return 0;
+        }
+        for (key, press, since) in &self.held {
+            if keys.iter().any(|k| k.virtual_key == key.virtual_key) {
+                continue;
+            }
+            let bits = bound_bits(cfg, key) & B;
+            if *press == WheelPress::Job
+                && !screen
+                && bits != 0
+                && now.saturating_sub(*since) <= LEAN_TAP_US
+                && wheel_job(cfg, key) == Some(WheelJob::Lean)
+            {
+                self.tapped = bits;
+                self.tapped_until = now + LEAN_TAP_PULSE_US;
+            }
+        }
+        self.held.retain(|(key, ..)| keys.iter().any(|k| k.virtual_key == key.virtual_key));
+        for (_, press, _) in &mut self.held {
+            if *press == WheelPress::AsShown && !screen {
+                *press = WheelPress::Spent;
+            }
+        }
+        for key in keys {
+            if wheel_job(cfg, key).is_some() && !self.held.iter().any(|(k, ..)| k.virtual_key == key.virtual_key) {
+                self.held.push((*key, if screen { WheelPress::AsShown } else { WheelPress::Job }, now));
+            }
+        }
+        let shown = self.held.iter().filter(|(_, press, _)| *press == WheelPress::AsShown);
+        shown.fold(if now < self.tapped_until { self.tapped } else { 0 }, |all, (key, ..)| all | bound_bits(cfg, key))
+    }
+
+    /// Whether this press of `key` does not reach the vehicle.
+    fn takes(&self, key: &KeyState) -> bool {
+        self.held.iter().any(|(k, press, _)| k.virtual_key == key.virtual_key && *press != WheelPress::Job)
+    }
+}
+
+static SHOWN_KEYS: Mutex<ShownKeys> = Mutex::new(ShownKeys::new());
+
 /// The game's stick dead zone, cleared radially for the puzzle drag (as the
 /// mouse-look curve does) so a small drag already registers its direction.
 const DRAG_DEAD_ZONE: f32 = 0.24;
@@ -3440,9 +3689,26 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     } else {
         crate::vehicle::Seat::None
     };
-    let driving = crate::vehicle::keyboard_driving() && seat == crate::vehicle::Seat::Driver;
+    let at_wheel = crate::vehicle::keyboard_driving() && seat == crate::vehicle::Seat::Driver;
+    let screen = if at_wheel { crate::mousehook::seat_screen() } else { SeatScreen::None };
+    // A shop's menu opened from the seat (a workshop's) reads the keys as any menu on foot does;
+    // the phone can be used on the move, so there the pedals and the steering stay.
+    let driving = at_wheel && screen != SeatScreen::Shop;
     let flying = cfg.flight.any() && seat == crate::vehicle::Seat::AircraftPilot;
     let flight_mouse = flying && captured && !map_open && FLIGHT_MOUSE.load(Ordering::Relaxed);
+
+    // The keys the prompts show for another job than they have at the wheel.
+    let without_shown: Vec<KeyState>;
+    let (shown, keys) = {
+        let mut state = SHOWN_KEYS.lock().unwrap_or_else(|e| e.into_inner());
+        let shown = state.step(&cfg, keys, at_wheel, screen != SeatScreen::None, super::now());
+        if keys.iter().any(|k| state.takes(k)) {
+            without_shown = keys.iter().filter(|k| !state.takes(k)).copied().collect();
+            (shown, &without_shown[..])
+        } else {
+            (shown, keys)
+        }
+    };
 
     // Right-Stick mouse hold (default Alt) for carjacking / lockpicking / fishing
     // under `LARP_MOUSE_CAMERA=direct`: temporarily pauses direct camera look and
@@ -3466,11 +3732,22 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     }
 
     let cinematic = driving && crate::vehicle::is_cinematic_camera_active();
+    let place = match (flying, driving) {
+        (true, _) => Place::Flight,
+        (_, false) if seat == crate::vehicle::Seat::None => Place::Foot,
+        (_, false) => Place::Seated,
+        _ if screen == SeatScreen::Phone => Place::Phone,
+        _ if cinematic => Place::Cinematic,
+        _ if wheel_open => Place::WheelMenu,
+        _ => Place::Wheel,
+    };
+    PLACE.store(place as u8, Ordering::Relaxed);
     let mut buttons = if flying {
         eval_flight_buttons(&cfg, keys, mb, direct_active)
     } else {
         eval_buttons(&cfg, keys, mb, driving, cinematic, direct_active)
     };
+    buttons |= shown;
 
     let wheel = wheel_press();
     if wheel > 0 {
@@ -4251,6 +4528,194 @@ mod tests {
         apply_driving_overrides(&cfg, &keys, 0, false, false, &mut buttons, &mut lt, &mut rt, &mut ly);
         assert_eq!((lt, rt, ly), (0.0, 1.0, 1.0));
         assert_eq!(buttons & A, 0, "Shift lean should suppress on-foot A binding");
+    }
+
+    /// What the pad gets of one key or mouse button tapped at `at` (`None`: with a shop's menu
+    /// open at the wheel), as `mnk_pad` puts it together: `(buttons, LT, RT, left x, left y)`.
+    fn tap(cfg: &Bindings, vk: u8, at: Option<Place>) -> (u32, f32, f32, f32, f32) {
+        let mouse = [(0x01, MB_LEFT), (0x02, MB_RIGHT), (0x04, MB_MIDDLE), (0x05, MB_X1), (0x06, MB_X2)];
+        let mb = mouse.iter().find(|(m, _)| *m == vk).map_or(0, |(_, bit)| *bit);
+        let held = if mb == 0 { vec![ks(vk)] } else { vec![] };
+        let flying = at == Some(Place::Flight);
+        let at_wheel = !matches!(at, Some(Place::Foot | Place::Seated | Place::Flight));
+        let screen = matches!(at, None | Some(Place::Phone));
+        let driving = at_wheel && at.is_some();
+        let cinematic = at == Some(Place::Cinematic);
+        let mut state = ShownKeys::new();
+        let shown = state.step(cfg, &held, at_wheel, screen, 1_000);
+        let keys: Vec<KeyState> = held.iter().filter(|k| !state.takes(k)).copied().collect();
+        let mut buttons = if flying {
+            eval_flight_buttons(cfg, &keys, mb, true)
+        } else {
+            eval_buttons(cfg, &keys, mb, driving, cinematic, true)
+        } | shown;
+        let axis = |plus: &[u8], minus: &[u8]| {
+            f32::from(any_bound_vk_held(&keys, mb, plus)) - f32::from(any_bound_vk_held(&keys, mb, minus))
+        };
+        let mut lt = trigger_for_seat(&keys, mb, cfg.left_trigger_vk, MB_RIGHT, 0x02, flying, &cfg.flight);
+        let mut rt = trigger_for_seat(&keys, mb, cfg.right_trigger_vk, MB_LEFT, 0x01, flying, &cfg.flight);
+        let (mut lx, mut ly) = (axis(&cfg.move_right, &cfg.move_left), axis(&cfg.move_up, &cfg.move_down));
+        if flying {
+            apply_flight_overrides(cfg, &keys, mb, &mut buttons, &mut lt, &mut rt, &mut lx, &mut ly);
+        }
+        if driving {
+            let radial = at == Some(Place::WheelMenu);
+            apply_driving_overrides(cfg, &keys, mb, radial, cinematic, &mut buttons, &mut lt, &mut rt, &mut ly);
+        }
+        // Let go 50 ms later.
+        (buttons | state.step(cfg, &[], at_wheel, screen, 51_000), lt, rt, lx, ly)
+    }
+
+    #[test]
+    fn the_key_a_prompt_shows_works_where_it_is_shown() {
+        use larp_core::pad::PadControl as C;
+        let buttons = [
+            (C::Menu, MENU), (C::View, VIEW), (C::A, A), (C::B, B), (C::X, X), (C::Y, Y),
+            (C::Up, UP), (C::Down, DOWN), (C::Left, LEFT), (C::Right, RIGHT),
+            (C::LeftShoulder, LEFT_SHOULDER), (C::RightShoulder, RIGHT_SHOULDER),
+            (C::LeftStick, LEFT_STICK), (C::RightStick, RIGHT_STICK),
+        ];
+        for profile in [Profile::Classic, Profile::Modern] {
+            let cfg = build_bindings(&preset_entries(profile));
+            for at in Place::ALL.into_iter().map(Some).chain([None]) {
+                let mut wrong = Vec::new();
+                for (control, _) in bound_keys_of(&cfg) {
+                    let Some(keys) = first_shown(&keys_at(&cfg, at.unwrap_or_default()), &[control]) else { continue };
+                    let (pressed, lt, rt, lx, ly) = tap(&cfg, keys[0], at);
+                    let works = match control {
+                        C::LeftTrigger => lt == 1.0,
+                        C::RightTrigger => rt == 1.0,
+                        C::LeftStickUp => ly == 1.0,
+                        C::LeftStickDown => ly == -1.0,
+                        C::LeftStickLeft => lx == -1.0,
+                        C::LeftStickRight => lx == 1.0,
+                        _ => buttons.iter().any(|&(c, bit)| c == control && pressed & bit != 0),
+                    };
+                    if !works {
+                        wrong.push((control, keys[0]));
+                    }
+                }
+                assert_eq!(wrong, [], "{profile:?} {at:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_prompt_shows_the_key_that_does_the_job_there() {
+        use larp_core::pad::PadControl as C;
+        let mut entries = preset_entries(Profile::Classic);
+        let cfg = build_bindings(&entries);
+        let shown = |cfg: &Bindings, place, control| first_shown(&keys_at(cfg, place), &[control]);
+        for (place, control, key) in [
+            (Place::Foot, C::RightTrigger, 0x01),
+            (Place::Wheel, C::RightTrigger, b'W'),
+            (Place::Wheel, C::LeftTrigger, b'S'),
+            (Place::Wheel, C::LeftStick, b'G'),
+            (Place::Wheel, C::Left, b'Q'),
+            (Place::Wheel, C::A, 0x20),
+            (Place::Wheel, C::RightShoulder, 0x01),
+            (Place::Cinematic, C::RightTrigger, 0x01),
+            (Place::Phone, C::B, 0x11),
+            (Place::Flight, C::RightShoulder, 0x20),
+            (Place::Flight, C::LeftStick, b'G'),
+        ] {
+            let keys = shown(&cfg, place, control).unwrap();
+            // Ctrl is bound as either Ctrl.
+            let key_shown = if matches!(keys[0], 0xA2 | 0xA3) { 0x11 } else { keys[0] };
+            assert_eq!(key_shown, key, "{place:?} {control:?}");
+        }
+        // With another key bound, that one is shown.
+        entries.insert("horn".to_owned(), "J".to_owned());
+        assert_eq!(shown(&build_bindings(&entries), Place::Wheel, C::LeftStick), Some(vec![b'J']));
+        // The stick's up and down pitch an aircraft.
+        assert_eq!(first_shown(&keys_at(&cfg, Place::Flight), &[C::LeftStickUp, C::LeftStickDown]), Some(vec![0x68, 0x65]));
+    }
+
+    #[test]
+    fn an_input_that_drives_or_flies_names_its_place() {
+        for (name, place) in [
+            ("INPUT_VEH_CAR_ACCELERATE", Some(Place::Wheel)),
+            ("INPUT_VEH_HANDBRAKE", Some(Place::Wheel)),
+            ("INPUT_VEH_HORN", Some(Place::Wheel)),
+            ("INPUT_VEH_PLANE_THROTTLE_UP", Some(Place::Flight)),
+            ("INPUT_VEH_FLY_ATTACK", Some(Place::Flight)),
+            // Pressed on foot, or from any seat.
+            ("INPUT_VEH_SMASH_WINDOW", None),
+            ("INPUT_VEH_EXIT", None),
+            ("INPUT_VEH_PASSENGER_AIM", None),
+            ("INPUT_ATTACK", None),
+        ] {
+            assert_eq!(place_of_input(name), place, "{name}");
+        }
+    }
+
+    #[test]
+    fn holding_a_lean_key_leans_and_a_tap_only_goes_back() {
+        let cfg = build_bindings(&preset_entries(Profile::Classic));
+        for (vk, bit) in [(0xA2, B), (0xA3, B), (0xA0, 0), (0xA1, 0)] {
+            let held = [ks(vk)];
+            let mut state = ShownKeys::new();
+            assert_eq!(state.step(&cfg, &held, true, false, 1_000), 0);
+            assert!(!state.takes(&held[0]), "it leans meanwhile");
+            assert_eq!(state.step(&cfg, &[], true, false, 101_000), bit);
+            assert_eq!(state.step(&cfg, &[], true, false, 200_000), bit);
+            assert_eq!(state.step(&cfg, &[], true, false, 101_000 + LEAN_TAP_PULSE_US), 0);
+            // Held for longer: it only leaned.
+            state.step(&cfg, &held, true, false, 1_000_000);
+            assert_eq!(state.step(&cfg, &[], true, false, 1_000_001 + LEAN_TAP_US), 0);
+        }
+        // A tap of Q stays the radio's alone. In Modern Shift is A, the handbrake, and Ctrl L3,
+        // the horn.
+        let mut state = ShownKeys::new();
+        state.step(&cfg, &[ks(b'Q')], true, false, 1_000);
+        assert_eq!(state.step(&cfg, &[], true, false, 51_000), 0);
+        let modern = build_bindings(&preset_entries(Profile::Modern));
+        for (vk, at) in [(0xA0, 101_000), (0xA2, 201_000)] {
+            state.step(&modern, &[ks(vk)], true, false, at);
+            assert_eq!(state.step(&modern, &[], true, false, at + 50_000), 0, "{vk:#x}");
+        }
+    }
+
+    #[test]
+    fn a_passenger_is_shown_the_keys_of_the_seat_not_the_drivers() {
+        use larp_core::pad::PadControl as C;
+        let cfg = build_bindings(&preset_entries(Profile::Classic));
+        let shown = |here: Place, input, control| {
+            first_shown(&keys_at(&cfg, here.shown(place_of_input(input))), &[control])
+        };
+        for (input, control, driver) in [
+            ("INPUT_VEH_HORN", C::LeftStick, b'G'),
+            ("INPUT_VEH_RADIO_WHEEL", C::Left, b'Q'),
+            ("INPUT_VEH_HEADLIGHT", C::X, b'H'),
+        ] {
+            // On foot, about the vehicle to be entered, and at its wheel.
+            assert_eq!(shown(Place::Foot, input, control), Some(vec![driver]), "{input}");
+            assert_eq!(shown(Place::Wheel, input, control), Some(vec![driver]), "{input}");
+            let seated = shown(Place::Seated, input, control);
+            assert_eq!(seated, first_shown(&bound_keys_of(&cfg), &[control]), "{input}");
+            assert_ne!(seated, Some(vec![driver]), "{input}");
+        }
+    }
+
+    #[test]
+    fn the_press_that_closes_the_phone_does_nothing_more() {
+        let cfg = build_bindings(&preset_entries(Profile::Classic));
+        let ctrl = [ks(0xA2)];
+        let mut state = ShownKeys::new();
+        assert_eq!(state.step(&cfg, &ctrl, true, true, 1_000), B);
+        assert_eq!(state.step(&cfg, &ctrl, true, true, 9_000), B);
+        // Closed, Ctrl still down: no B, no lean, and no tap once let go.
+        assert_eq!(state.step(&cfg, &ctrl, true, false, 17_000), 0);
+        assert!(state.takes(&ctrl[0]));
+        assert_eq!(state.step(&cfg, &[], true, false, 25_000), 0);
+        // A Ctrl that leaned as the phone opened does not close it.
+        state.step(&cfg, &ctrl, true, false, 500_000);
+        assert_eq!(state.step(&cfg, &ctrl, true, true, 508_000), 0);
+        assert_eq!(state.step(&cfg, &[], true, true, 516_000), 0);
+        // Out of the vehicle nothing is kept.
+        state.step(&cfg, &ctrl, true, true, 600_000);
+        assert_eq!(state.step(&cfg, &ctrl, false, false, 608_000), 0);
+        assert!(!state.takes(&ctrl[0]));
     }
 
     #[test]

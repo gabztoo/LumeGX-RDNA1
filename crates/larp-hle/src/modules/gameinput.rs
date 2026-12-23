@@ -87,6 +87,25 @@ pub fn prompt_keys() -> Option<Vec<(larp_core::pad::PadControl, Vec<u8>)>> {
     mnk::prompt_keys().or_else(|| mouse::mnk_enabled().then(mouse::bound_keys))
 }
 
+/// The keys that do the job of `controls` where the player is now, for a prompt that names
+/// the input `input` (`crate::promptkeys`); `None` with no key for one of them, or with
+/// mouse and keyboard off. Darner's (`bindings.ini`) are the same everywhere.
+pub fn keys_here(controls: &[larp_core::pad::PadControl], input: &str) -> Option<Vec<u8>> {
+    match mnk::prompt_keys() {
+        Some(bound) => mouse::first_shown(&bound, controls),
+        None => mouse::mnk_enabled().then(|| mouse::keys_here(controls, input))?,
+    }
+}
+
+/// The sets of keys that do the job of `controls`, several of one icon, in one vehicle or
+/// another (`larp_game::prompts::use_joint_keys`).
+pub fn joint_keys(controls: &[larp_core::pad::PadControl]) -> Vec<Vec<u8>> {
+    match mnk::prompt_keys() {
+        Some(_) => Vec::new(),
+        None => mouse::joint_keys(controls),
+    }
+}
+
 /// Installs the DualSense adaptive-trigger, R2 vehicle notch, PS5 rumble curve,
 /// dynamic lightbar, and USB PadHaptics audio hooks, and registers a console
 /// control handler so Ctrl+C / console close releases active triggers cleanly.

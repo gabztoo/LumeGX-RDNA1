@@ -170,6 +170,7 @@ pub fn run(
             // stand-in pad's.
             if style == larp_game::prompts::Style::KeyCaps {
                 larp_game::prompts::use_bound_keys(larp_hle::modules::gameinput::prompt_keys);
+                larp_game::prompts::use_joint_keys(larp_hle::modules::gameinput::joint_keys);
             }
             if let Some(b) = build {
                 match unsafe { larp_game::prompts::hook::install(&image, b.key_prompts, style) } {
@@ -286,6 +287,9 @@ pub fn run(
     // (`controls.ini`), after the camera hook it checks for.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::vehicle::install(&hash, image.base()) };
+    // The keys prompts show, by the bindings and the vehicle, before the title runs.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::promptkeys::install(&hash, image.base()) };
     // The vignette, film grain and lens flares switches (F10), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::screenfx::install(&hash, image.base()) };

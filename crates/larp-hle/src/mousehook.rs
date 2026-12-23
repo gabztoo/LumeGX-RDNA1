@@ -66,6 +66,7 @@ const VEH_SEAT_COMP_SLOT_OFF: usize = 0x77;
 const HUD_QUICK_SELECT: u32 = 0x2c79_0e9c; // joaat("hud_quick_select"): weapon / equipment / radio wheel
 const HUD_PAUSE_MENU: u32 = 0x01c4_6ad2; // joaat("pause_menu")
 const HUD_SHOP_MENU: u32 = 0x4ce0_2008; // joaat("shop_menu")
+const HUD_CELLPHONE: u32 = 0xc44a_10d7; // joaat("cellphone")
 
 /// Radians per mouse count at `sensitivity = 1.0` (Darner's default).
 const DEFAULT_CAMERA_SENS: f32 = 0.0015;
@@ -411,6 +412,40 @@ pub fn is_radial_wheel_active() -> bool {
     false
 }
 
+/// A screen of the title's that is worked from the vehicle's seat.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SeatScreen {
+    /// None, another build, or the HUD cannot be read.
+    #[default]
+    None,
+    Phone,
+    /// A shop's menu (a workshop's too).
+    Shop,
+}
+
+/// The screen the title shows over the wheel, read from its HUD's components.
+pub fn seat_screen() -> SeatScreen {
+    let base = READ_BASE.load(Ordering::Acquire);
+    if base == 0 {
+        return SeatScreen::None;
+    }
+    // SAFETY: `READ_BASE` is set only for the known build.
+    unsafe { seat_screen_in(base) }
+}
+
+/// # Safety
+/// `base` is the known build's image, or a test's stand-in for it.
+unsafe fn seat_screen_in(base: usize) -> SeatScreen {
+    // SAFETY: the caller's promise; `hud_table` checks the table.
+    unsafe {
+        match hud_table(base) {
+            Some((entries, count)) if hud_comp_visible(base, entries, count, HUD_SHOP_MENU) => SeatScreen::Shop,
+            Some((entries, count)) if hud_comp_visible(base, entries, count, HUD_CELLPHONE) => SeatScreen::Phone,
+            _ => SeatScreen::None,
+        }
+    }
+}
+
 /// Whether the title is on a pause menu, the map, a front-end or modal
 /// screen, or before the world (no local player yet): the mouse is then
 /// let go. Never true for another build.
@@ -734,6 +769,55 @@ pub unsafe fn install(base: usize) {
 #[cfg(test)]
 mod tests {
     use super::parse_direct_camera;
+
+    #[test]
+    fn the_phone_and_a_shop_menu_are_read_from_the_hud() {
+        use super::*;
+        let mut image = vec![0u8; UI_HUD_MGR + 16];
+        let base = image.as_ptr() as usize;
+        // SAFETY (here and below): the stand-in covers the manager's slot.
+        assert_eq!(unsafe { seat_screen_in(base) }, SeatScreen::None, "no manager");
+
+        // The components, sorted by hash, each hidden at first.
+        let mut hashes = [HUD_PAUSE_MENU, HUD_QUICK_SELECT, HUD_SHOP_MENU, HUD_CELLPHONE];
+        hashes.sort_unstable();
+        let mut vtable = [0u64; 8];
+        vtable[5] = (base + HUD_STD_STATE_VFN) as u64;
+        let mut comps = [[0u64; 8]; 4];
+        // `+0x34` visibility, `+0x3a` the state (2: ready).
+        let set = |comp: &mut [u64; 8], state: u64, visible: u64| {
+            comp[6] = visible << 32;
+            comp[7] = state << 16;
+        };
+        for comp in &mut comps {
+            comp[0] = vtable.as_ptr() as u64;
+            set(comp, 2, 1);
+        }
+        let mut entries = [[0u64; 2]; 4];
+        for (i, hash) in hashes.iter().enumerate() {
+            entries[i] = [u64::from(*hash), comps[i].as_ptr() as u64];
+        }
+        let mut manager = [0u64; 6];
+        manager[4] = entries.as_ptr() as u64;
+        manager[5] = entries.len() as u64;
+        image[UI_HUD_MGR..UI_HUD_MGR + 8].copy_from_slice(&(manager.as_ptr() as u64).to_ne_bytes());
+        let at = |hash| hashes.iter().position(|&h| h == hash).unwrap();
+        let screen = |comps: &[[u64; 8]; 4]| {
+            std::hint::black_box((comps, &entries, &manager, &vtable, &image));
+            unsafe { seat_screen_in(base) }
+        };
+        assert_eq!(screen(&comps), SeatScreen::None, "all hidden");
+        set(&mut comps[at(HUD_QUICK_SELECT)], 2, 2);
+        assert_eq!(screen(&comps), SeatScreen::None, "the radio wheel is no such screen");
+        for (hash, shown) in [(HUD_CELLPHONE, SeatScreen::Phone), (HUD_SHOP_MENU, SeatScreen::Shop)] {
+            set(&mut comps[at(hash)], 1, 2);
+            assert_eq!(screen(&comps), SeatScreen::None, "not ready yet");
+            set(&mut comps[at(hash)], 2, 2);
+            assert_eq!(screen(&comps), shown);
+            set(&mut comps[at(hash)], 2, 1);
+            assert_eq!(screen(&comps), SeatScreen::None);
+        }
+    }
 
     #[test]
     fn direct_camera_defaults_on_with_stick_opt_out() {

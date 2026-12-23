@@ -51,7 +51,7 @@ Use `profile = classic`, `profile = modern` or `profile = custom` in `controls.i
 `F10` → More → **Export settings** writes every `F10` setting to `larp-settings-export.ini` beside `settings.ini` and shows it in Explorer; **Import settings** (same section; on the Picture page in the classic panel) reads such a file chosen in the Windows file dialog and applies it through the menu's own save. The file has `[larp-settings]` (`format`, `version = 1`), `[settings]` (the `settings.ini` options), `[menu]` (the menu's own options and start options) and `[controls]` (profile, mouse options, keyboard driving and, for a Custom profile, every binding). Unknown keys are ignored; invalid values are skipped, and the result line says how many were applied, skipped and ignored and whether some wait for the next start. Never exported or imported: folders and paths (`pipeline_cache_dir`, anything `*_dir` / path / DLL / device-like), and the memory budgets (`stream_budget`, `card_budget`), which depend on the machine. An option fixed by an environment variable or the command line is skipped.
 
 ### Vehicle Controls
-- **Keyboard driving** (on by default in Classic PC, configurable with `keyboard_driving` in `controls.ini`). At the wheel, `W` / `S` are gas / brake, `A` / `D` steer, `Space` is the handbrake, and `Shift` / `Ctrl` lean.
+- **Keyboard driving** (on by default in Classic PC, configurable with `keyboard_driving` in `controls.ini`). At the wheel, `W` / `S` are gas / brake, `A` / `D` steer, `Space` is the handbrake, and `Shift` / `Ctrl` lean. The keys the game shows on screen work there too: a quick tap of `Ctrl` is B (back), while holding it leans. A tap of `Shift` only leans, so a short lean never sounds the horn (`G`). With the phone open, `Ctrl`, `Shift` and `Q` press the button they are shown for at once, and gas, brake and steering stay. In a shop's or workshop's menu opened from the seat every key works as in a menu on foot. The prompts show the key that does the job where you are: `W` / `S` for the pedals at the wheel, your horn, radio and headlights keys, and the flight keys in the pilot's seat.
 - **No vehicle camera auto-center** (`vehicle_auto_center = 0`, or `LARP_VEHICLE_AUTO_CENTER=0`): in a vehicle the camera stays where you left it.
 
 - **Horn / radio / headlights** (Classic PC binds `G`, `Q` and `H`). With keyboard driving enabled, these keys sound the horn, open the radio / vehicle menu, and toggle headlights.
@@ -75,7 +75,7 @@ With `LARP_PROMPTS=auto` (the default) key caps are chosen at start when `LARP_C
 ```powershell
 $env:LARP_PROMPTS = 'keys'
 ```
-The key caps follow the built-in keyboard's bindings: a key changed in `F10` → Controls works at once, and the prompts show it from the next start. A control with several keys shows the one you chose.
+The key caps follow the built-in keyboard's bindings: a key changed in `F10` → Controls works at once, and the next prompt the game makes shows it. A prompt already on screen keeps its key until the game makes it anew, and one icon for several keys (`W A S D`) until the next start. A control with several keys shows the one you chose.
 
 ---
 

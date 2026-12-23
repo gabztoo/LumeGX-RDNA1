@@ -35,6 +35,7 @@ mod host;
 pub mod modules;
 pub mod mousehook;
 pub mod population;
+pub mod promptkeys;
 pub mod inputnames;
 pub mod mapmouse;
 mod registry;
