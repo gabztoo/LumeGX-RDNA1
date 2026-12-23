@@ -526,15 +526,19 @@ fn bound_only_pad(keys: &[KeyState], b: &Bindings, driving: bool) -> PadState {
     }
 }
 
-/// The keys' pad: the table, and the file's buttons, a key the file binds
+/// The keys' pad: the table and the file's bindings, a key the file binds
 /// driving only that. Driving: W and S are the triggers, Shift and Ctrl
 /// pitch (the table's stick clicks on them are off).
 fn stand_in_pad(keys: &[KeyState], seat: VehicleSeat) -> PadState {
-    let b = &*BINDINGS;
     let driving = seat == VehicleSeat::Driver;
     if *BINDINGS_ONLY {
-        return bound_only_pad(keys, b, driving);
+        return bound_only_pad(keys, &BINDINGS, driving);
     }
+    table_and_bound_pad(keys, &BINDINGS, driving)
+}
+
+/// [`stand_in_pad`] for one set of bindings.
+fn table_and_bound_pad(keys: &[KeyState], b: &Bindings, driving: bool) -> PadState {
     let on_key = |vk: u8| -> f32 {
         if keys.iter().any(|k| pad_key(k) == vk) {
             1.0
@@ -542,8 +546,24 @@ fn stand_in_pad(keys: &[KeyState], seat: VehicleSeat) -> PadState {
             0.0
         }
     };
-    let rebound = |vk: u8| b.buttons.iter().any(|&(key, _)| same_key(key, vk));
-    let on = |vk: u8| if rebound(vk) { 0.0 } else { on_key(vk) };
+    let rebound = |vk: u8| {
+        let mut bound = b.buttons.iter().map(|(key, _)| key).chain(b.axes.iter().flatten());
+        bound.any(|&key| same_key(key, vk))
+    };
+    // The table's key for one of `AXES`, or one the file binds to it: a letter
+    // the table has by its place alone, so that no other layout's letter there
+    // drives two.
+    let axis = |i: usize, vk: u8| -> f32 {
+        let bound = b.axes[i].iter().any(|&bound| {
+            keys.iter().any(|k| match pad_key(k) {
+                0 => bound == k.virtual_key,
+                key => same_key(bound, key),
+            })
+        });
+        if bound || !rebound(vk) && on_key(vk) != 0.0 { 1.0 } else { 0.0 }
+    };
+    let (lt, rt) = (axis(0, KEY_LT), axis(1, KEY_RT));
+    let (down, up) = (axis(4, KEY_MOVE_DOWN), axis(5, KEY_MOVE_UP));
     let buttons = FALLBACK_BUTTONS
         .iter()
         .filter(|&&(vk, _)| {
@@ -562,21 +582,21 @@ fn stand_in_pad(keys: &[KeyState], seat: VehicleSeat) -> PadState {
     });
     let (left_trigger, right_trigger, left_y) = if driving {
         (
-            on(KEY_LT).max(on(KEY_MOVE_DOWN)),
-            on(KEY_RT).max(on(KEY_MOVE_UP)),
+            lt.max(down),
+            rt.max(up),
             on_key(0xA0) - on_key(0xA2),
         )
     } else {
-        (on(KEY_LT), on(KEY_RT), on(KEY_MOVE_UP) - on(KEY_MOVE_DOWN))
+        (lt, rt, up - down)
     };
     PadState {
         buttons,
         left_trigger,
         right_trigger,
-        left_x: on(KEY_MOVE_RIGHT) - on(KEY_MOVE_LEFT),
+        left_x: axis(3, KEY_MOVE_RIGHT) - axis(2, KEY_MOVE_LEFT),
         left_y,
-        right_x: on(KEY_LOOK_RIGHT) - on(KEY_LOOK_LEFT),
-        right_y: on(KEY_LOOK_UP) - on(KEY_LOOK_DOWN),
+        right_x: axis(7, KEY_LOOK_RIGHT) - axis(6, KEY_LOOK_LEFT),
+        right_y: axis(9, KEY_LOOK_UP) - axis(8, KEY_LOOK_DOWN),
     }
 }
 
@@ -927,5 +947,38 @@ mod tests {
         assert_eq!((on_foot.left_y, on_foot.right_trigger), (1.0, 0.0));
         let driving = stand_in_pad(&w, VehicleSeat::Driver);
         assert_eq!((driving.left_y, driving.right_trigger), (0.0, 1.0));
+    }
+
+    /// A key as the keyboard sends it: its scan code and virtual key.
+    fn pressed(scan_code: u32, virtual_key: u8) -> [KeyState; 1] {
+        [KeyState { scan_code, virtual_key, ..Default::default() }]
+    }
+
+    #[test]
+    fn movement_look_and_trigger_bindings_are_used() {
+        let b = parse("MoveUp = T\nLookLeft = N\nRT = G\nLT = W, Shift\n").unwrap();
+        let pad = |scan, vk, driving| table_and_bound_pad(&pressed(scan, vk), &b, driving);
+        assert_eq!(pad(0x14, b'T', false).left_y, 1.0);
+        assert_eq!(pad(0x14, b'T', true).right_trigger, 1.0);
+        assert_eq!(pad(0x31, b'N', false).right_x, -1.0);
+        assert_eq!(pad(0x22, b'G', false).right_trigger, 1.0);
+        // A key bound elsewhere drives only that.
+        let w = pad(0x11, b'W', false);
+        assert_eq!((w.left_trigger, w.left_y), (1.0, 0.0));
+        let shift = pad(0x2A, 0xA0, false);
+        assert_eq!((shift.left_trigger, shift.buttons), (1.0, 0));
+        // The table's keys the file does not name stay.
+        assert_eq!(pad(0x1F, b'S', false).left_y, -1.0);
+        assert_eq!(pad(0x2E, b'C', false).right_trigger, 1.0);
+    }
+
+    #[test]
+    fn letters_go_by_their_place_on_other_layouts() {
+        let b = parse(DEFAULT_BINDINGS).unwrap();
+        // AZERTY: Z where W is moves, and W where Z is pulls the trigger alone.
+        let up = table_and_bound_pad(&pressed(0x11, b'Z'), &b, false);
+        assert_eq!((up.left_y, up.left_trigger), (1.0, 0.0));
+        let lt = table_and_bound_pad(&pressed(0x2C, b'W'), &b, false);
+        assert_eq!((lt.left_y, lt.left_trigger), (0.0, 1.0));
     }
 }

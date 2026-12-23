@@ -302,9 +302,8 @@ impl Pending {
                 let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
                 let asked = self.asked.load(Ordering::Relaxed) != u64::MAX;
                 if !asked {
-                    self.warmed.store(true, Ordering::Relaxed);
                     self.passed.store(true, Ordering::Relaxed);
-                    self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
+                    self.released();
                     PASSED.fetch_add(1, Ordering::Relaxed);
                 }
                 !asked
@@ -326,8 +325,7 @@ impl Pending {
             let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
             let asked = self.asked.load(Ordering::Relaxed) != u64::MAX;
             if !asked {
-                self.warmed.store(true, Ordering::Relaxed);
-                self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
+                self.released();
             }
             asked
         };
@@ -355,6 +353,14 @@ impl Pending {
                 "pipeline: made after draws or dispatches with it were dropped while it was being made"
             );
         }
+    }
+
+    /// Made for its blob and let go, nothing having asked for it: a later ask
+    /// queues it again. The caller holds the queue's lock.
+    fn released(&self) {
+        self.warmed.store(true, Ordering::Relaxed);
+        self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
+        no_longer_held(self);
     }
 
     /// Whether it is a compute pipeline.
@@ -1952,6 +1958,8 @@ fn make_here(p: &Pending) {
 fn make_timed(p: &Pending, of_rest: bool) {
     let (began, began_ms, driver) = (Instant::now(), held_ms(), super::blobs::creation_here_us());
     super::lost::here();
+    // (Its mark goes when it is released.)
+    let first = p.first.load(Ordering::Relaxed);
     p.make();
     let us = super::blobs::creation_here_us() - driver;
     if let Some(how) = super::lost::here() {
@@ -1968,7 +1976,7 @@ fn make_timed(p: &Pending, of_rest: bool) {
     if !HOLD.load(Ordering::Relaxed) && !AT_PHASES.load(Ordering::Relaxed) {
         return;
     }
-    if p.first.load(Ordering::Relaxed) {
+    if first {
         super::took::held_for(us, began_ms, || p.named());
     } else if of_rest {
         super::took::rest(began.elapsed().as_micros() as u64);
@@ -2683,6 +2691,31 @@ fn held_counts(of_base: u8) -> (&'static AtomicU64, &'static AtomicU64) {
     }
 }
 
+/// The hold waits for `p` no more, if it did: its mark and its count go
+/// together, with the queue's lock held by the caller. A release does it as
+/// it says `p` not queued ([`Pending::released`]): one asked for before its
+/// worker came to [`finished`] was counted twice and taken off once, and the
+/// hold never ended.
+fn no_longer_held(p: &Pending) {
+    let first = p.first.swap(false, Ordering::Relaxed);
+    let of_base = if first { 0 } else { p.of_base.swap(0, Ordering::Relaxed) };
+    if !first && of_base == 0 {
+        return;
+    }
+    let held = HOLD.load(Ordering::Relaxed) || AT_PHASES.load(Ordering::Relaxed);
+    FIRST_FINISHED.fetch_add(u64::from(first || held), Ordering::Relaxed);
+    let ms = p.first_ms.load(Ordering::Relaxed).into();
+    let (left, waiting) = held_counts(of_base);
+    left.fetch_sub(ms, Ordering::Relaxed);
+    HELD_MS[2].fetch_add(ms, Ordering::Relaxed);
+    waiting.fetch_sub(1, Ordering::Relaxed);
+    // (who may take what changes with the last of them, [`rest_workers`])
+    if held && waited_for() < 64 {
+        AVAILABLE.notify_all();
+        PARKED.notify_all();
+    }
+}
+
 /// `p` left the queue made.
 fn finished(p: &Pending) {
     note_made(p);
@@ -2690,20 +2723,9 @@ fn finished(p: &Pending) {
     if !PHASES_DONE.load(Ordering::Relaxed) {
         p.behind.store(true, Ordering::Relaxed);
     }
-    let first = p.first.swap(false, Ordering::Relaxed);
-    let of_base = if first { 0 } else { p.of_base.swap(0, Ordering::Relaxed) };
-    if first || of_base != 0 {
-        let held = HOLD.load(Ordering::Relaxed) || AT_PHASES.load(Ordering::Relaxed);
-        FIRST_FINISHED.fetch_add(u64::from(first || held), Ordering::Relaxed);
-        let ms = p.first_ms.load(Ordering::Relaxed).into();
-        let (left, waiting) = held_counts(of_base);
-        left.fetch_sub(ms, Ordering::Relaxed);
-        HELD_MS[2].fetch_add(ms, Ordering::Relaxed);
-        waiting.fetch_sub(1, Ordering::Relaxed);
-        // (who may take what changes with the last of them, [`rest_workers`])
-        if held && waited_for() < 64 {
-            look_again();
-        }
+    if p.first.load(Ordering::Relaxed) || p.of_base.load(Ordering::Relaxed) != 0 {
+        let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        no_longer_held(p);
     }
     if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
         say_drained();
@@ -4801,6 +4823,54 @@ mod tests {
         let order = probe_order(&[Some(250), None, Some(20_000), Some(1100), Some(900), Some(4000)]);
         assert_eq!(order.iter().map(|o| o.0).collect::<Vec<_>>(), [3, 4, 0, 5, 2]);
         assert!(probe_order(&[None, None]).is_empty());
+    }
+
+    /// A pipeline of the first lane, released by its worker, is asked for by a draw.
+    /// `early`: before the worker reaches `finished`. Returns what FIRST_WAITING is left at.
+    fn release_then_ask(name: &str, early: bool) -> u64 {
+        let p = pending("vertex", name);
+        // Queued in the first lane, as `start(p, QUEUED)` does.
+        {
+            let mut queue = QUEUE.lock().unwrap();
+            assert_eq!(queue.push(&p, QUEUED, Lane::First(5)), Some(true));
+            WAITING.fetch_add(1, Ordering::Relaxed);
+            let (left, waiting) = held_counts(0);
+            left.fetch_add(5, Ordering::Relaxed);
+            waiting.fetch_add(1, Ordering::Relaxed);
+            // Taken by a worker (this thread).
+            let (taken, _) = queue.pop(false, false).unwrap();
+            assert!(Arc::ptr_eq(&taken, &p));
+        }
+        // The release in `make_unguarded`: made for its blob, nothing asked for it.
+        {
+            let _queue = QUEUE.lock().unwrap();
+            p.released();
+        }
+        if !early {
+            finished(&p);
+        }
+        // A draw asks: `ready` does these two.
+        p.asked.store(1, Ordering::Relaxed);
+        start(&p, REQUESTED);
+        if early {
+            finished(&p);
+        }
+        // The real workers make it (it cannot be made, which is an answer) and finish it.
+        let since = Instant::now();
+        while p.made.get().is_none() || WAITING.load(Ordering::Relaxed) != 0 {
+            assert!(since.elapsed() < Duration::from_secs(30), "the workers did not finish");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        FIRST_WAITING.load(Ordering::Relaxed)
+    }
+
+    #[test]
+    fn a_release_and_an_ask_leave_the_hold_count_at_zero() {
+        let control = release_then_ask("asked for after", false);
+        assert_eq!(control, 0);
+        let raced = release_then_ask("asked for before", true);
+        assert_eq!(raced, 0, "wait_until_all_made would wait on this forever");
     }
 
     #[test]

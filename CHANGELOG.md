@@ -13,6 +13,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 #### Fixed
 - **No white flash before the world appears.** The first picture of the world after a start was all white for one frame between the loading screen and the fade-in; the loading screen stays up for that frame.
+- **The loading screen can no longer wait forever for a pipeline that is made.** A pipeline asked for at the moment its worker let it go was counted twice among those the loading screen waits for, and taken off once. Found by reading the code; it should be rare.
 
 ### Launcher and `F10` menu
 
@@ -22,6 +23,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 #### Fixed
 - **Key caps in the game name the right key.** Keys without a cap of their own (`F1` to `F12`, the numpad, `CapsLock`, `Home`, punctuation) left the Xbox icon or showed another key of the same button; they have one now. A changed aim, shoot or D-pad key is shown before the built-in one, and a trigger bound to a mouse button no longer shows the button it replaced. A key changed in `F10` > Controls still shows from the next start, as the game loads its button icons only once.
+
+### Controls
+
+#### Fixed
+- **Movement, look and trigger keys in `bindings.ini` work with Darner's mouse and keyboard.** Lines such as `MoveUp = T` or `RT = G` were read and then left out; only the buttons' lines counted. The built-in keys you do not give another job stay.
+
+### Graphics
+
+#### Fixed
+- **Two shader instructions give the right values:** a texture read with 16-bit coordinates and its own gradients (`image_sample_d` with `a16`), and buffer loads that pack two 16-bit values in a register (`tbuffer_load_format_d16_*`). Not known whether the game uses them. Shaders may be translated again once.
 
 ## [1.0.13] - 2026-12-23
 
