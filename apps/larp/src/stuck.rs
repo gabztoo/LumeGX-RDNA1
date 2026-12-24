@@ -9,6 +9,9 @@
 //!   those of the first two pools alone, as before), and what the pools
 //!   hold is said once, so that a stall with every worker asleep names itself.
 //!
+//! From ten seconds on, and once more shortly before the title's watchdog (some 30 s) ends it, the
+//! jobs a thread waits for in a join are named ([`crate::stuckjoin`]).
+//!
 //! A lookup left once is likely to be met again in the next frames (the object is still in the
 //! list), so for a minute after one the look comes after a tenth of a second.
 
@@ -22,6 +25,7 @@ use larp_loader::spin::Spin;
 struct Title {
     image: std::ops::Range<usize>,
     pools: Option<(usize, JobPools)>,
+    join: Option<larp_game::hooks::JobJoin>,
 }
 
 static TITLE: OnceLock<Title> = OnceLock::new();
@@ -38,7 +42,8 @@ pub fn install(blake3_hex: &str, base: usize) {
         ((headers + 0x50) as *const u32).read_unaligned() as usize
     };
     let pools = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.job_pools).map(|p| (base, p));
-    let _ = TITLE.set(Title { image: base..base + size, pools });
+    let join = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.job_join);
+    let _ = TITLE.set(Title { image: base..base + size, pools, join });
     larp_hle::modules::d3d12x::look_at_stall(look);
 }
 
@@ -111,6 +116,24 @@ fn look(quiet_ms: u64) {
     {
         look_at_pools(*base, p, first);
     }
+    // The joins said of this stall so far: none, at ten seconds, at twenty-five.
+    static JOINS: AtomicU32 = AtomicU32::new(0);
+    if first {
+        JOINS.store(0, Ordering::Relaxed);
+    }
+    let due = joins_due(quiet_ms);
+    if let Some(join) = &title.join
+        && JOINS.fetch_max(due, Ordering::Relaxed) < due
+    {
+        for line in crate::stuckjoin::lines(&title.image, join) {
+            tracing::warn!("stall: {line}");
+        }
+    }
+}
+
+/// How many times the joins are to have been said `quiet_ms` into a stall.
+fn joins_due(quiet_ms: u64) -> u32 {
+    u32::from(quiet_ms >= 10_000) + u32::from(quiet_ms >= 25_000)
 }
 
 /// A pool of the title's job workers as read at one moment.
@@ -260,6 +283,16 @@ mod tests {
         assert!(w.due(20_200, 100));
         assert!(w.due(20_300, 200));
         assert!(!w.due(80_000, 200), "a minute later as before");
+    }
+
+    #[test]
+    fn a_join_is_said_twice_before_the_watchdog_ends_the_game() {
+        assert_eq!([9_999, 10_000, 24_999, 25_000, 29_000].map(joins_due), [0, 1, 1, 2, 2]);
+    }
+
+    #[test]
+    fn the_pools_woken_are_all_or_the_first_so_many() {
+        assert_eq!([None, Some("4"), Some(" 2 "), Some("0"), Some("9"), Some("x")].map(|v| wakes(v, 4)), [4, 4, 2, 0, 4, 4]);
     }
 
     /// A pool as the title makes it: 4 workers, 1 busy, 3 jobs put, 2 of them ready.

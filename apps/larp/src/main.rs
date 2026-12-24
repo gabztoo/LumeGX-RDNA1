@@ -19,11 +19,14 @@ mod ownheap;
 mod nvprofile;
 mod phaseorder;
 mod pieces;
+mod record_sets;
 mod run;
 mod shader;
 mod stuck;
+mod stuckjoin;
 mod subrender;
 mod translate;
+mod wait_pools;
 mod ziplogs;
 
 use std::path::PathBuf;
