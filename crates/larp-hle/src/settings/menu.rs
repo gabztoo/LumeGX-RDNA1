@@ -678,9 +678,9 @@ fn act_on(s: &mut State, act: u32) {
     if let Some(e) = s.menu.edit.filter(|_| !special(o)) {
         let n = s.opts[o].def.choices.len() + 1;
         if act & (UP | LEFT) != 0 {
-            s.menu.edit = Some((e + n - 1) % n);
+            s.menu.edit = Some(step(s, o, e, n - 1));
         } else if act & (DOWN | RIGHT) != 0 {
-            s.menu.edit = Some((e + 1) % n);
+            s.menu.edit = Some(step(s, o, e, 1));
         } else if act & CONFIRM != 0 {
             s.menu.edit = None;
             change(s, o, pick(e));
@@ -939,6 +939,12 @@ fn act_on_controls(s: &mut State, act: u32) {
         return;
     }
     keep_cursor_in_view(s);
+}
+
+/// The next place after `e` of option `o`'s values, `by` further each time, that is offered.
+fn step(s: &State, o: usize, e: usize, by: usize) -> usize {
+    let n = s.opts[o].def.choices.len() + 1;
+    (1..=n).map(|k| (e + k * by) % n).find(|&at| pick(at).is_none_or(|i| super::offered(s.opts[o].def, i))).unwrap_or(e)
 }
 
 /// The file's value of option `o` becomes `to`: written to the file at

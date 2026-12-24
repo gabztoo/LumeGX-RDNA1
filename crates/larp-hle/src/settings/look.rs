@@ -1379,7 +1379,7 @@ fn default_choice(opt: &super::Opt) -> Option<usize> {
 /// that is the default; a switch of the title's has off and on once the title's own value is known;
 /// for the others the first value is the default.
 fn picks(opt: &super::Opt) -> Vec<super::Pick> {
-    let all = 0..opt.def.choices.len();
+    let all = (0..opt.def.choices.len()).filter(|&i| super::offered(opt.def, i));
     match default_choice(opt) {
         Some(d) => all.map(|i| (i != d).then_some(i)).collect(),
         None if is_switch(opt) && opt.title.is_some() => all.map(Some).collect(),
@@ -1436,6 +1436,7 @@ fn choice_text(opt: &super::Opt, i: usize) -> String {
     match (opt.def.key, c.text) {
         ("upscaler", "off") => t("look.value.own_upscaler").to_owned(),
         ("upscaler" | "frame_generator", "xess") => "XeSS".to_owned(),
+        ("frame_generator", "helixsr") => super::display_choice(opt.def.target, c.text),
         ("upscaler" | "frame_generator", name) => name.to_uppercase(),
         ("upscaler_sharpening", text) if text != "off" => format!("{:.0}%", c.value * 100.0),
         ("taa", "0") => t("menu.choice.off").to_owned(),
@@ -2589,6 +2590,20 @@ mod tests {
         crate::settings::restore::run(&mut s, crate::settings::restore::Kind::Builtin);
         assert_eq!(crate::settings::menu_value(&s.path, "fg_present_queue"), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// HelixSR's frame generation has no place in either menu where it is not there, but a saved one is read.
+    #[test]
+    fn helixsr_frame_generation_is_not_offered_without_its_dll() {
+        let mut s = crate::settings::test_state();
+        let o = at(&s, "frame_generator");
+        let def = s.opts[o].def;
+        let helix = def.choices.iter().position(|c| c.text == "helixsr").expect("the choice");
+        assert_eq!(crate::settings::parse(def, "helixsr"), Some(Some(helix)));
+        s.opts[o].wanted = Some(helix);
+        let picks = picks(&s.opts[o]);
+        assert!(!picks.contains(&Some(helix)) && picks.len() == def.choices.len());
+        assert_eq!(picks[picked_of(&s.opts[o], &picks)], None);
     }
 
     /// Each value of each option once, by a name of its own, and the one it has found again.

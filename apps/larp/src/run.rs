@@ -442,7 +442,7 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
         crate::hooks::camera_source(hash, image.base());
         // Each generator's answer: NGX's where DLSS's prepare made it
         // ready, AMD's where its runtime loads (`larp_hle::ffx::prepare`).
-        for line in larp_hle::dlssfg::prepare() {
+        for line in larp_hle::dlssfg::prepare(larp_hle::runtime::title().settings_file().parent()) {
             println!("dlss           {line}");
         }
     }

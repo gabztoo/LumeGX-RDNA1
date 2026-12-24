@@ -149,10 +149,14 @@ pub enum Generator {
     Fsr,
     /// The layer's own, from the title's motion vectors ([`crate::mvfg`]).
     Mvfg,
+    /// HelixSR's own, through an NGX of its own ([`crate::helixfg`]): an experiment, only when named.
+    Helix,
 }
 
 impl Generator {
-    const ALL: [Generator; 3] = [Generator::Dlss, Generator::Fsr, Generator::Mvfg];
+    const ALL: [Generator; 4] = [Generator::Dlss, Generator::Fsr, Generator::Mvfg, Generator::Helix];
+    /// What the default takes the first of that can generate.
+    const DEFAULTS: [Generator; 3] = [Generator::Dlss, Generator::Fsr, Generator::Mvfg];
 
     fn index(self) -> usize {
         self as usize
@@ -163,6 +167,7 @@ impl Generator {
             Generator::Dlss => "DLSS",
             Generator::Fsr => "FSR",
             Generator::Mvfg => "MVFG",
+            Generator::Helix => "HelixSR",
         }
     }
 }
@@ -170,13 +175,13 @@ impl Generator {
 /// The count last given to [`ask`].
 static ASKED: AtomicU32 = AtomicU32::new(0);
 
-/// The generator last given to [`ask_generator`]: 1 DLSS, 2 FSR, 3 MVFG,
+/// The generator last given to [`ask_generator`]: 1 DLSS, 2 FSR, 3 MVFG, 4 HelixSR,
 /// 0 the default.
 static ASKED_GENERATOR: AtomicU32 = AtomicU32::new(0);
 
 /// [`prepare`]'s findings by generator: the most frames it generates to one
 /// of the title's, or why it is not there.
-static OFFERED: [OnceLock<Result<u32, String>>; 3] = [OnceLock::new(), OnceLock::new(), OnceLock::new()];
+static OFFERED: [OnceLock<Result<u32, String>>; Generator::ALL.len()] = [const { OnceLock::new() }; Generator::ALL.len()];
 
 /// The versions of FSR frame generation AMD's runtime offers on the card,
 /// newest first; and the one it runs for the last context made.
@@ -184,7 +189,7 @@ static FSR_VERSIONS: OnceLock<Vec<String>> = OnceLock::new();
 static FSR_RUNS: Mutex<Option<String>> = Mutex::new(None);
 
 /// Why a generator was given up for the run, once it was.
-static GAVE_UP: [OnceLock<String>; 3] = [OnceLock::new(), OnceLock::new(), OnceLock::new()];
+static GAVE_UP: [OnceLock<String>; Generator::ALL.len()] = [const { OnceLock::new() }; Generator::ALL.len()];
 
 /// Frame generation does without [`prepare`] only where the layer does not
 /// answer the title's upscaler.
@@ -195,7 +200,7 @@ const NO_CAMERA_HOOK: &str = "no hook for this build (the title's viewport recor
 
 /// `generator` can generate in this run.
 fn can(generator: Generator) -> bool {
-    GAVE_UP[generator.index()].get().is_none() && matches!(OFFERED[generator.index()].get(), Some(Ok(_)))
+    offered_by(generator).is_ok()
 }
 
 /// The most frames `generator` can generate to one of the title's, or why
@@ -204,7 +209,22 @@ fn offered_by(generator: Generator) -> Result<u32, String> {
     if let Some(why) = GAVE_UP[generator.index()].get() {
         return Err(format!("given up for the rest of the run: {why}"));
     }
+    if generator == Generator::Helix && crate::helixfg::refused() {
+        return Err(crate::helixfg::why_refused());
+    }
+    if generator == Generator::Dlss && crate::helixfg::loaded() {
+        return Err("HelixSR's frame generation was loaded in this run; NVIDIA's comes back with the next start".to_owned());
+    }
     OFFERED[generator.index()].get().cloned().unwrap_or_else(|| Err(NO_UPSCALER.to_owned()))
+}
+
+/// The menu's words where HelixSR's DLL is why the chosen generator does not generate.
+fn said_of_helix(chosen: Generator, refused: bool, loaded: bool) -> Option<&'static str> {
+    match chosen {
+        Generator::Helix if refused => Some("status.fg_helixsr_refused"),
+        Generator::Dlss if loaded => Some("status.fg_dlss_restart"),
+        _ => None,
+    }
 }
 
 /// The generator the default asks for, given which can generate: DLSS,
@@ -212,10 +232,10 @@ fn offered_by(generator: Generator) -> Result<u32, String> {
 /// neither vendor generator can work still generates instead of silently
 /// not; DLSS last only to carry the error report when none can.
 fn default_generator(can: impl Fn(Generator) -> bool) -> Generator {
-    Generator::ALL.into_iter().find(|&g| can(g)).unwrap_or(Generator::Dlss)
+    Generator::DEFAULTS.into_iter().find(|&g| can(g)).unwrap_or(Generator::Dlss)
 }
 
-/// Which generator answers for `asked` (1 DLSS, 2 FSR, 3 MVFG, else the
+/// Which generator answers for `asked` (1 DLSS, 2 FSR, 3 MVFG, 4 HelixSR, else the
 /// default): one named explicitly is honoured even where it cannot
 /// generate ([`status`] says why; an explicit choice is never switched silently); the default falls DLSS -> FSR -> MVFG.
 fn pick_generator(asked: u32, can: impl Fn(Generator) -> bool) -> Generator {
@@ -223,6 +243,7 @@ fn pick_generator(asked: u32, can: impl Fn(Generator) -> bool) -> Generator {
         1 => Generator::Dlss,
         2 => Generator::Fsr,
         3 => Generator::Mvfg,
+        4 => Generator::Helix,
         _ => default_generator(can),
     }
 }
@@ -323,6 +344,7 @@ fn launcher_label(choice: &str) -> String {
         "dlss" => "DLSS",
         "fsr" => "FSR",
         "mvfg" => "MVFG",
+        "helixsr" => "HelixSR",
         "xess" => "XeSS",
         _ => generator,
     };
@@ -340,7 +362,7 @@ fn disclosure_for(
     requested: Option<Generator>,
     asked: u32,
     chosen: Generator,
-    offers: &[Result<u32, String>; 3],
+    offers: &[Result<u32, String>; Generator::ALL.len()],
     launcher: Option<&str>,
 ) -> Disclosure {
     let (effective_generator, effective, most) = if asked == 0 {
@@ -483,15 +505,20 @@ pub fn ask(count: u32) -> u32 {
     wanted().1
 }
 
-/// Asks for a generator (1 DLSS, 2 FSR, 3 MVFG; `None`: the default, DLSS where it
+/// Asks for a generator (1 DLSS, 2 FSR, 3 MVFG, 4 HelixSR; `None`: the default, DLSS where it
 /// can generate, else FSR, else MVFG), from any thread at any time; taken at the
 /// title's next present.
 pub fn ask_generator(which: Option<u32>) {
     let which = match which {
-        Some(n @ 1..=3) => n,
+        Some(n @ 1..=4) => n,
         _ => 0,
     };
-    if ASKED_GENERATOR.swap(which, Relaxed) != which && held(&LAST_DISCLOSED).is_some() {
+    let before = ASKED_GENERATOR.swap(which, Relaxed);
+    // (Before the start's look for it this is the saved choice, not the player's.)
+    if which == 4 && before != 4 && OFFERED[Generator::Helix.index()].get().is_some() {
+        crate::helixfg::chosen_anew();
+    }
+    if before != which && held(&LAST_DISCLOSED).is_some() {
         LAUNCHER_STALE.store(true, Relaxed);
     }
     disclose_change("asked for now; from the title's next present");
@@ -522,7 +549,12 @@ pub fn status() -> String {
     }
     let (generator, most) = match offered() {
         Ok(found) => found,
-        Err(why) => return larp_core::i18n::format("status.not_there", &[&why]),
+        Err(why) => {
+            return match said_of_helix(chosen(), crate::helixfg::refused(), crate::helixfg::loaded()) {
+                Some(key) => larp_core::i18n::text(key).to_owned(),
+                None => larp_core::i18n::format("status.not_there", &[&why]),
+            };
+        }
     };
     // The layer's upscaler, whose dispatch gives the inputs: as the title
     // was last told, without fixing what it is told first.
@@ -540,6 +572,7 @@ pub fn status() -> String {
             Generator::Dlss => larp_core::i18n::format("status.fg_dlss_active", &[&count, &(count + 1)]),
             Generator::Fsr => larp_core::i18n::format("status.fg_fsr_active", &[&count, &(count + 1), &fsr_version()]),
             Generator::Mvfg => larp_core::i18n::format("status.fg_mvfg_active", &[&count, &(count + 1)]),
+            Generator::Helix => larp_core::i18n::format("status.fg_helixsr_active", &[&count, &(count + 1)]),
         }
     };
     if let Some(note) = differs() {
@@ -793,8 +826,12 @@ pub fn set_camera_source(source: fn() -> Option<Camera>) {
 /// Asks each generator whether it is there, and keeps the answers for
 /// [`offered`]: NGX, once [`crate::dlss::prepare`] made it ready, and AMD's
 /// runtime, once [`crate::ffx::prepare`] loaded it. The lines to print:
-/// each generator's answer, and what frame generation starts with.
-pub fn prepare() -> Vec<String> {
+/// each generator's answer, and what frame generation starts with. `data`: the
+/// title's folder, where a try of HelixSR's is marked.
+pub fn prepare(data: Option<&std::path::Path>) -> Vec<String> {
+    if let Some(data) = data {
+        crate::helixfg::keep_mark_in(data);
+    }
     let mut lines = Vec::new();
     for generator in Generator::ALL {
         let found = OFFERED[generator.index()]
@@ -802,6 +839,7 @@ pub fn prepare() -> Vec<String> {
                 Generator::Dlss => available_dlss(),
                 Generator::Fsr => available_fsr(),
                 Generator::Mvfg => available_mvfg(),
+                Generator::Helix => available_helix(),
             })
             .clone();
         let name = generator.name();
@@ -811,6 +849,7 @@ pub fn prepare() -> Vec<String> {
                 most + 1,
                 match generator {
                     Generator::Dlss | Generator::Mvfg => String::new(),
+                    Generator::Helix => "; an experiment, only when chosen".to_owned(),
                     Generator::Fsr => format!("; versions {}", FSR_VERSIONS.get().map_or(String::new(), |v| v.join(", "))),
                 }
             ),
@@ -876,6 +915,24 @@ fn available_mvfg() -> Result<u32, String> {
         return Err(NO_CAMERA_HOOK.to_owned());
     }
     Ok(crate::mvfg::MOST)
+}
+
+/// HelixSR's needs its DLL and, as the others, the frame's inputs.
+fn available_helix() -> Result<u32, String> {
+    if CAMERA_SOURCE.get().is_none() {
+        return Err(NO_CAMERA_HOOK.to_owned());
+    }
+    crate::helixfg::find()
+}
+
+/// For the settings menu: whether HelixSR's frame generation was found at the start.
+pub fn helix_found() -> bool {
+    matches!(OFFERED[Generator::Helix.index()].get(), Some(Ok(_)))
+}
+
+/// Whether a change from `running` to `next` goes through off: HelixSR's and another's are never both there.
+fn one_at_a_time(running: Option<Generator>, next: Generator) -> bool {
+    running.is_some_and(|now| now != next && [now, next].contains(&Generator::Helix))
 }
 
 /// The most frames FSR generates to one of the title's, or why it is not
@@ -952,11 +1009,11 @@ static SUBMITTED: Mutex<Option<Inputs>> = Mutex::new(None);
 
 // Since the last report.
 /// By generator ([`Generator::index`]).
-static GENERATED: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+static GENERATED: [AtomicU64; Generator::ALL.len()] = [const { AtomicU64::new(0) }; Generator::ALL.len()];
 static PRESENTED: AtomicU64 = AtomicU64::new(0);
 static TITLE_FRAMES: AtomicU64 = AtomicU64::new(0);
 /// By generator.
-static FAILED: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+static FAILED: [AtomicU64; Generator::ALL.len()] = [const { AtomicU64::new(0) }; Generator::ALL.len()];
 static NO_INPUTS: AtomicU64 = AtomicU64::new(0);
 static NO_CAMERA: AtomicU64 = AtomicU64::new(0);
 static STEPPED_ASIDE: AtomicU64 = AtomicU64::new(0);
@@ -973,7 +1030,7 @@ static UNSUBMITTED: AtomicU64 = AtomicU64::new(0);
 /// FSR generations the car fix ([`crate::fgcar`]) was on for, without its mask.
 static NO_CAR_MASK: AtomicU64 = AtomicU64::new(0);
 /// Since the start; by generator.
-static FEATURES: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+static FEATURES: [AtomicU64; Generator::ALL.len()] = [const { AtomicU64::new(0) }; Generator::ALL.len()];
 static COPIES_MADE: AtomicU64 = AtomicU64::new(0);
 
 fn describe(texture: &ID3D12Resource) -> (D3D12_RESOURCE_DESC, (u64, u32, i32)) {
@@ -1306,15 +1363,17 @@ enum Of {
     Mvfg(crate::mvfg::Context),
 }
 
-/// NGX's feature and the map it is evaluated with.
+/// NGX's feature and the map it is evaluated with, and whose NGX made it.
 struct NgxFeature {
+    ngx: &'static crate::dlss::Ngx,
+    name: &'static str,
     handle: usize,
     params: usize,
 }
 
 impl Drop for NgxFeature {
     fn drop(&mut self) {
-        let Some(ngx) = crate::dlss::ngx() else { return };
+        let ngx = self.ngx;
         let _held = crate::dlss::lock();
         // SAFETY: a handle and a map from the core; every list of ours that
         // evaluated the feature has run ([`Presenting::retire`], or waited
@@ -1322,7 +1381,7 @@ impl Drop for NgxFeature {
         unsafe {
             let result = (ngx.release)(self.handle as *mut c_void);
             if !succeeded(result) {
-                tracing::warn!(result = format_args!("{result:#x}"), "DLSS frame generation: the feature could not be released");
+                tracing::warn!(result = format_args!("{result:#x}"), "{} frame generation: the feature could not be released", self.name);
             }
             (ngx.destroy)(self.params as *mut Params);
         }
@@ -2045,7 +2104,20 @@ fn make_feature(list: Option<&ID3D12GraphicsCommandList>, made: Made) -> Option<
     };
     memory("right before the frame generation feature is made");
     let of = match made.generator {
-        Generator::Dlss => make_ngx(list, picture, render).map(Of::Ngx),
+        Generator::Dlss => crate::dlss::ngx().zip(list).and_then(|(ngx, list)| make_ngx(ngx, "DLSS", list, picture, render)).map(Of::Ngx),
+        Generator::Helix => match crate::helixfg::ngx() {
+            Ok(ngx) => {
+                let feature = list.and_then(|list| make_ngx(ngx, "HelixSR", list, picture, render)).map(Of::Ngx);
+                if feature.is_none() {
+                    give_up(Generator::Helix, format_args!("its feature could not be made"));
+                }
+                feature
+            }
+            Err(why) => {
+                give_up(Generator::Helix, format_args!("{why}"));
+                None
+            }
+        },
         Generator::Fsr => match crate::fsrfg::Context::make([picture.0, picture.1], DXGI_FORMAT(picture.2), render, made.flags) {
             Ok(context) => Some(Of::Fsr(context)),
             Err(why) => {
@@ -2077,11 +2149,12 @@ fn make_feature(list: Option<&ID3D12GraphicsCommandList>, made: Made) -> Option<
     let of = of?;
     FEATURES[made.generator.index()].fetch_add(1, Relaxed);
     match &of {
-        Of::Ngx(_) => tracing::info!(
+        Of::Ngx(ngx) => tracing::info!(
             picture = format_args!("{}x{} format {}", picture.0, picture.1, picture.2),
             render = format_args!("{}x{}", render[0], render[1]),
             generated_each = generated_each(),
-            "DLSS frame generation: feature made"
+            "{} frame generation: feature made",
+            ngx.name
         ),
         Of::Mvfg(context) => tracing::info!(
             picture = format_args!("{}x{} format {}", picture.0, picture.1, picture.2),
@@ -2105,15 +2178,20 @@ fn make_feature(list: Option<&ID3D12GraphicsCommandList>, made: Made) -> Option<
 }
 
 /// Makes NGX's feature on `list` for pictures of `picture` and inputs of
-/// `render`.
-fn make_ngx(list: &ID3D12GraphicsCommandList, picture: (u32, u32, i32), render: [u32; 2]) -> Option<NgxFeature> {
-    let ngx = crate::dlss::ngx()?;
+/// `render`; `name`: the generator's, for the log.
+fn make_ngx(
+    ngx: &'static crate::dlss::Ngx,
+    name: &'static str,
+    list: &ID3D12GraphicsCommandList,
+    picture: (u32, u32, i32),
+    render: [u32; 2],
+) -> Option<NgxFeature> {
     let _held = crate::dlss::lock();
     let mut params = std::ptr::null_mut();
     // SAFETY: the export; it writes the map's pointer.
     let result = unsafe { (ngx.allocate)(&mut params) };
     if !succeeded(result) || params.is_null() {
-        tracing::error!(result = format_args!("{result:#x}"), "DLSS frame generation: no parameter map");
+        tracing::error!(result = format_args!("{result:#x}"), "{name} frame generation: no parameter map");
         return None;
     }
     let map = Map { params, layout: ngx.layout };
@@ -2135,11 +2213,11 @@ fn make_ngx(list: &ID3D12GraphicsCommandList, picture: (u32, u32, i32), render: 
             result = format_args!("{result:#x}"),
             picture = format_args!("{}x{} format {}", picture.0, picture.1, picture.2),
             render = format_args!("{}x{}", render[0], render[1]),
-            "DLSS frame generation: the feature could not be made; the title's frames are presented as they are"
+            "{name} frame generation: the feature could not be made; the title's frames are presented as they are"
         );
         return None;
     }
-    Some(NgxFeature { handle: handle as usize, params: params as usize })
+    Some(NgxFeature { ngx, name, handle: handle as usize, params: params as usize })
 }
 
 /// What one of NGX's evaluations is told, besides its index.
@@ -2160,7 +2238,7 @@ struct Evaluation<'a> {
 /// Evaluates NGX's generated frame `index` (from 1) on `list`; the result
 /// code.
 fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> u32 {
-    let Some(ngx) = crate::dlss::ngx() else { return 0xBAD0_0000 };
+    let ngx = e.feature.ngx;
     let map = Map { params: e.feature.params as *mut Params, layout: ngx.layout };
     let (inputs, view) = (e.inputs, e.view);
     let to_clip = single(&view.to_clip);
@@ -2255,6 +2333,9 @@ fn give_up(generator: Generator, why: std::fmt::Arguments) {
             "the title's frames are presented as they are"
         };
         tracing::error!("{} frame generation is off for the rest of the run: {why}; {after}", generator.name());
+        if generator == Generator::Helix {
+            crate::helixfg::survived();
+        }
         disclose_change("a generator was given up");
     }
 }
@@ -2432,6 +2513,9 @@ pub(crate) fn present(
         // (With the title's own upscaler nothing gives a frame's inputs.)
         target.1 = 0;
     }
+    if target.1 != 0 && one_at_a_time(running(), target.0) {
+        HOLD.store(HOLD_PRESENTS, Relaxed);
+    }
     if holds(&HOLD) {
         target.1 = 0;
     }
@@ -2515,7 +2599,7 @@ pub(crate) fn present(
         picture,
         render: inputs.render,
         flags: match generator {
-            Generator::Dlss | Generator::Mvfg => 0,
+            Generator::Dlss | Generator::Mvfg | Generator::Helix => 0,
             Generator::Fsr => {
                 crate::fsrfg::flags(inputs.depth_inverted, inputs.vectors_jittered, inputs.vectors_at_output, format)
             }
@@ -2565,11 +2649,17 @@ pub(crate) fn present(
     let hudless = if over.is_empty() { hudless } else { None };
     let bare = hudless.as_ref().map(|clean| &clean.texture);
     let mut mvfg_retired = Vec::new();
+    if generator == Generator::Helix {
+        crate::helixfg::watch(swap_chain, host.graphics_queue().as_raw(), &host.device, false);
+    }
     let mut car = p.car.take();
     let mut car_old = None;
     let mut car_table = None;
     let mut clock = p.clock.take();
     let mut stamp = None;
+    // (HelixSR's is loaded and made here, and its shaders are compiled: the title's watchdog waits for it.)
+    let making = (generator == Generator::Helix && feature.is_none())
+        .then(|| crate::stall::title_call(crate::stall::Making::FrameGeneration));
     let ran = p.makes.run(host, None, |list| {
         stamp = clock.as_mut().and_then(|clock| clock.start(list));
         if feature.is_none() {
@@ -2719,6 +2809,7 @@ pub(crate) fn present(
             clock.end(list, stamp);
         }
     });
+    drop(making);
     if let Some(clock) = &mut clock
         && ran
     {
@@ -2755,7 +2846,9 @@ pub(crate) fn present(
                 );
             }
             p.failures += 1;
-            if p.failures >= FAILURES_TO_GIVE_UP {
+            if generator == Generator::Helix {
+                give_up(generator, format_args!("its first failure: {why}"));
+            } else if p.failures >= FAILURES_TO_GIVE_UP {
                 give_up(generator, format_args!("{FAILURES_TO_GIVE_UP} generations failed in a row, the last: {why}"));
             }
         }
@@ -2769,6 +2862,10 @@ pub(crate) fn present(
     }
     p.failures = 0;
     p.anew = false;
+    if generator == Generator::Helix {
+        crate::helixfg::watch(swap_chain, host.graphics_queue().as_raw(), &host.device, true);
+        crate::helixfg::made();
+    }
     p.earlier = Some(view);
     RESETS.fetch_add(u64::from(reset), Relaxed);
     // Under AMD's swap chain (`crate::fsrfg::proxy`) FSR's frame is
@@ -3355,8 +3452,8 @@ mod disclosure_tests {
         dlss: Result<u32, &str>,
         fsr: Result<u32, &str>,
         mvfg: Result<u32, &str>,
-    ) -> [Result<u32, String>; 3] {
-        [dlss, fsr, mvfg].map(|r| r.map_err(str::to_owned))
+    ) -> [Result<u32, String>; 4] {
+        [dlss, fsr, mvfg, Err("no file")].map(|r| r.map_err(str::to_owned))
     }
 
     #[test]
@@ -3486,6 +3583,31 @@ mod disclosure_tests {
             "{:?}",
             d.reason
         );
+    }
+
+    /// HelixSR's is only ever generated by when named, and named but not there means off, with no error.
+    #[test]
+    fn helixsr_is_never_chosen_by_itself_and_missing_is_off() {
+        assert_eq!(pick_generator(0, |g| g == Generator::Helix), Generator::Dlss);
+        assert_eq!(pick_generator(0, |_| true), Generator::Dlss);
+        assert_eq!(pick_generator(4, |_| false), Generator::Helix);
+        let d = disclosure_for(Some(Generator::Helix), 1, Generator::Helix, &offers(Ok(3), Ok(1), Ok(3)), None);
+        assert_eq!((d.requested.as_str(), d.effective.as_str()), ("HelixSR 2x", "off"));
+        assert!(d.reason.unwrap().contains("HelixSR not available: no file"));
+        // 3x and 4x asked of it are 2x.
+        let mut there = offers(Err("x"), Ok(1), Ok(3));
+        there[Generator::Helix.index()] = Ok(crate::helixfg::MOST);
+        assert_eq!(disclosure_for(Some(Generator::Helix), 3, Generator::Helix, &there, None).effective, "HelixSR 2x");
+    }
+
+    #[test]
+    fn helixsr_and_another_are_never_there_together() {
+        use Generator::{Dlss, Fsr, Helix, Mvfg};
+        assert_eq!(said_of_helix(Helix, true, false), Some("status.fg_helixsr_refused"));
+        assert_eq!(said_of_helix(Dlss, true, true), Some("status.fg_dlss_restart"));
+        assert!(said_of_helix(Helix, false, true).is_none() && said_of_helix(Fsr, true, true).is_none());
+        assert!(one_at_a_time(Some(Helix), Fsr) && one_at_a_time(Some(Mvfg), Helix));
+        assert!(!one_at_a_time(Some(Fsr), Mvfg) && !one_at_a_time(Some(Helix), Helix) && !one_at_a_time(None, Helix));
     }
 
     #[test]

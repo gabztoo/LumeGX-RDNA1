@@ -106,6 +106,7 @@ pub mod ffx;
 mod thrown;
 pub mod fsr;
 mod fsrfg;
+mod helixfg;
 mod fgcar;
 mod fgaside;
 mod fgclock;

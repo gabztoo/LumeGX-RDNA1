@@ -448,7 +448,7 @@ pub const SETTINGS: &[Setting] = &[
         label: "Frame generator",
         about: "What generates the pictures between the title's frames: NVIDIA DLSS frame generation, AMD FSR's, or the layer's own (MVFG, from motion vectors, any card, up to 4x). Each works with either upscaler.",
         target: Target::FrameGenerator,
-        choices: &[c("dlss", 1.0), c("fsr", 2.0), c("mvfg", 3.0)],
+        choices: &[c("dlss", 1.0), c("fsr", 2.0), c("mvfg", 3.0), c("helixsr", 4.0)],
         when: When::Now,
         env: Some("LARP_FRAME_GENERATOR"),
     },

@@ -642,6 +642,10 @@ pub(crate) struct Ngx {
 const NGX_FAILED: u32 = 0xBAD0_0002;
 
 impl Ngx {
+    pub(crate) fn layout_name(&self) -> &'static str {
+        self.layout.name
+    }
+
     /// [`Ngx::create`] through [`crate::thrown::guarded`].
     ///
     /// # Safety
@@ -697,7 +701,7 @@ pub(crate) fn lock() -> std::sync::MutexGuard<'static, ()> {
 }
 
 /// A UTF-16 string, terminated.
-fn wide(s: &str) -> Vec<u16> {
+pub(crate) fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
 }
 
@@ -763,7 +767,7 @@ fn load_core() -> Result<(usize, String), String> {
     Err(format!("no NGX core ({})", tried.join(", ")))
 }
 
-fn export(module: usize, name: &std::ffi::CStr) -> Result<usize, String> {
+pub(crate) fn export(module: usize, name: &std::ffi::CStr) -> Result<usize, String> {
     use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
     // SAFETY: a loaded module and a terminated name.
     match unsafe { GetProcAddress(module as _, name.as_ptr().cast()) } {
@@ -829,12 +833,20 @@ fn preset_name(preset: u32) -> String {
     }
 }
 
-/// Makes NGX ready on the host device, before the title runs: loads the
-/// core, initialises it with a project identifier, asks whether DLSS is
-/// there and checks the parameter maps' layout. Ok: the line to print;
-/// Err: why DLSS is not used.
-pub fn prepare() -> Result<String, String> {
-    let _zone = larp_tracy::zone!("upscaler: prepare");
+/// The exports an NGX has to have ([`start`]).
+pub(crate) const EXPORTS: [&std::ffi::CStr; 7] = [
+    c"NVSDK_NGX_D3D12_Init_ProjectID",
+    c"NVSDK_NGX_D3D12_GetCapabilityParameters",
+    c"NVSDK_NGX_D3D12_AllocateParameters",
+    c"NVSDK_NGX_D3D12_DestroyParameters",
+    c"NVSDK_NGX_D3D12_CreateFeature",
+    c"NVSDK_NGX_D3D12_EvaluateFeature",
+    c"NVSDK_NGX_D3D12_ReleaseFeature",
+];
+
+/// Initialises the NGX in `module` (`core`: its path) on the host device with a project identifier and the folder
+/// of its `model`s, and finds its parameter maps' layout. The upscaler's preset is left for [`prepare`] to set.
+pub(crate) fn start(module: usize, core: &str, model: Option<&str>) -> Result<Ngx, String> {
     let host = crate::host::host().ok_or("no host D3D12 device")?;
     let (module, core) = load_core()?;
     let init = export(module, c"NVSDK_NGX_D3D12_Init_ProjectID")?;
@@ -868,7 +880,7 @@ pub fn prepare() -> Result<String, String> {
     let model = std::env::var("LARP_DLSS_PATH").ok().filter(|p| !p.trim().is_empty());
     // Kept for the run: NGX may look in the folder after init returns.
     let paths: &'static [*const u16] = Box::leak(
-        model.as_deref().map(|p| Box::leak(wide(p).into_boxed_slice()).as_ptr()).into_iter().collect(),
+        model.map(|p| Box::leak(wide(p).into_boxed_slice()).as_ptr()).into_iter().collect(),
     );
     let log = std::env::var_os("LARP_DLSS_LOG").is_some_and(|v| v == "1");
     let info: &'static CommonInfo = Box::leak(Box::new(CommonInfo {
@@ -900,6 +912,21 @@ pub fn prepare() -> Result<String, String> {
         return Err(format!("NGX init refused ({result:#x}; core {core})"));
     }
     let layout = probe(allocate, destroy).ok_or("NGX's parameter maps have neither known layout")?;
+    Ok(Ngx { capability: get_capability, allocate, destroy, create, evaluate, release, layout, preset: 0, negate_jitter: false })
+}
+
+/// Makes NGX ready on the host device, before the title runs: loads the
+/// core, initialises it with a project identifier, asks whether DLSS is
+/// there and checks the parameter maps' layout. Ok: the line to print;
+/// Err: why DLSS is not used.
+pub fn prepare() -> Result<String, String> {
+    let _zone = larp_tracy::zone!("upscaler: prepare");
+    crate::host::host().ok_or("no host D3D12 device")?;
+    let (module, core) = load_core()?;
+    // The model's folder, searched after the program's own.
+    let model = std::env::var("LARP_DLSS_PATH").ok().filter(|p| !p.trim().is_empty());
+    let ngx = start(module, &core, model.as_deref())?;
+    let Ngx { capability: get_capability, destroy, layout, .. } = ngx;
     let mut caps = std::ptr::null_mut();
     // SAFETY: the export; it writes the map's pointer.
     let result = unsafe { get_capability(&mut caps) };
@@ -925,17 +952,7 @@ pub fn prepare() -> Result<String, String> {
     HELIX_CORE.store(helix_named(&core), Relaxed);
     let preset = preset();
     let negate_jitter = std::env::var("LARP_DLSS_JITTER").as_deref() == Ok("negate");
-    let _ = NGX.set(Ngx {
-        capability: get_capability,
-        allocate,
-        destroy,
-        create,
-        evaluate,
-        release,
-        layout,
-        preset,
-        negate_jitter,
-    });
+    let _ = NGX.set(Ngx { preset, negate_jitter, ..ngx });
     Ok(format!(
         "NGX core {core}, model folder {}, preset {}, parameter maps with {}{}",
         model.as_deref().unwrap_or("none (the program's own)"),

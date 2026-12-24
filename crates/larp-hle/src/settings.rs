@@ -402,6 +402,8 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             // The numbers the layer itself uses: XeSS 4, MVFG 3.
             "4" if s.target == Target::Upscaler => Some(4.0),
             "3" if s.target == Target::FrameGenerator => Some(3.0),
+            // HelixSR's own frame generation.
+            "4" if s.target == Target::FrameGenerator => Some(4.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
         // A strength from 0 to 1, or off.
@@ -536,6 +538,11 @@ fn ours(target: Target, value: Option<f64>) {
     }
 }
 
+/// Whether the menus offer a choice: HelixSR's frame generation only where its DLL is.
+fn offered(def: &Setting, i: usize) -> bool {
+    (def.target, def.choices[i].text) != (Target::FrameGenerator, "helixsr") || larp_gpu::dlssfg::helix_found()
+}
+
 fn display_choice(target: Target, text: &str) -> String {
     if target == Target::Language {
         return larp_core::i18n::language_name(text).unwrap_or(text).to_owned();
@@ -561,6 +568,7 @@ fn display_choice(target: Target, text: &str) -> String {
         "always" => Some("menu.choice.always"),
         "normal" => Some("menu.choice.normal"),
         "simple" => Some("menu.choice.simple"),
+        "helixsr" => Some("menu.choice.helixsr_fg"),
         _ => None,
     };
     key.map_or_else(|| text.to_owned(), |k| larp_core::i18n::text(k).to_owned())
