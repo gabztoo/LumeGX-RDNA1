@@ -67,10 +67,35 @@ pub fn use_shader_cache(dir: PathBuf) {
     let _ = LEARNED_PATH.set(learned_path);
     match Cache::open(dir.clone()) {
         Ok(cache) => {
-            let _ = CACHE.set(cache);
+            let _ = CACHE.set(cache.paced(pace()));
             let _ = DIR.set(dir);
         }
         Err(e) => tracing::warn!(error = %e, "shader cache: cannot be opened, every shader is translated afresh"),
+    }
+}
+
+/// How long who translated a shader waits for the disk while the title is at its menu or loads its
+/// world; in play not at all, as a draw may be waiting for that shader.
+const ROOM_WAIT: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// How the cache's writers go about it: several at once until the title goes on to its world, then
+/// one, below normal priority and with rests. `LARP_CACHE_WAIT=0`: nobody waits for room, and what
+/// finds none is translated again at the next start.
+fn pace() -> larp_pipeline::Pace {
+    static WAITS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    larp_pipeline::Pace {
+        in_play: crate::pipeline::phases_done,
+        room_wait: || {
+            let waits = *WAITS.get_or_init(|| crate::perf_flags::speed_on("LARP_CACHE_WAIT"));
+            // (Who waited is let in past the bound: not with little of Windows' memory left.)
+            if waits && !crate::pipeline::phases_done() && !crate::commitmem::tight() { ROOM_WAIT } else { std::time::Duration::ZERO }
+        },
+        calm: |calm| {
+            use windows::Win32::System::Threading::*;
+            let to = if calm { THREAD_PRIORITY_BELOW_NORMAL } else { THREAD_PRIORITY_NORMAL };
+            // SAFETY: a plain call on the writer's own thread.
+            let _ = unsafe { SetThreadPriority(GetCurrentThread(), to) };
+        },
     }
 }
 
@@ -150,6 +175,10 @@ fn host_values(hash: &mut blake3::Hasher) {
         u8::from(larp_shader::emit::shift_sign_test()),
         u8::from(larp_shader::emit::raw_unclamped()),
         u8::from(larp_shader::emit::load_x4()),
+        u8::from(larp_shader::emit::root_end()),
+        u8::from(larp_shader::emit::coherent_swaps()),
+        u8::from(larp_shader::emit::group_fences()),
+        u8::from(larp_shader::emit::nest_limit()),
     ]);
     if larp_shader::emit::legacy_mul_plain() {
         hash.update(b"LARP_LEGACY_MUL_PLAIN=1");
@@ -704,10 +733,11 @@ fn spot_check(form: Form, container: &[u8], kept: &Entry) {
 /// so (`why`: what came to an end). At the end of the pipeline hold (on a thread of its own,
 /// [`drain_soon`]) and when the process ends by its normal path (`pipeline::save_pipeline_cache`):
 /// a start ended by force after either has lost only what was made later.
-pub(crate) fn drain(why: &'static str, timeout: std::time::Duration) {
-    let Some(cache) = CACHE.get() else { return };
+/// Whether none is left; true with no cache. With `at_end` the writers write as fast as they can.
+pub(crate) fn drain(why: &'static str, timeout: std::time::Duration, at_end: bool) -> bool {
+    let Some(cache) = CACHE.get() else { return true };
     let began = std::time::Instant::now();
-    let done = cache.flush(timeout);
+    let done = if at_end { cache.finish(timeout) } else { cache.flush(timeout) };
     let s = cache.stats();
     tracing::info!(
         why,
@@ -717,8 +747,10 @@ pub(crate) fn drain(why: &'static str, timeout: std::time::Duration) {
         still_waiting = cache.waiting(),
         not_written_queue_full = s.dropped,
         not_written_failed = s.failed,
+        translators_waited_s = format_args!("{:.1}", cache.waited().as_secs_f64()),
         "shader cache: the writer drained"
     );
+    done
 }
 
 /// [`drain`] on a thread of its own, with 10 s at most: the caller goes on at once.
@@ -728,7 +760,7 @@ pub(crate) fn drain_soon(why: &'static str) {
     }
     let spawned = std::thread::Builder::new()
         .name("larp-shader-cache-drain".into())
-        .spawn(move || drain(why, std::time::Duration::from_secs(10)));
+        .spawn(move || drain(why, std::time::Duration::from_secs(10), false));
     if let Err(e) = spawned {
         tracing::debug!(error = %e, "shader cache: no thread to drain the writer");
     }

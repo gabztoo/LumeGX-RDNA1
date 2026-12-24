@@ -354,6 +354,15 @@ pub(crate) fn depth_texture(this: This) -> bool {
     !this.is_null() && resource(this).desc.flags & 2 != 0
 }
 
+/// Whether texture `this` is the depth texture of the sun's cascades (`crate::keptatlas`).
+pub(crate) fn cascade_atlas(this: This) -> bool {
+    if this.is_null() {
+        return false;
+    }
+    let d = &resource(this).desc;
+    crate::keptatlas::is_atlas(d.format, d.width, d.height, d.depth_or_array_size, d.mip_levels, d.flags & 2 != 0)
+}
+
 /// The colour twin of a depth texture the title also writes as unordered
 /// access. The console allows both on one texture; the host gives a depth
 /// texture no unordered access, so shaders write a colour texture of the
@@ -558,6 +567,7 @@ fn twin_texture(
         return None;
     }
     let host = crate::host::host()?;
+    let _part = crate::firsttargets::timed(crate::firsttargets::Part::Twins);
     let mut d = *desc;
     d.layout = 0;
     d.alignment = 0;
@@ -1310,7 +1320,16 @@ struct Hosted {
     /// [`create_committed3`]): its host copy is made castable to them too
     /// (`crate::formatviews`).
     casts: Box<[u32]>,
+    /// The title's name of it, hashed (0: none), for [`kind_of`].
+    name: std::sync::atomic::AtomicU64,
+    /// It was made ahead of its first use ([`make_ahead`]): [`AHEAD`], and [`ASKED`] once a use
+    /// asked for it.
+    ahead: std::sync::atomic::AtomicU8,
 }
+
+/// [`Hosted::ahead`].
+const AHEAD: u8 = 1;
+const ASKED: u8 = 2;
 
 /// How a title texture came to be, for the texture events' counts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1672,7 +1691,19 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             Backing::Address(at) if !r.host.placed.load(Relaxed) => at as usize,
             _ => 0,
         };
-        let Some((texture, casts, _)) = host_texture(&r.desc, layout, clear, Some(&r.host.casts), at) else {
+        let fed = crate::smallpool::on()
+            && fills(&r.desc)
+            && r.host.evented.load(Relaxed)
+            && crate::texevents::filled_as_made(this);
+        let part = if written_by_card(r.desc.flags) {
+            crate::firsttargets::Part::Targets
+        } else {
+            crate::firsttargets::Part::Textures
+        };
+        let timed = crate::firsttargets::timed(part);
+        let texture = host_texture(&r.desc, layout, clear, Some(&r.host.casts), at, fed);
+        drop(timed);
+        let Some((texture, casts, _)) = texture else {
             // For want of memory: there may be some later.
             let again = LACKED.take().then(|| crate::shortmem::now_ms() + ASKED_AGAIN_MS);
             r.host.refused.store(again.unwrap_or(NEVER), Relaxed);
@@ -1690,7 +1721,6 @@ fn hosted(this: This, make: bool) -> Option<Made> {
                 crate::object::title_name(this).map(|n| format!(" \"{n}\"")).unwrap_or_default()
             )
         });
-        let twin = twin_texture(&r.desc, &texture);
         // One line per depth texture with unordered access: its address is
         // the one target dumps and the captured frame's list of commands
         // name.
@@ -1725,8 +1755,97 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         // Slots the title wrote with views of it while it had no host copy
         // are made before the next submission runs.
         crate::descriptor::texture_made(this as usize);
+    } else if make && r.host.ahead.load(Relaxed) == AHEAD {
+        r.host.ahead.store(ASKED, Relaxed);
     }
     made.clone()
+}
+
+/// The title names object `this`.
+pub(crate) fn named(this: This, name: &str) {
+    if is_resource(this) {
+        resource(this).host.name.store(hashed(name.bytes()), std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// FNV-1a.
+fn hashed(bytes: impl Iterator<Item = u8>) -> u64 {
+    bytes.fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3))
+}
+
+/// What texture `r` is, the same in every run: its description (field by field, the title leaves
+/// what it likes between them), clear value and name.
+fn kind_of(r: &Resource) -> crate::firsttargets::Kind {
+    let d = &r.desc;
+    let head = [
+        u64::from(d.dimension),
+        d.width,
+        u64::from(d.height),
+        u64::from(d.depth_or_array_size),
+        u64::from(d.mip_levels),
+        u64::from(d.format),
+        u64::from(d.sample_count),
+        u64::from(d.flags),
+        r.host.name.load(std::sync::atomic::Ordering::Relaxed),
+    ];
+    let clear = r.host.clear.iter().flatten().map(|&w| u64::from(w));
+    hashed(head.into_iter().chain(clear).flat_map(u64::to_le_bytes))
+}
+
+/// The title textures alive that the card writes ([`written_by_card`]), for
+/// `crate::firsttargets`. Not a use of them.
+pub(crate) fn card_written() -> Vec<crate::firsttargets::Written> {
+    use std::sync::atomic::Ordering::Relaxed;
+    // Under the table's lock: a texture leaves it before it is freed.
+    let all = textures();
+    all.iter()
+        .filter_map(|&this| {
+            let r = resource(this as This);
+            if !written_by_card(r.desc.flags) || r.host.placed.load(Relaxed) || matches!(r.backing, Backing::Handle(_)) {
+                return None;
+            }
+            // (One that is being made now is not waited for, and is as good as made.)
+            let made = match r.host.made.try_lock() {
+                Ok(made) => made.as_ref().map(|(host, twin)| {
+                    if crate::poolheap::pooled(&host.texture) {
+                        0
+                    } else {
+                        host.bytes + twin.iter().flat_map(|t| t.bytes()).sum::<u64>()
+                    }
+                }),
+                Err(_) => Some(0),
+            };
+            Some(crate::firsttargets::Written {
+                this,
+                kind: kind_of(r),
+                made,
+                used: r.host.ahead.load(Relaxed) != AHEAD,
+            })
+        })
+        .collect()
+}
+
+/// The host refused a texture asked for ahead of its use.
+pub(crate) struct Refused;
+
+/// Makes the host side of title texture `this` ahead of its first use, if it lives, still is of
+/// `kind` and has none: the bytes it took (0: nothing made). As in [`host_copy_stated`], under the
+/// table's lock, which keeps it alive.
+pub(crate) fn make_ahead(this: usize, kind: crate::firsttargets::Kind) -> Result<u64, Refused> {
+    let all = textures();
+    if !all.contains(&this) {
+        return Ok(0);
+    }
+    let r = resource(this as This);
+    if kind_of(r) != kind || !host_waits(this as This) {
+        return Ok(0);
+    }
+    r.host.ahead.store(AHEAD, std::sync::atomic::Ordering::Relaxed);
+    let Some((host, twin)) = hosted(this as This, true) else {
+        r.host.ahead.store(0, std::sync::atomic::Ordering::Relaxed);
+        return Err(Refused);
+    };
+    Ok(host.bytes + twin.iter().flat_map(|t| t.bytes()).sum::<u64>())
 }
 
 /// A statement of the title's said the memory of texture `resource` written
@@ -2471,6 +2590,7 @@ fn host_texture(
                 &mut texture,
             )
         };
+        crate::lastchanges::note(crate::lastchanges::Kind::TextureMade, info.map_or(0, |i| i.SizeInBytes >> 10));
         made.map(|()| texture)
     };
     let size = if in_pool.is_some() { 0 } else { host_bytes(plain) };
@@ -2673,6 +2793,8 @@ fn new_resource(
             host_written: std::sync::atomic::AtomicBool::new(false),
             locked: std::sync::atomic::AtomicBool::new(false),
             casts: casts.into(),
+            name: std::sync::atomic::AtomicU64::new(0),
+            ahead: std::sync::atomic::AtomicU8::new(0),
         },
     })
 }

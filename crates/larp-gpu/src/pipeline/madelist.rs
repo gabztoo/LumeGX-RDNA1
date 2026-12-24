@@ -1,0 +1,494 @@
+//! What earlier starts made, so that a later start need not work it out again.
+//!
+//! A pipeline nothing asked for is made for its blob alone, and passed over where that is on disk
+//! (`super::blobs::unless_on_disk`). To know so, a start read the translations of nearly 90,000
+//! pipelines and built their root signatures, only to have their blobs' names. This list keeps
+//! those names by the pipelines' keys (`super::make::key_of`): what it has, and whose blobs are
+//! there, is passed over at once.
+//!
+//! - It is good for one build, driver and set of settings that change a pipeline ([`stamp`]).
+//!   Settings that change none do not belong there: each would cost its player the list at the
+//!   next start. For any other, and for a file that does not read whole, a start does as it did
+//!   without a list, and writes a new one.
+//! - What is made anyway (all that draws and dispatches of earlier runs asked for) and one in
+//!   [`SAMPLE`] of the rest have their names worked out as ever and compared. One that differs
+//!   voids the list ([`voided`]): what it passed over is looked at again the long way.
+//! - Being passed over never answers for a pipeline: the first draw that asks for one makes it from
+//!   its shaders. A wrong entry costs the time of that.
+//!
+//! `LARP_MADE_LIST=0` turns it off. (To keep a list of the names is larp's idea, its warm manifest.)
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::{Mutex, OnceLock};
+use std::time::Instant;
+
+/// The file beside the blobs: [`TAG`], the stamp, the number of entries, the entries by key (each
+/// its key and its names), and the first 16 bytes of a hash of all before them.
+const FILE: &str = "made-pipelines.bin";
+const TAG: &[u8; 8] = b"LGXMADE1";
+const HEAD: usize = 8 + 32 + 4;
+const ENTRY: usize = 16 * 3;
+const END: usize = 16;
+
+/// One in so many of what the list would pass over is looked at the long way, others each start.
+const SAMPLE: u64 = 1024;
+
+/// The blobs' names of a pipeline: one, or two of a mesh program run as records (its draw's and its
+/// compute pipeline's); 0 for none.
+type Names = [u128; 2];
+
+/// The list as an earlier start left it, by key; empty where it is of no use.
+struct List {
+    entries: Vec<(u128, Names)>,
+    stamp: [u8; 32],
+    salt: u64,
+    /// Whether this start writes one.
+    kept: bool,
+    said: &'static str,
+    ms: u64,
+}
+
+impl List {
+    fn get(&self, key: u128) -> Option<Names> {
+        let at = self.entries.binary_search_by_key(&key, |e| e.0).ok()?;
+        Some(self.entries[at].1)
+    }
+
+    /// Whether the pipeline with `key` is passed over: listed, not of this start's sample, and its
+    /// blobs all `there`.
+    fn passes(&self, key: u128, there: impl Fn(u128) -> bool) -> bool {
+        self.get(key).is_some_and(|names| {
+            (key as u64 ^ self.salt) % SAMPLE != 0 && names.iter().filter(|&&n| n != 0).all(|&n| there(n))
+        })
+    }
+}
+
+/// What this start worked out the long way.
+static WORKED_OUT: Mutex<Option<HashMap<u128, Names>>> = Mutex::new(None);
+/// It has what the file does not.
+static CHANGED: AtomicBool = AtomicBool::new(false);
+/// It was written in this run.
+static SAVED: AtomicBool = AtomicBool::new(false);
+/// A name differed: nothing of the file is taken any more.
+static VOID: AtomicBool = AtomicBool::new(false);
+/// What was passed over by it is to be looked at again ([`voided`]).
+static AGAIN: AtomicBool = AtomicBool::new(false);
+/// Passed over by the list; compared; differing.
+static COUNTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+thread_local! {
+    /// The names of the pipelines this thread asks the host for ([`watch`]); `None` within for one
+    /// that cannot be listed.
+    static NAMES: RefCell<Option<Option<Vec<u128>>>> = const { RefCell::new(None) };
+}
+
+fn hex(text: &str) -> Option<u128> {
+    (text.len() == 32).then(|| u128::from_str_radix(text, 16).ok()).flatten()
+}
+
+fn list() -> &'static List {
+    static LIST: OnceLock<List> = OnceLock::new();
+    LIST.get_or_init(|| {
+        let began = Instant::now();
+        let mut list = List { entries: Vec::new(), stamp: [0; 32], salt: 0, kept: false, said: "off (LARP_MADE_LIST)", ms: 0 };
+        if std::env::var("LARP_MADE_LIST").is_ok_and(|v| v.trim() == "0" || v.trim().eq_ignore_ascii_case("off")) {
+            return list;
+        }
+        let (Some(file), Some(stamp)) = (file(), stamp()) else {
+            list.said = "off: no cache folder, or a test switch that needs every pipeline looked at";
+            return list;
+        };
+        list.stamp = stamp;
+        list.kept = true;
+        list.salt = std::time::UNIX_EPOCH.elapsed().map_or(0, |t| t.as_nanos() as u64);
+        list.said = match std::fs::read(file) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => "none yet",
+            Err(_) => "not readable, written anew",
+            Ok(bytes) => match decode(&bytes) {
+                None => "damaged, written anew",
+                Some((of, _)) if of != stamp => "of another build, driver or setting, written anew",
+                Some((_, entries)) => {
+                    list.entries = entries;
+                    "read"
+                }
+            },
+        };
+        list.ms = began.elapsed().as_millis() as u64;
+        list
+    })
+}
+
+fn file() -> Option<PathBuf> {
+    super::blobs::entries().map(|dir| dir.join(FILE))
+}
+
+/// What the names follow from beside the title's pipelines: this program itself (its bytes: the
+/// translator, its rules by program, the layer's own stages, the host descriptions), the host's
+/// translation settings, the graphics card and its driver, the replacements, the programs an earlier
+/// run learned to translate another way, and the switches of the host descriptions. `None` where
+/// each pipeline is to be looked at.
+fn stamp() -> Option<[u8; 32]> {
+    let settings = super::make::name_settings()?;
+    let program = std::fs::read(std::env::current_exe().ok()?).ok()?;
+    // (part of the host's translation settings, `crate::shader_cache`)
+    crate::descriptor::host::probe_view_limit();
+    let learned = super::blobs::dir()
+        .and_then(|dir| std::fs::read(dir.with_file_name("shaders").join("no-live-quads-learned.txt")).ok())
+        .unwrap_or_default();
+    let parts = [
+        blake3::hash(&program).as_bytes().to_vec(),
+        crate::shader_cache::host_signature().into_bytes(),
+        super::lost::driver()?.into_bytes(),
+        crate::shader_replace::digest().to_vec(),
+        learned,
+        format!("{settings} {}", super::host::name_settings()).into_bytes(),
+    ];
+    let mut hash = blake3::Hasher::new();
+    for part in &parts {
+        hash.update(&(part.len() as u64).to_le_bytes());
+        hash.update(part);
+    }
+    Some(*hash.finalize().as_bytes())
+}
+
+fn encode(stamp: &[u8; 32], entries: &[(u128, Names)]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(HEAD + entries.len() * ENTRY + END);
+    bytes.extend_from_slice(TAG);
+    bytes.extend_from_slice(stamp);
+    bytes.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+    for (key, names) in entries {
+        for n in [key, &names[0], &names[1]] {
+            bytes.extend_from_slice(&n.to_le_bytes());
+        }
+    }
+    let end = blake3::hash(&bytes);
+    bytes.extend_from_slice(&end.as_bytes()[..END]);
+    bytes
+}
+
+/// The stamp and the entries of a file that is whole.
+fn decode(bytes: &[u8]) -> Option<([u8; 32], Vec<(u128, Names)>)> {
+    let (body, end) = bytes.split_at_checked(bytes.len().checked_sub(END)?)?;
+    let count = u32::from_le_bytes(body.get(40..HEAD)?.try_into().ok()?) as usize;
+    if &body[..8] != TAG || body.len() != HEAD + count.checked_mul(ENTRY)? || blake3::hash(body).as_bytes()[..END] != *end {
+        return None;
+    }
+    let number = |at: &[u8]| u128::from_le_bytes(at.try_into().unwrap_or_default());
+    let entries: Vec<(u128, Names)> = body[HEAD..]
+        .chunks_exact(ENTRY)
+        .map(|e| (number(&e[..16]), [number(&e[16..32]), number(&e[32..])]))
+        .collect();
+    entries.is_sorted_by(|a, b| a.0 < b.0).then(|| (body[8..40].try_into().unwrap_or_default(), entries))
+}
+
+/// Whether the pipeline with `key`, made for its blob alone, is passed over by the list: it is in
+/// it, its blobs are on disk, and it is none of this start's sample.
+pub(super) fn passes(key: &str) -> bool {
+    let list = list();
+    let Some(key) = hex(key).filter(|_| !list.entries.is_empty() && !VOID.load(Relaxed)) else { return false };
+    let passes = list.passes(key, super::blobs::was_on_disk);
+    COUNTS[0].fetch_add(passes.into(), Relaxed);
+    passes
+}
+
+/// One passed over by the list stands so: looked at again after all if the list was voided meanwhile.
+pub(super) fn passed() {
+    if VOID.load(Relaxed) {
+        AGAIN.store(true, Relaxed);
+    }
+}
+
+/// From here on the names this thread asks the host's pipelines by are taken down, for [`note`].
+pub(super) fn watch() {
+    NAMES.set(Some(Some(Vec::with_capacity(2))));
+}
+
+/// This thread asks for the host pipeline `name` (`super::live::pipeline`).
+pub(super) fn named(name: &str) {
+    NAMES.with_borrow_mut(|names| {
+        if let Some(Some(names)) = names {
+            names.push(hex(name).unwrap_or(0));
+        }
+    });
+}
+
+/// What this thread makes cannot be listed: the host refused a part of it, or its blob's name is of
+/// this run alone.
+pub(super) fn unlisted() {
+    NAMES.with_borrow_mut(|names| {
+        if let Some(names) = names {
+            *names = None;
+        }
+    });
+}
+
+/// The names since [`watch`], if they can be listed.
+fn taken() -> Option<Names> {
+    let names = NAMES.take()??;
+    match names[..] {
+        [a] if a != 0 => Some([a, 0]),
+        [a, b] if a != 0 && b != 0 => Some([a, b]),
+        _ => None,
+    }
+}
+
+/// The pipeline with `key` was looked at the long way since [`watch`], and is made or was passed over
+/// if `there`: its names are kept, and compared with the list's.
+pub(super) fn note(key: &str, there: bool) {
+    let names = taken();
+    let (Some(names), Some(number), true) = (names, hex(key), there) else { return };
+    let list = list();
+    if !list.kept {
+        return;
+    }
+    let listed = list.get(number);
+    WORKED_OUT.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default().insert(number, names);
+    let Some(listed) = listed else {
+        CHANGED.store(true, Relaxed);
+        return;
+    };
+    COUNTS[1].fetch_add(1, Relaxed);
+    if listed == names {
+        return;
+    }
+    COUNTS[2].fetch_add(1, Relaxed);
+    CHANGED.store(true, Relaxed);
+    if !VOID.swap(true, Relaxed) {
+        AGAIN.store(true, Relaxed);
+        tracing::warn!(
+            pipeline = key,
+            "pipelines: the list of what is made has another name for this one than it has now: the list is not used, \
+             what it passed over is looked at again"
+        );
+    }
+}
+
+/// Whether what was passed over is to be looked at again; asked once for each time.
+pub(super) fn voided() -> bool {
+    AGAIN.load(Relaxed) && AGAIN.swap(false, Relaxed)
+}
+
+/// Whether the file is to be written now: it lacks something and the start is through with its
+/// pipelines. Once in a run, and at its end ([`save`]): what play adds are single ones.
+pub(super) fn unsaved() -> bool {
+    CHANGED.load(Relaxed) && !SAVED.load(Relaxed) && super::make::waiting() == 0 && !super::make::holding_input()
+}
+
+/// Writes the file if it lacks something: on the writer's thread (`super::blobs`), or at the run's
+/// `end`.
+pub(super) fn save(end: bool) {
+    if !(unsaved() || end && CHANGED.load(Relaxed)) {
+        return;
+    }
+    let (list, Some(file)) = (list(), file()) else { return };
+    CHANGED.store(false, Relaxed);
+    SAVED.store(true, Relaxed);
+    let entries = {
+        let worked_out = WORKED_OUT.lock().unwrap_or_else(|e| e.into_inner());
+        let old: &[(u128, Names)] = if VOID.load(Relaxed) { &[] } else { &list.entries };
+        joined(old, worked_out.as_ref())
+    };
+    match write(&file, &encode(&list.stamp, &entries)) {
+        Ok(()) => tracing::info!(entries = entries.len(), "pipelines: the list of what is made is written for the next start"),
+        Err(e) => tracing::warn!(error = %e, "pipelines: the list of what is made is not written, the next start looks at each"),
+    }
+}
+
+/// The entries of both by key, `new` over `old`.
+fn joined(old: &[(u128, Names)], new: Option<&HashMap<u128, Names>>) -> Vec<(u128, Names)> {
+    let mut all: std::collections::BTreeMap<u128, Names> = old.iter().copied().collect();
+    all.extend(new.into_iter().flatten().map(|(k, n)| (*k, *n)));
+    all.into_iter().collect()
+}
+
+/// Under another name first: a run ended meanwhile leaves the old file.
+fn write(file: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let new = file.with_extension("new");
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let mut out = std::fs::File::create(&new)?;
+    out.write_all(bytes)?;
+    out.sync_all()?;
+    drop(out);
+    std::fs::rename(&new, file)
+}
+
+/// The line of what the list spared, `at` the title's input or its world's start, of `made`
+/// pipelines in all, the title held for `held_ms`.
+pub(super) fn say(at: &str, made: u64, held_ms: u64) {
+    let list = list();
+    let [passed, compared, differing] = [0, 1, 2].map(|i| COUNTS[i].load(Relaxed));
+    tracing::info!(
+        at,
+        list = list.said,
+        entries = list.entries.len(),
+        read_ms = list.ms,
+        passed_over_by_it = passed,
+        looked_at = made.saturating_sub(passed),
+        compared,
+        differing,
+        held_ms,
+        "pipelines: the list of what earlier starts made (LARP_MADE_LIST)"
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn some() -> Vec<(u128, Names)> {
+        vec![(3, [7, 0]), (5, [8, 9]), (u128::MAX, [1, 0])]
+    }
+
+    #[test]
+    fn a_file_reads_back_whole_or_not_at_all() {
+        let whole = encode(&[4; 32], &some());
+        assert_eq!(decode(&whole), Some(([4; 32], some())));
+        for len in 0..whole.len() {
+            assert_eq!(decode(&whole[..len]), None, "{len}");
+        }
+        for at in 0..whole.len() {
+            let mut bytes = whole.clone();
+            bytes[at] ^= 1;
+            assert_eq!(decode(&bytes), None, "{at}");
+        }
+        assert_eq!(decode(&[whole.clone(), vec![0]].concat()), None);
+        assert_eq!(decode(&encode(&[4; 32], &[(5, [1, 0]), (3, [1, 0])])), None);
+        assert_eq!(decode(&encode(&[4; 32], &[])), Some(([4; 32], Vec::new())));
+    }
+
+    #[test]
+    fn it_is_written_over_the_old_one() {
+        let dir = std::env::temp_dir().join(format!("lumegx-made-list-{}", std::process::id()));
+        let file = dir.join(FILE);
+        for entries in [some(), some()[..1].to_vec()] {
+            write(&file, &encode(&[1; 32], &entries)).unwrap();
+            assert_eq!(decode(&std::fs::read(&file).unwrap()).unwrap().1, entries);
+        }
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn only_what_is_listed_with_all_its_blobs_is_passed_over() {
+        // (no key of these is of the sample)
+        let list = List { entries: some(), stamp: [0; 32], salt: 1 << 9, kept: true, said: "", ms: 0 };
+        assert!(list.passes(3, |_| true) && list.passes(5, |_| true));
+        assert!(!list.passes(4, |_| true));
+        assert!(!list.passes(3, |_| false));
+        assert!(!list.passes(5, |n| n != 9));
+        // One in so many is looked at the long way, another at another start.
+        assert!(!List { salt: 5, ..list }.passes(5, |_| true));
+    }
+
+    #[test]
+    fn what_was_worked_out_goes_over_what_was_listed() {
+        let new = HashMap::from([(5, [6, 0]), (4, [2, 0])]);
+        assert_eq!(joined(&some(), Some(&new)), [(3, [7, 0]), (4, [2, 0]), (5, [6, 0]), (u128::MAX, [1, 0])]);
+        assert_eq!(joined(&[], Some(&new)), [(4, [2, 0]), (5, [6, 0])]);
+        assert_eq!(joined(&some(), None), some());
+    }
+
+    #[test]
+    fn names_are_taken_down_between_a_watch_and_its_end() {
+        let name = |n: u128| format!("{n:032x}");
+        named(&name(1));
+        assert_eq!(taken(), None);
+        watch();
+        named(&name(1));
+        named(&name(2));
+        assert_eq!(taken(), Some([1, 2]));
+        assert_eq!(taken(), None);
+        watch();
+        named(&name(1));
+        unlisted();
+        named(&name(2));
+        assert_eq!(taken(), None);
+        watch();
+        assert_eq!(taken(), None);
+        watch();
+        (1..=3).for_each(|n| named(&name(n)));
+        assert_eq!(taken(), None);
+    }
+
+    /// A real list of creations, on the software device: `LARP_WARP=1`,
+    /// `LARP_MADE_LIST_FROM=<folder with created-pipelines.bin>`, `LARP_MADE_LIST_TO=<file>`. The
+    /// first run writes the names of all to the file, the next, a process of its own, works all of
+    /// them out again and compares. Nothing is created but root signatures.
+    #[test]
+    fn a_real_lists_names_are_those_worked_out_again() {
+        use super::super::{blobs, created, host::HostPipeline, make};
+        let var = |name| std::env::var_os(name).map(PathBuf::from);
+        let (Some(from), Some(to)) = (var("LARP_MADE_LIST_FROM"), var("LARP_MADE_LIST_TO")) else { return };
+        assert!(std::env::var_os("LARP_WARP").is_some(), "on the software device only");
+        crate::shader_replace::open().unwrap();
+        assert!(crate::host::host().is_some());
+        super::super::lost::begin();
+        let stamp = stamp().unwrap();
+        blobs::ALL_ON_DISK.store(true, Relaxed);
+        let (listed, shaders) = created::listed_from(&from);
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let work = |each: &(dyn Fn(&created::Listed, bool) -> Option<(u128, Names)> + Sync)| {
+            next.store(0, Relaxed);
+            let began = Instant::now();
+            let mut all: Vec<(u128, Names)> = std::thread::scope(|s| {
+                let threads: Vec<_> = (0..24)
+                    .map(|_| {
+                        std::thread::Builder::new()
+                            .stack_size(64 << 20)
+                            .spawn_scoped(s, || {
+                                let mut mine = Vec::new();
+                                while let Some(l) = listed.get(next.fetch_add(1, Relaxed)) {
+                                    mine.extend(each(l, false));
+                                    mine.extend(l.graphics().and_then(|_| each(l, true)));
+                                }
+                                mine
+                            })
+                            .unwrap()
+                    })
+                    .collect();
+                threads.into_iter().flat_map(|t| t.join().unwrap()).collect()
+            });
+            all.sort_unstable();
+            let asked = all.len();
+            all.dedup();
+            println!("{asked} names worked out, {} different, {:.2} s", all.len(), began.elapsed().as_secs_f64());
+            assert!(all.is_sorted_by(|a, b| a.0 < b.0), "a key with two names");
+            all
+        };
+        let refused = AtomicU64::new(0);
+        let long_way = |l: &created::Listed, quad: bool| {
+            let stages: Vec<_> = l.shaders.iter().map(|(_, hash)| shaders[hash].clone()).collect();
+            watch();
+            let (_, passed) = blobs::unless_on_disk(true, || HostPipeline::new(&stages, l.graphics().as_deref(), quad));
+            let names = taken().filter(|_| passed);
+            refused.fetch_add(u64::from(names.is_none() && !quad), Relaxed);
+            let key = if quad { make::quad_key(l.key()) } else { l.key().to_owned() };
+            names.map(|names| (hex(&key).unwrap(), names))
+        };
+        let names = work(&long_way);
+        println!("{} creations, {} of them with no name (not translated or refused)", listed.len(), refused.load(Relaxed));
+        assert_eq!(names, work(&long_way));
+        if !to.exists() {
+            write(&to, &encode(&stamp, &names)).unwrap();
+            println!("written: {} bytes", std::fs::metadata(&to).unwrap().len());
+            return;
+        }
+        let began = Instant::now();
+        let (of, entries) = decode(&std::fs::read(&to).unwrap()).unwrap();
+        println!("read in {:.1} ms", began.elapsed().as_secs_f64() * 1e3);
+        assert_eq!(of, stamp);
+        assert_eq!(entries.len(), names.len());
+        let differ = entries.iter().zip(&names).filter(|(a, b)| a != b).count();
+        println!("{} compared with those of another process, {differ} differ", names.len());
+        assert_eq!(differ, 0);
+        let list = List { entries, stamp, salt: 0, kept: true, said: "", ms: 0 };
+        let passed = work(&|l, _| hex(l.key()).filter(|&key| list.passes(key, |_| true)).map(|key| (key, [0; 2])));
+        println!("{} of {} creations passed over by it", passed.len(), listed.len());
+    }
+}

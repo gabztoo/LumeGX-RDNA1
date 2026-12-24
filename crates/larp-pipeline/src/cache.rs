@@ -1,9 +1,9 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{SyncSender, sync_channel};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 
@@ -36,12 +36,46 @@ impl CacheKey {
     }
 }
 
-/// Entries waiting for the background writer, at most; one more is not kept
-/// on disk (counted, [`CacheStats::dropped`]).
+/// Entries waiting for the background writers, at most; one more is not kept
+/// on disk (counted, [`CacheStats::dropped`]), or waits for room ([`Pace::room_wait`]).
 const WRITER_QUEUE_CAP: usize = 4096;
 
 /// Bytes of entries waiting for the background writer, at most.
 const PENDING_BYTES: usize = 64 << 20;
+
+/// How many times both may be had where an entry's maker waited for room in vain: it waits with the
+/// others all the same. Makers that wait so long each make far fewer than they could, so this is
+/// reached only by a disk that hardly writes.
+const PAST: usize = 4;
+
+/// Threads that write while nobody plays. A small file costs a millisecond to ten, most of it the
+/// rename and whoever looks at new files (a virus scanner), and little of a processor: several at
+/// once are written several times as fast.
+const WRITERS: usize = 4;
+
+/// In play one thread writes, and rests this many times as long as each file took it.
+const REST: u32 = 3;
+/// The least and the most of such a rest.
+const REST_LEAST: Duration = Duration::from_millis(5);
+const REST_MOST: Duration = Duration::from_millis(100);
+
+/// How the writers and those who make entries go about it, by who else needs the PC now.
+#[derive(Debug, Clone, Copy)]
+pub struct Pace {
+    /// Somebody plays: one writer, with rests. Asked before each file.
+    pub in_play: fn() -> bool,
+    /// How long who made an entry may wait for room at the writers; nothing in play.
+    pub room_wait: fn() -> Duration,
+    /// Called on a writer's own thread as it begins to write in play, and as it no longer does.
+    pub calm: fn(bool),
+}
+
+impl Default for Pace {
+    /// As fast as it goes, and nobody waits.
+    fn default() -> Self {
+        Pace { in_play: || false, room_wait: || Duration::ZERO, calm: |_| {} }
+    }
+}
 
 /// What [`Cache::get_or_insert_with`] writes after each entry's bytes:
 /// `[payload][blake3(payload): 32 bytes][TRAILER_MAGIC]`. An entry whose
@@ -91,17 +125,61 @@ enum DiskRead<T> {
     Corrupt,
 }
 
-enum WriteJob {
-    Entry { path: PathBuf, bytes: Arc<[u8]>, replace: bool },
-    Flush(SyncSender<()>),
+/// An entry for the writers.
+#[derive(Debug)]
+struct Job {
+    number: u64,
+    path: PathBuf,
+    bytes: Arc<[u8]>,
+    replace: bool,
 }
 
-/// Entries handed to the writer and not yet written, by path: a look-up
+/// Entries handed to the writers and not yet written, by path: a look-up
 /// finds them there.
 #[derive(Debug, Default)]
 struct Pending {
     entries: HashMap<PathBuf, Arc<[u8]>>,
     bytes: usize,
+    /// Those no writer has taken yet, the oldest first.
+    jobs: VecDeque<Job>,
+    /// The numbers of all, and the last one given.
+    open: BTreeSet<u64>,
+    last: u64,
+    /// Who waits for them at the end of the program: the writers write at full speed, in play too.
+    urgent: usize,
+    /// The cache is gone: the writers end once nothing is left.
+    closed: bool,
+}
+
+/// What the writers share with the cache.
+#[derive(Debug, Default)]
+struct Shared {
+    pending: Mutex<Pending>,
+    /// Told of a new entry, and of a change of pace.
+    work: Condvar,
+    /// Told of an entry written.
+    done: Condvar,
+    pace: OnceLock<Pace>,
+    written: AtomicU64,
+    failed: AtomicU64,
+    /// Microseconds the makers of entries waited for room, all together.
+    waited: AtomicU64,
+    said_failed: AtomicBool,
+    /// The entries and the bytes that may wait ([`WRITER_QUEUE_CAP`], [`PENDING_BYTES`]).
+    bound: [usize; 2],
+    /// Held by a test to stop the writers before their next entry.
+    #[cfg(test)]
+    gate: Mutex<()>,
+}
+
+impl Shared {
+    fn pending(&self) -> MutexGuard<'_, Pending> {
+        self.pending.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn pace(&self) -> Pace {
+        self.pace.get().copied().unwrap_or_default()
+    }
 }
 
 /// What became of the entries made since the cache was opened.
@@ -125,19 +203,21 @@ struct Inner {
     root: PathBuf,
     queue_cap: usize,
     pending_cap: usize,
-    pending: Arc<Mutex<Pending>>,
-    writer: OnceLock<Option<SyncSender<WriteJob>>>,
-    written: Arc<AtomicU64>,
+    shared: Arc<Shared>,
+    /// Whether there is a writer.
+    writer: OnceLock<bool>,
     dropped: AtomicU64,
-    failed: Arc<AtomicU64>,
     corrupt: AtomicU64,
     /// Each set by the first of its kind, which is said: the rest are counted.
     said_dropped: AtomicBool,
-    said_failed: Arc<AtomicBool>,
     said_corrupt: AtomicBool,
-    /// Held by a test to stop the writer before its next entry.
-    #[cfg(test)]
-    gate: Arc<Mutex<()>>,
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        self.shared.pending().closed = true;
+        self.shared.work.notify_all();
+    }
 }
 
 /// Content-addressed store under the user's cache directory.
@@ -161,19 +241,20 @@ impl Cache {
                 root,
                 queue_cap,
                 pending_cap,
-                pending: Arc::default(),
+                shared: Arc::new(Shared { bound: [queue_cap, pending_cap], ..Shared::default() }),
                 writer: OnceLock::new(),
-                written: Arc::default(),
                 dropped: AtomicU64::new(0),
-                failed: Arc::default(),
                 corrupt: AtomicU64::new(0),
                 said_dropped: AtomicBool::new(false),
-                said_failed: Arc::default(),
                 said_corrupt: AtomicBool::new(false),
-                #[cfg(test)]
-                gate: Arc::default(),
             }),
         }
+    }
+
+    /// How the writers go about it from now on; the first given stays.
+    pub fn paced(self, pace: Pace) -> Self {
+        let _ = self.inner.shared.pace.set(pace);
+        self
     }
 
     pub fn path_for(&self, key: &CacheKey) -> PathBuf {
@@ -184,38 +265,49 @@ impl Cache {
     /// What became of the entries made since the cache was opened.
     pub fn stats(&self) -> CacheStats {
         CacheStats {
-            written: self.inner.written.load(Ordering::Relaxed),
+            written: self.inner.shared.written.load(Ordering::Relaxed),
             dropped: self.inner.dropped.load(Ordering::Relaxed),
-            failed: self.inner.failed.load(Ordering::Relaxed),
+            failed: self.inner.shared.failed.load(Ordering::Relaxed),
             corrupt: self.inner.corrupt.load(Ordering::Relaxed),
         }
     }
 
-    /// Entries handed to the writer and not yet written (or failed).
-    pub fn waiting(&self) -> usize {
-        self.inner.pending.lock().unwrap_or_else(|e| e.into_inner()).entries.len()
+    /// How long the makers of entries waited for room at the writers, all threads together.
+    pub fn waited(&self) -> Duration {
+        Duration::from_micros(self.inner.shared.waited.load(Ordering::Relaxed))
     }
 
-    /// Waits up to `timeout` for the entries handed to the writer to be
-    /// written; true when none is left waiting.
-    pub fn flush(&self, timeout: std::time::Duration) -> bool {
-        let Some(Some(sender)) = self.inner.writer.get() else {
-            return true;
-        };
-        let began = std::time::Instant::now();
-        let (tx, rx) = sync_channel(1);
-        let mut barrier = WriteJob::Flush(tx);
-        loop {
-            match sender.try_send(barrier) {
-                Ok(()) => return rx.recv_timeout(timeout.saturating_sub(began.elapsed())).is_ok(),
-                Err(std::sync::mpsc::TrySendError::Disconnected(_)) => return false,
-                Err(std::sync::mpsc::TrySendError::Full(job)) => barrier = job,
-            }
-            if began.elapsed() >= timeout {
-                return false;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(1));
+    /// Entries handed to the writers and not yet written (or failed).
+    pub fn waiting(&self) -> usize {
+        self.inner.shared.pending().entries.len()
+    }
+
+    /// Waits up to `timeout` for the entries handed to the writers so far to be
+    /// written; true when none of them is left waiting. The writers go on at their pace.
+    pub fn flush(&self, timeout: Duration) -> bool {
+        self.wait(timeout, false)
+    }
+
+    /// [`Cache::flush`] for the end of the program: the writers write as fast as they can, whoever
+    /// plays.
+    pub fn finish(&self, timeout: Duration) -> bool {
+        self.wait(timeout, true)
+    }
+
+    fn wait(&self, timeout: Duration, urgent: bool) -> bool {
+        let shared = &self.inner.shared;
+        let mut pending = shared.pending();
+        let last = pending.last;
+        if urgent {
+            pending.urgent += 1;
+            shared.work.notify_all();
         }
+        let left = |p: &mut Pending| p.open.first().is_some_and(|&n| n <= last);
+        let (mut pending, _) = shared.done.wait_timeout_while(pending, timeout, left).unwrap_or_else(|e| e.into_inner());
+        if urgent {
+            pending.urgent -= 1;
+        }
+        !left(&mut pending)
     }
 
     fn note_dropped(&self, why: &str, bytes: usize) {
@@ -258,7 +350,7 @@ impl Cache {
     ) -> Result<(T, bool)> {
         let path = self.path_for(key);
         let pending = || -> Option<T> {
-            let bytes = self.inner.pending.lock().unwrap_or_else(|e| e.into_inner()).entries.get(&path).cloned()?;
+            let bytes = self.inner.shared.pending().entries.get(&path).cloned()?;
             decode(&bytes)
         };
         let read = || -> DiskRead<T> {
@@ -305,27 +397,47 @@ impl Cache {
     }
 
     fn enqueue(&self, path: PathBuf, bytes: Vec<u8>, replace: bool) {
-        let Some(sender) = self.inner.writer.get_or_init(|| spawn_writer(&self.inner)) else {
+        let shared = &self.inner.shared;
+        if !*self.inner.writer.get_or_init(|| spawn_writers(shared)) {
             self.note_dropped("no writer thread", bytes.len());
             return;
+        }
+        let (bytes_cap, count_cap) = (self.inner.pending_cap, self.inner.queue_cap);
+        let full = |p: &Pending, times: usize| {
+            p.entries.len() >= count_cap.saturating_mul(times)
+                || bytes.len() > bytes_cap.saturating_mul(times).saturating_sub(p.bytes)
         };
-        let mut pending = self.inner.pending.lock().unwrap_or_else(|e| e.into_inner());
+        let mut pending = shared.pending();
         if pending.entries.contains_key(&path) {
             return;
         }
-        if bytes.len() > self.inner.pending_cap.saturating_sub(pending.bytes) {
+        let mut times = 1;
+        if full(&pending, 1) {
+            let most = (shared.pace().room_wait)();
+            if !most.is_zero() {
+                // Nobody plays: the disk sets the pace, and what is made is kept.
+                let began = Instant::now();
+                pending = shared.done.wait_timeout_while(pending, most, |p| full(p, 1)).unwrap_or_else(|e| e.into_inner()).0;
+                shared.waited.fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+                times = PAST;
+            }
+        }
+        if full(&pending, times) {
+            let why = if pending.entries.len() >= count_cap { "queue" } else { "memory" };
             drop(pending);
-            self.note_dropped("the writer is behind: its memory is full", bytes.len());
+            self.note_dropped(&format!("the writer is behind: its {why} is full"), bytes.len());
             return;
         }
         let bytes: Arc<[u8]> = bytes.into();
-        if sender.try_send(WriteJob::Entry { path: path.clone(), bytes: bytes.clone(), replace }).is_ok() {
-            pending.bytes += bytes.len();
-            pending.entries.insert(path, bytes);
-        } else {
-            drop(pending);
-            self.note_dropped("the writer is behind: its queue is full", bytes.len());
-        }
+        pending.bytes += bytes.len();
+        pending.last += 1;
+        let number = pending.last;
+        pending.open.insert(number);
+        pending.entries.insert(path.clone(), bytes.clone());
+        pending.jobs.push_back(Job { number, path, bytes, replace });
+        drop(pending);
+        // (All: one that rests or stands aside in play may be the one told.)
+        shared.work.notify_all();
     }
 
     /// Returns the cached output for `input`, converting it first if needed.
@@ -362,52 +474,91 @@ impl Cache {
     }
 }
 
-/// The writer: one thread that writes what [`Cache::enqueue`] hands it, in
-/// order. A failed write is counted and the first is said.
-fn spawn_writer(inner: &Inner) -> Option<SyncSender<WriteJob>> {
-    let (sender, jobs) = sync_channel(inner.queue_cap);
-    let pending = inner.pending.clone();
-    let (written, failed, said_failed) = (inner.written.clone(), inner.failed.clone(), inner.said_failed.clone());
-    #[cfg(test)]
-    let gate = inner.gate.clone();
-    let spawned = std::thread::Builder::new().name("larp-cache-writer".into()).spawn(move || {
-        larp_core::stack::commit();
-        for job in jobs {
-            match job {
-                WriteJob::Entry { path, bytes, replace } => {
-                    #[cfg(test)]
-                    drop(gate.lock().unwrap_or_else(|e| e.into_inner()));
-                    match write_entry(&path, &bytes, replace) {
-                        Ok(()) => {
-                            written.fetch_add(1, Ordering::Relaxed);
-                        }
-                        Err(e) => {
-                            let n = failed.fetch_add(1, Ordering::Relaxed) + 1;
-                            if !said_failed.swap(true, Ordering::Relaxed) {
-                                tracing::warn!(
-                                    error = %format!("{e:#}"),
-                                    path = %path.display(),
-                                    "cache: an entry could not be written; {n} so far, each is made again at the next \
-                                     start (said once; the count is in the cache's summary)"
-                                );
-                            }
-                        }
-                    }
-                    let mut state = pending.lock().unwrap_or_else(|e| e.into_inner());
-                    state.entries.remove(&path);
-                    state.bytes -= bytes.len();
-                }
-                WriteJob::Flush(done) => {
-                    let _ = done.send(());
+/// The writers: threads that write what [`Cache::enqueue`] hands them, the oldest first; whether
+/// there is one. A failed write is counted and the first is said.
+fn spawn_writers(shared: &Arc<Shared>) -> bool {
+    let processors = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let mut there = 0;
+    for n in 0..WRITERS.min(processors / 3).max(1) {
+        let shared = shared.clone();
+        let spawned = std::thread::Builder::new().name("larp-cache-writer".into()).spawn(move || {
+            larp_core::stack::commit();
+            writer(&shared, n == 0);
+        });
+        match spawned {
+            Ok(_) => there += 1,
+            // (The first is the one that writes in play.)
+            Err(e) if n == 0 => {
+                tracing::warn!(error = %e, "cache: no writer thread; what is made is not kept on disk this run");
+                break;
+            }
+            Err(_) => break,
+        }
+    }
+    there != 0
+}
+
+/// How long the writer in play rests after a file that took it `took`: the least where so much waits
+/// (`crowded`) that new entries find no room soon.
+fn rest(took: Duration, crowded: bool) -> Duration {
+    if crowded { REST_LEAST } else { (took * REST).clamp(REST_LEAST, REST_MOST) }
+}
+
+/// Whether more than three quarters of either `bound` wait.
+fn crowded(entries: usize, bytes: usize, bound: [usize; 2]) -> bool {
+    entries > bound[0] / 4 * 3 || bytes > bound[1] / 4 * 3
+}
+
+/// One writer; in play only the `first` writes.
+fn writer(shared: &Shared, first: bool) {
+    let pace = shared.pace();
+    let mut calm = false;
+    let mut pending = shared.pending();
+    loop {
+        let calm_now = pending.urgent == 0 && (pace.in_play)();
+        if pending.jobs.is_empty() && pending.closed {
+            return;
+        }
+        if pending.jobs.is_empty() || calm_now && !first {
+            pending = shared.work.wait(pending).unwrap_or_else(|e| e.into_inner());
+            continue;
+        }
+        let Some(job) = pending.jobs.pop_front() else { continue };
+        drop(pending);
+        if calm_now != calm {
+            calm = calm_now;
+            (pace.calm)(calm);
+        }
+        #[cfg(test)]
+        drop(shared.gate.lock().unwrap_or_else(|e| e.into_inner()));
+        let began = Instant::now();
+        match write_entry(&job.path, &job.bytes, job.replace) {
+            Ok(()) => {
+                shared.written.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(e) => {
+                let n = shared.failed.fetch_add(1, Ordering::Relaxed) + 1;
+                if !shared.said_failed.swap(true, Ordering::Relaxed) {
+                    tracing::warn!(
+                        error = %format!("{e:#}"),
+                        path = %job.path.display(),
+                        "cache: an entry could not be written; {n} so far, each is made again at the next \
+                         start (said once; the count is in the cache's summary)"
+                    );
                 }
             }
         }
-    });
-    match spawned {
-        Ok(_) => Some(sender),
-        Err(e) => {
-            tracing::warn!(error = %e, "cache: no writer thread; what is made is not kept on disk this run");
-            None
+        let took = began.elapsed();
+        pending = shared.pending();
+        pending.entries.remove(&job.path);
+        pending.bytes -= job.bytes.len();
+        pending.open.remove(&job.number);
+        shared.done.notify_all();
+        if calm {
+            // (Ended by the end of the program, not by more entries.)
+            let resting = |p: &mut Pending| p.urgent == 0 && !p.closed;
+            let rest = rest(took, crowded(pending.entries.len(), pending.bytes, shared.bound));
+            pending = shared.work.wait_timeout_while(pending, rest, resting).unwrap_or_else(|e| e.into_inner()).0;
         }
     }
 }
@@ -421,13 +572,18 @@ fn write_entry(path: &Path, payload: &[u8], replace: bool) -> Result<()> {
         return Ok(());
     }
     let dir = path.parent().expect("hashed path has a parent");
-    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    let mut made = false;
     // A name left by a process that crashed is passed over.
     let (tmp, mut file) = loop {
         let candidate = tempfile_in(dir);
         match std::fs::OpenOptions::new().write(true).create_new(true).open(&candidate) {
             Ok(file) => break (candidate, file),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            // (The folder is there but for the first of its entries.)
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !made => {
+                std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+                made = true;
+            }
             Err(e) => return Err(e).with_context(|| format!("creating {}", candidate.display())),
         }
     };
@@ -499,7 +655,6 @@ mod tests {
     use super::*;
     use std::sync::Barrier;
     use std::sync::atomic::AtomicUsize;
-    use std::time::Duration;
 
     struct Dir(PathBuf);
 
@@ -661,6 +816,121 @@ mod tests {
         assert_eq!(cache.stats().dropped, 1);
     }
 
+    /// More is made than the disk takes while the title is at its menu: who makes it waits, and all
+    /// of it is kept, though there is room for four entries at a time.
+    #[test]
+    fn a_slow_writer_loses_nothing_while_nobody_plays() {
+        for wait in [|| Duration::from_secs(10), || Duration::from_millis(1)] {
+            let dir = Dir::new();
+            let made = AtomicUsize::new(0);
+            let cache = Cache::at(dir.0.clone(), 4, PENDING_BYTES).paced(Pace { room_wait: wait, ..Pace::default() });
+            let keys: Vec<CacheKey> = (0..60u32).map(|i| key(&i.to_le_bytes())).collect();
+            std::thread::scope(|s| {
+                // The disk: a file each 2 ms at the most.
+                let slow = s.spawn(|| {
+                    while cache.stats().written < 60 {
+                        let held = cache.inner.shared.gate.lock().unwrap();
+                        std::thread::sleep(Duration::from_millis(2));
+                        drop(held);
+                        std::thread::sleep(Duration::from_micros(200));
+                        if made.load(Ordering::Relaxed) == 60 && cache.waiting() == 0 {
+                            break;
+                        }
+                    }
+                });
+                for k in &keys {
+                    // (A wait in vain lets an entry in past the bound, up to PAST times: it is the
+                    // makers' own speed that keeps under that.)
+                    if wait() < Duration::from_secs(1) {
+                        std::thread::sleep(Duration::from_millis(4));
+                    }
+                    get(&cache, k, b"v", &made);
+                    assert!(cache.waiting() <= 4 * PAST);
+                }
+                slow.join().unwrap();
+            });
+            settle(&cache);
+            assert_eq!(cache.stats(), CacheStats { written: 60, ..CacheStats::default() });
+        }
+    }
+
+    #[test]
+    fn a_disk_that_does_not_write_holds_nobody_for_good() {
+        let dir = Dir::new();
+        let made = AtomicUsize::new(0);
+        let cache = Cache::at(dir.0.clone(), 2, PENDING_BYTES)
+            .paced(Pace { room_wait: || Duration::from_millis(5), ..Pace::default() });
+        let held = cache.inner.shared.gate.lock().unwrap();
+        let began = Instant::now();
+        for i in 0..12u32 {
+            assert_eq!(get(&cache, &key(&i.to_le_bytes()), b"v", &made).0, b"v");
+        }
+        assert!(began.elapsed() < Duration::from_secs(5));
+        assert_eq!((cache.waiting(), cache.stats().dropped), (2 * PAST, 4), "memory is bounded");
+        drop(held);
+        settle(&cache);
+        assert_eq!(cache.stats().written, 2 * PAST as u64);
+    }
+
+    #[test]
+    fn play_never_waits_for_the_disk() {
+        let dir = Dir::new();
+        let made = AtomicUsize::new(0);
+        // As the layer has it: no wait in play.
+        let cache = Cache::at(dir.0.clone(), 4, PENDING_BYTES).paced(Pace { in_play: || true, ..Pace::default() });
+        let held = cache.inner.shared.gate.lock().unwrap();
+        let began = Instant::now();
+        for i in 0..100u32 {
+            assert_eq!(get(&cache, &key(&i.to_le_bytes()), b"v", &made).0, b"v");
+        }
+        assert!(began.elapsed() < Duration::from_secs(5));
+        assert_eq!((cache.waiting(), cache.stats().dropped), (4, 96));
+        drop(held);
+        settle(&cache);
+    }
+
+    /// In play one thread writes and rests; the end of the program has all of them write at once.
+    #[test]
+    fn in_play_one_writes_with_rests_and_the_end_is_quick_and_bounded() {
+        static CALM: AtomicUsize = AtomicUsize::new(0);
+        let dir = Dir::new();
+        let made = AtomicUsize::new(0);
+        let calm = |on: bool| {
+            CALM.fetch_add(usize::from(on), Ordering::Relaxed);
+        };
+        let cache = dir.cache().paced(Pace { in_play: || true, calm, ..Pace::default() });
+        for i in 0..400u32 {
+            get(&cache, &key(&i.to_le_bytes()), b"v", &made);
+        }
+        // Each rests 5 ms at least: in 100 ms no more than 20 and the one under way.
+        assert!(!cache.flush(Duration::from_millis(100)));
+        assert!(cache.stats().written <= 60, "{:?}", cache.stats());
+        assert_eq!(CALM.load(Ordering::Relaxed), 1, "one thread");
+        let began = Instant::now();
+        assert!(cache.finish(Duration::from_secs(30)));
+        assert_eq!((cache.stats().written, cache.waiting()), (400, 0));
+        assert!(began.elapsed() < Duration::from_secs(30));
+        // A disk that hangs does not hold the end.
+        let held = cache.inner.shared.gate.lock().unwrap();
+        get(&cache, &key(b"last"), b"v", &made);
+        let began = Instant::now();
+        assert!(!cache.finish(Duration::from_millis(200)));
+        assert!(began.elapsed() < Duration::from_secs(5));
+        drop(held);
+        assert!(cache.finish(Duration::from_secs(10)));
+    }
+
+    #[test]
+    fn a_rest_goes_by_what_the_file_took() {
+        let ms = Duration::from_millis;
+        assert_eq!([0, 1, 8, 900].map(|n| rest(ms(n), false)), [ms(5), ms(5), ms(24), ms(100)]);
+        // A queue left from the start of play goes sooner: the least rest until there is room again.
+        assert_eq!([0, 8, 900].map(|n| rest(ms(n), true)), [ms(5); 3]);
+        let bound = [4096, 64 << 20];
+        assert!(!crowded(3072, 48 << 20, bound));
+        assert!(crowded(3073, 0, bound) && crowded(0, (48 << 20) + 1, bound) && crowded(9000, 200 << 20, bound));
+    }
+
     #[test]
     fn concurrent_callers_make_a_key_once() {
         const THREADS: usize = 16;
@@ -735,7 +1005,7 @@ mod tests {
         }
         // A writer held up (as by a slow disk: here before its next write):
         // the flush gives up after its time, and the entries are written once it goes on.
-        let held = cache.inner.gate.lock().unwrap();
+        let held = cache.inner.shared.gate.lock().unwrap();
         let more: Vec<CacheKey> = (500..600u32).map(|i| key(&i.to_le_bytes())).collect();
         for k in &more {
             get(&cache, k, b"m", &made);

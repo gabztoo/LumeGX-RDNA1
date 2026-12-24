@@ -147,6 +147,7 @@ fn vkd3d_host() -> Option<&'static str> {
 /// (`super::created::save`), and says so.
 pub(crate) fn save_created() {
     super::took::save();
+    super::madelist::save(false);
     match super::created::save() {
         Some(Ok((new, listed))) if new > 0 => {
             tracing::debug!(new, listed, "pipeline creations: listed for the next start")
@@ -316,7 +317,8 @@ pub(crate) fn removal_note() -> String {
     use std::fmt::Write;
     let now = crate::host::now_us();
     let mut text = String::from("pipelines: ");
-    let calls = CALLS.lock().unwrap_or_else(|e| e.into_inner());
+    // (A report must not wait for a thread that stands with the lock.)
+    let Some(calls) = crate::lastword::try_for(&CALLS) else { return text + "the running creations are held by another thread" };
     if calls.is_empty() {
         text.push_str("no creation running");
     }
@@ -453,6 +455,7 @@ fn places(placed: &[Sampler], root: &[u8]) -> Vec<u8> {
         match placed.iter().position(|p| *p == s) {
             Some(place) => name.extend((place as u32).to_le_bytes()),
             None => {
+                super::madelist::unlisted();
                 static SAID: std::sync::Once = std::sync::Once::new();
                 SAID.call_once(|| {
                     tracing::warn!(sampler = ?s, "pipeline blobs: a static sampler the list does not have, its pipelines are compiled at every start");
@@ -543,17 +546,32 @@ pub(crate) fn passed_over() -> bool {
     WARMING.get().1
 }
 
+/// A test wants names alone, and nothing created.
+#[cfg(test)]
+pub(super) static ALL_ON_DISK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Whether the entry named `name` is queued for the writer or on disk at
 /// its full header's length (a damaged one is found when it is read).
 fn on_disk(name: &str) -> bool {
+    #[cfg(test)]
+    if ALL_ON_DISK.load(Relaxed) {
+        return true;
+    }
     if QUEUED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|q| q.contains_key(name)) {
         return true;
     }
-    static LISTED: [OnceLock<HashSet<u128>>; 256] = [const { OnceLock::new() }; 256];
     entries().is_some_and(|dir| {
         listed_in(&LISTED, &dir, name)
             || std::fs::metadata(path_of(&dir, name)).is_ok_and(|m| m.len() > HEADER as u64)
     })
+}
+
+/// The entries of each folder when it was first asked about ([`listed_in`]).
+static LISTED: [OnceLock<HashSet<u128>>; 256] = [const { OnceLock::new() }; 256];
+
+/// Whether the entry named `name` (as a number) was on disk when its folder was first asked about.
+pub(super) fn was_on_disk(name: u128) -> bool {
+    entries().is_some_and(|dir| listed_in(&LISTED, &dir, &format!("{name:032x}")))
 }
 
 /// Whether the entry named `name` was in its folder when that was first asked about, which is
@@ -851,8 +869,87 @@ pub(crate) fn writer_now() -> String {
     }
 }
 
-/// Hands `blob` to the writer.
+/// The bytes of blobs the writer has waiting.
+static WAITING: Waiting =
+    Waiting { bytes: Mutex::new([0; 3]), room: std::sync::Condvar::new(), past: AtomicU64::new(0) };
+/// How long who makes a pipeline waits for the disk while the game starts; in play not at all, as a draw may
+/// be waiting for that pipeline.
+const ROOM_WAIT: Duration = Duration::from_millis(50);
+
+fn room_wait(in_play: bool) -> Duration {
+    if in_play { Duration::ZERO } else { ROOM_WAIT }
+}
+
+struct Waiting {
+    /// Now, the most at once, and that as last logged.
+    bytes: Mutex<[u64; 3]>,
+    /// Told when some wait no more.
+    room: std::sync::Condvar,
+    /// How many were let in past the bound.
+    past: AtomicU64,
+}
+
+impl Waiting {
+    /// `len` bytes more wait. With more than `bound` in all, once there is room or `most` has gone by;
+    /// whether there was room. One blob always has.
+    fn admit(&self, len: u64, bound: u64, most: Duration) -> bool {
+        let full = |b: &mut [u64; 3]| b[0] != 0 && b[0].saturating_add(len) > bound;
+        let bytes = self.bytes.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut bytes, _) = self.room.wait_timeout_while(bytes, most, |b| full(b)).unwrap_or_else(|e| e.into_inner());
+        let fits = !full(&mut bytes);
+        bytes[0] += len;
+        bytes[1] = bytes[1].max(bytes[0]);
+        if !fits {
+            self.past.fetch_add(1, Relaxed);
+        }
+        fits
+    }
+
+    /// `len` bytes wait no more. The most that did, to be logged: when none is left and it doubled
+    /// since the last time.
+    fn done(&self, len: u64) -> Option<u64> {
+        let mut bytes = self.bytes.lock().unwrap_or_else(|e| e.into_inner());
+        bytes[0] = bytes[0].saturating_sub(len);
+        self.room.notify_all();
+        let [now, most, said] = *bytes;
+        let say = now == 0 && most >= 1 << 20 && most >= said.saturating_mul(2);
+        if say {
+            bytes[2] = most;
+        }
+        say.then_some(most)
+    }
+}
+
+/// The bytes of blobs waiting for the writer past which who makes more is slowed ([`room_wait`]). A
+/// brake, no hard limit. The writer runs below normal priority: more than
+/// it keeps up with was made at some starts, and all of it stood in memory. `LARP_PIPELINE_BLOBS_QUEUE_MB`,
+/// 512; 0: no brake.
+fn queue_bound() -> u64 {
+    static BOUND: OnceLock<u64> = OnceLock::new();
+    *BOUND.get_or_init(|| bound_of(std::env::var("LARP_PIPELINE_BLOBS_QUEUE_MB").ok().as_deref()))
+}
+
+fn bound_of(asked: Option<&str>) -> u64 {
+    match asked.and_then(|v| v.trim().parse::<u64>().ok()) {
+        Some(0) => u64::MAX,
+        Some(mb) => mb.saturating_mul(1 << 20),
+        None => 512 << 20,
+    }
+}
+
+/// Hands `blob` to the writer. Past the bound ([`queue_bound`]) this thread waits for the disk first,
+/// for [`ROOM_WAIT`] at the most and not at all in play; then the blob waits with the others all the same.
 fn queue(name: &str, blob: Arc<[u8]>, replace: bool) {
+    if !WAITING.admit(blob.len() as u64, queue_bound(), room_wait(super::make::phases_done())) {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::warn!(
+                bound_mb = queue_bound() >> 20,
+                "pipeline blobs: the disk is slower than pipelines are made: more of them wait in memory than \
+                 LARP_PIPELINE_BLOBS_QUEUE_MB allows (said once)"
+            );
+        });
+    }
     // All admitted jobs keep their existing write/retry opportunity. Only the
     // latest in-memory candidate remains visible to readers until its own
     // completion; jobs with identical names need not have identical bytes.
@@ -878,6 +975,13 @@ fn forget_current(queued: &mut HashMap<String, Arc<[u8]>>, name: &str, completed
 fn forget(name: &str, completed: &Arc<[u8]>) {
     if let Some(queued) = QUEUED.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
         forget_current(queued, name, completed);
+    }
+    if let Some(most) = WAITING.done(completed.len() as u64) {
+        tracing::info!(
+            most_mb = most >> 20,
+            past_the_bound = WAITING.past.load(Relaxed),
+            "pipeline blobs: all written; the most that waited at once"
+        );
     }
     COUNTS.queue.fetch_sub(1, Relaxed);
 }
@@ -973,7 +1077,7 @@ pub(crate) fn save_soon() {
         return;
     }
     let written = COUNTS.written.load(Relaxed);
-    if !super::created::waiting() && WRITTEN.load(Relaxed) == written {
+    if !super::created::waiting() && WRITTEN.load(Relaxed) == written && !super::madelist::unsaved() {
         return;
     }
     LAST.store(now, Relaxed);
@@ -1046,6 +1150,36 @@ pub(crate) fn report() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blobs_past_the_bound_wait_for_room_but_not_for_long() {
+        const MB: u64 = 1 << 20;
+        const SHORT: Duration = Duration::from_millis(5);
+        let w = Waiting { bytes: Mutex::new([0; 3]), room: Default::default(), past: AtomicU64::new(0) };
+        let now = |w: &Waiting| *w.bytes.lock().unwrap();
+        assert!(w.admit(9 * MB, 8 * MB, SHORT), "one always may");
+        // No room comes: let in all the same, and counted.
+        assert!(!w.admit(MB, 8 * MB, SHORT));
+        assert_eq!((now(&w), w.past.load(Relaxed)), ([10 * MB, 10 * MB, 0], 1));
+        assert_eq!((w.done(9 * MB), w.done(MB)), (None, Some(10 * MB)));
+        // No new most: not said again.
+        assert!(w.admit(5 * MB, 8 * MB, SHORT) && w.admit(3 * MB, 8 * MB, SHORT));
+        // Room made by the writer ends the wait.
+        std::thread::scope(|s| {
+            let waits = s.spawn(|| w.admit(2 * MB, 8 * MB, Duration::from_secs(60)));
+            assert_eq!(w.done(5 * MB), None);
+            assert!(waits.join().unwrap());
+        });
+        assert_eq!((w.done(3 * MB), w.done(2 * MB), w.past.load(Relaxed)), (None, None, 1));
+        assert!(w.admit(20 * MB, u64::MAX, SHORT));
+        assert_eq!(w.done(20 * MB), Some(20 * MB));
+        // In play nobody waits: let in at once, and counted.
+        assert!(w.admit(9 * MB, 8 * MB, room_wait(false)));
+        let asked = Instant::now();
+        assert!((0..10).all(|_| !w.admit(MB, 8 * MB, room_wait(true))));
+        assert!(asked.elapsed() < ROOM_WAIT && w.past.load(Relaxed) == 11);
+        assert_eq!([bound_of(None), bound_of(Some("0")), bound_of(Some(" 64 ")), bound_of(Some("x"))], [512 * MB, u64::MAX, 64 * MB, 512 * MB]);
+    }
 
     /// A serialized root signature of `version` with these samplers.
     fn root_of(samplers: &[Sampler], version: D3D_ROOT_SIGNATURE_VERSION) -> Vec<u8> {

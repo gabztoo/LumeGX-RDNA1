@@ -343,7 +343,18 @@ impl Pending {
         let drawn = !self.computes() && self.keys().any(kept_from_the_start);
         let warming = !self.computes() && !drawn && self.asked.load(Ordering::Relaxed) == u64::MAX;
         // (while the driver has the code those blobs are for, `super::lost`)
-        let (mut made, passed) = super::blobs::unless_on_disk(warming && super::lost::passes_over(), host);
+        super::blobs::lacked();
+        super::dynbias::take_refused();
+        let passes = warming && super::lost::passes_over();
+        // (known by an earlier start's list, or by working out its blob's name)
+        let (mut made, passed) = if passes && super::madelist::passes(&self.key) {
+            (None, true)
+        } else {
+            super::madelist::watch();
+            let (made, passed) = super::blobs::unless_on_disk(passes, host);
+            super::madelist::note(&self.key, passed || made.is_some());
+            (made, passed)
+        };
         if passed {
             let released = {
                 let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
@@ -351,12 +362,14 @@ impl Pending {
                 if !asked {
                     self.warmed.store(true, Ordering::Relaxed);
                     self.passed.store(true, Ordering::Relaxed);
+                    leaves(self);
                     self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
                     PASSED.fetch_add(1, Ordering::Relaxed);
                 }
                 !asked
             };
             if released {
+                super::madelist::passed();
                 let (lock, done) = &DONE;
                 let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
                 done.notify_all();
@@ -393,6 +406,7 @@ impl Pending {
             let asked = self.asked.load(Ordering::Relaxed) != u64::MAX;
             if !asked {
                 self.warmed.store(true, Ordering::Relaxed);
+                leaves(self);
                 self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
             }
             asked
@@ -2576,6 +2590,63 @@ fn hold_over(listed: u64, empty: Duration, quiet: Duration) -> bool {
     empty >= HOLD_EMPTY || (listed != 0 && empty >= HOLD_LISTED && quiet >= HOLD_LISTED)
 }
 
+/// The title is held no longer than this with nothing made, queued or created meanwhile. (Not in
+/// all: a first start compiles for ten minutes and more on some PCs, with something made every few
+/// seconds.) What is not made then is made beside the title, and a draw that needs it waits.
+const HELD_WITHOUT_PROGRESS: Duration = Duration::from_secs(180);
+
+/// Whether a hold goes on ([`HELD_WITHOUT_PROGRESS`]): asked again and again while it lasts.
+struct Progress {
+    seen: [u64; 4],
+    /// Without a change so far, a second at most for each look: a PC that slept made nothing.
+    still: Duration,
+    looked: Instant,
+}
+
+impl Progress {
+    fn new(now: Instant) -> Progress {
+        Progress { seen: [u64::MAX; 4], still: Duration::ZERO, looked: now }
+    }
+
+    /// The counts whose change is progress.
+    fn counts() -> [u64; 4] {
+        [
+            FINISHED.load(Ordering::Relaxed),
+            WAITING.load(Ordering::Relaxed),
+            CREATED.iter().map(|n| n.load(Ordering::Relaxed)).sum(),
+            LISTED_QUEUED.load(Ordering::Relaxed).into(),
+        ]
+    }
+
+    /// True once `counts` stood still for too long.
+    fn stopped(&mut self, now: Instant, counts: [u64; 4]) -> bool {
+        let since = now.saturating_duration_since(self.looked).min(Duration::from_secs(1));
+        self.looked = now;
+        if self.seen != counts {
+            (self.seen, self.still) = (counts, Duration::ZERO);
+        } else {
+            self.still += since;
+        }
+        self.still >= HELD_WITHOUT_PROGRESS
+    }
+
+    /// [`Progress::stopped`] for a hold at `place`, which is said.
+    fn gave_up(&mut self, place: &str) -> bool {
+        if !self.stopped(Instant::now(), Progress::counts()) {
+            return false;
+        }
+        tracing::warn!(
+            place,
+            without_progress_s = self.still.as_secs(),
+            waiting = WAITING.load(Ordering::Relaxed),
+            held_for = waited_for(),
+            workers_busy = BUSY.load(Ordering::Relaxed),
+            "pipelines: the hold is given up, nothing was made for too long; what is left is made beside the game, which may stop for it"
+        );
+        true
+    }
+}
+
 /// Whether the title stands in [`wait_until_all_made`] (its watchdog is
 /// fed meanwhile, [`feeder`]).
 static AT_PHASES: AtomicBool = AtomicBool::new(false);
@@ -2616,26 +2687,35 @@ pub fn wait_until_all_made() {
     AT_PHASES_SINCE.store(held_ms(), Ordering::Relaxed);
     AT_PHASES.store(true, Ordering::Relaxed);
     look_again();
-    while counted.load(Ordering::Relaxed) > 0 {
+    let mut progress = Progress::new(began);
+    let mut given_up = false;
+    // (Whatever is waited for is among all that wait, so with none of those there is none.)
+    while !given_up && counted.load(Ordering::Relaxed).min(WAITING.load(Ordering::Relaxed)) > 0 {
         std::thread::sleep(Duration::from_millis(50));
+        given_up = progress.gave_up("the title's render phases");
     }
     let first_ms = began.elapsed().as_millis() as u64;
     let menu_ms = MENU_HELD_MS.load(Ordering::Relaxed);
-    while drawn && base_counts(menu_ms + began.elapsed().as_millis() as u64) {
+    while !given_up
+        && drawn
+        && WAITING.load(Ordering::Relaxed) != 0
+        && base_counts(menu_ms + began.elapsed().as_millis() as u64)
+    {
         std::thread::sleep(Duration::from_millis(50));
+        given_up = progress.gave_up("the title's render phases");
     }
     let [base_left, seldom_left] = [&BASE_WAITING, &SELDOM_WAITING].map(|n| n.load(Ordering::Relaxed));
     if drawn && base_left != 0 && !PHASES_DONE.load(Ordering::Relaxed) {
         tracing::warn!(
             left = base_left,
-            after_s = BASE_UNTIL.as_secs(),
+            after_s = began.elapsed().as_secs(),
             "pipelines: the hold was given up with some of its set not made; they are made next, play may stop for them"
         );
     }
     if drawn && !PHASES_DONE.load(Ordering::Relaxed) {
         let made = FINISHED.load(Ordering::Relaxed);
         let from = Instant::now();
-        let more = held_longer(menu_ms, began.elapsed());
+        let more = if given_up { Duration::ZERO } else { held_longer(menu_ms, began.elapsed()) };
         while from.elapsed() < more && ahead_of_the_rest() > 0 {
             MORE_MS[0].store((more - from.elapsed()).as_millis() as u64, Ordering::Relaxed);
             MORE_MS[1].store(more.as_millis() as u64, Ordering::Relaxed);
@@ -2778,6 +2858,41 @@ fn held_counts(of_base: u8) -> (&'static AtomicU64, &'static AtomicU64) {
     }
 }
 
+/// How a pipeline that waits was counted, and is counted off: [`held_counts`]' number and the
+/// milliseconds expected.
+type Counted = (u8, u64);
+
+thread_local! {
+    /// What the pipeline this thread made last was counted as when it stood as not queued again
+    /// ([`leaves`]), until [`finished`].
+    static LEFT: std::cell::Cell<Option<(usize, Counted)>> = const { std::cell::Cell::new(None) };
+}
+
+/// Takes off `p` what it is counted as, if it is.
+fn take_counted(p: &Pending) -> Option<Counted> {
+    let first = p.first.swap(false, Ordering::Relaxed);
+    let of_base = if first { 0 } else { p.of_base.swap(0, Ordering::Relaxed) };
+    (first || of_base != 0).then(|| (of_base, p.first_ms.load(Ordering::Relaxed).into()))
+}
+
+/// `p`, made on this thread, stands as not queued from here on (under the queue's lock, before
+/// it does). It can be queued again before this thread counts it off: that is a count of its own,
+/// and this one's is kept for [`finished`]. With one mark for both, both were counted, one was
+/// taken off, and the hold that waits for the count had no end.
+fn leaves(p: &Pending) {
+    LEFT.set(take_counted(p).map(|counted| (std::ptr::from_ref(p) as usize, counted)));
+}
+
+/// What `p`, made on this thread, is to be counted off as.
+fn counted_as(p: &Pending) -> Option<Counted> {
+    match LEFT.take() {
+        Some((of, counted)) if of == std::ptr::from_ref(p) as usize => Some(counted),
+        // (Let go with no count of its own: what it has now is the next one's.)
+        _ if p.queue_state.load(Ordering::Relaxed) != MAKING => None,
+        _ => take_counted(p),
+    }
+}
+
 /// `p` left the queue made.
 fn finished(p: &Pending) {
     note_made(p);
@@ -2785,12 +2900,9 @@ fn finished(p: &Pending) {
     if !PHASES_DONE.load(Ordering::Relaxed) {
         p.behind.store(true, Ordering::Relaxed);
     }
-    let first = p.first.swap(false, Ordering::Relaxed);
-    let of_base = if first { 0 } else { p.of_base.swap(0, Ordering::Relaxed) };
-    if first || of_base != 0 {
+    if let Some((of_base, ms)) = counted_as(p) {
         let held = HOLD.load(Ordering::Relaxed) || AT_PHASES.load(Ordering::Relaxed);
-        FIRST_FINISHED.fetch_add(u64::from(first || held), Ordering::Relaxed);
-        let ms = p.first_ms.load(Ordering::Relaxed).into();
+        FIRST_FINISHED.fetch_add(u64::from(of_base == 0 || held), Ordering::Relaxed);
         let (left, waiting) = held_counts(of_base);
         left.fetch_sub(ms, Ordering::Relaxed);
         HELD_MS[2].fetch_add(ms, Ordering::Relaxed);
@@ -2842,6 +2954,7 @@ fn progress() {
         let mut idle_since: Option<Instant> = None;
         // The title's creations so far, and since when there were no more ([`hold_over`]).
         let mut creations = (0, Instant::now());
+        let mut progress = Progress::new(Instant::now());
         loop {
             std::thread::sleep(Duration::from_millis(250));
             let playing = in_play() && !AT_PHASES.load(Ordering::Relaxed);
@@ -2851,6 +2964,9 @@ fn progress() {
                 if IN_MENU.swap(menu, Ordering::Relaxed) != menu {
                     look_again();
                 }
+            }
+            if super::madelist::voided() {
+                make_passed_over();
             }
             // Before the hold can end: with an `all` hold what the driver lost is waited for too.
             let settled = WAITING.load(Ordering::Relaxed) == 0 && LISTED_QUEUED.load(Ordering::Relaxed);
@@ -2887,18 +3003,21 @@ fn progress() {
             }
             // (before the count: all the list had is in it then)
             let listed_queued = LISTED_QUEUED.load(Ordering::Relaxed);
-            let waiting = counted();
+            // (Whatever is waited for is among all that wait.)
+            let waiting = counted().min(WAITING.load(Ordering::Relaxed));
             let made = done.load(Ordering::Relaxed).saturating_sub(batch_from);
             let of = made + waiting;
             let hold = HOLD.load(Ordering::Relaxed);
-            if waiting == 0 {
+            let given_up = hold && progress.gave_up("the title's menu");
+            if waiting == 0 || given_up {
                 if !listed_queued {
                     empty_since = None;
                 }
                 let since = *empty_since.get_or_insert_with(Instant::now);
                 if hold
-                    && listed_queued
-                    && hold_over(LISTED.load(Ordering::Relaxed), since.elapsed(), creations.1.elapsed())
+                    && (given_up
+                        || listed_queued
+                            && hold_over(LISTED.load(Ordering::Relaxed), since.elapsed(), creations.1.elapsed()))
                 {
                     MENU_HELD_MS.store(held_ms(), Ordering::Relaxed);
                     HOLD.store(false, Ordering::Relaxed);
@@ -3992,6 +4111,14 @@ fn parse_skinned(v: Option<&std::ffi::OsStr>) -> Skinned {
         Some(v) if v.eq_ignore_ascii_case("ps") => Skinned::OwnPixel,
         _ => Skinned::Kept,
     }
+}
+
+/// The switches read here that change what a host pipeline is made of (`super::madelist`); `None`
+/// with a test switch that wants each program translated or takes one from a file.
+pub(super) fn name_settings() -> Option<String> {
+    let mode = skinned_mode();
+    let test = mode == Skinned::OwnPixel || std::env::var_os("LARP_SHADER_SAVE").is_some();
+    (!test).then(|| format!("skinned {mode:?}"))
 }
 
 fn skinned_mode() -> Skinned {
