@@ -25,9 +25,12 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("texture_detail", "full"),
     // The limit of the textures' memory: off (the game's default), auto or MB.
     ("texture_memory", "off"),
-    // Hidden: `was` where 1.0.12 had saved `auto`, its default, until the game's log has said that
-    // it is off now. A file without this key is of an earlier launcher.
+    // Hidden: `was` where `auto` had been saved as 1.0.12's default, until the game's log has said
+    // that it is off now.
     ("texture_auto", ""),
+    // Hidden: `done` once an `auto` of then in the game's own file was looked for too (see
+    // `play::texture_step`). A file without this key is of an earlier launcher.
+    ("texture_step", ""),
     ("stream_budget", "auto"),
     // Hidden: a saved streaming budget in MB that was too low for the card and is automatic now,
     // until the game's log has said so (see `play::budget_floor`).
@@ -117,7 +120,7 @@ pub const DENSITY_STEPS: &[&str] = &["0%", "10%", "25%", "40%", "50%", "65%", "7
 /// The keys a Reset (`play::reset`) leaves; it puts the others back to their defaults: every choice of the pages (the game folder is
 /// kept by the caller) but the language, as its question says; the hidden keys are not touched. Nor is the player's answer about
 /// automated logs, nor a Discord profile turned off: a Reset must not turn them back on.
-pub const RESET_KEEPS: &[&str] = &["music", "music_volume", "music_cap", "game_dir", "language", "nv_heap", "nv_heap_crash", "update_check", "auto_install", "update_skip", "update_done", "saves_import", "crash_seen", "full_told", "share_logs", "install_id", "logs_sent", "logs_notice", "discord", "game_seen"];
+pub const RESET_KEEPS: &[&str] = &["music", "music_volume", "music_cap", "game_dir", "language", "nv_heap", "nv_heap_crash", "update_check", "auto_install", "update_skip", "update_done", "saves_import", "crash_seen", "full_told", "texture_step", "share_logs", "install_id", "logs_sent", "logs_notice", "discord", "game_seen"];
 
 /// Keys of earlier launchers that nothing reads any more: a file that has them loads as without
 /// them, and the next save leaves them out (they are not kept as another launcher's options).
@@ -182,7 +185,7 @@ impl Settings {
     /// The defaults with every line of `text` that names a known key (`key = value`).
     pub fn parse(text: &str) -> Settings {
         let mut s = Settings::default();
-        let (mut seen, mut limit) = (false, false);
+        let (mut seen, mut stepped) = (false, false);
         let (mut keyboard, mut threads, mut async_compute) = (false, false, false);
         let (mut old, mut hide, mut close) = (None, false, None);
         for line in text.lines() {
@@ -194,7 +197,7 @@ impl Settings {
             }
             keyboard |= key == "keyboard";
             seen |= key == "game_seen";
-            limit |= key == "texture_auto";
+            stepped |= key == "texture_step";
             threads |= key == "recording_threads";
             async_compute |= key == "async_compute";
             hide |= key == "hide_on_play";
@@ -219,8 +222,9 @@ impl Settings {
             s.set("recording_threads", old_threads(old, async_compute));
         }
         // 1.0.12 wrote its default of the textures' limit into every file, chosen or not. It made
-        // textures very coarse on full cards: off now, once; chosen from here on it stays.
-        if !limit && s.get("texture_memory") == "auto" {
+        // textures very coarse on full cards: off now, once; chosen from here on it stays. 1.0.13
+        // did so too, but took an `auto` of the game's file for a choice: its files are looked at again.
+        if !stepped && s.get("texture_memory") == "auto" {
             s.set("texture_memory", "off");
             s.set("texture_auto", "was");
         }
@@ -250,6 +254,10 @@ impl Settings {
     /// Takes in what another window of the launcher wrote: `disk` is the file now, `base` as this
     /// one last knew it. A choice changed here since stays; the others are the file's.
     pub fn take_in(&mut self, base: &mut Settings, disk: Settings) {
+        // The step made there first: what is left of it is as that window has it.
+        if disk.get("texture_step") == "done" && base.get("texture_step") != "done" {
+            self.set("texture_auto", disk.get("texture_auto"));
+        }
         for (i, (_, theirs)) in disk.values.iter().enumerate() {
             if self.values[i].1 == base.values[i].1 {
                 self.values[i].1.clone_from(theirs);
@@ -355,7 +363,11 @@ mod tests {
             ("texture_memory = auto\n", "off", "was"),
             ("texture_memory = off\n", "off", ""),
             ("texture_memory = 800 MB\n", "800 MB", ""),
-            ("texture_memory = auto\ntexture_auto = \n", "auto", ""),
+            // 1.0.13's, which may have taken it over from the game's file.
+            ("texture_memory = auto\ntexture_auto = \n", "off", "was"),
+            ("texture_memory = 800 MB\ntexture_auto = \n", "800 MB", ""),
+            ("texture_memory = auto\ntexture_auto = \ntexture_step = \n", "auto", ""),
+            ("texture_memory = auto\ntexture_auto = \ntexture_step = done\n", "auto", ""),
         ] {
             let s = Settings::parse(text);
             assert_eq!((s.get("texture_memory"), s.get("texture_auto")), (is, was), "{text}");

@@ -128,6 +128,38 @@ pub fn helixsr_dll(layer: Option<&Layer>) -> Option<std::path::PathBuf> {
     layer.map(|l| l.bin.join("helixsr").join("helixsr.dll")).filter(|p| dll_ok(p))
 }
 
+/// The frame generation by HelixSR's own DLL, an experiment: the player's choice only.
+pub const HELIX_FG: &str = "helixsr 2x";
+
+/// HelixSR's frame generation is where the game looks for it.
+pub fn has_helix_fg(layer: Option<&Layer>) -> bool {
+    // (Only that it is a library: this is asked on every frame. Installing reads its SHA-256.)
+    layer.map(|l| l.bin.join("helixsr").join("fg")).is_some_and(|fg| dll_ok(&fg.join("nvngx_dlssg.dll")) && fg.join("helixsr.ini").is_file())
+}
+
+/// HelixSR is there but not its frame generation: installed before the launcher took that along.
+pub fn helix_fg_missing(layer: Option<&Layer>) -> bool {
+    helixsr_dll(layer).is_some() && !has_helix_fg(layer)
+}
+
+/// The game's mark of a run that ended while HelixSR's frame generation started.
+fn helix_fg_mark(s: &Settings, layer: Option<&Layer>) -> Option<std::path::PathBuf> {
+    Some(layer?.home.join("data").join(crate::paths::title_id(s.get("game_dir"))?).join("helixsr-fg.trying"))
+}
+
+/// HelixSR's frame generation is chosen, and the game refuses it for that mark.
+pub fn helix_fg_refused(s: &Settings, layer: Option<&Layer>) -> bool {
+    s.get("frame_generation") == HELIX_FG && helix_fg_mark(s, layer).is_some_and(|mark| mark.is_file())
+}
+
+/// The player chose HelixSR's frame generation here: the game's mark of a run that ended while it started, for which
+/// it refuses it, goes.
+pub fn helix_fg_anew(s: &Settings, layer: Option<&Layer>) {
+    if let Some(mark) = helix_fg_mark(s, layer) {
+        let _ = std::fs::remove_file(mark);
+    }
+}
+
 /// HelixSR's Preset K (`bin\helixsr\k`, built by its setup with `--preset-k`): NVIDIA's DLSS 4
 /// transformer network, its own DLL beside its shaders and weights; chosen by `dlss_model = k` in
 /// place of the Model E network of `helixsr_dll`.
@@ -376,6 +408,7 @@ pub fn fg_label(choice: &str) -> String {
         Some(("fsr", n)) => format!("FSR {}", n.replace('x', "\u{d7}")),
         Some(("mvfg", n)) => format!("MVFG {}", n.replace('x', "\u{d7}")),
         Some(("xess", n)) => format!("Intel XeSS {}", n.replace('x', "\u{d7}")),
+        Some(("helixsr", n)) => format!("HelixSR {}", n.replace('x', "\u{d7}")),
         _ if choice == "off" => "off".to_owned(),
         _ => choice.to_owned(),
     }
@@ -388,8 +421,8 @@ pub fn fg_label(choice: &str) -> String {
 /// (so it survives a card/runtime change and is honoured again where it can
 /// run). `intel` is `None` where the card is not known yet: a XeSS 3x/4x ask
 /// is then left as requested.
-pub fn fg_actual(choice: &str, nvidia: bool, intel: Option<bool>, xess_runtime: bool, upscaler: bool) -> (String, Option<&'static str>) {
-    let known = matches!(choice, "off" | "fsr 2x" | "fsr 3x" | "fsr 4x" | "mvfg 2x" | "mvfg 3x" | "mvfg 4x" | "dlss 2x" | "dlss 3x" | "dlss 4x" | "xess 2x" | "xess 3x" | "xess 4x");
+pub fn fg_actual(choice: &str, nvidia: bool, intel: Option<bool>, xess_runtime: bool, upscaler: bool, helix: bool) -> (String, Option<&'static str>) {
+    let known = matches!(choice, "off" | "fsr 2x" | "fsr 3x" | "fsr 4x" | "mvfg 2x" | "mvfg 3x" | "mvfg 4x" | "dlss 2x" | "dlss 3x" | "dlss 4x" | "xess 2x" | "xess 3x" | "xess 4x" | HELIX_FG);
     if !known {
         return ("off".into(), Some("not a frame-generation choice this launcher knows"));
     }
@@ -406,19 +439,20 @@ pub fn fg_actual(choice: &str, nvidia: bool, intel: Option<bool>, xess_runtime: 
         "fsr 3x" | "fsr 4x" => ("fsr 2x".into(), Some("FSR frame generation makes one generated picture per frame, 2x at most")),
         "xess 2x" | "xess 3x" | "xess 4x" if !xess_runtime => ("off".into(), Some("the Intel XeSS frame-generation runtime is not installed")),
         "xess 3x" | "xess 4x" if intel == Some(false) => ("xess 2x".into(), Some("XeSS frame generation past 2x is Intel cards only")),
+        HELIX_FG if !helix => ("off".into(), Some("HelixSR's frame generation is not installed")),
         _ => (choice.to_owned(), None),
     }
 }
 
-fn frame_generation(file: &mut Values, choice: &str) {
-    frame_generation_on(file, choice, crate::system::has_rtx());
+fn frame_generation(file: &mut Values, choice: &str, layer: Option<&Layer>) {
+    frame_generation_on(file, choice, crate::system::has_rtx(), has_helix_fg(layer));
 }
 
 /// The frame generation `choice` as the game's file takes it. DLSS's frame generation needs an
 /// NVIDIA card: without one (`nvidia` false) "DLSS 2×" runs as FSR 2× and 3× or 4× on motion vectors, and with frame generation
 /// off the generator is set to FSR, so the F10 menu's own switch does not start on a DLSS that
-/// cannot run here (it then stays off, saying only "not available").
-fn frame_generation_on(file: &mut Values, choice: &str, nvidia: bool) {
+/// cannot run here (it then stays off, saying only "not available"). HelixSR's is off without its DLL (`helix` false).
+fn frame_generation_on(file: &mut Values, choice: &str, nvidia: bool, helix: bool) {
     let (generator, factor) = match choice {
         "dlss 2x" if nvidia => ("dlss", "2x"),
         "dlss 3x" if nvidia => ("dlss", "3x"),
@@ -433,6 +467,7 @@ fn frame_generation_on(file: &mut Values, choice: &str, nvidia: bool) {
         "mvfg 2x" => ("mvfg", "2x"),
         "mvfg 3x" => ("mvfg", "3x"),
         "mvfg 4x" => ("mvfg", "4x"),
+        HELIX_FG if helix => ("helixsr", "2x"),
         _ => {
             if !nvidia {
                 file.push(("frame_generator", "fsr".into()));
@@ -449,17 +484,17 @@ fn frame_generation_on(file: &mut Values, choice: &str, nvidia: bool) {
 /// picked, so the original choice is passed to the game for disclosure
 /// (`LARP_FG_LAUNCHER_CHOICE` in [`environment`]): a DLSS choice on a
 /// card with no NVIDIA frame generation (remapped by
-/// [`frame_generation_on`]), a XeSS choice whose runtime or upscaler
+/// [`frame_generation_on`]), HelixSR's without its DLL (`helix` false), a XeSS choice whose runtime or upscaler
 /// inputs are not there, or any choice with no layer upscaler to give
 /// it inputs. Disclosure only; the remap itself is unchanged.
-fn fg_remapped(choice: &str, nvidia: bool, xess_runs: bool, upscales: bool) -> bool {
+fn fg_remapped(choice: &str, nvidia: bool, xess_runs: bool, upscales: bool, helix: bool) -> bool {
     if choice == "off" {
         return false;
     }
     if !upscales {
         return true;
     }
-    (choice.starts_with("dlss ") && !nvidia) || (xess_factor(choice).is_some() && !xess_runs)
+    (choice.starts_with("dlss ") && !nvidia) || (xess_factor(choice).is_some() && !xess_runs) || (choice == HELIX_FG && !helix)
 }
 
 /// The upscaler the choice asks for that is not here: the game runs without it, on another one
@@ -554,19 +589,19 @@ pub fn menu_choices(s: &Settings, layer: Option<&Layer>) -> (Values, Values) {
         file.push(("upscaler", "dlss".into()));
         file.push(("upscaler_mode", mode.into()));
         file.push(("upscaler_sharpening", s.get("sharpening").into()));
-        frame_generation(&mut file, s.get("frame_generation"));
+        frame_generation(&mut file, s.get("frame_generation"), layer);
     } else if let Some(mode) = mode_of(&up, "xess ") {
         file.push(("upscaler", "xess".into()));
         file.push(("upscaler_mode", mode.into()));
         file.push(("upscaler_sharpening", s.get("sharpening").into()));
-        frame_generation(&mut file, s.get("frame_generation"));
+        frame_generation(&mut file, s.get("frame_generation"), layer);
     } else if let Some(mode) = mode_of(&up, "fsr ")
         && has_fsr(layer)
     {
         file.push(("upscaler", "fsr".into()));
         file.push(("upscaler_mode", mode.into()));
         file.push(("upscaler_sharpening", s.get("sharpening").into()));
-        frame_generation(&mut file, s.get("frame_generation"));
+        frame_generation(&mut file, s.get("frame_generation"), layer);
     } else {
         file.push(("upscaler", "off".into()));
         file.push(("frame_generation", "off".into()));
@@ -892,6 +927,7 @@ fn mouse_to_write(s: &Settings, layer: &Layer, id: &str) -> Values {
 
 /// Writes PLAY's choices into the files of the title `id`, and notes them in `s`.
 fn write_choices(s: &mut Settings, layer: &Layer, id: &str) -> std::io::Result<()> {
+    texture_step(s, layer, id);
     let (mut file, mut menu) = to_write(s, layer, id);
     let mouse = mouse_to_write(s, layer, id);
     let data = layer.home.join("data").join(id);
@@ -906,7 +942,7 @@ fn write_choices(s: &mut Settings, layer: &Layer, id: &str) -> std::io::Result<(
     if !hidden("texture_memory") && !s.get("texture_auto").is_empty() && s.get("texture_memory") != "auto" && auto_in_game(layer, id) {
         let mine = if s.get("texture_memory") == "off" { "default" } else { s.get("texture_memory") };
         file.retain(|(k, _)| *k != "texture_memory");
-        file.push(("texture_memory", "default".into()));
+        file.push(("texture_memory", mine.into()));
     }
     set_ini_values(&data.join("settings.ini"), &file)?;
     set_ini_values(&data.join("menu_style.ini"), &menu)?;
@@ -935,8 +971,14 @@ fn last_wanted(s: &Settings, id: &str) -> Held {
 }
 
 /// Everything the game's files hold is taken into `s`, changed since the last look or not: after
-/// an import, which is the player's choice whatever the launcher had.
-pub fn take_from_game(s: &mut Settings, layer: Option<&Layer>) {
+/// an import, which is the player's choice whatever the launcher had. But for the textures' limit: a
+/// settings file the player `chose` never brings one (`larp_hle`'s `settings::share`), so an `auto`
+/// that is there now was there before, and what [`texture_step`] found of it stands; one that came
+/// along with another folder's data may be the old default, and is looked at as such once more.
+pub fn take_from_game(s: &mut Settings, layer: Option<&Layer>, chose: bool) {
+    if !chose {
+        s.set("texture_step", "");
+    }
     if let Some(id) = crate::paths::title_id(s.get("game_dir")) {
         // (The built-in defaults restored before the import are not news.)
         let restored = layer.and_then(|l| held(l, &id).remove("m.restored"));
@@ -1051,6 +1093,7 @@ fn setting_defaults(layer: &Layer) -> String {
 pub fn sync_from_game(s: &mut Settings, layer: Option<&Layer>) -> Vec<&'static str> {
     let Some(layer) = layer else { return Vec::new() };
     let Some(id) = crate::paths::title_id(s.get("game_dir")) else { return Vec::new() };
+    texture_step(s, layer, &id);
     let data = layer.home.join("data").join(&id);
     let mut file = ini_values(&data.join("settings.ini"));
     let mut menu = ini_values(&data.join("menu_style.ini"));
@@ -1103,15 +1146,19 @@ pub fn sync_from_game(s: &mut Settings, layer: Option<&Layer>) -> Vec<&'static s
         (Some("off"), _) => put(s, "upscaler", "game taa".to_owned()),
         _ => {}
     }
-    if let Some(v) = get(&file, "upscaler_sharpening").filter(|v| matches!(*v, "default" | "off" | "0.2" | "0.4" | "0.6" | "0.8" | "1")) {
+    if let Some(v) = get(&file, "upscaler_sharpening").filter(|v| matches!(*v, "default" | "off" | "0.2" | "0.4" | "0.6" | "0.8" | "1" | "1.25" | "1.5" | "1.75" | "2")) {
         put(s, "sharpening", v.to_owned());
     }
     match (get(&file, "frame_generation"), get(&file, "frame_generator")) {
+        // (HelixSR's without its DLL is written as off too, and is there again with it.)
+        (Some("off"), _) if s.get("frame_generation") == HELIX_FG && !has_helix_fg(Some(layer)) => {}
         (Some("off"), _) if !s.get("frame_generation").starts_with("xess") => put(s, "frame_generation", "off".to_owned()),
         // (FSR's 3x and 4x too, which it makes 2x of: the list then says so.)
         (Some(n @ ("2x" | "3x" | "4x")), Some(g @ ("fsr" | "dlss" | "mvfg"))) => {
             put(s, "frame_generation", format!("{g} {n}"));
         }
+        // (It makes 2x, whatever F10's other row asks for.)
+        (Some("2x" | "3x" | "4x"), Some("helixsr")) => put(s, "frame_generation", HELIX_FG.to_owned()),
         _ => {}
     }
     if let Some(v) = get(&file, "exposure") {
@@ -1146,7 +1193,7 @@ pub fn sync_from_game(s: &mut Settings, layer: Option<&Layer>) -> Vec<&'static s
     }
     match get(&file, "texture_memory").filter(|_| !hidden("texture_memory")) {
         Some("default" | "off") => put(s, "texture_memory", "off".to_owned()),
-        // (Not one from before it was off by default: see `write_choices`.)
+        // (Not one from before it was off by default: see `texture_step`.)
         Some("auto") if s.get("texture_auto").is_empty() => put(s, "texture_memory", "auto".to_owned()),
         Some(v) if TEXTURE_MEMORY.contains(&v) => put(s, "texture_memory", v.to_owned()),
         _ => {}
@@ -1333,7 +1380,7 @@ pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
     // A choice that will not run as picked: the game's log and menu then name it too.
     let fg_choice = s.get("frame_generation");
     let fg_upscales = upscales(s, layer);
-    if fg_remapped(fg_choice, crate::system::has_rtx(), has_xess(Some(layer)) && fg_upscales, fg_upscales) {
+    if fg_remapped(fg_choice, crate::system::has_rtx(), has_xess(Some(layer)) && fg_upscales, fg_upscales, has_helix_fg(Some(layer))) {
         set(&mut e, "LARP_FG_LAUNCHER_CHOICE", fg_choice.into());
     }
     if has_xess(Some(layer)) || has_xess_sr(Some(layer)) {
@@ -1459,9 +1506,9 @@ pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
 }
 
 /// Whether smoother frame generation has something to do with the frame generation that `choice`
-/// runs as here ([`fg_actual`]): the layer's own (DLSS, FSR, MVFG), not Intel's.
+/// runs as here ([`fg_actual`]): all that show their pictures through the layer (DLSS, FSR, MVFG, HelixSR), not Intel's.
 pub fn fg_queue_applies(actual: &str) -> bool {
-    ["dlss ", "fsr ", "mvfg "].iter().any(|g| actual.starts_with(g))
+    ["dlss ", "fsr ", "mvfg ", "helixsr "].iter().any(|g| actual.starts_with(g))
 }
 
 /// Another program's `dxgi.dll` or `d3d12.dll` beside `larp.exe` (OptiScaler, say): with one the
@@ -1623,10 +1670,17 @@ pub fn start(s: &mut Settings, layer: &Layer) -> anyhow::Result<std::process::Ch
         cmd.env(k, v);
     }
     cmd.env(larp_core::runlog::RUN, larp_core::runlog::new_name());
+    if crate::system::told_of_left() {
+        // The game's own notice in its menu would say it again.
+        cmd.env("LARP_MEMORY_TOLD", "1");
+    }
     let game = cmd.spawn()?;
     crate::paths::game_started(game.id());
     Ok(game)
 }
+
+#[cfg(test)]
+pub(crate) use tests::write_dll as write_test_dll;
 
 #[cfg(test)]
 mod tests {
@@ -1634,7 +1688,7 @@ mod tests {
     use std::path::PathBuf;
 
     /// A whole PE32+ x86-64 DLL, as `dll_ok` takes one: headers and one section in the file.
-    fn write_dll(path: &Path) {
+    pub(crate) fn write_dll(path: &Path) {
         let mut bytes = vec![0u8; 4096];
         bytes[..2].copy_from_slice(b"MZ");
         bytes[0x3c..0x40].copy_from_slice(&128u32.to_le_bytes());
@@ -1876,7 +1930,7 @@ mod tests {
     fn dlss_frame_generation_needs_an_nvidia_card() {
         let written = |choice: &str, nvidia: bool| {
             let mut file = Values::new();
-            frame_generation_on(&mut file, choice, nvidia);
+            frame_generation_on(&mut file, choice, nvidia, true);
             file
         };
         let pair = |g: &str, n: &str| vec![("frame_generator", g.to_owned()), ("frame_generation", n.to_owned())];
@@ -1944,11 +1998,12 @@ mod tests {
         use larp_game::settings::SETTINGS;
         let d = scratch("game-takes");
         let layer = layer_in(&d, true, false);
-        for dll in ["helixsr/helixsr.dll", "xess/libxess.dll", "xess/libxess_fg.dll", "xess/libxell.dll"] {
+        for dll in ["helixsr/helixsr.dll", "xess/libxess.dll", "xess/libxess_fg.dll", "xess/libxell.dll", "helixsr/fg/nvngx_dlssg.dll"] {
             let dll = layer.bin.join(dll);
             std::fs::create_dir_all(dll.parent().unwrap()).unwrap();
             write_dll(&dll);
         }
+        std::fs::write(layer.bin.join("helixsr/fg/helixsr.ini"), "").unwrap();
         let mut choices: Vec<(&str, String)> = crate::system::RES_SIZES.iter().map(|v| ("resolution", (*v).to_owned())).collect();
         for up in ["fsr", "dlss", "xess"] {
             choices.extend(crate::profiles::MODES.map(|m| ("upscaler", format!("{up} {m}"))));
@@ -1958,8 +2013,8 @@ mod tests {
             ("upscaler", &["game taa"]),
             ("language", &["auto", "en", "pt-BR", "es", "de", "fr", "pl", "tr", "zh-CN", "zh-TW"]),
             ("frame_rate", &["30", "40", "60"]),
-            ("sharpening", &["default", "off", "0.2", "0.4", "0.6", "0.8", "1"]),
-            ("frame_generation", &["off", "fsr 2x", "mvfg 2x", "mvfg 3x", "mvfg 4x", "dlss 2x", "dlss 3x", "dlss 4x", "xess 2x", "xess 3x", "xess 4x"]),
+            ("sharpening", &["default", "off", "0.2", "0.4", "0.6", "0.8", "1", "1.25", "1.5", "1.75", "2"]),
+            ("frame_generation", &["off", "fsr 2x", "mvfg 2x", "mvfg 3x", "mvfg 4x", "dlss 2x", "dlss 3x", "dlss 4x", "xess 2x", "xess 3x", "xess 4x", "helixsr 2x"]),
             ("exposure", &["-2", "-1.5", "-1", "-0.75", "-0.5", "-0.25", "0", "0.25", "0.5", "0.75", "1", "1.5", "2"]),
             ("world_lod", &["keep", "default", "0.5"]),
             ("texture_detail", &["full", "1 level down", "2 levels down"]),
@@ -2081,6 +2136,47 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// Written, read back from F10, and kept over a new start of the launcher, also while its DLL is away.
+    #[test]
+    fn helixsrs_frame_generation_is_kept() {
+        let (d, layer, mut s) = played("helixfg", true, &[("frame_generation", HELIX_FG)]);
+        let ini = d.join("data").join("7952987A").join("settings.ini");
+        let written = || ini_values(&ini);
+        assert_eq!(written().get("frame_generation").map(String::as_str), Some("off"), "no DLL");
+        assert_eq!(reopened(&s, &layer).get("frame_generation"), HELIX_FG);
+        s.set("game_seen", "");
+        sync_from_game(&mut s, Some(&layer));
+        assert_eq!(s.get("frame_generation"), HELIX_FG, "with nothing noted either");
+        let fg = layer.bin.join("helixsr").join("fg");
+        std::fs::create_dir_all(&fg).unwrap();
+        write_dll(&fg.join("nvngx_dlssg.dll"));
+        assert!(!has_helix_fg(Some(&layer)), "its settings too");
+        std::fs::write(fg.join("helixsr.ini"), "").unwrap();
+        assert!(has_helix_fg(Some(&layer)) && !helix_fg_missing(Some(&layer)));
+        write_as_play(&mut s, &layer);
+        let now = written();
+        assert_eq!((now["frame_generator"].as_str(), now["frame_generation"].as_str()), ("helixsr", "2x"));
+        assert_eq!(reopened(&s, &layer).get("frame_generation"), HELIX_FG);
+        // Off in F10, and on again there.
+        for (written, want) in [("off", "off"), ("2x", HELIX_FG)] {
+            set_ini_values(&ini, &vec![("frame_generator", "helixsr".into()), ("frame_generation", written.into())]).unwrap();
+            sync_from_game(&mut s, Some(&layer));
+            assert_eq!(s.get("frame_generation"), want);
+        }
+        // Chosen here: the game's mark of a run that ended goes.
+        let mark = ini.with_file_name("helixsr-fg.trying");
+        assert!(!helix_fg_refused(&s, Some(&layer)));
+        std::fs::write(&mark, "").unwrap();
+        assert!(helix_fg_refused(&s, Some(&layer)));
+        helix_fg_anew(&s, Some(&layer));
+        assert!(!mark.exists() && !helix_fg_refused(&s, Some(&layer)));
+        // A generator of a later version is left alone.
+        set_ini_values(&ini, &vec![("frame_generator", "other".into())]).unwrap();
+        sync_from_game(&mut s, Some(&layer));
+        assert_eq!(s.get("frame_generation"), HELIX_FG);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     #[test]
     fn intel_frame_generation_is_asked_for_by_variable_once_got() {
         let d = scratch("xess");
@@ -2090,7 +2186,7 @@ mod tests {
         let e = environment(&s, &layer_in(&d, true, false), true, "20260101-000000");
         assert!(!e.iter().any(|(n, _)| n == "LARP_XESS_FG"));
         let mut file = Values::new();
-        frame_generation(&mut file, s.get("frame_generation"));
+        frame_generation(&mut file, s.get("frame_generation"), None);
         assert!(file.contains(&("frame_generation", "off".to_owned())));
         // Got: its multiplier and its folder.
         let xess = d.join("bin").join("xess");
@@ -2705,7 +2801,7 @@ mod tests {
         assert_eq!(s.get("upscaler"), "fsr balanced");
         // An import takes everything.
         s.set("upscaler", "fsr native");
-        take_from_game(&mut s, Some(&layer));
+        take_from_game(&mut s, Some(&layer), true);
         assert_eq!(s.get("upscaler"), "fsr balanced");
         // A Reset is newer than the files too.
         let dir = s.get("game_dir").to_owned();
@@ -2882,9 +2978,9 @@ mod tests {
         for (choice, nvidia, applies) in [
             ("off", true, false), ("fsr 2x", false, true), ("mvfg 4x", false, true), ("dlss 2x", true, true), ("dlss 3x", false, true), ("xess 2x", false, false),
         ] {
-            assert_eq!(fg_queue_applies(&fg_actual(choice, nvidia, None, true, true).0), applies, "{choice}");
+            assert_eq!(fg_queue_applies(&fg_actual(choice, nvidia, None, true, true, true).0), applies, "{choice}");
         }
-        assert!(!fg_queue_applies(&fg_actual("fsr 2x", false, None, true, false).0), "no upscaler");
+        assert!(!fg_queue_applies(&fg_actual("fsr 2x", false, None, true, false, true).0), "no upscaler");
         // Another program's dxgi.dll beside larp.exe.
         let bin = layer.exe.parent().unwrap();
         assert_eq!(other_dxgi(Some(&layer)), None);
@@ -2942,12 +3038,161 @@ mod tests {
             set_ini_values(&file, &vec![("texture_memory", "auto".into())]).unwrap();
             assert_eq!(open().0.get("texture_memory"), "auto");
 
-            // A number that was saved stays.
+            // A number that was saved stays, also where the game's file has the old default.
             saved("800 MB");
-            set_ini_values(&file, &vec![("texture_memory", "800 MB".into())]).unwrap();
+            set_ini_values(&file, &vec![("texture_memory", if in_game == "auto" { "auto" } else { "800 MB" }.into())]).unwrap();
             let (mut s, _) = open();
             write_as_play(&mut s, &layer);
             assert_eq!((s.get("texture_memory").to_owned(), held(), texture_note(&mut s)), ("800 MB".into(), "800 MB".into(), None));
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+
+    /// `auto` in the game's file alone, which the launcher took for a choice, is the old default too:
+    /// off once, for a launcher's file from before 1.0.13 and for one that 1.0.13 left.
+    #[test]
+    fn the_automatic_texture_limit_in_the_games_file_alone_is_off_once() {
+        OFFER_ALL.set(true);
+        for (name, launcher) in [
+            ("older", "texture_memory = off\n"),
+            ("before-the-choice", "console = series-s\n"),
+            // 1.0.13 took it over, or it was chosen there: its file does not say which.
+            ("taken-over", "texture_memory = auto\ntexture_auto = \n"),
+            ("noted", "texture_memory = auto\ntexture_auto = \ngame_seen = 7952987A;f.texture_memory=auto;w:f.texture_memory=auto\n"),
+            ("not-taken-over", "texture_memory = off\ntexture_auto = \ngame_seen = 7952987A;f.texture_memory=auto;w:f.texture_memory=default\n"),
+        ] {
+            let (d, layer, _) = played(&format!("texture-game-{name}"), true, &[]);
+            let ini = d.join("launcher.ini");
+            let file = layer.home.join("data").join("7952987A").join("settings.ini");
+            let held = || ini_values(&file).get("texture_memory").cloned().unwrap();
+            let in_f10 = |v: &str| set_ini_values(&file, &vec![("texture_memory", v.into())]).unwrap();
+            let open = || {
+                let mut s = load_settings(&ini, Some(&layer));
+                let base = s.clone();
+                sync_from_game(&mut s, Some(&layer));
+                (s, base)
+            };
+            std::fs::write(&ini, format!("game_dir = {}\n{launcher}", d.join("game").display())).unwrap();
+            in_f10("auto");
+            let (mut s, mut base) = open();
+            assert_eq!(s.get("texture_memory"), "off", "{name}");
+            write_as_play(&mut s, &layer);
+            assert_eq!(held(), "default", "{name}");
+            assert!(texture_note(&mut s).is_some_and(|n| n.contains("off now")), "{name}");
+            keep(&mut s, &mut base, &ini).unwrap();
+            // Chosen in F10 after it, it stays, through every start.
+            in_f10("auto");
+            for _ in 0..3 {
+                let (mut s, mut base) = open();
+                assert_eq!(s.get("texture_memory"), "auto", "{name}");
+                write_as_play(&mut s, &layer);
+                assert_eq!((held().as_str(), texture_note(&mut s)), ("auto", None), "{name}");
+                keep(&mut s, &mut base, &ini).unwrap();
+            }
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+
+    /// The step is the first look at the game's file, at an opening or at PLAY: not a later one, and
+    /// not over an `auto` chosen here before there was a game folder.
+    #[test]
+    fn an_automatic_texture_limit_chosen_around_the_step_stays() {
+        OFFER_ALL.set(true);
+        let (d, layer, played) = played("texture-chosen", true, &[]);
+        let file = layer.home.join("data").join("7952987A").join("settings.ini");
+        let in_f10 = |v: &str| set_ini_values(&file, &vec![("texture_memory", v.into())]).unwrap();
+        // A new install, started and then changed in F10.
+        let mut s = fresh(Some(&layer));
+        s.set("game_dir", played.get("game_dir"));
+        write_as_play(&mut s, &layer);
+        in_f10("auto");
+        sync_from_game(&mut s, Some(&layer));
+        assert_eq!((s.get("texture_memory"), s.get("texture_auto")), ("auto", ""));
+        // Chosen in the launcher first.
+        let mut s = fresh(Some(&layer));
+        sync_from_game(&mut s, Some(&layer));
+        assert_eq!(s.get("texture_step"), "", "no game folder yet");
+        s.set("texture_memory", "auto");
+        let mut s = Settings::parse(&s.text());
+        s.set("game_dir", played.get("game_dir"));
+        sync_from_game(&mut s, Some(&layer));
+        assert_eq!(s.get("texture_memory"), "auto");
+        write_as_play(&mut s, &layer);
+        assert_eq!((texture_note(&mut s), auto_in_game(&layer, "7952987A")), (None, true));
+        // A Reset does not have the step made again.
+        let dir = s.get("game_dir").to_owned();
+        s.reset(&dir, &fresh(Some(&layer)));
+        assert_eq!((s.get("texture_step"), s.get("texture_memory")), ("done", "off"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// An imported settings file never brings the textures' limit: an `auto` chosen before it stays,
+    /// and the old default found but not written over yet goes all the same. What comes with another
+    /// folder's data may be the old default, and is off once.
+    #[test]
+    fn an_import_does_not_make_a_choice_of_the_old_automatic_texture_limit() {
+        OFFER_ALL.set(true);
+        for chose in [true, false] {
+            // Imported with the step made, and with what it found not written yet.
+            for was in ["", "was"] {
+                let is = if chose && was.is_empty() { "auto" } else { "off" };
+                let (d, layer, mut s) = played("texture-import", true, &[]);
+                s.set("texture_auto", was);
+                let file = layer.home.join("data").join("7952987A").join("settings.ini");
+                set_ini_values(&file, &vec![("texture_memory", "auto".into())]).unwrap();
+                take_from_game(&mut s, Some(&layer), chose);
+                let mut s = reopened(&s, &layer);
+                write_as_play(&mut s, &layer);
+                assert_eq!((s.get("texture_memory"), auto_in_game(&layer, "7952987A")), (is, is == "auto"), "{chose} {was}");
+                assert_eq!(texture_note(&mut s).is_some(), is == "off");
+                // F10 after it.
+                set_ini_values(&file, &vec![("texture_memory", "auto".into())]).unwrap();
+                assert_eq!(reopened(&s, &layer).get("texture_memory"), "auto");
+                let _ = std::fs::remove_dir_all(&d);
+            }
+        }
+    }
+
+    /// Two windows of the launcher: the step is made once between them, and `auto` chosen after it
+    /// in one, or in F10, is not undone by the other.
+    #[test]
+    fn two_windows_make_the_texture_step_once() {
+        OFFER_ALL.set(true);
+        for in_f10 in [false, true] {
+            let (d, layer, _) = played("texture-windows", true, &[]);
+            let ini = d.join("launcher.ini");
+            let file = layer.home.join("data").join("7952987A").join("settings.ini");
+            let set = |v: &str| set_ini_values(&file, &vec![("texture_memory", v.into())]).unwrap();
+            std::fs::write(&ini, format!("game_dir = {}\ntexture_memory = auto\ntexture_auto = \n", d.join("game").display())).unwrap();
+            set("auto");
+            let open = || {
+                let mut s = load_settings(&ini, Some(&layer));
+                let base = s.clone();
+                sync_from_game(&mut s, Some(&layer));
+                (s, base)
+            };
+            let ((mut a, mut a_base), (mut b, mut b_base)) = (open(), open());
+            assert_eq!((a.get("texture_memory"), b.get("texture_memory")), ("off", "off"));
+            // (a window keeps the step as it opens)
+            keep(&mut a, &mut a_base, &ini).unwrap();
+            keep(&mut b, &mut b_base, &ini).unwrap();
+            write_as_play(&mut a, &layer);
+            assert!(texture_note(&mut a).is_some());
+            if in_f10 {
+                keep(&mut a, &mut a_base, &ini).unwrap();
+                set("auto");
+            } else {
+                a.set("texture_memory", "auto");
+                write_as_play(&mut a, &layer);
+                keep(&mut a, &mut a_base, &ini).unwrap();
+            }
+            // The other looks at the file and then at the game's, as when a game has ended.
+            take_in_others(&mut b, &mut b_base, &ini);
+            sync_from_game(&mut b, Some(&layer));
+            assert_eq!((b.get("texture_memory"), b.get("texture_auto")), ("auto", ""), "in F10: {in_f10}");
+            write_as_play(&mut b, &layer);
+            keep(&mut b, &mut b_base, &ini).unwrap();
+            assert_eq!((open().0.get("texture_memory"), auto_in_game(&layer, "7952987A")), ("auto", true));
             let _ = std::fs::remove_dir_all(&d);
         }
     }
@@ -3206,7 +3451,7 @@ mod tests {
             assert_eq!((s.get("console"), s.get("frame_rate"), s.get("sharpening")), ("series-s", "60", "0.4"));
             // An import is the player's choice, whatever was restored before it.
             s.set("console", "series-x");
-            take_from_game(&mut s, Some(&layer));
+            take_from_game(&mut s, Some(&layer), true);
             assert_eq!(s.get("console"), "series-x");
             let _ = std::fs::remove_dir_all(&d);
         }
@@ -3332,7 +3577,7 @@ mod tests {
 
 #[cfg(test)]
 mod frame_generation_tests {
-    use super::{Values, fg_actual, fg_label, fg_remapped, frame_generation_on};
+    use super::{HELIX_FG, Values, fg_actual, fg_label, fg_remapped, frame_generation_on};
 
     /// With an NVIDIA card every choice is written as picked (this PC's own card does not
     /// matter: `nvidia` is given).
@@ -3341,13 +3586,13 @@ mod frame_generation_tests {
         for generator in ["dlss", "mvfg", "fsr"] {
             for factor in &["2x", "3x", "4x"] {
                 let mut file = Values::new();
-                frame_generation_on(&mut file, &format!("{generator} {factor}"), true);
+                frame_generation_on(&mut file, &format!("{generator} {factor}"), true, true);
                 assert_eq!(file, [("frame_generator", generator.to_owned()), ("frame_generation", (*factor).to_owned())]);
             }
         }
         for choice in ["off", "xess 2x", "anything"] {
             let mut file = Values::new();
-            frame_generation_on(&mut file, choice, true);
+            frame_generation_on(&mut file, choice, true, true);
             assert_eq!(file, [("frame_generation", "off".to_owned())], "{choice}");
         }
     }
@@ -3358,7 +3603,7 @@ mod frame_generation_tests {
     fn dlss_choices_fall_back_on_a_card_without_it() {
         for (choice, generator, factor) in [("dlss 2x", "fsr", "2x"), ("dlss 3x", "mvfg", "3x"), ("dlss 4x", "mvfg", "4x")] {
             let mut file = Values::new();
-            frame_generation_on(&mut file, choice, false);
+            frame_generation_on(&mut file, choice, false, true);
             assert_eq!(file, [("frame_generator", generator.to_owned()), ("frame_generation", factor.to_owned())], "{choice}");
         }
     }
@@ -3381,27 +3626,43 @@ mod frame_generation_tests {
             ("off", false, Some(false), false, false, "off"),
         ];
         for (choice, nvidia, intel, runtime, upscaler, actual) in cases {
-            let (got, reason) = fg_actual(choice, nvidia, intel, runtime, upscaler);
+            let (got, reason) = fg_actual(choice, nvidia, intel, runtime, upscaler, true);
             assert_eq!(got, actual, "{choice}");
             assert_eq!(reason.is_some(), got != choice, "{choice}: {reason:?}");
         }
         assert_eq!(fg_label("dlss 4x"), "DLSS 4\u{d7}");
     }
 
+    /// HelixSR's is the player's choice alone: off without its DLL, with the reason, and in no profile.
+    #[test]
+    fn helixsrs_runs_only_with_its_dll_and_is_never_suggested() {
+        for (there, generator, factor) in [(true, "helixsr", "2x"), (false, "fsr", "off")] {
+            let mut file = Values::new();
+            frame_generation_on(&mut file, HELIX_FG, false, there);
+            assert_eq!(file, [("frame_generator", generator.to_owned()), ("frame_generation", factor.to_owned())]);
+            let (runs, why) = fg_actual(HELIX_FG, false, None, true, true, there);
+            assert_eq!((runs.as_str(), why.is_some()), (if there { HELIX_FG } else { "off" }, !there));
+            assert_eq!(fg_remapped(HELIX_FG, false, true, true, there), !there);
+        }
+        assert!(crate::profiles::PROFILES.iter().all(|p| p.values.iter().all(|(_, v)| !v.starts_with("helixsr"))));
+        // What this launcher does not know (a later one's file) is off, not an error.
+        assert_eq!(fg_actual("helixsr 5x", false, None, true, true, true).0, "off");
+    }
+
     /// A choice that will not run as picked is the one passed to the
     /// game for disclosure; a choice that runs as picked is not.
     #[test]
     fn remapped_choices_are_the_ones_disclosed() {
-        assert!(fg_remapped("dlss 2x", false, false, true));
-        assert!(fg_remapped("dlss 4x", false, false, true));
-        assert!(!fg_remapped("dlss 2x", true, false, true));
-        assert!(fg_remapped("xess 3x", false, false, true));
-        assert!(!fg_remapped("xess 3x", false, true, true));
-        assert!(fg_remapped("fsr 2x", false, false, false));
-        assert!(fg_remapped("mvfg 3x", false, false, false));
-        assert!(!fg_remapped("fsr 2x", false, false, true));
-        assert!(!fg_remapped("mvfg 4x", false, false, true));
-        assert!(!fg_remapped("off", false, false, false));
+        assert!(fg_remapped("dlss 2x", false, false, true, true));
+        assert!(fg_remapped("dlss 4x", false, false, true, true));
+        assert!(!fg_remapped("dlss 2x", true, false, true, true));
+        assert!(fg_remapped("xess 3x", false, false, true, true));
+        assert!(!fg_remapped("xess 3x", false, true, true, true));
+        assert!(fg_remapped("fsr 2x", false, false, false, true));
+        assert!(fg_remapped("mvfg 3x", false, false, false, true));
+        assert!(!fg_remapped("fsr 2x", false, false, true, true));
+        assert!(!fg_remapped("mvfg 4x", false, false, true, true));
+        assert!(!fg_remapped("off", false, false, false, true));
     }
 }
 

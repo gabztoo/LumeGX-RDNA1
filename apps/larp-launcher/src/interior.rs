@@ -307,14 +307,23 @@ impl App {
                     .max_height(275.)
                     .show(ui, |ui| {
                         for (v, n) in vs.iter().zip(names.iter()) {
+                            // (Its name says where to get it.)
+                            let there = !(key == "frame_generation" && v == play::HELIX_FG)
+                                || play::has_helix_fg(self.root.layer.as_ref());
                             if ui
-                                .selectable_label(
-                                    v == self.s.get(key),
-                                    RichText::new(n).font(body()),
-                                )
+                                .add_enabled_ui(there, |ui| {
+                                    ui.selectable_label(
+                                        v == self.s.get(key),
+                                        RichText::new(n).font(body()),
+                                    )
+                                })
+                                .inner
                                 .clicked()
                             {
                                 self.s.set(key, v.clone());
+                                if v == play::HELIX_FG {
+                                    play::helix_fg_anew(&self.s, self.root.layer.as_ref());
+                                }
                                 ui.close();
                                 ui.ctx().request_repaint();
                             }
@@ -882,6 +891,14 @@ impl App {
         } else {
             // DLSS on another card: HelixSR's, built on this PC when asked.
             match play::helixsr_dll(l) {
+                // It works; only its frame generation is not there yet.
+                Some(dll) if play::helix_fg_missing(l) => rows.push((
+                    "st_helixsr",
+                    Dot::Offer,
+                    self.t("helixsr_fg_missing").to_owned(),
+                    dll.display().to_string(),
+                    Some(deps::Set::Helixsr),
+                )),
                 Some(dll) => rows.push((
                     "st_helixsr",
                     Dot::Good,
@@ -1048,6 +1065,7 @@ impl App {
                         format!(
                             "{value}\n{}\n{url}",
                             self.t(match source {
+                                deps::Set::Helixsr if play::helix_fg_missing(l) => "get_it_tip",
                                 deps::Set::Helixsr => "helixsr_tip",
                                 deps::Set::PresetK => "presetk_tip",
                                 _ => "get_it_tip",
@@ -1092,7 +1110,10 @@ impl App {
             banner(ui, &format!("… {p}"), false);
         }
         if let Some(set) = get {
-            if set == deps::Set::Helixsr || set == deps::Set::PresetK {
+            if set == deps::Set::Helixsr && play::helix_fg_missing(self.root.layer.as_ref()) {
+                // Nothing is built: a file of a program the player has agreed to already.
+                self.start_task(Work::Deps(vec![set]));
+            } else if set == deps::Set::Helixsr || set == deps::Set::PresetK {
                 // Someone else's program, NVIDIA's DLL under NVIDIA's license, a long build: asked first.
                 let key = if set == deps::Set::PresetK { "m_presetk" } else { "m_helixsr" };
                 self.ask(self.t(key), Kind::Question, Then::Deps(vec![set]));
@@ -1374,6 +1395,9 @@ impl App {
             "\u{e9d9}",
             uses_fsr,
         );
+        if play::helix_fg_refused(&self.s, self.root.layer.as_ref()) {
+            banner(ui, self.t("helixsr_fg_refused"), true);
+        }
         // Only where it does something: the layer's own frame generation, as it runs here.
         let runs = play::fg_actual(
             self.s.get("frame_generation"),
@@ -1381,6 +1405,7 @@ impl App {
             self.hw.as_ref().map(Hardware::is_intel),
             play::has_xess(self.root.layer.as_ref()),
             uses_fsr,
+            play::has_helix_fg(self.root.layer.as_ref()),
         );
         if play::fg_queue_applies(&runs.0) {
             let row = slot(ui, 64.);

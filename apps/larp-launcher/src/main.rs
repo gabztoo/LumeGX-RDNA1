@@ -8,7 +8,8 @@
 //! page it opens on); `--play` (no window: the game started and waited for, as the shortcut in
 //! Steam asks; the window opens only where something is in the way); `--steam-page` (no window: the
 //! achievements kept on the game's page in Steam until Steam closes); `--dry-run` (no window: prints what PLAY would write and start, to the
-//! console it was started from); `--update` (no window: what the update button does, told
+//! console it was started from); `--wait-for <process>` (no window: the game's end written into its
+//! log, after the window closed on it); `--update` (no window: what the update button does, told
 //! there); `--updated` (the window, opened again by an update); `--get-deps` (no window: the DLLs a new folder is offered, fetched and checked).
 #![windows_subsystem = "windows"]
 
@@ -31,6 +32,7 @@ mod launcher_audio;
 mod texts;
 mod ui;
 mod update; mod recovery;
+mod waiter;
 
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -39,6 +41,9 @@ fn main() -> eframe::Result<()> {
     let mut root = paths::Root::find();
     if args.iter().any(|a| a == "--dry-run") {
         std::process::exit(dry_run(&root));
+    }
+    if let Some(i) = args.iter().position(|a| a == waiter::WAIT) {
+        std::process::exit(waiter::wait(&root, args.get(i + 1).and_then(|id| id.parse().ok())));
     }
     // An update another window makes is moving the files (Steam's shortcut, a second window): what
     // was found above may be half of each version.
@@ -77,7 +82,7 @@ fn main() -> eframe::Result<()> {
         centered: true,
         ..Default::default()
     };
-    eframe::run_native(
+    let closed = eframe::run_native(
         "LumeGX",
         options,
         Box::new(move |cc| {
@@ -91,7 +96,9 @@ fn main() -> eframe::Result<()> {
             app.say_recovered(recovered);
             Ok(Box::new(app))
         }),
-    )
+    );
+    waiter::leave();
+    closed
 }
 
 /// Fills the game's page in Steam while `on` says so and no newer process asks for it. Where one
