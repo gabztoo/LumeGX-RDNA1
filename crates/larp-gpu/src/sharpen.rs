@@ -43,6 +43,14 @@
 //! NIS's linear mode is tuned for (1.0 is 80 nits, 12.5 is 1000); its edge
 //! threshold and its luminance ramp are absolute, its correction relative.
 //!
+//! # Above 1 ([`record_more`])
+//!
+//! FSR's sharpening ends at 1 (its lobe divides by nearly nothing past it)
+//! and so does NIS's scale. A strength above 1, up to [`MOST`], keeps that
+//! pass at 1 and adds a second one of ours behind it, under every upscaler
+//! (`sharpen_more.hlsl`), of the strength above 1. Up to 1 nothing of it
+//! is made or recorded.
+//!
 //! A failure (the compiler, the host's objects, a format the host cannot
 //! sample or store) is said once and gives the pass up for the run: the
 //! picture stays as DLSS made it.
@@ -58,22 +66,31 @@ use windows::core::Interface;
 use crate::barriers::{ACCESS_COPY_DEST, ACCESS_COPY_SOURCE, LAYOUT_COMMON, LAYOUT_UNORDERED_ACCESS};
 use crate::host::HostList;
 
-/// The strength asked for, 0 (off) to 1, as an `f32`'s bits.
+/// The most that can be asked for.
+pub const MOST: f64 = 2.0;
+
+/// The strength asked for, 0 (off) to [`MOST`], as an `f32`'s bits.
 static ASKED: AtomicU32 = AtomicU32::new(0);
 
-/// Asks for a strength, 0 (off) to 1; taken at the next dispatch.
+/// Asks for a strength, 0 (off) to [`MOST`]; taken at the next dispatch.
 pub fn ask(strength: f64) {
-    let s = if strength.is_finite() { strength.clamp(0.0, 1.0) as f32 } else { 0.0 };
+    let s = if strength.is_finite() { strength.clamp(0.0, MOST) as f32 } else { 0.0 };
     ASKED.store(s.to_bits(), Relaxed);
 }
 
-/// The strength asked for, 0 (off) to 1.
+/// The strength of the upscaler's own sharpening or of NIS, 0 (off) to 1.
 pub fn strength() -> f32 {
-    f32::from_bits(ASKED.load(Relaxed))
+    f32::from_bits(ASKED.load(Relaxed)).min(1.0)
+}
+
+/// The strength of the second pass, 0 (none) to 1: what is asked above 1.
+fn more() -> f32 {
+    (f32::from_bits(ASKED.load(Relaxed)) - 1.0).clamp(0.0, 1.0)
 }
 
 const NIS_MAIN: &str = include_str!("nis/NIS_Main.hlsl");
 const NIS_SCALER: &str = include_str!("nis/NIS_Scaler.h");
+const MORE: &str = include_str!("sharpen_more.hlsl");
 
 /// `NISOptimizer` (`NIS_Config.h`) for sharpening alone on NVIDIA's cards:
 /// 32 by 32 pixels to a group of 128 threads.
@@ -101,7 +118,7 @@ static MADE: AtomicU64 = AtomicU64::new(0);
 
 fn give_up(why: String) {
     if GIVEN_UP.set(why.clone()).is_ok() {
-        tracing::warn!("sharpening: NVIDIA Image Scaling given up for the run; DLSS's picture is not sharpened: {why}");
+        tracing::warn!("sharpening: our passes given up for the run; only FSR still sharpens, up to 1: {why}");
     }
 }
 
@@ -232,8 +249,35 @@ fn daylight_rolloff_reaches_only_the_hdr_sharpen_store() {
     assert!(!source(false).contains("if (reserved0 > 0.0)"));
 }
 
+#[cfg(test)]
+mod card;
+
+#[test]
+fn up_to_one_nothing_changes_and_the_rest_is_the_second_pass() {
+    let was = ASKED.load(Relaxed);
+    for (asked, first, second) in [(0.0, 0.0, 0.0), (0.3, 0.3, 0.0), (1.0, 1.0, 0.0), (1.25, 1.0, 0.25), (2.0, 1.0, 1.0), (9.0, 1.0, 1.0)] {
+        ask(asked);
+        assert_eq!((strength(), more()), (first, second), "{asked}");
+    }
+    ask(f64::NAN);
+    assert_eq!((strength(), more()), (0.0, 0.0));
+    ASKED.store(was, Relaxed);
+}
+
+#[test]
+fn the_second_pass_compiles_for_both_modes() {
+    for hdr in [false, true] {
+        crate::host::compile(&more_source(hdr), windows::core::s!("main"), windows::core::s!("cs_5_1")).expect("its shader");
+    }
+}
+
+/// The second pass's source.
+fn more_source(hdr: bool) -> String {
+    format!("#define HDR {}\n{MORE}", u8::from(hdr))
+}
+
 /// What the pass records with: the heap of its views, the root signature,
-/// a pipeline for each mode (SDR, linear HDR; made at its first pass, None
+/// a pipeline for each mode (NIS SDR, linear HDR, the second pass's two; made at its first pass, None
 /// if it could not be), and our texture.
 struct Pass {
     views: ID3D12DescriptorHeap,
@@ -242,7 +286,7 @@ struct Pass {
     step: u32,
     next: AtomicU32,
     root: ID3D12RootSignature,
-    pipelines: [OnceLock<Option<ID3D12PipelineState>>; 2],
+    pipelines: [OnceLock<Option<ID3D12PipelineState>>; 4],
     copy: Mutex<Option<ID3D12Resource>>,
 }
 
@@ -324,25 +368,30 @@ impl Pass {
                 views,
                 next: AtomicU32::new(0),
                 root,
-                pipelines: [OnceLock::new(), OnceLock::new()],
+                pipelines: [const { OnceLock::new() }; 4],
                 copy: Mutex::new(None),
             })
         }
     }
 
-    /// The pipeline of the linear HDR mode (`hdr`) or the SDR one.
-    fn pipeline(&self, device: &ID3D12Device, hdr: bool) -> Option<&ID3D12PipelineState> {
-        self.pipelines[usize::from(hdr)]
+    /// The pipeline of the linear HDR mode (`hdr`) or the SDR one, NIS's or
+    /// the second pass's (`second`; without it NIS goes on).
+    fn pipeline(&self, device: &ID3D12Device, hdr: bool, second: bool) -> Option<&ID3D12PipelineState> {
+        self.pipelines[usize::from(hdr) + 2 * usize::from(second)]
             .get_or_init(|| {
-                let made = self.make(device, hdr);
-                made.map_err(|e| give_up(format!("its pipeline, HDR {hdr} ({e})"))).ok()
+                let made = if second { self.make(device, &more_source(hdr)) } else { self.make(device, &source(hdr)) };
+                made.map_err(|e| match second {
+                    true => tracing::warn!("sharpening: no pass for strengths above 1, HDR {hdr} ({e}); it stays at 1"),
+                    false => give_up(format!("its pipeline, HDR {hdr} ({e})")),
+                })
+                .ok()
             })
             .as_ref()
     }
 
-    fn make(&self, device: &ID3D12Device, hdr: bool) -> windows::core::Result<ID3D12PipelineState> {
+    fn make(&self, device: &ID3D12Device, source: &str) -> windows::core::Result<ID3D12PipelineState> {
         use windows::core::s;
-        let code = crate::host::compile(&source(hdr), s!("main"), s!("cs_5_1"))?;
+        let code = crate::host::compile(source, s!("main"), s!("cs_5_1"))?;
         // SAFETY: the description points at the live code and root
         // signature through the call.
         unsafe {
@@ -407,8 +456,8 @@ impl Pass {
             size = format_args!("{}x{}", desc.Width, desc.Height),
             format = desc.Format.0,
             mode = if hdr { "linear HDR" } else { "SDR" },
-            strength = strength(),
-            "sharpening: NVIDIA Image Scaling on DLSS's picture; a copy of the output made for its size and format"
+            strength = strength() + more(),
+            "sharpening: a pass of ours on the upscaled picture (NVIDIA Image Scaling after DLSS and XeSS, a second one above 1); a copy of the output made for its size and format"
         );
         *copy = Some(made.clone());
         Some(made)
@@ -438,7 +487,51 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, output: *m
     LAST_DLSS.store(crate::frame::current().max(1), Relaxed);
     HDR.store(hdr, Relaxed);
     let strength = strength();
-    if strength <= 0.0 || GIVEN_UP.get().is_some() {
+    if strength > 0.0 {
+        run(list, state, output, hdr, |width, height| {
+            let daylight = if hdr { crate::ambient::daylight_weight() } else { 0.0 };
+            let mut constants = config(strength * (1.0 - 0.55 * daylight), width, height, hdr);
+            constants.reserved[0] = daylight;
+            static SSR: OnceLock<bool> = OnceLock::new();
+            if hdr && *SSR.get_or_init(|| {
+                std::env::var("LARP_SSR").map_or(true, |v| !matches!(v.trim(), "0" | "off"))
+                    && !larp_shader::emit::host_ray_queries()
+            }) {
+                constants.reserved[1] = 0.85;
+            }
+            // SAFETY: plain 32-bit values, as many ([`CONSTANTS`]).
+            unsafe { std::mem::transmute::<Config, [u32; CONSTANTS as usize]>(constants) }
+        }, false);
+        record_more(list, state, output, hdr);
+    }
+}
+
+/// The second pass, behind the upscaler's own sharpening or NIS, where more
+/// than 1 is asked (module comment, "Above 1"); `output` as [`record`]'s.
+pub(crate) fn record_more(list: &HostList, state: &mut crate::draw::State, output: *mut c_void, hdr: bool) {
+    let more = more();
+    if more > 0.0 {
+        run(list, state, output, hdr, |width, height| more_constants(more, width, height), true);
+    }
+}
+
+fn more_constants(more: f32, width: u32, height: u32) -> [u32; CONSTANTS as usize] {
+    let mut constants = [0; CONSTANTS as usize];
+    constants[..3].copy_from_slice(&[more.to_bits(), width, height]);
+    constants
+}
+
+/// One pass over `output`: NIS or the second one (`second`), with the
+/// constants `constants` gives for its size.
+fn run(
+    list: &HostList,
+    state: &mut crate::draw::State,
+    output: *mut c_void,
+    hdr: bool,
+    constants: impl FnOnce(u32, u32) -> [u32; CONSTANTS as usize],
+    second: bool,
+) {
+    if GIVEN_UP.get().is_some() {
         return;
     }
     // SAFETY: the host texture of the title's output, alive while the
@@ -446,21 +539,12 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, output: *m
     let Some(output) = (unsafe { ID3D12Resource::from_raw_borrowed(&output) }) else { return };
     let Some(host) = crate::host::host() else { return };
     let Some(pass) = pass(&host.device) else { return };
-    let Some(pipeline) = pass.pipeline(&host.device, hdr) else { return };
+    let Some(pipeline) = pass.pipeline(&host.device, hdr, second) else { return };
     // SAFETY: a live resource.
     let desc = unsafe { output.GetDesc() };
     let Some(copy) = pass.copy(&host.device, &desc, hdr) else { return };
     let (width, height) = (desc.Width as u32, desc.Height);
-    let daylight = if hdr { crate::ambient::daylight_weight() } else { 0.0 };
-    let mut constants = config(strength * (1.0 - 0.55 * daylight), width, height, hdr);
-    constants.reserved[0] = daylight;
-    static SSR: OnceLock<bool> = OnceLock::new();
-    if hdr && *SSR.get_or_init(|| {
-        std::env::var("LARP_SSR").map_or(true, |v| !matches!(v.trim(), "0" | "off"))
-            && !larp_shader::emit::host_ray_queries()
-    }) {
-        constants.reserved[1] = 0.85;
-    }
+    let constants = constants(width, height);
     let slot = pass.next.fetch_add(1, Relaxed) % (VIEWS / 2) * 2;
     let cpu = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + ((slot + at) * pass.step) as usize };
     let read = D3D12_SHADER_RESOURCE_VIEW_DESC {
@@ -484,9 +568,9 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, output: *m
     };
     let [output_there, output_back] = crate::barriers::around(output, FIRST, LAYOUT_UNORDERED_ACCESS, ACCESS_COPY_SOURCE);
     let [copy_there, copy_back] = crate::barriers::around(&copy, FIRST, LAYOUT_COMMON, ACCESS_COPY_DEST);
-    crate::cardzones::own(list, "layer: NIS sharpening of DLSS's picture");
+    crate::cardzones::own(list, if second { "layer: the second sharpening pass" } else { "layer: NIS sharpening of DLSS's picture" });
     #[cfg(feature = "diagnostics")]
-    list.note_op(|| "NIS sharpening (ours): DLSS's output copied, sharpened back into it".to_owned());
+    list.note_op(|| format!("sharpening (ours, second pass {second}): the upscaler's output copied, sharpened back into it"));
     let l = &list.list();
     // SAFETY: an open list; slots of our heap; the output, live, and our
     // texture, which the list keeps; our heap, root signature and pipeline,
@@ -502,9 +586,10 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, output: *m
         l.SetDescriptorHeaps(&[Some(pass.views.clone())]);
         l.SetComputeRootSignature(&pass.root);
         l.SetPipelineState(pipeline);
-        l.SetComputeRoot32BitConstants(0, CONSTANTS, (&raw const constants).cast(), 0);
+        l.SetComputeRoot32BitConstants(0, CONSTANTS, constants.as_ptr().cast(), 0);
         l.SetComputeRootDescriptorTable(1, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu + u64::from(slot * pass.step) });
-        l.Dispatch(width.div_ceil(BLOCK), height.div_ceil(BLOCK), 1);
+        let block = if second { 8 } else { BLOCK };
+        l.Dispatch(width.div_ceil(block), height.div_ceil(block), 1);
     }
     list.keep(&copy);
     state.after_foreign(list);
@@ -513,6 +598,15 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, output: *m
 
 /// For the settings menu: which sharpener runs, or why none.
 pub fn status() -> String {
+    let first = first_status();
+    let ours = matches!(crate::dlss::upscaler(), crate::dlss::DLSS | crate::dlss::XESS | crate::dlss::FSR);
+    if more() > 0.0 && ours && GIVEN_UP.get().is_none() {
+        return format!("{first} {}", larp_core::i18n::text("status.sharpen_more"));
+    }
+    first
+}
+
+fn first_status() -> String {
     if strength() <= 0.0 {
         return larp_core::i18n::text("status.sharpen_off").to_owned();
     }

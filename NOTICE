@@ -57,3 +57,7 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
+
+The second sharpening pass (crates/larp-gpu/src/sharpen_more.hlsl) follows the
+Robust Contrast Adaptive Sharpening of AMD's FidelityFX FSR 1, Copyright (c)
+2021 Advanced Micro Devices, Inc., under the same license.

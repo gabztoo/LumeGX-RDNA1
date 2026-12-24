@@ -406,10 +406,10 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "4" if s.target == Target::FrameGenerator => Some(4.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
-        // A strength from 0 to 1, or off.
+        // A strength from 0 to 2, or off.
         Target::Sharpening => match text.trim() {
             t if t.eq_ignore_ascii_case("off") => Some(0.0),
-            t => t.parse::<f64>().ok().filter(|v| (0.0..=1.0).contains(v)),
+            t => t.parse::<f64>().ok().filter(|v| (0.0..=larp_gpu::sharpen::MOST).contains(v)),
         },
         Target::Borderless => match text.trim() {
             "0" => Some(0.0),
