@@ -225,6 +225,29 @@ pub struct Subrender {
     pub index_at: usize,
     /// The index bytes of the threads that can be added, in order.
     pub added: &'static [u8],
+    pub phase_queue: PhaseQueue,
+}
+
+/// The queue the recording threads take the parallel render phases from: a
+/// ring of 128 pointers to a phase's task, whose first word is the phase. An
+/// empty entry for each thread ends a wave.
+#[derive(Debug, Clone, Copy)]
+pub struct PhaseQueue {
+    /// The ring, the place last taken from it and the entries in it (u32).
+    pub ring: usize,
+    pub read: usize,
+    pub count: usize,
+    /// A recording thread's lock of the queue before it takes an entry, and
+    /// the function called.
+    pub takes: CallSite,
+    pub lock: usize,
+    /// Its call that runs the task (task, context, async context), and the
+    /// function called.
+    pub runs: CallSite,
+    pub run: usize,
+    /// The phase's number in its record. The record's first word is what it
+    /// waits for (null: nothing), a counter below 0 once that is there.
+    pub phase_id: usize,
 }
 
 use crate::mips::CallSite;
@@ -247,6 +270,16 @@ pub(crate) const SUBRENDER: Subrender = Subrender {
         Site { rva: 0x4DE_B657, old: &[0x48, 0x83, 0xF8, 0x04] },
     ],
     async_compute: Site { rva: 0x19F_4F78, old: &[0xC6, 0x05, 0xDA, 0xE9, 0xF4, 0x08, 0x01] },
+    phase_queue: PhaseQueue {
+        ring: 0x9C3_BA30,
+        read: 0x9C3_BE4C,
+        count: 0x9C3_BE50,
+        takes: CallSite { rva: 0x43C_42AC, bytes: [0xE8, 0x8F, 0x73, 0xAD, 0x00] },
+        lock: 0x4E9_B640,
+        runs: CallSite { rva: 0x43C_430F, bytes: [0xE8, 0x5C, 0x00, 0x00, 0x00] },
+        run: 0x43C_4370,
+        phase_id: 0x1C,
+    },
     context_slots: Site { rva: 0x247_0CE4, old: &[0xC6, 0x05, 0x91, 0xCE, 0x16, 0x05, 0x1F] },
     track_slots: [
         Site { rva: 0x4DB_D74D, old: &[0x4D, 0x8B, 0x64, 0xFD, 0x00] },

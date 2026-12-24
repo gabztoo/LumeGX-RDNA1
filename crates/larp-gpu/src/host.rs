@@ -2095,8 +2095,7 @@ pub(crate) static MADE: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::
 pub(crate) static ALIVE: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
 
 /// About host lists, for the memory line: lists made by the host since the
-/// start; preludes made (a list's second list, for its prelude or its list
-/// behind, made when it first needs one, [`HostList::prelude`]); and, in
+/// start; list objects made for them and the lists beside them (`crate::listpool`); and, in
 /// diagnostics builds, the bytes the process's private memory grew by while
 /// lists were being made
 /// (what a list costs: host objects with the driver's command memory; 631
@@ -2668,6 +2667,15 @@ pub fn host_adapter() -> windows::core::Result<HostAdapter> {
 unsafe fn pick_host_device() -> windows::core::Result<(ID3D12Device, Option<HostAdapter>)> {
     // Before any D3D12 device: the request removes devices made before it.
     crate::uploadheaps::opt_in();
+    // (Tests: the software device, with `LARP_WARP=1`.)
+    #[cfg(test)]
+    if std::env::var_os("LARP_WARP").is_some() {
+        let factory: IDXGIFactory4 = unsafe { CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)) }?;
+        let adapter: IDXGIAdapter1 = unsafe { factory.EnumWarpAdapter() }?;
+        let mut device: Option<ID3D12Device> = None;
+        unsafe { D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device) }?;
+        return Ok((device.ok_or_else(windows::core::Error::empty)?, None));
+    }
     let mut last_err: Option<windows::core::Error> = None;
     if let Ok(factory) = unsafe { CreateDXGIFactory2::<IDXGIFactory6>(DXGI_CREATE_FACTORY_FLAGS(0)) } {
         let mut idx = 0u32;
@@ -2784,8 +2792,9 @@ fn enhanced_barriers(device: &ID3D12Device) -> windows::core::Result<()> {
 /// Places of a list's `held_lately`.
 const HELD_LATELY: usize = 8;
 
-/// A list object that takes the place of one the driver had no memory for:
-/// D3D12 never opens a list again whose close failed.
+/// A host list's object, which changes under the threads that read the list: it comes as the
+/// list is opened, goes as it is reset, and another takes the place of one the driver had no
+/// memory for (D3D12 never opens a list again whose close failed).
 struct Renewed<T>(std::cell::UnsafeCell<T>);
 
 // SAFETY: read as a plain `T` everywhere but in [`Renewed::renew`], whose
@@ -2797,13 +2806,17 @@ impl<T> Renewed<T> {
         Renewed(std::cell::UnsafeCell::new(list))
     }
 
-    /// `list` in its place; the old one goes.
+    /// `list` in its place: the old one.
     ///
     /// # Safety
     /// Nothing else reads it or holds a borrow of it, on any thread.
-    unsafe fn renew(&self, list: T) {
+    unsafe fn renew(&self, list: T) -> T {
         // SAFETY: the caller's word.
-        drop(unsafe { std::mem::replace(&mut *self.0.get(), list) });
+        unsafe { std::mem::replace(&mut *self.0.get(), list) }
+    }
+
+    fn get_mut(&mut self) -> &mut T {
+        self.0.get_mut()
     }
 }
 
@@ -2819,12 +2832,9 @@ impl<T> std::ops::Deref for Renewed<T> {
 /// A host command list, recorded from allocators of the threads that open
 /// it (`crate::allocators`).
 pub(crate) struct HostList {
-    /// The host's list: recorded into through [`HostList::list`], named and sent as
-    /// [`HostList::object`].
-    raw: Renewed<ID3D12GraphicsCommandList>,
-    /// The same list as `ID3D12GraphicsCommandList7`, for its `Barrier`
-    /// (`crate::barriers`): cast once when the list is made. Through [`HostList::list7`].
-    raw7: Renewed<ID3D12GraphicsCommandList7>,
+    /// The host's list, from its opening until it was sent (`crate::listpool`): recorded into
+    /// through [`HostList::list`], named and sent as [`HostList::object`].
+    raw: Renewed<Option<crate::listpool::Object>>,
     /// No host command was recorded since the list's reset ([`HostList::list`] was not asked
     /// for).
     unused: std::sync::atomic::AtomicBool,
@@ -2921,15 +2931,15 @@ pub(crate) struct HostList {
     /// The list that runs just before this one with the fills done on the
     /// card ([`fill_late`]), made when the list first has such fills:
     /// most lists never have one.
-    prelude: Mutex<Option<ID3D12GraphicsCommandList>>,
+    prelude: Mutex<Option<crate::listpool::Object>>,
     /// For `crate::copyback`: the list that runs behind the submission
     /// this list ends, copying the textures read through readback buffers
     /// that it wrote, made when it is first needed.
-    behind: Mutex<Option<ID3D12GraphicsCommandList>>,
+    behind: Mutex<Option<crate::listpool::Object>>,
     /// `LARP_TWIN_LATE`: the list that runs just before this one with the
     /// copies of twins into depth textures that this list is the first to
     /// need ([`HostList::late_before`]), made when first needed.
-    late_side: Mutex<Option<ID3D12GraphicsCommandList>>,
+    late_side: Mutex<Option<crate::listpool::Object>>,
     /// The leases of the allocators the list, its prelude, its list
     /// behind and its late copies were last recorded from ([`LEASE_LIST`],
     /// [`LEASE_PRELUDE`], [`LEASE_BEHIND`], [`LEASE_LATE`]), held until
@@ -3003,6 +3013,28 @@ pub(crate) struct HostList {
     /// (`crate::barriers::Marks`).
     #[cfg(feature = "diagnostics")]
     barrier_marks: Mutex<crate::barriers::Marks>,
+}
+
+/// `object`, if any, for other lists (`crate::listpool`), unless its recording (`lease`) was not
+/// closed: then it goes.
+fn give_closed(object: Option<crate::listpool::Object>, lease: Option<&crate::allocators::Lease>) {
+    if let Some(object) = object
+        && !lease.is_some_and(crate::allocators::Lease::recording)
+    {
+        crate::listpool::give(object);
+    }
+}
+
+/// Host lists in flight, those of landed flights not given back yet, and the layer's own list
+/// objects for sends ahead of a submission and for the copy queue: for `crate::listpool`'s line.
+pub(crate) fn lists_out() -> [u64; 4] {
+    let (flights, landed) = {
+        let line = line();
+        (line.lists, line.landed.iter().map(|(_, lists, _)| lists.len()).sum::<usize>())
+    };
+    let ahead = SMALL_LISTS.lock().unwrap_or_else(|e| e.into_inner()).len();
+    let copies = COPY_LISTS.lock().unwrap_or_else(|e| e.into_inner()).len();
+    [flights, landed, ahead, copies].map(|n| n as u64)
 }
 
 /// An allocator and a closed list of their own (the card copies' lists,
@@ -3125,7 +3157,7 @@ fn a_list_that_did_not_close_is_sent_with_its_barriers_alone() {
     let closed = unsafe {
         let nothing = D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION, ..Default::default() };
         lost.list().ResourceBarrier(&[nothing]);
-        lost.raw.Close()
+        lost.list().Close()
     };
     eprintln!("the close of the lost list: {closed:?}");
     assert!(closed.is_err());
@@ -3133,7 +3165,7 @@ fn a_list_that_did_not_close_is_sent_with_its_barriers_alone() {
     lost.closed_side(LEASE_LIST);
     // The next list starts from where the lost one's barriers end.
     let next = host.new_list().expect("a host list");
-    crate::barriers::record_layouts(&next.raw7, [(&texture.texture, whole, [LAYOUT_SHADER_RESOURCE, LAYOUT_COMMON])].into_iter());
+    crate::barriers::record_layouts(next.list7(), [(&texture.texture, whole, [LAYOUT_SHADER_RESOURCE, LAYOUT_COMMON])].into_iter());
     next.close();
     // SAFETY: closed lists of ours on a queue of their type; the fence is waited for.
     unsafe {
@@ -3141,7 +3173,7 @@ fn a_list_that_did_not_close_is_sent_with_its_barriers_alone() {
             .device
             .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() })
             .unwrap();
-        queue.ExecuteCommandLists(&[Some(lost.raw.cast().unwrap()), Some(next.raw.cast().unwrap())]);
+        queue.ExecuteCommandLists(&[Some(lost.object().cast().unwrap()), Some(next.object().cast().unwrap())]);
         let fence: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
         queue.Signal(&fence, 1).unwrap();
         fence.SetEventOnCompletion(1, HANDLE::default()).unwrap();
@@ -3193,7 +3225,7 @@ fn work_behind_a_lost_list_of_its_frame_is_not_run() {
     unsafe {
         let nothing = D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION, ..Default::default() };
         lost.list().ResourceBarrier(&[nothing]);
-        assert!(lost.raw.Close().is_err());
+        assert!(lost.list().Close().is_err());
     }
     lost.closed_without_memory();
     lost.works.store(lost.counts.settle(), Ordering::Relaxed);
@@ -3436,6 +3468,8 @@ float plane(float4 p : SV_Position) : SV_Depth {
 const PLANE_VIEWS: u32 = plane_views::CHUNK;
 
 mod plane_views;
+#[cfg(test)]
+mod list_objects;
 
 /// What the pass draws with: the heaps of its views of twins, and per kind
 /// of twin (16-bit steps or floats) and depth format the root signature
@@ -7908,8 +7942,8 @@ impl Host {
         self.counted_list(true)
     }
 
-    /// A new list, closed and on no allocator, as one given back is
-    /// ([`HostList::release`]): [`HostList::reset`] opens it.
+    /// A new list, with no list object and on no allocator, as one given back is
+    /// ([`HostList::give_objects`]): [`HostList::reset`] opens it.
     #[track_caller]
     pub(crate) fn new_closed_list(&self) -> windows::core::Result<HostList> {
         self.counted_list(false)
@@ -7977,7 +8011,7 @@ impl Host {
 
     /// A closed list of `kind` (`crate::allocators`) on no allocator, for a
     /// list of ours opened on the allocators of the thread that records it
-    /// (preludes, lists behind, the sends ahead of a submission).
+    /// (the sends ahead of a submission).
     #[track_caller]
     fn closed_list(&self, kind: usize) -> Option<ID3D12GraphicsCommandList> {
         crate::made::at(if kind == crate::allocators::COPY { "copy list" } else { "list" }, 0);
@@ -7990,16 +8024,7 @@ impl Host {
         }
     }
 
-    /// [`Host::closed_list`] for a host list's prelude or list behind,
-    /// counted as a prelude ([`LISTS`]).
-    #[track_caller]
-    fn prelude_list(&self) -> Option<ID3D12GraphicsCommandList> {
-        LISTS[1].fetch_add(1, Ordering::Relaxed);
-        self.closed_list(crate::allocators::DIRECT)
-    }
-
-    /// A host list, open on one of this thread's allocators or closed on
-    /// none.
+    /// A host list, open on one of this thread's allocators, or with no list object yet.
     fn make_list(&self, open: bool) -> windows::core::Result<HostList> {
         let _zone = larp_tracy::zone!("host list made");
         let (lease, list) = if open {
@@ -8009,12 +8034,8 @@ impl Host {
             (None, crate::allocators::closed_list(crate::allocators::DIRECT, &self.device)?)
         };
         {
-            #[cfg(feature = "diagnostics")]
-            crate::passes::watch(&list);
-            let list7 = list.cast::<ID3D12GraphicsCommandList7>()?;
-            Ok(HostList {
-                raw: Renewed::new(list),
-                raw7: Renewed::new(list7),
+            let list = HostList {
+                raw: Renewed::new(None),
                 unused: std::sync::atomic::AtomicBool::new(true),
                 unopened: std::sync::atomic::AtomicBool::new(false),
                 deferred: Mutex::default(),
@@ -8032,7 +8053,7 @@ impl Host {
                 works: std::sync::atomic::AtomicBool::new(false),
                 structures: Default::default(),
                 title: false,
-                dirty: std::sync::atomic::AtomicBool::new(lease.is_some()),
+                dirty: std::sync::atomic::AtomicBool::new(false),
                 twins: Mutex::default(),
                 twin_kept: Mutex::default(),
                 has_twin_kept: std::sync::atomic::AtomicBool::new(false),
@@ -8045,7 +8066,7 @@ impl Host {
                 prelude: Mutex::default(),
                 behind: Mutex::default(),
                 late_side: Mutex::default(),
-                leases: Mutex::new([lease, None, None, None]),
+                leases: Mutex::default(),
                 pipelines: Mutex::default(),
                 budget: OnceLock::new(),
                 card_budget: OnceLock::new(),
@@ -8069,7 +8090,11 @@ impl Host {
                 stamps: OnceLock::new(),
                 #[cfg(feature = "diagnostics")]
                 barrier_marks: Mutex::default(),
-            })
+            };
+            if open {
+                list.open_object(&self.device)?;
+            }
+            Ok(list)
         }
     }
 
@@ -11129,7 +11154,9 @@ impl Host {
     /// the air, at the next point where what they do can be observed
     /// ([`late`] lists those points); their host lists are reset and kept
     /// for reuse then, as a queue does for the lists it ran.
-    pub(crate) fn execute_late(&self, lists: Vec<crate::list::Detached>, order: Vec<usize>, queue: usize, after: [u64; 2]) {
+    /// Their list objects do not wait for that: they are for other lists as soon as they were
+    /// sent (`crate::listpool`).
+    pub(crate) fn execute_late(&self, mut lists: Vec<crate::list::Detached>, order: Vec<usize>, queue: usize, after: [u64; 2]) {
         if order.is_empty() {
             crate::list::recycle(lists, &order);
             return;
@@ -11146,6 +11173,10 @@ impl Host {
             crate::list::recycle(lists, &order);
             return;
         };
+        // (All of them were sent, also what `order` names twice, and no title list has them.)
+        if crate::listpool::early() {
+            lists.iter_mut().for_each(crate::list::Detached::give_objects);
+        }
         let most = {
             let mut line = line();
             let Line { line: items, written, by_copy, lists: flying, .. } = &mut *line;
@@ -12182,7 +12213,7 @@ impl Host {
                         p.BreadcrumbCount, history[done as usize].0
                     ));
                     let list = p.pCommandList.as_ref().map(|l| l.as_raw());
-                    let run = runs.iter().find(|r| Some(r.object().as_raw()) == list);
+                    let run = runs.iter().find(|r| list.is_some() && r.sent_as().map(|l| l.as_raw()) == list);
                     // The k-th marker command is the k-th note.
                     // A list of a submission still in flight is not among `runs`: its notes
                     // as it closed.
@@ -12436,42 +12467,52 @@ impl HostList {
     /// ([`HostList::first_command`]).
     #[inline]
     pub(crate) fn list(&self) -> &ID3D12GraphicsCommandList {
-        if self.unused.load(Ordering::Relaxed) {
-            self.first_command();
-        }
-        &self.raw
+        &self.opened().list
     }
 
     /// [`HostList::list`] as `ID3D12GraphicsCommandList7`.
     #[inline]
     pub(crate) fn list7(&self) -> &ID3D12GraphicsCommandList7 {
-        if self.unused.load(Ordering::Relaxed) {
-            self.first_command();
+        &self.opened().list7
+    }
+
+    /// [`HostList::list`] as `ID3D12GraphicsCommandList9`, where the host has it.
+    #[inline]
+    pub(crate) fn list9(&self) -> Option<&ID3D12GraphicsCommandList9> {
+        self.opened().list9.as_ref()
+    }
+
+    #[inline]
+    fn opened(&self) -> &crate::listpool::Object {
+        match &*self.raw {
+            Some(object) if !self.unused.load(Ordering::Relaxed) => object,
+            _ => self.first_command(),
         }
         &self.raw7
     }
 
     /// The host list as an object: its name, its address, its place in a submission. Nothing
-    /// is recorded through it.
+    /// is recorded through it. Only between its opening and its sending ([`HostList::sent_as`]).
     #[inline]
     pub(crate) fn object(&self) -> &ID3D12GraphicsCommandList {
-        &self.raw
+        self.sent_as().expect("a host list that was opened and not given back")
     }
 
-    /// [`HostList::object`] as `ID3D12GraphicsCommandList7`.
-    #[inline]
-    pub(crate) fn object7(&self) -> &ID3D12GraphicsCommandList7 {
-        &self.raw7
+    /// [`HostList::object`], if the list has one: it was opened, and not given back since it
+    /// was sent.
+    pub(crate) fn sent_as(&self) -> Option<&ID3D12GraphicsCommandList> {
+        self.raw.as_ref().map(|object| &object.list)
     }
 
     /// The first host command since the list's reset.
     #[cold]
-    fn first_command(&self) {
-        if self.unopened.swap(false, Ordering::Relaxed) {
+    fn first_command(&self) -> &crate::listpool::Object {
+        if self.unopened.swap(false, Ordering::Relaxed) || self.raw.is_none() {
             self.open();
         }
         // (After the open, which leaves a list unused.)
         self.unused.store(false, Ordering::Relaxed);
+        self.raw.as_ref().expect("an open list has its object")
     }
 
     /// Whether the list's reset left it closed and no host command has opened it since
@@ -12498,13 +12539,15 @@ impl HostList {
                 self.list().ResolveQueryData(heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, count + 1, back, 0);
             }
         }
-        if dred_on() {
+        if dred_on()
+            && let Some(object) = self.sent_as()
+        {
             let notes = self.notes.lock().unwrap_or_else(|e| e.into_inner()).clone();
             CLOSED_NOTES
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .get_or_insert_with(Default::default)
-                .insert(self.raw.as_raw() as usize, notes);
+                .insert(object.as_raw() as usize, notes);
         }
         if self.title {
             open_late::closed();
@@ -12519,7 +12562,7 @@ impl HostList {
             return;
         }
         // SAFETY: our list.
-        let closed = unsafe { self.raw.Close() }.and_then(|()| crate::shortmem::injected(crate::shortmem::Point::Close));
+        let closed = unsafe { self.object().Close() }.and_then(|()| crate::shortmem::injected(crate::shortmem::Point::Close));
         if let Err(e) = closed {
             if !crate::shortmem::for_want_of_memory(&e) {
                 fail(format_args!(
@@ -12550,14 +12593,11 @@ impl HostList {
             let list7 = list.cast::<ID3D12GraphicsCommandList7>()?;
             // SAFETY: a list is closed by the one thread that records it, and
             // read by others (its submission) only once it is.
-            unsafe {
-                self.raw.renew(list);
-                self.raw7.renew(list7);
-            }
-            self.open_side(LEASE_LIST, &self.raw)?;
-            self.stand_in(&self.raw)?;
+            drop(unsafe { self.raw.renew(None) });
+            self.open_object(&host().ok_or_else(crate::shortmem::no_room)?.device)?;
+            self.stand_in(self.object())?;
             // SAFETY: our list, opened above.
-            unsafe { self.raw.Close() }
+            unsafe { self.object().Close() }
         });
         if let Err(e) = made {
             fail(format_args!("a host command list did not close ({e}), nor one with its barriers alone: no memory left"));
@@ -12586,10 +12626,21 @@ impl HostList {
         if !crate::perf_flags::opt_list_reuse() || self.dirty.load(Ordering::Relaxed) {
             self.clear();
         }
+        self.begin();
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::add(crate::copystat::C::ResetNs, started.elapsed().as_nanos() as u64);
+    }
+
+    /// The end of a reset, and the start of a title list just made: open for the title's calls.
+    pub(crate) fn begin(&self) {
         if self.title && open_late::on() {
-            // The last recording's allocator goes back now, as an open does first; what the
-            // list defers from here on is cleared at its next reset, opened or not.
-            self.leases.lock().unwrap_or_else(|e| e.into_inner())[LEASE_LIST] = None;
+            // The last recording's allocator goes back now, as an open does first, and its list
+            // object (that of a recording never sent); what the list defers from here on is
+            // cleared at its next reset, opened or not.
+            // SAFETY: the one thread that records the list resets it, with no command under way.
+            let object = unsafe { self.raw.renew(None) };
+            let lease = self.leases.lock().unwrap_or_else(|e| e.into_inner())[LEASE_LIST].take();
+            give_closed(object, lease.as_ref());
             self.dirty.store(true, Ordering::Relaxed);
             self.unopened.store(true, Ordering::Relaxed);
             self.unused.store(true, Ordering::Relaxed);
@@ -12606,8 +12657,34 @@ impl HostList {
     pub(crate) fn open(&self) {
         self.unopened.store(false, Ordering::Relaxed);
         self.unused.store(true, Ordering::Relaxed);
-        if let Err(e) = self.open_side(LEASE_LIST, &self.raw) {
+        let device = &host().expect("a host list's device").device;
+        if let Err(e) = self.open_object(device) {
             fail(format_args!("a host command list did not reset ({e})"));
+        }
+    }
+
+    /// The list opened on one of this thread's allocators, on a list object of its own
+    /// (`crate::listpool`) if it has none.
+    fn open_object(&self, device: &ID3D12Device) -> windows::core::Result<()> {
+        if self.raw.is_none() {
+            let object = crate::listpool::take(device)?;
+            // SAFETY: there was none to borrow, and one thread opens a list.
+            drop(unsafe { self.raw.renew(Some(object)) });
+        }
+        self.open_side(LEASE_LIST, self.object())
+    }
+
+    /// Its list object and those of the lists beside it are for other lists from here on
+    /// (`crate::listpool`): once it was sent, or if it is not to be. The card may still run what
+    /// was sent, from the allocators whose leases stay here.
+    pub(crate) fn give_objects(&mut self) {
+        let leases = self.leases.get_mut().unwrap_or_else(|e| e.into_inner());
+        give_closed(self.raw.get_mut().take(), leases[LEASE_LIST].as_ref());
+        // (Kept only closed: [`HostList::record_side`].)
+        for side in [&mut self.prelude, &mut self.behind, &mut self.late_side] {
+            if let Some(object) = side.get_mut().unwrap_or_else(|e| e.into_inner()).take() {
+                crate::listpool::give(object);
+            }
         }
     }
 
@@ -12620,6 +12697,20 @@ impl HostList {
         self.unopened.store(false, Ordering::Relaxed);
         self.clear();
         *self.leases.lock().unwrap_or_else(|e| e.into_inner()) = [None, None, None, None];
+    }
+
+    /// [`HostList::release`], and its list objects are for other lists
+    /// ([`HostList::give_objects`]). One that was never closed goes instead: whether it was is
+    /// asked before the leases, which know it, are gone, and the next list to take it could not
+    /// open it.
+    pub(crate) fn release_whole(&mut self) {
+        let leases = self.leases.get_mut().unwrap_or_else(|e| e.into_inner());
+        let open = leases[LEASE_LIST].as_ref().is_some_and(crate::allocators::Lease::recording);
+        self.release();
+        if open {
+            drop(self.raw.get_mut().take());
+        }
+        self.give_objects();
     }
 
     /// Whether the list was given back ([`HostList::release`]) and not
@@ -12665,16 +12756,15 @@ impl HostList {
             // (One that does not close is not kept: it never opens again.)
             let list = match place.take() {
                 Some(list) => list,
-                None => host().and_then(|h| h.prelude_list()).ok_or_else(crate::shortmem::no_room)?,
+                None => crate::listpool::take(&host().ok_or_else(crate::shortmem::no_room)?.device)?,
             };
-            self.open_side(side, &list)?;
-            record(&list);
+            self.open_side(side, &list.list)?;
+            record(&list.list);
             // SAFETY: a list of ours, open.
-            unsafe { list.Close() }?;
+            unsafe { list.list.Close() }?;
             crate::shortmem::injected(crate::shortmem::Point::Side)?;
             self.closed_side(side);
-            *place = Some(list.clone());
-            Ok(list)
+            Ok(place.insert(list).list.clone())
         })
     }
 
@@ -12745,9 +12835,10 @@ impl HostList {
         }
         self.notes.lock().unwrap_or_else(|e| e.into_inner()).clear();
         if dred_on()
+            && let Some(object) = self.sent_as()
             && let Some(map) = CLOSED_NOTES.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
         {
-            map.remove(&(self.raw.as_raw() as usize));
+            map.remove(&(object.as_raw() as usize));
         }
         {
             let mut scratch = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
@@ -14244,6 +14335,17 @@ impl HostList {
         (at, s.used) = scratch_span(s.used, len, align);
         let place = place.then(|| (lent(&s.chunks[s.current].0.buffer), at));
         Some((place, gpu + at, (data + at as usize) as *mut u8))
+    }
+
+    /// What the list keeps on the card for its next recording: the bytes of its constants' buffer
+    /// ([`HostList::card_constants`]) and of its indirect arguments', as D3D12 places them.
+    pub(crate) fn card_kept(&self) -> [u64; 2] {
+        // SAFETY: a live buffer.
+        let bytes = |b: &ID3D12Resource| unsafe { b.GetDesc() }.Width.next_multiple_of(64 << 10);
+        [
+            self.card_constants.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, |c| bytes(&c.0)),
+            self.indirect_args.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, |a| bytes(&a.0)),
+        ]
     }
 
     /// The bytes of scratch chunks the list holds now (after a reset:

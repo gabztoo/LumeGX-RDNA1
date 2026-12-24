@@ -1490,10 +1490,13 @@ mod tests {
         let job = Arc::new(Job::new(0, Ops::default(), None));
         job.state.store(RUNNING, Release);
         // Begun by another thread: a settle waits until that thread tells it done.
+        let (waits, waiting) = std::sync::mpsc::channel();
         let waiter = {
             let job = job.clone();
-            std::thread::spawn(move || job.settle(&mut || {}))
+            std::thread::spawn(move || job.settle(&mut || waits.send(()).unwrap()))
         };
+        // (Told by the settle itself: on a busy PC the thread may start later than any fixed time, and find the job done.)
+        waiting.recv().unwrap();
         std::thread::sleep(std::time::Duration::from_millis(20));
         assert!(!waiter.is_finished());
         job.state.store(DONE, Release);

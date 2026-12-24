@@ -158,6 +158,7 @@ mod meshrecords;
 pub mod lighting;
 pub mod list;
 mod listguard;
+mod listpool;
 #[cfg(feature = "diagnostics")]
 mod loopreport;
 pub mod object;

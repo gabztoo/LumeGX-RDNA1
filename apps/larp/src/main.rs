@@ -17,6 +17,7 @@ mod mods;
 mod ownheap;
 #[cfg(windows)]
 mod nvprofile;
+mod phaseorder;
 mod pieces;
 mod run;
 mod shader;
