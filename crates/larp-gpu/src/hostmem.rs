@@ -406,6 +406,30 @@ pub(crate) fn now() -> Account {
     Account { pools, free, streamed_free }
 }
 
+/// What the layer holds on the card apart from what streams in and out as
+/// the player moves (the streamed textures, the geometry pieces and the
+/// heaps' free space), in bytes: steady while nothing is changed. For the
+/// `F10` menu's figures of what a setting takes.
+pub fn steady_card_bytes() -> u64 {
+    let (a, card) = (now(), Place::Card as usize);
+    let moving = a.free[card]
+        .saturating_add(a.pools[Pool::Streamed as usize][card])
+        .saturating_add(a.pools[Pool::Geometry as usize][card]);
+    a.total(Place::Card).saturating_sub(moving)
+}
+
+/// The same by the system's count of the card's memory, with what
+/// upscalers and frame generation take for themselves; and how much is left
+/// of the budget. None where the system does not say.
+pub fn steady_card_use() -> Option<[u64; 2]> {
+    let [own, _] = crate::host::host()?.video_memory_groups()?;
+    let (a, card) = (now(), Place::Card as usize);
+    let moving = a.free[card]
+        .saturating_add(a.pools[Pool::Streamed as usize][card])
+        .saturating_add(a.pools[Pool::Geometry as usize][card]);
+    Some([own[1].saturating_sub(moving), own[0].saturating_sub(own[1])])
+}
+
 /// The title's write-combined heap's allocator object, 0 until named
 /// ([`title_wc_heap`]).
 static TITLE_WC_HEAP: AtomicU64 = AtomicU64::new(0);

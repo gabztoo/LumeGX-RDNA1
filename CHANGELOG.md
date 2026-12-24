@@ -10,6 +10,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 #### Fixed
 - **Home's *Upscaling* list shows both of HelixSR's networks.** With Preset K installed beside Model E the list only said "(HelixSR)", and the choice between them stood on the Quality page alone. Each DLSS mode now has both next to it, and one click picks the mode and the network.
 
+### F10 menu
+
+#### Added
+- **How much a graphics setting weighs, beside its name.** Three small bars in the list, and at the right a meter: Low, Medium, High, None or Not measured, whether it loads the graphics card, its memory or the processor, and which values are lighter or heavier than the default. It is a guide, not a promise of frames: the ratings come from what the project has measured and from 1691 players' logs of 1.0.14, most of them from RX 5000 cards. Cards that trace rays have their own ratings for lighting, global illumination and reflections, the last two "Not measured" until there are logs from such cards.
+- **What a setting takes of the graphics card's memory, measured on your own PC.** Stand still with F10 open for a few seconds, change a setting and wait about 15 seconds: each value tried then says how many MB more or less it takes than the one set now. The figures are kept in `vram_measured.ini` beside the settings. Settings that go by what is around you (textures, distances, crowds) and those that need a restart have none. Not seen in the game yet.
+
 ## [1.0.14] - 2026-12-23
 
 Fixes and options on top of 1.0.13, many of them for faults from players' logs: a full memory, frame generation, light at night, less of the card's memory in use, and options that did not do what they said. "Not seen in the game yet" says that nobody has met the fault with the fix to confirm that it is gone. The game's shaders are translated again once after this update.
