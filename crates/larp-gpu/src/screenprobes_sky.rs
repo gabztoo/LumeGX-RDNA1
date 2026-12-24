@@ -220,7 +220,7 @@ fn pipes(device: &ID3D12Device, pass: &Pass) -> Option<&'static Pipes> {
 }
 
 /// A buffer the CPU reads back.
-fn readback(device: &ID3D12Device, bytes: u64) -> windows::core::Result<ID3D12Resource> {
+pub(super) fn readback(device: &ID3D12Device, bytes: u64) -> windows::core::Result<ID3D12Resource> {
     let mut made: Option<ID3D12Resource> = None;
     // SAFETY: a plain creation; the out pointer is ours.
     unsafe {
@@ -458,7 +458,7 @@ fn plane_words(words: &[u32], records: &[[f32; 16]], frame: u32) -> String {
 
 /// The scene's depth a trace read, kept weakly for the reflections' fill and the history fill.
 pub(super) fn note_depth(copy: &Arc<crate::resource::HostTexture>) {
-    *DEPTH.lock().unwrap_or_else(|e| e.into_inner()) = Some(Held { copy: Arc::downgrade(copy) });
+    *DEPTH.lock().unwrap_or_else(|e| e.into_inner()) = Some(Held::of(copy));
 }
 
 /// The depth last noted, if it still lives.
@@ -484,7 +484,7 @@ pub(crate) fn reflections_filled(list: &HostList, state: &mut crate::draw::State
     if d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || d.DepthOrArraySize != 1 {
         return;
     }
-    let (Some(cube_copy), Some(resolved_copy), Some(depth_copy)) = (held(&SKY_CUBE), held(&RESOLVED), held(&DEPTH)) else {
+    let (Some(cube_copy), Some(resolved_copy), Some(depth_copy)) = (sky_cube_held(), resolved_light(), held(&DEPTH)) else {
         static SAID: AtomicU64 = AtomicU64::new(0);
         if SAID.fetch_add(1, Relaxed) == 600 {
             tracing::warn!("reflections' fill: no sky cube, resolved light or depth seen (the reflections' fill); left as they are");
@@ -502,7 +502,7 @@ pub(crate) fn reflections_filled(list: &HostList, state: &mut crate::draw::State
         crate::list::reads_kept(list, copy);
     }
     let (width, height) = (d.Width as u32, d.Height);
-    let (cpu, table) = pass.table(&host.device);
+    let (cpu, table) = pass.table_for(list, &host.device);
     let at = |k: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu + (k * pass.step) as usize };
     let exits = super::exits();
     let mut constants = [0u32; CONSTANTS as usize];
@@ -581,7 +581,7 @@ mod tests {
     #[test]
     #[ignore = "needs a D3D12 device"]
     fn a_curtain_at_the_opening_shuts_it() {
-        let entry = "\nRWByteAddressBuffer plane_out : register(u9);\n[numthreads(1, 1, 1)]\nvoid plane_check(uint3 id : SV_DispatchThreadID)\n{\n    float4 c0 = asfloat(portals.Load4(id.x * 64)), c1 = asfloat(portals.Load4(id.x * 64 + 16));\n    float4 c2 = asfloat(portals.Load4(id.x * 64 + 32)), c3 = asfloat(portals.Load4(id.x * 64 + 48));\n    float3 probe = asfloat(uint3(g4_unused0, g4_unused1, g4_unused2));\n    int3 origin = int3(floor(probe / occ_cell)) - int(occ_cells / 2);\n    uint shut, total;\n    float open = opening_plane_open(c0.xyz, c1.xyz, c2.xyz, c3.xyz, c0.w >= 4, probe, origin, shut, total);\n    plane_out.Store3(id.x * 12, uint3(asuint(open), shut, total));\n}\n";
+        let entry = "\nRWByteAddressBuffer plane_out : register(u9);\n[numthreads(1, 1, 1)]\nvoid plane_check(uint3 id : SV_DispatchThreadID)\n{\n    float4 c0 = asfloat(portals.Load4(id.x * 64)), c1 = asfloat(portals.Load4(id.x * 64 + 16));\n    float4 c2 = asfloat(portals.Load4(id.x * 64 + 32)), c3 = asfloat(portals.Load4(id.x * 64 + 48));\n    float3 probe = asfloat(uint3(g4_unused0, g4_unused1, g4_unused2));\n    int3 origin = int3(floor(probe / occ_cell)) - int(occ_cells / 2);\n    uint shut, total;\n    float open = opening_plane_open(opening_plane(c0.xyz, c1.xyz, c2.xyz, c3.xyz, c0.w >= 4, origin), opening_centre(c0.xyz, c1.xyz, c2.xyz, c3.xyz, c0.w >= 4), probe, shut, total);\n    plane_out.Store3(id.x * 12, uint3(asuint(open), shut, total));\n}\n";
         let text = format!("{}{entry}", super::super::source_with(false, false, &[]));
         let code = crate::host::compile(&text, s!("plane_check"), s!("cs_5_1")).expect("the check compiles");
         let probe = [2.0f32, 2.0, 1.5];

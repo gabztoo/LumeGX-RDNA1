@@ -4,9 +4,8 @@
 // light list (CS_PrescalarizeLightLoop's t1+4, a tile of 8 x 8 pixels at any render size, a word of a range then 12 words
 // of a bit a lamp), the interior and exterior gates (record +0x18 bits 20 and 21 against the stencil's room bit),
 // the clip planes (bit 24, +0xa0), the range window, the near fade, the shape of each type (a sphere, a spot with
-// its cone and beam, a tube, a rectangle by its corners' form factor) and the title's shadow masks (the mask
-// program's t1+14, a word a block of 8 x 8 pixels and mask slot, slot-major), held to the lamp's mask strength
-// (+0x63). The mean of that light over the probes inside a room (the player's figure left out) and the mean
+// its cone and beam, a tube, a rectangle by its corners' form factor). The lamps count unshadowed: the title makes
+// their shadow masks after this pass, over memory other targets take before the next one. The mean of that light over the probes inside a room (the player's figure left out) and the mean
 // G-buffer colour there give the level a room's bounce reaches: BOUNCE x rho / (1 - rho) x the mean lamp light,
 // every bounce of an enclosed room. A ray of a probe inside a room that reaches nothing on screen takes that level;
 // with the openings (the set's openings) the daylight they let in adds its own fill, OPEN_FILL x that light;
@@ -20,7 +19,6 @@
 
 static const uint HY_LAMP_TERM = 1u << 16;    // the term is on, the light list bound
 static const uint HY_LAMP_ALBEDO = 1u << 17;  // the G-buffer's colour (t9) is bound
-static const uint HY_LAMP_MASKS = 1u << 18;   // the title's shadow masks (t14) are bound
 static const uint HY_LAMP_VOLUME = 1u << 19;  // the light list is a 3D texture (t15), not an array (t13)
 // The levels held steady (LARP_PROBE_STEADY_LEVEL): the same probes sampled every frame, and a kept level eased by
 // STEADY_SHARE a frame towards a value within STEADY_JUMP EV of it, by the usual share beyond that (a lamp switched,
@@ -34,9 +32,8 @@ static const float STEADY_JUMP = 1.0;
 // level up to 9 EV in a frame as the camera turned, and the indirect light with it, the player's figure left behind.
 static const uint HY_LAMP_OUTLIER = 1u << 25;
 static const float LAMP_OUTLIER_K = 4;
-// The light list and the shadow masks, as the title's programs wrote them.
+// The light list, as the title's program wrote it.
 Texture2DArray<uint> lamp_list : register(t13);
-Texture2D<uint> lamp_masks : register(t14);
 Texture3D<uint> lamp_list_volume : register(t15);
 
 // The level's place in `sky`, past the unused texels: the lamps' mean light inside (rgb, the scene's units) and the
@@ -125,8 +122,8 @@ uint lamp_list_word(uint2 tile, uint slice) {
 }
 
 // The title's diffuse light of lamp record `i` at camera-relative `p` with normal `n` (the scene's units, before
-// the G-buffer's colour), its shadow mask read at block `block`.
-float3 lamp_light(uint i, float3 p, float3 n, bool inside, uint2 block) {
+// the G-buffer's colour), unshadowed.
+float3 lamp_light(uint i, float3 p, float3 n, bool inside) {
     // The list may be another frame's than the records: a lamp past the records bound (0: not given) is none. They are
     // a root view, whose reads D3D12 does not keep inside the buffer.
     if (i >= (lamps_held != 0 ? lamps_held : 384u)) return 0;
@@ -151,15 +148,6 @@ float3 lamp_light(uint i, float3 p, float3 n, bool inside, uint2 block) {
             cp *= t * t;
         }
         vis *= (bits >> 27) & 1 ? 1 - cp : cp;
-    }
-    uint slot = lamps.Load(at + 0x54) & 0x1ff;
-    // The masks: 48 slots side by side, each as wide as the frame's blocks across.
-    uint mw, mh;
-    lamp_masks.GetDimensions(mw, mh);
-    if (slot < 48 && (hygiene & HY_LAMP_MASKS) != 0 && block.x < mw / 48 && block.y < mh) {
-        uint w = lamp_masks[uint2(slot * (mw / 48) + block.x, block.y)];
-        float sh = w == 0 ? 0 : (w == 0xf || w == 0xffffffffu) ? 1 : 0.5;
-        vis *= 1 + (sh - 1) * (lamp_byte(at, 0x63) / 255.0);
     }
     if (!(vis > 0)) return 0;
     float f0c = lamp_half(at, 12);
@@ -241,7 +229,7 @@ float3 lamps_at(float3 p, float3 n, bool inside, int2 pixel) {
         while (m != 0) {
             uint b = firstbitlow(m);
             m &= m - 1;
-            sum += lamp_light(s * 32 + b, p, n, inside, block);
+            sum += lamp_light(s * 32 + b, p, n, inside);
         }
     }
     return sum;
@@ -256,7 +244,8 @@ groupshared float2 lamp_rho[256];
 [numthreads(256, 1, 1)]
 void lamp_level(uint3 tid : SV_GroupThreadID)
 {
-    if (!room_level_on()) return;
+    // (Off: no probe is read. The way out is behind the group's barriers: Windows' software device cannot leave before.)
+    uint rounds = room_level_on() ? LAMP_SAMPLES / 256 : 0;
     float2 size = render_size();
     float3x3 r = basis();
     int2 hi = int2(size) - 1;
@@ -267,6 +256,7 @@ void lamp_level(uint3 tid : SV_GroupThreadID)
     float4 seen[LAMP_SAMPLES / 256];
     for (uint k = 0; k < LAMP_SAMPLES / 256; k++) {
         seen[k] = float4(0, 0, 0, -1);
+        if (k >= rounds) continue;
         uint p = (tid.x + 256 * k) * stride + ((hygiene & HY_STEADY) != 0 ? 0 : (value * 7919u + tid.x * 13u) % stride);
         if (p >= probes) continue;
         uint3 w = records.Load3(p * 12);
@@ -321,7 +311,7 @@ void lamp_level(uint3 tid : SV_GroupThreadID)
         if (tid.x < s) { lamp_in[tid.x] += lamp_in[tid.x + s]; lamp_out[tid.x] += lamp_out[tid.x + s]; lamp_rho[tid.x] += lamp_rho[tid.x + s]; }
         GroupMemoryBarrierWithGroupSync();
     }
-    if (tid.x != 0) return;
+    if (tid.x != 0 || rounds == 0) return;
     float4 age = asfloat(sky.Load4(LAMP_AT + 32));
     // HY_ROBUST: a cut takes this frame's level whole, not eased from the view before, and drops only what it has none of.
     bool fresh = (hygiene & (HY_RESET | HY_ROBUST)) == (HY_RESET | HY_ROBUST);
@@ -381,7 +371,10 @@ void lamp_level(uint3 tid : SV_GroupThreadID)
 // to them): inside, the room's bounce level BOUNCE x rho / (1 - rho) x the lamps' mean light, plus, with the
 // openings, OPEN_FILL x theirs (`ground`: the cube's ground level, the scene's units) (`own`, the probe's hits,
 // is not used); outside, one bounce of the outside lamps (rho x their mean light). `light` stays where it is brighter.
-float3 lamp_term_miss(float3 light, bool inside, float4 own, float inv_k, float ground) {
+#ifdef TRACE_WHOLE
+#define lamp_level_miss lamp_term_miss
+#endif
+float3 lamp_level_miss(float3 light, bool inside, float4 own, float inv_k, float ground) {
     if (!(inside ? room_level_on() : lamp_term_on()) || !(inv_k > 0 && inv_k < 1e20)) return light;
     float4 m = asfloat(sky.Load4(LAMP_AT + (inside ? 0 : 16)));
     if (!(m.w > 0) || !all(abs(m) < 1e30)) return light;
@@ -398,3 +391,10 @@ float3 lamp_term_miss(float3 light, bool inside, float4 own, float inv_k, float 
     float3 level = ((inside ? k_bounce() * m.w / (1 - m.w) : m.w) * m.rgb + fill) * inv_k;
     return dot(light, LUMA) >= dot(level, LUMA) ? light : level;
 }
+#ifndef TRACE_WHOLE
+// The same for the trace: the level is the frame's, worked out once ([`frame_level`], 0 with none).
+float3 lamp_term_miss(float3 light, bool inside, float4 own, float inv_k, float ground) {
+    float3 level = frame_level(inside);
+    return dot(light, LUMA) >= dot(level, LUMA) ? light : level;
+}
+#endif

@@ -91,9 +91,8 @@ Texture2D<uint2> stencil : register(t1);
 // the set's openings, G4 bits 1 and 2) it is not part of the room: a probe's or a mirror's ray passes it, it marks no
 // cell of the occupancy grid and counts in no kept mean, so the figure walking in front of a door or a window
 // neither shades the room nor sets its level.
-bool figure_at(int2 at) {
-    return has_stencil != 0 && (g4_word & 3u) != 0 && (stencil[at].g & 0x43u) == 0x41u;
-}
+bool figure_of(uint g) { return (g4_word & 3u) != 0 && (g & 0x43u) == 0x41u; }
+bool figure_at(int2 at) { return has_stencil != 0 && figure_of(stencil[at].g); }
 ByteAddressBuffer camera : register(t2);
 ByteAddressBuffer k_now : register(t3);
 ByteAddressBuffer k_before : register(t4);
@@ -333,6 +332,14 @@ uint pack_normal(float3 n, uint rest) {
     return b.x | (b.y << 8) | (b.z << 16) | (rest & 0xff000000u);
 }
 
+// What every thread of a trace would work out alike is worked out once by `trace_frame`, right before it, into `sky`'s
+// last part. The record: the sky cube's ground level and sky level; the kept sky (this frame's units; w 1 where held); the
+// light a ray that reaches nothing takes at least, inside (w: the most a sky sample counts for) and outside; the inverse
+// of the view; last frame's view as `last_view` gives it.
+static const uint TRACE_AT = 256 + 64 * 64 * 16 + 96 + 13664256 + 319520;
+float4 frame_word(uint k) { return asfloat(sky.Load4(TRACE_AT + k * 16)); }
+float3 frame_level(bool inside) { return frame_word(inside ? 2 : 3).rgb; }
+float3x3 frame_inverse() { return float3x3(frame_word(4).xyz, frame_word(5).xyz, frame_word(6).xyz); }
 // The mean colour of the sky seen last frame (where this frame's depth is 0), carried over when none is seen.
 // Kept in the scene's own units (last frame's colour x its k), so frames of other exposures in between
 // do not leave it in a stale unit; the trace brings it to this frame's (x 1 / k).
@@ -508,39 +515,29 @@ bool through(float z, float frame) {
     return exit_deep != 0 ? (frame > 0 && z >= 1.1 * frame) : z >= 0.9 * frame;
 }
 
-// The farthest surface within 32 pixels of a sky pixel (320 with exit_deep), along the four axes (0: none, all sky); the
-// pixels at the title's 1088 rows, scaled with the render height. It stops early once a ray at depth z is not through a
-// frame that far: a farther one could not make it through.
-float frame_depth(int2 at, int2 hi, uint reach_steps, float z) {
+// The farthest surface within 32 pixels of a pixel (320 with exit_deep), along the four axes (0: none, all sky); with
+// `room` of the room's own alone. The pixels at the title's 1088 rows, scaled with the render height. It stops early once
+// a ray at depth z is not through a frame that far: a farther one could not make it through.
+float frame_depth(int2 at, int2 hi, uint reach_steps, float z, bool room) {
     float far = 0;
     float s = pixel_scale();
     const int2 axes[4] = { int2(1, 0), int2(-1, 0), int2(0, 1), int2(0, -1) };
     const int steps_out[6] = { 4, 12, 32, 80, 160, 320 };
     [unroll] for (uint a = 0; a < 4; a++) {
-        [unroll] for (uint k = 0; k < 6; k++) {
-            if (k >= reach_steps) break;
-            float d = depth[clamp(at + axes[a] * scaled_px(steps_out[k], s), 0, hi)];
-            if (d > 0) { far = max(far, lin_depth(d)); break; }
+        // (Three places are read together: one at a time each waited for the one before.)
+        float met = 0;
+        [unroll] for (uint k = 0; k < 6; k += 3) {
+            [branch] if (k < reach_steps && met == 0) {
+                float3 d;
+                [unroll] for (uint m = 0; m < 3; m++) {
+                    int2 c = clamp(at + axes[a] * scaled_px(steps_out[k + m], s), 0, hi);
+                    d[m] = depth[c];
+                    if (room && (stencil[c].g & stencil_bits) == 0) d[m] = 0;
+                }
+                met = d.x > 0 ? d.x : (d.y > 0 ? d.y : max(d.z, 0));
+            }
         }
-        if (far > 0 && !through(z, far)) break;
-    }
-    return far;
-}
-
-// The farthest surface of the room within 32 pixels of a pixel outside it (320 with exit_deep), along the four
-// axes (0: none). It stops early as `frame_depth` does.
-float room_frame_depth(int2 at, int2 hi, uint reach_steps, float z) {
-    float far = 0;
-    float s = pixel_scale();
-    const int2 axes[4] = { int2(1, 0), int2(-1, 0), int2(0, 1), int2(0, -1) };
-    const int steps_out[6] = { 4, 12, 32, 80, 160, 320 };
-    [unroll] for (uint a = 0; a < 4; a++) {
-        [unroll] for (uint k = 0; k < 6; k++) {
-            if (k >= reach_steps) break;
-            int2 c = clamp(at + axes[a] * scaled_px(steps_out[k], s), 0, hi);
-            float d = depth[c];
-            if (d > 0 && (stencil[c].g & stencil_bits) != 0) { far = max(far, lin_depth(d)); break; }
-        }
+        if (met > 0) far = max(far, lin_depth(met));
         if (far > 0 && !through(z, far)) break;
     }
     return far;
@@ -583,6 +580,46 @@ float light_ceiling(bool hit, bool exited, bool inside, int2 stop_at, float3 dir
 static const uint HY_LOCAL_CAP = 1u << 23;
 static const float LOCAL_K = 8;
 
+// The kept sky in this frame's units (w 1; 0 where none is held).
+float4 sky_kept(float inv_k) {
+    float4 seen_sky = asfloat(sky.Load4(0));
+    bool ok = seen_sky.w > 0 && all(seen_sky.rgb == seen_sky.rgb) && inv_k > 0 && inv_k < 1e20;
+    return ok ? float4(seen_sky.rgb * inv_k, 1) : 0;
+}
+// The trace's record of the frame (see `frame_word`).
+[numthreads(1, 1, 1)]
+void trace_frame()
+{
+    float inv_k = asfloat(k_now.Load(4));
+    CubeLevels cube = cube_levels();
+    float ground_level = open_level_on() ? dot(cube.ground, LUMA) : 0;
+    sky.Store4(TRACE_AT, asuint(float4(cube.ground, cube.sky)));
+    sky.Store4(TRACE_AT + 16, asuint(sky_kept(inv_k)));
+    sky.Store4(TRACE_AT + 32, asuint(float4(lamp_level_miss(0, true, 0, inv_k, ground_level), sun_most(asfloat(sky.Load4(0)), inv_k))));
+    sky.Store4(TRACE_AT + 48, asuint(float4(lamp_level_miss(0, false, 0, inv_k, ground_level), 0)));
+    float3x3 inv = inverse3(basis());
+    View v = last_view();
+    sky.Store4(TRACE_AT + 256 + 256 * 16, uint4(0, 0, 0, 0));
+    [unroll] for (uint k = 0; k < 3; k++) {
+        sky.Store4(TRACE_AT + 64 + 16 * k, asuint(float4(inv[k], v.moved[k])));
+        sky.Store4(TRACE_AT + 112 + 16 * k, asuint(float4(v.inv[k], k == 0 ? v.size.x : (k == 1 ? v.size.y : (v.ok ? 1 : 0)))));
+    }
+}
+CubeLevels frame_cube() {
+    CubeLevels c;
+    c.ground = frame_word(0).rgb;
+    c.sky = frame_word(0).w;
+    return c;
+}
+View frame_view() {
+    float4 a = frame_word(7), b = frame_word(8), c = frame_word(9);
+    View v;
+    v.inv = float3x3(a.xyz, b.xyz, c.xyz);
+    v.moved = float3(frame_word(4).w, frame_word(5).w, frame_word(6).w);
+    v.size = float2(a.w, b.w);
+    v.ok = c.w != 0;
+    return v;
+}
 
 #ifdef KEPT_LIGHT
 // The light kept by its place in the world (`screenprobes_kept.hlsli`, pasted at the end): what a ray takes where it
@@ -604,18 +641,85 @@ static const uint HY_STREET = 1u << 28;
 float4 street_light(float3 p);
 #endif
 
-// A group a probe slot, a thread a texel: the ray along the texel's direction marched against the depth.
+// The probes that trace, by kind: inside a room, outside, and outside by night (where the light kept by place is taken).
+// The trace is a program for each, made from the one text with its kind defined, so it holds nothing the others need.
+// `trace_lists` puts a trace's probes in the lists of their kinds: how many of each (16 bytes behind the openings'
+// planes), then the places of the rooms' from the front of one list and of the others' from its end (a trace has only
+// one of the kinds outside). A probe that was not placed is in none.
+static const uint LISTS_AT = TRACE_AT + 256 + 256 * 16;
+static const uint LIST_AT = LISTS_AT + 16;
+static const uint KIND_ROOM = 0;
+static const uint KIND_STREET = 1;
+static const uint KIND_NIGHT = 2;
+// The probes the lists hold. With more (a picture past 4K) there are none: each kind's trace goes over all probes and
+// takes those of its kind.
+static const uint LISTED = 131072;
+bool room_at(int2 pixel) {
+    return has_stencil != 0 && (stencil[clamp(pixel, 0, int2(render_size()) - 1)].g & stencil_bits) != 0;
+}
+// The kind of a placed probe, from its record.
+uint kind_of(uint w) {
+    if (room_at(int2(w & 0x1fff, (w >> 13) & 0x1fff))) return KIND_ROOM;
+#ifdef KEPT_LIGHT
+    float inv_k = asfloat(k_now.Load(4));
+    if ((hygiene & HY_KEPT) != 0 && inv_k > 0 && inv_k < 1e20 && kept_night() > 0) return KIND_NIGHT;
+#endif
+    return KIND_STREET;
+}
+[numthreads(64, 1, 1)]
+void trace_lists(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
+{
+    uint p = probe_of(gid) * 64 + gi;
+    if (p >= probes) return;
+    uint2 w = records.Load2(p * 12);
+    bool active = asfloat(w.y) >= 0;
+    uint kind = active ? kind_of(w.x) : KIND_STREET;
+#ifdef KEPT_LIGHT
+    // The other traces say what air their probe has.
+    if ((hygiene & HY_KEPT) != 0 && kind == KIND_STREET) air_told(p, false, false);
+#endif
+    if (!active || probes > LISTED) return;
+    uint n;
+    sky.InterlockedAdd(LISTS_AT + kind * 4, 1, n);
+    sky.Store(LIST_AT + (kind == KIND_ROOM ? n : probes - 1 - n) * 4, p);
+}
+// The dispatches over the lists (`words`): three times rows of groups, as `probe_of` has them.
+[numthreads(1, 1, 1)]
+void trace_groups()
+{
+    for (uint k = 0; k < 3; k++) {
+        uint n = probes > LISTED ? probes : sky.Load(LISTS_AT + k * 4);
+        words.Store3(k * 12, uint3(min(n, GROUPS_ROW), (n + GROUPS_ROW - 1) / GROUPS_ROW, 1));
+    }
+}
+
+#if defined(TRACE_STREET)
+static const uint TRACE_KIND = KIND_STREET;
+#elif defined(TRACE_NIGHT)
+static const uint TRACE_KIND = KIND_NIGHT;
+#else
+static const uint TRACE_KIND = KIND_ROOM;
+#endif
+
+// A group a probe of the kind's list, a thread a texel: the ray along the texel's direction marched against the depth.
 [numthreads(8, 8, 1)]
 void trace(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_GroupIndex)
 {
-    // No return before the group's barriers: an inactive probe's threads march nothing and write nothing.
-    uint p = probe_of(gid);
+    // No return before the group's barriers: the threads past the list's end march nothing and write nothing.
+    uint nth = probe_of(gid);
+    uint p = probes;
+    [branch] if (probes > LISTED) {
+        uint2 at = nth < probes ? records.Load2(nth * 12) : uint2(0, asuint(-1.0));
+        if (asfloat(at.y) >= 0 && kind_of(at.x) == TRACE_KIND) p = nth;
+    } else if (nth < sky.Load(LISTS_AT + TRACE_KIND * 4)) {
+        p = sky.Load(LIST_AT + (TRACE_KIND == KIND_ROOM ? nth : probes - 1 - nth) * 4);
+    }
     uint3 w = p < probes ? records.Load3(p * 12) : uint3(0, asuint(-1.0), 0);
     float z = asfloat(w.y);
     bool active = z >= 0;
     float2 size = render_size();
     float3x3 r = basis();
-    float3x3 inv = inverse3(r);
+    float3x3 inv = frame_inverse();
     int2 pixel = int2(w.x & 0x1fff, (w.x >> 13) & 0x1fff);
     float3 n = unpack_normal(w.z);
     // HY_JITTER: the ray drawn at a place within its texel's cell, another each frame and probe.
@@ -644,17 +748,19 @@ void trace(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_Gr
     bool hit = false;
     // A hit whose surface last frame did not show there (HY_REPROJECT).
     bool rejected = false;
-    View before = last_view();
+    View before = frame_view();
     float3 light = 0;
     int2 hi = int2(size) - 1;
     float last = 0;
     // The sky pixel the ray last crossed on screen (an opening it left through), and whether it crossed one.
     int2 sky_at = 0;
     bool sky_crossed = false;
-    bool inside = has_stencil != 0 && (stencil[clamp(pixel, 0, hi)].g & stencil_bits) != 0;
+    // The steps at which it may have (a bit each).
+    uint over = 0;
+    const bool inside = TRACE_KIND == KIND_ROOM;
 #ifdef KEPT_LIGHT
     // The light of the air about the probe (this frame's units) and the share of it taken: whole inside, by night outside.
-    float kept_share = active && (hygiene & HY_KEPT) != 0 && inv_k_now > 0 && inv_k_now < 1e20 ? (inside ? 1 : kept_night()) : 0;
+    float kept_share = TRACE_KIND != KIND_STREET && active && (hygiene & HY_KEPT) != 0 && inv_k_now > 0 && inv_k_now < 1e20 ? (inside ? 1 : kept_night()) : 0;
     air_about(gi, p, kept_share > 0 && (g4_flags & G4_OCC) != 0, position(r, pixel, z, size), n);
     GroupMemoryBarrierWithGroupSync();
     if (kept_share > 0 && gi < 6) air_face(gi, inside);
@@ -677,7 +783,7 @@ void trace(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_Gr
     // the room's level instead: a hit takes at least its colour times the light a ray that reaches nothing takes
     // (the lamps' bounce level and the openings' fill), worked out once for the probe before the march.
     // The sky cube's levels, read once (0 where it is not bound).
-    CubeLevels cube = cube_levels();
+    CubeLevels cube = frame_cube();
     float ground_level = open_level_on() ? dot(cube.ground, LUMA) : 0;
     bool floor_on = active && inside && (g4_flags & G4_OPENINGS) != 0 && (hygiene & (HY_LOOP | HY_LAMP_ALBEDO)) != 0;
     float3 floor_light = floor_on ? lamp_term_miss(0, true, 0, inv_k_now, ground_level) : 0;
@@ -692,33 +798,42 @@ void trace(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_Gr
     int2 stop_at = 0;
     // The ray ends on a vehicle's unseen side (CAR_SHADE).
     bool in_vehicle = false;
+    // The depth at this step and the next three (inside the stencil too), read together: read a step at a time each step
+    // waited for its own.
+    float4 ahead = 0;
+    uint4 ahead_g = 0;
     for (uint i = 1; i <= (active ? steps : 0); i++) {
         float f = float(i) / steps;
         float t = reach * f * f + 0.03;
         float3 q = project(inv, origin + dir * t, size);
         if (q.z <= 0.05 || any(q.xy < 0) || any(q.xy > size - 1)) break;
-        float d = depth[int2(q.xy)];
+        uint lane = (i - 1) & 3;
+        [branch] if (lane == 0) {
+            [unroll] for (uint m = 0; m < 4; m++) {
+                float fm = float(i + m) / steps;
+                int2 at = int2(clamp(project(inv, origin + dir * (reach * fm * fm + 0.03), size).xy, 0, size - 1));
+                ahead[m] = depth[at];
+                if (inside) ahead_g[m] = stencil[at].g;
+            }
+        }
+        float d = ahead[lane];
+        uint g = ahead_g[lane];
         if (d <= 0) {
             // Over an opening in the picture. The ray leaves through it only once it is as deep as the
             // opening's frame (the farthest surface beside it): before that it only passes in front of it.
-            // (Inside only: a ray outside never takes the daylight it crossed.)
-            if (inside && (exit_frame == 0 || through(q.z, frame_depth(int2(q.xy), hi, exit_deep != 0 ? 6 : 3, q.z)))) { sky_at = int2(q.xy); sky_crossed = true; }
+            // (Inside only: a ray outside never takes the daylight it crossed.) Looked at behind the march.
+            if (inside) over |= 1u << (i - 1);
             last = t;
             continue;
         }
         float zs = lin_depth(d);
         // In front of a surface outside the room, seen through an opening: the ray leaves there too. (Over the
         // figure: what lies behind it is not known; the ray goes on, neither leaving nor stopping there.)
-        if (exit_outdoors != 0 && inside && q.z < zs) {
-            uint g = stencil[int2(q.xy)].g;
-            if ((g & stencil_bits) == 0 && !((g4_word & 3u) != 0 && (g & 0x43u) == 0x41u)
-                && (exit_frame == 0 || through(q.z, room_frame_depth(int2(q.xy), hi, exit_deep != 0 ? 6 : 3, q.z)))) {
-                sky_at = int2(q.xy);
-                sky_crossed = true;
-            }
-        }
+        if (exit_outdoors != 0 && inside && q.z < zs && (g & stencil_bits) == 0 && !figure_of(g)) over |= 1u << (i - 1);
         float thick = max(0.15, (t - last) * 1.5 + 0.02 * zs);
-        if (q.z > zs + 0.01 && q.z < zs + thick && !figure_at(int2(q.xy))) {
+        bool meets = q.z > zs + 0.01 && q.z < zs + thick;
+        [branch] if (meets) meets = inside ? !figure_of(g) : !figure_at(int2(q.xy));
+        [branch] if (meets) {
             // (HY_REPROJECT: a surface last frame did not show there counts as reaching nothing)
             float4 kept;
             int2 kt = kept_texel(int2(q.xy), d, zs, r, size, before, kept);
@@ -739,13 +854,25 @@ void trace(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_Gr
         }
 #ifdef CAR_SHADE
         // Behind the side of a vehicle the camera sees: the vehicle is there (ground outside only).
-        if (!inside && n.z > CAR_GROUND && q.z > zs + 0.01 && q.z < zs + CAR_DEPTH && vehicle_at(int2(q.xy))) {
-            in_vehicle = true;
-            hit_t = t;
-            break;
+        [branch] if (!inside && n.z > CAR_GROUND && q.z > zs + 0.01 && q.z < zs + CAR_DEPTH) {
+            if (vehicle_at(int2(q.xy))) {
+                in_vehicle = true;
+                hit_t = t;
+                break;
+            }
         }
 #endif
         last = t;
+    }
+    // A ray that met something left by no opening, whatever it crossed: only one that met nothing looks for the frames of
+    // what it crossed, from the last back to the first it was through.
+    [loop] while (over != 0 && !hit && !rejected && !sky_crossed) {
+        uint nth = firstbithigh(over);
+        over &= ~(1u << nth);
+        float f = float(nth + 1) / steps;
+        float3 q = project(inv, origin + dir * (reach * f * f + 0.03), size);
+        sky_at = int2(q.xy);
+        sky_crossed = exit_frame == 0 || through(q.z, frame_depth(sky_at, hi, exit_deep != 0 ? 6 : 3, q.z, depth[sky_at] > 0));
     }
     // Inside, a ray that left through an opening takes the daylight seen there.
     bool exited = active && !hit && !rejected && inside && sky_crossed && use_history;
@@ -757,7 +884,7 @@ void trace(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_Gr
     float3 exit_albedo = exited && (hygiene & HY_LOOP) != 0 ? albedo[sky_at].rgb : 0;
     float3 daylight = exited ? scrubbed(kept_light(kept_exit_colour.rgb, kept_exit, exit_albedo, share) * scale) : 0;
     // HY_SUN: the sky read on screen held under four times the sky's kept mean (this frame's units).
-    float sky_most = sun_most(asfloat(sky.Load4(0)), inv_k_now);
+    float sky_most = frame_word(2).w;
     if (exited && sky_d == 0) daylight = sun_held(daylight, sky_most);
     // HY_CEIL: a hit or an exit inside held under a soft ceiling of the light the room's rays are known to get.
     float ceiling_base = 0;
@@ -771,6 +898,7 @@ void trace(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_Gr
     // few rays only no longer takes the full daylight on them.
     float lum = dot(hit ? light : daylight, float3(0.2126, 0.7152, 0.0722));
     logs[gi] = float4((hit || capped_exit) ? float2(log2(max(lum, 1e-4)), 1) : 0, local_on ? float2(local_log, 1) : 0);
+    if (inside) openings_begin(gi);
     if (gi == 0) probe_albedo = active && !inside && (g4_flags & G4_SKY) != 0 ? local_albedo(pixel) : 0;
     GroupMemoryBarrierWithGroupSync();
     for (uint a = 32; a > 0; a >>= 1) {
@@ -900,10 +1028,10 @@ void trace(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_Gr
 #endif
 #endif
     } else if (active && !hit) {
-        float4 seen_sky = asfloat(sky.Load4(0));
         float inv_k = inv_k_now;
-        bool sky_ok = seen_sky.w > 0 && all(seen_sky.rgb == seen_sky.rgb) && inv_k > 0 && inv_k < 1e20;
-        float3 sky_mean = sky_ok ? seen_sky.rgb * inv_k : 0;
+        float4 kept_sky = frame_word(1);
+        bool sky_ok = kept_sky.w > 0;
+        float3 sky_mean = kept_sky.rgb;
         // HY_SKY_CUBE: no kept sky; the title's sky that way in its place (this frame's units).
         if (!sky_ok && (hygiene & HY_SKY_CUBE) != 0 && inv_k > 0 && inv_k < 1e20) sky_mean = cube_sky(dir) * inv_k;
         if (exited) {
@@ -950,14 +1078,17 @@ void trace(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_Gr
         uint2 at;
         if (atlas_at(p, tid.xy, at)) image[at] = e5(light);
     }
-    lights[gi] = float4(light, 1);
-    GroupMemoryBarrierWithGroupSync();
-    for (uint c = 32; c > 1; c >>= 1) {
-        if (active && gi < c) lights[gi] += lights[gi + c];
+    // (The mean is the filter's to write where it runs.)
+    [branch] if (!filtered) {
+        lights[gi] = float4(light, 1);
         GroupMemoryBarrierWithGroupSync();
+        for (uint c = 32; c > 1; c >>= 1) {
+            if (active && gi < c) lights[gi] += lights[gi + c];
+            GroupMemoryBarrierWithGroupSync();
+        }
     }
 #ifdef KEPT_LIGHT
-    if (gi == 0 && (hygiene & HY_KEPT) != 0) air_told(p, active && kept_share > 0, inside);
+    if (gi == 0 && active && (hygiene & HY_KEPT) != 0) air_told(p, kept_share > 0, inside);
 #endif
     if (gi == 0 && active) {
         float3 s = lights[0].rgb + lights[1].rgb;
@@ -1101,8 +1232,8 @@ void filter(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
 // a word a cell in `words` (1: leaves), rows of half the width. The pixel's normal is taken from the depth and
 // its mirror ray marched against the depth as a probe's is; it leaves once it is clearly behind the frame of an
 // opening (the sky, or a surface outside the room, behind it) and reaches nothing after. For the reflections:
-// on a host without ray queries every reflected ray misses, and only these see the sky. A ray that
-// has crossed an opening looks for no other frame (the word is the same: only a hit after it undoes the crossing).
+// on a host without ray queries every reflected ray misses, and only these see the sky. The openings' frames are looked
+// for behind the march, for the rays that met nothing, and only until one is found.
 [numthreads(8, 8, 1)]
 void reflect_exits(uint3 id : SV_DispatchThreadID)
 {
@@ -1122,36 +1253,49 @@ void reflect_exits(uint3 id : SV_DispatchThreadID)
         float3 dir = reflect(normalize(p), n);
         float3 origin = p + n * (0.02 + 0.004 * z);
         float last = 0;
-        bool crossed = false;
+        // The steps over the sky or a surface outside the room (a bit each).
+        uint over = 0;
         bool hit = false;
+        // (Four steps' depth and stencil read together, as in the trace.)
+        float4 ahead = 0;
+        uint4 ahead_g = 0;
         for (uint i = 1; i <= 32; i++) {
             float f = float(i) / 32;
             float t = 12 * f * f + 0.03;
             float3 q = project(inv, origin + dir * t, size);
             if (q.z <= 0.05 || any(q.xy < 0) || any(q.xy > size - 1)) break;
-            int2 at = int2(q.xy);
-            float ds = depth[at];
-            if (ds > 0 && figure_at(at)) { last = t; continue; }
-            if (ds <= 0) {
-                [branch] if (!crossed)
-                {
-                    float frame = frame_depth(at, hi, 6, q.z);
-                    if (frame > 0 && q.z >= 1.1 * frame) crossed = true;
+            uint lane = (i - 1) & 3;
+            [branch] if (lane == 0) {
+                [unroll] for (uint m = 0; m < 4; m++) {
+                    float fm = float(i + m) / 32;
+                    int2 at = int2(clamp(project(inv, origin + dir * (12 * fm * fm + 0.03), size).xy, 0, size - 1));
+                    ahead[m] = depth[at];
+                    ahead_g[m] = stencil[at].g;
                 }
+            }
+            float ds = ahead[lane];
+            uint g = ahead_g[lane];
+            if (ds > 0 && figure_of(g)) { last = t; continue; }
+            if (ds <= 0) {
+                over |= 1u << (i - 1);
                 last = t;
                 continue;
             }
             float zs = lin_depth(ds);
-            [branch] if (!crossed)
-            if (q.z < zs && (stencil[at].g & stencil_bits) == 0) {
-                float frame = room_frame_depth(at, hi, 6, q.z);
-                if (frame > 0 && q.z >= 1.1 * frame) crossed = true;
-            }
+            if (q.z < zs && (g & stencil_bits) == 0) over |= 1u << (i - 1);
             float thick = max(0.15, (t - last) * 1.5 + 0.02 * zs);
             if (q.z > zs + 0.01 && q.z < zs + thick) { hit = true; break; }
             last = t;
         }
-        leaves = (crossed && !hit) ? 1 : 0;
+        [loop] while (over != 0 && !hit && leaves == 0) {
+            uint nth = firstbithigh(over);
+            over &= ~(1u << nth);
+            float f = float(nth + 1) / 32;
+            float3 q = project(inv, origin + dir * (12 * f * f + 0.03), size);
+            int2 at = int2(q.xy);
+            float frame = frame_depth(at, hi, 6, q.z, depth[at] > 0);
+            leaves = frame > 0 && q.z >= 1.1 * frame ? 1 : 0;
+        }
     }
     words.Store((id.y * hw + id.x) * 4, leaves);
 }

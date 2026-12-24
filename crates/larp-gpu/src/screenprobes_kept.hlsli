@@ -16,7 +16,8 @@ static const uint KEPT_LIFE = 450;
 // - the sky cube's ground (three words) and sky level, and how far it is day (`daylight_gate`: 0 at night or without one);
 // - the clock (ticks of a 30th of a second), the time before which nothing kept is read (in 8 ticks), for how many ticks
 //   the light in view has been changed (below 0: darker) and by how much it was last frame; this frame's sums for that;
-// - whether any surface takes light from the air (not by full day outside), and how far it is night (`street_night`).
+// - whether any surface takes light from the air (not by full day outside), and how far it is night (`street_night`);
+// - when a switch was last seen (ticks).
 static const uint KEPT_STATE = 2048;
 static const uint KEPT_HELD = KEPT_STATE;
 static const uint KEPT_CUBE = KEPT_STATE + 32;
@@ -32,6 +33,12 @@ static const float KEPT_EASE = 0.2;
 static const float KEPT_PIXEL = 8;
 static const float KEPT_RISE = 4;
 static const float KEPT_LEAST = 0.02;
+// A slot counts for no more than this change of its light (`kept_means`): it takes most of what is in view to make a
+// switch, and a car's headlights or a sign on one wall, however bright, are none.
+static const float KEPT_CHANGE = 0.3;
+// Switches closer than this one after the other are one light that flashes (ticks): all but the first drop nothing. What
+// is kept then is hardly older than the first.
+static const float KEPT_FLASHES = 60;
 
 // 1 by night, 0 by day and at dusk: the sky's level (30 degrees up, the scene's units) is about 0.01 by night, 600 at sunset
 // and 7000 at noon; from 20 up the sky outshines what street lamps give by far.
@@ -126,7 +133,7 @@ void kept_find(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)
                 // (What has just come into view again may well have changed since; that is no switch.)
                 if (age <= 2) {
                     InterlockedAdd(kept_seen, 1);
-                    InterlockedAdd(kept_more, int(256 * (min((dot(now, LUMA) + 1e-3 * k) / (dot(old, LUMA) + 1e-3 * k), 2) - 1)));
+                    InterlockedAdd(kept_more, int(256 * clamp((dot(now, LUMA) + 1e-3 * k) / (dot(old, LUMA) + 1e-3 * k) - 1, -KEPT_CHANGE, KEPT_CHANGE)));
                 }
                 now = sun_held(now, KEPT_RISE * max(dot(old, LUMA), KEPT_LEAST * k));
                 now = lerp(old, now, (hygiene & HY_RESET) != 0 || abs(asfloat(sky.Load(KEPT_CLOCK + 8))) >= 4 ? 0.5 : eased(KEPT_EASE));
@@ -149,9 +156,9 @@ groupshared float4 kept_in[64];
 groupshared uint kept_rooms;
 
 // Once a frame, for every probe: the held means from what the probes' ways ended on last frame, the sky cube's levels,
-// the clock. Where the surfaces that stay in view have, from one frame to the next, a fifth more or less light on the
-// mean than is kept for them, and still have it after a flash's time, a light was switched: what is kept off screen from
-// before is not read any more, and what is in view follows quickly.
+// the clock. Where most of the surfaces that stay in view have, from one frame to the next, clearly more or less light
+// than is kept for them (a fifth on the mean, `KEPT_CHANGE` at most each), and still have it after a flash's time, a light
+// was switched: what is kept off screen from before is not read any more, and what is in view follows quickly.
 [numthreads(64, 1, 1)]
 void kept_means(uint gi : SV_GroupIndex)
 {
@@ -201,7 +208,14 @@ void kept_means(uint gi : SV_GroupIndex)
     else if (was == 0) t.z = abs(t.w) < 0.05 && abs(more) > 0.18 ? sign(more) : 0;
     else t.z = more * sign(was) > 0.12 || (was == 100 && more < -0.12) ? was + sign(was) * steps_now() : 0;
     t.w = more;
-    if (abs(was) < 4 && abs(t.z) >= 4 && (hygiene & HY_RESET) == 0) sky.Store(KEPT_CLOCK + 4, uint(t.x / 8));
+    if ((hygiene & HY_RESET) == 0) {
+        float last = asfloat(sky.Load(KEPT_SWITCHED));
+        bool flashes = last > 0 && t.x - last < KEPT_FLASHES;
+        bool found = abs(was) < 4 && abs(t.z) >= 4;
+        if (found && !flashes) sky.Store(KEPT_CLOCK + 4, uint(t.x / 8));
+        // (Not every flash lasts long enough to be found: one that begins goes on with those before it.)
+        if (found || (flashes && was == 0 && t.z != 0)) sky.Store(KEPT_SWITCHED, asuint(t.x));
+    }
     sky.Store(KEPT_CLOCK, asuint(t.x));
     sky.Store2(KEPT_CLOCK + 8, asuint(t.zw));
     sky.Store2(KEPT_SUMS, uint2(0, 0));

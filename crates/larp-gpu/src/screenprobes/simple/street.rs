@@ -6,6 +6,9 @@ use windows::core::s;
 use super::super::worldcache::tests::{CELLS, Card, bytes32, consts, half_bits};
 use super::super::*;
 
+mod cost;
+mod held;
+mod levels;
 mod normal;
 mod rooms;
 
@@ -42,12 +45,16 @@ struct Scene {
     rooms: Vec<(V3, V3)>,
     /// A small lamp and its light (the radiance of a white surface a metre from it, facing it).
     lamp: Option<(V3, f32)>,
+    /// More such lamps.
+    lamps: Vec<(V3, f32)>,
     /// The solids that glow, and how brightly.
     glow: Vec<(usize, f32)>,
     /// The solid that is the player's figure.
     figure: Option<usize>,
     /// The light of the distant ground where it is over 250.
     ground: f32,
+    /// Clouds over all of the sky: no sun, the sky alike on every side.
+    overcast: bool,
 }
 /// A pavement, a building beside it with an awning, a wall across the street and a few things standing about.
 fn scene() -> Scene {
@@ -115,7 +122,10 @@ fn sun() -> V3 {
     unit([0.0, 0.9, 0.45])
 }
 /// The sky and the distant ground that way (the scene's units), bright about the sun; `day` scales it.
-fn sky_at(d: V3, day: f32, ground: f32) -> f32 {
+fn sky_at(d: V3, day: f32, ground: f32, overcast: bool) -> f32 {
+    if overcast {
+        return day * if d[2] >= 0.0 { 800.0 + 600.0 * d[2] } else { 250.0 };
+    }
     let glow = dot(d, sun()).max(0.0).powi(12);
     day * if d[2] >= 0.0 { 900.0 + 500.0 * (1.0 - d[2]) + 9000.0 * glow } else { ground.max(250.0) }
 }
@@ -127,8 +137,8 @@ impl Scene {
     fn direct(&self, p: V3, n: V3, day: f32) -> f32 {
         let from = along(p, n, 0.01);
         let facing = dot(n, sun()).max(0.0);
-        let mut l = if facing > 0.0 && hit(&self.solids, from, sun()).is_none() { SUN * day * facing } else { 0.0 };
-        if let Some((at, power)) = self.lamp {
+        let mut l = if !self.overcast && facing > 0.0 && hit(&self.solids, from, sun()).is_none() { SUN * day * facing } else { 0.0 };
+        for &(at, power) in self.lamp.iter().chain(&self.lamps) {
             let v = along(at, from, -1.0);
             let d2 = dot(v, v);
             let facing = dot(n, unit(v));
@@ -163,7 +173,7 @@ impl Scene {
                 }
                 part *= 2.0 * dot(d, n);
                 let Some((t, m, rho, i)) = hit(&self.solids, o, d) else {
-                    sum += part * sky_at(d, day, self.ground);
+                    sum += part * sky_at(d, day, self.ground, self.overcast);
                     break;
                 };
                 let at = along(o, d, t);
@@ -176,7 +186,7 @@ impl Scene {
     }
 }
 
-fn cube(card: &Card, day: f32, ground: f32) -> ID3D12Resource {
+fn cube(card: &Card, day: f32, ground: f32, overcast: bool) -> ID3D12Resource {
     // R11G11B10F: the 6-bit mantissas and the 5-bit one, exponent bias 15.
     let small = |v: f32, bits: u32| u32::from(half_bits(v)) >> (10 - bits);
     let word = |v: f32| small(v, 6) | small(v, 6) << 11 | small(v, 5) << 22;
@@ -217,7 +227,7 @@ fn cube(card: &Card, day: f32, ground: f32) -> ID3D12Resource {
                         4 => [s, -t, 1.0],
                         _ => [-s, -t, -1.0],
                     };
-                    words.push(word(sky_at(unit(d), day, ground) / 8.0));
+                    words.push(word(sky_at(unit(d), day, ground, overcast) / 8.0));
                 }
             }
             let up = card.input(&bytes32(&words));
@@ -268,7 +278,21 @@ enum Way {
     Trace,
     /// The trace as in play, with the parts of the lighting set that keep light by its place.
     Now,
+    /// The same the old way ([`traced::whole`]).
+    Before,
 }
+
+impl Way {
+    fn simple(self) -> bool {
+        matches!(self, Way::Simple | Way::Glowing | Way::Steady)
+    }
+    fn in_play(self) -> bool {
+        matches!(self, Way::Now | Way::Before)
+    }
+}
+
+/// The groups of the trace's entry in a bench's passes.
+const TRACED: [u32; 3] = [u32::MAX, 0, 0];
 
 struct Bench {
     card: Card,
@@ -280,6 +304,8 @@ struct Bench {
     haze: f32,
     /// The passes as in play, and whether the next waits for each.
     passes: Vec<(ID3D12PipelineState, [u32; 3], bool)>,
+    /// The trace, recorded as in play where the passes have [`TRACED`].
+    traced: Option<traced::Traced>,
     sky: ID3D12Resource,
     occ: ID3D12Resource,
     frame: u32,
@@ -305,11 +331,14 @@ impl Bench {
         Bench::of(way, day, scene())
     }
     fn of(way: Way, day: f32, scene: Scene) -> Bench {
-        let card = Card::new();
+        Bench::on(Card::new(), way, day, scene)
+    }
+    fn on(card: Card, way: Way, day: f32, scene: Scene) -> Bench {
         let text = match way {
             Way::Simple => super::source(),
             Way::Trace => source_with(true, false, &["OCC_OWN", "OCC_START", "OCC_THIN", "OCC_NO_BODIES"]),
             Way::Now => source_with(true, false, &NOW),
+            Way::Before => source_with(true, false, &[&[traced::WHOLE], &NOW[..]].concat()),
         };
         let grid = [
             (card.pso(&text, s!("occ_scroll")), [16, 16, 16], true),
@@ -324,10 +353,10 @@ impl Bench {
                     .chain([(card.pso(&text, s!("simple_probes")), [PROBES, 1, 1], true), (card.pso(&text, s!("keep_view")), [W.div_ceil(16), H.div_ceil(16), 1], true)])
                     .collect::<Vec<_>>(),
             ),
-            Way::Trace => (vec![(card.pso(&text, s!("sky_mean")), [1, 1, 1], true)], vec![(card.pso(&text, s!("trace")), [PROBES, 1, 1], true)]),
-            Way::Now => {
+            Way::Trace => (vec![(card.pso(&text, s!("sky_mean")), [1, 1, 1], true)], traced_steps().collect()),
+            Way::Now | Way::Before => {
                 let own = |entry, groups: [u32; 3]| (card.pso(&text, entry), groups, true);
-                let trace = [own(s!("trace"), [PROBES, 1, 1]), own(s!("keep_view"), [W.div_ceil(16), H.div_ceil(16), 1])];
+                let trace = traced_steps().chain([own(s!("keep_view"), [W.div_ceil(16), H.div_ceil(16), 1])]);
                 let street = [own(s!("street_find"), [64, 1, 1]), own(s!("street_cells"), [128, 1, 1]), own(s!("street_levels"), [4, 1, 1])];
                 (vec![own(s!("sky_mean"), [1, 1, 1])], street.into_iter().chain(kept_steps()).chain(trace).collect())
             }
@@ -336,8 +365,8 @@ impl Bench {
         passes.extend(light);
         let sky = card.buffer(&vec![0u8; SKY_BYTES as usize]);
         let occ = card.buffer(&vec![0u8; OCC_BYTES]);
-        let cube = cube(&card, day, scene.ground);
-        let store = (way == Way::Now).then(|| (card.buffer(&vec![0u8; 163_840 * 64 + 512]), [card.pso(&text, s!("cache_room")), card.pso(&text, s!("cache_fill"))], consts()));
+        let cube = cube(&card, day, scene.ground, scene.overcast);
+        let store = way.in_play().then(|| (card.buffer(&vec![0u8; 163_840 * 64 + 512]), [card.pso(&text, s!("cache_room")), card.pso(&text, s!("cache_fill"))], consts()));
         // (No haze in the house: lit by the sky, it would light a dark room.)
         let haze = if scene.rooms.is_empty() { 0.004 } else { 0.0 };
         Bench { card, way, scene, cube, day, haze, passes, sky, occ, frame: 1, means: vec![0.0; PROBES as usize], before: None, repeat: 1, sets: 1, openings: Vec::new(), store, words: vec![0; PROBES as usize], took: 0.0 }
@@ -460,7 +489,7 @@ impl Bench {
         };
         let mut c = [0u32; CONSTANTS as usize];
         (c[0], c[2], c[3], c[4], c[5], c[6], c[7]) = (self.frame, W, H, PROBES * self.sets, PROBES, 1, 1);
-        (c[8], c[9], c[10], c[11], c[12]) = (STEPS, REACH.to_bits(), W / 2, H / 2, INTERIOR_BITS);
+        (c[8], c[9], c[10], c[11], c[12]) = (self.steps, REACH.to_bits(), W / 2, H / 2, INTERIOR_BITS);
         c[6] = have_history;
         (c[13], c[14], c[15], c[16], c[17], c[23]) = (1, 1, 1, TILE, 1, self.sets);
         let hygiene = if self.way == Way::Simple {
@@ -470,11 +499,15 @@ impl Bench {
         };
         c[19] = have_history;
         (c[24], c[25], c[27]) = (hygiene | kept::HY_KEPT | if cut { HY_RESET } else { 0 }, MEAN_LIFE, 1.0f32.to_bits());
-        if self.way == Way::Now {
+        if self.way.in_play() {
             c[24] |= HY_REPROJECT | HY_EYE | HY_CEIL | HY_STEADY | HY_LAMP_OUTLIER | HY_LOOP | lampterm::HY_ALBEDO | street::HY_STREET;
             (c[21], c[26]) = (worldcache::WC_READ, 1.0f32.to_bits());
         }
-        let resolved = (self.way == Way::Now).then(|| {
+        let texels = self.texels.is_some().then(|| card.buffer(&vec![0u8; (PROBES * self.sets * 512).max(W * H) as usize]));
+        if texels.is_some() {
+            c[24] |= HY_FILTER1;
+        }
+        let resolved = self.way.in_play().then(|| {
             let words: Vec<u32> = (0..W * H).map(|i| self.words[((i / W / TILE) * ACROSS + i % W / TILE) as usize]).collect();
             card.texture(W, H, DXGI_FORMAT_R32_UINT, 4, &bytes32(&words), false)
         });
@@ -531,9 +564,19 @@ impl Bench {
             if let Some((store, ..)) = &self.store {
                 l.SetComputeRootUnorderedAccessView(worldcache::P_TARGET, gpu(store));
             }
+            if let Some(t) = &texels {
+                l.SetComputeRootUnorderedAccessView(P_WORDS, gpu(t));
+            }
             l.EndQuery(&queries, D3D12_QUERY_TYPE_TIMESTAMP, 0);
             for _ in 0..self.repeat {
                 for (pso, [x, y, z], wait) in &self.passes {
+                    if [*x, *y, *z] == TRACED {
+                        let list7 = l.cast::<ID3D12GraphicsCommandList7>().expect("a list with barriers");
+                        let words = texels.as_ref().map_or(gpu(&card.pass.spare), gpu);
+                        self.traced.as_ref().expect("the trace").record(l, &list7, u64::from(PROBES * self.sets), words, || card.uav_barrier());
+                        card.uav_barrier();
+                        continue;
+                    }
                     l.SetPipelineState(pso);
                     l.Dispatch(if cut && *x == kept::AIR_PLACES / kept::AIR_EVERY { kept::AIR_PLACES } else { *x }, *y, *z);
                     if *wait {
@@ -547,6 +590,7 @@ impl Bench {
             if let Some((store, [room, fill], _)) = &self.store {
                 l.SetComputeRootUnorderedAccessView(P_WORDS, gpu(store));
                 l.SetComputeRootShaderResourceView(P_COLOURS, gpu(wide.as_ref().expect("the constants")));
+                l.SetComputeRootUnorderedAccessView(worldcache::P_TARGET, gpu(&card.pass.spare));
                 l.SetPipelineState(room);
                 l.Dispatch(1, 1, 1);
                 card.uav_barrier();
@@ -561,6 +605,9 @@ impl Bench {
             let t = std::slice::from_raw_parts(p.cast::<u64>(), 2);
             self.took = t[1].wrapping_sub(t[0]) as f64 * 1000.0 / card.queue.GetTimestampFrequency().expect("a clock") as f64 / f64::from(self.repeat);
             stamps.Unmap(0, None);
+        }
+        if let Some(t) = &texels {
+            self.texels = Some(card.read(t, 0, u64::from((PROBES * self.sets * 512).max(W * H))));
         }
         let got = card.read(&means, 0, u64::from(PROBES) * 4);
         self.words = got.chunks_exact(4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
@@ -664,7 +711,7 @@ fn cuts_and_nights_keep_their_light() {
         let mut b = Bench::new(Way::Simple, 1.0);
         let mut seen = b.look(AWAY.0, AWAY.1);
         std::rc::Rc::get_mut(&mut seen.lit).unwrap().iter_mut().for_each(|l| l.0 *= lit);
-        b.cube = cube(&b.card, 0.001, 0.0);
+        b.cube = cube(&b.card, 0.001, 0.0, false);
         b.stay(&seen, 40)
     };
     let (dark, lamps) = (night(0.001), night(0.05));

@@ -50,6 +50,16 @@ static const int WC_EMITTER_OWN = 1;
 // The steps of a ray through the store, a cell of the finest level each.
 static const uint WC_RAY_STEPS = 8;
 
+// The levels of the title's cache and its cells `n` (across, up), as its constants give them; 0 levels where they are
+// no window of the store's. Each number is held before the product, which could wrap, and before a level is read by:
+// the constants are a root view, whose reads D3D12 does not keep inside the buffer.
+uint wc_window(out uint2 n) {
+    n = wc_consts.Load2(0x58c);
+    uint levels = wc_consts.Load(0x730);
+    if (any(n == 0) || any(n > 256) || levels > 8) return 0;
+    return n.x * n.x * n.y * levels <= WC_SLOTS ? levels : 0;
+}
+
 // The world cell of camera-relative point `p` (the camera at `e`) in cells of `s` (across, across, up) of a level of
 // `n` (across, up) cells: its slot in the store and the tag that names it.
 void wc_world(float3 p, float3 e, float3 s, uint2 n, uint level, out uint slot, out uint2 tag) {
@@ -126,7 +136,10 @@ bool wc_head_level(RWByteAddressBuffer b, uint4 head, float3 p, out uint level, 
 groupshared float4 wc_sums[256];
 groupshared uint wc_counts[256];
 // The room's mean light: the mean of the probes inside a room (stencil bit 3 at the probe's pixel), with how many are
-// inside and how many were counted, and the store's levels as the cache's constants give them. One group.
+// inside and how many were counted, and the store's levels as the cache's constants give them. One group. It also writes
+// the fill's dispatch (`wc_target`): the emitters read the store inside a room alone (half of the probes or more are
+// inside), so the fill has no groups elsewhere; the first frame inside fills what is on screen before they read it.
+// Without the light kept by place every probe inside reads it too, however few they are: then it is filled everywhere.
 [numthreads(256, 1, 1)]
 void cache_room(uint gi : SV_GroupIndex)
 {
@@ -146,9 +159,9 @@ void cache_room(uint gi : SV_GroupIndex)
     wc_sums[gi] = s;
     wc_counts[gi] = all_n;
     if ((wc_store_bits & WC_READ) != 0 && gi < 8) {
-        uint2 n = wc_consts.Load2(0x58c);
-        uint levels = min(wc_consts.Load(0x730), 8u);
-        if (gi == 0) wc_store.Store4(WC_HEAD, uint4(n, levels, n.x * n.x * n.y * levels <= WC_SLOTS ? 1 : 0));
+        uint2 n;
+        uint levels = wc_window(n);
+        if (gi == 0) wc_store.Store4(WC_HEAD, uint4(n, levels, levels != 0 ? 1 : 0));
         if (gi < levels) {
             wc_store.Store4(WC_HEAD + 16 + 32 * gi, wc_consts.Load4(0x594 + 16 * gi));
             wc_store.Store4(WC_HEAD + 32 + 32 * gi, uint4(wc_consts.Load(0x5e4 + 16 * gi + 12), 0, 0, 0));
@@ -166,6 +179,14 @@ void cache_room(uint gi : SV_GroupIndex)
         float4 t = wc_sums[0];
         sky.Store4(WC_AT, uint4(asuint(t.w > 0 ? t.rgb / t.w : 0), uint(t.w)));
         sky.Store(WC_AT + 16, wc_counts[0]);
+        uint2 of;
+        uint cells = wc_window(of);
+        cells *= of.x * of.x * of.y;
+        bool indoors = (wc_store_bits & WC_READ) != 0 && t.w > 0 && uint(t.w) * 2 >= wc_counts[0];
+#if defined(TRACE_WHOLE) || !defined(KEPT_LIGHT)
+        indoors = true;
+#endif
+        wc_target.Store3(0, uint3(indoors ? (cells + 63) / 64 : 0, 1, 1));
         sky.Store(WC_K, k_now.Load(0));
         sky.Store(WC_K_KEPT, k_now.Load(0));
     }
@@ -180,10 +201,10 @@ void cache_fill(uint3 id : SV_DispatchThreadID)
 {
     uint cell = id.x;
     if ((wc_store_bits & WC_READ) == 0) return;
-    uint2 n = wc_consts.Load2(0x58c);
+    uint2 n;
+    uint levels = wc_window(n);
     uint per = n.x * n.x * n.y;
-    uint levels = wc_consts.Load(0x730);
-    if (per == 0 || per * levels > WC_SLOTS || cell >= per * levels) return;
+    if (cell >= per * levels) return;
     uint level = cell / per, rest = cell % per;
     uint3 c = uint3(rest / (n.y * n.x), (rest / n.y) % n.x, rest % n.y);
     float4 box = asfloat(wc_consts.Load4(0x594 + 16 * level));

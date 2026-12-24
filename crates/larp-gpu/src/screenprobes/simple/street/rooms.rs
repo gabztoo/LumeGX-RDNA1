@@ -52,7 +52,7 @@ fn truth(s: &Scene, boxes: [Box3; 2], day: f32) -> [f32; 2] {
 }
 
 /// The house by night, a lamp by the window's wall of the room.
-fn lamp_house(power: f32) -> Scene {
+pub(super) fn lamp_house(power: f32) -> Scene {
     let mut s = house();
     let at = [5.2, 4.5, 2.2];
     s.lamp = Some((at, power));
@@ -322,7 +322,7 @@ fn a_closed_room_takes_nothing_from_the_sky() {
         s.lamp = Some(([8.3, 3.0, 2.2], LAMP));
         let mut b = Bench::of(Way::Simple, 0.1, s);
         let seen = b.look(DARK.0, DARK.1);
-        b.cube = cube(&b.card, day, 0.0);
+        b.cube = cube(&b.card, day, 0.0, false);
         b.stay_at(&seen, 60, at(DARK_ROOM))
     };
     let (dim, bright) = (room(0.1), room(10.0));

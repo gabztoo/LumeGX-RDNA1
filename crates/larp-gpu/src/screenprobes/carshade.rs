@@ -447,8 +447,7 @@ mod tests {
         passes: Vec<(ID3D12PipelineState, [u32; 3])>,
         car_shade: ID3D12PipelineState,
         moved: ID3D12PipelineState,
-        fill: ID3D12PipelineState,
-        back: ID3D12PipelineState,
+        fill: super::super::histfill::Fill,
         inspect: ID3D12PipelineState,
         sky: ID3D12Resource,
         occ: ID3D12Resource,
@@ -485,7 +484,7 @@ mod tests {
                 passes.extend(kept::tests::steps(&card, &text, (wide(), high())));
                 passes.push((card.pso(&text, s!("simple_probes")), [0, 0, 1]));
             } else {
-                passes.push((card.pso(&text, s!("trace")), [0, 0, 1]));
+                passes.extend(traced::tests::steps(&card, &text));
                 passes.push((card.pso(&text, s!("filter")), [0, 0, 1]));
             }
             passes.push((card.pso(&text, s!("keep_view")), [wide().div_ceil(16), high().div_ceil(16), 1]));
@@ -500,8 +499,7 @@ mod tests {
             Bench {
                 car_shade: card.pso(&shaded, s!("car_shade")),
                 moved: card.pso(&hist, s!("moved")),
-                fill: card.pso(&hist, s!("fill")),
-                back: card.pso(&hist, s!("back")),
+                fill: super::super::histfill::Fill::new(&card.device, &card.pass).expect("the fill's pipelines"),
                 inspect: card.pso(&hist, s!("inspect")),
                 sky: card.buffer(&vec![0u8; SKY_BYTES as usize]),
                 occ: card.buffer(&vec![0u8; OCC_BYTES]),
@@ -739,8 +737,18 @@ mod tests {
             self.kept = Some(Kept { light, counts, camera, depth: seen.at.iter().map(|s| s.0).collect() });
         }
 
-        /// The history fill over a resolve's images, as in play.
+        /// The history fill over a resolve's images, as in play: over its listed tiles, which leaves what it leaves over
+        /// the whole picture.
         fn filled(&mut self, light: &[u8], counts: &[u8], depth: &[u8]) -> Vec<u8> {
+            // (The whole picture's form does not mark the shade moved: both start from the same.)
+            let whole = (self.repeat == 1).then(|| self.filled_as(light, counts, depth, false));
+            let listed = self.filled_as(light, counts, depth, true);
+            assert!(whole.is_none_or(|w| w == listed), "the listed fill leaves other images");
+            listed
+        }
+
+        fn filled_as(&mut self, light: &[u8], counts: &[u8], depth: &[u8], listed: bool) -> Vec<u8> {
+            use super::super::histfill::{list_bytes, rounds};
             let card = &self.card;
             let light = card.texture(wide(), high(), DXGI_FORMAT_R32_UINT, 4, light, true);
             let counts = card.texture(wide(), high(), DXGI_FORMAT_R8_UINT, 1, counts, true);
@@ -750,12 +758,14 @@ mod tests {
             let (cpu, table) = card.pass.table(&card.device);
             let at = |k: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu + (k * card.pass.step) as usize };
             let half = if self.shade { half_bytes(tiles()) } else { 0 };
+            let list = card.buffer(&vec![0xff; list_bytes(wide(), high()) as usize]);
+            let list7: ID3D12GraphicsCommandList7 = card.list.cast().expect("enhanced barriers");
             // SAFETY: slots of the test's heap; textures and buffers live through the readback; an open list.
             unsafe {
                 card.device.CreateUnorderedAccessView(&light, None::<&ID3D12Resource>, Some(&uav(DXGI_FORMAT_R32_UINT)), at(3));
                 card.device.CreateUnorderedAccessView(&counts, None::<&ID3D12Resource>, Some(&uav(DXGI_FORMAT_R8_UINT)), at(4));
                 card.device.CreateUnorderedAccessView(&depth, None::<&ID3D12Resource>, Some(&uav(DXGI_FORMAT_R16_FLOAT)), at(8));
-                bind(&card.list, &card.pass, table, &[(P_WORDS, worked.GetGPUVirtualAddress()), (P_MEANS, self.halves.GetGPUVirtualAddress())]);
+                bind(&card.list, &card.pass, table, &[(P_WORDS, worked.GetGPUVirtualAddress()), (P_MEANS, self.halves.GetGPUVirtualAddress()), (P_RECORDS, list.GetGPUVirtualAddress()), (P_LAMPS, list.GetGPUVirtualAddress())]);
                 let clock = Clock::new(card);
                 let alone = Clock::new(card);
                 if self.repeat > 1 {
@@ -770,13 +780,8 @@ mod tests {
                     alone.tick(&card.list, 1);
                 }
                 clock.tick(&card.list, 0);
-                let rounds = (0..super::super::histfill::ROUNDS).flat_map(|i| [(&self.fill, u32::from(i == 0)), (&self.back, 0)]);
-                for (pso, far) in self.shade.then_some((&self.moved, 0)).into_iter().chain(rounds) {
-                    card.list.SetComputeRoot32BitConstants(P_CONSTANTS, 5, [wide(), high(), 3, far, half].as_ptr().cast(), 0);
-                    card.list.SetPipelineState(pso);
-                    card.list.Dispatch(wide().div_ceil(8), high().div_ceil(8), 1);
-                    card.uav_barrier();
-                }
+                rounds(&card.list, &list7, &self.fill, (wide(), high()), 1, half, listed.then_some(&list));
+                card.uav_barrier();
                 clock.tick(&card.list, 1);
                 card.list.SetPipelineState(&self.inspect);
                 card.list.Dispatch(wide().div_ceil(8), high().div_ceil(8), 1);

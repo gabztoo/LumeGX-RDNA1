@@ -52,8 +52,8 @@ cbuffer Record : register(b0) {
     uint records;
     uint args_offset;
     // Bit 0: a count buffer bounds the records. Bit 2: one dispatch,
-    // written as SPLIT records of at most 65,535 groups in x each. Bit 3:
-    // the check below.
+    // written as `parts` records of at most 65,535 groups in x each. Bit 3:
+    // the check below. Bit 12: draws bounded alone (`bound_alone`).
     uint has_count;
     // (In the check: the program's tag.)
     uint count_offset;
@@ -61,7 +61,7 @@ cbuffer Record : register(b0) {
     // (`crate::meshrecords`): each record's groups in parts of at most
     // per_part, each part written as a dispatch (its groups) and a draw
     // (corners vertices, its groups as instances), RECORD_WORDS words a part;
-    // parts of them a record (`record_parts`).
+    // parts of them a record (`record_parts`). Of a split dispatch: its parts.
     uint per_part;
     uint corners;
     uint parts;
@@ -232,16 +232,24 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     } else if (active && rkind == 2) {
         uint3 given = uint3(src_args[src_at], src_args[src_at + 1u], src_args[src_at + 2u]);
         uint3 g = min(given, uint3(65535u, 65535u, 65535u));
-        // In parts: one dimension, and not the garbage of an argument
-        // nothing wrote.
-        if (split && g.y <= 1u && g.z <= 1u && given.x <= SPLIT * 65535u) {
-            g.x = given.x;
+        // In parts: one dimension. What the parts do not hold is left out, and
+        // told in budget word 4 (`past_the_parts`). An argument nothing wrote
+        // keeps its garbage up to here and runs empty below.
+        if (split && g.y == 1u && g.z == 1u) {
+            g.x = given.x > GROUPS ? given.x : min(given.x, parts * 65535u);
+            if (given.x > g.x) {
+                uint told;
+                InterlockedMax(budget[4], given.x, told);
+            }
         }
         // x * y fits 32 bits; the whole count may not.
         if (g.z != 0 && g.x * g.y > GROUPS / g.z) {
             g = uint3(0, 0, 0);
         }
-        cost = g.x * g.y * g.z * 64u;
+        // (a split one is bounded by its parts, and one that fills the screen
+        // takes an eighth of the budget: not charged, or those after it in
+        // the list would run empty)
+        cost = split ? 0u : g.x * g.y * g.z * 64u;
         groups = g;
     } else if (active) {
         // Mesh dispatches: the console's are one-dimensional.
@@ -550,7 +558,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             return;
         }
         if (split) {
-            for (uint part = 0; part < SPLIT; part++) {
+            for (uint part = 0; part < parts; part++) {
                 uint before = part * 65535u;
                 uint x = groups.x > before ? min(groups.x - before, 65535u) : 0u;
                 dst_args[dst_at + part * 3u] = x;
@@ -711,19 +719,66 @@ pub(crate) const BUDGET_WORDS: usize = 17;
 /// The most groups of one part of a dispatch [`bound_split`] splits, and the bytes between parts.
 pub(crate) const PART: u32 = 65_535;
 pub(crate) const PART_BYTES: u64 = 12;
+/// The most parts of one dispatch: the 2^20 groups the clamp lets a dispatch have.
+const MOST_PARTS: u32 = 16;
+
+/// Parts of the widest split dispatch that asked for more than it was given, so far in the run
+/// ([`past_the_parts`]).
+static PARTS_ASKED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// A list's last run had a split dispatch of `asked` groups in x, more than its parts held: the
+/// ones after are given parts enough, up to the most, and the log says so once. 0: none had.
+pub(crate) fn past_the_parts(asked: u32) {
+    if asked == 0 {
+        return;
+    }
+    PARTS_ASKED.fetch_max(asked.div_ceil(PART).min(MOST_PARTS), std::sync::atomic::Ordering::Relaxed);
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        tracing::warn!(
+            groups = asked,
+            most = MOST_PARTS * PART,
+            "indirect dispatch: more groups than the parts made for it hold; the rest was left out this \
+             frame, and later ones get as many parts as that takes, up to the most"
+        );
+    });
+}
+
+/// The parts an indirect dispatch of program `hash` runs in while the title renders at `render`
+/// (`None`: it has asked for no size, as with its own upscaler, whose two thirds of a 2160p output
+/// are taken then): 1, as the title made it.
+///
+/// The width of a record is not known while recording, only what its program's records can come to
+/// at that size: `n` groups for each 16x16 tile of the picture ([`OVER`], [`WIDE`]). Each part
+/// costs an execution, empty or not, so there are no more than that takes.
+pub(crate) fn parts_of(hash: &str, render: impl FnOnce() -> Option<[u32; 2]>) -> u32 {
+    let (tile_groups, wider, least) = if OVER.binary_search(&hash).is_ok() {
+        // (two at least: some of them grow with what is in the picture, not with its size)
+        // The target of the wet in-scattering is 32 pixels wider than the picture.
+        if FINAL_GATHER.contains(&hash) { (8, 0, 2) } else { (4, 32, 2) }
+    } else if let Ok(i) = WIDE.binary_search_by(|(h, _)| (*h).cmp(hash)) {
+        (WIDE[i].1, 0, 1)
+    } else {
+        return 1;
+    };
+    let [width, height] = render().unwrap_or([2560, 1440]);
+    let groups = u64::from(width.saturating_add(wider).div_ceil(16)) * u64::from(height.div_ceil(16)) * tile_groups;
+    let parts = groups.div_ceil(u64::from(PART)).clamp(least, u64::from(MOST_PARTS)) as u32;
+    if parts == 1 { 1 } else { parts.max(PARTS_ASKED.load(std::sync::atomic::Ordering::Relaxed)) }
+}
 
 /// Records, in `list`, the non-destructive clamp of the record at `src` of
 /// one dispatch that a program with a group base runs
 /// (`larp_shader::emit::USER_GROUP_BASE`), one of [`OVER`], into a
-/// device-local scratch buffer ([`record_clamp_at`]): [`SPLIT`]
-/// records follow each
+/// device-local scratch buffer ([`record_clamp_at`]): `parts`
+/// ([`parts_of`]) records follow each
 /// other in the scratch buffer, of which the first has the first [`PART`]
 /// groups in x and the next the ones after (empty if there are none). The
 /// console runs 115,200 groups in one dispatch (the title's final
 /// gather of indirect light: 8 for each 16x16 tile of 2560x1440); clamped
 /// to what the host runs, the tiles at the bottom of the screen kept what
 /// they showed before. The scratch buffer, and where in it the records are.
-pub(crate) fn bound_split(list: &HostList, src: (&ID3D12Resource, u64)) -> Option<(ID3D12Resource, u64)> {
+pub(crate) fn bound_split(list: &HostList, src: (&ID3D12Resource, u64), parts: u32) -> Option<(ID3D12Resource, u64)> {
     let spec = (2, 12, 1);
     validate_layout(spec, src.1, None)?;
     let (c, budget) = (clamp()?, list.budget()?);
@@ -1222,6 +1277,9 @@ pub(crate) enum Bound {
 /// lamps' shadow masks are cleaned up by other programs with traced lamp
 /// shadows set on, and by programs of one tile a group instead of two.
 /// By hash, in order.
+///
+/// The final gathers ([`FINAL_GATHER`]) ask for 8 groups a 16x16 tile, 259,200 at a native 2160p
+/// render size; the others whose record follows the picture for 4.
 const OVER: &[&str] = &[
     "04e36794ef6fdf63", // DenoiseShadowMask: as 0ea6fac38d096770
     "0ea6fac38d096770", // DenoiseShadowMaskLDSPacked: by content
@@ -1261,6 +1319,64 @@ const OVER: &[&str] = &[
     "dcfecfae48dceed5", // FinalGather_1_0_0_1: as 940c2635dc1312f4
     "e4a9f58e3acfcf7b", // ProjDecalResolve_Scalarized
     "fbfcd5cf080a1ed0", // FinalGather_1_0_0_0: as 940c2635dc1312f4
+];
+
+/// The final gathers of indirect light among [`OVER`], one for each set of the player's settings.
+const FINAL_GATHER: &[&str] = &[
+    "1990de5f0da40d2e", "20b29129b7ef19a1", "280ca1bc1c661b09", "2dc364df5d3278b8", "4ffbe3ba14ce55f2",
+    "50d8d611c254e5ed", "6a6ba6d64dfab671", "6f2179fb967ad15a", "6f6258015564a908", "743d27046a4314fb",
+    "940c2635dc1312f4", "c940b98b5601d7a8", "d0e2a82c01b3fdf1", "d19c3febe49c9d35", "dcfecfae48dceed5",
+    "fbfcd5cf080a1ed0",
+];
+
+/// The programs whose record fits [`PART`] at the usual render sizes and can pass it at larger
+/// ones, with the most groups they take for each 16x16 tile of the picture; run in parts only at a
+/// size where that passes [`PART`] ([`parts_of`]). By hash, in order.
+///
+/// - 8: a group for 32 rays, a ray a pixel (the reflections' traces, the probes' rays, the sun
+///   shadow's rays at full rate, whose programs take an eighth of the group's number for the tile).
+/// - 4: a group for an 8x8 tile of a list (the reflections' passes over their tiles, the blur and
+///   history of their denoiser), or the sun shadow's rays at half rate.
+/// - 2: the sun shadow's rays at a quarter, and those of distant shadows.
+const WIDE: &[(&str, u64)] = &[
+    ("03e3e26783a5799b", 4), // RayBudgeting_Cull_RayBinning
+    ("049459e0c78e0d50", 4), // RayPrePass_Water
+    ("0873f80dd84a3c5c", 8), // RaytraceShadows_Mixed
+    ("08e50a381bf0a55d", 8), // RaytraceVBuffer_RayBinning_ShaderBinning_Shared
+    ("09a73f5bcb3ee2e8", 4), // RayBudgeting_Fill
+    ("0fa0a1fcb90a8d21", 8), // RaytraceVBuffer_ShaderBinning
+    ("11276d0c8bbe180a", 4), // RayPrePass_Water_SSR
+    ("1250dc0656b3c091", 8), // RTShadowTrace32TemporalHQ_Tiled
+    ("22f3f0f74693bff9", 2), // RTShadowTrace32TemporalHQ_OneOver4RPP_TiledFarOnly
+    ("2d16a9b30ad8b6bb", 4), // BilateralBlurAndUpdateHistory
+    ("306e8053bb5c7b83", 8), // ScreenProbes_TraceRays_RayBinning_BVH_Shared_ShaderBinning_WithFar
+    ("381ef16494cc782d", 8), // RaytraceVBuffer_ShaderBinning_WithFar
+    ("3adb6fc86da11a5b", 8), // ScreenProbes_TraceRays_RayBinning_BVH_Shared_ShaderBinning
+    ("41d9434155880e8a", 8), // RaytraceVBuffer_RayBinning_ShaderBinning_Mixed
+    ("51ada146938b49a2", 8), // RaytraceShadows_Shared
+    ("534b3645dd344ab2", 8), // RTShadowTrace32HQ_TiledFarOnly
+    ("693d1d787d4a22eb", 2), // RTShadowTrace32TemporalHQ_OneOver4RPP_Tiled
+    ("697f2629f7dc5be0", 8), // RaytraceVBuffer_Voxels_RayBinning
+    ("6d7fe7745ab9c6d8", 8), // RaytraceVBuffer_RayBinning_ShaderBinning_Mixed_WithFar
+    ("6fad2980c2774c90", 4), // UpdateHistory
+    ("7168dd781ca7efb9", 4), // RayPrePass_Opaque_SSR
+    ("813783478ebb80e6", 8), // RTShadowTrace32TemporalHQ_TiledFarOnly
+    ("8673201660135e58", 4), // DeferredFallbacksWater_SkyProbe
+    ("88def822f75bd744", 4), // RayBudgeting_Cull
+    ("8e5d070d8d4793ea", 8), // RaytraceVBuffer_RayBinning_ShaderBinning_Shared_WithFar
+    ("9ac4b1d124bf5473", 8), // ScreenProbes_TraceRays_RayBinning_BVH_Mixed_ShaderBinning
+    ("a1b20bc47e3c9597", 2), // RTDistantShadowTrace32_Tiled
+    ("a41f0b553a07e79d", 4), // RTShadowTrace32TemporalHQ_OneOver2RPP_TiledFarOnly
+    ("b7953a05b189dfc1", 4), // DeferredFallbacksAlpha_SkyProbe
+    ("d2b169b82f67ec5b", 4), // RayPrePass_Alpha
+    ("dce085c07b9414b6", 4), // BilateralBlur
+    ("dd411d22d78b3625", 4), // GenerateRayBins
+    ("e8c962358d862e3f", 2), // RTDistantShadowTraceLeakPlug32_Tiled
+    ("edb8e66237fc38e6", 4), // RayPrePass_Alpha_SSR
+    ("f22a76fcb967ee59", 8), // ScreenProbes_TraceRays_RayBinning_BVH_Mixed_ShaderBinning_WithFar
+    ("fb515ca95d694c18", 8), // RTShadowTrace32HQ_Tiled
+    ("fd8393c7f4e0e3da", 4), // RayPrePass_Opaque
+    ("ffd9788ba9fec033", 4), // RTShadowTrace32TemporalHQ_OneOver2RPP_Tiled
 ];
 
 /// The programs whose record's bound is read ([`Bound`]), by hash, in
@@ -1352,7 +1468,7 @@ const BOUNDED: &[(&str, Bound)] = &[
 ];
 
 /// Whether an indirect dispatch of program `hash` is executed as the title
-/// made it, and why: every program but those of [`OVER`].
+/// made it, and why: every program but those of [`OVER`] (those of [`WIDE`] at a size they fit).
 pub(crate) fn bounded(hash: &str) -> Option<Bound> {
     if OVER.binary_search(&hash).is_ok() {
         return None;
@@ -1578,6 +1694,9 @@ mod tests {
             assert!(BOUNDED.binary_search_by(|(h, _)| (*h).cmp(hash)).is_err(), "{hash} in both");
             assert_eq!(bounded(hash), None, "{hash}");
         }
+        assert!(WIDE.windows(2).all(|w| w[0].0 < w[1].0), "WIDE is not sorted");
+        assert!(WIDE.iter().all(|(hash, _)| OVER.binary_search(hash).is_err()), "a program of WIDE is in OVER");
+        assert!(FINAL_GATHER.iter().all(|hash| OVER.binary_search(hash).is_ok()), "a final gather not in OVER");
     }
 
     /// What cleans up and traces the shadow masks is one of several

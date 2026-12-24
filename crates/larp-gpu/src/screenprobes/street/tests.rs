@@ -228,7 +228,7 @@ impl Bench {
             passes.extend(super::STEPS.map(|(entry, groups)| (card.pso(&text, entry), [groups, 1, 1])));
             passes.extend(kept::tests::steps(&card, &text, FULL));
         }
-        passes.push((card.pso(&text, s!("trace")), [0; 3]));
+        passes.extend(traced::tests::steps(&card, &text));
         let (sky_words, occ) = (card.buffer(&vec![0u8; SKY_BYTES as usize]), card.buffer(&vec![0u8; OCC_BYTES]));
         let cube = cube(&card, sky);
         Bench { card, scene: Scene::new(sky), cube, passes, grid, sky: sky_words, occ, on, frame: 1, means: Vec::new(), repeat: 1, sets: 1, took: 0.0 }

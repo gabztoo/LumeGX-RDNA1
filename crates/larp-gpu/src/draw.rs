@@ -6595,8 +6595,14 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.note_views(list, true, None);
         list.counts.dispatched();
-        if let Some(stage) = p.stages.first() {
-            crate::ambient::dispatched(list, self, &stage.shader.hash);
+        crate::ambient::dispatched(list, self, p);
+        // Whose write the depth plane's twin holds (`crate::spared`, `LARP_FIRST_PLANE`).
+        if let Some(stage) = p.stages.first()
+            && crate::spared::first_plane()
+        {
+            list.first_redraw(
+                crate::spared::redraw(&stage.shader.hash).then(|| crate::spared::written(&self.table_views(p, true))),
+            );
         }
         // The adaptive emitters' W from our light store (`crate::screenprobes`, LARP_PROBE_WORLD_CACHE), before the
         // light score reads them.
@@ -6702,7 +6708,7 @@ impl State {
     }
 
     /// [`Self::record_views`]' views as (stage, table slot, entry, view).
-    fn table_views(&self, p: &HostPipeline, compute: bool) -> Vec<(&'static str, u8, u32, View)> {
+    pub(crate) fn table_views(&self, p: &HostPipeline, compute: bool) -> Vec<(&'static str, u8, u32, View)> {
         let roots = self.roots_ref(compute);
         let mut out = Vec::new();
         for stage in &p.stages {
@@ -10783,17 +10789,17 @@ impl State {
         // A dispatch by a program that takes the number of its first group,
         // which may have more groups than the host runs in one dimension:
         // in parts if its program's record can pass that
-        // (`crate::indirect::bounded` says no), else as the title made it.
+        // (`crate::indirect::parts_of`), else as the title made it.
         let based = if kind == DISPATCH && max == 1 && count.is_none() {
             group_base(p)
         } else {
             None
         };
-        let exempt = based
-            .and(p.stages.first())
-            .and_then(|stage| crate::indirect::bounded(stage.shader.hash.as_str()));
+        let program = based.and(p.stages.first()).map(|stage| stage.shader.hash.as_str());
+        let pieces = program.map_or(1, |hash| crate::indirect::parts_of(hash, crate::dlss::rendered));
+        let exempt = program.filter(|_| pieces == 1).and_then(crate::indirect::bounded);
         let parts = based
-            .filter(|_| exempt.is_none())
+            .filter(|_| pieces > 1)
             .zip(host_signature(DISPATCH, crate::indirect::PART_BYTES as u32));
         let (bounded, at) = {
             args.refresh(list, arguments, len, Ask::sized(Who::Indirect, len));
@@ -10825,7 +10831,7 @@ impl State {
                 .flatten();
             let unclamped = parts.is_none() && all.is_none();
             let bounded = if parts.is_some() {
-                crate::indirect::bound_split(list, (&args.buffer, offset))
+                crate::indirect::bound_split(list, (&args.buffer, offset), pieces)
             } else {
                 Some(all.unwrap_or_else(|| (args.buffer.clone(), offset)))
             };
@@ -10920,7 +10926,7 @@ impl State {
         // host copies are kept alive by the list, and the signature is cached.
         unsafe {
             if let Some(((param, dword), signature)) = &parts {
-                for part in 0..crate::indirect::SPLIT {
+                for part in 0..pieces {
                     list.list().SetComputeRoot32BitConstant(*param, part * crate::indirect::PART, *dword);
                     let at = at + u64::from(part) * crate::indirect::PART_BYTES;
                     list.list().ExecuteIndirect(signature, 1, &bounded, at, None, 0);
@@ -10953,9 +10959,7 @@ impl State {
         if kind == DISPATCH {
             list.counts.dispatched();
             // Indirect dispatches too: the probe rays' miss pass is one.
-            if let Some(stage) = p.stages.first() {
-                crate::ambient::dispatched(list, self, &stage.shader.hash);
-            }
+            crate::ambient::dispatched(list, self, p);
             // The adaptive emitters' W from our light store (`crate::screenprobes`, LARP_PROBE_WORLD_CACHE).
             if let Some(stage) = p.stages.first()
                 && crate::screenprobes::cache_emitters_wanted(&stage.shader.hash)
@@ -11093,7 +11097,7 @@ fn split_report(frames: f64) {
         "  indirect dispatches of programs that take their first group's number, per frame: {:.1} executed as the \
          title made them ({cpu:.1} bounded by the CPU's caps, {writer:.1} by their writer's groups, {screen:.1} by \
          the screen's tiles, {unread:.1} with no bound read and nothing read that passes the limit); {split:.1} \
-         executed in two parts through our clamp pass ({} programs), by program, most first: {}",
+         executed in parts through our clamp pass ({} programs), by program, most first: {}",
         cpu + writer + screen + unread,
         by.len(),
         most.join(", "),
@@ -11527,7 +11531,7 @@ fn readable(
     let mut asked = None;
     let texture_step = crate::entrysteps::begin();
     match (view, kind) {
-        (View::Shader(resource, title_view), ResourceType::Srv) => {
+        (View::Shader(resource, _), ResourceType::Srv) => {
             #[cfg(feature = "diagnostics")]
             if found == drawstat::OTHER {
                 found = drawstat::TEXTURE;
