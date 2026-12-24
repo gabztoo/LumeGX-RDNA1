@@ -203,6 +203,8 @@ pub(super) struct Menu {
     swallow: Option<Swallow>,
     /// A line for the next panel (a confirmation or refused change).
     pub(super) note: Option<String>,
+    /// The upscaler there was before it was turned off here, for frame generation to bring back.
+    upscaler_before: Pick,
     /// The menu's own file (style, console, see-through and the start
     /// options), as key and value; `None` until read.
     pub(super) values: Option<std::collections::BTreeMap<String, String>>,
@@ -965,6 +967,7 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
         super::vram::changed(s, o, to, when == When::Reset);
     }
     let opt = &mut s.opts[o];
+    let before = opt.wanted;
     let (was, def) = (opt.text(opt.wanted), opt.def);
     opt.wanted = to;
     let text = to.map_or("default", |i| def.choices[i].text);
@@ -1014,6 +1017,19 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
     {
         taa.queued = Some(None);
         QUEUED.store(true, std::sync::atomic::Ordering::Release);
+    }
+    let off = |opt: &super::Opt| opt.wanted.is_some_and(|i| opt.def.choices[i].text == "off");
+    if def.target == Target::Upscaler && off(&s.opts[o]) {
+        s.menu.upscaler_before = before;
+    }
+    // Its pictures are made from the upscaler's: with that off, frame generation was on and did nothing.
+    if def.target == Target::FrameGeneration
+        && to.is_some_and(|i| def.choices[i].value != 0.0)
+        && let Some(up) = s.opts.iter().position(|opt| opt.def.target == Target::Upscaler && opt.env.is_none() && off(opt))
+    {
+        let back = s.menu.upscaler_before.take();
+        change(s, up, back);
+        s.menu.note = Some(larp_core::i18n::text("look.note.upscaler_back").to_owned());
     }
 }
 

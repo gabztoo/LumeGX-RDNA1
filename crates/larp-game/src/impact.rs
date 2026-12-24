@@ -297,8 +297,8 @@ mod tests {
         assert_eq!(cmp("small_cull_threshold", "4", "1"), Some(Less));
         assert_eq!(cmp("upscaler_sharpening", "0.4", "off"), Some(Equal));
         assert_eq!(cmp("upscaler_sharpening", "1.5", "off"), Some(Greater));
-        assert_eq!(cmp("frame_generation", "2x", "off"), Some(Greater));
-        assert_eq!(cmp("frame_generation", "3x", "2x"), Option::None);
+        assert_eq!(cmp("frame_generation", "auto 30", "off"), Some(Greater));
+        assert_eq!(cmp("frame_generation", "auto 30", "2x"), Option::None);
         assert_eq!(cmp("taa", "1", "0"), Option::None);
         assert_eq!(cmp("resolution", "800x600", "1920x1080"), Option::None);
     }

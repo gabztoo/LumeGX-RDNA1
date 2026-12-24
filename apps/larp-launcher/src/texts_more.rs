@@ -3,7 +3,7 @@
 //! key, as `texts.rs`'s own; the second (`_INLINE`) by the English of a text written in the code.
 //! Machine translated, not yet read by a native speaker. A text missing here shows in English.
 #![allow(clippy::all)]
-pub static FR: [(&str, &str); 369] = [
+pub static FR: [(&str, &str); 372] = [
     ("achievement_popup", "Notification en jeu"),
     ("achievement_popup_note", "Affiche une notification sonore par-dessus le jeu quand un succès se déverrouille. Ils sont conservés même si ceci est désactivé."),
     ("agility_missing", "manquant (requis)"),
@@ -89,6 +89,9 @@ pub static FR: [(&str, &str); 369] = [
     ("fg_queue_dxgi", "La génération d'images plus fluide est sans effet pour l'instant : {0} à côté de larp.exe appartient à un autre programme, comme OptiScaler. Avec lui, les images restent sur la file du jeu."),
     ("fg_queue_note", "Les images générées passent par leur propre file de la carte graphique : plus fluide, surtout à 60 Hz. Pour DLSS, FSR et MVFG. Désactivé par défaut ; pris en compte au prochain démarrage du jeu."),
     ("fg_queue_warn", "La génération d'images plus fluide peut faire planter le jeu au démarrage ou en cours de partie avec des mods, menus de mods, overlays ou OptiScaler, et sur certains PC sans rien de tout cela. Si le jeu plante, désactivez d'abord ceci ici."),
+    ("fg_rate", "Cadence MVFG"),
+    ("fg_rate_auto", "Auto {0} ajoute juste assez d'images pour atteindre {0} ips. Gardez la limite d'images à {0} ou moins : il ne ralentit pas un jeu plus rapide."),
+    ("fg_rate_note", "Auto ajoute juste assez d'images pour atteindre ce nombre d'ips. Le curseur multiplie celles du jeu, de 1.1× à 4×."),
     ("first_person", "Vue à la première personne au démarrage"),
     ("first_person_note", "F7 bascule en jeu"),
     ("found", "trouvé"),
@@ -562,7 +565,7 @@ pub static FR_INLINE: [(&str, &str); 186] = [
     ("Your version is newer and will be kept.", "Votre version est plus récente et sera conservée."),
     ("missing", "manquant"),
 ];
-pub static PL: [(&str, &str); 369] = [
+pub static PL: [(&str, &str); 372] = [
     ("achievement_popup", "Powiadomienie w grze"),
     ("achievement_popup_note", "Pokazuje nad grą powiadomienie z dźwiękiem, gdy odblokujesz osiągnięcie. Są zapisywane także po wyłączeniu."),
     ("agility_missing", "brak (wymagane)"),
@@ -648,6 +651,9 @@ pub static PL: [(&str, &str); 369] = [
     ("fg_queue_dxgi", "Płynniejsze generowanie klatek teraz nie działa: {0} obok larp.exe należy do innego programu, np. OptiScalera. Z nim obrazy zostają w kolejce samej gry."),
     ("fg_queue_note", "Obrazy z generowania klatek dostają własną kolejkę karty graficznej: płynniej, zwłaszcza przy 60 Hz. Dla DLSS, FSR i MVFG. Domyślnie wyłączone; działa od następnego uruchomienia gry."),
     ("fg_queue_warn", "Płynniejsze generowanie klatek może zamykać grę przy starcie lub w trakcie z modami, menu modów, nakładkami lub OptiScalerem, a na niektórych komputerach także bez nich. Jeśli gra się zamyka, najpierw wyłącz tę opcję tutaj."),
+    ("fg_rate", "Tempo MVFG"),
+    ("fg_rate_auto", "Auto {0} dodaje tyle klatek, ile trzeba do {0} fps. Ustaw limit fps na {0} lub mniej: szybszej gry nie spowalnia."),
+    ("fg_rate_note", "Auto dodaje tyle klatek, ile trzeba do tylu fps. Suwak mnoży klatki gry, od 1.1× do 4×."),
     ("first_person", "Widok pierwszoosobowy przy starcie"),
     ("first_person_note", "F7 przełącza podczas gry"),
     ("found", "znaleziono"),
@@ -1121,7 +1127,7 @@ pub static PL_INLINE: [(&str, &str); 186] = [
     ("Your version is newer and will be kept.", "Zainstalowana wersja jest nowsza i zostanie zachowana."),
     ("missing", "brak"),
 ];
-pub static RU: [(&str, &str); 369] = [
+pub static RU: [(&str, &str); 372] = [
     ("achievement_popup", "Уведомление в игре"),
     ("achievement_popup_note", "Показывает поверх игры уведомление со звуком, когда открывается достижение. Они сохраняются и при выключенном уведомлении."),
     ("agility_missing", "нет (обязателен)"),
@@ -1207,6 +1213,9 @@ pub static RU: [(&str, &str); 369] = [
     ("fg_queue_dxgi", "Более плавная генерация кадров сейчас не действует: {0} рядом с larp.exe принадлежит другой программе, например OptiScaler. С ним кадры остаются в очереди самой игры."),
     ("fg_queue_note", "Кадры генерации получают собственную очередь видеокарты: плавнее, особенно при 60 Гц. Для DLSS, FSR и MVFG. По умолчанию выключено; действует со следующего запуска игры."),
     ("fg_queue_warn", "Более плавная генерация кадров может приводить к вылету игры при запуске или во время игры с модами, меню модов, оверлеями или OptiScaler, а на некоторых ПК и без них. Если игра вылетает, сначала выключите это здесь."),
+    ("fg_rate", "Частота MVFG"),
+    ("fg_rate_auto", "Auto {0} добавляет ровно столько кадров, сколько нужно для {0} fps. Оставьте предел частоты кадров {0} или ниже: более быструю игру он не замедляет."),
+    ("fg_rate_note", "Auto добавляет ровно столько кадров, сколько нужно для этой частоты. Ползунок умножает кадры игры, от 1.1× до 4×."),
     ("first_person", "Вид от первого лица при запуске"),
     ("first_person_note", "F7 переключает во время игры"),
     ("found", "найдено"),
@@ -1680,7 +1689,7 @@ pub static RU_INLINE: [(&str, &str); 186] = [
     ("Your version is newer and will be kept.", "Ваша версия новее и будет сохранена."),
     ("missing", "нет"),
 ];
-pub static DE: [(&str, &str); 369] = [
+pub static DE: [(&str, &str); 372] = [
     ("achievement_popup", "Hinweis im Spiel"),
     ("achievement_popup_note", "Zeigt über dem Spiel einen Hinweis mit Ton, wenn ein Erfolg freigeschaltet wird. Gespeichert werden sie auch, wenn dies aus ist."),
     ("agility_missing", "fehlt (erforderlich)"),
@@ -1766,6 +1775,9 @@ pub static DE: [(&str, &str); 369] = [
     ("fg_queue_dxgi", "Die flüssigere Frame-Generierung wirkt gerade nicht: {0} neben larp.exe gehört einem anderen Programm, etwa OptiScaler. Damit bleiben die Bilder in der Warteschlange des Spiels."),
     ("fg_queue_note", "Die Bilder der Frame-Generierung bekommen eine eigene Warteschlange der Grafikkarte: flüssiger, vor allem bei 60 Hz. Für DLSS, FSR und MVFG. Standardmäßig aus; gilt ab dem nächsten Start des Spiels."),
     ("fg_queue_warn", "Die flüssigere Frame-Generierung kann das Spiel beim Start oder beim Spielen abstürzen lassen, mit Mods, Mod-Menüs, Overlays oder OptiScaler und auf manchen PCs auch ohne sie. Stürzt das Spiel ab, schalte zuerst dies hier aus."),
+    ("fg_rate", "MVFG-Rate"),
+    ("fg_rate_auto", "Auto {0} ergänzt gerade so viele Bilder, wie für {0} fps nötig sind. Bildratengrenze auf {0} oder niedriger lassen: ein schnelleres Spiel wird nicht gebremst."),
+    ("fg_rate_note", "Auto ergänzt gerade so viele Bilder, wie für diese fps nötig sind. Der Regler vervielfacht die des Spiels, von 1.1× bis 4×."),
     ("first_person", "Ego-Perspektive beim Start"),
     ("first_person_note", "F7 wechselt im Spiel"),
     ("found", "gefunden"),
@@ -2239,7 +2251,7 @@ pub static DE_INLINE: [(&str, &str); 186] = [
     ("Your version is newer and will be kept.", "Die eigene Version ist neuer und bleibt erhalten."),
     ("missing", "fehlt"),
 ];
-pub static TR: [(&str, &str); 369] = [
+pub static TR: [(&str, &str); 372] = [
     ("achievement_popup", "Oyun içi bildirim"),
     ("achievement_popup_note", "Bir başarım açıldığında oyunun üzerinde sesli bir bildirim gösterir. Bu kapalıyken de kaydedilirler."),
     ("agility_missing", "eksik (gerekli)"),
@@ -2325,6 +2337,9 @@ pub static TR: [(&str, &str); 369] = [
     ("fg_queue_dxgi", "Daha akıcı kare üretiminin şu anda etkisi yok: larp.exe yanındaki {0} başka bir programın, örneğin OptiScaler'ın. Onunla görüntüler oyunun kendi kuyruğunda kalır."),
     ("fg_queue_note", "Kare üretiminin görüntüleri ekran kartında kendi kuyruğunu alır: özellikle 60 Hz'de daha akıcı. DLSS, FSR ve MVFG için. Varsayılan olarak kapalı; oyunun sonraki başlatılışında geçerli olur."),
     ("fg_queue_warn", "Daha akıcı kare üretimi; modlar, mod menüleri, katmanlar veya OptiScaler ile, bazı bilgisayarlarda bunlar olmadan da oyunu başlangıçta veya oynarken çökertebilir. Oyun çökerse önce bunu buradan kapatın."),
+    ("fg_rate", "MVFG hızı"),
+    ("fg_rate_auto", "Auto {0}, {0} fps'ye ulaşacak kadar kare ekler. Kare sınırını {0} veya altında tutun: daha hızlı bir oyunu yavaşlatmaz."),
+    ("fg_rate_note", "Auto o fps'ye ulaşacak kadar kare ekler. Kaydırıcı oyunun karelerini 1.1× ile 4× arasında çarpar."),
     ("first_person", "Başlangıçta birinci şahıs görünümü"),
     ("first_person_note", "Oynarken F7 değiştirir"),
     ("found", "bulundu"),
@@ -2798,7 +2813,7 @@ pub static TR_INLINE: [(&str, &str); 186] = [
     ("Your version is newer and will be kept.", "Sürümünüz daha yeni ve korunacak."),
     ("missing", "eksik"),
 ];
-pub static ZH_CN: [(&str, &str); 369] = [
+pub static ZH_CN: [(&str, &str); 372] = [
     ("achievement_popup", "游戏内提示"),
     ("achievement_popup_note", "解锁成就时，在游戏画面上显示带音效的提示。关闭此项后成就仍会保存。"),
     ("agility_missing", "缺失（必需）"),
@@ -2884,6 +2899,9 @@ pub static ZH_CN: [(&str, &str); 369] = [
     ("fg_queue_dxgi", "更流畅的帧生成目前不起作用：larp.exe 旁的 {0} 属于其他程序，例如 OptiScaler。有它在时，画面仍走游戏自己的队列。"),
     ("fg_queue_note", "帧生成的画面使用显卡上单独的队列：更流畅，在 60 Hz 下尤其明显。适用于 DLSS、FSR 和 MVFG。默认关闭；下次启动游戏时生效。"),
     ("fg_queue_warn", "更流畅的帧生成在使用模组、模组菜单、叠加层或 OptiScaler 时可能让游戏在启动时或游玩中崩溃，在部分电脑上没有这些也会崩溃。如果游戏崩溃，请先在此处关闭它。"),
+    ("fg_rate", "MVFG 倍率"),
+    ("fg_rate_auto", "Auto {0} 只补到 {0} fps。请把帧率上限设为 {0} 或更低：它不会给更快的游戏降速。"),
+    ("fg_rate_note", "Auto 只补到该帧率。滑块为游戏帧率的倍数，1.1× 到 4×。"),
     ("first_person", "启动时使用第一人称视角"),
     ("first_person_note", "游戏中按 F7 切换"),
     ("found", "已找到"),
@@ -3357,7 +3375,7 @@ pub static ZH_CN_INLINE: [(&str, &str); 186] = [
     ("Your version is newer and will be kept.", "你的版本更新，将予以保留。"),
     ("missing", "缺失"),
 ];
-pub static ZH_TW: [(&str, &str); 369] = [
+pub static ZH_TW: [(&str, &str); 372] = [
     ("achievement_popup", "遊戲內提示"),
     ("achievement_popup_note", "解鎖成就時，在遊戲畫面上顯示帶音效的提示。關閉此項後成就仍會保存。"),
     ("agility_missing", "缺少（必要）"),
@@ -3443,6 +3461,9 @@ pub static ZH_TW: [(&str, &str); 369] = [
     ("fg_queue_dxgi", "更流暢的影格生成目前沒有作用：larp.exe 旁的 {0} 屬於其他程式，例如 OptiScaler。有它在時，畫面仍走遊戲自己的佇列。"),
     ("fg_queue_note", "影格生成的畫面使用顯示卡上單獨的佇列：更流暢，在 60 Hz 下尤其明顯。適用於 DLSS、FSR 和 MVFG。預設關閉；下次啟動遊戲時生效。"),
     ("fg_queue_warn", "更流暢的影格生成在使用模組、模組選單、疊加層或 OptiScaler 時可能讓遊戲在啟動時或遊玩中當機，在部分電腦上沒有這些也會當機。如果遊戲當機，請先在此處關閉它。"),
+    ("fg_rate", "MVFG 倍率"),
+    ("fg_rate_auto", "Auto {0} 只補到 {0} fps。請把幀率上限設為 {0} 或更低：它不會讓更快的遊戲降速。"),
+    ("fg_rate_note", "Auto 只補到該幀率。滑桿為遊戲幀率的倍數，1.1× 到 4×。"),
     ("first_person", "啟動時使用第一人稱視角"),
     ("first_person_note", "遊戲中按 F7 切換"),
     ("found", "已找到"),

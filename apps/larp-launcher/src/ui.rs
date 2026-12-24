@@ -1362,7 +1362,7 @@ impl App {
             }
             "frame_generation" => {
                 let layer = self.root.layer.as_ref();
-                let mut v: Vec<_> = ["off", "fsr 2x", "mvfg 2x", "mvfg 3x", "mvfg 4x"].map(|c| named(c.to_owned())).into();
+                let mut v: Vec<_> = ["off", "fsr 2x", "mvfg auto 30", "mvfg 2x", "mvfg 3x", "mvfg 4x"].map(|c| named(c.to_owned())).into();
                 if self.has_rtx {
                     // What the card does not reach, the layer lowers and says.
                     v.extend(["dlss 2x", "dlss 3x", "dlss 4x"].map(|c| named(c.to_owned())));
@@ -1384,6 +1384,10 @@ impl App {
                 // what runs in its place; it stays until the player changes it.
                 let current = self.s.get("frame_generation").to_owned();
                 let upscaler = self.root.layer.as_ref().is_some_and(|layer| play::upscales(&self.s, layer));
+                // A rate set on the slider under the list: beside the others of MVFG.
+                if current.starts_with("mvfg ") && !v.iter().any(|(value, _)| *value == current) {
+                    v.insert(3, named(current.clone()));
+                }
                 let (actual, reason) = play::fg_actual(&current, self.has_rtx, self.hw.as_ref().map(Hardware::is_intel), play::has_xess(layer), upscaler, helix);
                 if reason.is_some() {
                     let runs = self.name_of(key, &actual);
@@ -2541,7 +2545,7 @@ mod choice_names {
                     }
                     // Kept from another card or with its files gone: by name too.
                     let kept = profiles::MODES.iter().flat_map(|m| ["dlss", "fsr", "xess"].map(|up| ("upscaler", format!("{up} {m}"))));
-                    let more = ["fsr 3x", "dlss 4x", "xess 3x", play::HELIX_FG].map(|v| ("frame_generation", v.to_owned()));
+                    let more = ["fsr 3x", "dlss 4x", "xess 3x", "mvfg 1.2x", "mvfg auto 60", play::HELIX_FG].map(|v| ("frame_generation", v.to_owned()));
                     for (key, value) in kept.chain(more).chain([("fsr_version", "helix".to_owned()), ("sharpening", "1.25".to_owned()), ("world_lod", "0.5".to_owned()), ("recording_threads", "7".to_owned())]) {
                         assert!(is_name(&value, &app.name_of(key, &value)), "{lang:?} {key}: {value}");
                     }

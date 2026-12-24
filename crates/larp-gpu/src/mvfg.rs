@@ -117,6 +117,8 @@ pub(crate) struct Frame<'a> {
     /// the frames are generated from it, and the interface goes over them where it is in `picture`.
     pub hudless: Option<&'a ID3D12Resource>,
     pub outputs: &'a [ID3D12Resource],
+    /// Their moments, 0 the picture before and 1 this one; `None`: at even steps.
+    pub phases: Option<&'a [f32]>,
     pub size: [u32; 2],
     pub format: DXGI_FORMAT,
     /// The part of the depth and motion vectors in use, and the vectors' scale to its pixels.
@@ -425,10 +427,8 @@ impl Context {
                 f.size[0], f.size[1], f.format.0, f.render[0], f.render[1]
             ));
         }
-        let count = f.outputs.len().min(MOST as usize);
-        if count == 0 {
-            return Ok(());
-        }
+        // (None: the frame is only kept for the next one's.)
+        let count = f.outputs.len().min(crate::fgrate::MOST);
         let mut history = self.history.lock().unwrap_or_else(|e| e.into_inner());
         // Our copies of the frame's depth and motion vectors for the next generation: like the inputs, made again
         // when theirs change.
@@ -580,12 +580,15 @@ impl Context {
             };
             list.SetDescriptorHeaps(&[Some(shared.views.clone())]);
             list.SetComputeRootSignature(&shared.root);
-            if !show_b {
-                dispatch(PREP, tables[0], &base, f.render);
+            if !show_b && let Some(&table) = tables.first() {
+                dispatch(PREP, table, &base, f.render);
             }
             for (k, &table) in tables.iter().enumerate() {
                 let mut c = base;
-                c.t = (k + 1) as f32 / (count + 1) as f32;
+                c.t = match f.phases {
+                    Some(phases) => phases.get(k).copied().unwrap_or(1.0),
+                    None => (k + 1) as f32 / (count + 1) as f32,
+                };
                 if !show_b {
                     dispatch(CLEAR, table, &c, f.render);
                     dispatch(KEYS, table, &c, f.render);
@@ -1005,7 +1008,10 @@ mod card {
             /// Only the second does.
             BareFromTheSecond,
         }
-        for (count, given) in (1..=MOST as usize).flat_map(|n| [Given::Plain, Given::Bare, Given::BareFromTheSecond].map(|g| (n, g))) {
+        // The multipliers' even steps, then moments of their own (`crate::fgrate`).
+        let rates: [&[f32]; 4] = [&[0.2, 0.7], &[0.0625], &[0.9375], &[0.1, 0.35, 0.6, 0.85]];
+        let all = (1..=MOST as usize).map(|n| (n, None)).chain(rates.map(|r| (r.len(), Some(r))));
+        for ((count, phases), given) in all.flat_map(|n| [Given::Plain, Given::Bare, Given::BareFromTheSecond].map(|g| (n, g))) {
             let context = Context::make([W, H], color, [W, H]).unwrap();
             let outputs: Vec<_> = (0..count)
                 .map(|_| texture(color, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS))
@@ -1036,7 +1042,9 @@ mod card {
                             Given::Bare => Some(&made[3].0),
                             Given::BareFromTheSecond => (bar == 116).then_some(&made[3].0),
                         },
-                        outputs: &outputs,
+                        // (The first frame may have none: only kept.)
+                        outputs: if phases.is_some() && bar == 100 { &[] } else { &outputs },
+                        phases,
                         size: [W, H],
                         format: color,
                         render: [W, H],
@@ -1065,7 +1073,7 @@ mod card {
                     let bytes = std::slice::from_raw_parts(p.cast::<u8>().add(PITCH * (H as usize / 2)), PITCH);
                     bytes.chunks_exact(4).map(|t| f32::from(t[0]) / 255.0).collect()
                 };
-                let want = 100.0 + 16.0 * (k + 1) as f32 / (count + 1) as f32;
+                let want = 100.0 + 16.0 * phases.map_or((k + 1) as f32 / (count + 1) as f32, |p| p[k]);
                 if given != Given::Plain {
                     // The interface stands where it is, to the last step; the scene behind it moved, or, where the frame
                     // before had the interface in it, the title's picture is shown.

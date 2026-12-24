@@ -54,16 +54,27 @@ pub(crate) struct Places {
     /// The last such time was over twice the interval, and was left out.
     outlier: bool,
     /// What one of the title's lists before the nth picture takes the card, ms.
-    cost: [Option<f64>; MOST],
+    cost: [Option<f64>; crate::fgrate::PARTS],
 }
 
 impl Places {
     /// The title's lists the `nth` picture that waits goes behind, of a frame with
     /// `each` generated; `None` while not enough is known.
-    pub(crate) fn lists_before(&self, nth: u32, each: u32) -> Option<u32> {
+    #[cfg(test)]
+    fn lists_before(&self, nth: u32, each: u32) -> Option<u32> {
+        self.lists_for(nth, f64::from(nth) / f64::from(each + 1))
+    }
+
+    /// The same for a picture due `share` of the time between two frames after the first
+    /// ([`crate::fgpace::Line::waits`]).
+    pub(crate) fn lists_for(&self, nth: u32, share: f64) -> Option<u32> {
         let own = self.cost.get(nth.checked_sub(1)? as usize)?;
-        let cost = own.or_else(|| self.cost.iter().flatten().next().copied())?;
-        let after = self.interval? * f64::from(nth) / f64::from(each + 1);
+        let cost = own.or_else(|| {
+            // By the nearest one's until it is known.
+            let known = self.cost.iter().enumerate().filter_map(|(i, c)| Some((i.abs_diff(nth as usize - 1), (*c)?)));
+            known.min_by_key(|k| k.0).map(|k| k.1)
+        })?;
+        let after = self.interval? * share;
         Some((after / cost).round().clamp(1.0, f64::from(u32::MAX - 1)) as u32)
     }
 
@@ -479,7 +490,7 @@ mod tests {
         // 3x: each by its own, or by another's until it is known.
         let [first, second] = [1, 2].map(|nth| p.lists_before(nth, 2).unwrap());
         assert!(second.abs_diff(first * 2) <= 1, "{first} {second}");
-        assert_eq!((p.lists_before(0, 1), p.lists_before(4, 4)), (None, None));
+        assert_eq!((p.lists_before(0, 1), p.lists_before(crate::fgrate::PARTS as u32 + 1, 8)), (None, None));
     }
 
     #[test]
@@ -561,6 +572,8 @@ mod tests {
         /// Pictures go to their places, or by the clock alone.
         placed: bool,
         from_made: bool,
+        /// Pictures at moments of their own, not `each` to a frame.
+        rate: Option<crate::fgrate::Rate>,
     }
 
     struct Seen {
@@ -568,6 +581,8 @@ mod tests {
         steps: Vec<f64>,
         /// Frames a second.
         rate: f64,
+        /// Pictures a second.
+        shown: f64,
         /// From a frame's present to its own picture on the screen, mean, ms.
         delay: f64,
     }
@@ -588,6 +603,7 @@ mod tests {
     /// the card has run the frame before that one; its lists differ in cost.
     fn play(p: Play) -> Seen {
         use crate::fgpace::{Line, Next, Shown};
+        use crate::fgrate::{Phases, Steps};
         use std::time::{Duration, Instant};
         const FRAMES: usize = 240;
         const LISTS: usize = 170;
@@ -605,6 +621,7 @@ mod tests {
         let mark = Mark::new();
         let mut places = Places::default();
         let mut line: Line<usize> = Line::new();
+        let (mut steps, mut moments) = (Steps::new(), Vec::<Phases>::new());
         // When the card has run all it was given.
         let mut free = 0.0f64;
         let run = |free: &mut f64, now: f64, ms: f64| {
@@ -626,10 +643,9 @@ mod tests {
             // The title's next submission, or its present behind the last, or the thread's wake.
             let next = if n < FRAMES { begun + p.title * scale[0] * (step + 1) as f64 / (p.submissions + 1) as f64 } else { f64::MAX };
             now = next.min(wake).max(now);
-            while let Some((_, of, sent)) = stamps.pop_front_if(|s| s.0 <= now).map(|s| (s.0, s.1, s.2.map(|x| (s.0, x)))) {
+            while let Some((there, of, sent)) = stamps.pop_front_if(|s| s.0 <= now).map(|s| (s.0, s.1, s.2.map(|x| (s.0, x)))) {
                 match sent {
                     None => {
-                        let there = screen.iter().find(|s| s.1 == of && s.2 == Shown::Generated(0)).unwrap().0;
                         if first.0 != usize::MAX {
                             places.interval(there - first.1);
                         }
@@ -639,10 +655,11 @@ mod tests {
                     Some(_) => {}
                 }
             }
-            let show = |of: usize, shown: Shown, free: &mut f64, screen: &mut Vec<_>, stamps: &mut std::collections::VecDeque<_>| {
-                let nth = match shown {
-                    Shown::Generated(i) => i as u32,
-                    Shown::Kept => p.each,
+            let show = |of: usize, shown: Shown, free: &mut f64, screen: &mut Vec<_>, stamps: &mut std::collections::VecDeque<_>, moments: &[Phases]| {
+                let nth = match (p.rate, shown) {
+                    (Some(_), _) => moments[of].part_of(shown),
+                    (None, Shown::Generated(i)) => i as u32,
+                    (None, Shown::Kept) => p.each,
                 };
                 let sent = Sent { nth, lists: mark.sent(), idle: *free <= now };
                 let there = run(free, now, SHOWING);
@@ -663,8 +680,8 @@ mod tests {
                     lists[from..cut].iter().for_each(|&i| { let _ = run(&mut free, now, weigh(i) / whole * p.card * scale[1]); });
                     from = cut;
                     let due = line.in_place(at(now)).unwrap();
-                    show(due.of, due.shown, &mut free, &mut screen, &mut stamps);
-                    let place = line.waits().filter(|_| p.placed).and_then(|(nth, each)| places.lists_before(nth, each));
+                    show(due.of, due.shown, &mut free, &mut screen, &mut stamps, &moments);
+                    let place = line.waits().filter(|_| p.placed).and_then(|(nth, share)| places.lists_for(nth, share));
                     line.has_place = place.is_some();
                     mark.set(place);
                 }
@@ -673,14 +690,23 @@ mod tests {
                 step += 1;
             } else if next <= now {
                 while let Some(due) = line.out(at(now)) {
-                    show(due.of, due.shown, &mut free, &mut screen, &mut stamps);
+                    show(due.of, due.shown, &mut free, &mut screen, &mut stamps, &moments);
                 }
                 if n > 0 {
                     line.presented(Duration::from_secs_f64((now - last) / 1e3));
                 }
                 (last, presents[n]) = (now, now);
                 made[n] = run(&mut free, now, MAKING);
-                line.push(n as u64 + 1, at(now), p.each, p.from_made, n);
+                if let Some(rate) = p.rate {
+                    let step = if n > 0 { now - presents[n - 1] } else { p.title.max(p.card) };
+                    moments.push(steps.next(rate, Duration::from_secs_f64(step / 1e3)));
+                    line.push_phases(n as u64 + 1, at(now), moments[n], p.from_made, n);
+                    // (The frame's own list is what the pictures are timed from.)
+                    stamps.push_back((made[n], n, None));
+                    mark.begin();
+                } else {
+                    line.push(n as u64 + 1, at(now), p.each, p.from_made, n);
+                }
                 // (The next begins once the card is done with the one before this.)
                 begun = now.max(done);
                 done = made[n];
@@ -690,26 +716,27 @@ mod tests {
             let reached = made.iter().filter(|&&m| m <= now).count() as u64;
             wake = loop {
                 match line.next(at(now), false, |value| value <= reached) {
-                    Next::Show(due) => show(due.of, due.shown, &mut free, &mut screen, &mut stamps),
+                    Next::Show(due) => show(due.of, due.shown, &mut free, &mut screen, &mut stamps, &moments),
                     Next::In(d) => break now + d.as_secs_f64() * 1e3 + some(),
                     Next::Idle => break f64::MAX,
                 }
             };
-            let place = line.waits().filter(|_| p.placed).and_then(|(nth, each)| places.lists_before(nth, each));
+            let place = line.waits().filter(|_| p.placed).and_then(|(nth, share)| places.lists_for(nth, share));
             line.has_place = place.is_some();
             mark.set(place);
         }
         // In the order of the frames, none of the title's own left out.
         assert!(screen.windows(2).all(|w| w[0].0 <= w[1].0 && w[0].1 <= w[1].1), "{p:?}");
         let own: Vec<_> = screen.iter().filter(|s| s.2 == Shown::Kept).collect();
-        assert_eq!(own.len(), FRAMES, "{p:?}");
+        assert!(p.rate.is_some() || own.len() == FRAMES, "{p:?}");
         let from = screen.iter().position(|s| s.1 == 40).unwrap();
         let time = screen.last().unwrap().0 - screen[from].0;
         let even = time / (screen.len() - from - 1) as f64;
         Seen {
             steps: screen[from..].windows(2).map(|w| (w[1].0 - w[0].0) / even).collect(),
             rate: (FRAMES - 41) as f64 * 1e3 / (presents[FRAMES - 1] - presents[40]),
-            delay: own[40..].iter().map(|s| s.0 - presents[s.1]).sum::<f64>() / (FRAMES - 40) as f64,
+            delay: own.iter().filter(|s| s.1 >= 40).map(|s| s.0 - presents[s.1]).sum::<f64>() / (FRAMES - 40) as f64,
+            shown: 1e3 / even,
         }
     }
 
@@ -726,6 +753,7 @@ mod tests {
                     submissions,
                     placed: true,
                     from_made: true,
+                    rate: None,
                 })
             })
         })
@@ -745,12 +773,55 @@ mod tests {
         }
     }
 
+    /// Pictures at moments of their own come as evenly, at the rate asked for.
+    #[test]
+    fn on_one_queue_a_rate_is_held_in_even_steps() {
+        use crate::fgrate::Rate;
+        // 22, 25 and 28 frames a second: the card the limit, the title's threads the limit.
+        for (title, card) in [(30.0, 42.0), (28.0, 36.7), (26.0, 32.4), (45.0, 25.0), (40.0, 22.0), (35.7, 20.0)] {
+            for jitter in [0, 8] {
+                for rate in [Rate::Target(30), Rate::Target(60), Rate::Tenths(12), Rate::Tenths(15), Rate::Tenths(25)] {
+                    let p = Play { title, card, each: 1, jitter, submissions: 10, placed: true, from_made: true, rate: Some(rate) };
+                    let s = play(p);
+                    let want = match rate {
+                        Rate::Target(n) => f64::from(n),
+                        Rate::Tenths(n) => s.rate * f64::from(n) / 10.0,
+                    };
+                    println!(
+                        "{title} / {card} ms, jitter {jitter}, {rate}: {:.1} of {:.1} frames, wanted {want:.1}; {:.2} near, {:.2} / {:.2} / {:.2}",
+                        s.shown, s.rate, s.near(), s.at(0.05), s.at(0.5), s.at(0.95)
+                    );
+                    assert!((s.shown / want - 1.0).abs() < 0.05, "{p:?}: {:.1} shown, wanted {want:.1}", s.shown);
+                    assert!(s.near() < 0.05, "{p:?}: {:.2} near", s.near());
+                }
+            }
+        }
+    }
+
     #[test]
     fn on_one_queue_a_card_that_keeps_up_is_paced_as_by_the_clock() {
         for p in plays().filter(|p| p.card <= p.title) {
             let (s, clock) = (play(p), play(Play { placed: false, ..p }));
             assert!(s.near() <= clock.near() + 0.02, "{p:?}: {:.2} against {:.2}", s.near(), clock.near());
             assert!(s.at(0.95) <= clock.at(0.95) + 0.1, "{p:?}: {:.2} against {:.2}", s.at(0.95), clock.at(0.95));
+        }
+    }
+
+    #[test]
+    #[ignore = "prints a table"]
+    fn steps_at_a_target() {
+        use crate::fgrate::Rate;
+        for (title, card) in [(28.0, 34.0), (26.0, 36.0), (28.0, 40.0), (28.0, 45.0), (33.3, 31.0), (34.5, 33.0), (45.0, 45.0)] {
+            for jitter in [3, 8] {
+                for rate in [Rate::Target(30), Rate::Target(40), Rate::Target(60)] {
+                    let told = [true, false].map(|placed| {
+                        let s = play(Play { title, card, each: 1, jitter, submissions: 10, placed, from_made: true, rate: Some(rate) });
+                        let off = s.steps.iter().map(|x| (x - 1.0).abs()).sum::<f64>() / s.steps.len() as f64;
+                        format!("{:.1}/{:.1} {:.2} {:.2} {:.2} off {off:.3}", s.shown, s.rate, s.at(0.05), s.at(0.5), s.at(0.95))
+                    });
+                    println!("T {title}/{card} j{jitter} {rate}: {}", told.join(" | "));
+                }
+            }
         }
     }
 

@@ -90,6 +90,48 @@ fn monitor(p: &egui::Painter, pt: Pos2, mode: usize, tone: Color32) {
         p.hline(rect.x_range(), rect.top() + 3., Stroke::new(1., tone));
     }
 }
+#[cfg(test)]
+mod rate_slider {
+    use super::*;
+
+    /// The mouse on MVFG's rate: a button takes its target, the track the multiplier under it, dragged too.
+    #[test]
+    fn mvfgs_rate_is_set_by_its_buttons_and_its_track() {
+        let dir = std::env::temp_dir().join(format!("larp-rate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut app = App::new(Root::at(&dir), Some("en".into()), None);
+        let ctx = egui::Context::default();
+        fonts(&ctx);
+        app.s.set("frame_generation", "off");
+        let mut time = 0.;
+        let mut frame = |app: &mut App, events: Vec<egui::Event>| {
+            time += 0.05;
+            let input = egui::RawInput { time: Some(time), screen_rect: Some(area(0., 0., 800., 200.)), events, ..Default::default() };
+            ctx.run_ui(input, |ui| app.rate_slider(ui, area(20., 20., 708., 64.))).textures_delta.clear();
+        };
+        let button = |x: f32, pressed| egui::Event::PointerButton { pos: pos2(x, 50.), button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        let moved = |x: f32| egui::Event::PointerMoved(pos2(x, 50.));
+        frame(&mut app, vec![]);
+        assert_eq!(app.s.get("frame_generation"), "off", "drawn, not changed");
+        // "Auto 30", the first button: from 182 on, 66 wide.
+        frame(&mut app, vec![moved(215.)]);
+        frame(&mut app, vec![button(215., true)]);
+        frame(&mut app, vec![button(215., false)]);
+        assert_eq!(app.s.get("frame_generation"), "mvfg auto 30");
+        // The track: held at its start, dragged past its end.
+        frame(&mut app, vec![moved(424.)]);
+        frame(&mut app, vec![button(424., true)]);
+        frame(&mut app, vec![moved(440.)]);
+        assert_eq!(app.s.get("frame_generation"), "mvfg 1.3x");
+        frame(&mut app, vec![moved(790.)]);
+        assert_eq!(app.s.get("frame_generation"), "mvfg 4x");
+        frame(&mut app, vec![button(790., false)]);
+        frame(&mut app, vec![moved(500.)]);
+        assert_eq!(app.s.get("frame_generation"), "mvfg 4x", "let go");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
 impl App {
     fn color(&self) -> Color32 {
         [
@@ -242,6 +284,65 @@ impl App {
     }
     fn pad(&self, ui: &mut egui::Ui) {
         ui.add_space(7.);
+    }
+    /// MVFG's rate: the frame rates to reach as buttons, and every multiplier from 1.1x to 4x on a track.
+    fn rate_slider(&mut self, ui: &egui::Ui, r: Rect) {
+        let tone = self.color();
+        let p = ui.painter();
+        // (Empty with frame generation off: then the first press here turns it on.)
+        let mut rate = self.s.get("frame_generation").strip_prefix("mvfg ").unwrap_or_default().to_owned();
+        let whole = ui.interact(r, ui.scope_id().with("fg_rate"), Sense::hover());
+        panel(p, r, tone, false, whole.contains_pointer());
+        whole.on_hover_text(self.t("fg_rate_note"));
+        let cy = r.center().y;
+        center(p, pos2(r.left() + 26., cy), "\u{e9e9}", icon(15.), tone);
+        let x = r.left() + 50.;
+        fit(p, area(x, cy - 21., 104., 18.), Align2::LEFT_CENTER, self.t("fg_rate"), face("semibold", 12.5), c::SUB);
+        let value = area(x, cy - 2., 104., 24.);
+        let mut left = x + 112.;
+        for fps in play::FG_TARGETS {
+            let chip = area(left, cy - 15., 66., 30.);
+            left = chip.right() + 7.;
+            let res = hit(ui, chip, ("fg_target", fps));
+            let to = format!("auto {fps}");
+            if res.clicked() {
+                rate.clone_from(&to);
+            }
+            let on = rate == to;
+            p.rect_filled(chip, 15., if on { tone } else { c::FIELD.lerp_to_gamma(tone, 0.25 * ease_hover(&res)) });
+            fit(p, chip.shrink2(vec2(6., 0.)), Align2::CENTER_CENTER, &format!("Auto {fps}"), face("semibold", 12.5), if on { c::BASE } else { c::WHITE });
+        }
+        let track = Rect::from_min_max(pos2(left + 20., cy - 7.), pos2(r.right() - 26., cy - 2.));
+        let (first, last) = (*play::FG_TENTHS.start(), *play::FG_TENTHS.end());
+        let place = |n: u32| track.left() + track.width() * (n - first) as f32 / (last - first) as f32;
+        let grab = ui.interact(track.expand2(vec2(12., 18.)), ui.scope_id().with("fg_times"), Sense::click_and_drag());
+        if (grab.dragged() || grab.clicked()) && let Some(at) = grab.interact_pointer_pos() {
+            let share = ((at.x - track.left()) / track.width()).clamp(0., 1.);
+            rate = play::fg_times(first + (share * (last - first) as f32).round() as u32);
+        }
+        let grab = grab.on_hover_cursor(egui::CursorIcon::PointingHand);
+        let f = ease_hover(&grab);
+        let times = play::fg_tenths(&rate);
+        p.rect_filled(track, 2.5, c::OFF);
+        // The whole multipliers and the least one marked under the track.
+        for n in [first, 20, 30, last] {
+            let on = times == Some(n);
+            center(p, pos2(place(n), track.bottom() + 15.), &play::fg_times(n).replace('x', "\u{d7}"), face("semibold", 11.), if on { c::WHITE } else { c::SUB });
+        }
+        // With a target the track waits: a grey knob at its start.
+        let at = place(times.unwrap_or(first));
+        if times.is_some() {
+            p.rect_filled(Rect::from_min_max(track.min, pos2(at, track.bottom())), 2.5, tone);
+        }
+        let knob = pos2(at, track.center().y);
+        p.circle_filled(knob, 8. + 1.5 * f, if times.is_some() { tone } else { c::OFF });
+        p.circle_filled(knob, 5.5 + 1.5 * f, if times.is_some() { c::WHITE } else { c::SUB });
+        let shown = if rate.is_empty() { self.t("v_off_f").to_owned() } else { rate.replace('x', "\u{d7}").replace("auto", "Auto") };
+        fit(p, value, Align2::LEFT_CENTER, &shown, face("head", 16.), c::WHITE);
+        let choice = format!("mvfg {rate}");
+        if !rate.is_empty() && choice != self.s.get("frame_generation") {
+            self.s.set("frame_generation", &choice);
+        }
     }
     fn choose(
         &mut self,
@@ -1395,6 +1496,14 @@ impl App {
             "\u{e9d9}",
             uses_fsr,
         );
+        // With frame generation off too, so that it is found; another generator has its rate in its name.
+        if uses_fsr && (self.s.get("frame_generation") == "off" || self.s.get("frame_generation").starts_with("mvfg ")) {
+            let row = slot(ui, 64.);
+            self.rate_slider(ui, row);
+            if let Some(fps) = self.s.get("frame_generation").strip_prefix("mvfg auto ").map(str::to_owned) {
+                banner(ui, &fmt(self.t("fg_rate_auto"), &[&fps]), false);
+            }
+        }
         if play::helix_fg_refused(&self.s, self.root.layer.as_ref()) {
             banner(ui, self.t("helixsr_fg_refused"), true);
         }

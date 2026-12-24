@@ -43,6 +43,8 @@ pub(super) struct Place {
     pub(super) by_mouse: bool,
     /// How far each tab's list is scrolled, in the reference's pixels (as [`view`] last had it).
     scroll: RefCell<Vec<f32>>,
+    /// The row whose slider the mouse holds.
+    dragging: Option<usize>,
 }
 
 /// What a press of the mouse on a part of the picture is for.
@@ -57,6 +59,8 @@ enum Hit {
     Step(usize, bool),
     /// The row's switch, or its value where a press acts.
     Act(usize),
+    /// A place on a row's slider: the row, and the value there.
+    Set(usize, usize),
     /// A value in the list at the right.
     Value(usize),
     /// A button at the foot, by its pad letter (`Words::buttons`); of the reset question too.
@@ -80,12 +84,21 @@ impl Hits {
         let (x, y) = (x * self.size.0 as f32, y * self.size.1 as f32);
         self.parts.iter().rev().find(|((x0, y0, x1, y1), _)| x >= *x0 && x < *x1 && y >= *y0 && y < *y1).map(|p| p.1)
     }
+
+    /// The value of row `n`'s slider nearest to `x`, a share of the width, wherever the mouse is in height.
+    fn along(&self, n: usize, x: f32) -> Option<Hit> {
+        let x = x * self.size.0 as f32;
+        let off = |(x0, _, x1, _): (f32, f32, f32, f32)| (x0 - x).max(x - x1).max(0.0);
+        self.parts.iter().filter(|p| matches!(p.1, Hit::Set(row, _) if row == n)).min_by(|a, b| off(a.0).total_cmp(&off(b.0))).map(|p| p.1)
+    }
 }
 
 /// What the mouse did.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(super) enum Pointer {
     Moved,
+    /// Moved with the left button held.
+    Dragged,
     Pressed,
     /// Notches of the wheel, away from the player positive.
     Wheel(i32),
@@ -445,7 +458,11 @@ fn bind_value(s: &State, i: usize) -> String {
 /// The mouse over the picture, at shares of its width and height. True if the menu is to be shown
 /// again.
 pub(super) fn pointer(s: &mut State, x: f32, y: f32, what: Pointer) -> bool {
-    let hit = HITS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|h| h.at(x, y));
+    let held = s.menu.look.dragging.filter(|_| what == Pointer::Dragged);
+    let hit = HITS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|h| match held {
+        Some(n) => h.along(n, x),
+        None => h.at(x, y),
+    });
     point(s, hit, what)
 }
 
@@ -456,10 +473,17 @@ fn point(s: &mut State, hit: Option<Hit>, what: Pointer) -> bool {
     let list = rows(&tabs[tab]);
     let from_pad = std::mem::replace(&mut s.menu.look.pad, false);
     s.menu.look.by_mouse = true;
+    // A slider is held from a press on it until the button is let go.
+    let held = s.menu.look.dragging.take();
     match (what, hit) {
+        (Pointer::Dragged, Some(Hit::Set(n, k))) if held == Some(n) => {
+            s.menu.look.dragging = held;
+            slide_to(s, list.get(n).copied(), k) || from_pad
+        }
+        (Pointer::Dragged, _) => from_pad,
         // A value is being chosen: the mouse goes over its list only.
         (Pointer::Moved, Some(Hit::Value(k))) if s.menu.look.choosing.is_some() => s.menu.look.choosing.replace(k) != Some(k) || from_pad,
-        (Pointer::Moved, Some(Hit::Row(n) | Hit::Step(n, _) | Hit::Act(n))) if s.menu.look.choosing.is_none() => {
+        (Pointer::Moved, Some(Hit::Row(n) | Hit::Step(n, _) | Hit::Act(n) | Hit::Set(n, _))) if s.menu.look.choosing.is_none() => {
             let to = n.min(list.len().saturating_sub(1));
             let moved = std::mem::replace(&mut s.menu.look.row[tab], to) != to;
             if moved {
@@ -504,7 +528,7 @@ fn point(s: &mut State, hit: Option<Hit>, what: Pointer) -> bool {
             act_on(s, if next { NEXT_PAGE } else { PREV_PAGE });
             true
         }
-        (Pointer::Pressed, Some(Hit::Row(n) | Hit::Step(n, _) | Hit::Act(n))) => {
+        (Pointer::Pressed, Some(Hit::Row(n) | Hit::Step(n, _) | Hit::Act(n) | Hit::Set(n, _))) => {
             let to = n.min(list.len().saturating_sub(1));
             if std::mem::replace(&mut s.menu.look.row[tab], to) != to {
                 s.menu.note = None;
@@ -512,6 +536,10 @@ fn point(s: &mut State, hit: Option<Hit>, what: Pointer) -> bool {
             match hit {
                 Some(Hit::Step(_, next)) => act_on(s, if next { RIGHT } else { LEFT }),
                 Some(Hit::Act(_)) => act_on(s, CONFIRM),
+                Some(Hit::Set(_, k)) => {
+                    s.menu.look.dragging = Some(to);
+                    slide_to(s, list.get(to).copied(), k);
+                }
                 // On the row's name: it is picked, and stays as it is.
                 _ => {}
             }
@@ -523,7 +551,7 @@ fn point(s: &mut State, hit: Option<Hit>, what: Pointer) -> bool {
             s.menu.look.choosing = Some((now - n).clamp(0, count - 1) as usize);
             true
         }
-        (Pointer::Wheel(n), Some(Hit::List | Hit::Row(_) | Hit::Step(..) | Hit::Act(_))) if !s.menu.look.ask_reset => {
+        (Pointer::Wheel(n), Some(Hit::List | Hit::Row(_) | Hit::Step(..) | Hit::Act(_) | Hit::Set(..))) if !s.menu.look.ask_reset => {
             let lines = lines_of(&tabs[tab]);
             let place = Rows::new(&lines);
             let mut scrolls = s.menu.look.scroll.borrow_mut();
@@ -544,6 +572,28 @@ fn point(s: &mut State, hit: Option<Hit>, what: Pointer) -> bool {
         }
         _ => from_pad,
     }
+}
+
+/// The slider of `item` at its value `to`. Whether it was at another.
+fn slide_to(s: &mut State, item: Option<Item>, to: usize) -> bool {
+    let Some(item) = item else { return false };
+    let moved = values_of(s, &item).is_some_and(|(n, now)| to < n && to != now);
+    if moved {
+        s.menu.note = None;
+        set_to(s, item, to);
+    }
+    moved
+}
+
+/// Whether the option's row is a slider.
+fn is_slider(opt: &super::Opt) -> bool {
+    opt.def.target == Target::FrameGeneration && opt.env.is_none()
+}
+
+/// The marked stops of a slider's values, which Enter goes through: off, the targets and the whole multipliers.
+fn marks(opt: &super::Opt, picks: &[super::Pick]) -> Vec<usize> {
+    let marked = |v: f64| v.fract() == 0.0;
+    (0..picks.len()).filter(|&n| picks[n].is_none_or(|i| marked(opt.def.choices[i].value))).collect()
 }
 
 /// A row's height in the list, and what is before a heading but the first.
@@ -673,6 +723,7 @@ pub(super) fn act_on(s: &mut State, act: u32) {
     } else if act & CONFIRM != 0
         && let Some((n, now)) = list.get(at).and_then(|i| values_of(s, i))
         && n > 2
+        && !matches!(list[at], Item::Opt(o) if is_slider(&s.opts[o]))
     {
         s.menu.look.choosing = Some(now);
     } else if act & (LEFT | RIGHT | CONFIRM | RESET) != 0 {
@@ -791,6 +842,17 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                 }
                 None => {
                     if let Some((count, now)) = values_of(s, &Item::Opt(o)) {
+                        if is_slider(&s.opts[o]) {
+                            // It stops at its ends; Enter goes on to the next mark, and round.
+                            let to = if act & CONFIRM != 0 {
+                                marks(&s.opts[o], &picks(&s.opts[o])).into_iter().find(|&m| m > now).unwrap_or(0)
+                            } else if back {
+                                now.saturating_sub(1)
+                            } else {
+                                (now + 1).min(count - 1)
+                            };
+                            return set_to(s, Item::Opt(o), to);
+                        }
                         set_to(s, Item::Opt(o), if back { (now + count - 1) % count } else { (now + 1) % count });
                     }
                 }
@@ -803,12 +865,29 @@ pub(super) fn act_on(s: &mut State, act: u32) {
 }
 
 /// A row's control at the right of the list.
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, PartialEq, Debug)]
 enum Control {
     /// Off or on, as a switch.
     Switch(bool),
     /// One of a list: the value and both arrows.
     Choice,
+    /// One of many in order: the value, a track with a knob on it, and both arrows.
+    Slider { at: usize, marks: Vec<usize> },
+}
+
+/// A slider's track, from its first value to its last, in the reference's pixels.
+const TRACK: (f32, f32) = (560.0, 850.0);
+
+/// Where the values of a slider with these marks are on its track, 0 to 1. A step between two marks
+/// side by side is as wide as three others, so that they can be hit.
+fn stops(count: usize, marks: &[usize]) -> Vec<f32> {
+    let mut at = vec![0.0f32];
+    for n in 1..count {
+        let wide = marks.contains(&n) && marks.contains(&(n - 1));
+        at.push(at[n - 1] + if wide { 3.0 } else { 1.0 });
+    }
+    let end = at[at.len() - 1].max(1.0);
+    at.iter().map(|x| x / end).collect()
 }
 
 /// A line of the list as it is laid out.
@@ -1079,7 +1158,13 @@ fn view(s: &State) -> View {
                             let picks = picks(opt);
                             let now = picked_of(opt, &picks);
                             let values: Vec<String> = picks.iter().map(|&p| with_size(s, opt, p, pick_text(opt, p))).collect();
-                            let control = if picks.len() == 2 && is_switch(opt) { Control::Switch(now == 1) } else { Control::Choice };
+                            let control = if is_slider(opt) {
+                                Control::Slider { at: now, marks: marks(opt, &picks) }
+                            } else if picks.len() == 2 && is_switch(opt) {
+                                Control::Switch(now == 1)
+                            } else {
+                                Control::Choice
+                            };
                             let pending = opt.wanted != opt.running && matches!(opt.when(s.live), When::Start(_));
                             pending_any |= pending;
                             let value = values[now].clone();
@@ -1229,7 +1314,13 @@ fn view(s: &State) -> View {
                     (text, n == now)
                 })
                 .collect();
+            // A slider shows its own; a list of them all would fill the page.
+            let options = if is_slider(opt) { Vec::new() } else { options };
             let mut notes = Vec::new();
+            if is_slider(opt) && !larp_gpu::dlssfg::makes_any_rate() {
+                let kind = opt_of(s, "frame_generator").map_or("", |o| menu::setting_label(o.def));
+                notes.push(larp_core::i18n::format("look.slider.needs_mvfg", &[&kind]));
+            }
             if matches!(opt.def.key, "scaling_mode" | "upscaler_mode") {
                 let (w, h) = output_size(s);
                 notes.push(larp_core::i18n::format("look.res.output", &[&format!("{w} × {h}")]));
@@ -1389,7 +1480,9 @@ pub(super) fn default_choice(opt: &super::Opt) -> Option<usize> {
 /// that is the default; a switch of the title's has off and on once the title's own value is known;
 /// for the others the first value is the default.
 fn picks(opt: &super::Opt) -> Vec<super::Pick> {
-    let all = (0..opt.def.choices.len()).filter(|&i| super::offered(opt.def, i));
+    // (A rate kept from another generator stays on the slider, for the knob to be at.)
+    let kept = |i| opt.def.target == Target::FrameGeneration && opt.wanted == Some(i);
+    let all = (0..opt.def.choices.len()).filter(|&i| super::offered(opt.def, i) || kept(i));
     match default_choice(opt) {
         Some(d) => all.map(|i| (i != d).then_some(i)).collect(),
         None if is_switch(opt) && opt.title.is_some() => all.map(Some).collect(),
@@ -1965,7 +2058,7 @@ impl Geo {
 fn draw_control(
     c: &mut Canvas,
     geo: Geo,
-    control: Control,
+    control: &Control,
     value: &str,
     values: &[String],
     mid: f32,
@@ -1979,7 +2072,7 @@ fn draw_control(
     let ink = if dim && !picked { DIM } else { TEXT };
     let chevron_h = geo.s(17.0);
     match control {
-        Control::Switch(on) => {
+        &Control::Switch(on) => {
             // The word, then the switch at the right.
             let (x, wd, ht) = (geo.x(875.0), geo.s(61.0), geo.s(28.0));
             let track = if on { ACCENT } else { SWITCH_OFF };
@@ -2001,6 +2094,32 @@ fn draw_control(
                 c.chevron(left, mid, chevron_h, false, ink);
                 c.chevron(right, mid, chevron_h, true, ink);
             }
+        }
+        Control::Slider { at, marks } => {
+            // The value, the track filled up to the knob, then both arrows; an arrow that leads no further is dim.
+            let (x0, x1) = (geo.x(TRACK.0), geo.x(TRACK.1));
+            let end = x0 - geo.s(26.0);
+            let shown = c.fitted(value, font, (end - label_end - geo.s(20.0)).max(geo.s(60.0)));
+            c.text_right(end, mid, &shown, font, ink);
+            let stops = stops(values.len(), marks);
+            let place = |n: usize| x0 + (x1 - x0) * stops.get(n).copied().unwrap_or(0.0);
+            let (knob, thick) = (place(*at), geo.s(8.0));
+            let r = thick / 2.0;
+            c.capsule(x0 - r, mid - r, x1 - x0 + thick, thick, SWITCH_OFF);
+            if *at > 0 {
+                c.capsule(x0 - r, mid - r, knob - x0 + thick, thick, ACCENT);
+            }
+            // The marks under the track.
+            for &m in marks {
+                let (x, half) = (place(m), geo.s(1.5).max(0.75));
+                let ink = if m == *at { TEXT } else { SUB };
+                c.rect(x - half, mid + geo.s(15.0), x + half, mid + geo.s(21.0), ink, if m == *at { 1.0 } else { 0.6 }, true);
+            }
+            c.disc(knob, mid, geo.s(12.0), if *at > 0 { ACCENT } else { SUB });
+            c.disc(knob, mid, geo.s(9.0), TEXT);
+            let last = values.len().saturating_sub(1);
+            c.chevron(geo.x(arrow_right - 36.0), mid, chevron_h, false, if *at == 0 { SWITCH_OFF } else { ink });
+            c.chevron(geo.x(arrow_right), mid, chevron_h, true, if *at == last { SWITCH_OFF } else { ink });
         }
     }
 }
@@ -2238,19 +2357,38 @@ fn paint_with(
                         free.clamp(geo.s(120.0), geo.s(520.0))
                     }
                     Control::Switch(_) => geo.s(520.0),
+                    // As wide as the widest value takes, so that nothing moves as the knob does.
+                    Control::Slider { .. } => {
+                        let widest = values.iter().map(|v| c.width(v, label_font)).fold(0.0, f32::max);
+                        (geo.x(TRACK.0 - 26.0) - widest - geo.s(20.0) - geo.x(lx0 + 16.0)).max(geo.s(120.0))
+                    }
                 };
                 let label = c.fitted(label, label_font, label_room);
                 c.text(geo.x(lx0 + 16.0), mid, &label, label_font, ink);
                 let label_end = geo.x(lx0 + 16.0) + c.width(&label, label_font);
                 // What it weighs, where the value leaves room for the mark.
-                let value_from = geo.x(855.0) - c.width(value, label_font);
+                let value_from = match control {
+                    Control::Slider { .. } => geo.x(TRACK.0 - 26.0) - values.iter().map(|v| c.width(v, label_font)).fold(0.0, f32::max),
+                    _ => geo.x(855.0) - c.width(value, label_font),
+                };
                 let label_end = v.impact.draw_mark(&mut c, geo, i, label_end, mid, value_from - geo.s(40.0));
-                draw_control(&mut c, geo, *control, value, values, mid, arrow_right, picked, *dim, label_font, label_end, (&yes_no.0, &yes_no.1));
+                draw_control(&mut c, geo, control, value, values, mid, arrow_right, picked, *dim, label_font, label_end, (&yes_no.0, &yes_no.1));
                 let (n, ya, yb) = (counter.1 - 1, geo.y(y0), geo.y(y1));
                 c.parts.push(((geo.x(lx0), ya, geo.x(lx1), yb), Hit::Row(n)));
-                // The value from past the name on: a switch turns, a list opens, an action acts.
-                c.parts.push(((label_end + geo.s(20.0), ya, geo.x(lx1), yb), Hit::Act(n)));
-                if *control == Control::Choice && values.len() > 1 {
+                if let Control::Slider { marks, .. } = control {
+                    // Each value takes the track halfway to those beside it.
+                    let (x0, x1) = (geo.x(TRACK.0), geo.x(TRACK.1));
+                    let at: Vec<f32> = stops(values.len(), marks).iter().map(|s| x0 + (x1 - x0) * s).collect();
+                    for (k, &x) in at.iter().enumerate() {
+                        let from = if k == 0 { x - geo.s(16.0) } else { (at[k - 1] + x) / 2.0 };
+                        let to = at.get(k + 1).map_or(x + geo.s(16.0), |next| (x + next) / 2.0);
+                        c.parts.push(((from, ya, to, yb), Hit::Set(n, k)));
+                    }
+                } else {
+                    // The value from past the name on: a switch turns, a list opens, an action acts.
+                    c.parts.push(((label_end + geo.s(20.0), ya, geo.x(lx1), yb), Hit::Act(n)));
+                }
+                if matches!(control, Control::Choice | Control::Slider { .. }) && values.len() > 1 {
                     c.parts.push(((geo.x(arrow_right - 58.0), ya, geo.x(arrow_right - 18.0), yb), Hit::Step(n, false)));
                     c.parts.push(((geo.x(arrow_right - 18.0), ya, geo.x(lx1), yb), Hit::Step(n, true)));
                 }
@@ -2465,6 +2603,109 @@ mod tests {
         assert!(point(&mut s, Some(Hit::Foot('B')), Pointer::Pressed) && !s.menu.look.ask_reset);
     }
 
+    /// Frame generation's slider: with MVFG every step from 1.1x and the targets, held and dragged by the
+    /// mouse, a step at a time by the arrows up to its ends, and from mark to mark by Enter.
+    #[test]
+    fn frame_generation_is_a_slider() {
+        let dir = std::env::temp_dir().join(format!("larp-fg-slider-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a scratch folder");
+        let mut s = crate::settings::test_state();
+        s.path = dir.join("settings.ini");
+        s.menu.values = Some(Default::default());
+        let _one = RATES.lock().unwrap_or_else(|e| e.into_inner());
+        let o = at(&s, "frame_generation");
+        assert_eq!(picks(&s.opts[o]).len(), 4, "off and the whole ones where the generator makes no others");
+        larp_gpu::dlssfg::ask_generator(Some(3));
+        let (tab, row) = tabs(&s).iter().enumerate().find_map(|(i, t)| Some((i, rows(t).iter().position(|r| *r == Item::Opt(o))?))).unwrap();
+        s.menu.look.row = vec![0; tabs(&s).len()];
+        (s.menu.look.tab, s.menu.look.row[tab]) = (tab, row);
+        let text = |s: &State| s.opts[o].text(s.opts[o].wanted).to_owned();
+        let count = picks(&s.opts[o]).len();
+        assert_eq!(count, s.opts[o].def.choices.len());
+        // Every value has its own place, in order, and the arrows theirs.
+        let (_, _, parts) = paint_with(&view(&s), 1920, 1080, true).unwrap();
+        let hits = Hits { size: (1920, 1080), parts };
+        let places: Vec<_> = hits.parts.iter().filter(|p| matches!(p.1, Hit::Set(r, _) if r == row)).copied().collect();
+        assert_eq!(places.len(), count);
+        for (k, ((x0, y0, x1, y1), hit)) in places.iter().enumerate() {
+            assert!(x1 - x0 >= 6.0, "{k} is {} wide", x1 - x0);
+            assert_eq!((hits.at((x0 + x1) / 2.0 / 1920.0, (y0 + y1) / 2.0 / 1080.0), *hit), (Some(Hit::Set(row, k)), Hit::Set(row, k)));
+        }
+        // Held: it follows the mouse past its ends, and no longer once let go.
+        assert!(!point(&mut s, Some(Hit::Set(row, 3)), Pointer::Dragged), "not held");
+        assert!(point(&mut s, Some(Hit::Set(row, 1)), Pointer::Pressed));
+        assert_eq!((text(&s).as_str(), s.menu.look.choosing), ("auto 30", None));
+        assert!(point(&mut s, hits.along(row, 1.0), Pointer::Dragged));
+        assert_eq!(text(&s), "4x");
+        assert!(!point(&mut s, hits.along(row, 1.0), Pointer::Dragged), "nothing new to show");
+        assert!(point(&mut s, hits.along(row, 0.0), Pointer::Dragged));
+        assert_eq!(s.opts[o].wanted, None);
+        point(&mut s, None, Pointer::Moved);
+        assert!(!point(&mut s, Some(Hit::Set(row, 3)), Pointer::Dragged));
+        // The arrows: to the end and no further.
+        act_on(&mut s, LEFT);
+        assert_eq!(s.opts[o].wanted, None);
+        for want in ["auto 30", "auto 40", "auto 60", "1.1x", "1.2x"] {
+            act_on(&mut s, RIGHT);
+            assert_eq!(text(&s), want);
+        }
+        for want in ["2x", "3x", "4x"] {
+            act_on(&mut s, CONFIRM);
+            assert_eq!(text(&s), want);
+        }
+        act_on(&mut s, RIGHT);
+        assert_eq!(text(&s), "4x");
+        act_on(&mut s, LEFT);
+        assert_eq!(text(&s), "3.9x");
+        // Another generator: the rate chosen stays where it is, the others are gone.
+        larp_gpu::dlssfg::ask_generator(None);
+        let left = picks(&s.opts[o]);
+        assert_eq!((left.len(), picked_of(&s.opts[o], &left)), (5, 3));
+        larp_gpu::dlssfg::ask_rate(0.0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Frame generation turned on with the upscaler off brings the upscaler back, and the menu says so.
+    #[test]
+    fn frame_generation_turned_on_brings_the_upscaler_back() {
+        let dir = std::env::temp_dir().join(format!("larp-fg-upscaler-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a scratch folder");
+        let mut s = crate::settings::test_state();
+        s.path = dir.join("settings.ini");
+        s.menu.values = Some(Default::default());
+        let _one = RATES.lock().unwrap_or_else(|e| e.into_inner());
+        let (fg, up) = (at(&s, "frame_generation"), at(&s, "upscaler"));
+        let choice = |s: &State, o: usize, text: &str| s.opts[o].def.choices.iter().position(|c| c.text == text);
+        let (off, fsr, twice) = (choice(&s, up, "off"), choice(&s, up, "fsr"), choice(&s, fg, "2x"));
+        // The one there was before; the default where the menu has seen none.
+        for (first, back) in [(Some(fsr), fsr), (None, None)] {
+            if let Some(first) = first {
+                menu::change(&mut s, up, first);
+                menu::change(&mut s, up, off);
+            } else {
+                s.opts[up].wanted = off;
+            }
+            menu::change(&mut s, fg, twice);
+            assert_eq!(s.opts[up].wanted, back);
+            assert_eq!(s.menu.note.take().as_deref(), Some(t("look.note.upscaler_back")));
+            // Off and on again with an upscaler there: nothing else is touched.
+            menu::change(&mut s, fg, None);
+            menu::change(&mut s, fg, twice);
+            assert_eq!((s.opts[up].wanted, s.menu.note.take()), (back, None));
+            menu::change(&mut s, fg, None);
+        }
+        // Turning it off leaves the upscaler off.
+        menu::change(&mut s, up, off);
+        menu::change(&mut s, fg, None);
+        assert_eq!(s.opts[up].wanted, off);
+        larp_gpu::dlssfg::ask_rate(0.0);
+        larp_gpu::dlss::ask_upscaler(None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Held by the tests that choose the frame generator, of which there is one for all.
+    pub(super) static RATES: Mutex<()> = Mutex::new(());
+
     #[test]
     fn the_wheel_scrolls_and_the_row_picked_stays_in_sight() {
         let mut s = crate::settings::test_state();
@@ -2628,6 +2869,7 @@ mod tests {
     /// Each value of each option once, by a name of its own, and the one it has found again.
     #[test]
     fn the_values_of_a_row_are_what_can_be_chosen() {
+        let _one = RATES.lock().unwrap_or_else(|e| e.into_inner());
         let mut s = crate::settings::test_state();
         for title in [None, Some(0.0), Some(1.0)] {
             for o in 0..s.opts.len() {
@@ -2813,6 +3055,14 @@ mod tests {
     fn tab_pictures() {
         let Some(dir) = std::env::var_os("LARP_MENU_TABS") else { return };
         let mut s = crate::settings::test_state();
+        // `LARP_MENU_RATE`: frame generation's slider at this value, with the generator that has them all.
+        if let Ok(rate) = std::env::var("LARP_MENU_RATE") {
+            larp_gpu::dlssfg::ask_generator(Some(3));
+            let o = at(&s, "frame_generation");
+            s.opts[o].wanted = s.opts[o].def.choices.iter().position(|c| c.text == rate);
+            let row = tabs(&s).iter().find_map(|t| rows(t).iter().position(|r| *r == Item::Opt(o))).unwrap();
+            s.menu.look.row = vec![row; tabs(&s).len()];
+        }
         for tab in 0..tabs(&s).len() {
             s.menu.look.tab = tab;
             s.menu.look.row.resize(tabs(&s).len(), 0);
@@ -2828,9 +3078,6 @@ mod tests {
     /// The outputs the menu must hold up at: small, 16:10, 21:9, 4K and 4:3.
     const OUTPUTS: [(u32, u32); 9] =
         [(1280, 720), (1280, 800), (1366, 768), (1920, 1080), (2560, 1080), (3440, 1440), (2560, 1440), (3840, 2160), (1024, 768)];
-
-    /// Held by the tests that go through the languages, of which one is set for all.
-    pub(super) static LANGUAGE: Mutex<()> = Mutex::new(());
 
     /// What is wrong with the layout of `v` at `w` x `h`: a text past the edge of the screen or of
     /// the 16:9 area the menu is laid out in, past its column, or over another text.
@@ -2878,7 +3125,9 @@ mod tests {
     /// and none over another.
     #[test]
     fn the_layout_holds_at_every_size_text_size_and_language() {
-        let _one = LANGUAGE.lock().unwrap_or_else(|e| e.into_inner());
+        let _one = RATES.lock().unwrap_or_else(|e| e.into_inner());
+        // The generator with every rate: frame generation's slider is then at its longest.
+        larp_gpu::dlssfg::ask_generator(Some(3));
         let mut faults: Vec<String> = Vec::new();
         let mut seen = std::collections::HashSet::new();
         for lang in ["en", "de", "zh-CN"] {
@@ -2896,7 +3145,8 @@ mod tests {
                     // And the row with the longest help.
                     let long = crate::settings::extra::start(crate::settings::extra::FG_QUEUE).map(Item::Start);
                     let long = list.iter().position(|i| Some(*i) == long);
-                    for at in [0, n - 1].into_iter().chain(long) {
+                    let slider = list.iter().position(|i| *i == Item::Opt(generation));
+                    for at in [0, n - 1].into_iter().chain(long).chain(slider) {
                         s.menu.look.row = vec![at; count];
                         let mut v = view(&s);
                         for (w, h) in OUTPUTS {
@@ -2916,6 +3166,7 @@ mod tests {
             }
         }
         larp_core::i18n::initialize(Some("en"));
+        larp_gpu::dlssfg::ask_generator(None);
         assert!(faults.is_empty(), "{} faults, first: {:#?}", faults.len(), &faults[..faults.len().min(25)]);
     }
 
