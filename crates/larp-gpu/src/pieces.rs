@@ -140,7 +140,7 @@ const OWN: u64 = LARGE / 2;
 /// buffer holds.
 const CHUNK: u64 = 4 << 20;
 
-/// [`CHUNK`] on this host: `LARP_GEOMETRY_CHUNK_MB` (1, 2 or 4), else by the card's size
+/// [`CHUNK`] on this host: `LARP_GEOMETRY_CHUNK_MB` (0.25, 1, 2 or 4), else by the card's size
 /// ([`chunk_for`]). Said once.
 fn chunk() -> u64 {
     static BYTES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
@@ -148,7 +148,7 @@ fn chunk() -> u64 {
         let set = std::env::var("LARP_GEOMETRY_CHUNK_MB").ok();
         let bytes = chunk_for(set.as_deref(), crate::cardmem::card_size());
         tracing::info!(
-            mb = bytes >> 20,
+            kb = bytes >> 10,
             "pieces: streamed geometry's buffers get their memory in chunks of this size (LARP_GEOMETRY_CHUNK_MB)"
         );
         bytes
@@ -163,6 +163,7 @@ fn chunk() -> u64 {
 fn chunk_for(set: Option<&str>, size: crate::cardmem::CardSize) -> u64 {
     use crate::cardmem::CardSize;
     match set.map(str::trim) {
+        Some("0.25") => 256 << 10,
         Some("1") => 1 << 20,
         Some("2") => 2 << 20,
         Some("4") => CHUNK,
@@ -1187,23 +1188,83 @@ pub(crate) fn readable(at: u64, len: u64, reader: Reader) -> u64 {
     p.system as u64 + (at - a)
 }
 
-/// [`readable`] for a piece no program was declared to write: None for
-/// the address of one that was (its bytes on the card are not the system
-/// copy's).
-pub(crate) fn readable_unwritten(at: u64, len: u64, reader: Reader) -> Option<u64> {
-    if !holds(at, len) {
-        return Some(at);
-    }
+/// The bytes of a piece's system copy, for a reader that must not get
+/// another owner's: the title gives the memory back whenever it likes, and the
+/// streaming allocator hands it out again. Read at the call, while the title
+/// still names the piece, never at the submission.
+pub(crate) struct Source {
+    /// The piece's address, and which making it is.
+    address: u64,
+    id: u64,
+    from: usize,
+    /// The bytes from there to the piece's end.
+    room: usize,
+}
+
+/// The piece at `at`, for [`Source::read`]. None (counted) with no live piece
+/// there, and with `unwritten` for one a program was declared to write (its
+/// bytes on the card are not the system copy's).
+pub(crate) fn source(at: u64, reader: Reader, unwritten: bool) -> Option<Source> {
     let g = state();
-    let Some((a, p)) = g.as_ref().and_then(|s| s.at(at)) else {
+    let Some((&a, p)) = g.as_ref().and_then(|s| s.at(at)) else {
         add(READ_NO_PIECE, 1);
-        return Some(at);
+        return None;
     };
-    if p.written {
+    if p.written && unwritten {
         return None;
     }
     add(READS + reader as usize, 1);
-    Some(p.system as u64 + (at - a))
+    if p.written {
+        add(READS_WRITTEN + reader as usize, 1);
+    }
+    let into = at - a;
+    Some(Source {
+        address: a,
+        id: p.id,
+        from: p.system + into as usize,
+        room: p.len.max(UNIT).saturating_sub(into) as usize,
+    })
+}
+
+impl Source {
+    /// Fills `into` from the system copy, with zeros past the piece's end.
+    /// False, and all zeros, if a byte cannot be read or the piece is gone.
+    ///
+    /// The piece is looked for once more after the copy: it is released
+    /// ([`released`]) before its memory is taken back, both under the
+    /// allocator's lock, so a piece still there says that the memory was its
+    /// own throughout. No lock is held over the copy, which may wait for the
+    /// allocator.
+    pub(crate) fn read(&self, into: &mut [u8]) -> bool {
+        self.read_by(into, |from, into| crate::host::read_title(from, into))
+    }
+
+    fn read_by(&self, into: &mut [u8], copy: impl FnOnce(*const u8, &mut [u8]) -> bool) -> bool {
+        let n = into.len().min(self.room);
+        let (bytes, past) = into.split_at_mut(n);
+        past.fill(0);
+        let whole = copy(self.from as *const u8, bytes)
+            && state().as_ref().is_some_and(|s| s.pieces.get(&self.address).is_some_and(|p| p.id == self.id));
+        if !whole {
+            into.fill(0);
+        }
+        whole
+    }
+}
+
+/// A fill of `into` from title address `at` where that is a piece's: made now
+/// (zeros with the piece gone). False for any other address: nothing done.
+pub(crate) fn fill(at: u64, into: &mut [u8]) -> bool {
+    if !holds(at, into.len() as u64) {
+        return false;
+    }
+    match source(at, Reader::Fill, false) {
+        Some(source) => {
+            source.read(into);
+        }
+        None => into.fill(0),
+    }
+    true
 }
 
 /// Shaders were declared to write `[address, address + len)`, piece
@@ -1213,6 +1274,13 @@ pub(crate) fn readable_unwritten(at: u64, len: u64, reader: Reader) -> Option<u6
 pub(crate) fn gpu_written(address: u64, len: u64) {
     let mut g = state();
     let Some(s) = g.as_mut() else { return };
+    // Whether a piece is there or not: the list may run long after it is released.
+    if holds(address, 1) {
+        let slot = slot_of(address);
+        if let Some(sparse) = s.buffers.get(&slot).and_then(|b| b.sparse.as_ref()) {
+            sparse.wrote(address - slot_address(slot), len);
+        }
+    }
     let Some(a) = s.at(address).map(|(a, _)| *a) else {
         add(WRITES_NO_PIECE, 1);
         return;
@@ -1394,7 +1462,7 @@ pub(crate) fn copies_waited() {
     add(COPY_WAITS, 1);
 }
 
-/// The rectangle expansion found a piece's system copy gone at submission
+/// The rectangle expansion found a piece's system copy gone
 /// (`crate::draw`): its vertices were zeroed.
 pub(crate) fn rects_gone() {
     add(RECTS_GONE, 1);
@@ -1734,7 +1802,7 @@ mod chunk_tests {
     fn smaller_cards_map_geometry_in_smaller_chunks_unless_asked() {
         assert_eq!([Gb4, Gb6, Gb8, Larger].map(|size| chunk_for(None, size) >> 20), [1, 1, 2, 4]);
         for size in [Gb4, Gb6, Gb8, Larger] {
-            assert_eq!(["1", " 2 ", "4"].map(|v| chunk_for(Some(v), size) >> 20), [1, 2, 4]);
+            assert_eq!(["0.25", "1", " 2 ", "4"].map(|v| chunk_for(Some(v), size) >> 18), [1, 4, 8, 16]);
             // No size of ours: as if not set.
             for other in ["", "0", "3", "64", "big"] {
                 assert_eq!(chunk_for(Some(other), size), chunk_for(None, size));
@@ -1742,6 +1810,97 @@ mod chunk_tests {
             // A large buffer is whole chunks of whole tiles.
             assert!(LARGE.is_multiple_of(chunk_for(None, size)) && chunk_for(None, size).is_multiple_of(64 << 10));
         }
+    }
+}
+
+#[cfg(test)]
+mod source_tests {
+    use super::{Kind, LARGE, Piece, RANGE, REACH, Reader, State, UNIT, fill, released, source, state};
+    use std::sync::atomic::Ordering::Relaxed;
+
+    /// A piece at `address` whose system copy is `memory`.
+    fn place(address: u64, id: u64, memory: &[u8]) {
+        let system = memory.as_ptr() as usize;
+        let mut g = state();
+        let s = g.get_or_insert_with(State::default);
+        s.pieces.insert(
+            address,
+            Piece {
+                id,
+                slot: u32::MAX,
+                offset: 0,
+                len: UNIT,
+                system,
+                used: memory.len(),
+                object: 0,
+                bind: 0,
+                kind: Kind::Other,
+                written: false,
+                span: None,
+                #[cfg(feature = "diagnostics")]
+                bound: false,
+            },
+        );
+        for part in system / REACH..=(system + memory.len() - 1) / REACH {
+            s.by_system.entry(part).or_default().push(address);
+        }
+    }
+
+    #[test]
+    fn a_read_never_gets_the_bytes_of_the_memorys_next_owner() {
+        const BASE: u64 = 0x6000_0000_0000;
+        RANGE[0].store(BASE, Relaxed);
+        RANGE[1].store(LARGE, Relaxed);
+        let mut memory = vec![0x33u8; UNIT as usize];
+        let (start, len) = (memory.as_ptr() as usize, memory.len());
+        let mut into = [0xaau8; 64];
+
+        // A fill is made at the call: the memory may go right after it.
+        place(BASE, 1 << 41, &memory);
+        assert!(fill(BASE + 16, &mut into));
+        released(start, len);
+        memory.fill(0x44);
+        assert_eq!(into, [0x33; 64]);
+        // With no piece there any more: zeros.
+        assert!(fill(BASE + 16, &mut into));
+        assert_eq!(into, [0; 64]);
+
+        // Given back and written by the next owner between look and copy.
+        memory.fill(0x33);
+        place(BASE, 2 << 41, &memory);
+        let of = source(BASE + 16, Reader::Rects, false).unwrap();
+        released(start, len);
+        memory.fill(0x44);
+        into.fill(0xaa);
+        assert!(!of.read(&mut into));
+        assert_eq!(into, [0; 64]);
+        // The next owner's own piece at the same address is not the one meant.
+        place(BASE, 3 << 41, &memory);
+        assert!(!of.read(&mut into));
+        // Given back while the copy runs.
+        let of = source(BASE, Reader::Constants, true).unwrap();
+        assert!(!of.read_by(&mut into, |_, into| {
+            into.fill(0x44);
+            released(start, len);
+            true
+        }));
+        assert_eq!(into, [0; 64]);
+
+        // Alive throughout: its bytes, and zeros past its end.
+        place(BASE, 4 << 41, &memory);
+        let of = source(BASE + UNIT - 32, Reader::Constants, true).unwrap();
+        assert!(of.read(&mut into));
+        assert_eq!((into[..32].to_vec(), into[32..].to_vec()), (vec![0x44; 32], vec![0; 32]));
+        // Written by a program: not for a reader that wants the card's bytes.
+        super::gpu_written(BASE, 16);
+        assert!(source(BASE, Reader::Constants, true).is_none() && source(BASE, Reader::Rects, false).is_some());
+        released(start, len);
+
+        // Other memory is no piece's: left to the caller.
+        into.fill(0xaa);
+        assert!(!fill(memory.as_ptr() as u64, &mut into));
+        assert_eq!(into, [0xaa; 64]);
+        RANGE[1].store(0, Relaxed);
     }
 }
 

@@ -16,6 +16,9 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use super::{VIEW_TAG, View, view_at};
 use crate::host::host;
 
+pub(crate) mod oldcopy;
+mod slotgap;
+
 const MADE_STRIPES: usize = 64;
 
 #[repr(align(64))]
@@ -234,6 +237,10 @@ pub(crate) struct HostHeap {
     /// Of those and of the slots that left the set: the ones written since
     /// [`HostHeap::buffer_changes`] last took them.
     changed: Mutex<std::collections::HashSet<u32>>,
+    /// What a slot written over a live view shows until its look (`slotgap`).
+    gap: slotgap::Gap,
+    /// Slots that show an older copy of their memory until it is safe to make them again (`oldcopy`).
+    olds: oldcopy::Olds,
     /// Diagnostics: per slot (the title's, then the dynamic ones), why the
     /// placed texture view it was last made from reads nothing
     /// (`crate::nullviews`; 0: it reads its texture, or is no such view).
@@ -371,7 +378,8 @@ static GPU_RANGES: Mutex<Vec<(u64, u64, u64, bool)>> = Mutex::new(Vec::new());
 /// For device-removed reports: where host GPU address `va` lies against
 /// the host descriptor heaps.
 pub(crate) fn near_heaps(va: u64) -> String {
-    let ranges = GPU_RANGES.lock().unwrap_or_else(|e| e.into_inner());
+    // (A report must not wait for a thread that stands with the lock.)
+    let Some(ranges) = crate::lastword::try_for(&GPU_RANGES) else { return String::new() };
     let mut text = String::new();
     for &(start, bytes, step, sampler) in ranges.iter() {
         let kind = if sampler { "sampler" } else { "view" };
@@ -563,32 +571,11 @@ impl HostHeap {
             // it. Under vkd3d-proton that stopped the card (an MMU fault in
             // the draw of PS_DecorationBlend, whose title heap has 128
             // samplers; its breadcrumbs named the draw). The slots past the
-            // title's hold a plain sampler.
+            // title's hold a plain sampler ([`plain_sampler`], as every slot does until it is
+            // written).
             let size = count.max(SAMPLERS);
             match make(size) {
-                Ok(heap) => {
-                    // SAFETY: a live heap; slots inside it.
-                    unsafe {
-                        let start = heap.GetCPUDescriptorHandleForHeapStart().ptr;
-                        let step = host.device.GetDescriptorHandleIncrementSize(kind) as usize;
-                        let plain = D3D12_SAMPLER_DESC {
-                            Filter: D3D12_FILTER_MIN_MAG_MIP_LINEAR,
-                            AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
-                            AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
-                            AddressW: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
-                            MaxLOD: f32::MAX,
-                            MaxAnisotropy: 1,
-                            ..Default::default()
-                        };
-                        for i in count..size {
-                            host.device.CreateSampler(
-                                &plain,
-                                D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start + i as usize * step },
-                            );
-                        }
-                    }
-                    (heap, count, size)
-                }
+                Ok(heap) => (heap, count, size),
                 Err(e) => {
                     tracing::warn!(error = %e, count, sampler, "host descriptor heap: not made");
                     return None;
@@ -712,6 +699,8 @@ impl HostHeap {
                 .map(|_| std::sync::atomic::AtomicU64::new(0))
                 .collect(),
             changed: Mutex::default(),
+            gap: slotgap::Gap::from_env(),
+            olds: oldcopy::Olds::default(),
             #[cfg(feature = "diagnostics")]
             null_why: (0..if sampler { 0 } else { slots_end })
                 .map(|_| std::sync::atomic::AtomicU8::new(0))
@@ -775,27 +764,40 @@ impl HostHeap {
         Ok(())
     }
 
-    /// A plain point sampler at slot `index`, for sampler slots without a
-    /// view.
+    /// A plain sampler at slot `index`, for sampler slots the title has not
+    /// written.
     fn null_sampler(&self, index: u32) {
         null_sampler(self.cpu(index));
     }
 }
 
-/// A plain point sampler at `at`.
-fn null_sampler(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
-    let Some(host) = host() else { return };
-    let desc = D3D12_SAMPLER_DESC {
-        Filter: D3D12_FILTER_MIN_MAG_MIP_POINT,
+/// A plain sampler: linear, over all mip levels. A slot nothing wrote is read by a material whose
+/// record is not in yet or whose index is past the title's heap; the nearest texel of the finest
+/// level alone, which such slots had, makes a texture seen from afar a flickering noise.
+fn plain_sampler() -> D3D12_SAMPLER_DESC {
+    D3D12_SAMPLER_DESC {
+        Filter: D3D12_FILTER_MIN_MAG_MIP_LINEAR,
         AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
         AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
         AddressW: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        MaxLOD: f32::MAX,
         MaxAnisotropy: 1,
         ComparisonFunc: D3D12_COMPARISON_FUNC_NEVER,
         ..Default::default()
-    };
+    }
+}
+
+#[test]
+fn a_slot_nothing_wrote_samples_every_level() {
+    let d = plain_sampler();
+    assert_eq!((d.Filter, d.MinLOD, d.MaxLOD), (D3D12_FILTER_MIN_MAG_MIP_LINEAR, 0.0, f32::MAX));
+}
+
+/// [`plain_sampler`] at `at`.
+fn null_sampler(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    let Some(host) = host() else { return };
     // SAFETY: a slot of a sampler heap of ours.
-    unsafe { host.device.CreateSampler(&desc, at) };
+    unsafe { host.device.CreateSampler(&plain_sampler(), at) };
 }
 
 /// Diagnostics: what recording a draw's table entries costs, per frame
@@ -1463,7 +1465,10 @@ impl HostHeap {
     /// last call.
     pub(crate) fn buffer_changes(&self) -> Vec<u32> {
         let mut changed = self.changed.lock().unwrap_or_else(|e| e.into_inner());
-        std::mem::take(&mut *changed).into_iter().collect()
+        let mut slots: Vec<u32> = std::mem::take(&mut *changed).into_iter().collect();
+        drop(changed);
+        slots.extend(self.gap_step(crate::frame::current()));
+        slots
     }
 
     /// Whether title slot `index` is among those the next
@@ -1481,6 +1486,7 @@ impl HostHeap {
     /// ([`HostHeap::buffer_slot_freeing`]) is given when its wait ends
     /// instead. Counted.
     pub(crate) fn buffer_slot_freed(&self, index: u32) {
+        self.gap.over(index);
         use std::sync::atomic::Ordering::Relaxed;
         FREED_SLOTS[0].fetch_add(1, Relaxed);
         if self.buffers.lock().unwrap_or_else(|e| e.into_inner()).contains(&index) {
@@ -1513,6 +1519,7 @@ impl HostHeap {
             && let Some(waiting) = self.freed_waiting.get(word)
         {
             waiting.fetch_or(bit, std::sync::atomic::Ordering::Release);
+            self.gap.over(index);
         }
     }
 
@@ -2020,8 +2027,10 @@ impl HostHeap {
         }
         let Some(view) = view else {
             // Not a view of ours (never written, or of a resource the
-            // title released): nothing to read.
-            if prev_made != 0 {
+            // title released): nothing to read. (One written over a buffer
+            // view it goes on showing is not counted made.)
+            if prev_made != 0 || self.reads_buffer(index) {
+                self.gap.over(index);
                 #[cfg(feature = "diagnostics")]
                 {
                     let buffer = self.buffers.lock().unwrap_or_else(|e| e.into_inner()).contains(&index);
@@ -2202,7 +2211,18 @@ impl HostHeap {
             let later = !for_draw && (view.is_buffer() || waiting.is_some());
             self.made[index as usize].store(if later { 0 } else { key }, std::sync::atomic::Ordering::Relaxed);
             let read_buffer = view.is_buffer() && !matches!(view, View::Unordered(..) | View::Placed(true, ..));
-            if later && word != 0 && read_buffer && self.reads_buffer(index) && self.keeps(index) {
+            if for_draw {
+                self.gap.over(index);
+            }
+            if later
+                && word != 0
+                && read_buffer
+                && self.reads_buffer(index)
+                && self.keeps(index)
+                && !self.gap.written_over(index, crate::frame::current(), || {
+                    view_at(prev_made as u32, (prev_made >> 32) as u32).unwrap_or_else(|| view.clone())
+                })
+            {
                 // Written over a buffer view the slot shows: it goes on
                 // showing that one, whose host copy it keeps, until the next
                 // look makes this one ([`HostHeap::buffer_changes`] gives
@@ -2211,7 +2231,8 @@ impl HostHeap {
                 // slot out of the title's pool was made null on its way
                 // there, so this is the title's own view made again. Not
                 // where either is written by shaders: the bytes of a copy
-                // let go would take their writes.
+                // let go would take their writes. (`slotgap`: null instead,
+                // for a test.)
                 return Some(view);
             }
             #[cfg(feature = "diagnostics")]
@@ -2316,7 +2337,35 @@ impl HostHeap {
     pub(crate) fn shows(&self, index: u32, copy: ShownKey) -> Option<bool> {
         let kept = self.kept.get(index as usize)?.lock().unwrap_or_else(|e| e.into_inner());
         let shown = kept.as_ref()?;
-        Some(windows::core::Interface::as_raw(shown) == windows::core::Interface::as_raw(buffer))
+        Some(shown.key() == copy)
+    }
+
+    /// Makes title slot `index` again from its record at `handle` where it
+    /// shows another host resource than `copy`, which answers for its buffer
+    /// view's memory now: whether it did. The record is the one the slot was
+    /// made from, so [`HostHeap::mirror`] leaves the slot, and shaders that
+    /// pick it went on reading a copy nothing brings up to date any more.
+    /// Not at once, but when the list that fills `copy` and all before it
+    /// have run (`oldcopy`): until then the slot is named for the next look again.
+    /// The copy it showed is kept for the lists that run ([`HostHeap::keep`]).
+    /// `copy` is a key and no reference: every slot a draw may pick is looked at.
+    /// (That such slots are left was found in larp, 4317541bd.)
+    pub(crate) fn show_copy(&self, index: u32, handle: u64, copy: ShownKey) -> bool {
+        if !slot_remake() {
+            return false;
+        }
+        if self.shows(index, copy) != Some(false) {
+            self.olds.over(index);
+            return false;
+        }
+        let made = self.made[index as usize].load(std::sync::atomic::Ordering::Relaxed);
+        let due = self.olds.due(index, (copy, made), crate::frame::current(), crate::host::finished());
+        if due {
+            self.remake(index, handle, By::Draw);
+        } else {
+            self.changed.lock().unwrap_or_else(|e| e.into_inner()).insert(index);
+        }
+        due
     }
 
     /// The view host slot `index` was made from, in a few words, with the
@@ -2606,6 +2655,13 @@ pub(crate) fn buffer_copy_by(view: &View) -> Option<((crate::shadow::Found, u64,
     buffer_copy_watched(view)?.0
 }
 
+/// `LARP_SLOT_REMAKE=0`: a slot that shows an older copy of its memory is left
+/// so ([`HostHeap::show_copy`]).
+fn slot_remake() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_SLOT_REMAKE").map_or(true, |v| v.trim() != "0"))
+}
+
 /// The host copy as [`buffer_copy_by`] gives it, if the view's memory has
 /// one, with the title memory `[start, end)` whose host copies decide the
 /// answer: the range the view reads together with the whole buffer it is
@@ -2820,8 +2876,18 @@ pub(super) fn shifts_line(frames: f64) {
 /// views past their memory's end, of no elements, of typeless formats
 /// without the raw flag, with strides the host has no structured buffers
 /// for. Since every buffer view of the heap is made for shaders that pick
-/// them by index, one such view ended the run.
-fn buffer_view_ok(format: DXGI_FORMAT, first: u64, count: u32, stride: u32, raw: bool, width: u64) -> bool {
+/// them by index, one such view ended the run. `takes`: whether the host
+/// has typed buffer views in a format ([`typed_buffer`]); asked for a typed
+/// view alone.
+fn buffer_view_ok(
+    format: DXGI_FORMAT,
+    first: u64,
+    count: u32,
+    stride: u32,
+    raw: bool,
+    width: u64,
+    takes: impl FnOnce(u32) -> bool,
+) -> bool {
     use crate::resource::family;
     let f = format.0 as u32;
     let element = if raw {
@@ -2849,6 +2915,48 @@ fn buffer_view_ok(format: DXGI_FORMAT, first: u64, count: u32, stride: u32, raw:
             .checked_add(u64::from(count))
             .and_then(|end| end.checked_mul(element))
             .is_some_and(|end| end <= width)
+        && (raw || stride > 0 || takes(f))
+}
+
+/// Whether the host takes a typed view of a buffer in `format`, `unordered`
+/// for one shaders write: a known size does not say so (depth and sRGB
+/// formats have one and are no buffer's; three 32-bit channels may be read
+/// and not written). Before there is a host: yes.
+fn typed_buffer(format: u32, unordered: bool) -> bool {
+    host().is_none() || typed_buffer_by(support_of(format), unordered, crate::host::on_wine())
+}
+
+/// [`typed_buffer`] by the host's answer for the format. vkd3d-proton takes
+/// its answer for unordered views from what images can do, which is not asked
+/// of a buffer.
+fn typed_buffer_by(support: i32, unordered: bool, wine: bool) -> bool {
+    let mut needs = D3D12_FORMAT_SUPPORT1_BUFFER.0;
+    if unordered && !wine {
+        needs |= D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0;
+    }
+    support & needs == needs
+}
+
+/// What the host supports of `format` (`D3D12_FORMAT_SUPPORT1`), asked once a
+/// format: 0 for one it does not know, and before there is a host.
+fn support_of(format: u32) -> i32 {
+    /// Every format of DXGI's lies below.
+    const FORMATS: usize = 256;
+    static KNOWN: [std::sync::OnceLock<i32>; FORMATS] = [const { std::sync::OnceLock::new() }; FORMATS];
+    let (Some(known), Some(h)) = (KNOWN.get(format as usize), host()) else { return 0 };
+    *known.get_or_init(|| {
+        let mut support =
+            D3D12_FEATURE_DATA_FORMAT_SUPPORT { Format: DXGI_FORMAT(format as i32), ..Default::default() };
+        // SAFETY: a plain query into a struct of its size.
+        let asked = unsafe {
+            h.device.CheckFeatureSupport(
+                D3D12_FEATURE_FORMAT_SUPPORT,
+                (&raw mut support).cast(),
+                size_of_val(&support) as u32,
+            )
+        };
+        if asked.is_ok() { support.Support1.0 } else { 0 }
+    })
 }
 
 /// The elements a typed view of `count` elements of `format` is made with
@@ -3192,7 +3300,7 @@ fn buffer_srv_on(
     buffer.NumElements = elements_inside(buffer.FirstElement, buffer.NumElements, unit, width);
     let (first, count, stride) = (buffer.FirstElement, buffer.NumElements, buffer.StructureByteStride);
     let raw = buffer.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0;
-    if !buffer_view_ok(desc.Format, first, count, stride, raw, width) {
+    if !buffer_view_ok(desc.Format, first, count, stride, raw, width, |f| typed_buffer(f, false)) {
         REFUSED_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let why = refusal(desc.Format, first, count, raw, unit, width);
         left_null(why, false, address, len, element, first);
@@ -3308,7 +3416,7 @@ fn buffer_uav(
         // refused by `buffer_view_ok` and left null.)
         desc.Format = DXGI_FORMAT_R32_TYPELESS;
     }
-    if !buffer_view_ok(desc.Format, first, count, stride, raw, width) {
+    if !buffer_view_ok(desc.Format, first, count, stride, raw, width, |f| typed_buffer(f, true)) {
         REFUSED_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let why = refusal(desc.Format, first, count, raw, unit, width);
         left_null(why, true, address, len, element, first);
@@ -3482,29 +3590,7 @@ fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordere
 
 /// Whether the host supports typed unordered access views in `format`.
 fn typed_store(format: u32) -> bool {
-    static KNOWN: Mutex<Vec<(u32, bool)>> = Mutex::new(Vec::new());
-    let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(&(_, ok)) = known.iter().find(|(f, _)| *f == format) {
-        return ok;
-    }
-    let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT {
-        Format: DXGI_FORMAT(format as i32),
-        ..Default::default()
-    };
-    let ok = host().is_some_and(|h| {
-        // SAFETY: a plain query into a struct of its size.
-        unsafe {
-            h.device.CheckFeatureSupport(
-                D3D12_FEATURE_FORMAT_SUPPORT,
-                (&raw mut support).cast(),
-                size_of_val(&support) as u32,
-            )
-        }
-        .is_ok()
-            && support.Support1.0 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0 != 0
-    });
-    known.push((format, ok));
-    ok
+    support_of(format) & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0 != 0
 }
 
 /// Whether an unordered view in `format` can be made (any other view can):
@@ -4497,15 +4583,23 @@ mod tests {
     /// that looks at it takes its descriptor, stride or place among the
     /// buffer slots; when the slot goes back it is named, and the next look
     /// makes it null. A slot freed with no such wait is named and made null
-    /// at once, and one not freed stays.
+    /// at once, and one not freed stays. The same with the switches of
+    /// `slotgap`, which are for slots written over and not freed.
     #[test]
     fn a_freed_buffer_slot_keeps_its_view_until_the_pool_has_it_back() {
-        use std::sync::atomic::Ordering::Relaxed;
         if host().is_none() {
             eprintln!("no host GPU; skipped");
             return;
         }
-        let heap = HostHeap::new(false, 128).expect("a host view heap");
+        for (null_first, stale) in [(false, false), (true, false), (false, true), (true, true)] {
+            let mut heap = HostHeap::new(false, 128).expect("a host view heap");
+            (heap.gap.null_first, heap.gap.stale) = (null_first, stale);
+            a_freed_slot_keeps_its_view(&heap);
+        }
+    }
+
+    fn a_freed_slot_keeps_its_view(heap: &HostHeap) {
+        use std::sync::atomic::Ordering::Relaxed;
         let state = |index: u32| {
             let data = heap.strides.as_ref().expect("a view heap has its table of strides").2;
             // SAFETY: a dword inside the table's mapping, which the heap owns.
@@ -4593,6 +4687,173 @@ mod tests {
             unsafe { (handle as *mut u32).write_volatile(0) };
             heap.make_null(index);
             assert!(!keeps(index) && !heap.reads_buffer(index));
+        }
+    }
+
+    /// A read buffer view of `count` R32_FLOAT elements placed at no memory.
+    fn placed(count: u32) -> View {
+        let mut resource = [0u32; 14];
+        resource[0] = 1;
+        let mut desc = [0u32; 16];
+        (desc[0], desc[1], desc[2], desc[6]) = (41, 1, 0x1688, count);
+        View::Placed(false, resource, desc)
+    }
+
+    /// A slot whose view's memory has another host copy since, its record
+    /// the same: a look for a draw alone leaves the old copy there.
+    #[test]
+    fn a_slot_that_shows_an_old_copy_is_made_again() {
+        use std::sync::atomic::Ordering::Relaxed;
+        if host().is_none() {
+            eprintln!("no host GPU; skipped");
+            return;
+        }
+        let memory = vec![0u8; 1 << 20];
+        let at = (memory.as_ptr() as u64).next_multiple_of(1 << 16);
+        let mut view = placed(64);
+        let View::Placed(_, _, desc) = &mut view else { unreachable!() };
+        (desc[10], desc[11]) = (at as u32, (at >> 32) as u32);
+        let mut record = [0u32; 8];
+        let handle = record.as_mut_ptr() as u64;
+        super::super::record(handle, view.clone());
+        let heap = HostHeap::new(false, 128).expect("a host view heap");
+        assert!(heap.mirror(5, handle, true).is_some());
+        let copy = buffer_copy(&view).expect("the memory's copy").0.shown();
+        assert_eq!(kept(&heap), Some((*copy).clone()));
+        assert!(!heap.show_copy(5, handle, copy.key()), "it shows the copy: left");
+        // As it was before the memory had this copy.
+        let old = heap.strides.as_ref().expect("a view heap has its table of strides").0.clone();
+        heap.keep(5, Some(old.clone().into()));
+        let made = heap.made[5].load(Relaxed);
+        assert!(heap.mirror(5, handle, true).is_some());
+        assert_eq!(kept(&heap), Some(old.clone()), "its record is as it was made from");
+        // The first look leaves it to the lists that run, and names it for the next.
+        heap.buffer_changes();
+        assert!(!heap.show_copy(5, handle, copy.key()));
+        assert_eq!(heap.buffer_changes(), [5]);
+        // The same with parts of one buffer: the buffer alone tells nothing.
+        let part = || {
+            let (_, place) = crate::uppack::part(64, false).expect("a part").part.expect("its place");
+            Shown::part((*copy).clone(), Some(place))
+        };
+        let (old_part, first, second) = (part(), part(), part());
+        heap.keep(5, Some(old_part.clone()));
+        assert!(!heap.show_copy(5, handle, old_part.key()) && !heap.olds.waits_for(5, old_part.key()), "it shows this part: left");
+        assert!(!heap.show_copy(5, handle, first.key()), "not before the part is filled");
+        assert_eq!(heap.buffer_changes(), [5]);
+        // Another part since: the wait begins anew.
+        assert!(heap.olds.waits_for(5, first.key()) && !heap.show_copy(5, handle, second.key()));
+        assert!(heap.olds.waits_for(5, second.key()) && !heap.olds.waits_for(5, first.key()));
+        assert_eq!(heap.shows(5, old_part.key()), Some(true), "the old part still");
+        heap.keep(5, Some(old.clone().into()));
+        // The pass's list was sent, and has run. (No list has this number.)
+        oldcopy::pass_begun(crate::frame::current(), u64::MAX - 7);
+        assert!(!heap.show_copy(5, handle, copy.key()));
+        oldcopy::sent(u64::MAX - 7, 0);
+        assert!(heap.show_copy(5, handle, copy.key()));
+        assert_eq!((kept(&heap), heap.made[5].load(Relaxed)), (Some((*copy).clone()), made));
+        // Now that the fill has run, a slot that shows another part of the buffer is made again too.
+        heap.keep(5, Some(old_part));
+        assert!(heap.show_copy(5, handle, second.key()));
+        assert_eq!(kept(&heap), Some((*copy).clone()));
+    }
+
+    /// Slot 5 of a heap with the switches of `slotgap` as given, showing
+    /// `placed(64)` as a look leaves it (a stand-in for its copy), written
+    /// over with `placed(32)`; what stood in for the copy.
+    fn written_over(null_first: bool, stale: bool, record: &mut [u32; 8]) -> (HostHeap, ID3D12Resource) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut heap = HostHeap::new(false, 128).expect("a host view heap");
+        (heap.gap.null_first, heap.gap.stale) = (null_first, stale);
+        let shown = heap.strides.as_ref().expect("a view heap has its table of strides").0.clone();
+        let handle = record.as_mut_ptr() as u64;
+        super::super::record(handle, placed(64));
+        let [_, i, generation] = super::super::read_record::<3>(handle);
+        heap.keep(5, Some(shown.clone().into()));
+        heap.set_reads_buffer(5, true);
+        heap.note_buffer(5, Some(&placed(64)));
+        heap.made[5].store(u64::from(generation) << 32 | u64::from(i), Relaxed);
+        super::super::record(handle, placed(32));
+        assert!(heap.mirror(5, handle, false).is_some());
+        assert_eq!(heap.made[5].load(Relaxed), 0);
+        (heap, shown)
+    }
+
+    fn kept(heap: &HostHeap) -> Option<ID3D12Resource> {
+        heap.kept[5].lock().unwrap().as_deref().cloned()
+    }
+
+    /// A slot written over a buffer view it goes on showing, and then of no
+    /// view before any look: null, the old view's copy let go.
+    #[test]
+    fn a_slot_written_over_and_then_of_no_view_is_made_null() {
+        if host().is_none() {
+            eprintln!("no host GPU; skipped");
+            return;
+        }
+        for by in [By::Write, By::Draw] {
+            let mut record = [0u32; 8];
+            let (heap, shown) = written_over(false, false, &mut record);
+            assert_eq!(kept(&heap), Some(shown));
+            // SAFETY: the tag word of a record of ours.
+            unsafe { record.as_mut_ptr().write_volatile(0) };
+            assert!(heap.mirror_by(5, record.as_mut_ptr() as u64, by).is_none());
+            assert!(kept(&heap).is_none() && !heap.reads_buffer(5), "{by:?}");
+            assert!(!heap.buffer_slots().contains(&5));
+        }
+    }
+
+    /// `LARP_SLOT_NULL_FIRST`: null until the look, which is not later for it.
+    #[test]
+    fn a_slot_written_over_can_be_null_until_the_look() {
+        if host().is_none() {
+            eprintln!("no host GPU; skipped");
+            return;
+        }
+        let mut record = [0u32; 8];
+        let (heap, _) = written_over(true, false, &mut record);
+        assert!(kept(&heap).is_none() && !heap.reads_buffer(5) && !heap.look_waits(5));
+        assert_eq!(heap.buffer_changes(), [5]);
+    }
+
+    /// `LARP_SLOT_STALE`: the old view until lists from before the write have
+    /// run, then the filled buffer, then the look; null all along with
+    /// `LARP_SLOT_NULL_FIRST`. A slot a draw makes or the title frees waits no more.
+    #[test]
+    fn a_slot_written_over_can_be_made_to_show_filled_bytes() {
+        use super::slotgap::{FILL, LOOK};
+        if host().is_none() {
+            eprintln!("no host GPU; skipped");
+            return;
+        }
+        for null_first in [false, true] {
+            let mut record = [0u32; 8];
+            let (heap, shown) = written_over(null_first, true, &mut record);
+            let old = (!null_first).then_some(shown);
+            let from = crate::frame::current();
+            assert!(heap.gap_step(from + FILL - 1).is_empty());
+            assert_eq!(kept(&heap), old);
+            assert!(heap.gap_step(from + FILL).is_empty() && heap.look_waits(5));
+            let filled = kept(&heap);
+            assert_eq!(filled.is_none(), null_first);
+            assert!(null_first || filled != old);
+            // The title writes it again: the wait is the first write's.
+            super::super::record(record.as_mut_ptr() as u64, placed(16));
+            assert!(heap.mirror(5, record.as_mut_ptr() as u64, false).is_some());
+            assert_eq!(kept(&heap), filled);
+            assert!(heap.gap_step(from + LOOK - 1).is_empty() && heap.look_waits(5));
+            assert_eq!(heap.gap_step(from + LOOK), [5]);
+            assert!(!heap.look_waits(5));
+
+            let mut record = [0u32; 8];
+            let (heap, _) = written_over(null_first, true, &mut record);
+            assert!(heap.look_waits(5));
+            heap.mirror(5, record.as_mut_ptr() as u64, true);
+            assert!(!heap.look_waits(5), "made for a draw");
+
+            let (heap, _) = written_over(null_first, true, &mut record);
+            heap.buffer_slot_freeing(5);
+            assert!(!heap.look_waits(5) && heap.gap_step(from + LOOK).is_empty(), "freed");
         }
     }
 
@@ -5045,5 +5306,36 @@ mod tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod typed_buffer_tests {
+    use super::*;
+
+    const READ: i32 = D3D12_FORMAT_SUPPORT1_BUFFER.0;
+    const WRITE: i32 = D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0;
+
+    #[test]
+    fn a_typed_buffer_view_wants_the_hosts_yes_for_its_kind() {
+        // Read, and written; under Wine a written one asks for the buffer alone.
+        for (support, read, write, wine) in
+            [(0, false, false, false), (WRITE, false, false, false), (READ, true, false, true), (READ | WRITE, true, true, true)]
+        {
+            assert_eq!(typed_buffer_by(support, false, false), read);
+            assert_eq!(typed_buffer_by(support, true, false), write);
+            assert_eq!(typed_buffer_by(support, true, true), wine);
+        }
+    }
+
+    #[test]
+    fn a_format_the_host_has_no_buffers_of_is_refused_though_its_size_is_known() {
+        // A depth format, 16 elements of a buffer that has room for them.
+        let ok = |takes: bool| buffer_view_ok(DXGI_FORMAT_D32_FLOAT, 0, 16, 0, false, 4096, |_| takes);
+        assert!(ok(true) && !ok(false));
+        // Raw and structured views name no format of their own: not asked.
+        let never = |_: u32| -> bool { unreachable!() };
+        assert!(buffer_view_ok(DXGI_FORMAT_R32_TYPELESS, 0, 16, 0, true, 4096, never));
+        assert!(buffer_view_ok(DXGI_FORMAT_UNKNOWN, 0, 16, 16, false, 4096, never));
     }
 }

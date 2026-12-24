@@ -2873,7 +2873,7 @@ fn entries_in(heap: &crate::descriptor::Heap, table: u64) -> u32 {
 /// the system copy's) or with no scratch memory: the copy on the card is
 /// kept.
 fn piece_constants(list: &HostList, address: u64, size: u32) -> Option<Constants> {
-    let Some(from) = crate::pieces::readable_unwritten(address, u64::from(size), crate::pieces::Reader::Constants) else {
+    let Some(from) = crate::pieces::source(address, crate::pieces::Reader::Constants, true) else {
         crate::host::CARD_CONSTANTS[10].fetch_add(1, Ordering::Relaxed);
         return None;
     };
@@ -2884,7 +2884,7 @@ fn piece_constants(list: &HostList, address: u64, size: u32) -> Option<Constants
     // SAFETY: `size` bytes of the list's scratch memory, which it holds
     // until its reset.
     let into = unsafe { std::slice::from_raw_parts_mut(to, size as usize) };
-    if !crate::host::read_title(from as *const u8, into) {
+    if !from.read(into) {
         return None;
     }
     Some(Constants::At(buffer.to_owned(), offset))
@@ -3105,9 +3105,8 @@ type RootSlot = (u32, Option<std::sync::Arc<crate::shadow::Shadow>>);
 
 /// Buffer views of the heap whose slot showed another host buffer than
 /// the copy the pass brought up to date for them, since the start
-/// (diagnostics; for the memory line). It stays 0 while the pass and the
-/// slots agree.
-#[cfg(feature = "diagnostics")]
+/// (for the memory line); each was made again. It stays 0 while the pass and
+/// the slots agree.
 pub(crate) static HEAP_VIEWS_ELSEWHERE: AtomicU64 = AtomicU64::new(0);
 /// Draws that recorded their vertex buffers or index buffer on the host
 /// list, and draws that found both as recorded ([`State::input_buffers`]).
@@ -3204,9 +3203,13 @@ fn look_at_slot(
             took_at(crate::list::SITE_LOOK_COPY, copy_at);
             found.map(|(found, watch)| {
                 let copy = found.map(|((shadow, address, len), _)| {
-                    #[cfg(feature = "diagnostics")]
-                    if host.shows(index, &shadow.buffer) == Some(false) {
-                        HEAP_VIEWS_ELSEWHERE.fetch_add(1, Ordering::Relaxed);
+                    if host.show_copy(index, handle, shadow.shown_key())
+                        && HEAP_VIEWS_ELSEWHERE.fetch_add(1, Ordering::Relaxed) == 0
+                    {
+                        tracing::info!(
+                            slot = index,
+                            "buffer views picked by index: a slot showed an older copy of its memory and is made again (said once)"
+                        );
                     }
                     (shadow.shared(), address, address + len)
                 });
@@ -3662,7 +3665,7 @@ impl Picks {
             if waits {
                 self.park(index);
             }
-            !waits
+            !waits && !host.look_waits(index)
         });
         self.seq = seq;
         self.ended = ended;
@@ -6088,6 +6091,7 @@ impl State {
         if crate::pipeline::phases_done() {
             FIRST_PICTURE.recorded(id);
         }
+        crate::descriptor::host::oldcopy::pass_begun(frame, id);
         let started = std::time::Instant::now();
         let pass_at = time_now();
         let find_at = time_now();
@@ -6154,7 +6158,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         for (n, &index) in slots.iter().enumerate() {
             // (Of the sweep's share, or freed since the slots were gathered.)
-            if host.buffer_slot_waits(index) {
+            if host.buffer_slot_waits(index) || host.look_waits(index) {
                 continue;
             }
             let _before = picks.take(index);
@@ -10477,22 +10481,38 @@ impl State {
             let Some((gpu, to)) = list.scratch(rects * 6 * stride) else {
                 return false;
             };
-            // A piece's address is not memory: its system copy is read
-            // (`crate::pieces`).
-            let address = from;
-            let from = crate::pieces::readable(from, rects * 3 * stride, crate::pieces::Reader::Rects);
-            // No live piece behind a piece's address: nothing to read.
+            let (n, to, stride) = (rects as usize, to as usize, stride as usize);
+            let view = D3D12_VERTEX_BUFFER_VIEW {
+                BufferLocation: gpu,
+                SizeInBytes: (n * 6 * stride) as u32,
+                StrideInBytes: v.stride,
+            };
+            // A piece's address is not memory: its system copy is read, and
+            // now (`crate::pieces`). It lies in the streaming allocator's
+            // arena, which nothing orders with the submission: by then the
+            // memory may be another buffer's.
             if crate::pieces::holds(from, 1) {
-                once!(slot, "rectangles: vertices at a piece's address with no piece, not drawn");
-                return false;
+                let Some(source) = crate::pieces::source(from, crate::pieces::Reader::Rects, false) else {
+                    once!(slot, "rectangles: vertices at a piece's address with no piece, not drawn");
+                    return false;
+                };
+                let mut src = vec![0u8; n * 3 * stride];
+                // SAFETY: the scratch memory is the list's.
+                let dst = unsafe { std::slice::from_raw_parts_mut(to as *mut u8, n * 6 * stride) };
+                if source.read(&mut src) {
+                    crate::primitive::expand_rects(&src, dst, stride, &elements);
+                } else {
+                    // Gone, the vertices are zeros: every vertex the same,
+                    // triangles of no area, nothing drawn (but by a vertex
+                    // shader that places vertices by `SV_VertexID`).
+                    dst.fill(0);
+                    crate::pieces::rects_gone();
+                }
+                // SAFETY: an open list; the view names live scratch memory.
+                unsafe { list.list().IASetVertexBuffers(slot, Some(&[view])) };
+                continue;
             }
-            // A piece's system copy lies in the streaming allocator's arena,
-            // whose blocks' pages are decommitted at their release
-            // (`crate::pager`), which nothing orders with the submission
-            // that reads them.
-            let system_copy = from != address;
-            let (from, to, stride) = (from as usize, to as usize, stride as usize);
-            let n = rects as usize;
+            let from = from as usize;
             list.defer_host_read(from as *const u8, n * 3 * stride, move || {
                 // The vertices are read in place, at submission: no change
                 // of mapping under the read (see

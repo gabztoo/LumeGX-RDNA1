@@ -1024,6 +1024,8 @@ struct Staged<'a> {
     live: &'a crate::descriptor::stage::Live,
     records: &'a [crate::descriptor::Record],
     settles: bool,
+    /// The records as the title's heap holds them, where a look reads them there.
+    table: &'a [[u64; 4]],
 }
 
 impl Work for Staged<'_> {
@@ -1032,7 +1034,17 @@ impl Work for Staged<'_> {
     }
     fn fed(&mut self, _: u64, _: u32, _: bool) {}
     fn verify(&mut self, entry: u32, word: u32, _: Option<&[u64; 4]>) -> Option<bool> {
-        let r = &self.records[(entry & tablefill::INDEX) as usize];
+        let k = (entry & tablefill::INDEX) as usize;
+        if let Some(record) = self.table.get(k) {
+            use crate::descriptor::{stage, staged_of, whole_record};
+            // (As the bind's own look, `crate::draw::direct`.)
+            let r = staged_of(&whole_record(std::ptr::from_ref(record) as u64))?;
+            return match stage::quick(&r) {
+                Some(q) if q.carried => (q.index == word).then_some(true),
+                _ => stage::published(&r, self.live, 1).filter(|s| s.index == word).map(|s| !s.settled),
+            };
+        }
+        let r = &self.records[k];
         crate::descriptor::stage::published(r, self.live, 1).filter(|s| s.index == word).map(|s| !(self.settles && s.settled))
     }
     fn resolve(&mut self, entry: u32, read: bool, record: Option<&[u64; 4]>) -> Option<(u32, bool, u8)> {
@@ -1112,7 +1124,7 @@ fn benchmark_settled_uses() {
     let mut best = [f64::MAX; 2];
     for round in 0..40 {
         for settles in [false, true] {
-            let mut work = Staged { m: Mock::new(spans, true), live: &live, records: &[], settles };
+            let mut work = Staged { m: Mock::new(spans, true), live: &live, records: &[], settles, table: &[] };
             work.m.list.id = 1000 + round;
             let (mut d, mut scratch) = (Duties::default(), Scratch::default());
             let at = std::time::Instant::now();
@@ -1128,4 +1140,160 @@ fn benchmark_settled_uses() {
     }
     println!("a settled view's use, ns: asked about at every bind {:.1}, told by its slot's word {:.1}", best[0], best[1]);
     assert!(best[1] < best[0]);
+}
+
+/// `transient` with what list 1 found as it published it: entries 0 and 3 with its work, entry 2
+/// (looked at again by any other list) with work or, `settled`, without.
+fn looked_list(spans: &'static Spans, settled: bool) -> Pub {
+    let mut p = transient(spans);
+    let mut looked = Vec::new();
+    for (entry, resolved, settled) in [
+        (p.parts.needs[0], Resolved::Need(p.parts.needs[0].1), true),
+        (p.parts.verify[0], Resolved::Verify(p.parts.verify[0].1), settled),
+        (p.parts.needs[1], Resolved::Need(p.parts.needs[1].1), false),
+    ] {
+        note_looked(&resolved, entry.0, settled, &mut looked);
+    }
+    note_looked(&Resolved::Exception, e(1, CBV), false, &mut looked);
+    p.looked = Some(((1, 1, 0, 0), looked.into()));
+    p
+}
+
+#[test]
+fn a_list_that_looked_at_its_table_as_it_published_it_begins_as_one_that_looks_again() {
+    let spans = test_spans(64, 16);
+    let reading = Reading { bits: &ALL, writes: &[0], picks: &[] };
+    for groups in [false, true] {
+        for settled in [false, true] {
+            let run = |p: &Pub| {
+                let mut m = Mock::new(spans, groups);
+                m.settled = settled;
+                let (mut d, mut scratch) = (Duties::default(), Scratch::default());
+                let at = bind(&mut m, p, &mut d, key(p, 1), (0, 0, 0), reading, &mut scratch).unwrap();
+                let again = bind(&mut m, p, &mut d, key(p, 1), (0, 0, 0), reading, &mut scratch).unwrap();
+                assert_eq!(at, again);
+                (m.looks, (spans.words_from(at, 4).to_vec(), d.entries.clone(), m.read_of.clone(), m.resolves))
+            };
+            let (looks, before) = run(&transient(spans));
+            let (none, now) = run(&looked_list(spans, settled));
+            assert_eq!((looks, none), (1, 0));
+            assert_eq!(before, now, "groups {groups}, settled {settled}");
+        }
+    }
+}
+
+#[test]
+fn what_a_list_found_at_publication_is_no_other_list_s() {
+    let spans = test_spans(64, 16);
+    let reading = Reading { bits: &ALL, writes: &[0], picks: &[] };
+    // Another host list, another live serial, part or heap: looked at again, a slot found moved
+    // resolved into a list of its own.
+    let p = looked_list(spans, true);
+    for key in [(p.id, 2, 1, 0, 0), (p.id, 1, 2, 0, 0), (p.id, 1, 1, 1, 0), (p.id, 1, 1, 0, 1)] {
+        let mut m = Mock::new(spans, true);
+        m.verify_ok = false;
+        let (mut d, mut scratch) = (Duties::default(), Scratch::default());
+        bind(&mut m, &p, &mut d, key, (0, 0, 0), reading, &mut scratch).unwrap();
+        assert_eq!((m.looks, m.resolves), (1, 2), "{key:?}");
+    }
+}
+
+#[test]
+fn a_live_look_gives_what_the_two_looks_before_it_gave() {
+    use crate::descriptor::stage::{self, tests as staged};
+    let place = 0x7a70_0000_0000;
+    let mut live = stage::Live::default();
+    live.begin();
+    let r = staged::placed_record(0x8_0000, place);
+    let look = |live: Option<&stage::Live>| {
+        let mut settled = false;
+        (staged_facts(&r, 1, None, live, &mut settled), settled)
+    };
+    // Nothing staged yet: the list's to resolve, by either.
+    assert_eq!((look(None).0, look(Some(&live)).0), (Facts::NotStaged, Facts::NotStaged));
+    staged::stage_placed(&r, place, 700);
+    let shows = |index| Facts::Staged { index, carried: false, entry: false };
+    assert_eq!((look(None), look(Some(&live))), ((shows(700), true), (shows(700), true)));
+    // Another view in its slot's entry: the new slot, by either.
+    staged::stage_placed(&r, place, 701);
+    assert_eq!((look(None).0, look(Some(&live)).0), (shows(701), shows(701)));
+    // An object at the address: the view ends, and the count that has the table published again
+    // moves.
+    let before = stage::moved();
+    crate::resource::test_object_at(place, true);
+    assert_eq!((look(None).0, look(Some(&live)).0), (Facts::NotStaged, Facts::NotStaged));
+    assert_ne!(stage::moved(), before);
+    crate::resource::test_object_at(place, false);
+}
+
+/// The first bind of a transient table of staged views of placed memory, from its records to its
+/// list's begin and first ask: its slots looked at by the pass and again at the begin, and once.
+#[test]
+#[ignore = "manual release benchmark, with nothing else running"]
+fn benchmark_one_pass() {
+    use crate::descriptor::stage::{self, tests as staged};
+    const TABLES: usize = 2000;
+    for per in [2usize, 4, 8] {
+        let place = 0x7a80_0000_0000 + ((per as u64) << 36);
+        let records: Vec<_> = (0..(TABLES * per) as u32)
+            .map(|k| {
+                let at = place + u64::from(k) * 0x1_0000;
+                let r = staged::placed_record(0xa_0000 + (per as u32) * 0x1_0000 + k, at);
+                staged::stage_placed(&r, at, 1000 + k);
+                r
+            })
+            .collect();
+        // As the title's heap holds them.
+        let table: Vec<[u64; 4]> = records.iter().map(crate::descriptor::test_words).collect();
+        let entries: Vec<u32> = (0..per as u32).map(|k| e(k, SRV)).collect();
+        let mut live = stage::Live::default();
+        let serial = live.begin();
+        let bits = [(1u64 << per) - 1];
+        let reading = Reading { bits: &bits, writes: &[0], picks: &[] };
+        let mut best = [f64::MAX; 2];
+        for round in 0..60u64 {
+            for one in [false, true] {
+                let spans = test_spans(256, 2048);
+                let mut w = Writer::default();
+                let mut m = Mock::new(spans, true);
+                m.list.id = 5000 + round;
+                let mut work = Staged { m, live: &live, records: &[], settles: true, table: &[] };
+                let (mut words, mut parts) = (Vec::new(), Parts::default());
+                let (mut d, mut scratch) = (Duties::default(), Scratch::default());
+                let mut pubs = Vec::with_capacity(TABLES);
+                let at = std::time::Instant::now();
+                for t in 0..TABLES {
+                    let of = &table[t * per..(t + 1) * per];
+                    let mut looked = Vec::new();
+                    lay(&entries, per, per as u32, NULL, true, &mut words, &mut parts, |entry| {
+                        let k = (entry & tablefill::INDEX) as usize;
+                        // SAFETY: a record of the table.
+                        let record = unsafe { (&raw const of[k]).read_volatile() };
+                        let r = crate::descriptor::staged_of(&record).unwrap();
+                        let mut settled = false;
+                        let resolved = resolve(staged_facts(&r, round, None, one.then_some(&live), &mut settled), NULL);
+                        if one {
+                            note_looked(&resolved, entry, settled, &mut looked);
+                        }
+                        resolved
+                    });
+                    let mut p = test_pub(spans, &mut w, &words, std::mem::take(&mut parts)).unwrap();
+                    p.layout = 1;
+                    let key = (p.id, 5000 + round, serial, 0, 0);
+                    p.looked = one.then(|| ((key.1, key.2, key.3, key.4), looked.into()));
+                    (work.records, work.table) = (&records[t * per..(t + 1) * per], of);
+                    bind(&mut work, &p, &mut d, key, (0, 0, 0), reading, &mut scratch).unwrap();
+                    pubs.push(p);
+                }
+                let ns = at.elapsed().as_nanos() as f64 / TABLES as f64;
+                best[usize::from(one)] = best[usize::from(one)].min(ns);
+            }
+        }
+        println!(
+            "a table's first bind of {per} staged slots, ns: looked at twice {:.0}, once {:.0}: {:.0} less an entry",
+            best[0],
+            best[1],
+            (best[0] - best[1]) / per as f64
+        );
+    }
 }

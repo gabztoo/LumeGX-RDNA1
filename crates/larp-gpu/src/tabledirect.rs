@@ -83,6 +83,23 @@ pub(crate) fn on() -> bool {
     }
 }
 
+/// Whether a transient table's staged slots are looked at once, by the pass that publishes the
+/// table at its fill's first bind (`LARP_TABLE_ONE_PASS`, on; `0` turns it off). That bind's list is
+/// live by then, so what the pass finds stands for it as a look at the list's begin would, and the
+/// list begins with those entries' work as found ([`Pub::looked`]). Any other list, and every list
+/// of a persistent table, looks at them again as before.
+#[inline]
+fn one_pass() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::perf_flags::speed_on("LARP_TABLE_ONE_PASS");
+        if on {
+            tracing::info!("descriptor tables: staged slots looked at once, as a transient table is published (LARP_TABLE_ONE_PASS)");
+        }
+        on
+    })
+}
+
 /// Words in a page, pages in the buffer: 8 KiB pages, 16 MiB. The most in use
 /// at once in any recorded session were 1,277 (it was 8,192 pages). A bind that finds no
 /// page free loses nothing but its published list: it builds the list in its
@@ -359,6 +376,10 @@ pub(crate) fn lay(
     parts.needs.sort_unstable_by_key(|&(e, _)| e & tablefill::INDEX);
 }
 
+/// A list a table's work was done for at its publication: the host list, its state's live serial
+/// and part, the view heap.
+pub(crate) type At = (u64, u64, u64, usize);
+
 /// A published list ([`publish`]): its span, held while this is, and what a list needs of it.
 pub(crate) struct Pub {
     pub(crate) span: Span,
@@ -384,10 +405,15 @@ pub(crate) struct Pub {
     /// A transient table's exceptions resolved at its publication, by the list whose bind
     /// published it, their words in the span ([`Completion`]): (entry, word, owed, read code).
     pub(crate) completed: Box<[Completed]>,
+    /// A transient table's entries with a list's work as the pass that published it found them
+    /// under the binding list's live serial ([`one_pass`]), sorted by index: what that list
+    /// begins with, nothing looked at again. And what they were found under, as
+    /// [`Pub::completed_at`]'s.
+    pub(crate) looked: Option<(At, Box<[(u32, u32)]>)>,
     /// What they were resolved under: the host list, live serial, part, view heap (a
     /// [`Duties`] key without the published list), and the counts then. Another list resolves
     /// them for itself.
-    pub(crate) completed_at: Option<((u64, u64, u64, usize), (u64, u64, u64))>,
+    pub(crate) completed_at: Option<(At, (u64, u64, u64))>,
     /// A persistent table's: by entry index, the 32-byte record each entry with a list's work
     /// (members, entries looked at again, exceptions) was resolved from. A bind's work for an
     /// entry reads that record, so a copy into the table that begins after the list was
@@ -444,6 +470,7 @@ pub(crate) fn test_pub(spans: &'static Spans, w: &mut Writer, words: &[u32], par
         words: Some(words.into()),
         group: None,
         completed: Box::default(),
+        looked: None,
         completed_at: None,
         records: Box::default(),
         _pins: Vec::new(),
@@ -498,13 +525,20 @@ pub(crate) type Completed = (u32, u32, bool, u8);
 /// list's thread with the list live, before the span exists: the span is then whole for that
 /// list and no list copies it for them. `fits`: whether that bind takes the list (its length
 /// and the entries named by their bytes' place; else nothing is resolved, as the bind is built
-/// as before). `resolve`: the builder's resolver for the binding list (`crate::draw`'s
-/// `list_entry`, as [`Work::resolve`]). `at`: what the resolution stands under
+/// as before). `list`: the binding list. `at`: what the resolution stands under
 /// ([`Pub::completed_at`]).
 pub(crate) struct Completion<'a> {
     pub(crate) fits: &'a dyn Fn(usize, &[u64]) -> bool,
-    pub(crate) resolve: &'a mut dyn FnMut(u32) -> Option<(u32, bool, u8)>,
-    pub(crate) at: ((u64, u64, u64, usize), (u64, u64, u64)),
+    pub(crate) list: &'a mut dyn Binding,
+    pub(crate) at: (At, (u64, u64, u64)),
+}
+
+/// The list whose bind publishes a transient table ([`Completion`]).
+pub(crate) trait Binding {
+    /// Its state's place among the live lists.
+    fn live(&self) -> &crate::descriptor::stage::Live;
+    /// The builder's resolver for it (`crate::draw`'s `list_entry`, as [`Work::resolve`]).
+    fn resolve(&mut self, entry: u32) -> Option<(u32, bool, u8)>;
 }
 
 /// `exceptions` resolved by `resolve` into `words`, each at its entry's index; `words`
@@ -560,6 +594,9 @@ pub(crate) fn publish(
         // since, `Pub::records`). A transient table is not written after its fill: its binds
         // read its records in place.
         let mut records = Vec::new();
+        // The staged slots looked at as a live list's: once for the list that binds the table.
+        let live = completion.as_ref().filter(|_| !persistent && one_pass()).map(|c| c.list.live());
+        let mut looked = Vec::new();
         lay(entries, count.max(1) as usize, in_heap, null, crate::fedonce::on(), words, parts, |e| {
             let k = e & tablefill::INDEX;
             let handle = table + u64::from(k) * 32;
@@ -570,8 +607,12 @@ pub(crate) fn publish(
                 // thread has just filled.
                 unsafe { (handle as *const [u64; 4]).read_unaligned() }
             };
-            let facts = facts(&record, handle, host, frame, persistent.then_some(&mut pins));
+            let mut settled = false;
+            let facts = facts(&record, handle, host, frame, persistent.then_some(&mut pins), live, &mut settled);
             let resolved = resolve(facts, null);
+            if live.is_some() {
+                note_looked(&resolved, e, settled, &mut looked);
+            }
             if persistent && matches!(resolved, Resolved::Need(_) | Resolved::Verify(_) | Resolved::Exception) {
                 records.push((k, record));
             }
@@ -579,6 +620,11 @@ pub(crate) fn publish(
         });
         records.sort_unstable_by_key(|r| r.0);
         records.dedup_by_key(|r| r.0);
+        let looked = live.is_some().then(|| {
+            looked.sort_unstable_by_key(|&(e, _)| e & tablefill::INDEX);
+            looked.into_boxed_slice()
+        });
+        let looked = completion.as_ref().map(|c| c.at.0).zip(looked);
         // A transient table's exceptions resolved now, for the list that binds it, before
         // the span exists: never written after, so whole before anything names it.
         let (mut completed, mut completed_at) = (Box::default(), None);
@@ -586,7 +632,7 @@ pub(crate) fn publish(
             && !persistent
             && !parts.exceptions.is_empty()
             && (c.fits)(words.len(), &parts.bytes)
-            && let Some(done) = complete(&parts.exceptions, words, c.resolve)
+            && let Some(done) = complete(&parts.exceptions, words, |e| c.list.resolve(e))
         {
             add(C::Completed, 1);
             add(C::AtPublication, done.len() as u64);
@@ -615,6 +661,7 @@ pub(crate) fn publish(
             words: keep.then(|| words.as_slice().into()),
             group,
             completed,
+            looked,
             completed_at,
             records: records.into(),
             _pins: pins,
@@ -625,13 +672,17 @@ pub(crate) fn publish(
 
 /// What one look finds of `record` (at `handle`): no lock, no making. A table entry's staged
 /// view is noted used this frame, as a list that names it does; with `pins`, kept from being
-/// let go as idle as long as the list.
+/// let go as idle as long as the list. `live`: the look is a live list's
+/// (`crate::descriptor::stage::looked`), which needs no other at its begin; `settled` then says
+/// whether no list has work for a use of the view.
 fn facts(
     record: &[u64; 4],
     handle: u64,
     host: &crate::descriptor::host::HostHeap,
     frame: u64,
     pins: Option<&mut Vec<crate::descriptor::stage::Pin>>,
+    live: Option<&crate::descriptor::stage::Live>,
+    settled: &mut bool,
 ) -> Facts {
     use crate::descriptor::stage;
     match crate::descriptor::staged_of(record) {
@@ -640,20 +691,7 @@ fn facts(
                 let place = host.heap_view(at, len).filter(|_| crate::heapfeed::copy_holding(at, u64::from(len)).is_some());
                 return Facts::Bytes { at, len, place };
             }
-            let Some(q) = stage::quick(&r) else {
-                return Facts::NotStaged;
-            };
-            if !q.carried {
-                if let Some(used) = stage::use_of(&r) {
-                    used.touch(frame);
-                }
-                if let Some(pins) = pins
-                    && let Some(pin) = stage::pin(&r)
-                {
-                    pins.push(pin);
-                }
-            }
-            Facts::Staged { index: q.index, carried: q.carried, entry: crate::descriptor::of_entry(&r) }
+            staged_facts(&r, frame, pins, live, settled)
         }
         None => match crate::descriptor::view(handle) {
             None => Facts::Nothing,
@@ -666,6 +704,50 @@ fn facts(
             }
             Some(_) => Facts::Other,
         },
+    }
+}
+
+/// [`facts`] of a staged view's record `r` that carries no bytes' place.
+fn staged_facts(
+    r: &crate::descriptor::Record,
+    frame: u64,
+    pins: Option<&mut Vec<crate::descriptor::stage::Pin>>,
+    live: Option<&crate::descriptor::stage::Live>,
+    settled: &mut bool,
+) -> Facts {
+    use crate::descriptor::stage;
+    let q = match live {
+        // (Notes the use itself.)
+        Some(live) => stage::looked(r, live, frame),
+        None => stage::quick(r),
+    };
+    let Some(q) = q else {
+        return Facts::NotStaged;
+    };
+    *settled = q.settled;
+    if !q.carried {
+        if live.is_none()
+            && let Some(used) = stage::use_of(r)
+        {
+            used.touch(frame);
+        }
+        if let Some(pins) = pins
+            && let Some(pin) = stage::pin(r)
+        {
+            pins.push(pin);
+        }
+    }
+    Facts::Staged { index: q.index, carried: q.carried, entry: crate::descriptor::of_entry(r) }
+}
+
+/// Entry `e` as a live look resolved it: into `looked` if its list has work for it. An entry a
+/// list would look at again has none where its view is `settled`; one that needs a list's work
+/// always has.
+fn note_looked(resolved: &Resolved, e: u32, settled: bool, looked: &mut Vec<(u32, u32)>) {
+    match *resolved {
+        Resolved::Need(word) => looked.push((e, word)),
+        Resolved::Verify(word) if !settled => looked.push((e, word)),
+        _ => {}
     }
 }
 
@@ -1134,7 +1216,9 @@ fn begin<W: Work>(
     for &(at, len, bytes) in &p.parts.fed {
         w.fed(at, len, bytes);
     }
-    d.begin(key, len, counts, &p.parts.needs);
+    // The entries this list looked at as it published the table: nothing looked at again.
+    let looked = p.looked.as_ref().filter(|(at, _)| *at == (key.1, key.2, key.3, key.4)).map(|(_, found)| &**found);
+    d.begin(key, len, counts, looked.unwrap_or(&p.parts.needs));
     d.offset = p.span.offset;
     let own = &mut scratch.own;
     own.clear();
@@ -1154,7 +1238,11 @@ fn begin<W: Work>(
     }
     // (The exceptions come first in `own`, the entries found moved after them.)
     let exceptions = own.len();
-    for &(e, word) in &p.parts.verify {
+    let again = if looked.is_some() { &[][..] } else { &p.parts.verify[..] };
+    if looked.is_some() {
+        add(C::LookedOnce, p.parts.verify.len() as u64);
+    }
+    for &(e, word) in again {
         add(C::Verified, 1);
         match w.verify(e, word, p.record(e & tablefill::INDEX)) {
             // (A shared group has every entry looked at again as its member: marked once.)
@@ -1227,6 +1315,8 @@ pub(crate) enum C {
     /// Transient spans completed at publication, and the exceptions resolved there.
     Completed,
     AtPublication,
+    /// Entries not looked at again: the list published the table with its own look at them.
+    LookedOnce,
     /// Binds of a table built as before, by why ([`Why`]).
     Fell,
 }
@@ -1307,13 +1397,14 @@ pub(crate) fn report(frames: f64) {
         local_miss,
         completed,
         at_publication,
+        looked_once,
     ] = std::array::from_fn(per);
     let fell: Vec<String> = (0..WHYS).map(|w| format!("{} {:.0}", WHY[w], per(C::Fell as usize + w))).collect();
     let (in_use, peak, words, refused) = spans().map_or((0, 0, 0, 0), Spans::counts);
     tracing::info!(
         "descriptor tables bound by offset (LARP_TABLE_DIRECT), per frame: {direct:.0} binds ({worked:.0} entries' list \
          work done), built as before {}; exceptions resolved {exceptions:.0} ({copies:.0} copies of a list); looked at \
-         again {verified:.0} ({verify_moved:.1} moved, {settled:.0} with nothing for a list to do); lists published {published:.0}, again {republished:.0} ({torn:.1} read while written); \
+         again {verified:.0} ({verify_moved:.1} moved, {settled:.0} with nothing for a list to do), {looked_once:.0} at publication alone; lists published {published:.0}, again {republished:.0} ({torn:.1} read while written); \
          access groups asked {idle:.0} with nothing to do, {asks:.0} with work ({members:.0} members worked, {every:.0} \
          of them left to every bind); access groups made (shared) {made:.0}, transient groups found in the list \
          {local_hit:.0}, made in the list {local_miss:.0}, lists published with no group {no_group:.0}; spans completed \

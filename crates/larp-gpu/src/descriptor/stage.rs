@@ -254,14 +254,46 @@ fn cpu(heap: &Heap, slot: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
     D3D12_CPU_DESCRIPTOR_HANDLE { ptr: heap.cpu + slot as usize * heap.step }
 }
 
+/// What a staging slot that shows `resource` by `view` is made null as when the
+/// view ends (`super::host::null_for`): a view of the same kind that names no
+/// object of the title's, which may be gone by then. None for a slot that shows
+/// nothing.
+fn null_after(view: &View, resource: Option<&ID3D12Resource>) -> Option<View> {
+    // SAFETY: a plain query of a live resource.
+    let dimension = unsafe { resource?.GetDesc() }.Dimension;
+    let buffer = dimension == D3D12_RESOURCE_DIMENSION_BUFFER;
+    let placed = |written, desc: &Option<[u32; 10]>| {
+        let (mut of, mut words) = ([0u32; 14], [0u32; 16]);
+        of[0] = dimension.0 as u32;
+        // (A view with no description is of the whole resource: a buffer, or taken for 2D.)
+        words[1] = if buffer { 1 } else { 4 };
+        if let Some(desc) = desc {
+            words[..10].copy_from_slice(desc);
+        }
+        View::Placed(written, of, words)
+    };
+    match view {
+        View::Constant(..) => Some(View::Constant(0, 0)),
+        View::Shader(_, desc) => Some(placed(false, desc)),
+        View::Unordered(_, _, desc) => Some(placed(true, desc)),
+        View::Placed(..) => Some(view.clone()),
+        _ => None,
+    }
+}
+
 /// A host view in a staging slot, with the host resource it shows. Its
 /// slot is given back and its resource let go when its kept view is
-/// dropped, which only the order of lists does ([`retire`]).
+/// dropped, which only the order of lists does ([`retire`]). The slot is made
+/// null first: no list may read it from then on, and one that did all the same
+/// would read zeros and not memory given back. (After larp 3fe1d518f. The slots
+/// of a [`FrameSet`] go back as they are: they are many more, and show the
+/// title's graphics heap.)
 pub(crate) struct Staged {
     slot: u32,
+    null: Option<View>,
     /// The slot's index in its heap.
     index: u32,
-    resource: Option<ID3D12Resource>,
+    resource: Option<super::host::Shown>,
     /// Diagnostics: what its making noted (`crate::nullviews::last`), for
     /// the stages that read it.
     #[cfg(feature = "diagnostics")]
@@ -275,6 +307,11 @@ unsafe impl Sync for Staged {}
 impl Drop for Staged {
     fn drop(&mut self) {
         if let Some(heap) = heap() {
+            // (Before the slot is another's to take.)
+            if let Some(null) = &self.null {
+                super::host::null_for(null, cpu(heap, self.slot));
+                super::host::write_shift(heap.shifts.as_deref(), heap.base + self.slot, 0);
+            }
             heap.free.lock().unwrap_or_else(|e| e.into_inner()).push(self.slot);
         }
         // A running submission may still read it.
@@ -305,7 +342,7 @@ unsafe impl Sync for FrameSet {}
 #[derive(Default)]
 struct SetInner {
     slots: Vec<u32>,
-    resources: Vec<ID3D12Resource>,
+    resources: Vec<super::host::Shown>,
     /// Its views, by their place in the set (what a record carries).
     framed: Vec<Arc<Framed>>,
 }
@@ -337,8 +374,7 @@ impl FrameSet {
     /// the set. The slot is the set's from here on ([`Heap::owner`]), and
     /// the view is found there ([`Heap::framed`], stored first: a bind
     /// that finds the owner finds the view).
-    fn add(&self, heap: &Heap, framed: Framed, resource: Option<ID3D12Resource>) -> (Arc<Framed>, u32) {
-        use windows::core::Interface;
+    fn add(&self, heap: &Heap, framed: Framed, resource: Option<super::host::Shown>) -> (Arc<Framed>, u32) {
         let slot = framed.slot;
         // Before it is among the set's views: a change that does not find
         // it there, or that found its memory outside all the sets' views,
@@ -357,7 +393,7 @@ impl FrameSet {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.slots.push(slot);
         if let Some(resource) = resource
-            && !inner.resources.iter().any(|r| r.as_raw() == resource.as_raw())
+            && !inner.resources.iter().any(|r| r.same(&resource))
         {
             inner.resources.push(resource);
         }
@@ -849,7 +885,7 @@ impl Kept {
     /// Whether it shows one of `stale`, host resources by interface pointer. (What else it holds
     /// is of the resource it shows: [`Kept::resolved`], [`Kept::texture`].)
     fn shows(&self, stale: &std::collections::HashSet<usize>) -> bool {
-        self.staged.resource.as_ref().is_some_and(|r| stale.contains(&(windows::core::Interface::as_raw(r) as usize)))
+        self.staged.resource.as_ref().is_some_and(|r| stale.contains(&(windows::core::Interface::as_raw(&**r) as usize)))
     }
 }
 
@@ -1293,6 +1329,18 @@ pub(crate) fn published<'a>(r: &Record, live: &'a Live, frame: u64) -> Option<Pu
         _ => return None,
     };
     published_at(entry, generation, words, live, frame)
+}
+
+/// [`quick`] as list `live` looks at a record once it is live, with the use noted: a carried
+/// slot as it is, any other as [`published`] gives it (of placed memory only with the view that
+/// answers for the record). It stands while the list does, until [`moved`] counts.
+pub(crate) fn looked(r: &Record, live: &Live, frame: u64) -> Option<Quick> {
+    if r.generation >> KIND_SHIFT == PLACED
+        && let Some(c) = carried(r)
+    {
+        return Some(Quick { index: c.index, texture: false, settled: false, carried: true });
+    }
+    published(r, live, frame).map(|s| Quick { index: s.index, texture: s.texture, settled: s.settled, carried: false })
 }
 
 fn published_at<'a>(
@@ -2099,7 +2147,7 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
     // would find it now (after `stamp`, and after its host view made its
     // host copy): kept if it holds no host resource but the one the view's
     // own holds.
-    let shows = resource.as_ref().map(windows::core::Interface::as_raw);
+    let shows = resource.as_ref().map(|r| windows::core::Interface::as_raw(&**r));
     let texture = if buffer || null { None } else { super::host::texture_use(&view) };
     let texture = texture.filter(|t| {
         t.side.twin.is_none()
@@ -2109,6 +2157,7 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
     let settled = texture.is_some() && super::host::unanswered(&view);
     let staged = Staged {
         slot,
+        null: null_after(&view, resource.as_deref()),
         index: heap.base + slot,
         resource,
         #[cfg(feature = "diagnostics")]
@@ -2980,6 +3029,7 @@ pub(crate) mod tests {
         Arc::new(Kept {
             staged: Staged {
                 slot: 0,
+                null: None,
                 index: 0,
                 resource: None,
                 #[cfg(feature = "diagnostics")]
@@ -2995,6 +3045,43 @@ pub(crate) mod tests {
             settled: false,
             used: AtomicU64::new(0),
         })
+    }
+
+    /// A view that ended is null of its own kind, whatever became of the title's object.
+    #[test]
+    fn a_staging_slot_is_made_null_as_what_it_showed() {
+        let Some(host) = crate::host::host() else { return };
+        let texture = {
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: 4,
+                Height: 4,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8_UNORM,
+                SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                ..Default::default()
+            };
+            let on = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+            let mut made: Option<ID3D12Resource> = None;
+            // SAFETY: a plain creation.
+            unsafe {
+                host.device.CreateCommittedResource(&on, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut made)
+            }
+            .unwrap();
+            made.unwrap()
+        };
+        // (Object addresses that are none: nothing may look there.)
+        let mut array = [0u32; 10];
+        array[1] = 5;
+        let of = |view| null_after(&view, Some(&texture));
+        let Some(View::Placed(false, resource, desc)) = of(View::Shader(8, Some(array))) else { panic!() };
+        assert_eq!((resource[0], desc[1]), (3, 5));
+        let Some(View::Placed(false, _, desc)) = of(View::Shader(8, None)) else { panic!() };
+        assert_eq!(desc[1], 4);
+        assert!(matches!(of(View::Unordered(8, 0, Some(array))), Some(View::Placed(true, r, _)) if r[0] == 3));
+        assert!(matches!(of(View::Constant(1 << 20, 256)), Some(View::Constant(0, 0))));
+        assert!(null_after(&View::Shader(8, None), None).is_none());
     }
 
     fn init_page(table: &Table, page_idx: usize) {
@@ -3119,7 +3206,15 @@ pub(crate) mod tests {
         crate::resource::test_object_at(next, true);
         let mut q = placed_record(0x0a23, next);
         let (i, generation) = carried_entry(&r).unwrap();
-        q.carried = entry_words(&q, i, generation + 1);
+        // (The number just ended, if it is free still: taken off the free ones, or a test that runs
+        // meanwhile is given it too and finds this view in its entry.)
+        let free = NAMED.lock().unwrap().as_mut().is_some_and(|named| {
+            let at = named.free.iter().position(|&f| f == i);
+            at.map(|at| named.free.swap_remove(at)).is_some()
+        });
+        if free {
+            q.carried = entry_words(&q, i, generation + 1);
+        }
         stage_placed(&q, next, 511);
         assert!(!quick(&q).unwrap().settled);
         assert!(quick(&r).is_none() && published(&r, &live, 1).is_none());
@@ -3163,7 +3258,7 @@ pub(crate) mod tests {
     /// title's release of what it shows.
     pub(crate) fn ended_view_of(i: u32, resource: ID3D12Resource) {
         let mut kept = fake_kept(1, None);
-        Arc::get_mut(&mut kept).unwrap().staged.resource = Some(resource);
+        Arc::get_mut(&mut kept).unwrap().staged.resource = Some(resource.into());
         let e = TABLE.entry(i).unwrap();
         *e.kept.lock().unwrap() = Some(kept);
         e.used.store(1, Relaxed);

@@ -1701,6 +1701,14 @@ pub(crate) fn staged_of(record: &[u64; 4]) -> Option<Record> {
     staged_in(std::array::from_fn(|k| (record[k / 2] >> (32 * (k % 2))) as u32))
 }
 
+/// The 32 bytes of record `r` as the title's heap holds them ([`staged_of`] backwards).
+#[cfg(test)]
+pub(crate) fn test_words(r: &Record) -> [u64; 4] {
+    let [a, b, c, d, e] = r.carried;
+    let w = [VIEW_TAG, r.i, r.generation, a, b, c, d, e];
+    std::array::from_fn(|k| u64::from(w[2 * k]) | u64::from(w[2 * k + 1]) << 32)
+}
+
 fn staged_in([tag, i, generation, a, b, c, d, e]: [u32; 8]) -> Option<Record> {
     (tag == VIEW_TAG && generation >> KIND_SHIFT != CONSTANT).then_some(Record { i, generation, carried: [a, b, c, d, e] })
 }

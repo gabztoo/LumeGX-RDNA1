@@ -1214,6 +1214,7 @@ fn read_late(late: &Late, by_drain: bool) {
     add(if by_drain { DRAIN_READ_US } else { LATE_US }, began.elapsed().as_micros() as u64);
     if !detiled {
         add(NOT_DETILED, 1);
+        crate::texwrong::note(crate::texwrong::OLD);
         return;
     }
     if late.retry.is_none() && retry::to_fill(&late.hosted) {
@@ -1528,12 +1529,14 @@ fn with_runs<R>(address: u64, size: usize, runs: &[(u64, u64)], reader: Reader, 
         let bytes = &mut read[..size];
         #[cfg_attr(not(feature = "diagnostics"), allow(unused_mut))]
         let mut missing = 0;
+        let mut whole = true;
         for &(at, len) in runs {
             let (at, len) = (at as usize, len as usize);
             let Some(piece) = bytes.get_mut(at..at + len) else { continue };
             let from = address + at as u64;
             if !crate::host::read_title(from as *const u8, piece) {
                 add(UNREADABLE + reader as usize, 1);
+                whole = false;
                 #[cfg(feature = "diagnostics")]
                 {
                     missing += (len as u64).saturating_sub(crate::texture::mapped_bytes(from as *const u8, len));
@@ -1543,6 +1546,9 @@ fn with_runs<R>(address: u64, size: usize, runs: &[(u64, u64)], reader: Reader, 
                 piece.fill(0);
                 crate::host::copy_mapped(piece.as_mut_ptr(), from as *const u8, len, false);
             }
+        }
+        if !whole && matches!(reader, Reader::Thread | Reader::Drain | Reader::Object) {
+            crate::texwrong::zeros(size);
         }
         (f(bytes), missing)
     })
@@ -2037,6 +2043,9 @@ fn from_level(w: &mut [u32; 10], base: u32, held: u32, levels: u32) -> bool {
 /// made again after the first copy into it, or read null until the title
 /// wrote it again.
 pub(crate) fn unshown(handle: u64, refused: Option<std::sync::Weak<Hosted>>) {
+    if refused.is_some() {
+        crate::texwrong::note(crate::texwrong::EMPTY);
+    }
     with_registry(|r| {
         let address = r.by_handle.get(&handle).map(|s| s.address);
         r.forget_slot(handle);
@@ -2237,6 +2246,11 @@ fn exposed(class: usize, early: Option<bool>) {
 pub(crate) fn slot_made(m: Making) {
     add(SLOT_MADE + m.class, 1);
     exposed(m.class, m.early);
+    match (m.early, m.class) {
+        (Some(false), SHOWED_OTHER) => crate::texwrong::note(crate::texwrong::EARLY),
+        (Some(false), SHOWED_COPIED) => crate::texwrong::note(crate::texwrong::EARLY_COPIED),
+        _ => {}
+    }
     #[cfg(feature = "diagnostics")]
     if m.early == Some(false) && m.class != SHOWED_SAME {
         let d = m.diag;
@@ -3890,6 +3904,7 @@ fn feed_made(
             };
             if !crate::texture::detile_into(&layout, &tiled[..layout.size as usize], data, f.total, &f.parts) {
                 add(NOT_DETILED, 1);
+                crate::texwrong::note(crate::texwrong::OLD);
                 if host.fed() {
                     add(EVENT_LOST, 1);
                 }

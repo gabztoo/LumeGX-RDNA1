@@ -240,20 +240,44 @@ impl Seat {
 
 struct State {
     pool: Vec<Seat>,
+    /// Heaps of a pool that went while the probe's last list, which reads them, had not run:
+    /// let go once it has.
+    read: Vec<Seat>,
     probe: Option<Probe>,
     watch: Watch,
 }
 
-static STATE: Mutex<State> = Mutex::new(State { pool: Vec::new(), probe: None, watch: Watch::NEW });
+static STATE: Mutex<State> = Mutex::new(State { pool: Vec::new(), read: Vec::new(), probe: None, watch: Watch::NEW });
 
-/// The title reserves its pool again: nothing here holds the old heaps, and the frames' times
-/// from here on are held against those before.
+impl State {
+    /// The pool's heaps go, waited for up to `most` where the probe's list reads them; one that has
+    /// not run by then keeps them ([`State::let_read_go`]).
+    fn let_pool_go(&mut self, most: Duration) {
+        if self.probe.as_ref().is_none_or(|p| p.wait(most)) {
+            self.read.clear();
+            self.pool.clear();
+        } else {
+            tracing::warn!(
+                heaps = self.pool.len(),
+                "alias pool: the check of its old heaps has not run after {} ms: they stay until it has",
+                most.as_millis()
+            );
+            self.read.append(&mut self.pool);
+        }
+    }
+
+    fn let_read_go(&mut self) {
+        if !self.read.is_empty() && self.probe.as_ref().is_none_or(|p| p.wait(Duration::ZERO)) {
+            self.read.clear();
+        }
+    }
+}
+
+/// The title reserves its pool again: nothing here holds the old heaps (but for a check still
+/// running), and the frames' times from here on are held against those before.
 pub(crate) fn pool_goes() {
     let mut state = lock(&STATE);
-    if let Some(probe) = &mut state.probe {
-        probe.wait(Duration::from_secs(1));
-    }
-    state.pool.clear();
+    state.let_pool_go(Duration::from_secs(1));
     state.watch.reset(Instant::now());
 }
 
@@ -390,6 +414,7 @@ pub(crate) fn frame(us: u32) {
     let now = Instant::now();
     let mut held = lock(&STATE);
     let state = &mut *held;
+    state.let_read_go();
     state.watch.frame(us);
     if !state.watch.due(now) || state.pool.is_empty() {
         // (Looked at for long enough: its 36 MB of the card's go.)
@@ -954,6 +979,35 @@ mod card_tests {
         // SAFETY: plain creation.
         unsafe { host.device.CreateHeap(&desc(mb), &mut heap) }.unwrap();
         heap.unwrap()
+    }
+
+    /// The pool goes while the check's list has not run: its heaps stay until it has.
+    #[test]
+    fn a_pool_the_check_still_reads_is_let_go_after_it() {
+        let Some(host) = crate::host::host() else {
+            eprintln!("no host GPU; skipped");
+            return;
+        };
+        let Some(probe) = Probe::new(host) else {
+            eprintln!("no probe; skipped");
+            return;
+        };
+        // SAFETY: plain creation; a queue of the probe's own, let go on below.
+        let gate: ID3D12Fence = unsafe { host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+        // SAFETY: a live queue and fence.
+        unsafe { probe.queue.Wait(&gate, 1) }.unwrap();
+        let mut state =
+            State { pool: vec![Seat::new(host, heap(host, 16))], read: Vec::new(), probe: Some(probe), watch: Watch::NEW };
+        let State { pool, probe, .. } = &mut state;
+        probe.as_mut().unwrap().send(pool);
+        state.let_pool_go(Duration::from_millis(1));
+        state.let_read_go();
+        assert_eq!((state.pool.len(), state.read.len()), (0, 1));
+        // SAFETY: a live fence.
+        unsafe { gate.Signal(1) }.unwrap();
+        assert!(state.probe.as_ref().unwrap().wait(Duration::from_secs(20)));
+        state.let_read_go();
+        assert!(state.read.is_empty());
     }
 
     /// The check on a card with room: right after a rest, awake, and with its own buffers in the PC's

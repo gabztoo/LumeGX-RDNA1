@@ -155,6 +155,23 @@ impl td::Work for Doing<'_> {
     }
 }
 
+/// The bind that publishes its transient table (`crate::tabledirect::Completion`): `reads` says
+/// which exceptions are read now.
+struct Publishing<'a, 'r> {
+    doing: Doing<'a>,
+    reads: &'r Reads<'r>,
+}
+
+impl td::Binding for Publishing<'_, '_> {
+    fn live(&self) -> &crate::descriptor::stage::Live {
+        &self.doing.state.live
+    }
+
+    fn resolve(&mut self, entry: u32) -> Option<(u32, bool, u8)> {
+        td::Work::resolve(&mut self.doing, entry, self.reads.has(entry & tablefill::INDEX), None)
+    }
+}
+
 impl State {
     /// The host list's hold of `span`'s page, once per host list.
     fn direct_hold(&mut self, list: &HostList, span: &crate::tablespans::Span) -> bool {
@@ -244,9 +261,9 @@ impl State {
                         };
                         let at = ((list.id(), self.live.serial(), self.part, heap_key), (now.buffers, now.textures, now.objects));
                         let in_heap = entries_in(heap, table);
-                        let mut doing = Doing { state: self, list, host, heap_key, table, first, in_heap };
-                        let mut resolve = |e: u32| td::Work::resolve(&mut doing, e, reads.has(e & tablefill::INDEX), None);
-                        let completion = td::Completion { fits: &fits, resolve: &mut resolve, at };
+                        let doing = Doing { state: self, list, host, heap_key, table, first, in_heap };
+                        let mut binding = Publishing { doing, reads };
+                        let completion = td::Completion { fits: &fits, list: &mut binding, at };
                         let again = td::publish(described, table, heap, 0, false, Some(completion))?;
                         if was.is_some() {
                             td::add(td::C::Republished, 1);
