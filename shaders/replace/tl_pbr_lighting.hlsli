@@ -536,6 +536,10 @@ PSOut tl_main(float4 frag)
     uint w0 = tcl.Load(int4(cx, cy, 0, 0)).x;
     if (w0 != 0xffffffffu) {
         uint lo = WaveActiveMin(w0 & 0xffffu), hi = WaveActiveMax(w0 >> 16);
+        // No further than the volume has words: with cells not written yet the bounds are anything.
+        uint3 cells;
+        tcl.GetDimensions(cells.x, cells.y, cells.z);
+        hi = min(hi, max(cells.z, 2u) - 2u);
         for (uint wi = lo; wi <= hi; ++wi) {
             uint m = tcl.Load(int4(cx, cy, wi + 1u, 0)).x;
             uint mask = WaveActiveBitOr(m);

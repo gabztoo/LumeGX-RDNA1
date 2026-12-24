@@ -1364,7 +1364,6 @@ void main(uint3 gid : SV_GroupID, uint gindex : SV_GroupIndex)
     precise float v1510;
     uint v1511;
     uint v1512;
-    bool v1513;
     bool v1514;
     uint v1518;
     uint v1519;
@@ -1461,7 +1460,6 @@ void main(uint3 gid : SV_GroupID, uint gindex : SV_GroupIndex)
     uint v1615;
     bool v1616;
     uint v1617;
-    bool v1618;
     bool v1619;
     uint v1623;
     uint v1624;
@@ -9950,6 +9948,10 @@ void main(uint3 gid : SV_GroupID, uint gindex : SV_GroupIndex)
                     v1279 = v1274;
                 }
                 v1280 = v67 >> 0x10u;
+                { // No further than the volume has words: with cells not written yet the bounds are anything.
+                    Texture3D<uint4> _h = ResourceDescriptorHeap[v62]; uint3 cells;
+                    _h.GetDimensions(cells.x, cells.y, cells.z);
+                    v1280 = min(v1280, max(cells.z, 2u) - 2u); }
                 v1281 = v67 & 0xFFFFu;
                 v1282 = (v1281 > v1280);
                 if (v1282) {
@@ -10168,7 +10170,9 @@ void main(uint3 gid : SV_GroupID, uint gindex : SV_GroupIndex)
                                     if (v1482) {
                                         v1518 = 0x3F800000u;
                                     } else {
-                                        v1484 = v1444 >> 0x18u;
+                                        // One count for the wave, whose lanes are at one light: the loop ends by it and not by a mask of the lanes left.
+                                        // (A light's record has room for 11 planes, 32 bytes each from 0x90 to 0x1f0; with a record not written yet the count is up to 255.)
+                                        v1484 = min(WaveReadLaneFirst(v1444) >> 0x18u, 0xBu);
                                         v1486 = 0x0u;
                                         v1487 = 0x0u;
                                         v1488 = 0x3F800000u;
@@ -10198,8 +10202,7 @@ void main(uint3 gid : SV_GroupID, uint gindex : SV_GroupIndex)
                                             v1510 = v1508 * v1509;
                                             v1511 = asuint(v1510);
                                             v1512 = v1486 + 0x1u;
-                                            v1513 = (v1512 >= 0x1000u);
-                                            v1514 = (v1494 || v1513);
+                                            v1514 = v1494;
                                             if (v1514) {
                                                 break;
                                             }
@@ -10248,7 +10251,7 @@ void main(uint3 gid : SV_GroupID, uint gindex : SV_GroupIndex)
                                     if (v1551) {
                                         v1623 = 0x3F800000u;
                                     } else {
-                                        v1553 = v1444 >> 0x18u;
+                                        v1553 = min(WaveReadLaneFirst(v1444) >> 0x18u, 0xBu);
                                         v1555 = 0x0u;
                                         v1556 = 0x0u;
                                         v1557 = 0x3F800000u;
@@ -10316,8 +10319,7 @@ void main(uint3 gid : SV_GroupID, uint gindex : SV_GroupIndex)
                                             v1615 = v1556 + 0x1u;
                                             v1616 = (v1615 >= v1553);
                                             v1617 = v1555 + 0x1u;
-                                            v1618 = (v1617 >= 0x1000u);
-                                            v1619 = (v1616 || v1618);
+                                            v1619 = v1616;
                                             if (v1619) {
                                                 break;
                                             }
@@ -17457,11 +17459,15 @@ void main(uint3 gid : SV_GroupID, uint gindex : SV_GroupIndex)
                                                     v8268 = v1365;
                                                     v8269 = v8228;
                                                     uint exit_8266 = 0u;
+                                                    // All lanes leave this loop in one round: a lane past its last box stays and looks at nothing. Boxes from 256 on
+                                                    // are never looked at, 64 a round, so 4 rounds are all there can be. (With lanes leaving one by one, this loop
+                                                    // and the walks around it end when a mask of the lanes left is empty, which nothing bounds.)
+                                                    bool past = false;
                                                     [loop] while (true) {
                                                         v8270 = (v1350 > v8269);
                                                         v8271 = (v8262 != v8269);
                                                         v8272 = (v8270 != true);
-                                                        v8273 = v8271 ? v8272 : true;
+                                                        v8273 = past || (v8271 ? v8272 : true);
                                                         if (v8273) {
                                                             v8376 = v8268;
                                                             v8377 = 0x0u;
@@ -17582,20 +17588,18 @@ void main(uint3 gid : SV_GroupID, uint gindex : SV_GroupIndex)
                                                         v8384 = v8382 + v8383;
                                                         v8385 = (v8384 != 0x0u);
                                                         if (v8385) {
-                                                            exit_8266 = 1u;
+                                                            exit_8266 = past ? 0u : 1u;
                                                             break;
                                                         }
                                                         v8387 = 0x40u + v8269;
-                                                        v8388 = (v8229 <= v8387);
+                                                        past = (v8229 <= v8387);
+                                                        v8391 = v8267 + 0x1u;
+                                                        v8392 = (v8391 < 0x4u);
+                                                        v8388 = past || !v8392;
                                                         v8389 = v8388 ? 0xFFFFFFFFu : v8377;
-                                                        if (v8388) {
+                                                        if (!v8392 || WaveActiveAllTrue(past)) {
                                                             exit_8266 = 0u;
                                                             break;
-                                                        }
-                                                        v8391 = v8267 + 0x1u;
-                                                        v8392 = (v8391 < 0x1000u);
-                                                        if (!v8392) {
-                                                            return;
                                                         }
                                                         v8267 = v8391;
                                                         v8268 = v8376;
@@ -18066,6 +18070,7 @@ void main(uint3 gid : SV_GroupID, uint gindex : SV_GroupIndex)
                                     } else {
                                     }
                                     v8835_idx = 0x0u;
+                                    GroupMemoryBarrier(); // One lane wrote the word for all. (The group is one wave: no wait for another.)
                                     v8836 = lds[v8835_idx];
                                     v8837 = (0x100u > v8836);
                                     if (v8837) {

@@ -375,6 +375,129 @@ mod gpu {
         shader
     }
 
+    /// The user data and the loads that a program reading a root SRV (`s[0:1]`) as `load` says
+    /// comes out with: `load` is given the buffer built of it in `s[0:3]`, `v1` an offset.
+    fn root_srv_cs(load: [u32; 2]) -> HostShader {
+        let mut words = vec![s_mov_b32(5, 0x80), s_mov_b32(2, 0xC1), s_mov_b32(3, 0xFF), 0x1001_6FAC];
+        words.extend_from_slice(&s_load_dwordx4(8, 4));
+        words.push(vop1(0x001, 1, sgpr(6)));
+        words.extend_from_slice(&load);
+        words.extend_from_slice(&buffer_store_dword(0, 8, 0));
+        words.push(S_ENDPGM);
+        let param = |root, sgprs, user_data, slot| RootParam { root, table_offset_dwords: 0, sgprs, base_register: 0, user_data, slot };
+        let used = |kind, root, dwords, user_data, slot| UsedResource {
+            kind, root, table_offset_dwords: 0, lower_bound: 0, stride: 0, dwords, user_data, slot,
+        };
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 8,
+            layout: vec![
+                param(RootType::Descriptor, 2, 0, 0),
+                param(RootType::Table, 1, 4, 1),
+                param(RootType::Constants, 1, 6, 2),
+            ],
+            used: vec![
+                used(ResourceType::Srv, RootType::Descriptor, 2, 0, 0),
+                used(ResourceType::Uav, RootType::Table, 4, 4, 1),
+            ],
+            io: StageIo::Cs(ComputeIo { rsrc2: 7 << 1, threads: [1, 1, 1] }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+        let io = io::raise(&p, &native).expect("io::raise");
+        let c = crate::dxbc::Container { digest: [0; 16], version: (0, 0), size: 0, parts: Vec::new(), raw: &[] };
+        let shader = super::super::emit(&c, &native, &p, &st, &io, &res).expect("emit");
+        if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+            v.validate(&mut shader.dxil.clone()).expect("DXIL validation failed");
+        }
+        shader
+    }
+
+    /// A root SRV read at an offset the program computes asks the host for the view's end; one
+    /// read only where the code says does not.
+    #[test]
+    fn a_root_srv_read_at_a_computed_offset_has_an_end() {
+        let ends = |s: &HostShader| {
+            let end = RootType::Other(crate::emit::USER_VIEW_END);
+            s.user_data.iter().filter(|u| u.root == end).map(|u| u.slot).collect::<Vec<_>>()
+        };
+        let mut by_lane = mubuf(0x0C, 0, 1, 0, false, 16);
+        by_lane[0] |= 1 << 12; // offen
+        let computed = root_srv_cs(by_lane);
+        assert!(computed.root_srvs.contains(&0));
+        assert_eq!(ends(&computed), [0]);
+        assert!(ends(&root_srv_cs(mubuf(0x0C, 0, 1, 0, false, 16))).is_empty());
+    }
+
+    /// Three loops in one another run what the root constants ask for, and with counts that are
+    /// garbage end by the limit of the whole nest (4,096 rounds each would be 69 billion).
+    #[test]
+    fn a_nest_of_loops_ends_by_its_own_limit() {
+        // `s[20:22]` count the loops to `s[0:2]`, `s23` the innermost rounds of all.
+        let add_one = |s: u32| 0x8000_0000 | s << 16 | 129 << 8 | s;
+        let again = |s: u32, to: u32, back: u32| [0xBF0A_0000 | to << 8 | s, 0xBF85_0000 | (back.wrapping_neg() & 0xFFFF)];
+        let mut body = vec![s_mov_b32(23, 0x80), s_mov_b32(20, 0x80), s_mov_b32(21, 0x80), s_mov_b32(22, 0x80)];
+        body.extend([add_one(23), add_one(22)]);
+        body.extend(again(22, 2, 4));
+        body.push(add_one(21));
+        body.extend(again(21, 1, 8));
+        body.push(add_one(20));
+        body.extend(again(20, 0, 12));
+        body.push(vop1(0x001, 0, sgpr(23)));
+        let shader = build_valu_cs(&body);
+        let warp = match device(true) {
+            Ok(host) => host,
+            Err(why) => return eprintln!("skipped: {why}"),
+        };
+        let cases = [[2, 3, 5, 0], [1, 1, 1, 0], [u32::MAX, u32::MAX, u32::MAX, 0]];
+        let rounds = run(&warp, &shader, &cases, None).expect("run");
+        assert_eq!(rounds[..2], [30, 1]);
+        assert!((1 << 17..=1 << 18).contains(&rounds[2]), "{}", rounds[2]);
+    }
+
+    /// Where the group meets in any loop of a nest, the nest has no limit of its own: a thread that
+    /// left it ahead of the others would leave them waiting. Each loop keeps its own.
+    #[test]
+    fn a_nest_the_group_meets_in_has_no_limit_of_its_own() {
+        const S_BARRIER: u32 = 0xBF8A_0000;
+        let add_one = |s: u32| 0x8000_0000 | s << 16 | 129 << 8 | s;
+        let again = |s: u32, to: u32, back: usize| [0xBF0A_0000 | to << 8 | s, 0xBF85_0000 | ((back as u32).wrapping_neg() & 0xFFFF)];
+        // `s[20:22]` count the loops to `s[0:2]`, `s23` the innermost rounds of all; the barrier
+        // stands in the outermost loop (0), in the innermost (2) or nowhere (3).
+        let nest = |barrier: usize| {
+            let mut body = vec![s_mov_b32(23, 0x80), s_mov_b32(20, 0x80)];
+            let mut starts = [body.len(), 0, 0];
+            body.push(s_mov_b32(21, 0x80));
+            starts[1] = body.len();
+            body.push(s_mov_b32(22, 0x80));
+            starts[2] = body.len();
+            body.push(add_one(23));
+            for level in [2usize, 1, 0] {
+                if barrier == level {
+                    body.push(S_BARRIER);
+                }
+                body.push(add_one(20 + level as u32));
+                let back = body.len() + 2 - starts[level];
+                body.extend(again(20 + level as u32, level as u32, back));
+            }
+            body.push(vop1(0x001, 0, sgpr(23)));
+            build_valu_cs(&body)
+        };
+        let warp = match device(true) {
+            Ok(host) => host,
+            Err(why) => return eprintln!("skipped: {why}"),
+        };
+        // 300,000 rounds, past the 262,144 of a nest; none past a loop's own 4,096.
+        let cases = [[2, 50, 3000, 0]];
+        let rounds = |barrier| run(&warp, &nest(barrier), &cases, None).expect("run")[0];
+        assert!(rounds(3) <= 1 << 18);
+        assert_eq!(rounds(0), 300_000);
+        assert_eq!(rounds(2), 300_000);
+    }
+
     /// Stores `v1` to the buffer, then reads it back into `v0` with the
     /// tbuffer load `op` in buffer format `format`.
     fn tbuffer_load_of_v1(op: u8, format: u8) -> HostShader {
@@ -418,6 +541,9 @@ mod gpu {
         unsafe {
             let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).map_err(err)?;
             let mut device: Option<ID3D12Device> = None;
+            if !warp && std::env::var("LARP_WARP").is_ok_and(|v| v == "1") {
+                return Err("LARP_WARP=1: WARP alone".to_owned());
+            }
             if warp {
                 let adapter: IDXGIAdapter = factory.EnumWarpAdapter().map_err(err)?;
                 D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(err)?;
@@ -673,7 +799,8 @@ mod gpu {
                 p.cast::<u32>().add(t.slot as usize).write(t.stride);
                 let at = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu.ptr + t.slot as usize * step };
                 match t.read {
-                    Some(words) if t.stride == super::super::VIEW_CONSTANT => {
+                    // (with a raw view's format: a raw view all the same, for the table's word alone)
+                    Some(words) if t.stride == super::super::VIEW_CONSTANT && t.format != DXGI_FORMAT_R32_TYPELESS => {
                         let b = buffer(device, 256, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
                         let mut q = std::ptr::null_mut();
                         b.Map(0, None, Some(&mut q)).map_err(|e| e.to_string())?;
@@ -690,7 +817,16 @@ mod gpu {
                             Format: t.format,
                             ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
                             Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
-                                Buffer: D3D12_BUFFER_UAV { FirstElement: 8, NumElements: 4, ..Default::default() },
+                                Buffer: if t.format == DXGI_FORMAT_R32_TYPELESS {
+                                    D3D12_BUFFER_UAV {
+                                        FirstElement: 16,
+                                        NumElements: 4,
+                                        Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+                                        ..Default::default()
+                                    }
+                                } else {
+                                    D3D12_BUFFER_UAV { FirstElement: 8, NumElements: 4, ..Default::default() }
+                                },
                             },
                         };
                         device.CreateUnorderedAccessView(&target, None, Some(&view), at);
@@ -707,7 +843,16 @@ mod gpu {
                             ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
                             Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
                             Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                                Buffer: D3D12_BUFFER_SRV { FirstElement: 0, NumElements: 4, ..Default::default() },
+                                Buffer: D3D12_BUFFER_SRV {
+                                    FirstElement: 0,
+                                    NumElements: 4,
+                                    Flags: if t.format == DXGI_FORMAT_R32_TYPELESS {
+                                        D3D12_BUFFER_SRV_FLAG_RAW
+                                    } else {
+                                        D3D12_BUFFER_SRV_FLAG_NONE
+                                    },
+                                    ..Default::default()
+                                },
                             },
                         };
                         device.CreateShaderResourceView(&b, Some(&view), at);
@@ -997,6 +1142,91 @@ mod gpu {
                 let typed = Typed { slot: 2, format: DXGI_FORMAT_R32G32_UINT, stride, read: Some(data) };
                 run_cases_with(&shader, &[[0, 0, 0, 64]], Some(typed), |backend, _, got| {
                     assert_eq!(got, want, "{backend}: dword {k} with the table's {stride:#x}");
+                });
+            }
+        }
+    }
+
+    /// A vector load of raw bytes (`buffer_load_dwordx2`) through a view the program picks from
+    /// the view heap, as it is translated for an AMD card: the bytes where the table of strides
+    /// says a buffer is in the slot, a constant buffer's view included, zeros where it says none
+    /// is, whatever the slot holds.
+    #[test]
+    fn raw_loads_picked_from_the_heap_are_made_only_from_buffers() {
+        let data = [0xCAFE_BABEu32, 0xDEAD_BEEF];
+        for k in 0..2u8 {
+            // s7 = 0, the heap address's high half; v_mov_b32 v5, 0: byte 0;
+            // s[12:15] the descriptor at byte s3 of the view heap.
+            let mut body = vec![s_mov_b32(7, 0x80), vop1(0x001, 5, 128)];
+            body.extend(s_load_dwordx4_at(12, 6, 3));
+            body.extend(mubuf(0x0D, 6, 5, 12, false, 0));
+            body.push(vop1(0x001, 0, vgpr(6 + k)));
+            let was = lower::TEST_GUARD_HEAP_LOADS.replace(Some(true));
+            let shader = build_cs(&body, true);
+            lower::TEST_GUARD_HEAP_LOADS.set(was);
+            for (stride, want) in [(8, data[k as usize]), (super::super::VIEW_CONSTANT, data[k as usize]), (0, 0)] {
+                let typed = Typed { slot: 2, format: DXGI_FORMAT_R32_TYPELESS, stride, read: Some(data) };
+                run_cases_with(&shader, &[[0, 0, 0, 64]], Some(typed), |backend, _, got| {
+                    assert_eq!(got, want, "{backend}: dword {k} with the table's {stride}");
+                });
+            }
+        }
+    }
+
+    /// The same of a byte and of 16 bits (`buffer_load_ubyte`, `buffer_load_ushort`), from the
+    /// second dword.
+    #[test]
+    fn narrow_loads_picked_from_the_heap_are_made_only_from_buffers() {
+        let data = [0xCAFE_BABEu32, 0xDEAD_BEEF];
+        for (opcode, byte, want) in [(0x08, 5, 0xBE), (0x0A, 6, 0xDEAD)] {
+            let mut body = vec![s_mov_b32(7, 0x80), vop1(0x001, 5, 128)];
+            body.extend(s_load_dwordx4_at(12, 6, 3));
+            body.extend(mubuf(opcode, 6, 5, 12, false, byte));
+            body.push(vop1(0x001, 0, vgpr(6)));
+            let was = lower::TEST_GUARD_HEAP_LOADS.replace(Some(true));
+            let shader = build_cs(&body, true);
+            lower::TEST_GUARD_HEAP_LOADS.set(was);
+            for (stride, want) in [(8, want), (0, 0)] {
+                let typed = Typed { slot: 2, format: DXGI_FORMAT_R32_TYPELESS, stride, read: Some(data) };
+                run_cases_with(&shader, &[[0, 0, 0, 64]], Some(typed), |backend, _, got| {
+                    assert_eq!(got, want, "{backend}: byte {byte} with the table's {stride}");
+                });
+            }
+        }
+    }
+
+    /// Stores (a dword, 16 bits, a typed one) and an atomic through a view the program picks from
+    /// the view heap, translated for an AMD card: made where the table of strides says a buffer is
+    /// in the slot; where it says none is, the memory behind the slot keeps what it held, and the
+    /// atomic gives 0.
+    #[test]
+    fn stores_picked_from_the_heap_are_made_only_into_buffers() {
+        use super::super::VIEW_INTEGER;
+        let (was, new) = (0x1234_5678u32, 0xCAFE_0007u32);
+        let raw = (DXGI_FORMAT_R32_TYPELESS, 4u32);
+        let typed = (DXGI_FORMAT_R16G16B16A16_UINT, 8 | VIEW_INTEGER);
+        let read = mubuf(0x0C, 0, 0, 8, false, 64);
+        // `was` (v1) goes to byte 64, where the slot's view begins; the access writes `new` (v6).
+        let returned = [vop1(0x001, 0, vgpr(6)), vop1(0x001, 0, vgpr(6))];
+        for (what, access, out, (format, stride), made, left) in [
+            ("dword", mubuf(0x1C, 6, 5, 12, false, 0), read, raw, new, was),
+            ("16 bits", mubuf(0x1A, 6, 5, 12, false, 0), read, raw, 0x1234_0007, was),
+            ("typed", mubuf(0x87, 6, 5, 12, true, 0), read, typed, new, was),
+            ("atomic", buffer_atomic(0x32, 6, 5, 12, false, true), read, raw, was.wrapping_add(new), was),
+            ("atomic's value", buffer_atomic(0x32, 6, 5, 12, false, true), returned, raw, was, 0),
+        ] {
+            let mut body = vec![s_mov_b32(7, 0x80), vop1(0x001, 5, 128), vop1(0x001, 6, vgpr(2)), vop1(0x001, 7, 128)];
+            body.extend(buffer_store_dword(1, 8, 64));
+            body.extend(s_load_dwordx4_at(12, 6, 3));
+            body.extend(access);
+            body.extend(out);
+            let before = lower::TEST_GUARD_HEAP_LOADS.replace(Some(true));
+            let shader = build_cs(&body, true);
+            lower::TEST_GUARD_HEAP_LOADS.set(before);
+            for (stride, want) in [(stride, made), (0, left)] {
+                let view = Typed { slot: 1, format, stride, read: None };
+                run_cases_with(&shader, &[[was, new, 0, 32]], Some(view), |backend, _, got| {
+                    assert_eq!(got, want, "{backend}: {what} with the table's {stride:#x}");
                 });
             }
         }

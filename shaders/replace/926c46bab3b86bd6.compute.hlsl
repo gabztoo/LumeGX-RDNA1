@@ -994,7 +994,7 @@ void light_one(uint L)
             uint w3c = raw_u(a200, base + 60u);                   // 0x26d4
             P float occ = 1.0f;                                   // v94
             if (w3c > 0xffffffu) {
-                uint n = w3c >> 24u;
+                uint n = min(w3c >> 24u, 11u);                    // (a record has room for 11, 32 bytes each from 0x90 to 0x1f0; one not written yet says up to 255)
                 uint kk = 0u;
                 do {                                              // 0x2700-0x2758: at most 255 planes (0x26f4)
                     uint off = base + ((((kk << 5u) | 16u) + 0x90u));
@@ -2148,7 +2148,9 @@ void run_copy(bool inc, uint lx, uint ly)
         // 0x21f4-0x2294: the least first light and the greatest last light of the samples in range.
         uint2 mm = meet_minmax(inr, lo, hi);
         uint mn = mm.x, mx = mm.y;
-        uint minw = mn >> 5u, maxw = mx >> 5u;                    // 0x22a0, 0x22a8
+        // (no further than the 32 words the cell's first dword has a bit for: with cells not written yet the
+        // lights' numbers are anything)
+        uint minw = mn >> 5u, maxw = min(mx >> 5u, 31u);                    // 0x22a0, 0x22a8
         uint w0 = 0u;
         bool lw = false;
         if (inr) {

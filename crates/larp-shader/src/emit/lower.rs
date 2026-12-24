@@ -106,6 +106,9 @@ enum Stop {
     /// and those of the first where each console wave can answer for itself
     /// ([`Lower::gone`]).
     Ask(Vec<usize>, Vec<usize>, Vec<usize>),
+    /// Nests of loops with a limit of their own (by outermost header) in which the lowering put a
+    /// group barrier: redo without that limit ([`Lower::find_nests`]).
+    Meets(Vec<usize>),
     Fail(ShaderError),
 }
 
@@ -143,8 +146,9 @@ pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
     let _zone = larp_tracy::zone!("shader: lower");
     let mut bad = HashMap::new();
     let (mut ask, mut together, mut wavewise) = (HashSet::new(), HashSet::new(), HashSet::new());
-    // Every attempt that does not return grows `bad`, `ask`, `together`
-    // or `wavewise` (the arms below refuse where it does not), and those
+    let mut meeting = HashSet::new();
+    // Every attempt that does not return grows `bad`, `ask`, `together`,
+    // `wavewise` or `meeting` (the arms below refuse where it does not), and those
     // hold at most the program's values and blocks: a cap past that can
     // only be a no-progress loop, which is refused instead of
     // spinning a compile worker for ever. An iteration cap, not a time
@@ -153,7 +157,7 @@ pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
     let values: usize = parts.p.blocks.iter()
         .map(|b| b.phis.len() + b.insts.iter().map(|i| i.writes.len()).sum::<usize>())
         .sum();
-    let attempt_cap = values + 3 * parts.p.blocks.len() + 16;
+    let attempt_cap = values + 4 * parts.p.blocks.len() + 16;
     let mut attempts = 0usize;
     loop {
         attempts += 1;
@@ -162,7 +166,7 @@ pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
         }
         // The kills are counted for the attempt that stands, not for each one tried.
         LIVE_QUADS.set([0; 2]);
-        match Lower::new(parts, &bad, &ask, &together, &wavewise).run() {
+        match Lower::new(parts, &bad, &ask, &together, &wavewise, &meeting).run() {
             Ok(l) => return Ok(l),
             Err(Stop::Retry(v, why)) => {
                 if bad.insert(v, why).is_some() {
@@ -201,6 +205,13 @@ pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
                         offset: 0,
                         what: "branches left out that do not settle",
                     });
+                }
+            }
+            Err(Stop::Meets(nests)) => {
+                let before = meeting.len();
+                meeting.extend(nests);
+                if meeting.len() == before {
+                    return Err(ShaderError::Unsupported { offset: 0, what: "nests of loops that do not settle" });
                 }
             }
             Err(Stop::Fail(e)) => return Err(e),
@@ -489,6 +500,37 @@ fn is_source(inst: &Inst, v: Value) -> bool {
     })
 }
 
+/// [`Lower::round_limit`]: `limit` is [`super::loop_limit`], `vertices` a vertex or mesh program,
+/// `lists` a loop that has a compute program's rounds whatever its stage.
+fn rounds_of(limit: u32, pixel: bool, vertices: bool, lists: bool) -> u32 {
+    match limit {
+        LOOP_LIMIT if lists => 1 << 12,
+        LOOP_LIMIT if pixel => 1 << 7,
+        LOOP_LIMIT if vertices => 1 << 8,
+        LOOP_LIMIT => 1 << 12,
+        named => named,
+    }
+}
+
+/// The rounds a lane runs in a nest of loops, all its loops together. [`LOOP_LIMIT`] ends each
+/// loop on its own, and an inner loop that ends so is entered again by the next round of the
+/// outer: with counts read from data that is not there yet the limits multiply. Counted only in
+/// nests where that product passes `most`; past it every loop of the nest is left by its next
+/// back edge.
+#[derive(Default)]
+struct NestRounds {
+    most: u32,
+    /// The outermost headers with their nests' blocks, every block of such a nest, and the headers
+    /// a count comes back to.
+    outer: HashMap<usize, Vec<bool>>,
+    held: HashSet<usize>,
+    headers: HashSet<usize>,
+    /// The rounds so far, by block; after a back edge (block, header); and the joins of them.
+    at: Vec<Option<V>>,
+    next: HashMap<(usize, usize), V>,
+    phis: Vec<(V, usize)>,
+}
+
 struct Lower<'a> {
     s: Shader,
     x: &'a Parts<'a>,
@@ -704,6 +746,12 @@ struct Lower<'a> {
     /// Loop headers' iteration counters (see [`LOOP_LIMIT`]): the phi by
     /// IR block, and its incoming (value, DXIL block) pairs.
     counters: HashMap<usize, (V, Vec<(V, usize)>)>,
+    /// The headers of loops that hold a whole-wave section ([`super::wave::sections`]), in the
+    /// programs of `by_hash::FIRE_LISTS` alone: [`Self::round_limit`] gives them a compute
+    /// program's rounds.
+    wave_loops: HashSet<usize>,
+    /// The rounds of whole nests of loops, where they are counted ([`NestRounds`]).
+    nests: NestRounds,
     /// The block a loop stopped by [`LOOP_LIMIT`] leaves the program from.
     abort: Option<usize>,
     /// What is overridden for this one program ([`super::by_hash`]).
@@ -729,6 +777,9 @@ struct Lower<'a> {
     /// The branches of `ask` where each console wave of the group answers for itself
     /// ([`Self::gone`]).
     wavewise: &'a HashSet<usize>,
+    /// The nests of loops (by outermost header) an earlier attempt put a group barrier in:
+    /// their loops keep their own limits alone ([`Self::find_nests`]).
+    meeting: &'a HashSet<usize>,
     /// The first of the LDS dwords the host waves of a group answer through, one each.
     gone_slot: Option<u32>,
     /// This thread's dword of those (made in the entry block).
@@ -2466,6 +2517,18 @@ pub(super) fn host_is_amd() -> bool {
     HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Whether a load through a raw handle, a store or an atomic (`Lower::store_guard`), through a
+/// slot the program picks from the view heap, asks the host's table of strides first whether
+/// the slot holds a buffer: on an AMD card, where
+/// a texture's descriptor read as a buffer's is an address made of its bits.
+pub(super) fn guards_heap_loads() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_GUARD_HEAP_LOADS.get() {
+        return on;
+    }
+    host_is_amd()
+}
+
 /// Whether a descriptor joined after a per-lane branch stays each lane's own (a non-uniform
 /// handle) rather than having the branch taken wave-wide ([`Lower::split_join`]): on an AMD card
 /// after RDNA 1. Their driver's compiler (`amdxc64`) crashes on the wave-wide form of compute
@@ -2617,7 +2680,8 @@ fn gather_border(sampler: &Source) -> Option<([bool; 2], u32)> {
 
 /// Whether a heap index that is not marked non-uniform is read as one value for the wave
 /// (`WaveReadLaneFirst`) before its handle is made ([`super::shader::Shader::heap_handle`]):
-/// on by default on [`set_host_rdna2`] hosts, else off; `LARP_HEAP_FIRST_LANE=0|1` overrides.
+/// on by default on AMD hosts ([`heap_first_lane_for`]), else off; `LARP_HEAP_FIRST_LANE=0|1`
+/// overrides.
 ///
 /// Why: AMD's Windows driver for RDNA 2 (amdxc64, GFX10.3) makes a wrong address from
 /// `createHandleFromHeap` with an index loaded per lane inside a pixel program's divergent
@@ -2625,17 +2689,30 @@ fn gather_border(sampler: &Source) -> Option<([bool; 2], u32)> {
 /// although the index is clamped, a page fault outside every resource ("device hung" seconds
 /// into the world). Read as one value it is a scalar there. Found and measured on an
 /// RX 6750 XT by a tester (the pixel programs drawn with the indirect mesh draws that fault).
-/// An index without the non-uniform mark is the same in every lane by D3D12's rules, so this
-/// changes no result where the rules hold.
+/// larp-amd reports the same fault on RX 7900 XTX and RX 7800 XT cards, gone with this (its issue
+/// 247), and larp on RDNA 2 to 4. An index without the non-uniform mark is the same in every lane
+/// by D3D12's rules, so this changes no result where the rules hold. They do not for a helper lane
+/// that keeps its own value of a first-lane read (`Lower::helper_reads_own`) and makes a
+/// descriptor's address of it: the driver may take that lane's view for the whole wave, and here it
+/// gets the first lane's.
 pub fn heap_first_lane() -> bool {
-    match std::env::var("LARP_HEAP_FIRST_LANE").ok().as_deref().map(str::trim) {
-        Some("1") => true,
-        Some("0") => false,
-        _ => {
-            HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed)
-                && HOST_RDNA2.load(std::sync::atomic::Ordering::Relaxed)
-        }
-    }
+    // Read once: this is asked for every heap handle.
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| match std::env::var("LARP_HEAP_FIRST_LANE").ok().as_deref().map(str::trim) {
+        Some("1") => Some(true),
+        Some("0") => Some(false),
+        _ => None,
+    });
+    asked.unwrap_or_else(|| {
+        let is = |host: &std::sync::atomic::AtomicBool| host.load(std::sync::atomic::Ordering::Relaxed);
+        heap_first_lane_for(is(&HOST_IS_AMD), is(&HOST_RDNA1), is(&HOST_RDNA2))
+    })
+}
+
+/// [`heap_first_lane`] where nothing is asked: every AMD card but an RX 5000 one, which has it by the
+/// rule of the RX 6000 workarounds (`rdna2`: no byte offset views; so far each of them).
+fn heap_first_lane_for(amd: bool, rdna1: bool, rdna2: bool) -> bool {
+    amd && (rdna2 || !rdna1)
 }
 
 /// Whether a pixel program's `dx.op.discard; ret void` exits are made one exit
@@ -2762,6 +2839,7 @@ pub(super) fn in_lane_pairs() -> bool {
 thread_local! {
     /// For tests on this thread: [`host_uses_wave32`] as if the host's widest wave were 32
     /// lanes (`Some(true)`) or 64 (`Some(false)`), whatever [`set_host_max_wave`] said.
+    pub(super) static TEST_GUARD_HEAP_LOADS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     pub(super) static TEST_HOST_WAVE32: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
@@ -3234,6 +3312,7 @@ impl<'a> Lower<'a> {
         ask: &'a HashSet<usize>,
         together: &'a HashSet<usize>,
         wavewise: &'a HashSet<usize>,
+        meeting: &'a HashSet<usize>,
     ) -> Self {
         let p = x.p;
         let mut phi_at = HashMap::new();
@@ -3733,6 +3812,8 @@ impl<'a> Lower<'a> {
             section_out: HashSet::new(),
             code_table: None,
             counters: HashMap::new(),
+            wave_loops: HashSet::new(),
+            nests: NestRounds::default(),
             abort: None,
             rules: super::by_hash::current(),
             meets: Vec::new(),
@@ -3749,6 +3830,7 @@ impl<'a> Lower<'a> {
             ask,
             together,
             wavewise,
+            meeting,
             gone_slot,
             gone_own: None,
             span: None,
@@ -4376,16 +4458,32 @@ impl<'a> Lower<'a> {
         // that count to a literal (`super::counted`): they end by what
         // the code states.
         let mut counted = None;
+        let mut loops = Vec::new();
         for &b in &order {
             let back = |q: usize| self.block[q].is_some() && self.rpo[b] <= self.rpo[q];
-            let header = p.blocks[b].preds.iter().any(|&q| back(q))
-                && counted.get_or_insert_with(|| super::counted::Counted::new(p)).passes(b, back).is_none();
-            if header {
+            if !p.blocks[b].preds.iter().any(|&q| back(q)) {
+                continue;
+            }
+            let passes = counted.get_or_insert_with(|| super::counted::Counted::new(p)).passes(b, back);
+            loops.push((b, passes));
+            if passes.is_none() {
                 let blk = self.block[b].expect("reachable");
                 let phi = self.s.m.phi(blk, self.s.t.i32);
                 self.counters.insert(b, (phi, Vec::new()));
             }
         }
+        self.find_sections();
+        if super::by_hash::current_lowering().fire_lists {
+            self.wave_loops = loops
+                .iter()
+                .map(|l| l.0)
+                .filter(|&h| {
+                    let body = self.loop_body(h);
+                    self.sections.keys().any(|&b| body[b])
+                })
+                .collect();
+        }
+        self.find_nests(&loops);
         if !self.left.is_empty() {
             // the innermost region around each block is that of the branch lowered last
             // (every region lies behind its branch, `ir::unfit`)
@@ -4410,7 +4508,6 @@ impl<'a> Lower<'a> {
             });
         }
         self.cur = self.s.entry;
-        self.find_sections();
         self.inputs()?;
         let reads_first = |b: &crate::ir::Block| b.insts.iter().any(|i| i.name() == "v_readfirstlane_b32");
         if self.s.pixel && p.blocks.iter().any(reads_first) {
@@ -4439,6 +4536,7 @@ impl<'a> Lower<'a> {
                 .filter(|&q| self.block[q].is_some())
                 .collect();
             self.exported[b] = !preds.is_empty() && preds.iter().all(|&q| self.exported_out(q));
+            self.nest_rounds(b);
             for (i, phi) in p.blocks[b].phis.iter().enumerate() {
                 let val = match phi.reg {
                     Reg::S(c) if c == EXEC || c == EXEC + 1 => Val::Missing("a lane mask"),
@@ -4513,6 +4611,11 @@ impl<'a> Lower<'a> {
             && self.free_phis.is_empty())
         {
             return Err(unsupported(0, "a join made after the joins were filled"));
+        }
+        let met: Vec<usize> =
+            self.nests.outer.iter().filter(|(_, body)| self.meets.iter().any(|&b| body[b])).map(|(&h, _)| h).collect();
+        if !met.is_empty() {
+            return Err(Stop::Meets(met));
         }
         if LANE_PAIRS.get() {
             self.s.pair_lanes(MEETING_MODE).map_err(|w| unsupported(0, w))?;
@@ -10470,6 +10573,24 @@ impl<'a> Lower<'a> {
         biased.then(|| self.host_word(RootType::Other(USER_VIEW_BIAS), rp.slot, 0))
     }
 
+    /// Has the reads of root SRV `slot` (`h`) end with its buffer (`shader.rs`
+    /// `USER_VIEW_END`) if the one at `site` is at an offset the program computes. (The others
+    /// read what the title's own code names.)
+    fn root_end(&mut self, h: V, slot: u8, (b, i): Site, dynamic: bool) {
+        use super::shader::USER_VIEW_END;
+        let fixed = |o: &Operand| matches!(o, Operand::Const(_) | Operand::Literal(_) | Operand::Scalar { code: 125, .. });
+        let computed = dynamic
+            || match self.x.p.blocks[b].insts[i].fields {
+                Fields::Buffer { offen, idxen, ref soffset, .. } => offen || idxen || !fixed(soffset),
+                Fields::Smem { ref soffset, .. } => !fixed(soffset),
+                _ => false,
+            };
+        if computed && super::root_end() && !self.s.root_ends.iter().any(|e| e.0 == h) {
+            let end = self.host_word(RootType::Other(USER_VIEW_END), slot, 0);
+            self.s.root_ends.push((h, end));
+        }
+    }
+
     /// The used-resource entry a descriptor loaded from a table falls in.
     fn used_kind(&self, src: &Source) -> Option<&'a UsedResource> {
         if let Source::Phi { args, .. } | Source::Select { args, .. } | Source::Lanes { args, .. } =
@@ -10603,7 +10724,9 @@ impl<'a> Lower<'a> {
                         Ok(self.s.root_cbv_handle(rp.slot))
                     }
                     (RootType::Descriptor, Some(ResourceType::Srv), 11) => {
-                        Ok(self.s.root_srv_handle(rp.slot))
+                        let h = self.s.root_srv_handle(rp.slot);
+                        self.root_end(h, rp.slot, site, address.dynamic.is_some());
+                        Ok(h)
                     }
                     // A root UAV: a raw buffer whether the access reads
                     // (11) or writes (11 with the UAV bit). Indexed
@@ -11113,6 +11236,33 @@ impl<'a> Lower<'a> {
             self.s.m.cmp(c, pred::NE, x, zero)
         });
         Ok(Some((int, signed)))
+    }
+
+    /// The lanes of `guard` whose access through a buffer handle of `src` may run, where
+    /// [`guards_heap_loads`] asks for a test: those with a buffer's view in the slot the
+    /// program picks, a constant buffer's too (the table's dword is 0 for anything else).
+    fn buffer_in_slot(&mut self, src: &Source, guard: Option<V>) -> Result<Option<V>, Why> {
+        if !guards_heap_loads() {
+            return Ok(None);
+        }
+        let Some(word) = self.slot_word(src)? else { return Ok(None) };
+        let zero = self.s.m.i32(0);
+        let is_buffer = self.s.m.cmp(self.cur, pred::NE, word, zero);
+        Ok(Some(match guard {
+            Some(g) => self.s.m.bin(self.cur, Bin::And, g, is_buffer),
+            None => is_buffer,
+        }))
+    }
+
+    /// The lanes of `guard` whose store or atomic through `src` may run: as for the loads
+    /// ([`Self::buffer_in_slot`]), through a slot the program picks only where a buffer is. A
+    /// texture's descriptor taken for a buffer's is a write at an address made of its bits. A
+    /// buffer the code's own resource list names (`listed`) needs no test.
+    fn store_guard(&mut self, src: &Source, listed: bool, guard: Option<V>) -> Result<Option<V>, Why> {
+        if listed {
+            return Ok(guard);
+        }
+        Ok(self.buffer_in_slot(src, guard)?.or(guard))
     }
 
     /// The host's dword for the buffer view `src` names, if the program
@@ -15570,6 +15720,10 @@ impl<'a> Lower<'a> {
                 None => off,
                 Some(_) => return Err("a byte or 16-bit buffer access by index"),
             };
+            // (a load only where a buffer is in the slot, as the dword loads below)
+            let load_guard = if !uav && used.is_none() { self.buffer_in_slot(src, guard)? } else { None };
+            let loading = self.begin_guarded(load_guard);
+            let c = self.cur;
             let h = self.handle(site, src, false, (11 | u, 0))?;
             let k3 = self.s.m.i32(3);
             let within = self.s.m.bin(c, Bin::And, byte, k3);
@@ -15613,6 +15767,7 @@ impl<'a> Lower<'a> {
                 let Some(Operand::Vector { reg, .. }) = *data else {
                     return Err("a buffer result");
                 };
+                let x = self.end_guarded(loading, &[(x, zero)])[0];
                 self.write(inst, Reg::V(reg), x, guard);
                 return Ok(());
             }
@@ -15627,7 +15782,8 @@ impl<'a> Lower<'a> {
             let set_next = self.s.m.bin(c, Bin::LShr, v, k8);
             let (and, or) = (self.s.m.i32(1), self.s.m.i32(2));
             let i32t = self.s.t.i32;
-            let at = self.begin_guarded(guard);
+            let store_guard = self.store_guard(src, used.is_some(), guard)?;
+            let at = self.begin_guarded(store_guard);
             for (op, x) in [(and, keep), (or, set)] {
                 let args = [h, op, aligned, iu, iu, x];
                 self.s
@@ -15680,7 +15836,18 @@ impl<'a> Lower<'a> {
                 }
                 _ => None,
             };
-            let at = self.begin_guarded(guard);
+            // Where the slot holds no buffer nothing is changed, and what comes back is 0, as
+            // from a view of nothing.
+            let store_guard = self.store_guard(src, used.is_some(), guard)?;
+            let outside = match (store_guard == guard, guard) {
+                (true, _) => old,
+                (false, None) => self.s.m.i32(0),
+                (false, Some(g)) => {
+                    let zero = self.s.m.i32(0);
+                    self.s.m.select(self.cur, g, zero, old)
+                }
+            };
+            let at = self.begin_guarded(store_guard);
             let r = match typed_view {
                 None => self.buffer_atomic(op, h, coords, &vals),
                 Some((typed, signed, element)) => {
@@ -15709,7 +15876,7 @@ impl<'a> Lower<'a> {
                     phi
                 }
             };
-            let r = self.end_guarded(at, &[(r, old)])[0];
+            let r = self.end_guarded(at, &[(r, outside)])[0];
             if returns {
                 self.write(inst, Reg::V(reg), r, None);
             }
@@ -15807,21 +15974,65 @@ impl<'a> Lower<'a> {
             if !typed {
                 args.push(self.s.m.i32(4));
             }
-            let at = self.begin_guarded(guard);
+            let store_guard = self.store_guard(src, used.is_some(), guard)?;
+            let at = self.begin_guarded(store_guard);
             let void = self.s.t.void;
             self.s.op(self.cur, name, Attr::NoUnwind, void, op, &args);
             self.end_guarded(at, &[]);
             return Ok(());
         }
+        // On an AMD card, a load through a raw handle from a slot the program picks from the
+        // view heap runs only in the lanes it is for, and only where the host's table of
+        // strides says a buffer is in the slot; elsewhere it gives zeros. A texture's
+        // descriptor read as a buffer's is a read at an address made of its bits, which can
+        // lose the card. (The scalar loads above have the same test.)
+        let load_guard = if !uav && used.is_none() && (!typed || format.is_some()) {
+            self.buffer_in_slot(src, guard)?
+        } else {
+            None
+        };
         if let Some(f) = *format {
             if index.is_some() {
                 return Err("a typed-format load by index");
             }
-            let h = self.handle(site, src, false, (11 | u, 0))?;
             let Some(Operand::Vector { reg, .. }) = *data else {
                 return Err("a buffer result");
             };
-            for (k, x) in self.format_load(h, off, f, count)?.into_iter().enumerate() {
+            let at = self.begin_guarded(load_guard);
+            let h = self.handle(site, src, false, (11 | u, 0))?;
+            let mut loaded = Vec::new();
+            for x in self.format_load(h, off, f, count)? {
+                let zero = if self.s.m.type_of(x) == self.s.t.f32 { self.s.m.f32(0) } else { self.s.m.i32(0) };
+                loaded.push((x, zero));
+            }
+            for (k, x) in self.end_guarded(at, &loaded).into_iter().enumerate() {
+                self.write(inst, Reg::V(reg + k as u8), x, guard);
+            }
+            return Ok(());
+        }
+        if load_guard.is_some() && !typed && !d16 && index.is_none() {
+            let Some(Operand::Vector { reg, .. }) = *data else {
+                return Err("a buffer result");
+            };
+            let at = self.begin_guarded(load_guard);
+            let h = self.handle(site, src, false, (11 | u, 0))?;
+            let b = self.cur;
+            let (mask, align) = (self.s.m.i8((1u8 << count) - 1), self.s.m.i32(4));
+            let r = self.s.op(
+                b,
+                "rawBufferLoad.f32",
+                Attr::ReadOnly,
+                self.s.t.res_ret,
+                139,
+                &[h, off, iu, mask, align],
+            );
+            let zero = self.s.m.i32(0);
+            let mut loaded = Vec::new();
+            for k in 0..count {
+                let x = self.s.m.extract(b, r, k);
+                loaded.push((self.as_int(x), zero));
+            }
+            for (k, x) in self.end_guarded(at, &loaded).into_iter().enumerate() {
                 self.write(inst, Reg::V(reg + k as u8), x, guard);
             }
             return Ok(());
@@ -16452,19 +16663,19 @@ impl<'a> Lower<'a> {
         // 14-25 frames in, in a minimap or shadow mesh draw; with every
         // loop cut at 64 it ran 90 frames. Raise them again once shaders
         // stop reading data that is not there yet.)
-        let limit = match super::loop_limit() {
-            LOOP_LIMIT if self.s.pixel => 1 << 7,
-            LOOP_LIMIT if self.s.mesh.is_some() || self.s.threads.is_none() => 1 << 8,
-            LOOP_LIMIT => 1 << 12,
-            named => named,
-        };
-        let limit = self.s.m.i32(limit);
+        let limit = self.s.m.i32(self.round_limit(to));
         let over = self.s.m.cmp(c, p, next, limit);
+        let over = self.count_nest(to, p, over);
         if super::loop_report() {
             // The loop report: the lanes the limit stops here say which
             // program and loop, in a block only they run. The back edge
             // then leaves from the block after it (`self.cur`).
-            let stop = if p == pred::IUGE { over } else { self.s.m.cmp(c, pred::IUGE, next, limit) };
+            let stop = if p == pred::IUGE {
+                over
+            } else {
+                let stop = self.s.m.cmp(c, pred::IUGE, next, limit);
+                self.count_nest(to, pred::IUGE, stop)
+            };
             let at = self.begin_guarded(Some(stop));
             let offset = self.x.p.blocks[to].offset as u32;
             self.s.report_loop(self.cur, super::by_hash::current_hash(), offset);
@@ -16476,6 +16687,137 @@ impl<'a> Lower<'a> {
             .1
             .push((next, self.cur));
         over
+    }
+
+    /// The rounds after which the loop at header `to`, which counts to no literal, is left
+    /// (`count_iteration`). A vertex or mesh lane stopped leaves its vertex unwritten, and a
+    /// pixel is dropped: where many fires burn at once, the programs that walk the wave's lists of
+    /// them need more rounds than their stage has (long slabs, holes in the map of fires).
+    fn round_limit(&self, to: usize) -> u32 {
+        let vertices = self.s.mesh.is_some() || self.s.threads.is_none();
+        rounds_of(super::loop_limit(), self.s.pixel, vertices, self.wave_loops.contains(&to))
+    }
+
+    /// The blocks of the loop at header `h`: those that reach a back edge without passing it.
+    fn loop_body(&self, h: usize) -> Vec<bool> {
+        let blocks = &self.x.p.blocks;
+        let mut body = vec![false; blocks.len()];
+        body[h] = true;
+        let mut work: Vec<usize> =
+            blocks[h].preds.iter().copied().filter(|&q| self.block[q].is_some() && self.rpo[h] <= self.rpo[q]).collect();
+        while let Some(b) = work.pop() {
+            if !std::mem::replace(&mut body[b], true) {
+                work.extend(blocks[b].preds.iter().copied().filter(|&q| self.block[q].is_some()));
+            }
+        }
+        body
+    }
+
+    /// Finds the nests of `loops` (header, and the passes of one that counts to a literal) whose
+    /// limits multiply past what a nest may run ([`NestRounds`]). Not those in which the group
+    /// meets, in any of their loops: the threads' rounds add up to different sums, so that one would
+    /// leave ahead of the others and they wait at a barrier it never comes to. The barriers the
+    /// lowering puts in itself are known when it is done ([`Stop::Meets`]).
+    fn find_nests(&mut self, loops: &[(usize, Option<u32>)]) {
+        if !super::nest_limit() || super::loop_limit() != LOOP_LIMIT || loops.len() < 2 {
+            return;
+        }
+        // Three pixel loops in one another at 128 rounds each are two million a pixel. Two are
+        // 16,384, which a nest keeps whatever its depth.
+        let most: u32 = match (self.s.pixel, self.s.mesh.is_some() || self.s.threads.is_none()) {
+            (true, _) => 1 << 14,
+            (_, true) => 1 << 16,
+            _ => 1 << 18,
+        };
+        let p = self.x.p;
+        let rounds: Vec<u64> = loops.iter().map(|l| u64::from(l.1.unwrap_or(self.round_limit(l.0))).max(1)).collect();
+        let bodies: Vec<Vec<bool>> = loops.iter().map(|l| self.loop_body(l.0)).collect();
+        for (o, &(outer, _)) in loops.iter().enumerate() {
+            if (0..loops.len()).any(|k| k != o && bodies[k][outer]) {
+                continue;
+            }
+            let barrier = |b: usize| p.blocks[b].insts.iter().any(|i| i.name() == "s_barrier");
+            if self.meeting.contains(&outer) || (0..p.blocks.len()).any(|b| bodies[o][b] && barrier(b)) {
+                continue;
+            }
+            let held: Vec<usize> = (0..loops.len()).filter(|&k| bodies[o][loops[k].0]).collect();
+            let worst = held
+                .iter()
+                .filter(|&&k| loops[k].1.is_none())
+                .map(|&k| held.iter().filter(|&&a| bodies[a][loops[k].0]).fold(1u64, |n, &a| n.saturating_mul(rounds[a])))
+                .max();
+            if worst.is_none_or(|w| w <= u64::from(most)) {
+                continue;
+            }
+            self.nests.most = most;
+            self.nests.outer.insert(outer, bodies[o].clone());
+            self.nests.at.resize(p.blocks.len(), None);
+            for b in (0..p.blocks.len()).filter(|&b| bodies[o][b]) {
+                self.nests.held.insert(b);
+            }
+            for &k in &held {
+                if held.iter().any(|&i| loops[i].1.is_none() && bodies[k][loops[i].0]) {
+                    self.nests.headers.insert(loops[k].0);
+                }
+            }
+        }
+    }
+
+    /// At the start of block `b`: the rounds its nest has run so far.
+    fn nest_rounds(&mut self, b: usize) {
+        if !self.nests.held.contains(&b) {
+            return;
+        }
+        let forward = |q: &usize| self.block[*q].is_some() && self.rpo[*q] < self.rpo[b];
+        let mut before = self.x.p.blocks[b].preds.iter().copied().filter(forward).map(|q| self.nests.at[q]);
+        let first = before.next().flatten();
+        let one = first.is_some() && before.all(|v| v == first);
+        self.nests.at[b] = if one && !self.nests.headers.contains(&b) {
+            first
+        } else {
+            let phi = self.s.m.phi(self.cur, self.s.t.i32);
+            self.nests.phis.push((phi, b));
+            Some(phi)
+        };
+    }
+
+    /// Adds the nest's own end to `over`, the compare by `p` of [`Self::count_iteration`] for the
+    /// loop at `to`: the rounds of all its loops together.
+    fn count_nest(&mut self, to: usize, p: u8, over: V) -> V {
+        let (b, c) = (self.cur_ir, self.cur);
+        if !self.nests.held.contains(&to) {
+            return over;
+        }
+        let Some(so_far) = self.nests.at[b] else { return over };
+        let one = self.s.m.i32(1);
+        let next = match self.nests.next.get(&(b, to)) {
+            Some(&next) => next,
+            None => self.s.m.bin(c, Bin::Add, so_far, one),
+        };
+        self.nests.next.insert((b, to), next);
+        let most = self.s.m.i32(self.nests.most);
+        let of_nest = self.s.m.cmp(c, p, next, most);
+        self.s.m.bin(c, if p == pred::IULT { Bin::And } else { Bin::Or }, over, of_nest)
+    }
+
+    /// The edges of the joins [`Self::nest_rounds`] made.
+    fn fill_nests(&mut self) {
+        for (phi, b) in std::mem::take(&mut self.nests.phis) {
+            let mut incoming = Vec::new();
+            for &q in &self.x.p.blocks[b].preds {
+                let Some(qb) = self.tail[q] else { continue };
+                let qb = self.edges.get(&(q, b)).copied().unwrap_or(qb);
+                let v = if self.rpo[b] <= self.rpo[q] {
+                    self.nests.next.get(&(q, b)).copied().or(self.nests.at[q])
+                } else if self.nests.outer.contains_key(&b) {
+                    None
+                } else {
+                    self.nests.at[q]
+                };
+                incoming.push((v.unwrap_or_else(|| self.s.m.i32(0)), qb));
+            }
+            self.s.m.set_phi(phi, incoming);
+        }
     }
 
     /// The block a lane stopped by [`LOOP_LIMIT`] leaves through.
@@ -16645,6 +16987,7 @@ impl<'a> Lower<'a> {
         for (phi, incoming) in std::mem::take(&mut self.counters).into_values() {
             self.s.m.set_phi(phi, incoming);
         }
+        self.fill_nests();
         Ok(())
     }
 
@@ -18381,5 +18724,37 @@ mod setting_unwind_tests {
             assert!(made_on());
         });
         assert!(!made_on());
+    }
+}
+
+#[cfg(test)]
+mod heap_first_lane_tests {
+    use super::heap_first_lane_for;
+
+    #[test]
+    fn heap_indices_are_one_value_on_amd_cards() {
+        // (amd, rdna1, rdna2)
+        assert!(heap_first_lane_for(true, false, true)); // RX 6000
+        assert!(heap_first_lane_for(true, false, false)); // RX 7000 and 9000, cards not in the table
+        assert!(heap_first_lane_for(true, true, true)); // RX 5000, no byte offset views
+        assert!(!heap_first_lane_for(true, true, false)); // RX 5000 with them, as before
+        assert!(!heap_first_lane_for(false, false, false));
+    }
+}
+
+#[cfg(test)]
+mod round_limit_tests {
+    use super::{LOOP_LIMIT, rounds_of};
+
+    /// Each stage has its own limit; only the loops over lists of fires have a compute program's.
+    #[test]
+    fn only_lists_of_fires_have_more_rounds_than_their_stage() {
+        assert_eq!(rounds_of(LOOP_LIMIT, true, false, false), 128);
+        assert_eq!(rounds_of(LOOP_LIMIT, false, true, false), 256);
+        assert_eq!(rounds_of(LOOP_LIMIT, false, false, false), 4096);
+        for (pixel, vertices) in [(true, false), (false, true), (false, false)] {
+            assert_eq!(rounds_of(LOOP_LIMIT, pixel, vertices, true), 4096);
+            assert_eq!(rounds_of(64, pixel, vertices, true), 64);
+        }
     }
 }

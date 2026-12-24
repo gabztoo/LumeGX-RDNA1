@@ -87,6 +87,10 @@ ByteAddressBuffer view_shifts : register(t253, space1);
 static const uint NULL_SLOT = 999999u;
 static const uint HEAP_VIEW_SLOT = 606783u;
 static const uint MAX_BYTE = 2147483584u;
+// A count past any the title writes (memory not filled yet) must not keep the card in the loop: the
+// translation stops a compute loop at the same number of passes.
+// (256 threads share the words: 4,096 a thread.)
+static const uint MAX_WORDS = 1048576u;
 static const uint MAX_ELEMENT = 134217727u;
 
 uint table_entry(uint table, uint b) { return table_lists.Load(((table + b) >> 5u) << 2u); }
@@ -115,7 +119,7 @@ void main(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
     RWByteAddressBuffer counts = ResourceDescriptorHeap[min(ce, NULL_SLOT)];
     uint off = g << 5u;
     uint at = off + shift;
-    uint n = counts.Load((min(at < shift ? off : at, MAX_BYTE) >> 2u) << 2u);
+    uint n = min(counts.Load((min(at < shift ? off : at, MAX_BYTE) >> 2u) << 2u), MAX_WORDS);
     uint list_a = min(table_entry(ud[1].y, 0x20u), NULL_SLOT);   // 0x44
     uint list_b = min(table_entry(ud[1].y, 0x40u), NULL_SLOT);   // 0x4c
     GroupMemoryBarrierWithGroupSync();          // 0x6c

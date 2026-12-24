@@ -3969,6 +3969,51 @@ fn view_bias<'a>(
     })
 }
 
+/// The user-data dword `USER_VIEW_END` of the root SRV at `slot` of `roots`: the bytes from
+/// where the host binds it (the 16 bytes at or below its address, [`view_bias`]) to the end of
+/// the host copy `find` gives for it, or of the block of `blocks` it lies in, rounded up to 16.
+/// 0 where it is bound to zeros (`State::root_srv`), which one not on 16 bytes is unless the
+/// program is `biased`.
+fn view_end<'a>(
+    roots: &[Root],
+    blocks: &[UploadBlock],
+    slot: u8,
+    biased: bool,
+    find: impl FnOnce(u64) -> Option<Named<'a>>,
+) -> u32 {
+    let Some(&Root::View(address, _)) = roots.get(usize::from(slot)) else {
+        return 0;
+    };
+    if crate::shadow::in_null_page(address) {
+        return 0;
+    }
+    if let Some(b) = blocks.iter().find(|b| b.start <= address && address - b.start < b.len) {
+        return end_word(address & 15, b.len - (address - b.start), biased);
+    }
+    find(address).map_or(0, |s| {
+        // SAFETY: a live buffer.
+        let base = unsafe { s.buffer.GetGPUVirtualAddress() };
+        end_word((s.gpu(address) - base) & 15, s.left(address), biased)
+    })
+}
+
+/// `early` bytes and the `left` behind them, on 16, as far as a dword tells;
+/// 0 for a view with early bytes a program does not add.
+fn end_word(early: u64, left: u64, biased: bool) -> u32 {
+    if early != 0 && !biased {
+        return 0;
+    }
+    (early + left).next_multiple_of(16).min(0xFFFF_FFF0) as u32
+}
+
+#[test]
+fn a_root_view_ends_with_its_copy() {
+    for (early, left, end) in [(0, 64, 64), (4, 60, 64), (0, 65, 80), (12, 1, 16), (0, 1 << 32, 0xFFFF_FFF0), (0, 0, 0)] {
+        assert_eq!(end_word(early, left, true), end, "{early} {left}");
+        assert_eq!(end_word(early, left, false), if early == 0 { end } else { 0 }, "{early} {left}");
+    }
+}
+
 /// Brings a root shader resource view at `address` in `shadow` up to date
 /// for a draw: with a `size` from the engine's setter (`crate::rootsize`)
 /// that many bytes, copied whole at submission with nothing asked of the
@@ -4977,7 +5022,7 @@ impl State {
         memory: Option<&crate::memory::Ready>,
     ) -> u32 {
         use larp_shader::emit::{
-            USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
+            USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_VIEW_ADDRESS, USER_VIEW_BIAS, USER_VIEW_END,
         };
         // Set between the parts of a large dispatch (`group_base`).
         if kind == USER_GROUP_BASE {
@@ -4994,6 +5039,9 @@ impl State {
             // ([`view_bias`]; a bind takes it with the list's memo,
             // `State::bind`.)
             return view_bias(self.roots_ref(compute), &self.upload_blocks, slot, |a| crate::shadow::find(a, 1).map(Named::Taken));
+        }
+        if kind == USER_VIEW_END {
+            return view_end(self.roots_ref(compute), &self.upload_blocks, slot, true, |a| crate::shadow::find(a, 1).map(Named::Taken));
         }
         if kind.wrapping_sub(larp_shader::emit::sites::USER_RTAS) < u32::from(larp_shader::emit::sites::RTAS_VIEWS) {
             // The host structure view a ray query traces (`bind` binds it); the shader
@@ -5482,6 +5530,11 @@ impl State {
                             let roots = if compute { &self.compute } else { &self.graphics };
                             values[index as usize] =
                                 view_bias(roots, &self.upload_blocks, slot, |a| self.memo.named(a, 1, Asker::ViewBias));
+                        }
+                        UserWord::End { index, slot, biased } => {
+                            let roots = if compute { &self.compute } else { &self.graphics };
+                            values[index as usize] =
+                                view_end(roots, &self.upload_blocks, slot, biased, |a| self.memo.named(a, 1, Asker::ViewBias));
                         }
                         UserWord::Host { index, kind, slot, dword } => {
                             values[index as usize] = self.host_word(compute, kind, slot, dword, memory.as_ref());

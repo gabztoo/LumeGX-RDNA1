@@ -21,7 +21,7 @@
 //! - Rules by the program's own hash ([`Rule`], [`WHOLE`], [`IDLE_LDS_READS`], and the
 //!   lowering lists [`ALIKE`], [`HALF_WAVE_LDS`], [`BATCHED_LANE_READS`], [`COUNTED_VIEWS`],
 //!   [`CHOSEN_SAMPLERS`], [`OWN_BARRIERS`], [`ORDERED_VIEWS`], [`EXCHANGED_ADDS`],
-//!   [`CUBE_ARRAYS`], [`LEGACY_ZERO`], [`KEPT_LOOPS`], [`STRIPPED_GONE`]): a
+//!   [`CUBE_ARRAYS`], [`LEGACY_ZERO`], [`KEPT_LOOPS`], [`STATED_WAVE64`], [`FIRE_LISTS`], [`STRIPPED_GONE`]): a
 //!   form chosen for the program in `emit`, or a lowering detail ([`rule`], [`idle_lds_reads`],
 //!   [`lowering`], [`stripped_gone`]: the lists' analyses are general, the lists say for which
 //!   programs they are on). The key is the hash a program is known by ([`hash`]): the first 16 hex digits of the BLAKE3 of
@@ -618,7 +618,7 @@ pub fn rules_for_code(container: &[u8], code: Option<(usize, u64)>) -> [u8; 32] 
     if l != Lowering::default() {
         let Lowering {
             alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds, cube_array,
-            legacy_zero, kept_loops, uint_buffer,
+            legacy_zero, kept_loops, stated_wave64, fire_lists, uint_buffer,
         } = l;
         f.u64(4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
@@ -749,6 +749,37 @@ mod cascade_tests {
 
 
 
+}
+
+#[cfg(test)]
+mod stated_wave64_tests {
+    use super::STATED_WAVE64;
+
+    /// Nine programs, each once, and not the meshlet culling that the card's compiler can get wrong with 64 lanes.
+    #[test]
+    fn the_programs_that_ask_for_64_lanes() {
+        assert_eq!(STATED_WAVE64.len(), 9);
+        for (i, h) in STATED_WAVE64.iter().enumerate() {
+            assert!(!STATED_WAVE64[..i].contains(h), "{h:016x} twice");
+        }
+        assert!(!STATED_WAVE64.contains(&0x9f01_7d90_1137_7efa));
+    }
+}
+
+#[cfg(test)]
+mod fire_lists_tests {
+    use super::{FIRE_LISTS, lowering_of};
+
+    /// The map of fires' three programs and the seventeen of burning plants, each once.
+    #[test]
+    fn the_programs_with_lists_of_fires() {
+        assert_eq!(FIRE_LISTS.len(), 20);
+        for (i, h) in FIRE_LISTS.iter().enumerate() {
+            assert!(!FIRE_LISTS[..i].contains(h), "{h:016x} twice");
+            assert!(lowering_of(*h).fire_lists);
+        }
+        assert!(!lowering_of(0x9634_f40f_4b7a_835f).fire_lists); // PS_Cable: a round a value
+    }
 }
 
 #[cfg(test)]
