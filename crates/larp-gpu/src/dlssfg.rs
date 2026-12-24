@@ -93,7 +93,7 @@ use std::time::{Duration, Instant};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_FENCE_FLAG_NONE, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES,
     D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-    D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_NONE,
+    D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_NONE,
     D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
     D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET,
     D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATES, ID3D12CommandAllocator, ID3D12Fence,
@@ -1178,8 +1178,8 @@ struct Pictures {
     generated: Vec<ID3D12Resource>,
     over: Vec<(ID3D12Resource, DXGI_FORMAT)>,
     made_for: (u32, u32, i32),
-    /// Width, height and format of each of the title's planes over it.
-    over_for: Vec<(u64, u32, i32)>,
+    /// Width, height and format of each of the title's planes over it, and the size ours has.
+    over_for: Vec<((u64, u32, i32), [u32; 2])>,
 }
 
 /// What a generator's feature is made for: one is made again when any of
@@ -1694,7 +1694,19 @@ impl Presenting {
     /// enough so, however many frames wait.
     fn pictures_for(&mut self, size: [u32; 2], format: DXGI_FORMAT, count: usize, over: &[Over]) -> Option<Arc<Pictures>> {
         let key = (size[0], size[1], format.0);
-        let (over_descs, over_for): (Vec<_>, Vec<_>) = over.iter().map(|plane| describe(&plane.0.texture)).unzip();
+        // A plane larger than it is shown is kept at that size: scaled once, not at every picture.
+        let shown = crate::picturesize::shown_at(self.window.0);
+        let kept_at = |(w, h, _): (u64, u32, i32)| {
+            let own = [w as u32, h];
+            shown.filter(|s| s[0] < own[0] && s[1] < own[1]).unwrap_or(own)
+        };
+        let (over_descs, over_for): (Vec<_>, Vec<_>) = over
+            .iter()
+            .map(|plane| {
+                let (desc, of) = describe(&plane.0.texture);
+                (desc, (of, kept_at(of)))
+            })
+            .unzip();
         if let Some(own) = presentqueue::own() {
             self.at ^= 1;
             if let Some(set) = &self.sets[self.at]
@@ -1729,12 +1741,28 @@ impl Presenting {
         let over = over_descs
             .into_iter()
             .zip(over)
-            .map(|(mut desc, plane)| {
+            .zip(&over_for)
+            .map(|((mut desc, plane), &(of, size))| {
                 desc.Alignment = 0;
                 desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+                if size != [of.0 as u32, of.1] {
+                    // Drawn into, in the format it is read in.
+                    (desc.Width, desc.Height, desc.Format) = (u64::from(size[0]), size[1], plane.1);
+                    desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+                }
                 Some((texture(&desc, OVER_REST)?, plane.1))
             })
             .collect::<Option<Vec<_>>>()?;
+        let mb = |[w, h]: [u32; 2]| f64::from(w) * f64::from(h) * 4.0 / f64::from(1 << 20);
+        tracing::info!(
+            window = ?self.window.0,
+            picture = ?size,
+            pictures = count + 1,
+            interface = ?over_for.iter().map(|o| o.1).collect::<Vec<_>>(),
+            mb = mb(size) * (count + 1) as f64 + over_for.iter().map(|o| mb(o.1)).sum::<f64>(),
+            sets = if presentqueue::own().is_some() { 2 } else { 1 },
+            "frame generation: pictures made (the MB are one set's)"
+        );
         let made = Arc::new(Pictures { kept, generated, over, made_for: key, over_for });
         // (Each list and each frame that waits holds the ones before for itself.)
         self.sets[self.at] = Some(Set { pictures: made.clone(), free_at: 0 });
@@ -2277,15 +2305,26 @@ pub(crate) fn present(
         // their states of rest, which they are left in.
         unsafe {
             let (mut read, mut unread) = crate::barriers::bracket(shown, crate::barriers::ACCESS_COPY_SOURCE);
-            for plane in over {
-                let (there, from) = crate::barriers::bracket(plane.0, crate::barriers::ACCESS_COPY_SOURCE);
+            let drawn = |i: usize| {
+                let ((w, h, _), size) = pictures.over_for[i];
+                size != [w as u32, h]
+            };
+            for (i, plane) in over.iter().enumerate() {
+                let reads = if drawn(i) { crate::barriers::ACCESS_SHADER_RESOURCE } else { crate::barriers::ACCESS_COPY_SOURCE };
+                let (there, from) = crate::barriers::bracket(plane.0, reads);
                 read.extend(there);
                 unread.extend(from);
             }
             crate::barriers::record_textures(list, &read);
             list.ResourceBarrier(&[transition(&pictures.kept, PICTURE_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
             list.CopyResource(&pictures.kept, &shown.texture);
-            for ((ours, _), plane) in pictures.over.iter().zip(over) {
+            for (i, ((ours, viewed), plane)) in pictures.over.iter().zip(over).enumerate() {
+                if drawn(i) {
+                    list.ResourceBarrier(&[transition(ours, OVER_REST, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
+                    crate::planes::scaled(host, list, ours, pictures.over_for[i].1, &plane.0.texture, *viewed);
+                    list.ResourceBarrier(&[transition(ours, D3D12_RESOURCE_STATE_RENDER_TARGET, OVER_REST)]);
+                    continue;
+                }
                 list.ResourceBarrier(&[transition(ours, OVER_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
                 list.CopyResource(ours, &plane.0.texture);
                 list.ResourceBarrier(&[transition(ours, D3D12_RESOURCE_STATE_COPY_DEST, OVER_REST)]);

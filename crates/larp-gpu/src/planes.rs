@@ -35,6 +35,10 @@ cbuffer Params : register(b0) {
     float exposure_mul;
     float paper_white_nits;
     uint flags;
+    // Texels of the plane for each pixel it is drawn to. (One by one: a float2 here would start
+    // the next register, past the root constants.)
+    float texels_across;
+    float texels_down;
 };
 struct Corner {
     float4 at : SV_Position;
@@ -57,8 +61,31 @@ float3 linear_to_pq(float3 nits) {
     float3 p = pow(y, 0.1593017578125);
     return pow((0.8359375 + 18.8515625 * p) / (1.0 + 18.6875 * p), 78.84375);
 }
+// The plane scaled down: the mean of a box around the pixel's middle, half a texel
+// narrower than the texels the pixel stands for. At 2 to 1 and 1.5 to 1 that is what
+// one bilinear sample gives, as sharp and no sharper; past 2 to 1 a sample would leave
+// texels out (thin strokes break up), and the box leaves none.
+float4 reduced(float2 uv) {
+    uint2 size;
+    plane.GetDimensions(size.x, size.y);
+    float2 at = uv * float2(size);
+    float2 reach = 0.5 * max(float2(texels_across, texels_down) - 0.5, 1.0);
+    float2 from = at - reach, to = at + reach;
+    int2 first = int2(floor(from)), last = int2(ceil(to)) - 1;
+    float4 sum = 0.0;
+    float weight = 0.0;
+    for (int y = first.y; y <= last.y; y++) {
+        for (int x = first.x; x <= last.x; x++) {
+            float2 part = min(to, float2(x, y) + 1.0) - max(from, float2(x, y));
+            float w = max(part.x, 0.0) * max(part.y, 0.0);
+            sum += w * plane.Load(int3(clamp(int2(x, y), 0, int2(size) - 1), 0));
+            weight += w;
+        }
+    }
+    return sum / max(weight, 1e-6);
+}
 float4 texel(Corner c) : SV_Target {
-    float4 col = plane.Sample(stretch, c.uv);
+    float4 col = max(texels_across, texels_down) > 1.001 ? reduced(c.uv) : plane.Sample(stretch, c.uv);
     // flags & 2: SDR UI plane over HDR10 PQ back buffer
     if ((flags & 2u) != 0u) {
         float3 lin709 = pow(saturate(col.rgb), 2.2);
@@ -171,7 +198,7 @@ impl Pass {
                     Constants: D3D12_ROOT_CONSTANTS {
                         ShaderRegister: 0,
                         RegisterSpace: 0,
-                        Num32BitValues: 3,
+                        Num32BitValues: 5,
                     },
                 },
                 ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
@@ -326,9 +353,19 @@ fn aspect_viewport_for(buf: [u32; 2], win: [u32; 2]) -> Option<D3D12_VIEWPORT> {
     })
 }
 
-pub(crate) fn aspect_viewport(buf: [u32; 2]) -> Option<D3D12_VIEWPORT> {
+/// `LARP_STRETCH=1`: the title's picture fills a window of another shape.
+pub(crate) fn stretched() -> bool {
     static STRETCH: OnceLock<bool> = OnceLock::new();
-    if *STRETCH.get_or_init(|| std::env::var("LARP_STRETCH").is_ok_and(|v| v.trim() == "1")) {
+    *STRETCH.get_or_init(|| std::env::var("LARP_STRETCH").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// The part of a picture of `buf` the title's planes fill, if not all of it. A picture of the
+/// window's own size ([`crate::picturesize`]) says so itself.
+pub(crate) fn aspect_viewport(buf: [u32; 2]) -> Option<D3D12_VIEWPORT> {
+    if let Ok(at) = crate::picturesize::viewport(buf) {
+        return at.map(|[x, y, w, h]| D3D12_VIEWPORT { TopLeftX: x, TopLeftY: y, Width: w, Height: h, MinDepth: 0.0, MaxDepth: 1.0 });
+    }
+    if stretched() {
         return None;
     }
     let win = crate::host::shown_client_size()?;
@@ -363,6 +400,55 @@ pub(crate) fn record_to(
     viewed: DXGI_FORMAT,
     blend: bool,
 ) -> bool {
+    let vp = aspect_viewport(size);
+    let hdr = crate::hdr::hdr_active();
+    let exposure_mul = if blend { 1.0f32 } else { exposure_ev().exp2() };
+    let flags: u32 = if hdr && blend {
+        2
+    } else if hdr {
+        1
+    } else {
+        0
+    };
+    draw(host, list, target, size, format, plane, viewed, Way { blend, exposure_mul, flags, vp, clear: !blend && vp.is_some() })
+}
+
+/// Records into `list` the draw of `plane`, readable by pixel shaders and viewed as `viewed`, over
+/// all of `to`, a render target of ours of `size` and of that format: its texels as they are,
+/// scaled ([`crate::dlssfg`]'s copy of the interface). As [`record`] otherwise.
+pub(crate) fn scaled(
+    host: &crate::host::Host,
+    list: &ID3D12GraphicsCommandList,
+    to: &ID3D12Resource,
+    size: [u32; 2],
+    plane: &ID3D12Resource,
+    viewed: DXGI_FORMAT,
+) -> bool {
+    let way = Way { blend: false, exposure_mul: 1.0, flags: 0, vp: None, clear: false };
+    draw(host, list, host.rtv(0, Some(to), None), size, viewed, plane, viewed, way)
+}
+
+/// How a plane is drawn: over what is there or in its place, the shader's exposure and flags, the
+/// part of the target it fills (`None`: all), and whether the rest is made black first.
+struct Way {
+    blend: bool,
+    exposure_mul: f32,
+    flags: u32,
+    vp: Option<D3D12_VIEWPORT>,
+    clear: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw(
+    host: &crate::host::Host,
+    list: &ID3D12GraphicsCommandList,
+    target: D3D12_CPU_DESCRIPTOR_HANDLE,
+    size: [u32; 2],
+    format: DXGI_FORMAT,
+    plane: &ID3D12Resource,
+    viewed: DXGI_FORMAT,
+    Way { blend, exposure_mul, flags, vp, clear }: Way,
+) -> bool {
     let Some(pass) = pass(&host.device) else { return false };
     let Some(pipeline) = pass.pipeline(&host.device, format, blend) else { return false };
     let slot = pass.next.fetch_add(1, Ordering::Relaxed) % VIEWS;
@@ -385,19 +471,8 @@ pub(crate) fn record_to(
         list.SetGraphicsRootSignature(&pass.root);
         list.SetPipelineState(&pipeline);
         list.SetGraphicsRootDescriptorTable(0, gpu);
-        let hdr = crate::hdr::hdr_active();
-        let exposure_mul = if blend { 1.0f32 } else { exposure_ev().exp2() };
         let paper_white = crate::hdr::paper_white();
-        let flags: u32 = if hdr && blend {
-            2
-        } else if hdr {
-            1
-        } else {
-            0
-        };
-        let constants = [exposure_mul.to_bits(), paper_white.to_bits(), flags];
-        list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
-        let vp = aspect_viewport(size).unwrap_or(D3D12_VIEWPORT {
+        let vp = vp.unwrap_or(D3D12_VIEWPORT {
             TopLeftX: 0.0,
             TopLeftY: 0.0,
             Width: size[0] as f32,
@@ -405,7 +480,11 @@ pub(crate) fn record_to(
             MinDepth: 0.0,
             MaxDepth: 1.0,
         });
-        if !blend && aspect_viewport(size).is_some() {
+        let of = plane.GetDesc();
+        let texels = [of.Width as f32 / vp.Width, of.Height as f32 / vp.Height].map(f32::to_bits);
+        let constants = [exposure_mul.to_bits(), paper_white.to_bits(), flags, texels[0], texels[1]];
+        list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
+        if clear {
             list.ClearRenderTargetView(target, &[0.0, 0.0, 0.0, 1.0], None);
         }
         list.OMSetRenderTargets(1, Some(&target), false, None);

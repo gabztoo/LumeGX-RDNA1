@@ -223,6 +223,8 @@
     "look.start.stream_budget.label": "Limite de streaming",
     "look.start.stretch.about": "Preenche toda a janela com a imagem em vez de manter a proporção com barras.",
     "look.start.stretch.label": "Esticar para a janela",
+    "look.start.tearing.about": "Menos atraso, e a taxa variável da tela (G-SYNC, FreeSync) pode acompanhar o jogo. Sem ela, a imagem pode aparecer cortada em movimento. Não vale quando a imagem é maior que a tela, como na geração de quadros XeSS abaixo de 4K.",
+    "look.start.tearing.label": "Permitir tearing (G-SYNC / FreeSync)",
     "look.start.vehicle_auto_center.about": "A câmera volta para trás do veículo depois que o mouse a move.",
     "look.start.vehicle_auto_center.label": "Centralizar a câmera ao dirigir",
     "look.start.wheel_invert.about": "A roda rola no sentido contrário.",

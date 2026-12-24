@@ -223,6 +223,8 @@
     "look.start.stream_budget.label": "Streaming memory",
     "look.start.stretch.about": "Fills the whole window with the picture instead of keeping its shape with bars.",
     "look.start.stretch.label": "Stretch to the window",
+    "look.start.tearing.about": "Less delay, and the screen’s variable refresh (G-SYNC, FreeSync) can follow the game. Without variable refresh, tear lines can show in motion. Not while the picture is larger than the screen, as with XeSS frame generation under 4K.",
+    "look.start.tearing.label": "Allow tearing (G-SYNC / FreeSync)",
     "look.start.vehicle_auto_center.about": "The camera turns back behind the vehicle after the mouse moves it.",
     "look.start.vehicle_auto_center.label": "Auto-center the camera when driving",
     "look.start.wheel_invert.about": "The wheel scrolls the other way.",

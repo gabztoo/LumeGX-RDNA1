@@ -123,6 +123,8 @@
     "look.start.stream_budget.label": "Budżet streamingu",
     "look.start.stretch.about": "Wypełnia całe okno obrazem zamiast zachować proporcje z pasami.",
     "look.start.stretch.label": "Rozciągnij do okna",
+    "look.start.tearing.about": "Mniejsze opóźnienie, a zmienne odświeżanie ekranu (G-SYNC, FreeSync) może nadążać za grą. Bez niego obraz w ruchu może się rozrywać. Nie działa, gdy obraz jest większy niż ekran, np. z generowaniem klatek XeSS poniżej 4K.",
+    "look.start.tearing.label": "Zezwól na tearing (G-SYNC / FreeSync)",
     "look.start.vehicle_auto_center.about": "Kamera wraca za pojazd po poruszeniu myszą.",
     "look.start.vehicle_auto_center.label": "Automatyczne centrowanie kamery w pojeździe",
     "look.start.wheel_invert.about": "Kółko przewija w drugą stronę.",

@@ -139,7 +139,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
     (
         "menu.page.picture",
         &[
-            ("look.section.output", &["*console", "resolution", "borderless", "+stretch"]),
+            ("look.section.output", &["*console", "resolution", "borderless", "+stretch", "+tearing"]),
             ("look.section.upscaler", &["upscaler", "upscaler_mode", "scaling_mode", "upscaler_sharpening", "manual_mip_bias", "taa"]),
             ("look.section.image", &["exposure", "gamma", "lighting"]),
             ("look.section.effects", &["motion_blur", "motion_blur_scale", "motion_blur_limit", "vignette", "film_grain", "lens_flares"]),

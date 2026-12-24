@@ -193,36 +193,29 @@ pub(crate) fn remake(
     graphics: &ID3D12CommandQueue,
     device: &ID3D12Device,
 ) -> Result<IDXGISwapChain3> {
-    let Some(own) = made(device, graphics) else { return Ok(swap_chain) };
-    // (The presents behind the last lists too.)
-    if !own.graphics_drained(std::time::Duration::from_secs(2)) {
-        refused(format_args!("the card is too far behind"));
-        return Ok(swap_chain);
-    }
-    let held_by = references(&swap_chain);
-    if held_by != 1 {
-        refused(format_args!("another program holds the one there is ({} references)", held_by - 1));
-        return Ok(swap_chain);
-    }
-    // SAFETY: plain queries and creations; the queues are ours.
+    let swap_chain = make(&made(device, graphics).expect("a queue of its own").queue)?;
+    is_own();
+    Ok(swap_chain)
+}
+
+/// Whether `queue` has run all sent to it so far within `most`, the presents behind the last lists
+/// too: they name the swap chain's buffers, and no fence of the lists is behind them.
+pub(crate) fn run_out(device: &ID3D12Device, queue: &ID3D12CommandQueue, most: std::time::Duration) -> bool {
+    // SAFETY: a new fence, which the queue holds until it has signalled it.
     unsafe {
-        let (desc, hwnd) = (swap_chain.GetDesc1()?, swap_chain.GetHwnd()?);
-        let factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
-        drop(swap_chain);
-        let make = |queue: &ID3D12CommandQueue| {
-            factory.CreateSwapChainForHwnd(queue, hwnd, &desc, None, None)?.cast::<IDXGISwapChain3>()
-        };
-        match make(&own.queue) {
-            Ok(new) => {
-                is_own();
-                Ok(new)
-            }
-            Err(e) => {
-                refused(format_args!("{e}"));
-                make(graphics)
-            }
-        }
+        let Ok(fence) = device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) else { return false };
+        crate::listguard::signal(queue, &fence, 1).is_ok() && reached(&fence, 1, most)
     }
+}
+
+/// For card tests: the presents so far have run, and a picture they read may end.
+#[cfg(test)]
+pub(crate) fn shown_out(host: &crate::host::Host) {
+    const MOST: std::time::Duration = std::time::Duration::from_secs(5);
+    assert!(crate::dlssfg::before_resize());
+    crate::host::settle_now(0);
+    assert!(run_out(&host.device, host.graphics_queue(), MOST));
+    assert!(own().is_none_or(|own| own.drained(MOST)));
 }
 
 /// Whether `fence` comes to `value` within `most`.
@@ -718,5 +711,6 @@ mod foreign_tests {
         assert_eq!(crate::dlssfg::ask(1), 1);
         presents(&large, true);
         assert!(!REFUSED.load(Relaxed));
+        shown_out(host);
     }
 }

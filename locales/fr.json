@@ -123,6 +123,8 @@
     "look.start.stream_budget.label": "Budget de streaming",
     "look.start.stretch.about": "Remplit toute la fenêtre au lieu de garder les proportions avec des bandes.",
     "look.start.stretch.label": "Étirer à la fenêtre",
+    "look.start.tearing.about": "Moins de latence, et le rafraîchissement variable de l’écran (G-SYNC, FreeSync) peut suivre le jeu. Sans lui, l’image peut se déchirer en mouvement. Sans effet si l’image est plus grande que l’écran, comme avec la génération d’images XeSS sous la 4K.",
+    "look.start.tearing.label": "Autoriser le tearing (G-SYNC / FreeSync)",
     "look.start.vehicle_auto_center.about": "La caméra revient derrière le véhicule après un mouvement de souris.",
     "look.start.vehicle_auto_center.label": "Recentrer la caméra en conduisant",
     "look.start.wheel_invert.about": "La molette défile dans l’autre sens.",

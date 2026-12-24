@@ -16325,12 +16325,12 @@ fn buffers() -> u32 {
 /// The swap chain's flags, at its making and at every resize (which must
 /// name them again).
 fn swap_chain_flags() -> DXGI_SWAP_CHAIN_FLAG {
-    if TEARING.load(Ordering::Relaxed) { DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING } else { DXGI_SWAP_CHAIN_FLAG(0) }
+    if crate::tearing::flag() { DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING } else { DXGI_SWAP_CHAIN_FLAG(0) }
 }
 
-/// The flags of a present at interval 0 ([`TEARING`]).
+/// The flags of a present at interval 0 ([`crate::tearing`]).
 pub(crate) fn present_flags() -> DXGI_PRESENT {
-    if TEARING.load(Ordering::Relaxed) { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) }
+    if crate::tearing::presents() { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) }
 }
 
 struct Presenter {
@@ -16346,6 +16346,40 @@ struct Presenter {
     ahead: Vec<(HostList, u64)>,
     hwnd: HWND,
     meter: Meter,
+    /// What its buffers were last refused.
+    refused: Option<Refused>,
+}
+
+/// The size and format of a swap chain's buffers.
+type Shape = ([u32; 2], DXGI_FORMAT);
+
+/// How long a swap chain goes on with the buffers it has before it is asked again for the size or
+/// format it was refused, the first time (each ask waits for the card); and the longest.
+const RESIZE_AGAIN: std::time::Duration = std::time::Duration::from_secs(5);
+const RESIZE_AGAIN_MOST: std::time::Duration = std::time::Duration::from_secs(80);
+
+/// A shape a swap chain was refused.
+#[derive(Clone, Copy)]
+struct Refused {
+    shape: Shape,
+    at: std::time::Instant,
+    /// It is asked for again after this: twice as long at each refusal.
+    again: std::time::Duration,
+}
+
+impl Refused {
+    fn now(shape: Shape, at: std::time::Instant, before: Option<Refused>) -> Refused {
+        let again = before.filter(|b| b.shape == shape).map_or(RESIZE_AGAIN, |b| (b.again * 2).min(RESIZE_AGAIN_MOST));
+        Refused { shape, at, again }
+    }
+}
+
+/// The shape of the picture at `now` for buffers of `has` where `wants` is meant.
+fn shape_shown(has: Shape, wants: Shape, refused: Option<Refused>, now: std::time::Instant) -> Shape {
+    match refused {
+        Some(r) if r.shape == wants && now.saturating_duration_since(r.at) < r.again => has,
+        _ => wants,
+    }
 }
 
 /// The profiler's plots (`larp_tracy`), at each present: the frame's
@@ -17020,7 +17054,7 @@ impl Host {
     /// Shows `shown`, a title texture's host copy, as frame `frame` (saved
     /// if captures are on), with the planes `over` laid over it in their
     /// order (`crate::planes`); the window's picture has the size of the
-    /// largest of them. The title has handed them to the display, which
+    /// largest of them, or the window's if that is smaller (`crate::picturesize`). The title has handed them to the display, which
     /// on the host is the common layout (`crate::barriers`): the copy and
     /// the draws read them there, bracketed like any of the layer's own at
     /// a submission if they are not. `None` if nothing was shown; else, in
@@ -17035,7 +17069,7 @@ impl Host {
         let texture = &shown.texture;
         // SAFETY: a live resource.
         let desc = unsafe { texture.GetDesc() };
-        let Some(format) = swap_format(desc.Format) else {
+        let Some(pictured) = swap_format(desc.Format) else {
             tracing::warn!(format = desc.Format.0, "present: a picture of this format cannot be presented");
             return None;
         };
@@ -17057,10 +17091,84 @@ impl Host {
             })
             .collect();
         let own = (desc.Width as u32, desc.Height);
-        let (width, height) = over.iter().fold(own, |(w, h), plane| (w.max(plane.2), h.max(plane.3)));
-        // The first plane is copied where it has the picture's size and no
+        let planes = over.iter().fold(own, |(w, h), plane| (w.max(plane.2), h.max(plane.3)));
+        let mut presenter = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
+        if presenter.is_none() && !crate::firstchain::tries().due(std::time::Instant::now()) {
+            // Refused a moment ago.
+            return None;
+        }
+        // The window's own size where that is smaller.
+        let window = presenter.as_ref().map(|p| p.hwnd).or_else(title_window);
+        let wants = crate::picturesize::of([planes.0, planes.1], window);
+        let wants = (wants, pictured);
+        if presenter.is_none() {
+            *presenter = Some(self.presenter(wants.0, planes, pictured)?);
+        }
+        let p = presenter.as_mut()?;
+        crate::firstchain::follow();
+        let has = |p: &Presenter| ([p.width, p.height], p.format);
+        let (mut size, mut format) = shape_shown(has(p), wants, p.refused, std::time::Instant::now());
+        let buffers = buffers();
+        // Frame generation was turned on: a swap chain on the presents' own queue.
+        let to_own = crate::presentqueue::own().is_none() && crate::presentqueue::wanted();
+        if to_own || (p.width, p.height, p.format, p.buffers) != (width, height, format, buffers) {
+            // Presents sent ahead hold back buffers until they have run.
+            settle_now(WHY_SYNC);
+            if !crate::dlssfg::before_resize() {
+                // A list of ours may still write them: at a later present.
+                return None;
+            }
+            const MOST: std::time::Duration = std::time::Duration::from_secs(2);
+            if !match crate::presentqueue::own() {
+                Some(own) => own.drained(MOST),
+                None => crate::presentqueue::run_out(&self.device, self.graphics_queue(), MOST),
+            } {
+                return None;
+            }
+            // No back buffer is held; every submission was waited for.
+            let _noted = crate::stall::doing(crate::stall::Doing::Present, 1);
+            // (Another format refused: the size alone, in the format it has.)
+            let shapes = [(size, format), (size, p.format)];
+            for &shape in &shapes[..if format == p.format { 1 } else { 2 }] {
+                let ([width, height], format) = shape;
+                if (has(p), p.buffers) == (shape, buffers) {
+                    break;
+                }
+                // SAFETY: as said.
+                let resized = unsafe { p.swap_chain.ResizeBuffers(buffers, width, height, format, swap_chain_flags()) };
+                if let Err(e) = resized {
+                    tracing::warn!(error = %e, width, height, format = format.0, buffers, "swap chain: not resized; it goes on with the buffers it has");
+                    if shape == wants && shape != has(p) {
+                        // Asked for again after a while ([`shape_shown`]).
+                        p.refused = Some(Refused::now(shape, std::time::Instant::now(), p.refused));
+                    }
+                    continue;
+                }
+                if shape == wants {
+                    p.refused = None;
+                }
+                (p.width, p.height, p.format, p.buffers) = (width, height, format, buffers);
+                crate::hdr::apply_swap_chain(&p.swap_chain, format);
+                tracing::info!(
+                    width,
+                    height,
+                    format = format.0,
+                    buffers,
+                    frame,
+                    "swap chain: buffers made again for another size, format or count"
+                );
+                self.log_video_memory("right after the swap chain's buffers were made again");
+                break;
+            }
+            // Another count alone (frame generation on or off) is not asked for again.
+            p.buffers = buffers;
+            (size, format) = has(p);
+        }
+        let [width, height] = size;
+        // The first plane is copied where it has the picture's size and format and no
         // exposure adjustment is active; otherwise it is drawn through `planes`.
         let whole = own == (width, height)
+            && pictured == format
             && !crate::planes::exposure_active()
             && crate::planes::aspect_viewport([width, height]).is_none();
         if !over.is_empty() {
@@ -17075,74 +17183,12 @@ impl Host {
                 );
             }
         }
-        let mut presenter = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
-        if presenter.is_none() {
-            *presenter = match self.presenter(width, height, format) {
-                Ok(p) => Some(p),
-                Err(e) => {
-                    tracing::warn!(error = %e, "swap chain: not made");
-                    return None;
-                }
-            };
-        }
-        let p = presenter.as_mut()?;
-        let buffers = buffers();
-        // Frame generation was turned on: a swap chain on the presents' own queue.
-        let to_own = crate::presentqueue::own().is_none() && crate::presentqueue::wanted();
-        if to_own || (p.width, p.height, p.format, p.buffers) != (width, height, format, buffers) {
-            // Presents sent ahead hold back buffers until they have run.
-            settle_now(WHY_SYNC);
-            if !crate::dlssfg::before_resize() {
-                // A list of ours may still write them: at a later present.
-                return None;
-            }
-            if crate::presentqueue::own().is_some_and(|own| !own.drained(std::time::Duration::from_secs(2))) {
-                return None;
-            }
-            // No back buffer is held; every submission was waited for.
-            let _noted = crate::stall::doing(crate::stall::Doing::Present, 1);
-            // SAFETY: as said.
-            let resized = unsafe { p.swap_chain.ResizeBuffers(buffers, width, height, format, swap_chain_flags()) };
-            match resized {
-                Ok(()) => {
-                    (p.width, p.height, p.format, p.buffers) = (width, height, format, buffers);
-                    crate::hdr::apply_swap_chain(&p.swap_chain, format);
-                    tracing::info!(
-                        width,
-                        height,
-                        format = format.0,
-                        buffers,
-                        frame,
-                        "swap chain: buffers made again for another size, format or count"
-                    );
-                    self.log_video_memory("right after the swap chain's buffers were made again");
-                }
-                Err(e) => {
-                    tracing::warn!(error = %e, width, height, "swap chain: not resized");
-                    return None;
-                }
-            }
-        }
-        if to_own {
-            let was = presenter.take()?;
-            let Presenter { swap_chain, .. } = was;
-            match crate::presentqueue::remake(swap_chain, self.graphics_queue(), &self.device) {
-                Ok(swap_chain) => {
-                    crate::hdr::apply_swap_chain(&swap_chain, format);
-                    no_alt_enter(&swap_chain, was.hwnd);
-                    *presenter = Some(Presenter { swap_chain, ..was });
-                }
-                Err(e) => {
-                    // The next present makes one.
-                    tracing::warn!(error = %e, "swap chain: not made again on another queue");
-                    return None;
-                }
-            }
-        }
-        let p = presenter.as_mut()?;
+        crate::tearing::showing([width, height], p.hwnd);
         // Frame generation shows the frame itself, behind the frames it
         // generates before it, unless the frame is read back at once.
         let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame);
+        // (Nor where the buffers' format is another than the picture's, which was refused.)
+        let aside = read_now || pictured != format;
         let laid: Vec<crate::dlssfg::Over> = over.iter().map(|plane| (plane.0, plane.1)).collect();
         if crate::dlssfg::present(self, &p.swap_chain, shown, &laid, [own.0, own.1], [width, height], format, read_now) {
             p.meter.frame(p.hwnd);
@@ -17299,56 +17345,69 @@ impl Host {
         }
     }
 
-    fn presenter(
-        &self,
-        width: u32,
-        height: u32,
-        format: DXGI_FORMAT,
-    ) -> windows::core::Result<Presenter> {
-        let hwnd = match title_window() {
-            Some(hwnd) => hwnd,
-            None => window(width, height)?,
+    /// For card tests: the window shown in, and its swap chain with the size of its buffers.
+    #[cfg(test)]
+    pub(crate) fn shown_in(&self) -> Option<(HWND, IDXGISwapChain3, [u32; 2])> {
+        let p = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
+        p.as_ref().map(|p| (p.hwnd, p.swap_chain.clone(), [p.width, p.height]))
+    }
+
+    /// The window's swap chain, of `width` x `height`; `planes`: the largest of the title's planes.
+    /// Where Windows refuses it a plainer one, or none for now ([`crate::firstchain`]).
+    fn presenter(&self, [width, height]: [u32; 2], planes: (u32, u32), format: DXGI_FORMAT) -> Option<Presenter> {
+        let mut tries = crate::firstchain::tries();
+        // The window made by us, once, where the title has none.
+        static OURS: Mutex<usize> = Mutex::new(0);
+        let hwnd = title_window().or_else(|| {
+            let mut ours = OURS.lock().unwrap_or_else(|e| e.into_inner());
+            if *ours == 0 {
+                match window(planes.0, planes.1) {
+                    Ok(hwnd) => *ours = hwnd.0 as usize,
+                    Err(e) => tracing::warn!(error = %e, "present: no window for the picture"),
+                }
+            }
+            (*ours != 0).then(|| HWND(*ours as *mut _))
+        })?;
+        // (Before the swap chain: one of Intel's could not be let go for want of it.)
+        let copy = match self.new_list() {
+            Ok(copy) => copy,
+            Err(e) => {
+                tracing::warn!(error = %e, "present: no list for the picture");
+                return None;
+            }
         };
+        copy.close();
         self.log_video_memory("right before the swap chain is made");
+        // Whether presents may reach the screen between its refreshes: `crate::tearing`.
+        let monitor = monitor_pixels(hwnd);
+        crate::tearing::making(self.caps.tearing, [planes.0, planes.1], monitor);
+        let (buffers, tears, first) = (buffers(), crate::tearing::flag(), tries.first());
+        use crate::firstchain::Step;
+        let helps = |step| match step {
+            Step::NoTearing => tears,
+            Step::TwoBuffers => buffers > 2,
+            _ => true,
+        };
+        let facts = || {
+            // SAFETY: plain queries of a window of this process.
+            let [style, ex] = [GWL_STYLE, GWL_EXSTYLE].map(|which| unsafe { GetWindowLongPtrW(hwnd, which) });
+            format!(
+                "asked for {width}x{height}, format {}, {buffers} buffers, tearing {tears}; window {:?}, style {style:#x}, extended \
+                 {ex:#x}, monitor {monitor:?}; modules of others: {}",
+                format.0,
+                window_pixels(hwnd).map(|[client, _]| client),
+                crate::firstchain::others()
+            )
+        };
         // SAFETY: plain object creation for our window.
-        unsafe {
+        let make = |step: Step| unsafe {
             let factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
-            // Presents that the screen's refresh does not hold, where the
-            // system has them ([`TEARING`]).
-            let tearing = self.caps.tearing;
-            let no_tearing = std::env::var("LARP_NO_TEARING")
-                .ok()
-                .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"));
-            // Also disable ALLOW_TEARING automatically if swap chain exceeds monitor resolution
-            // (e.g., 3840x2160 on a 2560x1440@240Hz DSC display) to prevent No Signal on Alt+Enter.
-            let oversized = {
-                use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
-                #[link(name = "user32")]
-                unsafe extern "system" {
-                    fn SetThreadDpiAwarenessContext(context: isize) -> isize;
-                }
-                /// `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2`.
-                const PER_MONITOR: isize = -4;
-                // The monitor in its own pixels, as the swap chain's are, whatever
-                // the process declared of itself (one that declared nothing is told
-                // a monitor scaled by its DPI).
-                let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-                let was = SetThreadDpiAwarenessContext(PER_MONITOR);
-                let known = GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut mi).as_bool();
-                if was != 0 {
-                    SetThreadDpiAwarenessContext(was);
-                }
-                if known {
-                    let mw = (mi.rcMonitor.right - mi.rcMonitor.left).max(0) as u32;
-                    let mh = (mi.rcMonitor.bottom - mi.rcMonitor.top).max(0) as u32;
-                    width > mw || height > mh
-                } else {
-                    false
-                }
-            };
-            OVERSIZED_SWAPCHAIN.store(oversized, Ordering::Relaxed);
-            TEARING.store(!no_tearing && !oversized && tearing, Ordering::Relaxed);
-            let buffers = buffers();
+            if step >= Step::NoTearing {
+                crate::tearing::refused();
+            }
+            let plain = step >= Step::Plain;
+            let hwnd = if step == Step::OwnWindow { crate::firstchain::own_window(hwnd)? } else { hwnd };
+            let format = if plain { DXGI_FORMAT_R8G8B8A8_UNORM } else { format };
             let desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: width,
                 Height: height,
@@ -17358,8 +17417,8 @@ impl Host {
                     Quality: 0,
                 },
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                BufferCount: buffers,
-                SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+                BufferCount: if step >= Step::TwoBuffers { 2 } else { buffers },
+                SwapEffect: if plain { DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL } else { DXGI_SWAP_EFFECT_FLIP_DISCARD },
                 Flags: swap_chain_flags().0 as u32,
                 ..Default::default()
             };
@@ -17367,14 +17426,18 @@ impl Host {
             // made (`crate::xefg`); else ours, and AMD's in its place when asked for
             // (`crate::fsrfg::wrap`): FSR frame generation then shows and paces its
             // frames itself. Where AMD's runtime took ours and failed, ours is made again.
-            let swap_chain = match crate::xefg::swap_chain(&factory, &self.device, &self.queues[crate::queues::GRAPHICS], hwnd, &desc) {
+            // Both are asked once, before any refusal: after one it is ours alone.
+            let intel = (first && step == Step::AsAsked)
+                .then(|| crate::xefg::swap_chain(&factory, &self.device, &self.queues[crate::queues::GRAPHICS], hwnd, &desc))
+                .flatten();
+            let swap_chain = match intel {
                 Some(intel) => intel,
                 None => {
                     let graphics = self.graphics_queue();
                     let make = |queue: &ID3D12CommandQueue| {
                         factory.CreateSwapChainForHwnd(queue, hwnd, &desc, None, None)?.cast::<IDXGISwapChain3>()
                     };
-                    if crate::fsrfg::proxy_asked() {
+                    if first && step == Step::AsAsked && crate::fsrfg::proxy_asked() {
                         match crate::fsrfg::wrap(make(graphics)?, graphics) {
                             Ok(amd) => amd,
                             Err(Some(ours)) => ours,
@@ -17385,6 +17448,15 @@ impl Host {
                     }
                 }
             };
+            Ok((swap_chain, format))
+        };
+        let ((swap_chain, has), _) = tries.round(std::time::Instant::now(), helps, facts, make)?;
+        drop(tries);
+        // (In another format: the one meant is asked for again after a while.)
+        let refused = (has != format).then(|| Refused::now(([width, height], format), std::time::Instant::now(), None));
+        let format = has;
+        // SAFETY: a message to our window.
+        unsafe {
             crate::hdr::apply_swap_chain(&swap_chain, format);
             no_alt_enter(&swap_chain, hwnd);
             SHOWN_IN.store(hwnd.0 as usize, Ordering::Release);
@@ -17416,11 +17488,11 @@ impl Host {
                 height,
                 format = format.0,
                 buffers,
-                tearing = TEARING.load(Ordering::Relaxed),
+                tearing = crate::tearing::presents(),
                 "swap chain: presenting to a window"
             );
             self.log_video_memory("right after the swap chain is made");
-            Ok(Presenter {
+            Some(Presenter {
                 swap_chain,
                 width,
                 height,
@@ -17430,6 +17502,7 @@ impl Host {
                 ahead: Vec::new(),
                 hwnd,
                 meter: Meter::new(),
+                refused,
             })
         }
     }
@@ -17584,6 +17657,56 @@ pub(crate) fn shown_client_size() -> Option<[u32; 2]> {
     let w = (rc.right - rc.left).max(0) as u32;
     let h = (rc.bottom - rc.top).max(0) as u32;
     (w > 0 && h > 0).then_some([w, h])
+}
+
+/// The client area of `hwnd` and its monitor, each in the monitor's own pixels whatever the process
+/// declared of itself. `None`: minimised, or gone.
+pub(crate) fn window_pixels(hwnd: HWND) -> Option<[[u32; 2]; 2]> {
+    let mut client = RECT::default();
+    // SAFETY: plain queries of a window of this process.
+    let shown = in_monitor_pixels(|| unsafe {
+        !windows::Win32::UI::WindowsAndMessaging::IsIconic(hwnd).as_bool() && GetClientRect(hwnd, &mut client).is_ok()
+    });
+    let client = extent(client);
+    if !shown || client.contains(&0) {
+        return None;
+    }
+    Some([client, monitor_pixels(hwnd)?])
+}
+
+/// The monitor `hwnd` is on (the nearest), in its own pixels, as a swap chain's are.
+fn monitor_pixels(hwnd: HWND) -> Option<[u32; 2]> {
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
+    let mut monitor = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+    // SAFETY: plain queries of a window of this process.
+    let known = in_monitor_pixels(|| unsafe {
+        GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut monitor).as_bool()
+    });
+    known.then(|| extent(monitor.rcMonitor))
+}
+
+fn extent(r: RECT) -> [u32; 2] {
+    [(r.right - r.left).max(0) as u32, (r.bottom - r.top).max(0) as u32]
+}
+
+/// `ask` on a thread that says it knows each monitor's DPI (one that says nothing is told
+/// sizes scaled by it).
+fn in_monitor_pixels<T>(ask: impl FnOnce() -> T) -> T {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn SetThreadDpiAwarenessContext(context: isize) -> isize;
+    }
+    /// `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2`.
+    const PER_MONITOR: isize = -4;
+    // SAFETY: of this thread alone, and put back.
+    unsafe {
+        let was = SetThreadDpiAwarenessContext(PER_MONITOR);
+        let told = ask();
+        if was != 0 {
+            SetThreadDpiAwarenessContext(was);
+        }
+        told
+    }
 }
 
 /// The DPI of the monitor the picture's window is on, and the height of the
@@ -18653,7 +18776,7 @@ fn switch_borderless(hwnd: HWND) {
         };
         let exact = env_on("LARP_BORDERLESS_EXACT");
         let avoid_direct_flip =
-            !exact && (OVERSIZED_SWAPCHAIN.load(Ordering::Relaxed) || env_on("LARP_NO_TEARING") || env_on("LARP_BORDERLESS_COMPOSED"));
+            !exact && (crate::tearing::composed() || env_on("LARP_NO_TEARING") || env_on("LARP_BORDERLESS_COMPOSED"));
         // To stay in DWM Composed Flip the window must not match the monitor exactly: it is made
         // 1 px taller than the monitor, not shorter, so that no row of the monitor is left
         // uncovered (1 px shorter showed the taskbar's top row under the picture, on a
@@ -18723,7 +18846,7 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
     }
 }
 
-fn pump() {
+pub(crate) fn pump() {
     let mut message = MSG::default();
     // SAFETY: the standard message loop of this thread's window.
     unsafe {
@@ -18758,6 +18881,33 @@ mod card_fetch_trim_tests {
 
 #[cfg(test)]
 mod swap_buffers_tests {
+    #[test]
+    fn a_refused_size_is_asked_for_again_after_a_while_and_another_at_once() {
+        let (has, wants) = ([1920, 1080], [2560, 1440]);
+        let ago = std::time::Duration::from_millis;
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM as EIGHT, DXGI_FORMAT_R10G10B10A2_UNORM as TEN};
+        use super::{RESIZE_AGAIN, Refused, shape_shown};
+        let start = std::time::Instant::now();
+        // Another size, another format (HDR turned on), and both.
+        for (has, wants) in [((has, EIGHT), (wants, EIGHT)), ((has, EIGHT), (has, TEN)), ((has, EIGHT), (wants, TEN))] {
+            assert_eq!(shape_shown(has, wants, None, start), wants);
+            let refused = Refused::now(wants, start, None);
+            assert_eq!(shape_shown(has, wants, Some(refused), start + ago(16)), has);
+            assert_eq!(shape_shown(has, wants, Some(refused), start + RESIZE_AGAIN), wants);
+            assert_eq!(shape_shown(has, ([1280, 720], EIGHT), Some(refused), start + ago(16)), ([1280, 720], EIGHT));
+            // Refused again and again it is asked for less and less.
+            let mut refused = refused;
+            let waits: Vec<u64> = (0..6)
+                .map(|_| {
+                    refused = Refused::now(wants, start, Some(refused));
+                    refused.again.as_secs()
+                })
+                .collect();
+            assert_eq!(waits, [10, 20, 40, 80, 80, 80]);
+            assert_eq!(Refused::now(([1280, 720], EIGHT), start, Some(refused)).again, RESIZE_AGAIN);
+        }
+    }
+
     use super::buffers_for;
 
     #[test]

@@ -123,6 +123,8 @@
     "look.start.stream_budget.label": "Streaming-Budget",
     "look.start.stretch.about": "Füllt das ganze Fenster mit dem Bild, statt das Seitenverhältnis mit Balken zu halten.",
     "look.start.stretch.label": "An Fenster strecken",
+    "look.start.tearing.about": "Weniger Verzögerung, und die variable Bildrate des Monitors (G-SYNC, FreeSync) kann dem Spiel folgen. Ohne sie können in Bewegung Risse im Bild zu sehen sein. Nicht, wenn das Bild größer als der Bildschirm ist, etwa mit XeSS-Frame-Generierung unter 4K.",
+    "look.start.tearing.label": "Tearing zulassen (G-SYNC / FreeSync)",
     "look.start.vehicle_auto_center.about": "Die Kamera dreht nach Mausbewegung zurück hinter das Fahrzeug.",
     "look.start.vehicle_auto_center.label": "Kamera beim Fahren automatisch zentrieren",
     "look.start.wheel_invert.about": "Das Mausrad scrollt in die andere Richtung.",
