@@ -3,6 +3,13 @@
 Changes of this fork (`iceboerg00/larp-amd`) on top of [gamingwithhomie/larp](https://github.com/gamingwithhomie/larp).
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Launcher
+
+#### Fixed
+- **Home's *Upscaling* list shows both of HelixSR's networks.** With Preset K installed beside Model E the list only said "(HelixSR)", and the choice between them stood on the Quality page alone. Each DLSS mode now has both next to it, and one click picks the mode and the network.
+
 ## [1.0.14] - 2026-12-23
 
 Fixes and options on top of 1.0.13, many of them for faults from players' logs: a full memory, frame generation, light at night, less of the card's memory in use, and options that did not do what they said. "Not seen in the game yet" says that nobody has met the fault with the fix to confirm that it is gone. The game's shaders are translated again once after this update.
