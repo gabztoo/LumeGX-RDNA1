@@ -3093,6 +3093,9 @@ pub(crate) struct HostList {
     /// Depth textures whose twins hold what the textures do at this point
     /// of the list (`LARP_TWIN_KEEP`, [`TwinKept`]); `has_twin_kept`: any.
     twin_kept: Mutex<Vec<TwinKept>>,
+    /// The textures the list's last direct dispatch wrote, by pointer, where that was the first
+    /// redraw of the frame's material depth ([`HostList::first_redraw`], `LARP_FIRST_PLANE`).
+    first_redraw: Mutex<Vec<usize>>,
     has_twin_kept: std::sync::atomic::AtomicBool,
     /// Copies of colour twins back into their depth textures left for
     /// later (`LARP_TWIN_LATE`, [`LateBack`]); `has_late`: any.
@@ -3600,6 +3603,18 @@ fn late_copies_wait_for_their_first_reader() {
     assert_eq!(late_fate(Some(false), 1, 0), LateFate::Make);
 }
 
+/// The formats a plane clear takes are those with a stencil plane, and no other.
+#[cfg(test)]
+#[test]
+fn a_plane_clear_names_the_depth_stencil_format() {
+    for (of, view) in [(44, 45), (45, 45), (19, 20), (20, 20)] {
+        assert_eq!(plane_format(of), Some(DXGI_FORMAT(view)));
+    }
+    for of in [39, 40, 41, 53, 55, 0] {
+        assert_eq!(plane_format(of), None);
+    }
+}
+
 #[cfg(test)]
 #[test]
 fn twin_kept_written() {
@@ -3895,6 +3910,39 @@ impl PlanePass {
             Ok((root, pipeline))
         }
     }
+}
+
+/// Whether [`record_plane_clear`] clears all of `depth`: one mip of one slice, in a format with a
+/// stencil plane.
+fn clears_depth_plane(depth: &ID3D12Resource) -> bool {
+    // SAFETY: a live resource.
+    let of = unsafe { depth.GetDesc() };
+    of.MipLevels == 1 && of.DepthOrArraySize == 1 && of.SampleDesc.Count == 1 && plane_format(of.Format.0).is_some()
+}
+
+/// The depth-stencil format of a format with a stencil plane.
+fn plane_format(of: i32) -> Option<DXGI_FORMAT> {
+    match of {
+        44 | 45 => Some(DXGI_FORMAT(45)),
+        19 | 20 => Some(DXGI_FORMAT(20)),
+        _ => None,
+    }
+}
+
+/// Records a clear of the depth plane of `depth` to 0, its
+/// stencil plane left as it is. The texture is in DEPTH_STENCIL_WRITE.
+fn record_plane_clear(list: &ID3D12GraphicsCommandList, depth: &ID3D12Resource) {
+    // SAFETY: a live resource.
+    let of = unsafe { depth.GetDesc() };
+    let (Some(host), Some(format)) = (host(), plane_format(of.Format.0)) else { return };
+    let view = D3D12_DEPTH_STENCIL_VIEW_DESC {
+        Format: format,
+        ViewDimension: D3D12_DSV_DIMENSION_TEXTURE2D,
+        ..Default::default()
+    };
+    let target = host.dsv(depth, Some(&view));
+    // SAFETY: an open direct list, a live resource and its view.
+    unsafe { list.ClearDepthStencilView(target, D3D12_CLEAR_FLAG_DEPTH, 0.0, 0, None) };
 }
 
 /// Records into `list` the pass that draws `plane`, the twin of the depth
@@ -8264,6 +8312,7 @@ impl Host {
                 dirty: std::sync::atomic::AtomicBool::new(false),
                 twins: Mutex::default(),
                 twin_kept: Mutex::default(),
+                first_redraw: Mutex::default(),
                 has_twin_kept: std::sync::atomic::AtomicBool::new(false),
                 late: Mutex::default(),
                 has_late: std::sync::atomic::AtomicBool::new(false),
@@ -13038,6 +13087,9 @@ impl HostList {
         self.dirty.store(false, Ordering::Relaxed);
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.twin_forget(None);
+        if crate::spared::first_plane() {
+            self.first_redraw(None);
+        }
         self.late.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.has_late.store(false, Ordering::Relaxed);
         self.pass_state.store(false, Ordering::Relaxed);
@@ -13830,6 +13882,9 @@ impl HostList {
         if plane_kept {
             return;
         }
+        if self.first_plane_cleared(depth) {
+            return;
+        }
         crate::query::outside(self, || {
             let [write, back] = crate::barriers::depth_written(depth);
             crate::barriers::record_textures(&self.list(), &[write]);
@@ -13839,6 +13894,42 @@ impl HostList {
             crate::barriers::record_textures(&self.list(), &[back]);
         });
         self.pass_state.store(true, Ordering::Relaxed);
+    }
+
+    /// `LARP_FIRST_PLANE=clear`: a direct dispatch was recorded, with the textures it wrote where
+    /// it is the first redraw of the frame's material depth (`crate::spared::redraw`).
+    pub(crate) fn first_redraw(&self, wrote: Option<Vec<usize>>) {
+        *self.first_redraw.lock().unwrap_or_else(|e| e.into_inner()) = wrote.unwrap_or_default();
+    }
+
+    /// `LARP_FIRST_PLANE=clear`, where the depth plane of `depth` is due from its twin
+    /// ([`HostList::twin_out`]): behind the first redraw of the frame's material depth, whose plane
+    /// nothing reads before the second redraw writes it again, the plane is cleared instead of
+    /// drawn. The clear writes every texel, so the plane never keeps what the shared memory held
+    /// before. True when the plane is done with.
+    fn first_plane_cleared(&self, depth: &std::sync::Arc<crate::resource::HostTexture>) -> bool {
+        if !crate::spared::first_plane() {
+            return false;
+        }
+        let key = std::sync::Arc::as_ptr(depth) as usize;
+        if !std::mem::take(&mut *self.first_redraw.lock().unwrap_or_else(|e| e.into_inner())).contains(&key) {
+            return false;
+        }
+        if !crate::spared::redrawn_later() || !clears_depth_plane(&depth.texture) {
+            return false;
+        }
+        // The plane is not what its twin holds: the next barrier out draws it, written since or not.
+        if let Some(k) = self.twin_kept.lock().unwrap_or_else(|e| e.into_inner()).iter_mut().find(|k| k.depth == key) {
+            k.held &= !TWIN_PLANE;
+        }
+        crate::query::outside(self, || {
+            let [write, back] = crate::barriers::depth_written(depth);
+            crate::barriers::record_textures(&self.list(), &[write]);
+            record_plane_clear(&self.list(), &depth.texture);
+            crate::barriers::record_textures(&self.list(), &[back]);
+        });
+        crate::spared::cleared();
+        true
     }
 
     /// Before a draw or dispatch sets anything on the list: whether the
@@ -16864,6 +16955,7 @@ impl Meter {
             crate::recordshortcuts::window();
             crate::storageworkers::window();
             crate::scenepass::window(window_frames);
+            crate::spared::window(window_frames);
             crate::timeline::window();
             let callbacks = ON_EVERY_REPORT.lock().unwrap_or_else(|e| e.into_inner()).clone();
             for report in callbacks {

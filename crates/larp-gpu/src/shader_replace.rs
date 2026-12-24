@@ -219,6 +219,40 @@ fn folder() -> Result<PathBuf, String> {
     })
 }
 
+/// The fog laid over the picture (`shaders/replace/577248728544d74b.compute.hlsl`).
+const FOG_APPLY: &str = "577248728544d74b";
+
+/// Replacements that LumeGX had once and ships no more: a newer version unpacked over an old one
+/// leaves their files in the folder. The tiled sun shadows' (1.0.0) is slower than the
+/// translation that took its place.
+const GONE: [&str; 1] = ["191ecaed66eea3b1"];
+
+/// Whether the file at `path` is of a replacement in [`GONE`].
+fn gone(path: &Path) -> bool {
+    path.file_name().and_then(|n| n.to_str()).is_some_and(|n| GONE.iter().any(|g| n.starts_with(g)))
+}
+
+/// Whether the replacement at `path` is left where it is for the title's own program: the fog's
+/// with `fog` false (`LARP_FOG_APPLY=0`).
+fn left_out(path: &Path, fog: bool) -> bool {
+    !fog && path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(FOG_APPLY))
+}
+
+/// A digest of all that the usable files put in place of a translation.
+pub(crate) fn digest() -> [u8; 32] {
+    let mut files: Vec<_> = FOLDER.get().and_then(|f| f.as_ref().ok()).into_iter().flatten().collect();
+    files.sort_by_key(|(key, _)| *key);
+    let mut hash = blake3::Hasher::new();
+    for ((program, stage), file) in files {
+        let views = format!("{program} {stage} {} {} {:?}", views_text(&file.views), file.heap, file.interface);
+        for part in [views.as_bytes(), &file.bytes] {
+            hash.update(&(part.len() as u64).to_le_bytes());
+            hash.update(part);
+        }
+    }
+    *hash.finalize().as_bytes()
+}
+
 fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
     let mut files = HashMap::new();
     let mut refused = 0u64;
@@ -226,6 +260,17 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
         .map_err(|e| format!("the replacement shaders' folder {} cannot be read: {e}", dir.display()))?;
     let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).filter(|p| p.is_file()).collect();
     paths.sort();
+    paths.retain(|p| {
+        let gone = gone(p);
+        if gone {
+            tracing::info!(file = %p.display(), "shader replacements: a file of an older version is not used; it can be deleted");
+        }
+        !gone
+    });
+    if !crate::perf_flags::speed_on("LARP_FOG_APPLY") {
+        tracing::info!("shader replacements: the fog is laid over the picture by the title's own program (LARP_FOG_APPLY=0)");
+        paths.retain(|p| !left_out(p, false));
+    }
     let (declarations, paths): (Vec<PathBuf>, Vec<PathBuf>) =
         paths.into_iter().partition(|p| p.extension().is_some_and(|e| e == "views"));
     let (interfaces, paths): (Vec<PathBuf>, Vec<PathBuf>) =
@@ -960,8 +1005,28 @@ mod tests {
         out
     }
 
+    #[test]
+    fn what_an_older_version_left_is_not_used_and_nothing_shipped_is_refused() {
+        let old = ["compute.dxil", "compute.views", "compute.interface"].map(|e| format!("x/191ecaed66eea3b1.{e}"));
+        assert!(old.iter().all(|p| super::gone(std::path::Path::new(p))));
+        let shipped = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
+        let mut seen = 0;
+        for file in std::fs::read_dir(shipped).unwrap().flatten() {
+            assert!(!super::gone(&file.path()), "{} ships and is refused", file.path().display());
+            seen += 1;
+        }
+        assert!(seen > 0);
+    }
+
     /// NVIDIA's waves have 32 lanes: a pipeline that asks for 64 is refused,
     /// and its dispatches did nothing.
+    #[test]
+    fn the_fogs_program_alone_is_left_out() {
+        let fog = std::path::Path::new("x/577248728544d74b.compute.dxil");
+        let other = std::path::Path::new("x/002e93a6cc2aa355.compute.dxil");
+        assert!(super::left_out(fog, false) && !super::left_out(fog, true) && !super::left_out(other, false));
+    }
+
     #[test]
     fn a_replacement_for_waves_of_64_is_told() {
         assert_eq!(super::wave_lanes(&asks_for(64)), 64);

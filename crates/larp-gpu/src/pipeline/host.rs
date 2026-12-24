@@ -1493,27 +1493,48 @@ impl HostPipeline {
                 BytecodeLength: code.len(),
             })
         };
-        if compute.is_some() {
-            let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
-                // SAFETY: a borrowed pointer the description never releases.
-                pRootSignature: unsafe { std::mem::transmute_copy(&root) },
-                CS: code(0),
-                ..Default::default()
+        if let Some(cs) = compute {
+            let of = if records_cs { super::live::Of::Records } else { super::live::Of::Compute };
+            let make = |code: D3D12_SHADER_BYTECODE| {
+                let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    // SAFETY: a borrowed pointer the description never releases.
+                    pRootSignature: unsafe { std::mem::transmute_copy(&root) },
+                    CS: code,
+                    ..Default::default()
+                };
+                let name = super::blobs::name("compute", &root_blob, &[&code_bytes(&code)], "");
+                super::live::pipeline(&name, of, &root, || {
+                    super::blobs::pipeline(
+                        &name,
+                        "compute",
+                        // SAFETY: the description points at live data; the cached
+                        // blob outlives the call.
+                        |cached| unsafe {
+                            host.device.CreateComputePipelineState(&*with_cached(&desc, cached, |d, c| d.CachedPSO = c))
+                        },
+                    )
+                })
+            };
+            // Ours for the title's texture packing, where the host refuses the title's (`crate::packbc`).
+            let own = |refused: bool| {
+                let code = crate::packbc::own(&cs.hash, &translation(cs, false)?.host, refused)?;
+                Some(D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() })
             };
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
-            let made = super::blobs::pipeline(
-                &name,
-                "compute",
-                // SAFETY: the description points at live data; the cached
-                // blob outlives the call.
-                |cached| unsafe {
-                    host.device.CreateComputePipelineState(&*with_cached(&desc, cached, |d, c| d.CachedPSO = c))
-                },
-            );
-            let pso = match made {
-                Ok(pso) => pso,
+            let mut made = make(own(false).unwrap_or_else(|| code(0)));
+            if let Err(e) = &made
+                && let Some(ours) = own(true)
+            {
+                tracing::warn!(error = %e, ?shaders, "host pipeline: refused, made with our own program for packing textures (LARP_PACK_OWN=0: not)");
+                made = make(ours);
+            }
+            let held = match made {
+                Ok(held) => held,
+                // Its blob is on disk: not made now (`super::blobs::unless_on_disk`). By its code:
+                // the draw's half may have been passed over before this one was refused.
+                Err(e) if e.code() == windows::Win32::Foundation::E_ABORT && super::blobs::passed_over() => return None,
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "host pipeline: refused");
                     host.log_messages();

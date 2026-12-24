@@ -44,6 +44,7 @@ fn main() {
         return;
     }
     passes();
+    packing();
     let mut d3d12ma = cc::Build::new();
     d3d12ma
         .cpp(true)
@@ -68,6 +69,28 @@ fn main() {
         thrown.flag("/EHs");
     }
     thrown.compile("larp_thrown");
+}
+
+/// Our own texture packing programs (`src/packbc.rs`), into `OUT_DIR`: empty without a dxc.
+fn packing() {
+    println!("cargo:rerun-if-changed=src/packbc.hlsl");
+    println!("cargo:rerun-if-changed=../../shaders/replace/view_heap_layout.hlsli");
+    println!("cargo:rerun-if-env-changed=DXC");
+    let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR"));
+    for (bc3, name) in [(0, "packbc1.dxil"), (1, "packbc3.dxil")] {
+        let run = Command::new(dxc())
+            .args(["-nologo", "-T", "cs_6_6", "-E", "main", "-HV", "2021", "-O3", "-Qstrip_reflect"])
+            .args([&format!("-DBC3={bc3}"), "-I", "../../shaders/replace", "src/packbc.hlsl", "-Fo"])
+            .arg(out.join(name))
+            .output();
+        match run {
+            Ok(run) => assert!(run.status.success(), "src/packbc.hlsl:\n{}", String::from_utf8_lossy(&run.stderr)),
+            Err(e) => {
+                write(&out.join(name), &[]);
+                println!("cargo:warning=dxc did not start ({e}): the texture packing programs for GTX 10 cards are left out");
+            }
+        }
+    }
 }
 
 /// The same search as `apps/larp/build.rs`.

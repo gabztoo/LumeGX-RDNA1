@@ -335,7 +335,7 @@ void comp_main()
             // site 1 (console E 0x3f8, X 0xfc0): structure view 0, flags RAY_FLAG_CULL_NON_OPAQUE, mask 0xd5,
             // t min v26 (the record's +104 low half), t max v25 (_638); origin v24, v23, v22; direction v37, v36, v35.
             float2 _686 = spvUnpackHalf2x16(_325 & 65535u);
-            float _687 = _686.x;
+            float _687 = (_686.x < 0.0f) ? 0.0f : _686.x;  // never below 0: not allowed in a ray
             float3 site1_origin = float3(asfloat(_292), asfloat(_616), asfloat(_615));
             float3 site1_direction = float3(asfloat(_607), asfloat(_614), asfloat(_581));
             float site1_tmax = asfloat(_638);
