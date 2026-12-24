@@ -192,6 +192,7 @@ fn individual_and_grouped_draws_write_identical_pixels() {
             items.push(DeferredMesh {
                 cs: (pso.clone(), root.clone()),
                 draw: Some((pso.clone(), root.clone())),
+                first: Default::default(),
                 compute_args: vec![],
                 graphics_args: vec![],
                 records_cs: 0,

@@ -207,6 +207,11 @@ pub(super) fn begin() {
     *WATCH.lock().unwrap_or_else(|e| e.into_inner()) = Some(watch);
 }
 
+/// The graphics card and its driver, once the start has begun.
+pub(super) fn driver() -> Option<String> {
+    with(|watch| watch.kept.driver.clone())
+}
+
 /// Whether a pipeline made only for its blob is passed over if it has one.
 pub(super) fn passes_over() -> bool {
     !MAKE_ALL.load(Relaxed)
@@ -306,12 +311,21 @@ pub(super) enum How {
 thread_local! {
     /// How the host made the pipelines of this thread since [`here`] was last asked.
     static HERE: std::cell::Cell<Option<How>> = const { std::cell::Cell::new(None) };
+    /// Whether one of them was there already ([`shared`]).
+    static SHARED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// This thread was given a pipeline that was alive already (`super::live`).
+pub(super) fn shared() {
+    SHARED.set(true);
 }
 
 /// How the host made this thread's pipelines since this was last asked: without a blob if one
-/// of them was.
+/// of them was. None too where some came from their blobs and others were there: the time of the
+/// part says nothing of what the driver kept.
 pub(super) fn here() -> Option<How> {
-    HERE.take()
+    let shared = SHARED.take();
+    HERE.take().filter(|&how| !shared || how != How::Blob)
 }
 
 /// [`here`], left as it is.

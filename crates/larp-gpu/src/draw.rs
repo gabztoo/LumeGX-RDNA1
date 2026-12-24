@@ -23,6 +23,7 @@ use windows::core::Interface;
 
 use crate::host::HostList;
 use crate::object::This;
+use crate::pipeline::dynbias::{Bound, DepthBias};
 use crate::pipeline::host::{HostPipeline, MeshRecords};
 use crate::tablefill::Described;
 
@@ -291,7 +292,7 @@ impl ViewKey {
 /// and the barrier calls of any kind before its last bind by a command
 /// that may store, if one did (`crate::barriers::epochs`).
 #[cfg(feature = "diagnostics")]
-struct Bound {
+struct BoundView {
     key: ViewKey,
     ordering: u64,
     stored: Option<u64>,
@@ -304,7 +305,7 @@ struct Bound {
 #[derive(Default)]
 struct Views {
     list: u64,
-    bound: Vec<Bound>,
+    bound: Vec<BoundView>,
     indirect: bool,
     keys: Vec<ViewKey>,
 }
@@ -407,6 +408,10 @@ struct DeferredMesh {
     cs: (ID3D12PipelineState, ID3D12RootSignature),
     /// None where the records are not drawn (`MeshRecords::draw`).
     draw: Option<(ID3D12PipelineState, ID3D12RootSignature)>,
+    /// The depth bias the draw's pipeline is to have (`crate::pipeline::depth_bias`).
+    bias: Option<DepthBias>,
+    /// The turns of the first binds of the two.
+    first: [crate::pipeline::live::FirstBind; 2],
     compute_args: Vec<Had>,
     graphics_args: Vec<Had>,
     /// The records' root parameter of the compute pass and of the draw.
@@ -886,8 +891,8 @@ pub(crate) struct State {
     /// ([`State::note_views`]).
     #[cfg(feature = "diagnostics")]
     views: Views,
-    /// What the host list has: pipeline, root signature, heaps.
-    host_pipeline: usize,
+    /// What the host list has: pipeline with its depth bias, root signature, heaps.
+    host_pipeline: Bound,
     /// Graphics, compute.
     host_roots: [usize; 2],
     /// The root arguments the host list has under those root signatures.
@@ -907,6 +912,8 @@ pub(crate) struct State {
     /// and whether that batch waited (then the next one can skip its wait, and writes from where
     /// that one ended).
     records_halves: (u64, u8, bool),
+    /// The pair the last batch was of.
+    records_pair: crate::indirect::Pair,
     /// The dynamic slots the list holds: title heap, first, count; given
     /// back when the list has run, is reset or released.
     dynamic: Vec<(usize, u32, u32)>,
@@ -993,7 +1000,7 @@ type InputKey = ((u64, u64), u64, u64, u32);
 
 /// The host resource of a view made at a single slot of a list's own
 /// ([`State::held`]).
-struct HeldResource(#[allow(dead_code)] ID3D12Resource);
+struct HeldResource(#[allow(dead_code)] crate::descriptor::host::Shown);
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for HeldResource {}
 
@@ -3921,6 +3928,11 @@ fn root_view(list: &HostList, memo: &mut Memo, address: u64, size: u64) -> Optio
         return crate::shadow::zeros();
     }
     let shadow = memo.named(address, 1, Asker::RootCbv)?;
+    if shadow.is_part() {
+        // (Such a view has no end on the host: a computed offset could reach a neighbour's bytes. No
+        // program of the title's reads one: counted, to see that it stays so.)
+        crate::uppack::root_constants();
+    }
     let len = shadow.left(address).min(1 << 16);
     let gpu = shadow.gpu(address);
     // Who asks: with the engine's size, it is what the reader may read.
@@ -4302,6 +4314,7 @@ impl State {
             heap_tables,
             records_ring,
             records_halves,
+            records_pair,
             dynamic,
             held,
             live,
@@ -4363,12 +4376,13 @@ impl State {
         }
         #[cfg(feature = "diagnostics")]
         views.reuse();
-        *host_pipeline = 0;
+        *host_pipeline = Bound::default();
         *host_roots = [0; 2];
         *host_heaps = [0; 2];
         *heap_tables = [(0, [0; 2], 0); 2];
         *records_ring = (0, 0);
         *records_halves = (0, 0, false);
+        *records_pair = Default::default();
         // (a list cleared with executions still gathered drops them: its recording ended)
         deferred.clear();
         *deferred_heaps = [0; 2];
@@ -4766,6 +4780,9 @@ impl State {
             let texture = crate::resource::host_resource(record.resource)?;
             self.depth = record.resource as usize;
             self.depth_state = depth_state(texture, record.depth_desc().as_ref());
+            if self.depth_state != DEPTH_READ {
+                crate::keptatlas::written(record.resource);
+            }
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(record.resource);
             Some(host.dsv(texture, record.depth_desc().as_ref()))
@@ -4908,7 +4925,7 @@ impl State {
     /// Work of the layer's recorded on the host list set its own compute root signature and
     /// pipeline (`crate::rt`): the next dispatch sets the title's again.
     pub(crate) fn host_compute_lost(&mut self) {
-        self.host_pipeline = 0;
+        self.host_pipeline = Bound::default();
         self.host_roots[1] = 0;
     }
 
@@ -4939,7 +4956,7 @@ impl State {
     }
 
     fn set_again(&mut self, list: &HostList) {
-        self.host_pipeline = 0;
+        self.host_pipeline = Bound::default();
         self.host_roots = [0; 2];
         self.host_heaps = [0; 2];
         self.input_vertex = None;
@@ -5409,17 +5426,25 @@ impl State {
         if GATHERING.get() {
             // Its batch's replay sets it; none stands as set meanwhile.
             head_same = false;
-            self.host_pipeline = 0;
+            self.host_pipeline = Bound::default();
             list.used_pipeline_by(p.pso.as_raw() as usize, &p.name);
             list.keep_pair(&p.pso, &p.root);
-        } else if self.host_pipeline != p.pso.as_raw() as usize {
-            // SAFETY: an open list and a live pipeline.
-            unsafe { crate::drawcalls::timed(crate::drawcalls::Call::SetPipeline, || l.SetPipelineState(&p.pso)) };
-            head_same = false;
-            self.host_pipeline = p.pso.as_raw() as usize;
-            list.used_pipeline_by(p.pso.as_raw() as usize, &p.name);
-            // The title may release the pipeline before it submits the list.
-            list.keep_pair(&p.pso, &p.root);
+        } else {
+            // (Two of the title's may be one host object with another depth bias each.)
+            let next = if compute { Bound::new(p.pso.as_raw() as usize, None) } else { self.with_bias(p) };
+            let (pipeline, bias) = self.host_pipeline.turn(next);
+            if pipeline {
+                // SAFETY: an open list and a live pipeline.
+                unsafe { crate::drawcalls::timed(crate::drawcalls::Call::SetPipeline, || p.first_bind().run(|| l.SetPipelineState(&p.pso))) };
+                head_same = false;
+                list.used_pipeline_by(p.pso.as_raw() as usize, &p.name);
+                // The title may release the pipeline before it submits the list.
+                list.keep_pair(&p.pso, &p.root);
+            }
+            if let Some(bias) = bias {
+                bias.set(list.list9());
+                head_same = false;
+            }
         }
         took(crate::list::SITE_BIND_HEAD, head_at);
         crate::drawcalls::piece(crate::drawcalls::Piece::Head, head_same, head_timer);
@@ -6202,6 +6227,7 @@ impl State {
         HEAP_PASS_VIEWS[1].fetch_add(spans as u64, Ordering::Relaxed);
         HEAP_BUFFER_PASSES.fetch_add(1, Ordering::Relaxed);
         HEAP_BUFFER_MICROS.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+        crate::firsttargets::took(crate::firsttargets::Part::HeapPass, started.elapsed());
         say_slow_pass(started.elapsed(), slots.len(), why, all);
         took_at(crate::list::SITE_HEAP_PASS, pass_at);
         static LOGGED: AtomicU64 = AtomicU64::new(0);
@@ -6311,7 +6337,7 @@ impl State {
                         b.stored = Some(calls);
                     }
                 }
-                None => bound.push(Bound { key: *k, ordering, stored: stores.then_some(calls) }),
+                None => bound.push(BoundView { key: *k, ordering, stored: stores.then_some(calls) }),
             }
         }
         self.views = views;
@@ -6411,13 +6437,6 @@ impl State {
             list.counts.dropped();
             return;
         }
-        // Replaced by our own clears (`crate::ambient::replaced`).
-        if let Some(stage) = p.stages.first()
-            && crate::ambient::replaced(&stage.shader.hash)
-        {
-            crate::ambient::dispatched(list, self, &stage.shader.hash);
-            return;
-        }
         self.note_hair(p);
         // What our pass takes from the probes' activation (`crate::screenprobes`).
         if let Some(stage) = p.stages.first()
@@ -6443,6 +6462,13 @@ impl State {
         }
         let asked = [x, y, z];
         let [x, y, z] = if threads { groups_of(p, asked) } else { asked };
+        // The tone curve's table, already baked from these inputs (`crate::spared`, `LARP_CURVE_ONCE`).
+        if let Some(stage) = p.stages.first()
+            && crate::spared::bakes(&stage.shader.hash)
+            && crate::spared::baked(&self.table_views(p, true), [x, y, z])
+        {
+            return;
+        }
         #[cfg(feature = "diagnostics")]
         if threads {
             let all = |n: [u32; 3]| n.iter().map(|n| u64::from(*n)).product();
@@ -7524,7 +7550,7 @@ impl State {
                 self.records_at(list, p, r, buffer.gpu + at);
                 // (with the card's time summed: the records' compute pass apart from their draw)
                 crate::cardzones::mark(list, r.cs.pso.as_raw() as u64, || crate::cardzones::pipeline(&r.cs));
-                crate::drawcalls::timed(crate::drawcalls::Call::SetPipeline, || l.SetPipelineState(&r.cs.pso));
+                crate::drawcalls::timed(crate::drawcalls::Call::SetPipeline, || r.cs.first_bind().run(|| l.SetPipelineState(&r.cs.pso)));
                 if let Some((param, dword)) = base {
                     crate::drawcalls::timed(crate::drawcalls::Call::RootConstants, || l.SetComputeRoot32BitConstant(param, first, dword));
                 }
@@ -7536,7 +7562,8 @@ impl State {
                 });
                 crate::meshrecords::after_compute(list, buffer, to_read);
                 crate::cardzones::mark(list, p.pso.as_raw() as u64, || crate::cardzones::pipeline(p));
-                crate::drawcalls::timed(crate::drawcalls::Call::SetPipeline, || l.SetPipelineState(&p.pso));
+                crate::drawcalls::timed(crate::drawcalls::Call::SetPipeline, || p.first_bind().run(|| l.SetPipelineState(&p.pso)));
+                self.bias_after(list, p);
                 if r.draw {
                     match ix.filter(|_| indexed) {
                         Some(ix) => {
@@ -7599,6 +7626,20 @@ impl State {
         true
     }
 
+    /// `p`, a host pipeline of the title's pipeline, as the list is to have it.
+    #[inline]
+    fn with_bias(&self, p: &HostPipeline) -> Bound {
+        Bound::new(p.pso.as_raw() as usize, crate::pipeline::depth_bias(self.pipeline as This, p))
+    }
+
+    /// Sets the depth bias `p` is to have, after it was set.
+    #[inline]
+    fn bias_after(&self, list: &HostList, p: &HostPipeline) {
+        if let Some(bias) = crate::pipeline::depth_bias(self.pipeline as This, p) {
+            bias.set(list.list9());
+        }
+    }
+
     /// After the passes of a mesh pipeline run as records: what the host list has noted again
     /// (the compute group base's dword, the draw's pipeline, the title's topology).
     fn mesh_records_done(&mut self, list: &HostList, p: &HostPipeline, r: &MeshRecords, base: Option<(u32, u32)>) {
@@ -7607,7 +7648,7 @@ impl State {
         }
         list.keep(&r.cs.pso);
         list.keep(&r.cs.root);
-        self.host_pipeline = p.pso.as_raw() as usize;
+        self.host_pipeline = self.with_bias(p);
         self.title_topology_again(list);
         #[cfg(feature = "diagnostics")]
         self.note_views(list, false, None);
@@ -7712,7 +7753,7 @@ impl State {
         }
         crate::meshsteps::lap(crate::meshsteps::Step::D_CHECKS);
         // (an earlier pass of the layer's may have bound its own compute pipeline and root)
-        self.host_pipeline = 0;
+        self.host_pipeline = Bound::default();
         self.host_roots[1] = 0;
         let mut laps = crate::census::Laps::start();
         GATHERING.set(defer_pipeline());
@@ -7735,6 +7776,8 @@ impl State {
         let item = DeferredMesh {
             cs: (r.cs.pso.clone(), r.cs.root.clone()),
             draw: r.draw.then(|| (p.pso.clone(), p.root.clone())),
+            bias: crate::pipeline::depth_bias(self.pipeline as This, p),
+            first: [r.cs.first_bind().clone(), p.first_bind().clone()],
             compute_args,
             graphics_args,
             records_cs,
@@ -7849,16 +7892,13 @@ impl State {
         // What finds no room runs after the batch, while that may happen. (One execution alone
         // has the room it asks for.)
         let again = (items.len() > 1 || !wait) && crate::meshrecords::again_now();
-        // Wait for earlier users of the records, then the place back to the buffer's start.
-        crate::meshrecords::before_compute(list, buffer, wait, None);
-        lap(Step::F_BARRIER0);
-        if !crate::indirect::mesh_records_batch_start(list, !wait) {
-            self.records_halves.2 = false;
-            once!("mesh records: a batch could not start (no clamp), its executions dropped");
-            return;
+        if wait {
+            self.records_pair = crate::indirect::Pair::next();
+            // Wait for earlier users of the records.
+            crate::meshrecords::before_batch(list, buffer);
         }
-        lap(Step::F_START);
-        crate::meshrecords::compute_to_compute(list);
+        let mut pair = self.records_pair;
+        pair.second = !wait;
         lap(Step::F_BARRIER0);
         let fold: Vec<crate::indirect::FoldItem<'_>> = items
             .iter()
@@ -7874,7 +7914,7 @@ impl State {
                 }
             })
             .collect();
-        let args = crate::indirect::mesh_batch_clamps(list, &fold, (buffer.gpu, buffer.bytes), again);
+        let args = crate::indirect::mesh_batch_clamps(list, &fold, (buffer.gpu, buffer.bytes), pair, again);
         drop(fold);
         lap(Step::F_A_TAIL);
         crate::barriers::wait(list, crate::barriers::Wait::ClampAfter);
@@ -7913,7 +7953,7 @@ impl State {
                         l.SetComputeRoot32BitConstant(param, 0, dword);
                     }
                     if !prior.is_some_and(|p| p.cs.0.as_raw() == it.cs.0.as_raw()) {
-                        l.SetPipelineState(&it.cs.0);
+                        it.first[0].run(|| l.SetPipelineState(&it.cs.0));
                     }
                     note_batched(list, it, "compute");
                     l.ExecuteIndirect(signature, 1, res, *at + crate::indirect::BATCH_DISPATCH_WORDS_AT, None, 0);
@@ -7945,7 +7985,7 @@ impl State {
                 }
                 lap(Step::C_BASE);
                 if !prior.is_some_and(|p| p.cs.0.as_raw() == it.cs.0.as_raw()) {
-                    l.SetPipelineState(&it.cs.0);
+                    it.first[0].run(|| l.SetPipelineState(&it.cs.0));
                 }
                 lap(Step::C_PSO);
                 note_batched(list, it, "compute");
@@ -7991,9 +8031,8 @@ impl State {
                     replay_args(l, false, &it.graphics_args, Some(param), prior.filter(|_| same_root).map(|p| before(p, false)));
                     l.SetGraphicsRootUnorderedAccessView(param, buffer.gpu);
                     l.SetGraphicsRootUnorderedAccessView(place, gpu);
-                    if !prior.is_some_and(|p| p.draw.as_ref().is_some_and(|(old, _)| old.as_raw() == pso.as_raw())) {
-                        l.SetPipelineState(pso);
-                    }
+                    it.set_draw_pipeline(list, pso, prior);
+                    mesh_zone(list, it, true);
                     note_batched(list, it, "draw");
                     l.ExecuteIndirect(signature, 1, res, *at + crate::indirect::BATCH_DRAW_WORDS_AT, None, 0);
                     prev = Some(it);
@@ -8019,9 +8058,7 @@ impl State {
                 }
                 let prior = prev.filter(|_| skip_binds);
                 replay_args(l, false, &it.graphics_args, Some(param), prior.filter(|_| same_root).map(|p| before(p, false)));
-                if !prior.is_some_and(|p| p.draw.as_ref().is_some_and(|(old, _)| old.as_raw() == pso.as_raw())) {
-                    l.SetPipelineState(pso);
-                }
+                it.set_draw_pipeline(list, pso, prior);
                 lap(Step::G_PSO);
                 note_batched(list, it, "draw");
                 l.ExecuteIndirect(signature, 1, res, *at + crate::indirect::BATCH_DRAW_AT, None, 0);
@@ -8045,7 +8082,7 @@ impl State {
         crate::meshrecords::batched(items.len(), dropped);
         // The host list's pipeline, root signatures and arguments are the batch's now: the
         // next bind sets the title's again.
-        self.host_pipeline = 0;
+        self.host_pipeline = Bound::default();
         self.host_roots = [0, 0];
         self.sent.begin(false);
         self.sent.begin(true);
@@ -8110,7 +8147,7 @@ impl State {
             if let Some((param, dword)) = it.base {
                 l.SetComputeRoot32BitConstant(param, 0, dword);
             }
-            l.SetPipelineState(&it.cs.0);
+            it.first[0].run(|| l.SetPipelineState(&it.cs.0));
             note_batched(list, it, "compute, again");
             l.ExecuteIndirect(&signature, 1, res, words, None, 0);
         }
@@ -8135,7 +8172,7 @@ impl State {
                 l.SetGraphicsRootUnorderedAccessView(records_vs, buffer.gpu);
                 l.SetGraphicsRootUnorderedAccessView(param, gpu);
             }
-            l.SetPipelineState(pso);
+            it.set_draw_pipeline(list, pso, None);
             note_batched(list, it, "draw, again");
             l.ExecuteIndirect(&signature, 1, res, words, None, 0);
         }
@@ -8216,7 +8253,7 @@ impl State {
             return false;
         };
         // (The clamp bound its own compute pipeline and root.)
-        self.host_pipeline = 0;
+        self.host_pipeline = Bound::default();
         self.host_roots[1] = 0;
         if !self.bind_mesh_records(list, p, r, &mut laps) {
             return false;
@@ -8257,7 +8294,7 @@ impl State {
                     crate::meshrecords::part(true);
                     self.records_at(list, p, r, buffer.gpu + place);
                     crate::cardzones::mark(list, r.cs.pso.as_raw() as u64, || crate::cardzones::pipeline(&r.cs));
-                    l.SetPipelineState(&r.cs.pso);
+                    r.cs.first_bind().run(|| l.SetPipelineState(&r.cs.pso));
                     if let Some((param, dword)) = base {
                         l.SetComputeRoot32BitConstant(param, k * per_part, dword);
                     }
@@ -8269,7 +8306,8 @@ impl State {
                     });
                     crate::meshrecords::after_compute(list, buffer, to_read);
                     crate::cardzones::mark(list, p.pso.as_raw() as u64, || crate::cardzones::pipeline(p));
-                    l.SetPipelineState(&p.pso);
+                    p.first_bind().run(|| l.SetPipelineState(&p.pso));
+                    self.bias_after(list, p);
                     if r.draw {
                         l.ExecuteIndirect(&draw, 1, &args, off + 12, None, 0);
                     }
@@ -10324,12 +10362,6 @@ impl State {
             self.before_shown_target(list, vertices == 3 && instances == 1);
         }
         let ready = self.prepare(list, false);
-        if vertices == 3
-            && let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This)
-            && p.room_mark
-        {
-            crate::ambient::room_marked(self.stencil.unwrap_or(0) & 8 != 0);
-        }
         // The room's openings (`crate::portals`, off by default).
         if ready && crate::portals::on() {
             self.portal_drawn(list, vertices, first);
@@ -10468,31 +10500,11 @@ impl State {
                 let _mapped = crate::watch::title_memory_reading(from, n * 3 * stride);
                 // SAFETY: the scratch memory is the list's.
                 let dst = unsafe { std::slice::from_raw_parts_mut(to as *mut u8, n * 6 * stride) };
-                if system_copy {
-                    // A piece's system copy may be gone by now: copied with
-                    // a read that fails instead of faulting. Gone, the
-                    // vertices are zeros: every vertex the same, triangles
-                    // of no area, nothing drawn (but by a vertex shader
-                    // that places vertices by `SV_VertexID`).
-                    let mut src = vec![0u8; n * 3 * stride];
-                    if crate::safecopy::copy_known(from as *const u8, src.as_mut_ptr(), src.len()) {
-                        crate::primitive::expand_rects(&src, dst, stride, &elements);
-                    } else {
-                        dst.fill(0);
-                        crate::pieces::rects_gone();
-                    }
-                    return;
-                }
                 // SAFETY: the vertices lie in a title buffer (checked when
                 // recorded).
                 let src = unsafe { std::slice::from_raw_parts(from as *const u8, n * 3 * stride) };
                 crate::primitive::expand_rects(src, dst, stride, &elements);
             });
-            let view = D3D12_VERTEX_BUFFER_VIEW {
-                BufferLocation: gpu,
-                SizeInBytes: (rects * 6 * stride as u64) as u32,
-                StrideInBytes: v.stride,
-            };
             // SAFETY: an open list; the view names live scratch memory.
             unsafe { list.list().IASetVertexBuffers(slot, Some(&[view])) };
         }
@@ -10724,7 +10736,7 @@ impl State {
             let checked = false;
             // (A clamp or a check bound its own compute pipeline and root.)
             if !unclamped || checked {
-                self.host_pipeline = 0;
+                self.host_pipeline = Bound::default();
                 self.host_roots[1] = 0;
             }
             // Where the record is in what the execution reads: in the
@@ -11386,7 +11398,6 @@ fn readable(
             // the title has it: nothing to find afterwards.
             if STORES.get() {
                 shadow.gpu_writes(list, address, len);
-                crate::ambient::seen_buffer(&shadow, address, len, crate::descriptor::host::buffer_view_format(view));
             } else {
                 #[cfg(feature = "diagnostics")]
                 {
@@ -11438,12 +11449,6 @@ fn readable(
             let _ = aliased;
             if let Some(copy) = &side.copy {
                 crate::ambient::seen(copy, false);
-                // A view of a depth texture's stencil plane: the interior
-                // mask's source (by the view's format).
-                if let Some(desc) = title_view {
-                    crate::ambient::stencil_read(copy, desc[0]);
-                    crate::ambient::depth_read(copy, desc[0]);
-                }
                 // Read through a view in another format by a command that
                 // also writes it (`CS_ScreenProbes_PrefilterRadianceMips`):
                 // the command's use of it is the write, as the console

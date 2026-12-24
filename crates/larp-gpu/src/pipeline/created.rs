@@ -714,11 +714,21 @@ impl Listed {
         Some(graphics)
     }
 
-    /// The key the title pipeline has across runs (`make::key_of`).
+    /// The state of the pipeline that is made for it: the one the sun's shadow cascades share, if
+    /// it is of theirs and this host shares them (`super::dynbias`).
+    pub(crate) fn made_as(&self) -> Option<Box<GraphicsState>> {
+        let mut graphics = self.graphics();
+        super::fold(&mut graphics);
+        graphics
+    }
+
+    /// The key across runs of the pipeline that is made for it (`make::key_of`).
     pub(crate) fn key(&self) -> &str {
-        self.key.get_or_init(|| {
-            super::make::key_of(self.shaders.iter().map(|(stage, hash)| (*stage, hash.as_str())), self.graphics().as_deref())
-        })
+        self.key.get_or_init(|| self.key_with(self.made_as().as_deref()))
+    }
+
+    fn key_with(&self, graphics: Option<&GraphicsState>) -> String {
+        super::make::key_of(self.shaders.iter().map(|(stage, hash)| (*stage, hash.as_str())), graphics)
     }
 }
 
@@ -847,6 +857,17 @@ pub(crate) fn preload(bytes: &[u8]) -> (Vec<Listed>, ListedShaders<'_>, HashSet<
         });
     }
     (list, stored, targets)
+}
+
+/// The creations listed in `dir`, and their shaders by hash.
+#[cfg(test)]
+pub(super) fn listed_from(dir: &Path) -> (Vec<Listed>, HashMap<String, Arc<Shader>>) {
+    let list = parse(&std::fs::read(dir.join(FILE)).unwrap()).0;
+    let bytes = std::fs::read(dir.join(SHADERS_FILE)).unwrap();
+    let mut stored = ListedShaders::new(&bytes);
+    let shaders = list.iter().flat_map(|l| &l.shaders).map(|(stage, hash)| (hash.clone(), stored.resolve(stage, hash).unwrap()));
+    let shaders = shaders.collect();
+    (list, shaders)
 }
 
 #[cfg(test)]
@@ -1227,6 +1248,46 @@ mod tests {
         println!("{} creations; keys by kind {of:?}, not among them {unknown:?}", created.len());
         // (a few were gathered on another card, whose formats differ: `crate::resource::target_format`)
         assert!(unknown.iter().all(|(kind, n)| *kind == "g" && *n < 20));
+    }
+
+    /// The sun's shadow cascades of a real list (`LARP_LIST_BENCH_DIR`, a private, populated pipeline
+    /// cache; without it nothing is looked at): what is folded, and that nothing else is one with it.
+    #[test]
+    fn the_cascades_of_a_real_list_fold_sixteen_to_one() {
+        let Some(dir) = std::env::var_os("LARP_LIST_BENCH_DIR").map(std::path::PathBuf::from) else { return };
+        let list = parse(&std::fs::read(dir.join(FILE)).unwrap()).0;
+        let mut plain = HashSet::new();
+        let mut families: HashMap<String, HashSet<String>> = HashMap::new();
+        let mut biases = HashSet::new();
+        for listed in &list {
+            let Some(mut state) = listed.graphics().filter(|g| g.folds()) else {
+                plain.insert(listed.key().to_owned());
+                continue;
+            };
+            biases.insert(format!("{:?}", state.fold().unwrap()));
+            families.entry(listed.key_with(Some(&state))).or_default().insert(listed.key().to_owned());
+        }
+        let folded: usize = families.values().map(HashSet::len).sum();
+        println!("{} records: {} pipelines stay, {folded} are {} now", list.len(), plain.len(), families.len());
+        assert!(families.keys().all(|key| !plain.contains(key)));
+        assert!(families.values().flatten().all(|key| !plain.contains(key)));
+        let known: HashSet<String> = super::super::dynbias::KNOWN.iter().map(|b| format!("{b:?}")).collect();
+        assert!(biases.is_subset(&known), "{biases:?}");
+        if biases.len() == known.len() {
+            assert_eq!((folded, families.len()), (20_000, 1_250));
+        }
+        // What the shipped list keeps from the start, and what it holds the title for.
+        let shipped = super::super::shipped::parse(include_str!("../../../larp-game/src/hot_pipelines/b99f876b74d4a77f.txt"));
+        let own = std::fs::read_to_string(dir.join(DRAWN_FILE)).unwrap_or_default();
+        let own: HashSet<String> = drawn_list(&own, DRAWN_CAP, DRAWN_AGE).0.into_iter().map(|(key, _)| key).collect();
+        let kept: HashSet<&String> = shipped.drawn.iter().chain(&shipped.quads).chain(&own).collect();
+        for (what, keys) in [("shipped", shipped.drawn.iter().chain(&shipped.quads).collect()), ("shipped and this PC's own", kept)] {
+            let keys: HashSet<&String> = keys;
+            let of = |family: &HashSet<String>| family.iter().filter(|key| keys.contains(key)).count();
+            let before: usize = families.values().map(of).sum();
+            let after = families.values().filter(|family| of(family) != 0).count();
+            println!("kept from the start, {what}: {} of the cascades', {after} now", before);
+        }
     }
 
     /// What a first start is held for by the rule itself: each pipeline the title creates before its

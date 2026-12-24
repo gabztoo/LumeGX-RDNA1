@@ -259,13 +259,7 @@ fn catch_fault<T, F: FnOnce() -> T>(call: F) -> Result<T, Fault> {
 fn guarded(
     create: impl FnOnce() -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
-    static ON: OnceLock<bool> = OnceLock::new();
-    let on = *ON.get_or_init(|| match std::env::var("LARP_COMPILER_GUARD").as_deref().map(str::trim) {
-        Ok("0") => false,
-        Ok("1") => true,
-        _ => crate::host::host().is_some_and(|h| h.is_amd()),
-    });
-    if !on {
+    if !guard_on() {
         return create();
     }
     catch_fault(create).unwrap_or_else(|fault| {
@@ -276,6 +270,16 @@ fn guarded(
             "pipelines: the driver's shader compiler faulted, this pipeline is left out (LARP_COMPILER_GUARD)"
         );
         Err(windows::core::Error::from(windows::Win32::Foundation::E_FAIL))
+    })
+}
+
+/// Whether [`guarded`] guards: every pipeline of the title's, made or loaded.
+pub(super) fn guard_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("LARP_COMPILER_GUARD").as_deref().map(str::trim) {
+        Ok("0") => false,
+        Ok("1") => true,
+        _ => crate::host::host().is_some_and(|h| h.is_amd()),
     })
 }
 
@@ -512,7 +516,7 @@ thread_local! {
 }
 
 /// `make`'s result and whether it was passed over: with `warming`, a
-/// graphics or mesh pipeline [`pipeline`] is asked for on this thread
+/// pipeline [`pipeline`] is asked for on this thread
 /// meanwhile is not created if its entry is on disk or queued for the
 /// writer ([`on_disk`]); `make` then sees the creation fail, and says
 /// nothing of it ([`passed_over`]). For a pipeline made at the menu for
@@ -722,7 +726,8 @@ pub(crate) fn pipeline(
     kind: &str,
     create: impl Fn(Option<&[u8]>) -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
-    if WARMING.get().0 && kind != "compute" && on_disk(name) {
+    // (A compute one asked for meanwhile is a mesh program's that writes records.)
+    if WARMING.get().0 && on_disk(name) {
         WARMING.set((true, true));
         PASSED_OVER.fetch_add(1, Relaxed);
         return Err(windows::core::Error::from(windows::Win32::Foundation::E_ABORT));

@@ -621,6 +621,39 @@ struct Pipeline {
     quad: OnceLock<Arc<make::Pending>>,
     /// One of the ray-tracing structure builder's ([`of_builder`]): never made nor run.
     builder: bool,
+    /// Its host pipeline is one the sun's shadow cascades share.
+    folded: Option<Box<Folded>>,
+}
+
+/// What a pipeline of a sun's shadow cascade has of its own, where it shares its host pipeline
+/// with the others (`dynbias`): its depth bias; and where the host refuses the shared one, or its
+/// quad mask variant, that with the bias in it, as every pipeline is made elsewhere.
+struct Folded {
+    bias: dynbias::DepthBias,
+    own: OnceLock<Arc<make::Pending>>,
+    own_quad: OnceLock<Arc<make::Pending>>,
+}
+
+impl Folded {
+    fn own(&self, shared: &make::Pending) -> &Arc<make::Pending> {
+        self.own.get_or_init(|| make::shared(shared.unfolded(self.bias)))
+    }
+}
+
+/// Takes the depth bias out of the state of a pipeline of a sun's shadow cascade, where this host
+/// shares one among them (`dynbias`); `None`: the state is as it was.
+fn fold(graphics: &mut Option<Box<host::GraphicsState>>) -> Option<dynbias::DepthBias> {
+    graphics.as_deref_mut().filter(|g| g.folds() && dynbias::on())?.fold()
+}
+
+/// The depth bias to set on the list after `p`, a host pipeline of the title pipeline `this`
+/// ([`host_pipeline`], [`quad_pipeline`]); `None`: `p` has its own.
+#[inline]
+pub(crate) fn depth_bias(this: This, p: &host::HostPipeline) -> Option<dynbias::DepthBias> {
+    if !p.dynamic_bias || this.is_null() {
+        return None;
+    }
+    pipeline(this).folded.as_ref().map(|f| f.bias)
 }
 const _: () = assert!(offset_of!(Pipeline, packet) == 0x10);
 
@@ -662,7 +695,12 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     if this.is_null() {
         return None;
     }
-    make::ready(&pipeline(this).host)
+    let p = pipeline(this);
+    let made = make::ready(&p.host);
+    match &p.folded {
+        Some(folded) if made.is_none() && p.host.bias_refused() => make::ready(folded.own(&p.host)),
+        _ => made,
+    }
 }
 
 /// Whether draws with a quad sample mask run quad mask variants ([`quad_pipeline`]):
@@ -691,7 +729,15 @@ pub(crate) fn quad_pipeline<'a>(this: This, whole: bool) -> Option<&'a host::Hos
         return None;
     }
     let p = pipeline(this);
-    make::variant_ready(p.quad.get_or_init(|| make::shared(make::Pending::quad_of(&p.host))), whole)
+    let quad = p.quad.get_or_init(|| make::shared(make::Pending::quad_of(&p.host)));
+    let made = make::variant_ready(quad, whole);
+    match &p.folded {
+        Some(folded) if made.is_none() && quad.bias_refused() => {
+            let own = || make::shared(make::Pending::quad_of(folded.own(&p.host)));
+            make::variant_ready(folded.own_quad.get_or_init(own), whole)
+        }
+        _ => made,
+    }
 }
 
 /// Host pipelines queued and not made yet.
@@ -834,12 +880,13 @@ fn copy(stage: &'static str, code: &Bytecode) -> Option<Arc<Shader>> {
 
 fn hand_out(
     shaders: Vec<Arc<Shader>>,
-    graphics: Option<Box<host::GraphicsState>>,
+    mut graphics: Option<Box<host::GraphicsState>>,
     mut record: created::Record,
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
     tracing::trace!(?shaders, "pipeline: created");
+    let folded = fold(&mut graphics).map(|bias| Box::new(Folded { bias, own: OnceLock::new(), own_quad: OnceLock::new() }));
     let host = make::Pending::new(shaders.clone(), graphics);
     let builder = of_builder(&shaders);
     // The structure builder's are never made; every other is queued for
@@ -860,6 +907,7 @@ fn hand_out(
         host,
         quad,
         builder,
+        folded,
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
     });
@@ -1062,14 +1110,17 @@ pub(crate) fn made_since_start() -> [u64; 2] {
 
 pub(crate) mod blobs;
 mod created;
+pub(crate) mod dynbias;
 mod kept;
+pub(crate) mod live;
 mod lost;
+mod madelist;
 pub mod notice;
 mod shipped;
 mod took;
 pub(crate) mod host;
 mod make;
-pub(crate) use make::{CardWaitFeed, card_wait_feeds, phases_done};
+pub(crate) use make::{CardWaitFeed, card_wait_feeds, lacking, phases_done};
 
 /// Has the blobs' writer append to the lists of the title's creations
 /// (`blobs::save_soon`); called by the host's sweep.
@@ -1177,6 +1228,9 @@ pub fn holding_input() -> bool {
     make::holding_input()
 }
 
+#[cfg(feature = "diagnostics")]
+pub(crate) use make::world_up;
+
 /// Holds the calling title thread until every queued pipeline is made
 /// (`make::wait_until_all_made`).
 pub fn wait_until_all_made() {
@@ -1193,9 +1247,10 @@ pub(crate) fn prepare_host() {
 /// (`created::save`).
 pub fn save_pipeline_cache() {
     // The translations still on their way to disk first (3 s at most).
-    crate::shader_cache::drain("the process ends", std::time::Duration::from_secs(3));
+    crate::shader_cache::drain("the process ends", std::time::Duration::from_secs(3), true);
     blobs::end();
     blobs::save_created();
+    madelist::save(true);
 }
 
 /// The diagnostics report's line of the pipeline blobs (`blobs::report`).

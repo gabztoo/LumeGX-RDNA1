@@ -31,6 +31,8 @@ pub(crate) struct Caps {
     /// Card memory the CPU maps (`D3D12_OPTIONS16.GPUUploadHeapSupported`:
     /// Resizable BAR on, a recent driver).
     pub(crate) gpu_upload_heaps: bool,
+    /// A pipeline's depth bias set by a command (`D3D12_OPTIONS16.DynamicDepthBiasSupported`).
+    pub(crate) dynamic_depth_bias: bool,
     /// One memory for the CPU and the card (`D3D12_FEATURE_ARCHITECTURE1`).
     pub(crate) uma: bool,
     pub(crate) cache_coherent_uma: bool,
@@ -131,6 +133,7 @@ impl Caps {
             .unwrap_or(0);
         let o1 = ask::<D3D12_FEATURE_DATA_D3D12_OPTIONS1>(device, D3D12_FEATURE_D3D12_OPTIONS1);
         let o = ask::<D3D12_FEATURE_DATA_D3D12_OPTIONS>(device, D3D12_FEATURE_D3D12_OPTIONS);
+        let o16 = ask::<D3D12_FEATURE_DATA_D3D12_OPTIONS16>(device, D3D12_FEATURE_D3D12_OPTIONS16);
         let architecture = ask::<D3D12_FEATURE_DATA_ARCHITECTURE1>(device, D3D12_FEATURE_ARCHITECTURE1);
         let mut model = D3D12_FEATURE_DATA_SHADER_MODEL { HighestShaderModel: D3D_SHADER_MODEL_6_6 };
         // SAFETY: as in `ask`; the query reads the highest model asked for.
@@ -160,8 +163,8 @@ impl Caps {
             driver,
             dedicated_memory: desc.map_or(0, |d| d.DedicatedVideoMemory as u64),
             local_budget,
-            gpu_upload_heaps: ask::<D3D12_FEATURE_DATA_D3D12_OPTIONS16>(device, D3D12_FEATURE_D3D12_OPTIONS16)
-                .is_some_and(|o| o.GPUUploadHeapSupported.as_bool()),
+            gpu_upload_heaps: o16.is_some_and(|o| o.GPUUploadHeapSupported.as_bool()),
+            dynamic_depth_bias: o16.is_some_and(|o| o.DynamicDepthBiasSupported.as_bool()),
             uma: architecture.is_some_and(|a| a.UMA.as_bool()),
             cache_coherent_uma: architecture.is_some_and(|a| a.CacheCoherentUMA.as_bool()),
             wave_lanes: o1.map(|o| (o.WaveLaneCountMin, o.WaveLaneCountMax)),
@@ -216,6 +219,7 @@ impl Caps {
             ("dedicated memory", mb(self.dedicated_memory)),
             ("local budget", mb(self.local_budget)),
             ("GPU upload heaps", self.gpu_upload_heaps.to_string()),
+            ("dynamic depth bias", self.dynamic_depth_bias.to_string()),
             ("unified memory", format!("{} (cache coherent {})", self.uma, self.cache_coherent_uma)),
             ("wave lanes", self.wave_lanes.map_or_else(|| "unknown".to_owned(), |(min, max)| format!("{min} to {max}"))),
             ("native 16-bit shader operations", self.native_half.to_string()),
@@ -308,26 +312,43 @@ pub(crate) struct Features {
     /// Its switch: where it is not `0` the fed heap asks for such memory,
     /// and a host without it says so (`host buffers:`).
     pub(crate) fed_mapped_asked: bool,
+    /// The sun's shadow cascades share their pipelines, the depth bias set at the bind
+    /// (`LARP_DYNAMIC_DEPTH_BIAS`, `crate::pipeline::dynbias`).
+    pub(crate) dynamic_depth_bias: Resolved,
 }
 
 impl Features {
     pub(crate) fn choose(caps: &Caps) -> Features {
         // By the host unless switched (`0` or `1`): taken where it has such heaps, the copies through the copy
         // queue elsewhere.
-        Self::choose_with(caps, Switch::from_env_or("LARP_GPU_UPLOAD_HEAPS", Switch::Auto), crate::perf_flags::fed_mapped())
+        let bias = Switch::from_env_or("LARP_DYNAMIC_DEPTH_BIAS", Switch::Auto);
+        Self::choose_with(caps, Switch::from_env_or("LARP_GPU_UPLOAD_HEAPS", Switch::Auto), crate::perf_flags::fed_mapped(), bias)
     }
 
     /// [`Features::choose`] with the switches given.
-    fn choose_with(caps: &Caps, upload: Switch, fed: Switch) -> Features {
+    fn choose_with(caps: &Caps, upload: Switch, fed: Switch, bias: Switch) -> Features {
         let gpu_upload = resolve("LARP_GPU_UPLOAD_HEAPS", upload, caps.gpu_upload_heaps, "GPU upload heaps");
         let fed_mapped = resolve("LARP_FED_MAPPED", fed, gpu_upload.on, "GPU upload heaps in use (LARP_GPU_UPLOAD_HEAPS)");
-        Features { gpu_upload, fed_mapped, fed_mapped_asked: fed != Switch::Off }
+        let dynamic_depth_bias = resolve("LARP_DYNAMIC_DEPTH_BIAS", bias, caps.dynamic_depth_bias, "dynamic depth bias");
+        Features { gpu_upload, fed_mapped, fed_mapped_asked: fed != Switch::Off, dynamic_depth_bias }
+    }
+
+    /// Tries on `device` what it says it can and players' systems may refuse: refused, it is off.
+    pub(crate) fn tried(mut self, device: &ID3D12Device) -> Features {
+        let bias = &mut self.dynamic_depth_bias;
+        if bias.on
+            && let Err(e) = crate::pipeline::dynbias::probe(device)
+        {
+            *bias = Resolved { on: false, why: format!("off: the host says it can, but refused a pipeline with it ({e})") };
+        }
+        self
     }
 
     /// Says each feature, one `host feature:` line each.
     pub(crate) fn say(&self) {
         said_resolved("buffers in card memory the CPU maps (LARP_GPU_UPLOAD_HEAPS)", &self.gpu_upload);
         said_resolved("the fed graphics heap in card memory the CPU maps (LARP_FED_MAPPED)", &self.fed_mapped);
+        said_resolved("the sun's shadow cascades share their pipelines (LARP_DYNAMIC_DEPTH_BIAS)", &self.dynamic_depth_bias);
         // The line the fed heap's switch said before it was chosen here.
         tracing::info!(on = self.fed_mapped.on, "perf: the fed graphics heap in card memory the CPU maps (LARP_FED_MAPPED)");
     }
@@ -384,18 +405,23 @@ mod tests {
     fn mapped_memory_follows_the_host_with_the_switches_unset() {
         use Switch::{Auto, Off, On};
         let rebar = Caps { gpu_upload_heaps: true, ..Caps::default() };
-        let f = Features::choose_with(&rebar, Auto, Auto);
+        let f = Features::choose_with(&rebar, Auto, Auto, Auto);
         assert!(f.gpu_upload.on && f.fed_mapped.on && f.fed_mapped_asked);
         // Without the heaps the fed heap still asks, and is told no (as before).
-        let f = Features::choose_with(&Caps::default(), Auto, Auto);
+        let f = Features::choose_with(&Caps::default(), Auto, Auto, Auto);
         assert!(!f.gpu_upload.on && !f.fed_mapped.on && f.fed_mapped_asked);
         // The fed heap's own switch turns only it off; the paths' switch turns both.
-        let f = Features::choose_with(&rebar, Auto, Off);
+        let f = Features::choose_with(&rebar, Auto, Off, Auto);
         assert!(f.gpu_upload.on && !f.fed_mapped.on && !f.fed_mapped_asked);
-        let f = Features::choose_with(&rebar, Off, On);
+        let f = Features::choose_with(&rebar, Off, On, Auto);
         assert!(!f.gpu_upload.on && !f.fed_mapped.on);
+        // The shadows' pipelines by a capability of their own.
+        let can = Caps { dynamic_depth_bias: true, ..Caps::default() };
+        let bias = |caps: &Caps, switch| Features::choose_with(caps, Auto, Auto, switch).dynamic_depth_bias.on;
+        assert!(bias(&can, Auto) && bias(&can, On) && !bias(&can, Off));
+        assert!(!bias(&rebar, Auto) && !bias(&rebar, On));
         // Asked for on a host without them: off.
-        let f = Features::choose_with(&Caps::default(), On, On);
+        let f = Features::choose_with(&Caps::default(), On, On, Auto);
         assert!(!f.gpu_upload.on && !f.fed_mapped.on);
     }
 

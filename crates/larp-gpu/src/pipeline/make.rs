@@ -44,18 +44,24 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use super::Shader;
+use super::dynbias::DepthBias;
 use super::host::{GraphicsState, HostPipeline};
 
 /// What a host pipeline is made from, and the host pipeline once made.
 pub(crate) struct Pending {
     shaders: Vec<Arc<Shader>>,
-    pub(crate) graphics: Option<Box<GraphicsState>>,
+    /// The one record of its content ([`super::host::one_state`]).
+    pub(crate) graphics: Option<Arc<GraphicsState>>,
     queue_state: AtomicU8,
     // Most entries only warm a disk blob. Keep the full host state out of
     // those entries, but retain a stable address for pipelines used by draws.
     made: OnceLock<Option<Box<HostPipeline>>>,
     /// What identifies it across runs (shader containers and state).
     key: String,
+    /// The title's own keys of the pipelines it stands for ([`Pending::title_keys`]).
+    title_keys: OnceLock<Box<[(DepthBias, String)]>>,
+    /// The host refused it with a depth bias set on the list ([`Pending::bias_refused`]).
+    bias_refused: AtomicBool,
     /// The frame a draw or dispatch first asked for it in ([`first_ask`]).
     asked: AtomicU64,
     /// It was made with nothing asking for it and released
@@ -159,10 +165,12 @@ impl Pending {
     pub(crate) fn keyed(shaders: Vec<Arc<Shader>>, graphics: Option<Box<GraphicsState>>, key: String) -> Pending {
         Pending {
             shaders,
-            graphics,
+            graphics: graphics.map(super::host::one_state),
             queue_state: AtomicU8::new(NOT_QUEUED),
             made: OnceLock::new(),
             key,
+            title_keys: OnceLock::new(),
+            bias_refused: AtomicBool::new(false),
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
@@ -194,6 +202,8 @@ impl Pending {
             queue_state: AtomicU8::new(NOT_QUEUED),
             made: OnceLock::new(),
             key: quad_key(&base.key),
+            title_keys: OnceLock::new(),
+            bias_refused: AtomicBool::new(false),
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
@@ -218,6 +228,43 @@ impl Pending {
     /// What identifies it across runs ([`key_of`]).
     pub(crate) fn key(&self) -> &str {
         &self.key
+    }
+
+    /// Of a pipeline the sun's shadow cascades share (`super::dynbias`): the keys the title's
+    /// own have, with the bias in them, by which the lists name it. None for any other.
+    fn title_keys(&self) -> &[(DepthBias, String)] {
+        let state = self.base.as_ref().map_or(&self.graphics, |base| &base.graphics);
+        let Some(state) = state.as_deref().filter(|g| g.dynamic_bias()) else { return &[] };
+        self.title_keys.get_or_init(|| match &self.base {
+            Some(base) => base.title_keys().iter().map(|(bias, key)| (*bias, quad_key(key))).collect(),
+            None => {
+                let shaders = || self.shaders.iter().map(|s| (s.stage, s.hash.as_str()));
+                let texts = state.unfolded_texts(&super::dynbias::KNOWN);
+                super::dynbias::KNOWN.into_iter().zip(texts).map(|(bias, text)| (bias, key_of_text(shaders(), &text))).collect()
+            }
+        })
+    }
+
+    /// The keys a list may name it by: its own, and those it stands for.
+    fn keys(&self) -> impl Iterator<Item = &str> + Clone {
+        std::iter::once(self.key.as_str()).chain(self.title_keys().iter().map(|(_, key)| key.as_str()))
+    }
+
+    /// The key the lists on disk have it by: one of the title's own, so that they are good for a
+    /// host and a build that do not share.
+    fn listed_as(&self) -> &str {
+        self.title_keys().first().map_or(&self.key, |(_, key)| key)
+    }
+
+    /// Whether the host refused it with a depth bias set on the list: each of the title's it
+    /// stands for is made with its own then (`super::Folded`).
+    pub(crate) fn bias_refused(&self) -> bool {
+        self.bias_refused.load(Ordering::Relaxed)
+    }
+
+    /// The title's own pipeline with `bias` that this one stands for.
+    pub(crate) fn unfolded(&self, bias: DepthBias) -> Pending {
+        Pending::new(self.shaders.clone(), self.graphics.as_ref().map(|g| Box::new(g.unfolded(bias))))
     }
 
     /// Makes the host pipeline, and keeps it if it is a compute pipeline,
@@ -293,7 +340,7 @@ impl Pending {
         // asked for already ([`drawn_before`]); on a small card the most
         // recently drawn of them, the others as those nothing asked for
         // ([`kept_from_the_start`]).
-        let drawn = !self.computes() && kept_from_the_start(&self.key);
+        let drawn = !self.computes() && self.keys().any(kept_from_the_start);
         let warming = !self.computes() && !drawn && self.asked.load(Ordering::Relaxed) == u64::MAX;
         // (while the driver has the code those blobs are for, `super::lost`)
         let (mut made, passed) = super::blobs::unless_on_disk(warming && super::lost::passes_over(), host);
@@ -318,6 +365,25 @@ impl Pending {
             made = host();
         }
         self.making.note(began.elapsed(), super::blobs::creation_here_us() - driver);
+        if made.is_none() && super::blobs::lacked() && self.lack.worth(crate::commitmem::tight()) {
+            self.put_off();
+            return;
+        }
+        if made.is_none() && super::dynbias::take_refused() {
+            // (before the answer: who finds none looks at this)
+            self.bias_refused.store(true, Ordering::Relaxed);
+            static REFUSED: AtomicU64 = AtomicU64::new(0);
+            let nth = REFUSED.fetch_add(1, Ordering::Relaxed) + 1;
+            if nth.is_power_of_two() {
+                tracing::warn!(
+                    nth,
+                    pipeline = %self.key,
+                    shaders = %self.named(),
+                    "pipeline: refused with a depth bias set on the list, each cascade's is made with its own (LARP_DYNAMIC_DEPTH_BIAS=0: all)"
+                );
+            }
+        }
+        self.answered(made.is_some());
         let compute = made.is_some() && self.computes();
         if drawn && made.is_some() {
             KEPT_DRAWN.fetch_add(1, Ordering::Relaxed);
@@ -380,9 +446,9 @@ impl Pending {
             dispatched.is_empty() || dispatched.contains(&self.key)
         } else if let Some(base) = &self.base {
             // (one that may stand in holds up nothing: its place is in the base set)
-            drawn_before(&self.key) || (!self.may_stand_in() && shipped.quads.contains(&base.key))
+            self.keys().any(drawn_before) || (!self.may_stand_in() && base.keys().any(|key| shipped.quads.contains(key)))
         } else {
-            drawn_before(&self.key)
+            self.keys().any(drawn_before)
         }
     }
 
@@ -395,9 +461,9 @@ impl Pending {
         }
         let shipped = super::shipped::list();
         if let Some(base) = &self.base {
-            return shipped.quads.contains(&base.key).then(|| Part::Fades.place(ms));
+            return base.keys().any(|key| shipped.quads.contains(key)).then(|| Part::Fades.place(ms));
         }
-        if let Some(&place) = shipped.base.get(&self.key) {
+        if let Some(&place) = self.keys().filter_map(|key| shipped.base.get(key)).min() {
             return Some(place);
         }
         let part = if self.late {
@@ -433,9 +499,9 @@ impl Pending {
     /// before their draw so, 16 in the order created, 20 with all variants first.)
     fn next_place(&self) -> Option<u32> {
         let Some(base) = &self.base else {
-            return super::shipped::list().next.get(&self.key).map(|place| 1 + place);
+            return self.keys().filter_map(|key| super::shipped::list().next.get(key)).min().map(|place| 1 + place);
         };
-        let asked = asked_quads().is_some_and(|asked| asked.contains(&base.key));
+        let asked = asked_quads().is_some_and(|asked| base.keys().any(|key| asked.contains(key)));
         asked.then(|| if self.may_stand_in() { u32::MAX } else { 0 })
     }
 
@@ -444,7 +510,7 @@ impl Pending {
         if left_out(&self.shaders).is_some() {
             return 0;
         }
-        let keys = std::iter::once(self).chain(self.base.as_deref()).map(Pending::key);
+        let keys = std::iter::once(self).chain(self.base.as_deref()).flat_map(Pending::keys);
         let programs = self.shaders.iter().map(|s| (s.stage, s.container.bytes().len()));
         super::took::expected(keys, programs)
     }
@@ -684,12 +750,17 @@ const HEAVY_MS: u32 = 500;
 /// What identifies a title pipeline across runs: its shaders, by stage and
 /// container hash, and all its graphics state holds.
 pub(crate) fn key_of<'a>(shaders: impl Iterator<Item = (&'a str, &'a str)>, graphics: Option<&GraphicsState>) -> String {
+    key_of_text(shaders, &graphics.map(|g| g.describe()).unwrap_or_default())
+}
+
+/// [`key_of`] with the graphics state as its text (`GraphicsState::describe`).
+fn key_of_text<'a>(shaders: impl Iterator<Item = (&'a str, &'a str)>, state: &str) -> String {
     let mut key = blake3::Hasher::new();
     for (stage, hash) in shaders {
         key.update(stage.as_bytes());
         key.update(hash.as_bytes());
     }
-    key.update(graphics.map(|g| g.describe()).unwrap_or_default().as_bytes());
+    key.update(state.as_bytes());
     key.finalize().to_hex()[..32].to_owned()
 }
 
@@ -830,26 +901,31 @@ fn drawn_list() -> &'static HashSet<String> {
     })
 }
 
-/// The most drawn pipelines kept from the start on a 6 GB card and on a 4 GB one. Each kept one
-/// holds its driver code in the card's memory for the run, some 70 KB (`super::created`), and
-/// players' 6 GB cards kept 3,200 to 5,900, median 3,800. A session draws some 1,300 to 1,700,
-/// most of them at the world's entry.
+/// With `LARP_DRAWN_CAP=auto`, the most drawn pipelines kept from the start on a 6 GB card and on a
+/// 4 GB one. Each kept one holds its driver code in the card's memory for the run, some 70 KB
+/// (`super::created`), and players' 6 GB cards kept 3,200 to 5,900, median 3,800. A session draws
+/// some 1,300 to 1,700, most of them at the world's entry.
+///
+/// Not the default: another project cut its list to the same number on such cards, and a player's
+/// RX 7600 stood for 0.3 to 2.7 s at a time in play and twice for some 80 s at the world's entry, as
+/// AMD's driver seems to compile some pipelines again when it loads them from their blobs. The 70 to
+/// 200 MB are not worth that until it is measured on such a card.
 const KEPT_6GB: usize = 2048;
 const KEPT_4GB: usize = 1536;
 
-/// How many drawn pipelines are kept from the start, for `LARP_DRAWN_CAP` `set` (a number; 0: all) and
-/// the card's `size`; none: all.
+/// How many drawn pipelines are kept from the start, for `LARP_DRAWN_CAP` `set` (a number, or `auto`
+/// for one by the card's `size`); none: all, the default.
 fn kept_cap(set: Option<&str>, size: crate::cardmem::CardSize) -> Option<usize> {
     use crate::cardmem::CardSize;
-    match set.and_then(|v| v.trim().parse::<usize>().ok()) {
-        Some(0) => None,
-        Some(n) => Some(n),
-        None => match size {
+    let set = set?.trim();
+    if set.eq_ignore_ascii_case("auto") {
+        return match size {
             CardSize::Gb4 => Some(KEPT_4GB),
             CardSize::Gb6 => Some(KEPT_6GB),
             CardSize::Gb8 | CardSize::Larger => None,
-        },
+        };
     }
+    set.parse().ok().filter(|&n| n != 0)
 }
 
 /// The `cap` pipelines to keep of this PC's `own` (the most recently drawn first) and the shipped
@@ -881,7 +957,7 @@ fn kept_from_the_start(key: &str) -> bool {
             cap,
             drawn = all,
             "pipelines: only the most recently drawn are kept from the start on this card, the others made again at \
-             their first draw (LARP_DRAWN_CAP, 0 keeps all)"
+             their first draw (LARP_DRAWN_CAP)"
         );
         Some(kept_of(super::created::drawn_by_age(), super::shipped::list(), cap))
     });
@@ -1034,10 +1110,15 @@ static RAISED: AtomicU64 = AtomicU64::new(0);
 /// asked for is never taken at the lowest priority ([`workers`]); this is
 /// for what was taken before the ask. The worker may have gone on to its
 /// next pipeline meanwhile, which then has the raise; it sets its own
-/// priority again before the one after ([`WORKER_RAISED`]).
+/// priority again before the one after ([`WORKER_RAISED`]). One that waits for
+/// another that makes an equal pipeline raises that one ([`super::live`]).
 fn raise_maker(p: &Pending) {
-    let maker = p.maker.load(Ordering::Relaxed);
-    let Some(i) = maker.checked_sub(1) else { return };
+    raise_worker(p.maker.load(Ordering::Relaxed));
+}
+
+/// Raises the worker of this number, its index and one ([`raise_maker`]); 0: none.
+pub(super) fn raise_worker(number: usize) {
+    let Some(i) = number.checked_sub(1) else { return };
     let Some(handle) = WORKER_THREADS.get(i).map(|h| h.load(Ordering::Relaxed)).filter(|&h| h != 0) else {
         return;
     };
@@ -1180,7 +1261,7 @@ fn first_ask(p: &Pending, frame: u64) -> bool {
     if first {
         if let Some(base) = &p.base {
             // The next start makes the variant with its pipeline ([`listed`]).
-            super::created::note_quad(&base.key);
+            super::created::note_quad(base.listed_as());
         }
         // The next start keeps it once made ([`drawn_before`]); a `drawn`
         // hold makes it first ([`Pending::first_lane`]).
@@ -1188,7 +1269,7 @@ fn first_ask(p: &Pending, frame: u64) -> bool {
             if p.computes() {
                 super::created::note_dispatched(&p.key);
             } else {
-                super::created::note_drawn(&p.key);
+                super::created::note_drawn(p.listed_as());
             }
         }
     }
@@ -1959,11 +2040,11 @@ fn make_timed(p: &Pending, of_rest: bool) {
         // (its time of before this one)
         if from_blob
             && super::lost::makes_all()
-            && let Some(ms) = super::took::known(&p.key)
+            && let Some(ms) = super::took::known(p.listed_as())
         {
             super::lost::again(ms, Duration::from_micros(us));
         }
-        super::took::note(&p.key, us, from_blob);
+        super::took::note(p.listed_as(), us, from_blob);
     }
     if !HOLD.load(Ordering::Relaxed) && !AT_PHASES.load(Ordering::Relaxed) {
         return;
@@ -2192,7 +2273,7 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
 
 fn queue_with_variant(p: &Arc<Pending>) {
     queue(p);
-    if !p.computes() && super::quad_variants() && asked_quads().is_some_and(|asked| asked.contains(&p.key)) {
+    if !p.computes() && super::quad_variants() && asked_quads().is_some_and(|asked| p.keys().any(|key| asked.contains(key))) {
         queue(&shared(Pending::quad_of(p)));
     }
 }
@@ -2205,11 +2286,16 @@ fn queue_with_variant(p: &Arc<Pending>) {
 /// their keys: the shipped list has what changes.
 pub(super) fn late_forms(p: &Pending, list: &super::shipped::Shipped) -> Vec<Pending> {
     let Some(graphics) = &p.graphics else { return Vec::new() };
-    let of = |changes: &Vec<(u8, u32)>| Pending {
-        late: true,
-        ..Pending::new(p.shaders.clone(), Some(Box::new(graphics.patched(changes))))
-    };
-    list.late.get(&p.key).into_iter().flatten().map(of).collect()
+    let of = |state: GraphicsState| Pending { late: true, ..Pending::new(p.shaders.clone(), Some(Box::new(state))) };
+    let own = list.late.get(&p.key).into_iter().flatten().map(|changes| of(graphics.patched(changes)));
+    // One the cascades share: what changes is told of the title's own, with their bias.
+    let theirs = p.title_keys().iter().filter_map(|(bias, key)| Some((bias, list.late.get(key)?)));
+    let theirs = theirs.flat_map(|(&bias, changes)| changes.iter().map(move |changes| (bias, changes))).map(|(bias, changes)| {
+        let mut state = graphics.unfolded(bias).patched(changes);
+        state.fold();
+        of(state)
+    });
+    own.chain(theirs).collect()
 }
 
 fn queue_late_forms(p: &Pending) {
@@ -2252,8 +2338,15 @@ fn listed() {
         // no others; another pipeline's is made at its first such draw ([`quad_preload_history`]).
         let asked_quads = asked_quads();
         probe_driver(&list, &mut stored);
-        let [mut queued, mut variants, mut without_shader] = [0u64; 3];
+        let [mut queued, mut variants, mut without_shader, mut shared_by_cascades] = [0u64; 4];
+        // The cascades' own, listed by a run that did not share them, are one pipeline now.
+        let mut cascades: HashSet<&str> = HashSet::new();
         for listed in &list {
+            let graphics = listed.made_as();
+            if graphics.as_ref().is_some_and(|g| g.dynamic_bias()) && !cascades.insert(listed.key()) {
+                shared_by_cascades += 1;
+                continue;
+            }
             let shaders: Option<Vec<Arc<Shader>>> = listed
                 .shaders
                 .iter()
@@ -2263,16 +2356,13 @@ fn listed() {
                 without_shader += 1;
                 continue;
             };
-            let graphics = listed.graphics();
-            let variant = super::quad_variants()
-                && match asked_quads {
-                    Some(asked) => graphics.is_some() && asked.contains(listed.key()),
-                    None => graphics.as_ref().is_some_and(|g| target_sets.contains(&g.target_set())),
-                };
+            let of_the_targets = graphics.as_ref().map(|g| target_sets.contains(&g.target_set()));
             let p = shared(Pending::keyed(shaders, graphics, listed.key().to_owned()));
             queue(&p);
             queue_late_forms(&p);
             queued += 1;
+            let variant = super::quad_variants()
+                && of_the_targets.is_some_and(|of| asked_quads.map_or(of, |asked| p.keys().any(|key| asked.contains(key))));
             if variant {
                 queue(&shared(Pending::quad_of(&p)));
                 variants += 1;
@@ -2281,6 +2371,7 @@ fn listed() {
         tracing::info!(
             listed = list.len(),
             queued,
+            shared_by_cascades,
             quad_mask_variants = variants,
             their_target_sets = target_sets.len(),
             without_a_stored_shader = without_shader,
@@ -2354,7 +2445,7 @@ fn probe_driver(list: &[super::created::Listed], stored: &mut super::created::Li
         if shaders.is_empty() || super::skipped_shader(&shaders).is_some() || left_out(&shaders).is_some() {
             continue;
         }
-        let p = shared(Pending::keyed(shaders, listed.graphics(), listed.key().to_owned()));
+        let p = shared(Pending::keyed(shaders, listed.made_as(), listed.key().to_owned()));
         // (one the title has created is made or about to be)
         if p.queue_state.load(Ordering::Relaxed) != NOT_QUEUED || p.made.get().is_some() {
             continue;
@@ -2436,6 +2527,10 @@ fn summary(at: &str) {
         "pipelines: listed and made, the host's creation calls, and the time of all threads in translations, \
          preparation and those calls"
     );
+    tracing::info!(at, "pipelines: host objects, one for equal ones: {}", super::live::text());
+    let (records, asked) = super::host::states();
+    tracing::info!(at, records, asked, "pipelines: state records kept, one for equal ones, and those asked for");
+    super::madelist::say(at, FINISHED.load(Ordering::Relaxed), MENU_HELD_MS.load(Ordering::Relaxed));
 }
 
 /// Whether the title is kept at its menu ([`holding_input`]).
@@ -3231,6 +3326,14 @@ impl Queue {
         }
     }
 
+    /// [`Queue::push`] for an ask, or `None` for one put off since the asker looked: its worker
+    /// says so under this lock and gives its count back a moment later ([`finished`]). Queued in
+    /// between it was counted twice and given back once, and the hold at the menu that waits for
+    /// the count had no end.
+    fn ask(&mut self, p: &Arc<Pending>, priority: u8, lane: Lane) -> Option<bool> {
+        if p.held_back() { None } else { self.push(p, priority, lane) }
+    }
+
     /// Queues a pipeline in `lane` (the first counts it, [`Pending::first`]), or
     /// puts a queued one among those asked for. Returns whether it is new to the
     /// queue, or `None` if nothing changed.
@@ -3314,7 +3417,7 @@ fn start(p: &Arc<Pending>, priority: u8) {
     }
     let lane = if priority == QUEUED { p.lane() } else { Lane::Rest };
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(new) = queue.push(p, priority, lane) {
+    if let Some(new) = queue.ask(p, priority, lane) {
         if new {
             PEAK.fetch_max(WAITING.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
             let ms = p.first_ms.load(Ordering::Relaxed).into();
@@ -3571,6 +3674,7 @@ fn workers() -> bool {
                         if low {
                             p.maker.store(i + 1, Ordering::Relaxed);
                         }
+                        super::live::at_lowest(if low { i + 1 } else { 0 });
                         while HOLD_BACK.load(Ordering::Relaxed) {
                             std::thread::sleep(Duration::from_millis(1));
                         }
@@ -3643,9 +3747,35 @@ fn say_drained() {
 }
 
 /// Breakable-glass alpha prepass pixel shader that crashes AMD's `amdxc64`
-/// shader compiler on RX 9060 XT / 9070 XT (RDNA 3/4). Skipped automatically
-/// on AMD GPUs unless `LARP_AMD_GLASS_PREPASS=1`.
+/// shader compiler on RX 9060 XT / 9070 XT. Without it car glass is black,
+/// flickers or is missing. `LARP_AMD_GLASS_PREPASS`: [`glass_left_out_on`].
 const AMD_GLASS_PREPASS: &str = "cad3ecfdcdcf2a7d";
+
+/// Whether [`AMD_GLASS_PREPASS`] is left out on an AMD card of `generation`, for
+/// `LARP_AMD_GLASS_PREPASS` `asked` (`1`: made, `0`: left out, on any card). It is
+/// made on an RX 7000: vodka-rdna saw an RX 7900 XTX compile and run it without a
+/// fault, and every project that goes by the card makes it there. On an RX 6000
+/// one saw the start hang on it, the others not: left out. Only with the `guard`
+/// around the driver's compiler (`super::blobs`): should it fault there after
+/// all, this pipeline alone is lost, as before. (A compile that never ends is
+/// not caught; none was reported of an RX 7000.)
+fn glass_left_out_on(generation: Option<crate::amdgen::AmdGen>, guard: bool, asked: Option<&str>) -> bool {
+    match asked.map(str::trim) {
+        Some("1") => false,
+        Some("0") => true,
+        _ => !(guard && generation == Some(crate::amdgen::AmdGen::Rdna3)),
+    }
+}
+
+/// [`glass_left_out_on`] for this host: `false` on a card that is not AMD's.
+fn glass_left_out() -> bool {
+    static OUT: OnceLock<bool> = OnceLock::new();
+    *OUT.get_or_init(|| {
+        let Some(host) = crate::host::host().filter(|h| h.is_amd()) else { return false };
+        let asked = std::env::var("LARP_AMD_GLASS_PREPASS").ok();
+        glass_left_out_on(host.caps.amd_generation, super::blobs::guard_on(), asked.as_deref())
+    })
+}
 
 /// Shader hashes whose pipelines are skipped via `LARP_LEAVE_OUT=<hash>[,...]`.
 fn leave_out() -> &'static [String] {
@@ -3661,13 +3791,7 @@ fn leave_out() -> &'static [String] {
 }
 
 fn amd_glass_left_out(shaders: &[Arc<Shader>]) -> bool {
-    static KEEP: OnceLock<bool> = OnceLock::new();
-    if *KEEP.get_or_init(|| std::env::var_os("LARP_AMD_GLASS_PREPASS").is_some_and(|v| v == "1")) {
-        return false;
-    }
-    static IS_AMD: OnceLock<bool> = OnceLock::new();
-    let is_amd = *IS_AMD.get_or_init(|| crate::host::host().is_some_and(|h| h.is_amd()));
-    is_amd && shaders.iter().any(|s| s.hash.eq_ignore_ascii_case(AMD_GLASS_PREPASS))
+    glass_left_out() && shaders.iter().any(|s| s.hash.eq_ignore_ascii_case(AMD_GLASS_PREPASS))
 }
 
 /// Mesh program at whose `DispatchMesh` AMD's RX 9000 driver loses the device
@@ -3755,28 +3879,6 @@ fn fog_local_lights_left_out(shaders: &[Arc<Shader>]) -> bool {
     static KEEP: OnceLock<bool> = OnceLock::new();
     !*KEEP.get_or_init(|| std::env::var("LARP_FOG_LOCAL_LIGHTS").is_ok_and(|v| v.trim() == "1"))
         && shaders.iter().any(|s| s.stage == "compute" && s.name().is_some_and(|n| n.contains(NAME)))
-}
-
-/// The screen probes' ray work on a card without ray queries. Every probe ray misses there and
-/// brings back sky light, which also leaks into rooms. The temporal resolve is replaced by clears
-/// (`crate::ambient::probe_rays_off`). `LARP_SCREEN_PROBE_RAYS=1` keeps them.
-fn probe_rays_left_out(shaders: &[Arc<Shader>]) -> bool {
-    const RAYS: [&str; 10] = [
-        "CS_ScreenProbes_ActivateRays",
-        "CS_ScreenProbes_EvaluateRayRequests",
-        "CS_ScreenProbes_TraceRays",
-        "CS_ScreenProbes_GenerateShaderBins",
-        "CS_ScreenProbe_RayMiss",
-        "CS_ScreenProbes_Inject",
-        "CS_ScreenProbes_RadianceSpatialFilter",
-        "CS_ScreenProbes_ResponsivenessSpatialFilter",
-        "CS_ScreenProbes_PrefilterRadianceMips",
-        "CS_FinalGather_0_",
-    ];
-    crate::ambient::probe_rays_off()
-        && shaders.iter().any(|s| {
-            s.stage == "compute" && s.name().is_some_and(|n| RAYS.iter().any(|p| n.starts_with(p)))
-        })
 }
 
 /// The screen probes' ray programs when our pass writes what the probes' filters wrote
@@ -4083,8 +4185,7 @@ fn say_left_out() {
                  LARP_SKINNED_PS (LARP_SKINNED_RECORDS=ps)"
             );
         }
-        let glass_kept = std::env::var_os("LARP_AMD_GLASS_PREPASS").is_some_and(|v| v == "1");
-        if crate::host::host().is_some_and(|h| h.is_amd()) && !glass_kept {
+        if glass_left_out() {
             out.push(format!(
                 "{AMD_GLASS_PREPASS} (AMD amdxc64 breakable-glass prepass crash workaround, LARP_AMD_GLASS_PREPASS=1 keeps it)"
             ));
@@ -4117,9 +4218,6 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
     }
     if mirror_prepass_left_out(shaders) {
         return Some("mirror stencil prepass on a host without mesh shaders: its records' page fault (LARP_MIRROR_PREPASS=1 keeps it)");
-    }
-    if probe_rays_left_out(shaders) {
-        return Some("screen probe rays on a card without ray tracing: they all miss (LARP_SCREEN_PROBE_RAYS=1 keeps them)");
     }
     if screen_probe_rays_left_out(shaders) {
         return Some("screen probe rays on a card without ray tracing: our pass writes their filters' outputs (LARP_SCREEN_PROBES=title keeps them)");
@@ -4267,6 +4365,43 @@ mod tests {
 
     /// A variant is not asked for by a draw while the ordinary pipeline is missing too: that one
     /// is waited for first, by the draw's own look at it.
+    /// The lists on disk and the shipped one have the title's own keys: the pipeline the cascades
+    /// share is found by each of them, as are its variant, its place and its other forms, and it is
+    /// written down by one of them.
+    #[test]
+    fn what_the_cascades_share_answers_to_the_titles_own_keys() {
+        use super::super::{dynbias::KNOWN, shipped};
+        let shader = super::super::shader("vertex", b"a shadow caster");
+        let of = |bias: Option<DepthBias>| {
+            let mut state = GraphicsState::of_a_cascade(bias);
+            let own = Pending::new(vec![shader.clone()], Some(Box::new(state.patched(&[]))));
+            let folded = state.fold();
+            assert_eq!(folded, bias);
+            (own, Arc::new(Pending::new(vec![shader.clone()], Some(Box::new(state)))))
+        };
+        let all: Vec<_> = KNOWN.into_iter().map(|bias| of(Some(bias))).collect();
+        let shared = &all[0].1;
+        assert_eq!(shared.keys().count(), 17);
+        assert_eq!(shared.listed_as(), all[0].0.key());
+        let variant = Pending::quad_of(shared);
+        for ((own, again), bias) in all.iter().zip(KNOWN) {
+            assert_eq!(again.key(), shared.key());
+            assert_ne!(own.key(), shared.key(), "one with its bias made in is another pipeline");
+            assert!(shared.keys().any(|key| key == own.key()));
+            assert!(variant.keys().any(|key| key == quad_key(own.key())));
+            assert_eq!(shared.unfolded(bias).key(), own.key());
+            // What the shipped list says of the title's own holds for the shared one.
+            let list = shipped::parse(&format!("l {} 74=1", own.key()));
+            let [late] = &late_forms(shared, &list)[..] else { panic!("one form") };
+            let [plain] = &late_forms(own, &list)[..] else { panic!("one form") };
+            assert!(late.late && late.keys().any(|key| key == plain.key()));
+        }
+        // One with no bias stands for itself.
+        let (own, same) = of(None);
+        assert_eq!((own.key(), same.keys().count(), same.listed_as()), (same.key(), 1, same.key()));
+        assert!(!shared.keys().any(|key| key == own.key()));
+    }
+
     #[test]
     fn a_first_ask_is_told_once() {
         let p = pending("compute", "asked once");
@@ -4818,19 +4953,42 @@ mod tests {
 }
 
 #[cfg(test)]
+mod glass_tests {
+    use super::glass_left_out_on;
+    use crate::amdgen::generation;
+
+    #[test]
+    fn car_glass_is_made_on_an_rx_7000_behind_the_guard() {
+        // RX 7900 XTX, 7800 XT, 7600.
+        for id in [0x744c, 0x747e, 0x7480] {
+            assert!(!glass_left_out_on(generation(id), true, None), "{id:#x}");
+            assert!(glass_left_out_on(generation(id), false, None), "{id:#x} with no guard");
+        }
+        // RX 5700 XT, 6800, 6600, 9070 XT, 9060 XT, and one the table does not know.
+        for id in [0x731f, 0x73bf, 0x73ff, 0x7550, 0x7590, 0x15bf] {
+            assert!(glass_left_out_on(generation(id), true, None), "{id:#x}");
+            assert!(!glass_left_out_on(generation(id), true, Some("1")));
+        }
+        assert!(glass_left_out_on(generation(0x744c), true, Some(" 0 ")));
+    }
+}
+
+#[cfg(test)]
 mod kept_cap_tests {
     use super::{KEPT_4GB, KEPT_6GB, kept_cap, kept_of};
     use crate::cardmem::CardSize::{Gb4, Gb6, Gb8, Larger};
     use std::collections::HashSet;
 
     #[test]
-    fn small_cards_keep_fewer_unless_asked() {
-        assert_eq!([Gb4, Gb6, Gb8, Larger].map(|s| kept_cap(None, s)), [Some(KEPT_4GB), Some(KEPT_6GB), None, None]);
+    fn every_card_keeps_all_unless_asked() {
         for size in [Gb4, Gb6, Gb8, Larger] {
-            assert_eq!(kept_cap(Some("0"), size), None);
+            for all in [None, Some(""), Some("0"), Some("many")] {
+                assert_eq!(kept_cap(all, size), None, "{all:?}");
+            }
             assert_eq!(kept_cap(Some(" 900 "), size), Some(900));
-            assert_eq!(kept_cap(Some("many"), size), kept_cap(None, size));
         }
+        let by_size = [Gb4, Gb6, Gb8, Larger].map(|s| kept_cap(Some(" Auto "), s));
+        assert_eq!(by_size, [Some(KEPT_4GB), Some(KEPT_6GB), None, None]);
     }
 
     #[test]
