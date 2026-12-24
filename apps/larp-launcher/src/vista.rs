@@ -721,15 +721,22 @@ impl App {
     fn quick(&mut self, ui: &egui::Ui, r: Rect, key: &str, look: (&str, &str, Color32)) {
         let value = self.label_of(key, self.s.get(key));
         let h = Self::quick_card(ui, r, key, look, value.split(" (").next().unwrap_or(&value));
-        let pop = egui::Popup::menu(&h).width(r.width().max(230.));
+        // With both of HelixSR's networks there, each DLSS mode is offered on either.
+        let networks = key == "upscaler" && !self.has_rtx && play::helixsr_k_dll(self.root.layer.as_ref()).is_some();
+        let least = if networks { 390. } else { 230. };
+        let pop = egui::Popup::menu(&h).width(r.width().max(least));
         // The choices (with their filesystem checks for which upscalers are
         // there) are made only while the popup is open, not every frame
         // Home is shown.
         pop.show(|ui| {
             let cached = self.choices(key);
             let (choices, labels) = &*cached;
-            ui.set_min_width((r.width() - 16.).max(216.));
+            ui.set_min_width((r.width() - 16.).max(least - 14.));
             for (v, name) in choices.iter().zip(labels.iter()) {
+                if networks && v.starts_with("dlss ") {
+                    self.network_row(ui, v, name.trim_end_matches(" (HelixSR)"));
+                    continue;
+                }
                 if ui
                     .selectable_label(self.s.get(key) == v, RichText::new(name).font(body()))
                     .clicked()
@@ -739,6 +746,27 @@ impl App {
                     ui.ctx().request_repaint();
                 }
             }
+        });
+    }
+    /// A DLSS mode of the upscaling list with HelixSR's two networks to run it on: a press picks both.
+    fn network_row(&mut self, ui: &mut egui::Ui, mode: &str, name: &str) {
+        // Without the "(default)" some languages have after it.
+        let model_e = self.t("v_model_e").split(['(', '（']).next().unwrap_or_default().trim();
+        ui.horizontal(|ui| {
+            ui.add_space(ui.spacing().button_padding.x);
+            ui.label(RichText::new(name).font(body()));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                for (model, text) in [("k", "Preset K"), ("e", model_e)] {
+                    let on = self.s.get("upscaler") == mode && self.s.get("dlss_model") == model;
+                    let choice = ui.selectable_label(on, RichText::new(text).font(body()));
+                    if choice.on_hover_text(self.t("dlss_model_note")).clicked() {
+                        self.set_choice("upscaler", mode);
+                        self.set_choice("dlss_model", model);
+                        ui.close();
+                        ui.ctx().request_repaint();
+                    }
+                }
+            });
         });
     }
     /// The profile's card: the one in use, all of them to pick, and the suggestion for this PC.
@@ -1247,5 +1275,100 @@ mod sound {
         ] {
             assert!((gain(ini) - want).abs() < 1e-6, "{ini}: {}", gain(ini));
         }
+    }
+}
+
+#[cfg(test)]
+mod quick_upscaling {
+    use super::*;
+
+    /// Draws Home's upscaling card for a frame; where each text of that frame was painted.
+    fn frame(app: &mut App, ctx: &egui::Context, time: f64, click: Option<Pos2>) -> Vec<(String, Rect)> {
+        let mut events = vec![];
+        if let Some(pos) = click {
+            events.push(egui::Event::PointerMoved(pos));
+            for pressed in [true, false] {
+                events.push(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
+            }
+        }
+        let input = egui::RawInput { screen_rect: Some(area(0., 0., 900., 560.)), time: Some(time), events, ..Default::default() };
+        let mut out = ctx.run_ui(input, |ui| app.quick(ui, area(110., 460., 164., 90.), "upscaler", ("Upscaling", "", CORAL)));
+        out.textures_delta.clear();
+        out.shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) if !t.galley.text().is_empty() => Some((t.galley.text().to_owned(), t.visual_bounding_rect())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn open(app: &mut App, ctx: &egui::Context, time: f64) -> Vec<(String, Rect)> {
+        frame(app, ctx, time, None);
+        frame(app, ctx, time + 0.1, Some(pos2(190., 505.)));
+        for i in 0..5 {
+            frame(app, ctx, time + 0.3 + f64::from(i) * 0.1, None);
+        }
+        frame(app, ctx, time + 1., None)
+    }
+
+    #[test]
+    fn both_networks_are_offered_for_each_dlss_mode_once_built() {
+        let dir = std::env::temp_dir().join(format!("larp-quick-networks-{}", std::process::id()));
+        let k = dir.join("bin").join("helixsr").join("k");
+        std::fs::create_dir_all(&k).unwrap();
+        std::fs::write(dir.join("bin").join("larp.exe"), b"x").unwrap();
+        crate::play::write_test_dll(&dir.join("bin").join("helixsr").join("helixsr.dll"));
+        let ctx = egui::Context::default();
+        crate::ui::fonts(&ctx);
+        crate::ui::style(&ctx);
+        let mut app = App::new(Root::at(&dir), Some("en".into()), None);
+        app.has_rtx = false;
+        app.s.set("upscaler", "dlss balanced");
+        let count = |seen: &[(String, Rect)], what: &str| seen.iter().filter(|(t, _)| t == what).count();
+        // Model E alone: the plain list.
+        let seen = open(&mut app, &ctx, 1.);
+        assert_eq!((count(&seen, "Preset K"), count(&seen, "DLSS Quality (67%) (HelixSR)")), (0, 1), "{seen:?}");
+        // Preset K built too.
+        crate::play::write_test_dll(&k.join("helixsr.dll"));
+        for n in ["helixsr_modelk_kernels.pak", "helixsr_modelk_weights.bin"] {
+            std::fs::write(k.join(n), b"x").unwrap();
+        }
+        let ctx = egui::Context::default();
+        crate::ui::fonts(&ctx);
+        crate::ui::style(&ctx);
+        for (model, text) in [("k", "Preset K"), ("e", "Model E")] {
+            let at = if model == "k" { 10. } else { 20. };
+            let seen = open(&mut app, &ctx, at);
+            assert_eq!((count(&seen, "Preset K"), count(&seen, "Model E")), (5, 5), "{seen:?}");
+            // All of it is in the window, and no name runs into the networks.
+            assert!(seen.iter().all(|(_, r)| r.top() >= 0. && r.right() <= 900.), "{seen:?}");
+            for (_, name) in seen.iter().filter(|(t, _)| t.starts_with("DLSS ") && t.contains('(')) {
+                let e = seen.iter().find(|(t, r)| t == "Model E" && (r.center().y - name.center().y).abs() < 6.).unwrap().1;
+                assert!(name.right() < e.left(), "{name:?} {e:?}");
+            }
+            let row = seen.iter().find(|(t, _)| t == "DLSS Quality (67%)").unwrap().1;
+            let chip = seen.iter().find(|(t, r)| t == text && (r.center().y - row.center().y).abs() < 6.).unwrap().1;
+            frame(&mut app, &ctx, at + 2., Some(chip.center()));
+            frame(&mut app, &ctx, at + 2.1, None);
+            assert_eq!((app.s.get("upscaler"), app.s.get("dlss_model")), ("dlss quality", model));
+        }
+        // Every language has room for the names.
+        for (i, lang) in crate::texts::Lang::ALL.into_iter().enumerate() {
+            let ctx = egui::Context::default();
+            crate::ui::fonts(&ctx);
+            crate::ui::style(&ctx);
+            app.lang = lang;
+            let seen = open(&mut app, &ctx, 30. + i as f64 * 10.);
+            let chips: Vec<Rect> = seen.iter().filter(|(t, _)| t == "Preset K").map(|(_, r)| *r).collect();
+            assert_eq!(chips.len(), 5, "{lang:?}");
+            for k in chips {
+                let mut row: Vec<_> = seen.iter().filter(|(_, r)| (r.center().y - k.center().y).abs() < 6. && r.left() >= 110. && r.right() <= k.right()).collect();
+                row.sort_by(|a, b| a.1.left().total_cmp(&b.1.left()));
+                assert_eq!(row.len(), 3, "{lang:?}: {row:?}");
+                assert!(row.windows(2).all(|w| w[0].1.right() < w[1].1.left()), "{lang:?}: {row:?}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
