@@ -114,6 +114,7 @@ mod fgcommit;
 mod fgdrain;
 mod fgpace;
 mod fgplace;
+mod fgrate;
 mod hairtables;
 #[cfg(test)]
 #[path = "../build/patch.rs"]

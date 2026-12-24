@@ -64,7 +64,7 @@ impl Lang {
     }
 }
 
-static ES: [(&str, &str); 348] = [
+static ES: [(&str, &str); 351] = [
     ("achievement_popup", "Aviso en el juego"),
     ("achievement_popup_note", "Muestra un aviso con sonido sobre el juego al desbloquear un logro. Se guardan igual con esto apagado."),
     ("agility_missing", "Falta este componente obligatorio"),
@@ -147,6 +147,9 @@ static ES: [(&str, &str); 348] = [
     ("fg_queue_dxgi", "La generación de fotogramas más fluida no tiene efecto ahora: {0} junto a larp.exe es de otro programa, como OptiScaler. Con él, las imágenes siguen en la cola del propio juego."),
     ("fg_queue_note", "Las imágenes de la generación de fotogramas usan una cola propia de la tarjeta gráfica: más fluidez, sobre todo a 60 Hz. Para DLSS, FSR y MVFG. Desactivada de serie; se aplica al iniciar el juego de nuevo."),
     ("fg_queue_warn", "La generación de fotogramas más fluida puede cerrar el juego al iniciar o durante la partida con mods, menús de mods, overlays u OptiScaler, y en algunos PC sin nada de eso. Si el juego se cierra, desactiva primero esto aquí."),
+    ("fg_rate", "Ritmo de MVFG"),
+    ("fg_rate_auto", "Auto {0}: añade solo lo necesario para llegar a {0} fps. Pon el límite de fps del juego en {0} o menos; no frena un juego más rápido."),
+    ("fg_rate_note", "Auto añade solo los fotogramas necesarios para llegar a esos fps. El deslizador multiplica los del juego, de 1.1× a 4×."),
     ("first_person", "Iniciar en primera persona"),
     ("first_person_note", "Pulsa F7 para cambiar de vista durante la partida."),
     ("found", "Detectado"),
@@ -415,7 +418,7 @@ static ES: [(&str, &str); 348] = [
     ("xess_missing", "Sin instalar o incompleto. Descarga 73 MB para usar Intel XeSS (reescalado y generación de fotogramas)."),
 ];
 
-static EN: [(&str, &str); 348] = [
+static EN: [(&str, &str); 351] = [
     ("achievement_popup", "Popup in the game"),
     ("achievement_popup_note", "Shows a popup with a chime over the game when an achievement unlocks. They are kept all the same with this off."),
     ("agility_missing", "missing (required)"),
@@ -498,6 +501,9 @@ static EN: [(&str, &str); 348] = [
     ("fg_queue_dxgi", "Smoother frame generation has no effect now: {0} beside larp.exe is another program's, such as OptiScaler. With it, the pictures stay on the game's own queue."),
     ("fg_queue_note", "The pictures of frame generation get a queue of their own on the graphics card: smoother, most of all at 60 Hz. For DLSS, FSR and MVFG. Off by default; takes effect at the next start of the game."),
     ("fg_queue_warn", "Smoother frame generation can crash the game at the start or in play with mods, mod menus, overlays or OptiScaler, and on some PCs without any of them. If the game crashes, turn this off here first."),
+    ("fg_rate", "MVFG rate"),
+    ("fg_rate_auto", "Auto {0} adds just enough frames to reach {0} fps. Keep the frame rate cap at {0} or lower: it does not slow a faster game down."),
+    ("fg_rate_note", "Auto adds just enough frames to reach that many fps. The slider multiplies the game's own, from 1.1× to 4×."),
     ("first_person", "First-person view at the start"),
     ("first_person_note", "F7 switches while playing"),
     ("found", "found"),
@@ -766,7 +772,7 @@ static EN: [(&str, &str); 348] = [
     ("xess_missing", "not there or incomplete: Get it (73 MB) for the Intel XeSS upscaler and frame generation choices"),
 ];
 
-static PT: [(&str, &str); 348] = [
+static PT: [(&str, &str); 351] = [
     ("achievement_popup", "Aviso no jogo"),
     ("achievement_popup_note", "Mostra um aviso com som sobre o jogo quando uma conquista desbloqueia. Elas são guardadas mesmo com isto desligado."),
     ("agility_missing", "faltando (obrigatório)"),
@@ -849,6 +855,9 @@ static PT: [(&str, &str); 348] = [
     ("fg_queue_dxgi", "A frame generation mais fluida não tem efeito agora: {0} ao lado do larp.exe é de outro programa, como o OptiScaler. Com ele, as imagens ficam na fila do próprio jogo."),
     ("fg_queue_note", "As imagens da geração de quadros ganham uma fila própria na placa de vídeo: mais fluidez, sobretudo a 60 Hz. Para DLSS, FSR e MVFG. Vem desligada; vale a partir da próxima abertura do jogo."),
     ("fg_queue_warn", "A frame generation mais fluida pode fechar o jogo na abertura ou durante a partida com mods, menus de mods, overlays ou OptiScaler, e em alguns PCs sem nada disso. Se o jogo fechar, desligue isto aqui primeiro."),
+    ("fg_rate", "Ritmo do MVFG"),
+    ("fg_rate_auto", "Auto {0}: adiciona só o necessário para chegar a {0} fps. Deixe o limite de fps em {0} ou menos; ele não freia um jogo mais rápido."),
+    ("fg_rate_note", "Auto adiciona só os quadros necessários para chegar a esse fps. O controle multiplica os do jogo, de 1.1× a 4×."),
     ("first_person", "Primeira pessoa ao abrir"),
     ("first_person_note", "F7 alterna durante o jogo"),
     ("found", "encontrado"),

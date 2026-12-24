@@ -544,7 +544,7 @@ fn ours(target: Target, value: Option<f64>) {
         }),
         Target::AntiLag2 => larp_gpu::antilag::set(value == Some(1.0)),
         Target::FrameGeneration => {
-            larp_gpu::dlssfg::ask(value.unwrap_or(0.0) as u32);
+            larp_gpu::dlssfg::ask_rate(value.unwrap_or(0.0));
         }
         Target::Upscaler => larp_gpu::dlss::ask_upscaler(value.map(|v| v as u32)),
         Target::UpscalerScale => larp_gpu::dlss::ask_scale(value.unwrap_or(0.5)),
@@ -587,14 +587,22 @@ fn ours(target: Target, value: Option<f64>) {
     }
 }
 
-/// Whether the menus offer a choice: HelixSR's frame generation only where its DLL is.
+/// Whether the menus offer a choice: HelixSR's frame generation only where its DLL is, a rate that is
+/// no whole number of pictures only with the generator that makes it.
 fn offered(def: &Setting, i: usize) -> bool {
-    (def.target, def.choices[i].text) != (Target::FrameGenerator, "helixsr") || larp_gpu::dlssfg::helix_found()
+    match (def.target, &def.choices[i]) {
+        (Target::FrameGenerator, c) if c.text == "helixsr" => larp_gpu::dlssfg::helix_found(),
+        (Target::FrameGeneration, c) if c.value.fract() != 0.0 || c.value >= 10.0 => larp_gpu::dlssfg::makes_any_rate(),
+        _ => true,
+    }
 }
 
 fn display_choice(target: Target, text: &str) -> String {
     if target == Target::Language {
         return larp_core::i18n::language_name(text).unwrap_or(text).to_owned();
+    }
+    if target == Target::FrameGeneration && let Some(fps) = text.strip_prefix("auto ") {
+        return format!("{} {fps}", larp_core::i18n::text("menu.choice.auto"));
     }
     let key = match text {
         "off" => Some("menu.choice.off"),
@@ -1163,7 +1171,9 @@ pub(crate) fn menu_mouse(hwnd: windows_sys::Win32::Foundation::HWND, message: u3
     let taken = match message {
         wm::WM_MOUSEMOVE => {
             // The system sends moves of a mouse that did not move (a window shown, a cursor set).
-            LAST.swap(lparam as u32, Ordering::Relaxed) == lparam as u32 || menu::pointer(x, y, Pointer::Moved)
+            // (`wparam` 1: with the left button held.)
+            let what = if wparam & 1 != 0 { Pointer::Dragged } else { Pointer::Moved };
+            LAST.swap(lparam as u32, Ordering::Relaxed) == lparam as u32 || menu::pointer(x, y, what)
         }
         wm::WM_LBUTTONDOWN | wm::WM_LBUTTONDBLCLK => menu::pointer(x, y, Pointer::Pressed),
         // Of a press the menu took: the title sees neither.

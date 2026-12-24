@@ -35,6 +35,8 @@ use std::collections::VecDeque;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
+use crate::fgrate::Phases;
+
 /// One of our pictures to show.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Shown {
@@ -126,6 +128,9 @@ struct Frame<T> {
     /// The title's own picture alone, with none generated to it: what a step
     /// after the last picture is reckoned for, and when it is due, once known.
     alone: Option<(u32, Option<Instant>)>,
+    /// Its pictures' own moments, where they are no even parts of the frame
+    /// ([`crate::fgrate`]). `each` counts all of them then, the title's own too.
+    phases: Option<Phases>,
     /// How many of them have been shown or let go.
     past: u32,
     /// The first is held for its distance from the picture before.
@@ -141,6 +146,8 @@ pub(crate) struct Due<T> {
     pub(crate) shown: Shown,
     /// Our fence's value behind the list that makes it.
     pub(crate) made_at: u64,
+    /// The last of its frame's.
+    pub(crate) last: bool,
     pub(crate) of: T,
 }
 
@@ -202,8 +209,8 @@ impl<T: Clone> Line<T> {
 
     /// The time between the pictures of the oldest frame that waits.
     pub(crate) fn step(&self) -> Duration {
-        let shown = self.frames.front().map_or(1, |f| f.each + 1);
-        self.cadence.interval() / shown
+        let shown = self.frames.front().map_or(1, |f| if f.phases.is_some() { f.each } else { f.each + 1 });
+        self.cadence.interval() / shown.max(1)
     }
 
     /// Whether one frame more needs the oldest shown out first ([`Line::out`]).
@@ -219,14 +226,23 @@ impl<T: Clone> Line<T> {
     /// A frame presented at `since` with `each` pictures generated to it. The
     /// steps start when it is made or, not `from_made`, at the present.
     pub(crate) fn push(&mut self, made_at: u64, since: Instant, each: u32, from_made: bool, of: T) {
-        self.frames.push_back(Frame { made_at, since, each, alone: None, past: 0, held: false, from: (!from_made).then_some(since), of });
+        self.frames.push_back(Frame { made_at, since, each, alone: None, phases: None, past: 0, held: false, from: (!from_made).then_some(since), of });
+    }
+
+    /// A frame presented at `since` whose pictures have moments of their own: each is shown
+    /// as long after the frame is made as its moment is after the title's picture before.
+    pub(crate) fn push_phases(&mut self, made_at: u64, since: Instant, phases: Phases, from_made: bool, of: T) {
+        self.push(made_at, since, phases.len(), from_made, of);
+        if let Some(frame) = self.frames.back_mut() {
+            frame.phases = Some(phases);
+        }
     }
 
     /// A frame with its own picture alone (its generation failed, or began anew):
     /// shown at once, or a step after the last picture if that one is less than half
     /// a step old. A step as with `each` pictures generated.
     pub(crate) fn push_alone(&mut self, made_at: u64, since: Instant, each: u32, of: T) {
-        self.frames.push_back(Frame { made_at, since, each: 0, alone: Some((each, None)), past: 0, held: false, from: None, of });
+        self.frames.push_back(Frame { made_at, since, each: 0, alone: Some((each, None)), phases: None, past: 0, held: false, from: None, of });
     }
 
     /// The next frame does not follow the last one here: no step is taken between them.
@@ -241,10 +257,16 @@ impl<T: Clone> Line<T> {
         if frame.from.is_none() {
             self.broken();
         }
+        self.last = Some(now);
+        if let Some(phases) = frame.phases {
+            let shown = phases.shown(frame.each - 1);
+            self.told.late += u64::from(shown == Shown::Kept);
+            self.told.overtaken += u64::from(frame.each - 1 - frame.past);
+            return Some(Due { shown, made_at: frame.made_at, last: true, of: frame.of });
+        }
         self.told.late += 1;
         self.told.overtaken += u64::from(frame.each - frame.past);
-        self.last = Some(now);
-        Some(Due { shown: Shown::Kept, made_at: frame.made_at, of: frame.of })
+        Some(Due { shown: Shown::Kept, made_at: frame.made_at, last: true, of: frame.of })
     }
 
     /// Notes the frames the card has made by `now`, and the pace of them.
@@ -269,11 +291,16 @@ impl<T: Clone> Line<T> {
     }
 
     /// The picture that is shown next where the frame's first has been, by its place
-    /// among those that wait, 1 the first, and the frame's generated ones: what
-    /// [`crate::fgplace`] finds a place for.
-    pub(crate) fn waits(&self) -> Option<(u32, u32)> {
+    /// among those that wait, 1 the first, and how long after that first it is due, in
+    /// parts of the time between two frames: what [`crate::fgplace`] finds a place for.
+    /// (Of pictures with moments of their own all wait, from when the frame is made.)
+    pub(crate) fn waits(&self) -> Option<(u32, f64)> {
         let frame = self.frames.front()?;
-        (frame.alone.is_none() && frame.past > 0).then_some((frame.past, frame.each))
+        if let Some(phases) = &frame.phases {
+            let t = phases.at(frame.past);
+            return Some((Phases::part(t), t));
+        }
+        (frame.alone.is_none() && frame.past > 0).then_some((frame.past, f64::from(frame.past) / f64::from(frame.each + 1)))
     }
 
     /// The card comes to the time of that picture: it is out of the line, to be shown now.
@@ -282,12 +309,70 @@ impl<T: Clone> Line<T> {
         let frame = self.frames.front_mut()?;
         self.last = Some(now);
         self.told.placed += 1;
+        if frame.phases.is_some() {
+            return self.phase();
+        }
         if frame.past < frame.each {
             frame.past += 1;
-            return Some(Due { shown: Shown::Generated(frame.past as usize - 1), made_at: frame.made_at, of: frame.of.clone() });
+            return Some(Due { shown: Shown::Generated(frame.past as usize - 1), made_at: frame.made_at, last: false, of: frame.of.clone() });
         }
         let frame = self.frames.pop_front()?;
-        Some(Due { shown: Shown::Kept, made_at: frame.made_at, of: frame.of })
+        Some(Due { shown: Shown::Kept, made_at: frame.made_at, last: true, of: frame.of })
+    }
+
+    /// The next picture of the oldest frame, one whose pictures have their own moments; the
+    /// frame leaves the line with its last.
+    fn phase(&mut self) -> Option<Due<T>> {
+        let frame = self.frames.front_mut()?;
+        let shown = frame.phases?.shown(frame.past);
+        frame.past += 1;
+        let last = frame.past >= frame.each;
+        let due = Due { shown, made_at: frame.made_at, last, of: frame.of.clone() };
+        if last {
+            if frame.from.is_none() {
+                self.broken();
+            }
+            self.frames.pop_front();
+        }
+        Some(due)
+    }
+
+    /// [`Line::due`] for such a frame.
+    fn due_phase(&mut self, now: Instant, by_card: bool, over: bool, interval: Duration, made: impl Fn(u64) -> bool) -> Next<T> {
+        let (has_place, more) = (self.has_place, self.frames.len() > 1);
+        let Some((frame, phases)) = self.frames.front_mut().and_then(|f| f.phases.map(|p| (f, p))) else { return Next::Idle };
+        let from = match frame.from {
+            Some(from) => from,
+            None if by_card => return Next::In(LOOK),
+            None => {
+                // As below: no longer than leaves the last its time before the next present.
+                let most = interval.mul_f64((1.0 - phases.last()).max(0.125));
+                let took = now.saturating_duration_since(frame.since);
+                let there = made(frame.made_at);
+                if !there && (took < most || has_place) {
+                    return Next::In(LOOK);
+                }
+                let took = if has_place { took } else { took.min(most) };
+                self.told.made += 1;
+                self.told.made_after += took;
+                self.told.made_later += u64::from(!there);
+                *frame.from.insert(frame.since + took)
+            }
+        };
+        let at = |k: u32| from + interval.mul_f64(phases.at(k));
+        if at(frame.past) > now && !over {
+            let left = at(frame.past) - now;
+            return Next::In(if by_card && more { left.min(LOOK) } else { left });
+        }
+        while frame.past + 1 < frame.each && (over || at(frame.past + 1) <= now) {
+            if at(frame.past + 1) <= now {
+                self.told.overdue += 1;
+            } else {
+                self.told.overtaken += 1;
+            }
+            frame.past += 1;
+        }
+        self.phase().map_or(Next::Idle, Next::Show)
     }
 
     /// What to do `now`; `made` says whether our fence has reached a value. A
@@ -309,8 +394,13 @@ impl<T: Clone> Line<T> {
         }
         // (The card has the next frame, whose first picture follows this frame's last.)
         let over = by_card && self.frames.get(1).is_some_and(|f| f.from.is_some());
+        if self.frames.front().is_some_and(|f| f.phases.is_some()) {
+            return self.due_phase(now, by_card, over, interval, made);
+        }
         let Some(frame) = self.frames.front_mut() else { return Next::Idle };
-        let due = |shown, frame: &Frame<T>| Next::Show(Due { shown, made_at: frame.made_at, of: frame.of.clone() });
+        let due = |shown, frame: &Frame<T>| {
+            Next::Show(Due { shown, made_at: frame.made_at, last: shown == Shown::Kept, of: frame.of.clone() })
+        };
         if let Some((each, at)) = &mut frame.alone {
             let step = interval / (*each + 1);
             let at = *at.get_or_insert_with(|| match self.last {

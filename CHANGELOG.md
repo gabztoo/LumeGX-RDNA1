@@ -7,7 +7,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Frame rate
 
+#### Added
+- **Frame generation in small steps, and to a frame rate.** With MVFG the *Frame generation* row of the F10 menu is a slider from 1.1x to 4x, and *Auto 30*, *Auto 40* and *Auto 60* add just the pictures it takes to reach that rate: a game at 22 to 28 frames a second is shown at an even 30. The launcher has the same under Quality. The frame-rate cap is best at the rate chosen or under it. DLSS, FSR and XeSS keep their whole steps.
+
 #### Fixed
+- **Frame generation turned on in F10 with the upscaler off now works.** It makes its pictures from the upscaler's, so with that off it was shown as on and did nothing. The upscaler there was before is turned on with it, and the menu says so.
 - **The frame-rate cap holds after a slow frame too.** The frame after a late one came sooner, to catch up: at a cap of 30 one of 45 ms was followed by one some 14 to 25 ms later, over the cap for that moment. A frame now comes one interval after the last or, if it is late, at once (`LARP_EVEN_PACING=0`: as before).
 - **DLSS, FSR and MVFG frame generation keep their even steps at a low frame rate.** At some 20 to 25 frames a second LumeGX took the ordinary waits for the graphics card for another program holding its presents, and let go of the even placing for a minute, the third time to the end of the run: about half of the pictures then came right behind another. What counts as long now goes by the time between the pictures, and where it does let go it tries again after 2 seconds, then twice as long each time, up to a minute.
 

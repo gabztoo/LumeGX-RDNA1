@@ -250,8 +250,11 @@ impl Clock {
                 if let Some(way) = n.way {
                     self.pairs.shown(way, self.counts.steps.get(steps).copied());
                 }
-                if let What::Shown { first } = n.what {
-                    self.counts.place(n.frame, first, n.place, to, &mut self.places);
+                match n.what {
+                    What::Shown { first } => self.counts.place(n.frame, first, n.place, to, &mut self.places),
+                    // (A frame whose pictures are all timed from when it was made.)
+                    What::Made if n.frame != 0 => self.counts.place(n.frame, true, None, to, &mut self.places),
+                    What::Made => {}
                 }
             }
             self.noted.pop_front();

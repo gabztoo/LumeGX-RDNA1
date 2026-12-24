@@ -108,6 +108,7 @@ use crate::fgclock::{Clock, ClockPart, What};
 use crate::fgdrain::{self, Drained};
 use crate::fgpace::{self, Due, Next, PAUSE, Shown};
 use crate::fgplace::{self, How, MARK, Way};
+use crate::fgrate::{Phases, Rate, Steps};
 use crate::host::{Host, HostList, transition};
 use crate::object::This;
 use crate::presentqueue::{self, PresentQueue};
@@ -174,6 +175,9 @@ impl Generator {
 
 /// The count last given to [`ask`].
 static ASKED: AtomicU32 = AtomicU32::new(0);
+
+/// The rate last given to [`ask_rate`] ([`Rate::packed`]), which MVFG alone follows.
+static ASKED_RATE: AtomicU32 = AtomicU32::new(0);
 
 /// The generator last given to [`ask_generator`]: 1 DLSS, 2 FSR, 3 MVFG, 4 HelixSR,
 /// 0 the default.
@@ -505,6 +509,41 @@ pub fn ask(count: u32) -> u32 {
     wanted().1
 }
 
+/// Asks for what the setting says: pictures generated to each frame of the title's, not
+/// always a whole number of them, or from 10 up the pictures a second to reach ([`Rate`]).
+/// A generator that makes whole numbers alone takes the next one up.
+pub fn ask_rate(value: f64) {
+    let rate = Rate::of(value);
+    if ASKED_RATE.swap(Rate::packed(rate), Relaxed) != Rate::packed(rate)
+        && let Some(rate) = rate
+    {
+        tracing::info!("frame generation: {rate} asked for, which MVFG makes; any other generator goes by whole numbers");
+    }
+    ask(match rate {
+        Some(Rate::Target(_)) => 1,
+        _ => value.max(0.0).ceil() as u32,
+    });
+}
+
+/// The rate MVFG is asked for, where it is the generator.
+fn rate_of(generator: Generator) -> Option<Rate> {
+    Rate::unpacked(ASKED_RATE.load(Relaxed)).filter(|_| generator == Generator::Mvfg)
+}
+
+/// For the settings menu: whether the generator that is chosen, or taken with none
+/// chosen, makes pictures at any rate.
+pub fn makes_any_rate() -> bool {
+    chosen() == Generator::Mvfg
+}
+
+/// What runs, as the panel and the log name it: "2x", "1.2x", "auto 30".
+pub(crate) fn times() -> String {
+    match running().and_then(rate_of) {
+        Some(rate) => rate.to_string(),
+        None => format!("{}x", generated_each() + 1),
+    }
+}
+
 /// Asks for a generator (1 DLSS, 2 FSR, 3 MVFG, 4 HelixSR; `None`: the default, DLSS where it
 /// can generate, else FSR, else MVFG), from any thread at any time; taken at the
 /// title's next present.
@@ -564,14 +603,19 @@ pub fn status() -> String {
     if crate::fgcommit::off() {
         return larp_core::i18n::text("status.fg_no_memory").to_owned();
     }
-    let count = asked.min(most);
+    let rate = rate_of(generator);
+    let count = rate.map_or(asked.min(most), Rate::most);
     let mut said = if (running(), generated_each()) != (Some(generator), count) {
         larp_core::i18n::format("status.fg_next_present", &[&generator.name()])
     } else {
         match generator {
             Generator::Dlss => larp_core::i18n::format("status.fg_dlss_active", &[&count, &(count + 1)]),
             Generator::Fsr => larp_core::i18n::format("status.fg_fsr_active", &[&count, &(count + 1), &fsr_version()]),
-            Generator::Mvfg => larp_core::i18n::format("status.fg_mvfg_active", &[&count, &(count + 1)]),
+            Generator::Mvfg => match rate {
+                Some(Rate::Target(target)) => larp_core::i18n::format("status.fg_mvfg_target", &[&target]),
+                Some(rate) => larp_core::i18n::format("status.fg_mvfg_rate", &[&rate]),
+                None => larp_core::i18n::format("status.fg_mvfg_active", &[&count, &(count + 1)]),
+            },
             Generator::Helix => larp_core::i18n::format("status.fg_helixsr_active", &[&count, &(count + 1)]),
         }
     };
@@ -606,7 +650,11 @@ fn asked() -> u32 {
 fn wanted() -> (Generator, u32) {
     let generator = chosen();
     match OFFERED[generator.index()].get() {
-        Some(Ok(most)) if can(generator) => (generator, asked().min(*most)),
+        // (Of a rate: the most pictures shown to one frame.)
+        Some(Ok(most)) if can(generator) => match rate_of(generator).filter(|_| asked() != 0) {
+            Some(rate) => (generator, rate.most()),
+            None => (generator, asked().min(*most)),
+        },
         _ => (generator, 0),
     }
 }
@@ -614,7 +662,9 @@ fn wanted() -> (Generator, u32) {
 /// The pictures shown to each present of the title's by what is asked for now:
 /// its own and those generated to it.
 pub(crate) fn pictures_a_present() -> u32 {
-    wanted().1 + 1
+    let (generator, each) = wanted();
+    // (The most of a rate has the title's own among them.)
+    each + u32::from(each == 0 || rate_of(generator).is_none())
 }
 
 /// The frames generated to each of the title's as of its last present (0:
@@ -1412,6 +1462,8 @@ struct Set {
 struct Source {
     pictures: Arc<Pictures>,
     free_at: u64,
+    /// The moments of the frame's pictures, at a rate ([`crate::fgrate`]).
+    phases: Option<Phases>,
 }
 
 /// Everything the presenting side has, under one lock: the thread that
@@ -1446,6 +1498,8 @@ struct Presenting {
     /// The time between the title's last two presents.
     step: Duration,
     failures: u32,
+    /// Where the next picture falls, at a rate ([`crate::fgrate`]).
+    steps: Steps,
     /// The player's car's marks for FSR frame generation ([`crate::fgcar`]).
     car: Option<crate::fgcar::mask::Mask>,
     /// How the pictures given to [`Presenting::show`] now are sent.
@@ -1648,6 +1702,7 @@ impl Presenting {
             anew: true,
             step: Duration::from_micros(33_333),
             failures: 0,
+            steps: Steps::new(),
             car: None,
             how: How::Clock,
         })
@@ -1659,7 +1714,7 @@ impl Presenting {
     fn source(&mut self) -> Option<Source> {
         let set = self.sets[self.at].as_mut()?;
         set.free_at = presentqueue::own().map_or(0, PresentQueue::take);
-        Some(Source { pictures: set.pictures.clone(), free_at: set.free_at })
+        Some(Source { pictures: set.pictures.clone(), free_at: set.free_at, phases: None })
     }
 
     /// Whether the pictures that wait are paced by the card, past the title's next
@@ -1672,7 +1727,7 @@ impl Presenting {
     /// its Present call took.
     fn show(&mut self, host: &Host, due: &Due<Source>) -> Duration {
         let took = self.put(host, due);
-        if due.shown == Shown::Kept
+        if due.last
             && let Some(own) = presentqueue::own()
         {
             own.give_back(due.of.free_at);
@@ -1684,7 +1739,7 @@ impl Presenting {
     fn show_kept(&mut self, host: &Host) {
         let made_at = self.makes.sent;
         if let Some(of) = self.source() {
-            self.show(host, &Due { shown: Shown::Kept, made_at, of });
+            self.show(host, &Due { shown: Shown::Kept, made_at, last: true, of });
         }
     }
 
@@ -1700,7 +1755,7 @@ impl Presenting {
 
     /// Puts one of our pictures into the swap chain's buffer on a list of ours,
     /// with the planes over it, then presents it: how long that call took.
-    fn put(&mut self, host: &Host, &Due { shown, made_at, of: Source { ref pictures, .. } }: &Due<Source>) -> Duration {
+    fn put(&mut self, host: &Host, &Due { shown, made_at, of: Source { ref pictures, phases, .. }, .. }: &Due<Source>) -> Duration {
         let source = match shown {
             Shown::Kept => &pictures.kept,
             Shown::Generated(i) => &pictures.generated[i],
@@ -1727,13 +1782,15 @@ impl Presenting {
         let Presenting { makes, shows, .. } = self;
         // On the presents' queue behind the list that made the picture.
         let made = (makes.fence.clone(), made_at);
-        let first = shown == Shown::Generated(0);
+        // (At a rate the frame is timed from its generation: no picture of it is the first.)
+        let first = shown == Shown::Generated(0) && phases.is_none();
         // (None is asked for the title's own of a frame with none generated: it is no
         // frame the clock knows a first picture of.)
         let place = (own.is_none() && !first).then(|| fgplace::Sent {
-            nth: match shown {
-                Shown::Generated(i) => i as u32,
-                Shown::Kept => pictures.generated.len() as u32,
+            nth: match (phases, shown) {
+                (Some(phases), _) => phases.part_of(shown),
+                (None, Shown::Generated(i)) => i as u32,
+                (None, Shown::Kept) => pictures.generated.len() as u32,
             },
             lists: MARK.sent(),
             // SAFETY: our fence.
@@ -1880,7 +1937,7 @@ impl Presenting {
         let waits = self.line.waits().filter(|_| {
             fgplace::on() && presentqueue::own().is_none() && !held(&fgplace::CALLS).rest(Instant::now())
         });
-        let place = waits.zip(self.clock.as_mut()).and_then(|((nth, each), clock)| clock.places().lists_before(nth, each));
+        let place = waits.zip(self.clock.as_mut()).and_then(|((nth, share), clock)| clock.places().lists_for(nth, share));
         self.line.has_place = place.is_some();
         MARK.set(place);
     }
@@ -2475,9 +2532,9 @@ fn switch(
     RUNNING.store(generator.index() as u32 + 1, Relaxed);
     tracing::info!(
         generated_each = wanted,
-        "{} frame generation: on, {wanted} generated to each frame of the title ({}x)",
+        "{} frame generation: on, {wanted} generated to each frame of the title at the most ({})",
         generator.name(),
-        wanted + 1
+        times()
     );
     wanted
 }
@@ -2639,6 +2696,12 @@ pub(crate) fn present(
     // (After a pause too: the frame before it is no frame to generate from.)
     let reset = p.anew || inputs.reset || p.earlier.is_none() || p.step > PAUSE;
     let earlier = p.earlier.unwrap_or(view);
+    // At a rate: the moments of this frame's pictures, none of them where it starts anew.
+    let phases = rate_of(generator).filter(|_| !reset).map(|rate| p.steps.next(rate, p.step));
+    if reset {
+        p.steps.anew();
+    }
+    let makes = phases.map_or(each, |phases| phases.generated().len() as u32);
     let mut feature = p.feature.clone().filter(|f| f.made_for == wanted).or_else(|| made.clone().flatten());
     // Why the generation failed, if it did.
     let mut failure: Option<String> = None;
@@ -2776,7 +2839,8 @@ pub(crate) fn present(
                             vectors: &inputs.copies.vectors,
                             picture: &pictures.kept,
                             hudless: bare,
-                            outputs: &pictures.generated,
+                            outputs: &pictures.generated[..makes as usize],
+                            phases: phases.as_ref().map(Phases::generated),
                             size,
                             format,
                             render: inputs.render,
@@ -2813,7 +2877,9 @@ pub(crate) fn present(
     if let Some(clock) = &mut clock
         && ran
     {
-        clock.sent(stamp, What::Made, &p.makes.fence, p.makes.sent);
+        // (At a rate its pictures are timed from here.)
+        let frame = if phases.is_some() { p.makes.sent } else { 0 };
+        clock.sent_of(stamp, What::Made, &p.makes.fence, p.makes.sent, frame, None, None);
     }
     p.clock = clock;
     p.car = car;
@@ -2885,12 +2951,20 @@ pub(crate) fn present(
         WAITING.notify_one();
         return true;
     }
-    GENERATED[generator.index()].fetch_add(u64::from(each), Relaxed);
+    GENERATED[generator.index()].fetch_add(u64::from(makes), Relaxed);
     // The first generated frame now, if none waits before it; the others and the
     // title's own at even steps from when the card has made it.
     let made_at = p.makes.sent;
-    let Some(of) = p.source() else { return aside(p, failed) };
-    p.line.push(made_at, now, each, fgpace::from_made(), of);
+    let Some(mut of) = p.source() else { return aside(p, failed) };
+    of.phases = phases;
+    match phases {
+        Some(phases) => {
+            // (Its pictures' places are counted from here too.)
+            MARK.begin();
+            p.line.push_phases(made_at, now, phases, fgpace::from_made(), of);
+        }
+        None => p.line.push(made_at, now, each, fgpace::from_made(), of),
+    }
     p.show_due(host);
     drop(presenting);
     WAITING.notify_one();
@@ -3083,9 +3157,9 @@ fn close_pairs(clock: &mut Clock) {
         return;
     }
     tracing::info!(
-        "frame generation, close pairs, {}x: {}; {busy} times a place came up while another thread held the pictures; {calls} Present calls \
+        "frame generation, close pairs, {}: {}; {busy} times a place came up while another thread held the pictures; {calls} Present calls \
          at a place, {:.2} ms each (longest {:.1}){}",
-        generated_each() + 1,
+        times(),
         pairs.text(),
         sum as f64 / 1e3 / calls.max(1) as f64,
         most as f64 / 1e3,
@@ -3222,14 +3296,14 @@ mod queue_tests {
                 p.makes.retire(Box::new(pictures));
                 let source = p.source().expect("pictures");
                 let made_at = p.makes.sent;
-                p.show(host, &Due { shown: Shown::Generated(0), made_at, of: source.clone() });
+                p.show(host, &Due { shown: Shown::Generated(0), made_at, last: false, of: source.clone() });
                 // The title's next frame, sent whole, and the picture due in the middle of it.
                 for _ in 0..6 {
                     assert!(p.makes.run(host, None, |list| crate::host::test_work(host, list, 5)));
                 }
                 // (The kept picture waits for the list that made it, not for these.)
                 let last = p.makes.sent;
-                p.show(host, &Due { shown: Shown::Kept, made_at, of: source });
+                p.show(host, &Due { shown: Shown::Kept, made_at, last: true, of: source });
                 let (fence, value) = match (&p.shows, own) {
                     (Some(shows), true) => (shows.fence.clone(), shows.sent),
                     _ => (p.makes.fence.clone(), p.makes.sent),

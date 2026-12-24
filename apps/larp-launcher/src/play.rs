@@ -401,12 +401,33 @@ fn mode_of(upscaler: &str, prefix: &str) -> Option<&'static str> {
     crate::profiles::MODES.into_iter().find(|m| *m == mode)
 }
 
+/// The pictures a second MVFG can be asked to reach.
+pub const FG_TARGETS: [&str; 3] = ["30", "40", "60"];
+
+/// MVFG's multipliers in tenths: 1.1x to 4x.
+pub const FG_TENTHS: std::ops::RangeInclusive<u32> = 11..=40;
+
+/// A multiplier in tenths as the game's file has it: `1.2x`, `2x`.
+pub fn fg_times(tenths: u32) -> String {
+    if tenths.is_multiple_of(10) { format!("{}x", tenths / 10) } else { format!("{}.{}x", tenths / 10, tenths % 10) }
+}
+
+/// Which multiplier in tenths `rate` is, written as [`fg_times`] writes it.
+pub fn fg_tenths(rate: &str) -> Option<u32> {
+    FG_TENTHS.into_iter().find(|&n| fg_times(n) == rate)
+}
+
+/// Whether MVFG takes `rate`: a multiplier (`1.2x`) or pictures a second to reach (`auto 30`).
+fn fg_rate(rate: &str) -> bool {
+    fg_tenths(rate).is_some() || rate.strip_prefix("auto ").is_some_and(|n| FG_TARGETS.contains(&n))
+}
+
 /// A frame-generation choice as the picker names it (`dlss 4x` is "DLSS 4\u{d7}").
 pub fn fg_label(choice: &str) -> String {
     match choice.split_once(' ') {
         Some(("dlss", n)) => format!("DLSS {}", n.replace('x', "\u{d7}")),
         Some(("fsr", n)) => format!("FSR {}", n.replace('x', "\u{d7}")),
-        Some(("mvfg", n)) => format!("MVFG {}", n.replace('x', "\u{d7}")),
+        Some(("mvfg", n)) => format!("MVFG {}", n.replace('x', "\u{d7}").replace("auto", "Auto")),
         Some(("xess", n)) => format!("Intel XeSS {}", n.replace('x', "\u{d7}")),
         Some(("helixsr", n)) => format!("HelixSR {}", n.replace('x', "\u{d7}")),
         _ if choice == "off" => "off".to_owned(),
@@ -422,7 +443,8 @@ pub fn fg_label(choice: &str) -> String {
 /// run). `intel` is `None` where the card is not known yet: a XeSS 3x/4x ask
 /// is then left as requested.
 pub fn fg_actual(choice: &str, nvidia: bool, intel: Option<bool>, xess_runtime: bool, upscaler: bool, helix: bool) -> (String, Option<&'static str>) {
-    let known = matches!(choice, "off" | "fsr 2x" | "fsr 3x" | "fsr 4x" | "mvfg 2x" | "mvfg 3x" | "mvfg 4x" | "dlss 2x" | "dlss 3x" | "dlss 4x" | "xess 2x" | "xess 3x" | "xess 4x" | HELIX_FG);
+    let known = matches!(choice, "off" | "fsr 2x" | "fsr 3x" | "fsr 4x" | "dlss 2x" | "dlss 3x" | "dlss 4x" | "xess 2x" | "xess 3x" | "xess 4x" | HELIX_FG)
+        || choice.strip_prefix("mvfg ").is_some_and(fg_rate);
     if !known {
         return ("off".into(), Some("not a frame-generation choice this launcher knows"));
     }
@@ -464,10 +486,8 @@ fn frame_generation_on(file: &mut Values, choice: &str, nvidia: bool, helix: boo
         "fsr 4x" => ("fsr", "4x"),
         "dlss 3x" => ("mvfg", "3x"),
         "dlss 4x" => ("mvfg", "4x"),
-        "mvfg 2x" => ("mvfg", "2x"),
-        "mvfg 3x" => ("mvfg", "3x"),
-        "mvfg 4x" => ("mvfg", "4x"),
         HELIX_FG if helix => ("helixsr", "2x"),
+        _ if let Some(rate) = choice.strip_prefix("mvfg ").filter(|r| fg_rate(r)) => ("mvfg", rate),
         _ => {
             if !nvidia {
                 file.push(("frame_generator", "fsr".into()));
@@ -1157,8 +1177,13 @@ pub fn sync_from_game(s: &mut Settings, layer: Option<&Layer>) -> Vec<&'static s
         (Some(n @ ("2x" | "3x" | "4x")), Some(g @ ("fsr" | "dlss" | "mvfg"))) => {
             put(s, "frame_generation", format!("{g} {n}"));
         }
+        (Some(n), Some("mvfg")) if fg_rate(n) => put(s, "frame_generation", format!("mvfg {n}")),
+        // (A rate only MVFG makes, left from it: the others make the next whole one of it.)
+        (Some(n), Some(g @ ("fsr" | "dlss"))) if fg_rate(n) => {
+            put(s, "frame_generation", format!("{g} {}x", fg_tenths(n).map_or(2, |t| t.div_ceil(10))));
+        }
         // (It makes 2x, whatever F10's other row asks for.)
-        (Some("2x" | "3x" | "4x"), Some("helixsr")) => put(s, "frame_generation", HELIX_FG.to_owned()),
+        (Some(n), Some("helixsr")) if fg_rate(n) => put(s, "frame_generation", HELIX_FG.to_owned()),
         _ => {}
     }
     if let Some(v) = get(&file, "exposure") {
@@ -2014,7 +2039,7 @@ mod tests {
             ("language", &["auto", "en", "pt-BR", "es", "de", "fr", "pl", "tr", "zh-CN", "zh-TW"]),
             ("frame_rate", &["30", "40", "60"]),
             ("sharpening", &["default", "off", "0.2", "0.4", "0.6", "0.8", "1", "1.25", "1.5", "1.75", "2"]),
-            ("frame_generation", &["off", "fsr 2x", "mvfg 2x", "mvfg 3x", "mvfg 4x", "dlss 2x", "dlss 3x", "dlss 4x", "xess 2x", "xess 3x", "xess 4x", "helixsr 2x"]),
+            ("frame_generation", &["off", "fsr 2x", "mvfg auto 30", "mvfg auto 40", "mvfg auto 60", "mvfg 1.1x", "mvfg 1.2x", "mvfg 2x", "mvfg 2.5x", "mvfg 3x", "mvfg 3.9x", "mvfg 4x", "dlss 2x", "dlss 3x", "dlss 4x", "xess 2x", "xess 3x", "xess 4x", "helixsr 2x"]),
             ("exposure", &["-2", "-1.5", "-1", "-0.75", "-0.5", "-0.25", "0", "0.25", "0.5", "0.75", "1", "1.5", "2"]),
             ("world_lod", &["keep", "default", "0.5"]),
             ("texture_detail", &["full", "1 level down", "2 levels down"]),
@@ -2537,7 +2562,7 @@ mod tests {
         sync_from_game(&mut s, Some(&layer));
         assert_eq!(s.get("frame_generation"), "fsr 4x");
         // Every generator and multiplier of the menu's comes back as picked, and XeSS as the upscaler.
-        for (generator, factor) in [("mvfg", "2x"), ("mvfg", "3x"), ("mvfg", "4x"), ("dlss", "2x"), ("dlss", "3x"), ("dlss", "4x")] {
+        for (generator, factor) in [("mvfg", "2x"), ("mvfg", "1.2x"), ("mvfg", "auto 30"), ("mvfg", "3x"), ("mvfg", "4x"), ("dlss", "2x"), ("dlss", "3x"), ("dlss", "4x")] {
             set_ini_values(&data.join("settings.ini"), &vec![("frame_generator", generator.into()), ("frame_generation", factor.into())])
                 .unwrap();
             sync_from_game(&mut s, Some(&layer));
@@ -3595,6 +3620,19 @@ mod frame_generation_tests {
             frame_generation_on(&mut file, choice, true, true);
             assert_eq!(file, [("frame_generation", "off".to_owned())], "{choice}");
         }
+    }
+
+    /// MVFG takes every tenth from 1.1x to 4x and the targets, and nothing else.
+    #[test]
+    fn mvfg_takes_any_rate() {
+        for (rate, taken) in [("1.1x", true), ("2.5x", true), ("4x", true), ("auto 30", true), ("auto 60", true), ("1x", false), ("4.1x", false), ("2.0x", false), ("auto 35", false), ("auto", false), ("", false)] {
+            let choice = format!("mvfg {rate}");
+            let mut file = Values::new();
+            frame_generation_on(&mut file, &choice, false, false);
+            assert_eq!(file.contains(&("frame_generation", rate.to_owned())), taken, "{choice}");
+            assert_eq!(fg_actual(&choice, false, None, false, true, false).1.is_none(), taken, "{choice}");
+        }
+        assert_eq!((fg_label("mvfg auto 30"), fg_label("mvfg 1.2x")), ("MVFG Auto 30".to_owned(), "MVFG 1.2\u{d7}".to_owned()));
     }
 
     /// Without one, DLSS's frame generation cannot run: 2x goes to FSR, 3x and 4x to motion

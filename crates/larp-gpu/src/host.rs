@@ -2171,7 +2171,7 @@ fn limits_line() {
     };
     let generated = match (crate::xefg::status(), crate::dlssfg::running(), crate::dlssfg::generated_each()) {
         (Some((_, shown)), ..) => format!("XeSS {shown}x"),
-        (None, Some(by), each @ 1..) => format!("{} {}x", by.name(), each + 1),
+        (None, Some(by), 1..) => format!("{} {}", by.name(), crate::dlssfg::times()),
         _ => "off".to_owned(),
     };
     let (_, full) = crate::cardmem::full_card();

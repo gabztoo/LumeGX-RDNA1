@@ -38,8 +38,9 @@ struct Meter {
 /// What is known of the card's memory for the row picked (`crate::settings::vram`).
 #[derive(Clone, Default)]
 struct Memory {
-    /// The line under the meter: its text's key.
+    /// The line under the meter: its text's key; for a slider the figure of each value against the default.
     line: Option<&'static str>,
+    totals: Vec<Option<String>>,
     /// Beside each value listed, what it takes more or less than the value the option has.
     figures: Vec<Option<(String, Ordering)>>,
 }
@@ -60,7 +61,9 @@ fn memory(s: &State, item: &Item) -> Memory {
     }
     let context = vram::context(s, key);
     let names: Vec<Option<String>> = picks(opt).iter().map(|&p| vram::name(opt, p)).collect();
-    let from = vram::name(opt, opt.wanted);
+    // A slider has no list to stand beside: its line has the value against the first, off.
+    let slider = is_slider(opt);
+    let from = if slider { names.first().cloned().flatten() } else { vram::name(opt, opt.wanted) };
     let known: Vec<Option<(i32, i32)>> = names
         .iter()
         .map(|to| match (&from, to) {
@@ -73,11 +76,15 @@ fn memory(s: &State, item: &Item) -> Memory {
     let line = Some(match () {
         () if measuring => "look.vram.measuring",
         () if dropped => "look.vram.again",
-        () if any => "look.vram.known",
+        () if any && !slider => "look.vram.known",
         () => "look.vram.none",
     });
+    if slider {
+        let totals = if measuring || dropped { Vec::new() } else { known.iter().map(|f| f.map(vram::text)).collect() };
+        return Memory { line, totals, figures: Vec::new() };
+    }
     let figures = known.iter().map(|f| f.map(|f| (vram::text(f), (f.0 + f.1).cmp(&0)))).collect();
-    Memory { line, figures }
+    Memory { line, totals: Vec::new(), figures }
 }
 
 fn impact_of(s: &State, item: &Item) -> Option<&'static Impact> {
@@ -217,10 +224,12 @@ impl Impacts {
         }
         // The card's memory: what the figures are, or why there are none.
         let Some(line) = m.memory.line else { return 88.0 };
+        let total = m.memory.totals.get(choosing.unwrap_or(m.now)).and_then(Option::as_ref);
+        let text = total.map_or_else(|| t(line).to_owned(), |mb| larp_core::i18n::format("look.vram.total", &[mb]));
         let font = (BODY_FACE, geo.px(21.0), 400);
         let mut high = 78.0;
-        for l in c.wrap(t(line), font, geo.s(x1 - x0)) {
-            c.text(geo.x(x0), geo.y(y + high), &l, font, SUB);
+        for l in c.wrap(&text, font, geo.s(x1 - x0)) {
+            c.text(geo.x(x0), geo.y(y + high), &l, font, if total.is_some() { TEXT } else { SUB });
             high += (27.0 * geo.text).max(28.0);
         }
         high + 10.0
@@ -251,7 +260,7 @@ impl Impacts {
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{LANGUAGE, layout_faults};
+    use super::super::tests::{RATES, layout_faults};
     use super::*;
 
     /// The state with the option `key` at `choice` (none: its default) and its row picked.
@@ -307,7 +316,7 @@ mod tests {
     /// Every row with a meter, in every language: no text past an edge or over another.
     #[test]
     fn the_meter_holds_in_every_language() {
-        let _one = LANGUAGE.lock().unwrap_or_else(|e| e.into_inner());
+        let _one = RATES.lock().unwrap_or_else(|e| e.into_inner());
         let mut faults = Vec::new();
         for lang in ["en", "de", "es", "fr", "pl", "pt-BR", "tr", "zh-CN", "zh-TW"] {
             larp_core::i18n::initialize(Some(lang));
@@ -367,7 +376,7 @@ mod tests {
     #[ignore = "writes pictures; run with LARP_MENU_METERS"]
     fn meter_pictures() {
         let Some(dir) = std::env::var_os("LARP_MENU_METERS") else { return };
-        let _one = LANGUAGE.lock().unwrap_or_else(|e| e.into_inner());
+        let _one = RATES.lock().unwrap_or_else(|e| e.into_inner());
         for (n, (key, choice, lang, text, choosing)) in [
             ("draw_scale", Some("60%"), "en", "small", None),
             ("upscaler_mode", Some("quality"), "en", "small", Some(0)),
