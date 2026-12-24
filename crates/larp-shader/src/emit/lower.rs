@@ -3246,6 +3246,34 @@ fn half_outputs(io: &StageIo, outputs: &[SigElement]) -> HashMap<u8, (bool, Opti
         .collect()
 }
 
+/// The 16-bit per-vertex outputs a mesh program exports as the two halves of one dword, or
+/// (one to a dword) as neighbours in one export: pairs of components (`row * 4 + column`), the
+/// low half's first ([`super::mesh_records`]). None twice.
+pub(super) fn half_pairs(io: &StageIo, outputs: &[SigElement]) -> Vec<(u32, u32)> {
+    let halves = half_outputs(io, outputs);
+    let packs: Vec<(u8, Option<u8>)> = halves.iter().filter(|(_, h)| h.0).map(|(&r, h)| (r, h.1)).collect();
+    let mut rows: Vec<(u8, bool)> = halves.iter().map(|(&r, h)| (r, h.0)).collect();
+    rows.sort_unstable();
+    let declared = |(row, col): (u8, u8)| {
+        let here = |e: &&SigElement| e.half && e.row == Some(u32::from(row)) && col >= e.col && col < e.col + e.cols;
+        outputs.iter().find(here).map(|_| u32::from(row) * 4 + u32::from(col))
+    };
+    let mut pairs: Vec<(u32, u32)> = Vec::new();
+    for (row, pack2) in rows {
+        for k in 0..if pack2 { 4 } else { 2 } {
+            let of = |h: u8| if pack2 { packed_half(outputs, &packs, row, h) } else { Some((row, h)) };
+            let (Some(low), Some(high)) = (of(2 * k).and_then(declared), of(2 * k + 1).and_then(declared)) else {
+                continue;
+            };
+            let taken = |c: u32| pairs.iter().any(|&(a, b)| a == c || b == c);
+            if low != high && !taken(low) && !taken(high) {
+                pairs.push((low, high));
+            }
+        }
+    }
+    pairs
+}
+
 /// Pixel inputs packing two 16-bit rows per dword whose second row the
 /// metadata leaves out (`row2` = `row`): as for outputs
 /// ([`half_outputs`]), the next 16-bit row of the signature that no input
@@ -3764,12 +3792,9 @@ impl<'a> Lower<'a> {
             mesh_counts,
             alloc_region,
             records: match &x.native.io {
-                StageIo::Ms(ms) if MESH_RECORDS.get() => Some(super::mesh_records::MeshRecordLayout::new(
-                    &x.outputs,
-                    &x.prims,
-                    ms.max_vertices,
-                    ms.max_primitives,
-                )),
+                StageIo::Ms(ms) if MESH_RECORDS.get() => {
+                    Some(super::mesh_records::MeshRecordLayout::of(ms, &x.native.io, &x.outputs, &x.prims))
+                }
                 _ => None,
             },
             record_base: None,
@@ -7586,7 +7611,8 @@ impl<'a> Lower<'a> {
         let component = super::mesh_records::MeshRecordLayout::component(row, el.col + col);
         // Only declared components have a plane; this layout was built from these very
         // outputs, so one without is a signature the record cannot hold.
-        let Some(plane) = layout.plane_of(primitive, component) else {
+        // (halves that share a plane go by [`Self::record_halves`])
+        let Some((plane, None)) = layout.place_of(primitive, component) else {
             return Err("mesh records: an output its signature does not declare");
         };
         // Component-major, so neighbouring threads store side by side.
@@ -7597,8 +7623,8 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
-    /// Mesh with records: stores `values` from dword `dword` of the group's record on.
-    fn record_store(&mut self, block: usize, dword: V, values: &[V]) {
+    /// The records' view and the byte in it of dword `dword` of the group's record.
+    fn record_place(&mut self, block: usize, dword: V) -> (V, V) {
         let base = match self.record_base {
             Some(b) => b,
             None => {
@@ -7616,7 +7642,22 @@ impl<'a> Lower<'a> {
         let handle = self.s.root_uav_handle(super::mesh_records::SLOT_MESH_RECORDS);
         let four = self.s.m.i32(4);
         let offset = self.s.m.bin(block, Bin::Mul, dword, four);
-        let at = self.s.m.bin(block, Bin::Add, base, offset);
+        (handle, self.s.m.bin(block, Bin::Add, base, offset))
+    }
+
+    /// Mesh with records: dword `dword` of the group's record, as this lane left it.
+    fn record_load(&mut self, block: usize, dword: V) -> V {
+        let (handle, at) = self.record_place(block, dword);
+        let (undef, mask, align) = (self.s.m.undef(self.s.t.i32), self.s.m.i8(1), self.s.m.i32(4));
+        let ret = self.s.t.res_ret;
+        let l = self.s.op(block, "rawBufferLoad.f32", Attr::ReadOnly, ret, 139, &[handle, at, undef, mask, align]);
+        let f = self.s.m.extract(block, l, 0);
+        self.s.m.cast(block, Cast::Bitcast, f, self.s.t.i32)
+    }
+
+    /// Mesh with records: stores `values` from dword `dword` of the group's record on.
+    fn record_store(&mut self, block: usize, dword: V, values: &[V]) {
+        let (handle, at) = self.record_place(block, dword);
         let undef = self.s.m.undef(self.s.t.i32);
         let mut words = [undef; 4];
         words[..values.len()].copy_from_slice(values);
@@ -16342,8 +16383,28 @@ impl<'a> Lower<'a> {
             (true, false) => ("storeVertexOutput", 171),
             (true, true) => ("storePrimitiveOutput", 172),
         };
+        // Halves that share a plane of the record: per plane the dwords that hold its low and
+        // its high half, and which half of them it is.
+        let mut shared: Vec<(u32, [Option<(V, bool)>; 2])> = Vec::new();
         for (id, col, value, half) in stores {
             let mut x = self.i32_of(value)?;
+            if let Some(high) = half
+                && mesh
+                && matches!(self.records, Some(Ok(_)))
+            {
+                let el = &mut elements(self, primitive)[id];
+                el.usage |= 1 << col;
+                let component = super::mesh_records::MeshRecordLayout::component(el.row.unwrap_or(0), el.col + col);
+                let Some(Ok(layout)) = &self.records else { unreachable!("records") };
+                if let Some((plane, Some(upper))) = layout.place_of(primitive, component) {
+                    let at = shared.iter().position(|s| s.0 == plane).unwrap_or_else(|| {
+                        shared.push((plane, [None; 2]));
+                        shared.len() - 1
+                    });
+                    shared[at].1[usize::from(upper)] = Some((x, high));
+                    continue;
+                }
+            }
             if let Some(high) = half {
                 // An f16 half, declared a 32-bit float on the host.
                 let c = self.cur;
@@ -16396,8 +16457,41 @@ impl<'a> Lower<'a> {
                 &args,
             );
         }
+        for (plane, halves) in shared {
+            self.record_halves(primitive, plane, halves);
+        }
         self.end_guarded(at, &[]);
         Ok(())
+    }
+
+    /// Mesh with records: stores the halves of plane `plane` that this export brings, each as a
+    /// dword and which half of it, the bits as they are. One the export lacks keeps what this
+    /// lane, the only one to write its vertex, put there before.
+    fn record_halves(&mut self, primitive: bool, plane: u32, halves: [Option<(V, bool)>; 2]) {
+        let (c, index) = (self.cur, self.mesh_thread());
+        let Some(Ok(layout)) = &self.records else { unreachable!("records without a layout") };
+        let (first, count) = layout.plane(primitive);
+        let at = self.s.m.i32(first + plane * count);
+        let at = self.s.m.bin(c, Bin::Add, at, index);
+        if let [Some((low, false)), Some((high, true))] = halves
+            && low == high
+        {
+            return self.record_store(c, at, &[low]);
+        }
+        let (k16, below, above) = (self.s.m.i32(16), self.s.m.i32(0xFFFF), self.s.m.i32(0xFFFF_0000));
+        let old = halves.iter().any(Option::is_none).then(|| self.record_load(c, at));
+        let low = match (halves[0], old) {
+            (Some((x, false)), _) => self.s.m.bin(c, Bin::And, x, below),
+            (Some((x, true)), _) => self.s.m.bin(c, Bin::LShr, x, k16),
+            (None, old) => self.s.m.bin(c, Bin::And, old.expect("read"), below),
+        };
+        let high = match (halves[1], old) {
+            (Some((x, false)), _) => self.s.m.bin(c, Bin::Shl, x, k16),
+            (Some((x, true)), _) => self.s.m.bin(c, Bin::And, x, above),
+            (None, old) => self.s.m.bin(c, Bin::And, old.expect("read"), above),
+        };
+        let both = self.s.m.bin(c, Bin::Or, low, high);
+        self.record_store(c, at, &[both]);
     }
 
     /// Mesh: `exp prim` as the lane's primitive. Bit 31 culls it (all

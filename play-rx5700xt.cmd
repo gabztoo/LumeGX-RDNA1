@@ -70,9 +70,6 @@ if not defined LARP_STREAM_BUDGET set "LARP_STREAM_BUDGET=auto"
 if not defined LARP_PIPELINE_HOLD set "LARP_PIPELINE_HOLD=drawn"
 if not defined LARP_PIPELINE_BACKGROUND_THREADS set "LARP_PIPELINE_BACKGROUND_THREADS=2"
 if not defined LARP_DSTORAGE_WORKERS set "LARP_DSTORAGE_WORKERS=4"
-rem Records drawn plain whose pixel program reads barycentrics take the corner weights from the
-rem vertex shader, with no geometry stage (about 0.7 ms less mesh drawing). 0 turns it off.
-if not defined LARP_RECORDS_CORNER_WEIGHTS set "LARP_RECORDS_CORNER_WEIGHTS=1"
 if not defined LARP_FSR_PATH if exist "%HERE%target\release\fsr\amd_fidelityfx_loader_dx12.dll" set "LARP_FSR_PATH=%HERE%target\release\fsr"
 if not defined LARP_FSR_PATH (
   echo No FSR: put amd_fidelityfx_loader_dx12.dll and the other amd_fidelityfx_*_dx12.dll in 1>&2

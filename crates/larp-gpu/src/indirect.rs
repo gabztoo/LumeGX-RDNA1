@@ -67,11 +67,9 @@ cbuffer Record : register(b0) {
     uint parts;
     // Bit 6 of has_count, with bit 4: the records batched (`crate::draw`
     // `State::flush_mesh`): one part a record, its records' place taken
-    // from `alloc[0]` (rb bytes a group, from ring_lo/ring_hi on, at most
-    // ring_bytes), its address written before the dispatch's and the
-    // draw's words, BATCH_WORDS words a record. Bit 7: the batch's start,
-    // `alloc[0]` back to rb's bytes, or with bit 8 left where the batch
-    // before ended (the second of a pair takes what the first left). Bit 10,
+    // from the counter of `pair` (rb bytes a group, from ring_lo/ring_hi on,
+    // at most ring_bytes), its address written before the dispatch's and
+    // the draw's words, BATCH_WORDS words a record. Bit 10,
     // in a batched record: a second set of arguments follows those of all
     // the records, with the groups of a record the ring had no room for, at
     // the ring's start (empty for the others): it runs after the batch,
@@ -83,6 +81,11 @@ cbuffer Record : register(b0) {
     uint ring_hi;
     uint ring_bytes;
     uint spare;
+    // A pair of batches: the first one's records start at the ring's start,
+    // the second takes what the first left (bit 11 of has_count). Bits 0 to
+    // 15: its counter, bits 24 to 31: a tag, 1 to 255, which the pair that
+    // had the counter before it did not have.
+    uint pair;
 };
 StructuredBuffer<uint> src_args : register(t0);
 StructuredBuffer<uint> count_buf : register(t1);
@@ -98,11 +101,15 @@ static const uint GROUPS = 1u << 20;
 static const uint SPLIT = 2;
 static const uint RECORD_WORDS = 8;
 static const uint BATCH_WORDS = 12;
-// Word 0: the batch's place in the ring, word 1: all its records asked for,
-// both in ROOM bytes. From PLACES on: each record's place in bytes (word
-// PLACES - 1 stays 0).
+// From PLACES on: each record's place in bytes (word PLACES - 1 stays 0).
+// From COUNTERS on, four words a counter: what of the ring a pair has taken,
+// then what its first and its second batch asked for, in ROOM bytes. The
+// high byte of each is the tag of the pair that wrote it; with another
+// pair's the word counts as 0, so that nothing has to set it back.
 RWStructuredBuffer<uint> alloc : register(u2);
 static const uint PLACES = 16;
+static const uint COUNTERS = 2064;
+static const uint TAG = 0xff000000u;
 // Bit 9 of has_count: a whole batch in one dispatch, one record a thread.
 // Per record: args offset, count offset, has count, place index, groups a
 // part, corners, bytes a group.
@@ -364,21 +371,36 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             uint total = 0;
             [unroll] for (uint j = 0; j < 8; ++j) total += room_sums[j];
             uint end = ring_bytes / ROOM;
+            uint tag = pair & TAG;
+            uint taken = COUNTERS + 4u * (pair & 0xffffu);
+            uint held = 0;
             uint at = 0;
             room_whole = total == 0u ? 1u : 0u;
             if (total != 0u) {
+                uint word = taken + ((has_count & 2048u) != 0 ? 2u : 1u);
                 uint was;
-                InterlockedAdd(alloc[1], total, was);
-                InterlockedMax(budget[11], was + total, was);
-                InterlockedOr(alloc[0], 0, at);
+                InterlockedOr(alloc[word], 0, was);
+                uint asked;
+                [loop] while (true) {
+                    asked = min(((was & TAG) == tag ? was & ~TAG : 0u) + min(total, ~TAG), ~TAG);
+                    uint old;
+                    InterlockedCompareExchange(alloc[word], was, tag | asked, old);
+                    if (old == was) break;
+                    was = old;
+                }
+                InterlockedMax(budget[11], asked, was);
+                // (`held`: the word as it is, `at`: what it says)
+                InterlockedOr(alloc[taken], 0, held);
+                at = (held & TAG) == tag ? held & ~TAG : 0u;
                 while (at <= end && end - at >= total) {
                     uint old;
-                    InterlockedCompareExchange(alloc[0], at, at + total, old);
-                    if (old == at) {
+                    InterlockedCompareExchange(alloc[taken], held, tag | (at + total), old);
+                    if (old == held) {
                         room_whole = 1u;
                         break;
                     }
-                    at = old;
+                    held = old;
+                    at = (held & TAG) == tag ? held & ~TAG : 0u;
                 }
             }
             room_at = at;
@@ -397,9 +419,10 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
                     }
                     if (next == at) break;
                     uint old;
-                    InterlockedCompareExchange(alloc[0], at, next, old);
-                    if (old == at) break;
-                    at = old;
+                    InterlockedCompareExchange(alloc[taken], held, tag | next, old);
+                    if (old == held) break;
+                    held = old;
+                    at = (held & TAG) == tag ? held & ~TAG : 0u;
                 }
                 uint was;
                 if (again) InterlockedAdd(budget[3], lost, was);
@@ -752,7 +775,7 @@ pub(crate) fn mesh_records_args(
     let bytes = u64::from(records) * u64::from(parts) * RECORD_PART_BYTES;
     let (dst, at) = list.indirect_slot(bytes)?;
     let how = if indexed { RECORDS | RECORDS_INDEXED } else { RECORDS };
-    clamp_into_at(list, c, (&dst, at), budget, src, count, spec, how, [per_part, corners, parts, 0, 0, 0, 0, 0])
+    clamp_into_at(list, c, (&dst, at), budget, src, count, spec, how, [per_part, corners, parts, 0, 0, 0, 0, 0, 0])
         .then_some((dst, at))
 }
 
@@ -770,6 +793,11 @@ pub(crate) const BATCH_DRAW_WORDS_AT: u64 = 28;
 const PLACES: u64 = 16;
 pub(crate) const MOST_PLACES: usize = 1024;
 const PLACE_WORDS: usize = 2 * MOST_PLACES;
+/// The pairs' counters after them, four words each (`COUNTERS` in the clamp).
+const PAIR_COUNTERS: u32 = 2048;
+const COUNTERS_AT: usize = PLACES as usize + PLACE_WORDS;
+const _: () = assert!((COUNTERS_AT + 4 * PAIR_COUNTERS as usize) * 4 <= PLACE_BYTES as usize);
+const PLACE_BYTES: u64 = 1 << 16;
 
 /// Address of record `k`'s place word, or of a word that is always 0.
 pub(crate) fn mesh_place(k: Option<usize>) -> Option<u64> {
@@ -780,13 +808,19 @@ pub(crate) fn mesh_place(k: Option<usize>) -> Option<u64> {
 /// The batched records' allocation words (words 0 and 1: what of the ring a
 /// batch has taken and asked for, in 256 bytes), made on first use: 64 KiB, zeroed by D3D12.
 fn alloc_gpu() -> Option<u64> {
+    place_words().map(|(_, gpu)| *gpu)
+}
+
+/// The batched records' place words and counters, and their address, made on first use and zeroed
+/// by D3D12.
+pub(crate) fn place_words() -> Option<&'static (ID3D12Resource, u64)> {
     static MADE: crate::madeonce::MadeOnce<(ID3D12Resource, u64)> = crate::madeonce::MadeOnce::new();
-    MADE.get_or_try("mesh records' batch allocation", crate::shortmem::Of::Card, 1 << 16, || {
+    MADE.get_or_try("mesh records' batch allocation", crate::shortmem::Of::Card, PLACE_BYTES, || {
         let host = host().ok_or(crate::madeonce::Not::Off)?;
         let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-            Width: 1 << 16,
+            Width: PLACE_BYTES,
             Height: 1,
             DepthOrArraySize: 1,
             MipLevels: 1,
@@ -810,28 +844,31 @@ fn alloc_gpu() -> Option<u64> {
     .map(|(_, gpu)| *gpu)
 }
 
-/// Records, in `list`, the start of a batch of mesh records: the ring's
-/// place back to 0, or with `after` left where the list's batch before
-/// ended (the caller orders it before the batch's clamps).
-pub(crate) fn mesh_records_batch_start(list: &HostList, after: bool) -> bool {
-    let (Some(c), Some(budget), Some(alloc)) = (clamp(), list.budget(), alloc_gpu()) else {
-        return false;
-    };
-    let mut constants = [0u32; CONSTANTS];
-    constants[4] = if after { BATCH_START | BATCH_AFTER } else { BATCH_START };
-    // SAFETY: an open list; our root signature and pipeline; live buffers.
-    unsafe {
-        let l = &list.list();
-        l.SetComputeRootSignature(&c.root);
-        l.SetPipelineState(&c.pso);
-        l.SetComputeRoot32BitConstants(0, CONSTANTS as u32, constants.as_ptr().cast(), 0);
-        l.SetComputeRootShaderResourceView(1, budget);
-        l.SetComputeRootShaderResourceView(2, budget);
-        l.SetComputeRootUnorderedAccessView(3, budget);
-        l.SetComputeRootUnorderedAccessView(4, budget);
-        l.SetComputeRootUnorderedAccessView(5, alloc);
-        l.SetComputeRootShaderResourceView(6, budget);
-        l.Dispatch(1, 1, 1);
+/// Two batches that share the ring, or one alone: what their records take is counted in words of
+/// their own ([`place_words`]), which need no setting back: a word another pair wrote counts as 0.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub(crate) struct Pair {
+    /// `pair` in the clamp.
+    word: u32,
+    /// The batch is the second: it takes what the first left.
+    pub second: bool,
+}
+
+impl Pair {
+    /// The next pair, on its first batch.
+    pub(crate) fn next() -> Self {
+        static PAIRS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        Self::numbered(PAIRS.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+    }
+
+    /// The counters go round (some thirty frames of play), and with each round the tag changes: it
+    /// comes back after 255 rounds.
+    fn numbered(n: u32) -> Self {
+        Self { word: (n % PAIR_COUNTERS) | ((1 + n / PAIR_COUNTERS % 255) << 24), second: false }
+    }
+
+    fn how(self) -> u32 {
+        if self.second { SECOND_OF_PAIR } else { 0 }
     }
     true
 }
@@ -854,6 +891,7 @@ pub(crate) fn mesh_records_batch_args(
     (per_part, corners, rb): (u32, u32, u32),
     (ring, ring_bytes): (u64, u64),
     k: usize,
+    pair: Pair,
     again: bool,
 ) -> Option<Clamped> {
     let spec = (10, stride, 1);
@@ -872,8 +910,9 @@ pub(crate) fn mesh_records_batch_args(
         (ring >> 32) as u32,
         ring_bytes.min(u64::from(u32::MAX)) as u32,
         k.min(PLACE_WORDS - 1) as u32,
+        pair.word,
     ];
-    let how = RECORDS | RECORDS_BATCHED | if again { RECORDS_AGAIN } else { 0 };
+    let how = RECORDS | RECORDS_BATCHED | pair.how() | if again { RECORDS_AGAIN } else { 0 };
     record_clamp_at(c, &list.list(), (&dst, at), budget, src, count, spec, how, words)
         .then_some((dst, at, at + BATCH_RECORD_BYTES))
 }
@@ -909,12 +948,13 @@ pub(crate) fn mesh_batch_clamps(
     list: &HostList,
     items: &[FoldItem<'_>],
     (ring, ring_bytes): (u64, u64),
+    pair: Pair,
     again: bool,
 ) -> Vec<Option<Clamped>> {
     if !fold_on() {
         return items
             .iter()
-            .map(|it| mesh_records_batch_args(list, it.src, it.count, it.stride, it.sizes, (ring, ring_bytes), it.k, again))
+            .map(|it| mesh_records_batch_args(list, it.src, it.count, it.stride, it.sizes, (ring, ring_bytes), it.k, pair, again))
             .collect();
     }
     let mut out: Vec<Option<Clamped>> = (0..items.len()).map(|_| None).collect();
@@ -998,7 +1038,7 @@ pub(crate) fn mesh_batch_clamps(
             first.stride,
             n as u32,
             0,
-            RECORDS | RECORDS_BATCHED | RECORDS_FOLDED | if again { RECORDS_AGAIN } else { 0 },
+            RECORDS | RECORDS_BATCHED | RECORDS_FOLDED | pair.how() | if again { RECORDS_AGAIN } else { 0 },
             0,
             first.sizes.0.min(most_record_groups()),
             first.sizes.1,
@@ -1008,6 +1048,7 @@ pub(crate) fn mesh_batch_clamps(
             (ring >> 32) as u32,
             ring_bytes.min(u64::from(u32::MAX)) as u32,
             0,
+            pair.word,
         ];
         // SAFETY: a live D3D12 buffer resource.
         let dst_gpu = unsafe { dst.GetGPUVirtualAddress() } + at;
@@ -1021,8 +1062,8 @@ pub(crate) fn mesh_batch_clamps(
 /// Words of the clamp's constants (`b0`): the mesh records' three
 /// ([`mesh_records_args`]: groups a part, vertices a draw, parts a record),
 /// then the batched records' five ([`mesh_records_batch_args`]: bytes a
-/// group, the ring's address and bytes, one spare).
-const CONSTANTS: usize = 14;
+/// group, the ring's address and bytes, one spare) and their pair ([`Pair`]).
+const CONSTANTS: usize = 15;
 
 /// Bits of the clamp's `has_count`.
 const IN_PARTS: u32 = 4;
@@ -1040,6 +1081,8 @@ const BATCH_AFTER: u32 = 256;
 const RECORDS_FOLDED: u32 = 512;
 /// With [`RECORDS_BATCHED`]: and the arguments of a second run for what the ring has no room for.
 const RECORDS_AGAIN: u32 = 1024;
+/// With [`RECORDS_BATCHED`]: the second batch of its pair ([`Pair::second`]).
+const SECOND_OF_PAIR: u32 = 2048;
 /// The check of a record executed as made ([`record_check`]).
 #[cfg(feature = "diagnostics")]
 const CHECK: u32 = 8;
@@ -1234,7 +1277,7 @@ pub(crate) fn record_check(list: &HostList, (src, src_offset): (&ID3D12Resource,
         return false;
     }
     list.note_op(|| "check (ours, the group counts of a record executed as made by its count's bound)".to_owned());
-    let constants = [2u32, 12, 1, args_offset, CHECK, tag, 0, 0, 0, 0, 0, 0, 0, 0];
+    let constants = [2u32, 12, 1, args_offset, CHECK, tag, 0, 0, 0, 0, 0, 0, 0, 0, 0];
     // SAFETY: an open list; our root signature and pipeline; the record's
     // buffer and the list's budget words, live. Nothing is written but the
     // budget's words 7 and 8, by atomics.
@@ -1278,7 +1321,7 @@ fn clamp_into_at(
     count: Option<(&ID3D12Resource, u64)>,
     spec: (u32, u32, u32),
     how: u32,
-    records_words: [u32; 8],
+    records_words: [u32; 9],
 ) -> bool {
     let recorded = record_clamp_at(c, &list.list(), (dst, at), budget, src, count, spec, how, records_words);
     if recorded {
@@ -1302,7 +1345,7 @@ fn record_clamp_at(
     count: Option<(&ID3D12Resource, u64)>,
     (kind, stride, records): (u32, u32, u32),
     how: u32,
-    records_words: [u32; 8],
+    records_words: [u32; 9],
 ) -> bool {
     let Some(bytes) = validate_layout(
         (kind, stride, records),
@@ -1348,7 +1391,7 @@ fn record_clamp_at(
         }
         None => (src_gpu, 0u32, 0u32),
     };
-    let [per_part, corners, parts, rb, ring_lo, ring_hi, ring_bytes, spare] = records_words;
+    let [per_part, corners, parts, rb, ring_lo, ring_hi, ring_bytes, spare, pair] = records_words;
     let constants = [
         kind,
         stride,
@@ -1364,6 +1407,7 @@ fn record_clamp_at(
         ring_hi,
         ring_bytes,
         spare,
+        pair,
     ];
     record_passes(c, l, budget, &[(src_gpu, count_gpu, dst_gpu, constants, records, src_gpu)]);
     true
@@ -1475,10 +1519,10 @@ mod tests {
     }
 
     /// A batch's clamp run on `device`: records asking for `groups` groups of
-    /// `rb` bytes, in the ring from `start` to `end`. Each record's place and
+    /// `rb` bytes, in a ring of `end`. Each record's place and
     /// groups, then budget words 10 (left out) and 11 (asked for).
-    fn batch_on(device: &ID3D12Device, groups: &[u32], rb: u32, ring: (u32, u32)) -> (Vec<(u32, u32)>, u32, u32) {
-        let (places, budget) = batches_of(device, groups, &[groups.len()], rb, ring, false);
+    fn batch_on(device: &ID3D12Device, groups: &[u32], rb: u32, end: u32) -> (Vec<(u32, u32)>, u32, u32) {
+        let (places, budget) = batches_of(device, groups, &[groups.len()], rb, end, false, true, &[7]);
         (places.iter().map(|p| (p.0, p.1)).collect(), budget[10], budget[11])
     }
 
@@ -1490,8 +1534,10 @@ mod tests {
         groups: &[u32],
         sizes: &[usize],
         rb: u32,
-        (start, end): (u32, u32),
+        end: u32,
         again: bool,
+        ordered: bool,
+        pairs: &[u32],
     ) -> (Vec<(u32, u32, u32)>, Vec<u32>) {
         use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
         use windows::core::Interface;
@@ -1525,7 +1571,7 @@ mod tests {
         for k in 0..n as u32 {
             words.extend([k * 12, 0, 0, k, 4096, 3, rb, 0]);
         }
-        let (dst_bytes, alloc_bytes) = (2 * n * BATCH_RECORD_BYTES as usize, 8192);
+        let (dst_bytes, alloc_bytes) = (2 * n * BATCH_RECORD_BYTES as usize, PLACE_BYTES as usize);
         let given = buffer(D3D12_HEAP_TYPE_UPLOAD, words.len() * 4);
         let [dst, budget, alloc] = [dst_bytes, 256, alloc_bytes].map(|b| buffer(D3D12_HEAP_TYPE_DEFAULT, b));
         let back = buffer(D3D12_HEAP_TYPE_READBACK, dst_bytes + 256);
@@ -1550,19 +1596,21 @@ mod tests {
             }
             let uav = D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() };
             let mut from = 0usize;
-            for &size in sizes {
+            for (batch, &size) in sizes.iter().enumerate() {
                 l.SetComputeRootShaderResourceView(6, at + (table_at + from * FOLD_WORDS * 4) as u64);
                 l.SetComputeRootUnorderedAccessView(3, dst.GetGPUVirtualAddress() + 2 * from as u64 * BATCH_RECORD_BYTES);
-                let mut first = [0u32; CONSTANTS];
-                (first[4], first[9]) = (if from == 0 { BATCH_START } else { BATCH_START | BATCH_AFTER }, start);
-                l.SetComputeRoot32BitConstants(0, CONSTANTS as u32, first.as_ptr().cast(), 0);
-                l.Dispatch(1, 1, 1);
-                l.ResourceBarrier(std::slice::from_ref(&uav));
-                let how = RECORDS | RECORDS_BATCHED | RECORDS_FOLDED | if again { RECORDS_AGAIN } else { 0 };
-                let all = [10, 12, size as u32, 0, how, 0, 4096, 3, 1, rb, 0, 0, end, 0];
+                let how = RECORDS
+                    | RECORDS_BATCHED
+                    | RECORDS_FOLDED
+                    | if again { RECORDS_AGAIN } else { 0 }
+                    | if batch % 2 == 1 { SECOND_OF_PAIR } else { 0 };
+                let pair = Pair::numbered(pairs[batch / 2]).word;
+                let all = [10, 12, size as u32, 0, how, 0, 4096, 3, 1, rb, 0, 0, end, 0, pair];
                 l.SetComputeRoot32BitConstants(0, CONSTANTS as u32, all.as_ptr().cast(), 0);
                 l.Dispatch(size.div_ceil(64) as u32, 1, 1);
-                l.ResourceBarrier(std::slice::from_ref(&uav));
+                if ordered {
+                    l.ResourceBarrier(std::slice::from_ref(&uav));
+                }
                 from += size;
             }
             for (from, at, bytes) in [(&dst, 0, dst_bytes), (&budget, dst_bytes, 256)] {
@@ -1602,7 +1650,7 @@ mod tests {
         let mut one_large = many[..60].to_vec();
         one_large[9] = 1040;
         for groups in [&many, &one_large, &vec![3; 70]] {
-            let (places, budget) = batches_of(device, groups, &[groups.len()], rb, (0, mib), true);
+            let (places, budget) = batches_of(device, groups, &[groups.len()], rb, mib, true, true, &[0]);
             assert!(places.iter().zip(groups).all(|(p, &g)| p.1 + p.2 == g && (p.1 == 0 || p.2 == 0)));
             let second = places.iter().filter(|p| p.2 > 0).count();
             assert_eq!((budget[3] as usize, budget[10]), (second, 0));
@@ -1615,9 +1663,12 @@ mod tests {
     fn pairs_share_on(device: &ID3D12Device) {
         let (rb, mib) = (1024u32, 1u32 << 20);
         // (of 1,024 KiB: 700 and 300 fit, and 300 and 700; 700 and 400 do not)
-        for (sizes, lost) in [([700u32, 300], 0), ([300, 700], 0), ([700, 400], 1)] {
+        for (sizes, lost, ordered) in [([700u32, 300], 0), ([300, 700], 0), ([700, 400], 1)]
+            .into_iter()
+            .flat_map(|(sizes, lost)| [(sizes, lost, false), (sizes, lost, true)])
+        {
             let groups: Vec<u32> = sizes.iter().flat_map(|&s| [s / 10; 10]).collect();
-            let (places, budget) = batches_of(device, &groups, &[10, 10], rb, (0, mib), false);
+            let (places, budget) = batches_of(device, &groups, &[10, 10], rb, mib, false, ordered, &[9]);
             let mut taken: Vec<(u32, u32)> = places.iter().filter(|p| p.1 > 0).map(|p| (p.0, p.0 + p.1 * rb)).collect();
             taken.sort_unstable();
             assert!(taken.windows(2).all(|w| w[0].1 <= w[1].0) && taken.iter().all(|t| t.1 <= mib), "{sizes:?}");
@@ -1625,6 +1676,49 @@ mod tests {
             // What one batch asked for, not the pair.
             assert_eq!(budget[11] << 8, sizes[0].max(sizes[1]) * rb, "{sizes:?}");
         }
+    }
+
+    /// A pair starts at the ring's start again and its records do not overlap, also for batches of
+    /// more than one group of threads: with no barrier in the list while each has a counter of its
+    /// own, and on a counter that other pairs left their words in. What a batch asked for is its own.
+    fn pairs_start_again_on(device: &ID3D12Device) {
+        let (rb, mib) = (1024u32, 1u32 << 20);
+        let sizes = [100usize, 20, 128, 128, 7, 65, 64, 1];
+        let groups: Vec<u32> = (0..sizes.iter().sum::<usize>() as u32).map(|k| k * 7 % 6).collect();
+        let round = PAIR_COUNTERS;
+        for k in 0..20 {
+            let (pairs, ordered) =
+                if k % 2 == 0 { ([k, k + 1, k + 2, k + 3], false) } else { ([k, k + round, k + 254 * round, k + 255 * round], true) };
+            let (places, budget) = batches_of(device, &groups, &sizes, rb, mib, false, ordered, &pairs);
+            let (mut from, mut most) = (0, 0);
+            for (pair, two) in sizes.chunks(2).enumerate() {
+                let n = two[0] + two[1];
+                let own = from..from + n;
+                assert!(own.clone().all(|k| places[k].1 == groups[k]), "pair {pair}: a record without its room");
+                let mut taken: Vec<(u32, u32)> =
+                    places[own].iter().filter(|p| p.1 > 0).map(|p| (p.0, p.0 + p.1 * rb)).collect();
+                taken.sort_unstable();
+                assert_eq!(taken[0].0, 0, "pair {pair}: not at the ring's start");
+                assert!(taken.windows(2).all(|w| w[0].1 == w[1].0), "pair {pair}: records overlap, or leave a gap");
+                let asked = [from..from + two[0], from + two[0]..from + n].map(|r| groups[r].iter().sum::<u32>() * rb);
+                most = most.max(asked[0]).max(asked[1]);
+                from += n;
+            }
+            assert_eq!((budget[10], budget[11] << 8), (0, most));
+        }
+    }
+
+    /// Pairs near each other have other counters, one that takes a counter over has another tag, no
+    /// tag is 0 (what the words start with), and the clamp reads them where they are.
+    #[test]
+    fn a_pair_never_reads_the_words_of_the_one_before() {
+        for n in [0, 1, PAIR_COUNTERS * 254 + 5, PAIR_COUNTERS * 255 + 5, u32::MAX - PAIR_COUNTERS] {
+            let (a, b) = (Pair::numbered(n).word, Pair::numbered(n + PAIR_COUNTERS).word);
+            assert_eq!((a & 0xffff, a & 0xffff), (b & 0xffff, n % PAIR_COUNTERS));
+            assert!(a >> 24 != b >> 24 && a >> 24 != 0 && b >> 24 != 0);
+            assert_ne!(Pair::numbered(n + 1).word & 0xffff, a & 0xffff);
+        }
+        assert!(SOURCE.contains(&format!("static const uint COUNTERS = {COUNTERS_AT};")));
     }
 
     /// Records given room do not overlap and lie in the ring; one that is
@@ -1641,27 +1735,24 @@ mod tests {
         // Two groups of threads, past the room.
         let many: Vec<u32> = (0..128).map(|k| 1 + k * 7 % 40).collect();
         for (name, groups, whole) in [("small", &small, true), ("one large", &one_large, false), ("many", &many, false)] {
-            for start in [0, mib] {
-                let end = start + mib;
-                let (places, lost, asked) = batch_on(device, groups, rb, (start, end));
-                let mut taken: Vec<(u32, u32)> =
-                    places.iter().filter(|p| p.1 > 0).map(|&(at, g)| (at, at + size(g))).collect();
-                taken.sort_unstable();
-                assert!(taken.iter().all(|t| t.0 >= start && t.1 <= end), "{name}: out of the ring");
-                assert!(taken.windows(2).all(|w| w[0].1 <= w[1].0), "{name}: records overlap");
-                let left = mib - taken.iter().map(|t| t.1 - t.0).sum::<u32>();
-                let out: Vec<usize> = (0..groups.len()).filter(|&k| groups[k] > 0 && places[k].1 == 0).collect();
-                assert!(places.iter().zip(groups).all(|(p, &g)| p.1 == g || p.1 == 0), "{name}: cut");
-                assert_eq!(lost as usize, out.len(), "{name}");
-                assert_eq!(out.is_empty(), whole, "{name}");
-                assert!(out.iter().all(|&k| size(groups[k]) > left), "{name}: {out:?} left out with {left} bytes free");
-                assert_eq!(u64::from(asked) << 8, groups.iter().map(|&g| u64::from(size(g))).sum::<u64>(), "{name}");
-                if groups.len() <= 64 {
-                    // (where each lies may change: a card with several waves a group gives places in their order)
-                    let groups_of = |places: &[(u32, u32)]| places.iter().map(|p| p.1).collect::<Vec<u32>>();
-                    let again = batch_on(device, groups, rb, (start, end)).0;
-                    assert_eq!(groups_of(&again), groups_of(&places), "{name}: another choice");
-                }
+            let (places, lost, asked) = batch_on(device, groups, rb, mib);
+            let mut taken: Vec<(u32, u32)> =
+                places.iter().filter(|p| p.1 > 0).map(|&(at, g)| (at, at + size(g))).collect();
+            taken.sort_unstable();
+            assert!(taken.iter().all(|t| t.1 <= mib), "{name}: out of the ring");
+            assert!(taken.windows(2).all(|w| w[0].1 <= w[1].0), "{name}: records overlap");
+            let left = mib - taken.iter().map(|t| t.1 - t.0).sum::<u32>();
+            let out: Vec<usize> = (0..groups.len()).filter(|&k| groups[k] > 0 && places[k].1 == 0).collect();
+            assert!(places.iter().zip(groups).all(|(p, &g)| p.1 == g || p.1 == 0), "{name}: cut");
+            assert_eq!(lost as usize, out.len(), "{name}");
+            assert_eq!(out.is_empty(), whole, "{name}");
+            assert!(out.iter().all(|&k| size(groups[k]) > left), "{name}: {out:?} left out with {left} bytes free");
+            assert_eq!(u64::from(asked) << 8, groups.iter().map(|&g| u64::from(size(g))).sum::<u64>(), "{name}");
+            if groups.len() <= 64 {
+                // (where each lies may change: a card with several waves a group gives places in their order)
+                let groups_of = |places: &[(u32, u32)]| places.iter().map(|p| p.1).collect::<Vec<u32>>();
+                let again = batch_on(device, groups, rb, mib).0;
+                assert_eq!(groups_of(&again), groups_of(&places), "{name}: another choice");
             }
         }
     }
@@ -1670,13 +1761,29 @@ mod tests {
     #[ignore = "makes a device"]
     fn a_batch_leaves_out_only_what_does_not_fit() {
         use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
-        let mut device: Option<ID3D12Device> = None;
-        // SAFETY: plain device creation on the default adapter. (The software
-        // adapter faults on the clamp, as on the one before this test.)
-        unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.expect("a device");
-        let device = device.expect("a device");
-        batches_on(&device);
-        second_runs_on(&device);
-        pairs_share_on(&device);
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIFactory4};
+        // Every card of the machine. (Not the software adapter, which faults on the clamp, as on
+        // the one before this test.)
+        // SAFETY: plain DXGI and D3D12 calls with valid out pointers.
+        let devices: Vec<(String, ID3D12Device)> = unsafe {
+            let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).expect("a factory");
+            (0..)
+                .map_while(|i| factory.EnumAdapters1(i).ok())
+                .filter_map(|adapter| {
+                    let desc = adapter.GetDesc1().ok().filter(|d| d.Flags & 2 == 0 && d.VendorId != 0x1414)?;
+                    let mut device: Option<ID3D12Device> = None;
+                    D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).ok()?;
+                    Some((String::from_utf16_lossy(&desc.Description), device?))
+                })
+                .collect()
+        };
+        assert!(!devices.is_empty(), "a device");
+        for (name, device) in &devices {
+            println!("{}", name.trim_end_matches('\0'));
+            batches_on(device);
+            second_runs_on(device);
+            pairs_share_on(device);
+            pairs_start_again_on(device);
+        }
     }
 }
