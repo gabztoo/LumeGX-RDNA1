@@ -4,6 +4,7 @@
 
 use crate::paths::{Layer, wide};
 use crate::texts::{Lang, fmt, text};
+use larp_core::displays;
 
 /// The sizes `larp.exe` takes (`larp-game`'s resolution option), all 16:9: the title has no other,
 /// and the layer leaves any other out, so the game would run at its own size.
@@ -71,7 +72,7 @@ fn is_present(entry: &str, present: &[String]) -> bool {
 /// The display adapters the registry lists for cards in the PC now (it keeps the entries of cards
 /// taken out): (name, provider, memory bytes).
 fn adapters() -> Vec<(String, String, u64)> {
-    let present = present_displays().unwrap_or_default();
+    let present = displays::present().unwrap_or_default();
     (0..32)
         .filter_map(|i| {
             let key = format!(r"{DISPLAY_CLASS}\{i:04}");
@@ -86,40 +87,6 @@ fn adapters() -> Vec<(String, String, u64)> {
         .collect()
 }
 
-/// The display devices plugged in now, as Windows names them (`PCI\VEN_10DE&DEV_2484&…`), or
-/// `None` when Windows cannot list them. Unlike the registry's class keys, which keep an entry
-/// for every card a PC has had, this holds only the devices present, laptops' render-only cards
-/// included.
-fn present_displays() -> Option<Vec<String>> {
-    use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
-        CM_GETIDLIST_FILTER_CLASS, CM_GETIDLIST_FILTER_PRESENT, CM_Get_Device_ID_List_SizeW, CM_Get_Device_ID_ListW, CR_BUFFER_SMALL,
-        CR_SUCCESS,
-    };
-    let class = wide("{4d36e968-e325-11ce-bfc1-08002be10318}");
-    let flags = CM_GETIDLIST_FILTER_CLASS | CM_GETIDLIST_FILTER_PRESENT;
-    // A device can arrive between the two calls: then the list is a little longer; ask again.
-    for _ in 0..3 {
-        let mut len = 0u32;
-        // SAFETY: a terminated class name; `len` receives the list's length in characters.
-        if unsafe { CM_Get_Device_ID_List_SizeW(&mut len, class.as_ptr(), flags) } != CR_SUCCESS {
-            return None;
-        }
-        let mut buf = vec![0u16; len as usize + 1];
-        // SAFETY: a buffer of `buf.len()` characters.
-        match unsafe { CM_Get_Device_ID_ListW(class.as_ptr(), buf.as_mut_ptr(), buf.len() as u32, flags) } {
-            CR_SUCCESS => return Some(buf.split(|&c| c == 0).filter(|s| !s.is_empty()).map(String::from_utf16_lossy).collect()),
-            CR_BUFFER_SMALL => continue,
-            _ => return None,
-        }
-    }
-    None
-}
-
-/// A device name of NVIDIA's (PCI vendor 10DE).
-fn is_nvidia_device(id: &str) -> bool {
-    id.to_ascii_uppercase().contains("VEN_10DE")
-}
-
 /// An NVIDIA card in this PC now (`LARP_LAUNCHER_NVIDIA=1` says yes, for testing). A card that
 /// was taken out does not count: its driver's registry entry stays behind, and DLSS offered on
 /// that ground hid HelixSR on AMD cards and fetched NVIDIA's DLSS for them.
@@ -127,8 +94,8 @@ pub fn has_nvidia() -> bool {
     if std::env::var("LARP_LAUNCHER_NVIDIA").is_ok_and(|v| v.trim() == "1") {
         return true;
     }
-    match present_displays() {
-        Some(ids) => ids.iter().any(|id| is_nvidia_device(id)),
+    match displays::present() {
+        Some(ids) => ids.iter().any(|id| displays::is_nvidia(id)),
         None => adapters().iter().any(|(n, p, _)| n.to_ascii_uppercase().contains("NVIDIA") || p.to_ascii_uppercase().contains("NVIDIA")),
     }
 }
@@ -282,12 +249,7 @@ pub fn developer_mode_hint(extra: &str) -> bool {
 
 /// Under Wine, which has no Developer Mode and where the layer does not ask for that memory.
 pub fn on_wine() -> bool {
-    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
-    // SAFETY: plain lookups in ntdll, always loaded.
-    unsafe {
-        let ntdll = GetModuleHandleW(wide("ntdll.dll").as_ptr());
-        !ntdll.is_null() && GetProcAddress(ntdll, c"wine_get_version".as_ptr().cast()).is_some()
-    }
+    larp_core::wine::on_wine()
 }
 
 /// Windows' Developer Mode, as its settings keep it; off where nothing is kept.
@@ -319,11 +281,13 @@ fn windows_text(product: &str, release: &str, build: &str) -> String {
 
 /// The bug report form's "graphics card" and "CPU, RAM and Windows" lines for `hw`:
 /// ("AMD Radeon RX 5700 XT, 8 GB", "AMD Ryzen 7 5800X, 32 GB, Windows 10 Pro 21H2 (19044)").
-/// The driver's version is left for the player: AMD's own number is not the one they know.
+/// The driver's version is left for the player: AMD's own number is not the one they know. Under
+/// Wine or Proton the second says so at its end: the Windows named there is not a real one.
 pub fn report_lines(hw: &Hardware) -> (String, String) {
     let card = if hw.vram_gb > 0.0 { format!("{}, {:.0} GB", hw.gpu, hw.vram_gb.round()) } else { hw.gpu.clone() };
     let ram = (hw.ram_gb > 0.0).then(|| format!("{:.0} GB", hw.ram_gb.round()));
-    let system = [cpu_name(), ram, windows_name()].into_iter().flatten().collect::<Vec<_>>().join(", ");
+    let wine = larp_core::wine::mark().map(|w| format!("under {w}"));
+    let system = [cpu_name(), ram, windows_name(), wine].into_iter().flatten().collect::<Vec<_>>().join(", ");
     (card.replace('?', "").trim().to_owned(), system)
 }
 
@@ -459,9 +423,51 @@ pub fn memory_warning(lang: Lang) -> Option<String> {
     Some(fmt(t("m_memory"), &[&n0(reach, lang), &n0(ram_gb, lang), &now, &fix]))
 }
 
+/// With less than this left to give before the start the player is asked. The game has taken
+/// about 6 GB of it when it first looks, and in players' logs two of three runs with under 12 GB
+/// left then ran short.
+const LEFT_GB: f64 = 18.0;
+
+/// Whether the player was asked by [`left_warning`] and starts all the same.
+static TOLD_OF_LEFT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The warning when Windows has too little memory left to give now, whatever its limit (other
+/// programs hold the rest), or `None`.
+pub fn left_warning(lang: Lang) -> Option<String> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut m = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+    // SAFETY: a sized structure. (Wine's figures are not Windows'.)
+    let left = (!on_wine() && unsafe { GlobalMemoryStatusEx(&mut m) } != 0).then_some(m.ullAvailPageFile);
+    let text = left.and_then(|left| left_text(left, lang));
+    TOLD_OF_LEFT.store(text.is_some(), std::sync::atomic::Ordering::Relaxed);
+    text
+}
+
+fn left_text(left: u64, lang: Lang) -> Option<String> {
+    let gb = left as f64 / f64::from(1u32 << 30);
+    (gb < LEFT_GB).then(|| fmt(text(lang, "m_memory_left"), &[&n0(gb.floor(), lang)]))
+}
+
+/// Whether the start that follows was warned of by [`left_warning`]: asked once.
+pub fn told_of_left() -> bool {
+    TOLD_OF_LEFT.swap(false, std::sync::atomic::Ordering::Relaxed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn little_memory_left_is_asked_about_under_18_gb() {
+        const GB: u64 = 1 << 30;
+        assert_eq!(left_text(18 * GB, Lang::En), None);
+        assert_eq!(left_text(60 * GB, Lang::En), None);
+        for lang in Lang::ALL {
+            let said = left_text(18 * GB - 1, lang).expect("asked about");
+            assert!(said.contains("17") && !said.contains('{') && said != "m_memory_left", "{said}");
+        }
+        assert!(left_text(9 * GB + GB / 2, Lang::En).unwrap().contains("about 9 GB"));
+    }
 
     #[test]
     fn developer_mode_is_asked_for_only_where_it_would_help() {
@@ -480,16 +486,6 @@ mod tests {
         for extra in ["LARP_UPLOAD_HEAPS_OPT_IN=1", "LARP_GPU_UPLOAD_HEAPS=auto", "LARP_GPU_UPLOAD_HEAPS=0;LARP_GPU_UPLOAD_HEAPS=1", "LARP_FED_MAPPED=0"] {
             assert!(wants_developer_mode(Some(22631), false, extra), "{extra}");
         }
-    }
-
-    #[test]
-    fn nvidia_by_pci_vendor_only() {
-        assert!(is_nvidia_device(r"PCI\VEN_10DE&DEV_2484&SUBSYS_146B10DE&REV_A1\4&1A2B3C4D&0&0008"));
-        assert!(is_nvidia_device(r"pci\ven_10de&dev_1f08"));
-        // AMD (an RX 5500 XT), Intel and Microsoft's basic display driver.
-        assert!(!is_nvidia_device(r"PCI\VEN_1002&DEV_7340&SUBSYS_0B0E1002&REV_C5\6&2D5F1E3&0&00000019"));
-        assert!(!is_nvidia_device(r"PCI\VEN_8086&DEV_9BC5&SUBSYS_86941043&REV_05\3&11583659&0&10"));
-        assert!(!is_nvidia_device(r"ROOT\BasicDisplay\0000"));
     }
 
     #[test]
@@ -520,7 +516,7 @@ mod tests {
     #[test]
     fn present_displays_lists_this_pcs_card() {
         // Windows always has a display device here, the basic driver at least.
-        assert!(present_displays().is_some_and(|ids| !ids.is_empty()));
+        assert!(displays::present().is_some_and(|ids| !ids.is_empty()));
     }
 
     #[test]

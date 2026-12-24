@@ -125,8 +125,8 @@
 //! in that memory end with it (`crate::rt::released`). Mip levels hold no
 //! range of the arena: they are held under handles (`crate::mips`). A
 //! loaded texture's bytes come with its chunk and go to the card under a
-//! handle at the place; the pages that hold nothing else stay handed out
-//! and committed, their content given up (`crate::streamed::placed`). Where
+//! handle at the place; the pages that hold nothing else stay handed out,
+//! and go back to the system ([`hollow`], `crate::streamed::placed`). Where
 //! the title's pager would have unmapped pages of window B, the texture
 //! events hear it (`crate::texevents::unmapped`).
 //!
@@ -150,6 +150,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 
+pub(crate) mod hollow;
 pub mod limit;
 pub mod needed;
 
@@ -1145,6 +1146,9 @@ struct State {
     resting: Vec<(u32, usize, u32)>,
     /// The small pages with resting slots ([`Small::resting`]), by class.
     resting_small: [BTreeSet<u32>; 2],
+    /// By a live block's first page: the bytes of it decommitted since
+    /// ([`hollow`]).
+    holes: BTreeMap<u32, usize>,
     /// What is handed out, by the allocator's own count: blocks of chunks
     /// (their chunks' bytes rounded to 64 KiB), small pages (64 KiB each).
     counted: u64,
@@ -1167,6 +1171,7 @@ impl State {
             runs: std::array::from_fn(|_| std::array::from_fn(|_| BTreeSet::new())),
             resting: Vec::new(),
             resting_small: Default::default(),
+            holes: BTreeMap::new(),
             counted: 0,
         }
     }
@@ -1231,7 +1236,9 @@ impl State {
         let (at, len) = (self.address(page), pages as usize * PAGE);
         // (The title asks for the same pages again and again until it has
         // them: by the rule.)
-        if !crate::shortmem::may_ask(crate::shortmem::Of::Arena, len as u64) {
+        let of = needed::arena();
+        if !crate::shortmem::may_ask(of, len as u64) {
+            needed::short_of_commit(len as u64);
             return false;
         }
         // SAFETY: inside the arena's reservation, which is ours.
@@ -1240,7 +1247,8 @@ impl State {
         if done.is_null() {
             let error = std::io::Error::last_os_error();
             let code = windows::core::HRESULT::from_win32(error.raw_os_error().unwrap_or(0) as u32);
-            crate::shortmem::refused(crate::shortmem::Of::Arena, len as u64, &code.into());
+            crate::shortmem::refused(of, len as u64, &code.into());
+            needed::short_of_commit(len as u64);
             tracing::error!(
                 at = format_args!("{at:#x}"),
                 len = format_args!("{len:#x}"),
@@ -1249,9 +1257,10 @@ impl State {
             );
             return false;
         }
-        crate::shortmem::granted(crate::shortmem::Of::Arena, len as u64);
+        crate::shortmem::granted(of, len as u64);
         add(COMMITS, 1);
         COMMITTED.fetch_add(len as u64, Relaxed);
+        needed::committed(len as i64);
         true
     }
 
@@ -1259,7 +1268,7 @@ impl State {
     /// to the free ones, go back to the system. Refused (said): they stay
     /// committed and counted, a later hand-out's commit finds them so, and
     /// the count of committed bytes runs high by them from then on.
-    fn decommit(&self, page: u32, pages: u32) {
+    fn decommit(&mut self, page: u32, pages: u32) {
         use windows_sys::Win32::System::Memory::{MEM_DECOMMIT, VirtualFree};
         let _zone = larp_tracy::zone_fine!("streamed: arena pages decommitted");
         let started = std::time::Instant::now();
@@ -1278,7 +1287,13 @@ impl State {
             return;
         }
         add(DECOMMITS, 1);
-        COMMITTED.fetch_sub(len as u64, Relaxed);
+        let gone = self.holes.remove(&page).unwrap_or(0);
+        if gone != 0 {
+            hollow::clear(at, len);
+        }
+        let back = len - gone.min(len);
+        COMMITTED.fetch_sub(back as u64, Relaxed);
+        needed::committed(-(back as i64));
     }
 
     /// A block that holds `bytes`, handed out as `kind`: it counts `bytes`

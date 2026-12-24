@@ -118,8 +118,9 @@ static TOLD: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::Ato
 /// out with their bytes, detiled into upload memory then
 /// (`crate::mips::hand_out_loaded`), and noted for this thread. Here the
 /// 4 KiB pages that lie wholly inside those of this place's chunks
-/// (`crate::mips::placed_pages`) have their content given up to the system
-/// with the range left committed ([`give_up`]). Nothing reads such a page
+/// (`crate::mips::placed_pages`) go back to the system: decommitted where
+/// they lie in a block of the arena's (`crate::pager::hollow`), else their
+/// content alone ([`give_up`]). Nothing reads such a page
 /// after the place: its bytes are textures', whose views and objects are
 /// the handles' (a view or an object in a resource's chunk is counted,
 /// `crate::mips`); the write watch counts only writes; a final range is
@@ -141,7 +142,9 @@ pub fn placed(windows: Windows, chunks: &[(usize, usize)]) {
         let Some(end) = start.checked_add(size) else { continue };
         crate::finals::make(Class::Streamed, start, end, title, "a placement");
     }
-    give_up(&given);
+    let (left, decommitted) = crate::pager::hollow::empty(&given);
+    crate::mips::given_up(decommitted, 0, 0);
+    give_up(&left);
 }
 
 /// The content of `pages` (title memory, committed; sorted, apart) goes back

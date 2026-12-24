@@ -55,8 +55,11 @@
 //!   ([`MOST`]): a making past the bound waits for a submission to take
 //!   them, at most a second. The table's lock protects the table: upload
 //!   memory is made with no lock held and installed under the lock
-//!   afterwards ([`upload`]). Bytes whose upload memory the host refuses are
-//!   owed: sent ahead of a later submission, by the rule for asking again
+//!   afterwards ([`upload`]). A making whose upload memory the host refuses
+//!   makes no piece: the buffer is served from title memory ([`handed_out`]),
+//!   as the card would read what the space held before as vertices or counts.
+//!   A fill's bytes, of a piece the title has already, are owed then: sent
+//!   ahead of a later submission, by the rule for asking again
 //!   (`crate::shortmem`), as they are in the system copy then ([`pay_owed`]).
 //! - **A piece lives as long as its buffer object.** It is made where the
 //!   title makes the object's resource (`gbuf_create_resource`) and
@@ -351,6 +354,14 @@ static NEXT_REST: AtomicU64 = AtomicU64::new(u64::MAX);
 /// any. Not under the table's lock.
 static OWED: Mutex<Vec<Owed>> = Mutex::new(Vec::new());
 static HAS_OWED: AtomicBool = AtomicBool::new(false);
+
+/// How many pieces' bytes have not gone up, for want of upload memory.
+pub(crate) fn owed() -> u64 {
+    if !HAS_OWED.load(Ordering::Acquire) {
+        return 0;
+    }
+    OWED.lock().unwrap_or_else(|e| e.into_inner()).len() as u64
+}
 /// Signalled when a submission took what waited.
 static DRAINED: Condvar = Condvar::new();
 
@@ -708,6 +719,7 @@ fn give(free: &mut BTreeMap<u32, u32>, mut first: u32, mut n: u32) {
 static SAID_SLOTS: std::sync::Once = std::sync::Once::new();
 static SAID_BUFFER: std::sync::Once = std::sync::Once::new();
 static SAID_UPLOAD: std::sync::Once = std::sync::Once::new();
+static SAID_REFILL: std::sync::Once = std::sync::Once::new();
 static SAID_UNREADABLE: std::sync::Once = std::sync::Once::new();
 
 fn said_once(once: &'static std::sync::Once, text: &'static str) {
@@ -719,8 +731,9 @@ fn said_once(once: &'static std::sync::Once, text: &'static str) {
 /// replaced by the front end). Memory in the arena gets a piece: its
 /// address, which the object's +0x38 holds from now on, its bytes as they
 /// are now on their way up. None for memory outside the arena, and
-/// (counted) when the card or the range has no room: the buffer is then
-/// served from title memory as any other.
+/// (counted) when the card or the range has no room, or there is no upload
+/// memory for the bytes: the buffer is then served from title memory as any
+/// other.
 pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) -> Option<u64> {
     if RANGE[1].load(Relaxed) == 0 {
         return None;
@@ -807,11 +820,29 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
     add(MADE + kind as usize, 1);
     #[cfg(feature = "diagnostics")]
     made_bind(bind, kind, vtable);
-    go_up(address, id, system, len, 0);
-    add(MADE_BYTES, len as u64);
+    let given = handed_out(&Owed { address, id, system, len, at: 0 }, |bytes| {
+        wait_for_room(bytes.len as u64);
+        send(bytes)
+    });
+    if given.is_some() {
+        add(MADE_BYTES, len as u64);
+    }
     #[cfg(feature = "diagnostics")]
     add(MADE_US, began.elapsed().as_micros() as u64);
-    Some(address)
+    given
+}
+
+/// The address of the piece just made for `bytes`, all it holds, once `send`
+/// has queued them. With no upload memory for them the piece is released and
+/// nobody gets its address: its space still holds what lay there before.
+fn handed_out(bytes: &Owed, send: impl FnOnce(&Owed) -> bool) -> Option<u64> {
+    if bytes.len == 0 || send(bytes) {
+        return Some(bytes.address);
+    }
+    add(NO_UPLOAD, 1);
+    said_once(&SAID_UPLOAD, "pieces: no upload memory for a new piece's bytes; the buffer is served from title memory (said once; counted)");
+    unmade(bytes.address);
+    None
 }
 
 /// The piece made at `address` was not used after all (the title's
@@ -854,8 +885,8 @@ struct Owed {
     at: u64,
 }
 
-/// `len` bytes of the system copy at `system` go up to `at` bytes into the
-/// piece `id` at `address`, queued for the next submission; dropped if the
+/// `len` bytes of the system copy at `system`, written again since the piece
+/// was made, go up to `at` bytes into the piece `id` at `address`, queued for the next submission; dropped if the
 /// piece is gone by then. With no upload memory to be had they are owed.
 fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
     if len == 0 {
@@ -865,7 +896,7 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
     let bytes = Owed { address, id, system, len, at };
     if !send(&bytes) {
         add(NO_UPLOAD, 1);
-        said_once(&SAID_UPLOAD, "pieces: no upload memory for a piece's bytes; they go up with a later submission (said once; counted)");
+        said_once(&SAID_REFILL, "pieces: no upload memory for a piece's bytes written again; they go up with a later submission (said once; counted)");
         let mut owed = OWED.lock().unwrap_or_else(|e| e.into_inner());
         if !owed.contains(&bytes) {
             owed.push(bytes);
@@ -1716,7 +1747,54 @@ mod chunk_tests {
 
 #[cfg(test)]
 mod owed_tests {
-    use super::{Owed, fill_upload, pay};
+    use super::{HAS_OWED, Kind, OWED, Owed, Piece, REACH, State, UNIT, fill_upload, handed_out, pay, state};
+
+    /// A piece whose bytes had no upload memory is nobody's: no address is given
+    /// for it, nothing finds it, and nothing is owed to it.
+    #[test]
+    fn a_piece_is_handed_out_only_once_its_bytes_are_on_their_way() {
+        let (address, id, system, object) = (0x7000_0000_0000u64, 1 << 40, 0x5000_0000_0000usize, 0x1234_5678usize);
+        let bytes = Owed { address, id, system, len: 256, at: 0 };
+        let place = || {
+            let mut g = state();
+            let s = g.get_or_insert_with(State::default);
+            s.pieces.insert(
+                address,
+                Piece {
+                    id,
+                    slot: u32::MAX,
+                    offset: 0,
+                    len: UNIT,
+                    system,
+                    used: 256,
+                    object,
+                    bind: 0,
+                    kind: Kind::Other,
+                    written: false,
+                    span: None,
+                    #[cfg(feature = "diagnostics")]
+                    bound: false,
+                },
+            );
+            s.by_system.entry(system / REACH).or_default().push(address);
+            s.by_object.insert(object, address);
+        };
+        let there = || {
+            let g = state();
+            let s = g.as_ref().unwrap();
+            (s.pieces.contains_key(&address), s.by_object.contains_key(&object), !s.meeting(system, system + 256).is_empty())
+        };
+        place();
+        assert_eq!(handed_out(&bytes, |_| false), None);
+        assert_eq!(there(), (false, false, false));
+        assert!(!OWED.lock().unwrap().contains(&bytes) && !HAS_OWED.load(std::sync::atomic::Ordering::Acquire));
+        // With upload memory it is the title's.
+        place();
+        assert_eq!(handed_out(&bytes, |b| *b == bytes), Some(address));
+        assert_eq!(there(), (true, true, true));
+        super::unmade(address);
+        assert_eq!(there(), (false, false, false));
+    }
 
     #[test]
     fn what_cannot_be_read_goes_up_as_zeros() {

@@ -30,7 +30,7 @@ use std::path::PathBuf;
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 
-/// The process's allocator: mimalloc v3 (3.3.2, as the `mimalloc` crate
+/// The process's allocator: mimalloc v3 (3.7.3, as the `mimalloc` crate
 /// bundles it with its default features), whose per-thread heaps keep the
 /// translation workers and the recording threads from queueing on the
 /// system heap's locks. It replaces no `malloc`: only what goes through
@@ -282,6 +282,8 @@ fn main() -> Result<()> {
     ownheap::named();
     larp_core::logging::init();
     let _settled = larp_core::logqueue::Settled;
+    #[cfg(feature = "diagnostics")]
+    larp_gpu::bigblocks::install();
     larp_tracy::thread_name("larp-main");
     larp_tracy::wait_for_profiler();
     let cli = Cli::parse();
@@ -331,6 +333,8 @@ fn main() -> Result<()> {
             // environment and the command line leave them.
             let (stream_budget, card_budget) = run::menu_choices(&exe, stream_budget, card_budget);
             if execute {
+                #[cfg(feature = "diagnostics")]
+                larp_gpu::bigblocks::moments();
                 larp_hle::modules::xmem::reserve_low4g_cushion();
                 load_held_back();
                 advisor::check();

@@ -450,6 +450,11 @@ pub(crate) fn second() {
     crate::poolheap::let_go_stale();
     crate::commitmem::second();
     crate::ownheap::second();
+    crate::missing::second();
+    crate::sparse::second();
+    crate::texwrong::second();
+    crate::poolheap::owed_reset();
+    crate::ownheap::budget_second(groups);
     if passed || now >= CARD_WRITTEN.load(Ordering::Relaxed) + CARD_EVERY.as_millis() as u64 {
         CARD_WRITTEN.store(now, Ordering::Relaxed);
         card_line(groups, passed);
@@ -573,7 +578,7 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
     );
     tracing::debug!(
         "the layer's memory on the host device, MB{}: on the card {}: {}; free in the layer's heaps there {} (of it in the \
-         streamed textures' heaps {}); in the PC's memory {}: {}; free in the layer's heaps there {}; {}{}{}{}; commit left {} of a limit of {}",
+         streamed textures' heaps {}); in the PC's memory {}: {}; free in the layer's heaps there {}; {}{}{}{}{}{}; commit left {} of a limit of {}",
         if passed { ", as the card's use passes its budget" } else { "" },
         mb(card),
         list(Place::Card),
@@ -608,6 +613,17 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
             n => format!("; {n} objects not counted (they took no private data)"),
         },
         crate::cardmem::line(&a, kept),
+        match crate::pager::hollow::figures() {
+            [0, ..] => String::new(),
+            [committed, holes, emptied, filled, touched] => format!(
+                "; the streaming arena: committed {}, of what is handed out emptied and not committed {} ({} since the \
+                 start, {filled} pages committed again for a copy, {touched} for an access)",
+                mb(committed),
+                mb(holes),
+                mb(emptied)
+            ),
+        },
+        crate::heapdemand::line(),
         mb(commit_left),
         mb(commit_limit)
     );

@@ -2351,6 +2351,9 @@ impl Shadow {
             if self.pieces {
                 crate::pieces::gpu_written(address, len);
             }
+            if OWES.load(Ordering::Relaxed) != 0 {
+                not_owed(self);
+            }
             list.hold_copy(self);
             if self.readback.is_some() {
                 list.note_readback(self, address as usize, len as usize);
@@ -4033,7 +4036,9 @@ fn first_sends(
 /// section of it. Either way a later upload of a copy holds later bytes, whichever threads
 /// make them. Upload memory is made with the lock let go (`crate::staging`): the submitting
 /// thread waits for this lock.
-fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
+///
+/// False if there was no upload memory: they are owed ([`OWED`]).
+fn owned_upload(shadow: &Arc<Shadow>, why: Upload) -> bool {
     if matches!(why, Upload::Written) && shadow.readback.is_none() {
         return close_upload(shadow);
     }
@@ -4045,7 +4050,7 @@ fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
                 owned_upload_held(sends, piece, shadow, why);
                 // (Made for another length: dropped unlocked.)
                 drop(made);
-                return;
+                return true;
             }
             Err(want) => {
                 drop(sends);
@@ -4053,8 +4058,8 @@ fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
                 match want.make() {
                     Some(m) => made = Some(m),
                     None => {
-                        no_upload(shadow);
-                        return;
+                        no_upload(shadow, why);
+                        return false;
                     }
                 }
             }
@@ -4072,7 +4077,7 @@ fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
 /// it; of one copy the later cut also reads later ([`Shadow`]'s `closing`, held across both), so
 /// the last one to land holds every store made before any of these closes. A submission that
 /// takes the upload waits until it is read whole ([`Reading`]).
-fn close_upload(shadow: &Arc<Shadow>) {
+fn close_upload(shadow: &Arc<Shadow>) -> bool {
     let mut closing = shadow.closing.lock().unwrap_or_else(|e| e.into_inner());
     let mut made: Option<crate::staging::Made> = None;
     loop {
@@ -4094,14 +4099,17 @@ fn close_upload(shadow: &Arc<Shadow>) {
                 if unchanged::counting() {
                     unchanged::count(shadow, &mut closing);
                 }
-                return;
+                return true;
             }
             Err(want) => {
                 drop(sends);
                 drop(made.take());
                 match want.make() {
                     Some(m) => made = Some(m),
-                    None => return no_upload(shadow),
+                    None => {
+                        no_upload(shadow, Upload::Written);
+                        return false;
+                    }
                 }
             }
         }
@@ -4116,16 +4124,100 @@ fn queue(sends: &mut Sends, piece: crate::staging::Piece, shadow: &Arc<Shadow>) 
     data
 }
 
+/// Copies whose bytes did not go up for want of upload memory: an object is
+/// written once, so without this its copy would stay zeros, or as it was before
+/// the write, for as long as the title keeps it. Asked for again ahead of the
+/// next submission there is memory for ([`pay_owed`]).
+static OWED: Mutex<Vec<(std::sync::Weak<Shadow>, Upload)>> = Mutex::new(Vec::new());
+/// How many are in [`OWED`] (asked at every submission).
+static OWES: AtomicU64 = AtomicU64::new(0);
+
+/// The copies whose bytes have not gone up yet, for want of upload memory.
+pub(crate) fn owed() -> u64 {
+    OWES.load(Ordering::Relaxed)
+}
+
+fn owe(shadow: &Arc<Shadow>, why: Upload) {
+    let mut owed = OWED.lock().unwrap_or_else(|e| e.into_inner());
+    if !owed.iter().any(|(s, _)| std::ptr::eq(s.as_ptr(), Arc::as_ptr(shadow))) {
+        owed.push((Arc::downgrade(shadow), why));
+    }
+    OWES.store(owed.len() as u64, Ordering::Release);
+}
+
+/// Programs were declared to write the copy `shadow`: title memory's bytes
+/// are not to go over theirs.
+fn not_owed(shadow: &Arc<Shadow>) {
+    let mut owed = OWED.lock().unwrap_or_else(|e| e.into_inner());
+    owed.retain(|(s, _)| !std::ptr::eq(s.as_ptr(), Arc::as_ptr(shadow)));
+    OWES.store(owed.len() as u64, Ordering::Release);
+}
+
+/// Whether the title's buffer `shadow` is the copy of is still there, with
+/// this copy: its memory may be another's by now.
+fn stands(shadow: &Arc<Shadow>) -> bool {
+    buffers()
+        .range((shadow.start, 0)..=(shadow.start, usize::MAX))
+        .any(|(_, e)| e.shadow.as_ref().is_some_and(|s| Arc::ptr_eq(s, shadow)))
+}
+
+/// Of `owed`, what is still owed once `up` was tried for each that `stands`,
+/// in order, until one finds no memory.
+fn pay<T>(owed: Vec<T>, stands: impl Fn(&T) -> bool, mut up: impl FnMut(&T) -> bool) -> Vec<T> {
+    let mut left = owed.into_iter().filter(|o| stands(o));
+    let mut still = Vec::new();
+    for o in left.by_ref() {
+        if !up(&o) {
+            still.push(o);
+            break;
+        }
+    }
+    still.extend(left);
+    still
+}
+
+/// Queues what is owed ([`OWED`]) for the submission about to start, as far
+/// as upload memory may be asked for and is had.
+pub(crate) fn pay_owed() {
+    if OWES.load(Ordering::Acquire) == 0
+        || !crate::shortmem::may_ask(crate::shortmem::Of::Pc, crate::staging::ARENA)
+    {
+        return;
+    }
+    let all: Vec<(Arc<Shadow>, Upload)> = std::mem::take(&mut *OWED.lock().unwrap_or_else(|e| e.into_inner()))
+        .into_iter()
+        .filter_map(|(s, why)| Some((s.upgrade()?, why)))
+        .collect();
+    let n = all.len();
+    let still = pay(
+        all,
+        |(shadow, _)| stands(shadow),
+        // (A first upload's bytes are as those of a write since.)
+        |(shadow, why)| owned_upload(shadow, if matches!(why, Upload::First) { Upload::Written } else { *why }),
+    );
+    // (One that found none owed itself again.)
+    for (shadow, why) in &still {
+        owe(shadow, *why);
+    }
+    let left = {
+        let owed = OWED.lock().unwrap_or_else(|e| e.into_inner());
+        OWES.store(owed.len() as u64, Ordering::Release);
+        owed.len()
+    };
+    tracing::info!("buffers whose bytes had no upload memory: {} went up late, {left} still owed", n.saturating_sub(still.len()));
+}
+
 /// No upload memory could be made for the copy `shadow`'s upload: its bytes
-/// did not go up (counted; said once).
-fn no_upload(shadow: &Shadow) {
+/// did not go up (counted; said once) and are owed.
+fn no_upload(shadow: &Arc<Shadow>, why: Upload) {
+    owe(shadow, why);
     if shadow.uploaded.is_some() {
         crate::bufobj::no_upload();
     } else if OWNED_UPLOADS[4].fetch_add(1, Ordering::Relaxed) == 0 {
         tracing::warn!(
             start = format_args!("{:#x}", shadow.start),
             len = shadow.len,
-            "taken buffer: its bytes could not go up to its copy, no upload buffer"
+            "taken buffer: its bytes could not go up to its copy yet, no upload buffer (said once)"
         );
     }
 }
@@ -4212,6 +4304,7 @@ pub(crate) fn owned_sends(number: u64) -> Vec<OwnedSend> {
     s.taken = taken.wrapping_add(1);
     for send in &sends {
         s.staging.taken(send.arena, number);
+        crate::lightalarm::sent(send.copy.start as usize, send.len as usize, number);
     }
     let idle = s.staging.trim_now();
     drop(s);
@@ -4839,7 +4932,7 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             drop(map);
             match sends {
                 Some((sends, piece)) => owned_upload_held(sends, piece, &copy, Upload::First),
-                None if first => no_upload(&copy),
+                None if first => no_upload(&copy, Upload::First),
                 None => {}
             }
             if let Some(old) = old {
@@ -5155,14 +5248,16 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
 /// For device-removed reports: the copy of title memory whose host range
 /// starts closest below host GPU address `va`, and where `va` is in it.
 pub(crate) fn near(va: u64) -> String {
-    let mut all: Vec<(u64, u64, u64)> = buffers()
+    // (A report must not wait for a thread that stands with a lock.)
+    let (Ok(buffers), Some(loose)) = (BUFFERS.try_read(), crate::lastword::try_for(&LOOSE)) else {
+        return "; the title memory copies near it are held by another thread".into();
+    };
+    let mut all: Vec<(u64, u64, u64)> = buffers
         .values()
         .filter_map(|e| e.shadow.as_deref().map(|s| (s.gpu, s.start, s.len)))
         .collect();
     all.extend(
-        LOOSE
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+        loose
             .values()
             .map(|s| (s.gpu, s.start, s.len)),
     );
@@ -5187,6 +5282,30 @@ pub(crate) fn near(va: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What found no upload memory stays owed, in order, with what comes
+    /// after it; what the title let go meanwhile is dropped.
+    #[test]
+    fn a_buffer_there_was_no_upload_memory_for_goes_up_later() {
+        let mut room = 2;
+        let mut sent = Vec::new();
+        let left = pay(
+            vec![1, 2, 3, 4, 5],
+            |&b| b != 2,
+            |&b| {
+                let had = room > 0;
+                if had {
+                    room -= 1;
+                    sent.push(b);
+                }
+                had
+            },
+        );
+        assert_eq!((sent, &left[..]), (vec![1, 3], &[4, 5][..]));
+        let mut sent = Vec::new();
+        assert!(pay(left, |_| true, |&b| { sent.push(b); true }).is_empty());
+        assert_eq!(sent, [4, 5]);
+    }
 
     /// A copy in the card's memory is on the list a submission asks for what
     /// changed from the moment another thread can find it.

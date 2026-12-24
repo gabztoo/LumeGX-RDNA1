@@ -118,7 +118,7 @@ pub fn reserved(base: usize, len: usize, protect: u32) {
 
 /// Whether large allocations are left uncommitted with `switch` and the
 /// commit limit `limit` (0: not known).
-fn first_touch_for(switch: crate::caps::Switch, limit: u64) -> bool {
+pub(crate) fn first_touch_for(switch: crate::caps::Switch, limit: u64) -> bool {
     use crate::caps::Switch;
     match switch {
         Switch::Off => false,
@@ -177,8 +177,12 @@ fn commit_block(block: usize) -> bool {
 }
 
 /// The kernel is about to read or write `[at, at + len)`, which faults
-/// nowhere: what of it lies in blocks left uncommitted is committed.
+/// nowhere: what of it lies in blocks left uncommitted is committed, and what
+/// lies in emptied pages of the streaming arena (`crate::pager::hollow`) or in
+/// a fixed heap of the title's (`crate::heapdemand`).
 pub fn touch(at: usize, len: usize) {
+    crate::pager::hollow::fill(at, len);
+    crate::heapdemand::touch(at, len);
     if !FIRST_TOUCH.load(Relaxed) || len == 0 {
         return;
     }

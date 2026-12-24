@@ -392,7 +392,86 @@ fn feed_mapped_now() -> bool {
 /// up (said once).
 fn no_upload_memory() {
     static SAID: std::sync::Once = std::sync::Once::new();
-    SAID.call_once(|| tracing::warn!("the fed graphics heap: no upload memory; a range did not go up (said once)"));
+    SAID.call_once(|| tracing::warn!("the fed graphics heap: no upload memory; a range goes up later (said once)"));
+}
+
+/// Ranges of the heap announced and not gone up, for want of upload memory.
+/// The title announces what it wrote once (a material's constants, a record):
+/// left out, the card would read what was there before for as long as the
+/// title keeps it. Sent ahead of the next submission there is memory for
+/// ([`pay_owed`]), with the bytes title memory has then.
+static OWED: Mutex<Owed> = Mutex::new(Owed(std::collections::BTreeMap::new()));
+/// The bytes in [`OWED`], asked at every submission.
+static OWES: AtomicU64 = AtomicU64::new(0);
+
+/// Ranges by their start (their end, and the last announcement of them),
+/// apart from one another.
+struct Owed(std::collections::BTreeMap<usize, (usize, Event)>);
+
+impl Owed {
+    /// More than this are held as one, from the first to the last.
+    const MOST: usize = 4096;
+
+    /// `[from, to)` is owed too: one with those it meets.
+    fn add(&mut self, mut from: usize, mut to: usize, event: Event) {
+        while let Some((&a, &(b, _))) = self.0.range(..=to).next_back()
+            && b >= from
+        {
+            self.0.remove(&a);
+            (from, to) = (from.min(a), to.max(b));
+        }
+        self.0.insert(from, (to, event));
+        if self.0.len() > Self::MOST
+            && let (Some((&a, _)), Some((_, &(b, _)))) = (self.0.first_key_value(), self.0.last_key_value())
+        {
+            self.0.clear();
+            self.0.insert(a, (b, event));
+        }
+    }
+
+    fn bytes(&self) -> u64 {
+        self.0.iter().map(|(a, (b, _))| (b - a) as u64).sum()
+    }
+}
+
+/// The bytes announced that have not gone up yet, for want of upload memory.
+pub(crate) fn owed() -> u64 {
+    OWES.load(Ordering::Relaxed)
+}
+
+fn owe(from: usize, to: usize, event: Event) {
+    if from >= to {
+        return;
+    }
+    let mut owed = OWED.lock().unwrap_or_else(|e| e.into_inner());
+    owed.add(from, to, event);
+    OWES.store(owed.bytes(), Ordering::Release);
+}
+
+/// Sends what is owed ([`OWED`]), ahead of the submission about to start, as
+/// far as upload memory may be asked for and is had.
+pub(crate) fn pay_owed() {
+    if OWES.load(Ordering::Acquire) == 0
+        || !crate::shortmem::may_ask(crate::shortmem::Of::Pc, crate::staging::ARENA)
+    {
+        return;
+    }
+    let (all, bytes) = {
+        let mut owed = OWED.lock().unwrap_or_else(|e| e.into_inner());
+        let bytes = owed.bytes();
+        OWES.store(0, Ordering::Release);
+        (std::mem::take(&mut owed.0), bytes)
+    };
+    let mut had = true;
+    for (from, (to, event)) in all {
+        // (One that finds none is owed again, from where it stopped.)
+        if had {
+            had = goes_up(from, to - from, event);
+        } else {
+            owe(from, to, event);
+        }
+    }
+    tracing::info!("the fed graphics heap: {} KB that had no upload memory went up late, {} KB still owed", bytes.saturating_sub(owed()) >> 10, owed() >> 10);
 }
 
 /// The fed heap `shadow` (`Shadow::fed`) is made: it is registered, and its
@@ -556,15 +635,22 @@ fn outside(from: usize, to: usize, skip: &[(usize, usize)]) -> Vec<(usize, usize
 /// card's own ranges as they are then. Each range's bytes are taken and
 /// its copy queued in one section of the lock, so a later copy of the same
 /// bytes holds later bytes.
+///
+/// Where none can be made, the rest of it is owed ([`OWED`]).
 pub fn written(address: usize, len: usize, event: Event) {
+    goes_up(address, len, event);
+}
+
+/// [`written`]: false if some of it is owed.
+fn goes_up(address: usize, len: usize, event: Event) -> bool {
     if len == 0 || !on() {
-        return;
+        return true;
     }
     let end = address.saturating_add(len);
     // Outside the heap, once its range is known: no lock.
     let (start, stop) = (RANGE[0].load(Ordering::Acquire) as usize, RANGE[1].load(Ordering::Acquire) as usize);
     if stop != 0 && (address >= stop || end <= start) {
-        return;
+        return true;
     }
     if len >= REPEAT_FROM && crate::safecopy::sizes::on() {
         note_repeat(address, end, event);
@@ -583,7 +669,7 @@ pub fn written(address: usize, len: usize, event: Event) {
             drop(made);
             count(DROPPED, 1);
             count(DROPPED + 1, len as u64);
-            return;
+            return true;
         };
         let (start, from, to) = (heap.start, at.max(heap.start), end.min(heap.end));
         // The range that wants upload memory, and where it begins.
@@ -623,12 +709,13 @@ pub fn written(address: usize, len: usize, event: Event) {
         count(HELD_US, held.elapsed().as_micros() as u64);
         // Made for a range that came out otherwise: dropped unlocked.
         drop(made.take());
-        let Some((want, a)) = wanted else { return };
+        let Some((want, a)) = wanted else { return true };
         match want.make() {
             Some(m) => made = Some(m),
             None => {
                 no_upload_memory();
-                return;
+                owe(a, to, event);
+                return false;
             }
         }
         at = a;
@@ -938,6 +1025,39 @@ pub(crate) struct Reads {
 /// asks left out for their width.
 #[cfg(feature = "diagnostics")]
 static READS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+#[cfg(test)]
+mod owed_tests {
+    use super::{Event, Owed};
+
+    fn held(owed: &Owed) -> Vec<(usize, usize)> {
+        owed.0.iter().map(|(&a, &(b, _))| (a, b)).collect()
+    }
+
+    #[test]
+    fn what_did_not_go_up_is_owed_once_whatever_the_order() {
+        let mut owed = Owed(std::collections::BTreeMap::new());
+        for (a, b) in [(100, 200), (400, 500), (150, 250), (100, 200), (0, 50)] {
+            owed.add(a, b, Event::Material);
+        }
+        assert_eq!(held(&owed), [(0, 50), (100, 250), (400, 500)]);
+        assert_eq!(owed.bytes(), 300);
+        // One over all of them, and one that only touches.
+        owed.add(40, 450, Event::Layer);
+        assert_eq!(held(&owed), [(0, 500)]);
+        owed.add(500, 600, Event::Layer);
+        assert_eq!(held(&owed), [(0, 600)]);
+    }
+
+    #[test]
+    fn very_many_are_held_as_one_and_none_is_left_out() {
+        let mut owed = Owed(std::collections::BTreeMap::new());
+        for i in 0..=Owed::MOST {
+            owed.add(i * 100, i * 100 + 10, Event::Material);
+        }
+        assert_eq!(held(&owed), [(0, Owed::MOST * 100 + 10)]);
+    }
+}
+
 #[cfg(feature = "diagnostics")]
 mod reads {
     pub(super) const RANGES: usize = 0;

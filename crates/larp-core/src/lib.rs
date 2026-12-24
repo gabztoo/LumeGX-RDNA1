@@ -6,6 +6,7 @@
 //! * [`logging`]: one tracing setup for all binaries.
 //! * [`runlog`]: the marks of a run in its play log, and the logs kept of runs that ended badly.
 //! * [`recording`]: the title's recording threads by the PC's processors.
+//! * [`refused`]: memory that did not come back, for the crash record.
 
 pub mod aside;
 pub mod config;
@@ -16,6 +17,7 @@ pub mod mfg;
 pub mod pad;
 pub mod policy;
 pub mod recording;
+pub mod refused;
 pub mod runlog;
 pub mod stack;
 pub mod switch;

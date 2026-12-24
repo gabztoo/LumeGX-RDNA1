@@ -38,6 +38,7 @@ const UI_FRONTEND_ACTIVE: usize = 0x0984_8c01;
 const USER_PAUSE: usize = 0x0abb_e2e0;
 const MENU_PAUSE: usize = 0x0abb_e2e1;
 const SYS_PAUSE: usize = 0x0744_6278;
+/// The title's loading state: 0, or the kind of load its loading screen is up for.
 const EXTRA_PAUSE: usize = 0x0745_3ed0;
 const UI_MODAL_MGR: usize = 0x09e2_4df8;
 const LOCAL_PLAYER: usize = 0x0ab5_6e38;
@@ -93,6 +94,8 @@ static CAM_DX: AtomicI32 = AtomicI32::new(0);
 static CAM_DY: AtomicI32 = AtomicI32::new(0);
 /// When the title last asked for the camera (µs since [`START`]; 0: never).
 static LAST_LOOK_US: AtomicU64 = AtomicU64::new(0);
+/// The title asked for the camera since [`load_over`] last looked.
+static LOOKED: AtomicBool = AtomicBool::new(false);
 /// `(block, when, dx, dy)` of the last hand-out, for the second camera.
 static BLEND_LATCH: Mutex<(usize, u64, i32, i32)> = Mutex::new((0, 0, 0, 0));
 static START: LazyLock<Instant> = LazyLock::new(Instant::now);
@@ -236,6 +239,7 @@ unsafe extern "C" fn look_entered(regs: *mut Regs) {
     if !ptr_ok(block) {
         return;
     }
+    LOOKED.store(true, Ordering::Relaxed);
     LOOK_CALLS.with(|c| c.borrow_mut().push((regs.ret, block)));
     regs.ret = AFTER.load(Ordering::Relaxed) as u64;
 }
@@ -422,6 +426,52 @@ pub fn is_menu_or_paused() -> bool {
 /// the world loaded (`larp_gpu::pager` lends streamed memory there).
 fn in_menu() -> bool {
     menu_or_paused_cause().is_some_and(|cause| cause != "no_local_player")
+}
+
+/// Whether the world is in play after a load, for `larp_gpu::pipeline::notice`, which asks four
+/// times a second: the title is not loading (its own state, [`EXTRA_PAUSE`]: 0, or the kind of
+/// load), there is a local player, and the title has asked for the player's camera since. It does
+/// not while it shows the world with its tips before the player stands in it. Without the
+/// camera's hook the title's state alone decides.
+fn load_over() -> bool {
+    static ENTERED: AtomicBool = AtomicBool::new(false);
+    let base = READ_BASE.load(Ordering::Acquire);
+    if base == 0 {
+        return true;
+    }
+    // SAFETY: `READ_BASE` is set only for the known build; the RVAs lie in its `.data`.
+    let loading = unsafe {
+        ((base + EXTRA_PAUSE) as *const u32).read_unaligned() != 0
+            || ((base + LOCAL_PLAYER) as *const u64).read_unaligned() == 0
+    };
+    let looked = LOOKED.swap(false, Ordering::Relaxed) || BASE.load(Ordering::Acquire) == 0;
+    let was = ENTERED.load(Ordering::Relaxed);
+    let is = entered(was, loading, looked);
+    if is != was {
+        ENTERED.store(is, Ordering::Relaxed);
+        tracing::info!("the title {}", if is { "is in play: its load is over and the player's camera runs" } else { "loads" });
+    }
+    is
+}
+
+/// Whether the title's loading screen is up, by its own state ([`EXTRA_PAUSE`]): not in the main
+/// menu.
+fn loading() -> bool {
+    let base = READ_BASE.load(Ordering::Acquire);
+    // SAFETY: `READ_BASE` is set only for the known build; the RVA lies in its `.data`.
+    base != 0 && unsafe { ((base + EXTRA_PAUSE) as *const u32).read_unaligned() } != 0
+}
+
+/// [`load_over`] after a look: `was`, at the one before.
+fn entered(was: bool, loading: bool, looked: bool) -> bool {
+    !loading && (was || looked)
+}
+
+/// Whether there is a player in a world, whatever menu is open.
+fn in_world() -> bool {
+    let base = READ_BASE.load(Ordering::Acquire);
+    // SAFETY: `READ_BASE` is set only for the known build; the RVA lies in its `.data`.
+    base != 0 && unsafe { ((base + LOCAL_PLAYER) as *const u64).read_unaligned() } != 0
 }
 
 /// The first check that makes [`is_menu_or_paused`] true, or `None`.
@@ -703,6 +753,9 @@ pub unsafe fn install(base: usize) {
     }
     READ_BASE.store(base, Ordering::Release);
     larp_gpu::pager::set_menu_probe(in_menu);
+    larp_gpu::pipeline::notice::set_load_probe(load_over);
+    larp_gpu::firsttargets::set_loading_probe(loading);
+    larp_gpu::pager::pressure::set_world_probe(in_world);
     if !mnk::native_mouse_allowed() {
         tracing::info!("mouse and keyboard: native mouse camera off (LARP_NATIVE_MOUSE=0)");
         return;
@@ -733,7 +786,20 @@ pub unsafe fn install(base: usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_direct_camera;
+    use super::{entered, parse_direct_camera};
+
+    #[test]
+    fn the_world_is_in_play_from_the_players_camera_to_the_next_load() {
+        // (loading, looked) look by look: the loading screen, the world with its tips, play, a
+        // cutscene without the player's camera, the next load, and what follows it.
+        let looks = [(true, false), (true, true), (false, false), (false, true), (false, false), (true, true), (false, false)];
+        let mut is = false;
+        let seen = looks.map(|(loading, looked)| {
+            is = entered(is, loading, looked);
+            is
+        });
+        assert_eq!(seen, [false, false, false, true, true, false, false]);
+    }
 
     #[test]
     fn direct_camera_defaults_on_with_stick_opt_out() {

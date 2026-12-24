@@ -115,6 +115,9 @@ pub mod portals;
 mod copyorder;
 #[cfg(feature = "diagnostics")]
 mod copystat;
+/// The diagnostics build's lines on who holds the large parts of the commit.
+#[cfg(feature = "diagnostics")]
+pub mod bigblocks;
 /// The diagnostics build's counting allocator, for the binary to wrap its
 /// own in.
 #[cfg(feature = "diagnostics")]
@@ -124,6 +127,8 @@ pub mod ownheap;
 pub use heaptally::{Tallied, tally};
 mod insist;
 mod madeonce;
+mod missing;
+mod texwrong;
 mod aheadlist;
 mod lostlist;
 pub use insist::Insisting;
@@ -215,6 +220,7 @@ mod vmcalls;
 mod watch;
 pub mod wcheap;
 pub mod wcdemand;
+pub mod heapdemand;
 #[cfg(feature = "diagnostics")]
 mod writers;
 

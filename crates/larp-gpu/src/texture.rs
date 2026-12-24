@@ -254,6 +254,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
 /// `crate::resource::host_wrote`).
 pub(crate) fn host_written(resource: This) {
     let new = crate::resource::note_host_written(resource);
+    crate::texevents::owed::over(resource);
     // Diagnostics: where its title memory is, for placed views
     // the title reads that memory through ([`placed_in_host_written`]).
     if new && let Some((at, desc)) = crate::resource::texture_memory(resource) {

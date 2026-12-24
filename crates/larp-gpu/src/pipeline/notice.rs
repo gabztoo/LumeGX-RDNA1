@@ -12,6 +12,16 @@
 //!
 //! While every thread of the title waits it presents nothing, so the notice of such a wait shows
 //! with the first picture after it, and stays from there ([`STAYS`]).
+//!
+//! A second notice, at the same place and never at the same time, tells that Windows is out of
+//! memory (`LARP_MEMORY_NOTICE`, [`Memory`]): models and menus then load seconds late, and nothing
+//! else says why. Memory that runs short during a load is told of once the world is in play
+//! ([`set_load_probe`]), if it is still short then; a load that does not go on for want of it is
+//! told of while it stands, and that does not count as told where the load goes on after all.
+//!
+//! A third, in the title's menu before it loads a world, tells that little of Windows' memory was
+//! left as the run began ([`AtStart`]): the time at which closing a program still helps the load.
+//! Once a start, and not where the launcher has told of it ([`TOLD`]).
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
@@ -180,6 +190,174 @@ enum Said {
     },
     /// Nothing waits for them.
     Behind(u64),
+    /// Little of Windows' memory was left at the start.
+    LittleLeft,
+}
+
+/// Little of it is left as the run begins under this much commit. In players' logs two of three
+/// runs that began so came under 1 GB later, one of eight with up to 4 GB more, and next to none
+/// with more than that.
+const LITTLE_LEFT: u64 = 12 << 30;
+/// Set by the launcher for a start before which it told of it.
+const TOLD: &str = "LARP_MEMORY_TOLD";
+
+/// When the notice that little memory was left at the start shows: once, in the menu before a world
+/// is loaded, for [`MEMORY_STAYS`] from its first picture.
+#[derive(Default)]
+enum AtStart {
+    #[default]
+    Waits,
+    /// The presents when it came up, and when a later one was seen.
+    Shows(u64, Option<u64>),
+    Over,
+}
+
+impl AtStart {
+    /// Whether it shows at `now` (ms). `little`, whether little was left at the start and still is
+    /// (`None`: not looked yet); `menu` and `playing`, whether the title is in its menu before a
+    /// world, or in the world; `free`, whether nothing is in its place or over it.
+    fn step(&mut self, now: u64, presents: u64, little: impl FnOnce() -> Option<bool>, [menu, playing]: [bool; 2], free: bool) -> bool {
+        match self {
+            AtStart::Over => {}
+            _ if playing => *self = AtStart::Over,
+            AtStart::Waits => match little() {
+                Some(false) => *self = AtStart::Over,
+                Some(true) if menu && free => *self = AtStart::Shows(presents, None),
+                _ => {}
+            },
+            AtStart::Shows(at, from) => {
+                if from.is_none() && *at != presents {
+                    *from = Some(now);
+                }
+                if from.is_some_and(|from| from + MEMORY_STAYS <= now) {
+                    *self = AtStart::Over;
+                }
+            }
+        }
+        matches!(self, AtStart::Shows(..))
+    }
+}
+
+/// Whether little was left at the start and still is, if the first look was made.
+fn little_left() -> Option<bool> {
+    let [left, limit] = crate::commitmem::at_start();
+    (limit != 0).then(|| left < LITTLE_LEFT && crate::commitmem::left() < LITTLE_LEFT && std::env::var_os(TOLD).is_none())
+}
+
+/// How long the memory notice stays from the first picture that shows it, and how long after it
+/// came up it does not come again.
+const MEMORY_STAYS: u64 = 15_000;
+const MEMORY_APART: u64 = 300_000;
+/// How long after memory ran short it is still told of: it waits so long for the other notice to go.
+const MEMORY_RECENT: u64 = 30_000;
+/// Memory found short during a load is not told of with more commit left than this (bytes) once
+/// the world is in play.
+const MEMORY_ENOUGH: u64 = 2 << 30;
+
+static LOAD_OVER: OnceLock<fn() -> bool> = OnceLock::new();
+
+/// The front end's answer to whether the world is in play: the title's load is over and the
+/// player's camera runs. Asked at each look.
+pub fn set_load_probe(probe: fn() -> bool) {
+    let _ = LOAD_OVER.set(probe);
+}
+
+/// When the memory notice shows, look by look (times in ms).
+#[derive(Default)]
+struct Memory {
+    /// Times the memory was found short so far, and when that last rose.
+    times: u64,
+    short_at: Option<u64>,
+    /// It is noted from before play: whether it still is short is asked before it is told of.
+    before_play: bool,
+    /// When it last came up.
+    came: Option<u64>,
+    /// While it shows: the presents when it came up, and when a later one was seen.
+    shown: Option<(u64, Option<u64>)>,
+    /// It came up in a load that does not go on.
+    in_load: bool,
+}
+
+impl Memory {
+    /// Whether it shows at `now`: Windows' memory was found short `times` so far; `playing`, whether
+    /// the world is in play; `stuck`, whether a load does not go on for want of it; `free`, whether nothing is in its place or over it; `left`, the commit
+    /// left now, in bytes.
+    fn step(&mut self, now: u64, presents: u64, times: u64, [playing, stuck]: [bool; 2], free: bool, left: impl FnOnce() -> u64) -> bool {
+        let in_load = !playing;
+        let playing = playing || stuck;
+        if times != self.times {
+            (self.times, self.short_at, self.before_play) = (times, Some(now), false);
+        }
+        if !playing && self.short_at.is_some_and(|at| now - at < MEMORY_RECENT) {
+            // Kept for as long as the load takes.
+            (self.short_at, self.before_play) = (Some(now), true);
+        }
+        if playing && self.before_play {
+            self.before_play = false;
+            if left() > MEMORY_ENOUGH {
+                self.short_at = None;
+            }
+        }
+        match &mut self.shown {
+            Some((at, from)) => {
+                if from.is_none() && *at != presents {
+                    *from = Some(now);
+                }
+                if !playing && self.in_load {
+                    self.came = None;
+                }
+                if !playing || from.is_some_and(|from| from + MEMORY_STAYS <= now) {
+                    self.shown = None;
+                }
+            }
+            None => {
+                let recent = self.short_at.is_some_and(|at| now - at < MEMORY_RECENT);
+                if playing && free && recent && self.came.is_none_or(|came| came + MEMORY_APART <= now) {
+                    (self.came, self.in_load) = (Some(now), in_load);
+                    self.shown = Some((presents, None));
+                }
+            }
+        }
+        self.shown.is_some()
+    }
+}
+
+/// Whether memory is told of (`LARP_MEMORY_NOTICE`): not under Wine unless asked, whose figures
+/// and page file are not Windows'.
+fn tells_of_memory() -> bool {
+    use crate::caps::Switch;
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| match Switch::from_env_or("LARP_MEMORY_NOTICE", Switch::Auto) {
+        Switch::Off => false,
+        Switch::On => true,
+        Switch::Auto => !crate::host::on_wine(),
+    })
+}
+
+/// The memory notice's lines.
+pub(crate) const MEMORY: [&str; 4] =
+    ["overlay.memory_short", "overlay.memory_late", "overlay.memory_programs", "overlay.memory_page_file"];
+
+/// The lines of the one in the menu.
+pub(crate) const MEMORY_LOW: [&str; 4] =
+    ["overlay.memory_low", "overlay.memory_low_load", "overlay.memory_low_close", "overlay.memory_low_or"];
+
+/// The memory notice, its lines by `text`.
+pub(crate) fn memory_panel(text: impl Fn(&str) -> String) -> Panel {
+    lines_panel(&MEMORY, text)
+}
+
+fn lines_panel(keys: &[&str], text: impl Fn(&str) -> String) -> Panel {
+    let rows: Vec<Row> = keys
+        .iter()
+        .enumerate()
+        .map(|(i, key)| Row {
+            band: Band::Plain,
+            spans: vec![Span { column: 0, text: text(key), tone: if i == 0 { Tone::Text } else { Tone::Dim } }],
+        })
+        .collect();
+    let columns = rows.iter().map(|r| larp_core::i18n::display_width(&r.spans[0].text) as u16).max().unwrap_or(0);
+    Panel { columns: columns.min(COLUMNS), rows }
 }
 
 /// The counts at one look.
@@ -257,12 +435,29 @@ pub(crate) fn for_the_meter() -> u64 {
     METER.load(Ordering::Relaxed)
 }
 
-/// One look, four times a second: `playing`, whether the title is in play and not held, and so
-/// many pipelines `waiting`, queued or being made.
-pub(super) fn look(playing: bool, waiting: u64) {
-    static STATE: Mutex<(Option<Notice>, Option<Said>)> = Mutex::new((None, None));
+/// One look, four times a second: `playing`, whether the title is in play and not held, `menu`,
+/// whether it is in its menu before that and not held, and so many pipelines `waiting`, queued or
+/// being made.
+pub(super) fn look(playing: bool, menu: bool, waiting: u64) {
+    struct Looks {
+        notice: Option<Notice>,
+        shown: Option<Said>,
+        memory: Memory,
+        at_start: AtStart,
+        memory_shown: bool,
+        /// The language the memory notice was last made ready in.
+        ready_in: Option<&'static str>,
+    }
+    static STATE: Mutex<Looks> = Mutex::new(Looks {
+        notice: None,
+        shown: None,
+        memory: Memory { times: 0, short_at: None, before_play: false, came: None, shown: None, in_load: false },
+        at_start: AtStart::Waits,
+        memory_shown: false,
+        ready_in: None,
+    });
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
-    let (notice, shown) = &mut *state;
+    let Looks { notice, shown, memory, at_start, memory_shown, ready_in } = &mut *state;
     let (said, meter) = if playing {
         let at = clock();
         let (needed, needed_us) = NEED.read(at);
@@ -281,18 +476,58 @@ pub(super) fn look(playing: bool, waiting: u64) {
         (None, 0)
     };
     METER.store(meter, Ordering::Relaxed);
-    if said == *shown {
-        return;
+    let mut tells = false;
+    if tells_of_memory() {
+        // Made while there is memory for it; when it is shown only a flag changes.
+        let language = larp_core::i18n::language();
+        if *ready_in != Some(language) && !*memory_shown {
+            *ready_in = Some(language);
+            crate::overlay::keep_ready(memory_panel(|key| larp_core::i18n::text(key).to_owned()));
+        }
+        let [times, left, limit] = crate::commitmem::short();
+        let free = said.is_none() && !crate::overlay::covers_notices();
+        let first = memory.came.is_none();
+        let in_world = LOAD_OVER.get().is_none_or(|probe| probe()) && playing;
+        let stuck = playing && crate::pager::pressure::held_for_commit();
+        tells = memory.step(clock() / 1000, crate::overlay::perf::presents(), times, [in_world, stuck], free, crate::commitmem::left);
+        if tells && first {
+            tracing::warn!(
+                "memory notice: shown for the first time, Windows is out of memory: {left} MB of commit left of a limit of \
+                 {limit} MB; models and menus load late (LARP_MEMORY_NOTICE=0 shows none)"
+            );
+        }
     }
-    match &said {
-        Some(said) => crate::overlay::show_notice(panel(said)),
-        None => crate::overlay::hide_notice(),
+    // One after the other: the shaders' waits while the memory's stands.
+    let mut said = said.filter(|_| !tells);
+    if tells_of_memory() {
+        let free = !tells && !crate::overlay::covers_notices();
+        if at_start.step(clock() / 1000, crate::overlay::perf::presents(), little_left, [menu, playing], free) {
+            if *shown != Some(Said::LittleLeft) {
+                let [left, limit] = crate::commitmem::at_start().map(|b| b >> 20);
+                tracing::warn!(
+                    "memory notice: shown in the menu, Windows had {left} MB of commit left of a limit of {limit} MB at the start \
+                     (under {} MB; LARP_MEMORY_NOTICE=0 shows none)",
+                    LITTLE_LEFT >> 20
+                );
+            }
+            said = Some(Said::LittleLeft);
+        }
     }
-    *shown = said;
+    if said != *shown {
+        match &said {
+            Some(said) => crate::overlay::show_notice(panel(said)),
+            None => crate::overlay::hide_notice(),
+        }
+        *shown = said;
+    }
+    if tells != *memory_shown {
+        if tells { crate::overlay::show_memory() } else { crate::overlay::hide_memory() }
+        *memory_shown = tells;
+    }
 }
 
 /// The widest the notice gets, in characters: a third of a 16:9 output with its margins.
-const COLUMNS: u16 = 44;
+pub(crate) const COLUMNS: u16 = 44;
 
 /// `n` with its thousands apart, as the language shown writes it.
 fn thousands(n: u64) -> String {
@@ -329,6 +564,7 @@ fn panel(said: &Said) -> Panel {
             };
             (first, second)
         }
+        Said::LittleLeft => return lines_panel(&MEMORY_LOW, |key| text(key).to_owned()),
         Said::Behind(count) => (format("overlay.shaders_background", &[&thousands(count)]), None),
     };
     let row = |text: String, tone| Row { band: Band::Plain, spans: vec![Span { column: 0, text, tone }] };
@@ -382,6 +618,137 @@ mod tests {
         let mut at = looks.iter().filter(|l| l.1.is_some()).map(|l| l.0);
         let first = at.next()?;
         Some((first, at.next_back().unwrap_or(first)))
+    }
+
+    /// The memory notice at looks four times a second up to `until`: from when to when it showed.
+    /// `short`, when memory was found short; `other`, when the shaders' notice stands or the menu is
+    /// over it; `frozen`, when nothing is presented.
+    fn told(short: &[u64], other: (u64, u64), frozen: (u64, u64), until: u64) -> Vec<(u64, u64)> {
+        told_after_load(short, NEVER, 0, other, frozen, until)
+    }
+
+    /// As [`told`], with a load from and to `load` and `left` bytes of commit left whenever asked.
+    fn told_after_load(short: &[u64], load: (u64, u64), left: u64, other: (u64, u64), frozen: (u64, u64), until: u64) -> Vec<(u64, u64)> {
+        let (mut memory, mut presents, mut out) = (Memory::default(), 0, Vec::<(u64, u64)>::new());
+        let mut was = false;
+        for now in (0..=until).step_by(250) {
+            presents += u64::from(now < frozen.0 || now >= frozen.1);
+            let times = short.iter().filter(|&&at| at <= now).count() as u64;
+            let playing = now < load.0 || now >= load.1;
+            let shows = memory.step(now, presents, times, [playing, false], now < other.0 || now >= other.1, || left);
+            match (was, shows) {
+                (false, true) => out.push((now, now)),
+                (_, true) => out.last_mut().unwrap().1 = now,
+                _ => {}
+            }
+            was = shows;
+        }
+        out
+    }
+
+    #[test]
+    fn short_memory_is_told_of_for_15_seconds_and_once_in_5_minutes() {
+        assert_eq!(told(&[], NEVER, NEVER, 60_000), []);
+        assert_eq!(told(&[10_000], NEVER, NEVER, 900_000), [(10_000, 25_000)]);
+        // Short all the time: again 5 minutes after it came up, not before.
+        let always: Vec<u64> = (10..700).map(|s| s * 1000).collect();
+        assert_eq!(told(&always, NEVER, NEVER, 699_000), [(10_000, 25_000), (310_000, 325_000), (610_000, 625_000)]);
+        // Short a second time a minute later, and well again: not told of late.
+        assert_eq!(told(&[10_000, 70_000], NEVER, NEVER, 900_000).len(), 1);
+    }
+
+    #[test]
+    fn the_memory_notice_waits_for_the_other_and_for_a_picture() {
+        assert_eq!(told(&[10_000], (9_000, 20_000), NEVER, 60_000)[0].0, 20_000);
+        // Too long after it to be of use.
+        assert_eq!(told(&[10_000], (9_000, 45_000), NEVER, 90_000), []);
+        // Up already, the other waits and it stays its time.
+        assert_eq!(told(&[10_000], (12_000, 20_000), NEVER, 60_000), [(10_000, 25_000)]);
+        // Nothing presented for 23 s: its time counts from the first picture after them.
+        assert_eq!(told(&[10_000], NEVER, (10_000, 33_000), 90_000), [(10_000, 47_750)]);
+    }
+
+    /// When it shows in the menu: held by the pipelines up to 10 s, a world from `world` on, and the
+    /// first look at the memory at 4 s says `little`.
+    fn in_menu(little: bool, world: u64, other: (u64, u64)) -> Option<(u64, u64)> {
+        let mut s = AtStart::default();
+        let shows: Vec<u64> = (0..200_000)
+            .step_by(250)
+            .filter(|&now| {
+                let place = [(10_000..world).contains(&now), now >= world];
+                s.step(now, now, || (now >= 4_000).then_some(little), place, now < other.0 || now >= other.1)
+            })
+            .collect();
+        shows.first().map(|&first| (first, *shows.last().unwrap()))
+    }
+
+    #[test]
+    fn little_memory_at_the_start_is_told_of_once_in_the_menu() {
+        assert_eq!(in_menu(false, 100_000, NEVER), None);
+        assert_eq!(in_menu(true, 100_000, NEVER), Some((10_000, 25_000)));
+        // The progress is over it for a while.
+        assert_eq!(in_menu(true, 100_000, (0, 20_000)), Some((20_000, 35_000)));
+        // It goes with the menu, and is not shown late in the world.
+        assert_eq!(in_menu(true, 15_000, NEVER), Some((10_000, 14_750)));
+        assert_eq!(in_menu(true, 15_000, (0, 16_000)), None);
+        assert_eq!(in_menu(true, 10_000, NEVER), None);
+    }
+
+    #[test]
+    fn the_memory_notice_goes_with_play() {
+        let mut m = Memory::default();
+        assert!(!m.step(0, 1, 1, [false; 2], true, || 0), "not before play");
+        assert!(m.step(250, 2, 1, [true, false], true, || 0));
+        assert!(!m.step(500, 3, 1, [false; 2], true, || 0));
+        assert!(!m.step(750, 4, 2, [true, false], true, || 0), "nor again at once");
+    }
+
+    #[test]
+    fn a_load_that_does_not_go_on_for_want_of_memory_is_told_of_in_it() {
+        // Short from 1 s on in a load up to 100 s that stands from 20 s to `until`: when it shows.
+        let told = |until: u64| -> Vec<u64> {
+            let mut m = Memory::default();
+            let playing = |now: u64| [now >= 100_000, (20_000..until).contains(&now)];
+            (0..130_000).step_by(250).filter(|&now| m.step(now, now, now / 1000, playing(now), true, || 0)).collect()
+        };
+        // It stood long enough for the whole notice, which is not told again in play so soon.
+        let long = told(90_000);
+        assert_eq!((long[0], *long.last().unwrap()), (20_000, 35_000));
+        // It went on after 2 s: told of in play, whole.
+        let short = told(22_000);
+        assert!(short.contains(&20_000) && !short.contains(&22_000) && !short.contains(&99_750));
+        assert!(short.contains(&100_000) && short.contains(&115_000));
+    }
+
+    #[test]
+    fn memory_short_during_a_load_is_told_of_in_play_if_it_still_is() {
+        const LOAD: (u64, u64) = (0, 120_000);
+        let told = |short: &[u64], left, other, frozen| told_after_load(short, LOAD, left, other, frozen, 400_000);
+        // Its whole time from the first picture in play, however long ago the shortage was.
+        assert_eq!(told(&[10_000], MEMORY_ENOUGH, NEVER, NEVER), [(120_000, 135_000)]);
+        assert_eq!(told(&[10_000], MEMORY_ENOUGH, NEVER, (110_000, 130_000)), [(120_000, 144_750)]);
+        // Enough of it by then.
+        assert_eq!(told(&[10_000], MEMORY_ENOUGH + 1, NEVER, NEVER), []);
+        // Short again in play: told of whatever is left at that moment.
+        assert_eq!(told(&[10_000, 150_000], MEMORY_ENOUGH + 1, NEVER, NEVER), [(150_000, 165_000)]);
+        // Something else is in its place as play begins.
+        assert_eq!(told(&[10_000], 0, (100_000, 125_000), NEVER)[0].0, 125_000);
+        // Short well before a load, and not in it: too long ago.
+        assert_eq!(told_after_load(&[10_000], (60_000, 90_000), 0, (0, 60_000), NEVER, 200_000), []);
+    }
+
+    /// Its lines are whole at the widest it gets, in every language.
+    #[test]
+    fn the_memory_notices_lines_fit_in_every_language() {
+        for (language, _) in larp_core::i18n::languages() {
+            let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../locales/{language}.json"));
+            let file = std::fs::read_to_string(&file).unwrap();
+            for key in MEMORY.into_iter().chain(MEMORY_LOW) {
+                let line = file.lines().find_map(|l| l.trim().strip_prefix(&format!("\"{key}\": \""))).unwrap_or_else(|| panic!("{language}: {key}"));
+                let text = line.trim_end_matches(',').trim_end_matches('"');
+                assert!(larp_core::i18n::display_width(text) <= COLUMNS.into(), "{language}: {text}");
+            }
+        }
     }
 
     const NEVER: (u64, u64) = (u64::MAX, u64::MAX);

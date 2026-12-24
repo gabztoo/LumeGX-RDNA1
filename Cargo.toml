@@ -46,8 +46,9 @@ walkdir = "2.5.1"
 # Opus decoding for the console's audio decoder (BSD-3-Clause, pure Rust).
 opus-pure = "0.2.4"
 # The `larp` binary's global allocator (MIT; Microsoft's mimalloc, built
-# from C++ source with the host compiler, no malloc override).
-mimalloc = { version = "0.1.52", default-features = false }
+# from C++ source with the host compiler, no malloc override). The exact
+# version: `apps/larp/src/ownheap.rs` knows its options and statistics.
+mimalloc = { version = "=3.7.3", default-features = false }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

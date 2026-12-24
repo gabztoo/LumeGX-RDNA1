@@ -42,7 +42,8 @@
 //! alone are let past the bound, a few at a time.
 //!
 //! A refused load is tried again only once something it depends on has changed
-//! ([`stamp`]), and a pass of the loader with nothing but such loads ends with a
+//! ([`Cause`]: the pool's budget, or what Windows has left to commit), and a pass
+//! of the loader with nothing but such loads ends with a
 //! short wait for a release ([`pass`]): the title's loader spins otherwise.
 //!
 //! (That a lowered pool leaves loads waiting for ever was seen by the vodka
@@ -112,8 +113,14 @@ thread_local! {
     pub(super) static LOADING: std::cell::Cell<Option<Who>> = const { std::cell::Cell::new(None) };
     /// Whether that load is one the free space of the textures' heaps is room for ([`in_heaps`]).
     pub(super) static IN_HEAPS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether the player waits for that load, lent for or not ([`arena`]).
+    static WAITED_FOR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Whether the pool's budget refused a hand-out of the load this thread is at.
     static REFUSED_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// What that load has committed of the arena's pages, less what went back; and what it needed to
+    /// commit in all to get past the refusal of a commit, 0 for none.
+    static COMMITTED_HERE: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
+    static SHORT_HERE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// This pass of the loader: loads that were tried, and loads left out.
     static PASS: std::cell::Cell<(u32, u32)> = const { std::cell::Cell::new((0, 0)) };
 }
@@ -234,8 +241,18 @@ struct Wait {
     said: bool,
     /// The store its number is of ([`Stores::ranges`]).
     store: u8,
-    /// What it was refused by, where that was the pool's budget ([`stamp`]).
-    stamp: Option<[u64; 4]>,
+    /// What it was refused by, where that is known.
+    cause: Option<Cause>,
+}
+
+/// What a load was refused by: while that holds it is refused again.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Cause {
+    /// The pool's budget, by its [`stamp`].
+    Budget([u64; 4]),
+    /// Windows' memory: so many bytes were to be committed. It holds for as long as they would not
+    /// be asked for, or are held back after a refusal (`crate::shortmem`).
+    Commit(u64),
 }
 
 impl Wait {
@@ -343,6 +360,31 @@ fn stamp(who: Option<Who>, heaps: bool) -> [u64; 4] {
     [t.used(), t.budget(), crate::cardmem::room().0, how]
 }
 
+/// What the arena's pages for the load this thread is at count as where Windows is short of memory
+/// (`crate::shortmem`).
+pub(super) fn arena() -> crate::shortmem::Of {
+    arena_of(WAITED_FOR.get())
+}
+
+fn arena_of(waited_for: bool) -> crate::shortmem::Of {
+    if waited_for { crate::shortmem::Of::ArenaWaited } else { crate::shortmem::Of::Arena }
+}
+
+/// This thread committed so many bytes of the arena's pages; under 0: gave them back.
+pub(super) fn committed(bytes: i64) {
+    COMMITTED_HERE.set(COMMITTED_HERE.get() + bytes);
+}
+
+/// A commit of `bytes` more was refused on this thread. (The whole of what the load needs up to
+/// there counts: the rest goes back with the refusal, and there would be room for the last part
+/// alone at once.)
+pub(super) fn short_of_commit(bytes: u64) {
+    SHORT_HERE.set(bytes + COMMITTED_HERE.get().max(0) as u64);
+    if let Some(t) = TITLE.get() {
+        pressure::short_of_commit(t);
+    }
+}
+
 /// A hand-out was refused for the pool's budget on this thread.
 pub(super) fn refused_here() {
     REFUSED_HERE.set(true);
@@ -351,16 +393,15 @@ pub(super) fn refused_here() {
 /// The title's loader gets the memory of one load: `run` is its own function,
 /// which asks for each chunk ([`alloc_map`]) and gives all back if one is
 /// refused. The result is `run`'s, 0 for refused. A load that would be refused
-/// as before ([`stamp`]) is, without it.
+/// as before ([`Cause`]) is, without it.
 ///
 /// # Safety
 /// `map` is the load's resource map, alive for the call, as for [`alloc_map`].
 pub unsafe fn load(id: u32, source: u16, map: *mut u8, run: impl FnOnce() -> u8) -> u8 {
-    if LOWERED.load(Relaxed) == 0 {
-        return run();
-    }
-    let mode = mode();
-    let (script, who, was, heaps) = {
+    // With the title's own budget nothing is lent, and only a refused commit is waited for.
+    let lowered = LOWERED.load(Relaxed) != 0;
+    let mode = if lowered { mode() } else { Lent::Nobody };
+    let (script, who, was, heaps, waited_for, waits) = {
         let mut k = known();
         let asks = mode != Lent::Nobody && (source == 0 || SCRIPTS.contains(&source));
         let script = if asks { needed(&mut k, id, source) } else { None };
@@ -373,19 +414,32 @@ pub unsafe fn load(id: u32, source: u16, map: *mut u8, run: impl FnOnce() -> u8)
             (Lent::All, None) => Some(Who::Other),
         };
         let w = k.waits.get(&id);
-        let heaps = matches!(who, Some(Who::Other | Who::Late)) && w.is_some_and(|w| in_heaps(w.store));
-        (script, who, w.and_then(|w| w.stamp), heaps)
+        let heaps = matches!(who, Some(Who::Screen | Who::Other | Who::Late)) && w.is_some_and(|w| in_heaps(w.store));
+        (script, who, w.and_then(|w| w.cause), heaps, waited_for, w.is_some())
+    };
+    let same = match was {
+        Some(Cause::Budget(was)) => mode != Lent::Nobody && was == stamp(who, heaps),
+        Some(Cause::Commit(bytes)) => !crate::shortmem::worth_asking(arena_of(waited_for), bytes),
+        None => false,
     };
     let same = mode != Lent::Nobody && was.is_some_and(|was| was == stamp(who, heaps));
     let (ran, left_out) = PASS.get();
     let done = if same {
         PASS.set((ran, left_out + 1));
         LEFT_OUT.fetch_add(1, Relaxed);
-        title().starve();
+        // (The title throws out objects of the world for a full pool, which this one is not.)
+        if matches!(was, Some(Cause::Budget(_))) {
+            title().starve();
+        } else {
+            // (A hold it is waited for in is no less stuck.)
+            pressure::short_of_commit(title());
+        }
         0
     } else {
         PASS.set((ran + 1, left_out));
         REFUSED_HERE.set(false);
+        COMMITTED_HERE.set(0);
+        SHORT_HERE.set(0);
         LOADING.set(who);
         IN_HEAPS.set(heaps);
         let done = run();
@@ -393,22 +447,35 @@ pub unsafe fn load(id: u32, source: u16, map: *mut u8, run: impl FnOnce() -> u8)
         IN_HEAPS.set(false);
         done
     };
+    let cause = match (done, same) {
+        (0, true) => was,
+        (0, false) if REFUSED_HERE.get() => Some(Cause::Budget(stamp(who, heaps))),
+        (0, false) if SHORT_HERE.get() != 0 => Some(Cause::Commit(SHORT_HERE.get())),
+        _ => None,
+    };
+    if done == 0 && matches!(cause, Some(Cause::Budget(_))) {
+        // SAFETY: by the contract.
+        pressure::load_refused(id, unsafe { estimate(map) });
+    }
+    if !lowered && !waits && !matches!(cause, Some(Cause::Commit(_))) {
+        return done;
+    }
     if done == 0 {
         TRIES.fetch_add(1, Relaxed);
         REFUSED[usize::from(source).min(SOURCES - 1)].fetch_add(1, Relaxed);
-        if matches!(who, Some(Who::Script | Who::Screen | Who::Late)) && (same || REFUSED_HERE.get()) {
+        if matches!(who, Some(Who::Script | Who::Screen | Who::Late)) && matches!(cause, Some(Cause::Budget(_))) {
             limit::long_refused();
         }
     }
     let by = if same { was } else { (done == 0 && REFUSED_HERE.get()).then(|| stamp(who, heaps)) };
     // SAFETY: by the contract.
-    waited(id, script, done != 0, by, Instant::now(), || unsafe { estimate(map) });
+    waited(id, script, done != 0, cause, Instant::now(), || unsafe { estimate(map) });
     done
 }
 
-/// A load was refused (`by` as its [`stamp`]) or came in at `now`; one of a script
+/// A load was refused (by `cause`) or came in at `now`; one of a script
 /// (`script`, its source) refused for long is said, and said again as it comes in.
-fn waited(id: u32, script: Option<u16>, done: bool, by: Option<[u64; 4]>, now: Instant, size: impl FnOnce() -> u64) {
+fn waited(id: u32, script: Option<u16>, done: bool, cause: Option<Cause>, now: Instant, size: impl FnOnce() -> u64) {
     let mut k = known();
     if done {
         let Some(w) = k.waits.remove(&id) else { return };
@@ -429,11 +496,11 @@ fn waited(id: u32, script: Option<u16>, done: bool, by: Option<[u64; 4]>, now: I
     if k.waits.get(&id).is_none_or(|w| now.duration_since(w.tried) >= GONE) {
         let store = store_of(id);
         k.kinds.entry(store).or_default().waited += 1;
-        k.waits.insert(id, Wait { since: now, tried: now, said: false, store, stamp: None });
+        k.waits.insert(id, Wait { since: now, tried: now, said: false, store, cause: None });
     }
     let Some(w) = k.waits.get_mut(&id) else { return };
     w.tried = now;
-    w.stamp = by;
+    w.cause = cause;
     let Some(source) = script else { return };
     if w.said || now.duration_since(w.since) < LONG {
         return;
@@ -1202,6 +1269,139 @@ pub(super) mod tests {
         assert_eq!(one(&loads[..2]), []);
         age(1002, LATE);
         assert_eq!(one(&loads[..2]), [1002]);
+    }
+
+    /// A load through the arena's own hand-out, as the title's loader has it: what it got.
+    fn load_from_arena(id: u32, source: u16, size: u64, runs: &std::cell::Cell<u32>) -> bool {
+        let mut map = map_of(&[size]);
+        let at = map.as_mut_ptr();
+        // SAFETY: a map of the title's shape, the test's own for the call.
+        unsafe {
+            load(id, source, at, || {
+                runs.set(runs.get() + 1);
+                u8::from(alloc_map(at))
+            }) != 0
+        }
+    }
+
+    /// An arena of 64 pages over memory of the test's own (never given back), 100 MB free in the pool.
+    fn arena_with_room(lowered: bool) -> std::sync::MutexGuard<'static, ()> {
+        use windows_sys::Win32::System::Memory::{MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        let serial = full();
+        LOWERED.store(if lowered { LOWER } else { 0 }, Relaxed);
+        Locked::take().set_used(LOWER - 100 * MIB);
+        // SAFETY: a new reservation.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), 64 * PAGE, MEM_RESERVE, PAGE_READWRITE) } as usize;
+        assert_ne!(base, 0, "the test's arena was reserved");
+        *state() = Some(State::new(base, 64));
+        serial
+    }
+
+    /// With 100 MB of Windows' commit left a load the player waits for gets its memory, whatever was
+    /// refused to the others meanwhile.
+    #[test]
+    fn what_the_player_waits_for_is_had_with_little_commit_left() {
+        let _serial = arena_with_room(true);
+        crate::commitmem::left_for_test(Some(100 * MIB));
+        let (runs, page) = (std::cell::Cell::new(0), PAGE as u64);
+        assert!(!load_from_arena(1001, 6, 2 * page, &runs), "no script's, not late");
+        assert!(load_from_arena(2, 40, 2 * page, &runs), "a script's");
+        assert!(!load_from_arena(5001, 6, 2 * page, &runs) && load_from_arena(5001, 6, 2 * page, &runs), "a screen's");
+        age(1001, LATE);
+        assert!(load_from_arena(1001, 6, 2 * page, &runs), "a late one's");
+        crate::commitmem::left_for_test(None);
+        *state() = None;
+    }
+
+    /// A load Windows has no memory for is not run in full at every pass of the loader, with a lowered
+    /// budget and without; it is as soon as there is enough.
+    #[test]
+    fn a_load_short_of_commit_is_left_out_until_there_is_enough() {
+        for lowered in [true, false] {
+            let _serial = arena_with_room(lowered);
+            let page = PAGE as u64;
+            crate::commitmem::left_for_test(Some(10 * MIB));
+            let runs = std::cell::Cell::new(0);
+            let (start, mut passes) = (Instant::now(), 0);
+            while start.elapsed() < LATE / 10 {
+                pass(|| u8::from(load_from_arena(1001, 6, 2 * page, &runs)));
+                passes += 1;
+            }
+            assert_eq!(runs.get(), 1, "{passes} passes");
+            assert!(passes <= 101, "each with a rest: {passes}");
+            assert!(!Locked::take().starved(), "the pool is not full");
+            // (Of what is left, not of what was refused before.)
+            crate::commitmem::set_left_for_test(400 * MIB);
+            let start = Instant::now();
+            while !load_from_arena(1001, 6, 2 * page, &runs) {
+                assert!(start.elapsed() < LATE / 20, "held back though there is enough");
+                std::thread::sleep(NAP);
+            }
+            assert!(known().waits.is_empty());
+            // One in parts: what it had when it was refused is needed again.
+            let mut map = map_of(&[2 * page, 4 * page]);
+            let at = map.as_mut_ptr();
+            crate::commitmem::left_for_test(Some(128 * MIB + 3 * page));
+            // SAFETY: a map of the title's shape, the test's own for the call.
+            assert_eq!(unsafe { load(1002, 6, at, || u8::from(alloc_map(at))) }, 0);
+            assert_eq!(known().waits[&1002].cause, Some(Cause::Commit(6 * page)));
+            crate::commitmem::left_for_test(None);
+            forget();
+            *state() = None;
+        }
+    }
+
+    /// A hold whose loads are left out for want of Windows' memory lets nothing in, as one with a full
+    /// pool: the last net is open by the time there is memory, and until then it takes nothing of
+    /// what is left for the driver.
+    #[test]
+    fn a_hold_short_of_commit_is_past_a_full_pool_as_soon_as_there_is_enough() {
+        use crate::shortmem::Of;
+        for by_pause in [true, false] {
+            for lowered in [true, false] {
+                let _serial = arena_with_room(lowered);
+                let (own, page) = (OWN.load(Relaxed), PAGE as u64);
+                PAST_ROOM.set(true);
+                pressure::tests::hold(by_pause, true);
+                crate::commitmem::left_for_test(Some(10 * MIB));
+                let runs = std::cell::Cell::new(0);
+                assert!(!load_from_arena(1001, 6, 2 * page, &runs));
+                // The pool fills up meanwhile, which a load left out does not ask.
+                let t = Locked::take();
+                t.set_budget(own);
+                t.set_used(own);
+                for tenths in 1..=100 {
+                    assert_eq!(pressure::may_go_past(title()), tenths > 30, "after {tenths} tenths of a second");
+                    assert!(!pressure::held_for_commit());
+                    pressure::tests::wait(100);
+                    assert!(!load_from_arena(1001, 6, 2 * page, &runs));
+                }
+                assert_eq!(runs.get(), 1, "left out");
+                assert!(pressure::held_for_commit());
+
+                // The driver's part stays, with the net open and the player waiting.
+                crate::commitmem::left_for_test(Some(64 * MIB + page));
+                WAITED_FOR.set(true);
+                assert_eq!(arena(), Of::ArenaWaited);
+                assert!(!try_map(2 * page));
+                WAITED_FOR.set(false);
+                assert_eq!(t.used(), own, "nothing of it was handed out");
+
+                crate::commitmem::set_left_for_test(400 * MIB);
+                let start = Instant::now();
+                while !load_from_arena(1001, 6, 2 * page, &runs) {
+                    assert!(start.elapsed() < LATE / 2, "the net did not open with the memory there");
+                    std::thread::sleep(NAP);
+                }
+                assert_eq!(t.used(), own + 2 * page);
+                assert!(!pressure::held_for_commit());
+                pressure::tests::hold(by_pause, false);
+                crate::commitmem::left_for_test(None);
+                PAST_ROOM.set(false);
+                forget();
+                *state() = None;
+            }
+        }
     }
 
     /// With no lowered budget, none lent, only scripts lent for, or in a menu, a load refused for

@@ -3,7 +3,8 @@
 //! ([`perf`]) in the top left corner, and the pipelines' progress
 //! (`crate::pipeline`) in the middle of the top, and in play the small
 //! notice of pipelines being made (`crate::pipeline::notice`) at the right
-//! edge, each shown and hidden on its own.
+//! edge, or in its place the one that Windows is out of memory, each shown
+//! and hidden on its own.
 //! Drawn on the host side, at the output size, after the title's frame is
 //! copied into the swap chain's buffer.
 //!
@@ -121,10 +122,14 @@ enum Place {
     /// ([`notice_corner`]). Not drawn while the menu or the progress at the
     /// top shows.
     Notice = 5,
+    /// The notice that Windows is out of memory, where the other stands and
+    /// never with it (`crate::pipeline::notice`). Its picture is made before
+    /// it is needed ([`keep_ready`]).
+    Memory = 6,
 }
 
 /// Every place, in the order they are drawn: the menu lies over the popup.
-const PLACES: [Place; 6] = [Place::Notice, Place::Popup, Place::Middle, Place::Corner, Place::Top, Place::Meter];
+const PLACES: [Place; 7] = [Place::Notice, Place::Memory, Place::Popup, Place::Middle, Place::Corner, Place::Top, Place::Meter];
 
 /// A place's panel: whether it shows, and the panel with its number (one
 /// more at each show, over all places).
@@ -145,7 +150,7 @@ enum Content {
     Painted(Painter),
 }
 
-static SLOTS: [Slot; 6] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 6];
+static SLOTS: [Slot; 7] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 7];
 /// Whether any panel shows: the one thing the present reads while none does.
 static SHOWN: AtomicBool = AtomicBool::new(false);
 /// Held while a place's flag and [`SHOWN`] change together, so that one
@@ -158,11 +163,20 @@ fn put(place: Place, panel: Panel) {
 }
 
 fn put_content(place: Place, panel: Content) {
-    let slot = &SLOTS[place as usize];
+    fill(place, panel);
+    bring_up(place);
+}
+
+/// Gives `place` its content, shown or not.
+fn fill(place: Place, panel: Content) {
     let number = NUMBER.fetch_add(1, Ordering::Relaxed) + 1;
-    *slot.panel.lock().unwrap_or_else(|e| e.into_inner()) = Some((number, panel));
+    *SLOTS[place as usize].panel.lock().unwrap_or_else(|e| e.into_inner()) = Some((number, panel));
+}
+
+/// Shows `place` with the content it has.
+fn bring_up(place: Place) {
     let _changing = CHANGING.lock().unwrap_or_else(|e| e.into_inner());
-    slot.shown.store(true, Ordering::Release);
+    SLOTS[place as usize].shown.store(true, Ordering::Release);
     SHOWN.store(true, Ordering::Release);
 }
 
@@ -233,11 +247,49 @@ pub(crate) fn hide_notice() {
     take_away(Place::Notice);
 }
 
-/// Whether `place` is drawn while the places `shows` says show: the notice
+/// The output the memory notice was last made ready for ([`output_key`]);
+/// [`NOT_READY`]: for none yet, 0: there is no such notice.
+static READY_FOR: AtomicU64 = AtomicU64::new(0);
+const NOT_READY: u64 = 1;
+
+fn output_key((width, height, format): (u32, u32, i32)) -> u64 {
+    u64::from(width) << 40 | u64::from(height & 0xFFFF) << 16 | format as u64 & 0xFFFF
+}
+
+/// Has the notice `panel` that Windows is out of memory drawn at the next
+/// present, not shown: when it is ([`show_memory`]) nothing has to be made,
+/// which might be refused.
+pub(crate) fn keep_ready(panel: Panel) {
+    fill(Place::Memory, Content::Panel(panel));
+    READY_FOR.store(NOT_READY, Ordering::Release);
+}
+
+/// Shows the notice of [`keep_ready`] from the next present on.
+pub(crate) fn show_memory() {
+    bring_up(Place::Memory);
+}
+
+/// Shows it no more.
+pub(crate) fn hide_memory() {
+    take_away(Place::Memory);
+}
+
+/// Whether a notice would not be seen now, for the menu or the progress.
+pub(crate) fn covers_notices() -> bool {
+    [Place::Middle, Place::Top].iter().any(|&p| SLOTS[p as usize].shown.load(Ordering::Acquire))
+}
+
+/// Whether a notice is still to be made ready for `output`.
+fn to_make_ready(output: (u32, u32, i32)) -> bool {
+    let ready = READY_FOR.load(Ordering::Acquire);
+    ready != 0 && ready != output_key(output)
+}
+
+/// Whether `place` is drawn while the places `shows` says show: a notice
 /// gives way to the menu, which can cover the whole output, and to the
 /// progress at the top, which says the same.
 fn drawn_beside(place: Place, shows: impl Fn(Place) -> bool) -> bool {
-    shows(place) && !(place == Place::Notice && (shows(Place::Middle) || shows(Place::Top)))
+    shows(place) && !(matches!(place, Place::Notice | Place::Memory) && (shows(Place::Middle) || shows(Place::Top)))
 }
 
 /// The top left corner of the notice, `w` x `h`, on the output, `inset` from
@@ -299,9 +351,9 @@ fn popup_at(output: (u32, u32), size: (u32, u32)) -> (u32, u32) {
     popup_corner(*POPUP_AT.lock().unwrap_or_else(|e| e.into_inner()), output, size)
 }
 
-/// Whether a panel is to be drawn.
-pub(crate) fn shown() -> bool {
-    SHOWN.load(Ordering::Acquire)
+/// Whether a panel is to be drawn on an output `width` x `height` of `format`.
+pub(crate) fn wanted(width: u32, height: u32, format: i32) -> bool {
+    SHOWN.load(Ordering::Acquire) || to_make_ready((width, height, format))
 }
 
 /// A cell of the grid before scaling: the smoothed glyph (10 x 18) and a
@@ -1028,7 +1080,8 @@ mod copy {
             list.ResourceBarrier(&[crate::host::transition(
                 card,
                 D3D12_RESOURCE_STATE_COPY_DEST,
-                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_COPY_SOURCE,
+                // (Its root view is seen by every stage: the pixel state alone is refused, id 538.)
+                D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_COPY_SOURCE,
             )]);
         }
         used.push(upload);
@@ -1039,7 +1092,13 @@ mod copy {
     #[cfg(test)]
     pub(super) static NEVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-    static DRAWN: [Mutex<Option<Drawn>>; 6] = [const { Mutex::new(None) }; 6];
+    static DRAWN: [Mutex<Option<Drawn>>; 7] = [const { Mutex::new(None) }; 7];
+
+    /// The buffer the panel at `place` is read from.
+    #[cfg(test)]
+    pub(super) fn buffer_at(place: Place) -> Option<ID3D12Resource> {
+        DRAWN[place as usize].lock().unwrap().as_ref()?.buffer.as_ref().map(|b| b.0.clone())
+    }
 
     fn texel(format: DXGI_FORMAT) -> Option<Texel> {
         Some(match format {
@@ -1064,18 +1123,25 @@ mod copy {
         width: u32,
         height: u32,
     ) -> Option<Vec<ID3D12Resource>> {
+        use std::sync::atomic::Ordering;
+        let ready = super::to_make_ready((width, height, format.0));
+        if ready {
+            // (once for an output, whether it can be made or not: it is tried again when shown)
+            super::READY_FOR.store(super::output_key((width, height, format.0)), Ordering::Release);
+        }
         let texel = texel(format)?;
         let mut buffers: Vec<ID3D12Resource> = Vec::new();
         for &place in &PLACES {
-            if super::drawn_beside(place, |p| SLOTS[p as usize].shown.load(std::sync::atomic::Ordering::Acquire)) {
-                let drawn = record_one(host, list, back, format, texel, width, height, place, &mut buffers);
+            let shows = super::drawn_beside(place, |p| SLOTS[p as usize].shown.load(Ordering::Acquire));
+            if shows || (ready && place == Place::Memory) {
+                let drawn = record_one(host, list, back, format, texel, width, height, place, shows, &mut buffers);
                 buffers.extend(drawn);
             }
         }
         (!buffers.is_empty()).then_some(buffers)
     }
 
-    /// [`record`] for the panel at `place`.
+    /// [`record`] for the panel at `place`; not `shows`: drawn into its buffer only.
     #[allow(clippy::too_many_arguments)]
     fn record_one(
         host: &crate::host::Host,
@@ -1086,6 +1152,7 @@ mod copy {
         width: u32,
         height: u32,
         place: Place,
+        shows: bool,
         used: &mut Vec<ID3D12Resource>,
     ) -> Option<ID3D12Resource> {
         let mut drawn = DRAWN[place as usize].lock().unwrap_or_else(|e| e.into_inner());
@@ -1099,7 +1166,7 @@ mod copy {
                 let s = scale(panel, width, height);
                 (s > 0).then(|| Look::menu(s))
             }
-            Place::Corner | Place::Top | Place::Popup | Place::Meter | Place::Notice => fit_corner(panel, corner_scale(height), width, height),
+            Place::Corner | Place::Top | Place::Popup | Place::Meter | Place::Notice | Place::Memory => fit_corner(panel, corner_scale(height), width, height),
         };
         if let Some((number, picture, look)) = picture(place, d.number, (width, height), look_of) {
             if let Some(rgba) = picture.rgba.as_ref().filter(|_| super::blend::ready(host, format)) {
@@ -1149,6 +1216,9 @@ mod copy {
                 _ => 0,
             };
         }
+        if !shows {
+            return d.buffer.as_ref().map(|(buffer, _)| buffer.clone());
+        }
         if d.blend {
             return blended(host, list, back, format, width, height, place, d);
         }
@@ -1162,7 +1232,7 @@ mod copy {
             Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),
             Place::Corner | Place::Meter => (inset, inset),
             Place::Top => ((width - f.Width) / 2, inset),
-            Place::Notice => super::notice_corner((width, height), (f.Width, f.Height), inset),
+            Place::Notice | Place::Memory => super::notice_corner((width, height), (f.Width, f.Height), inset),
             Place::Popup => super::popup_at((width, height), (f.Width, f.Height)),
         };
         let from = D3D12_TEXTURE_COPY_LOCATION {
@@ -1272,6 +1342,50 @@ mod tests {
         assert!(pictures[0] == pictures[1], "the two pictures differ");
     }
 
+    /// The memory notice is made at a present before it shows, which draws nothing; shown, it is
+    /// read from that same memory, with nothing made then.
+    #[test]
+    #[ignore = "needs a card"]
+    fn the_memory_notice_makes_nothing_when_it_shows() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        let host = crate::host::host().expect("a host");
+        for (w, h) in [(1920u32, 1080u32), (3840, 2160)] {
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: u64::from(w),
+                Height: h,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                ..Default::default()
+            };
+            let back = crate::dlssfg::texture(&desc, D3D12_RESOURCE_STATE_COPY_DEST).expect("a texture");
+            let present = || {
+                let mut kept = None;
+                crate::fgclock::timed(host, |list| {
+                    kept = super::record(host, list, &back, DXGI_FORMAT_R8G8B8A8_UNORM, w, h);
+                });
+                (kept.unwrap_or_default(), crate::fgclock::read(host, &back, D3D12_RESOURCE_STATE_COPY_DEST))
+            };
+            let wanted = || super::wanted(w, h, DXGI_FORMAT_R8G8B8A8_UNORM.0);
+            super::keep_ready(crate::pipeline::notice::memory_panel(str::to_owned));
+            assert!(wanted());
+            let (_, before) = present();
+            let made = super::copy::buffer_at(super::Place::Memory).expect("made ahead");
+            assert!(!wanted(), "made once, and nothing to draw");
+            super::show_memory();
+            let (used, after) = present();
+            assert_eq!(used, [made], "{w}x{h}: read from what was made ahead, and only that");
+            assert!(before != after, "{w}x{h}: it is seen");
+            super::hide_memory();
+            assert!(!wanted());
+        }
+        super::READY_FOR.store(0, super::Ordering::Relaxed);
+    }
+
     #[test]
     fn the_compact_meter_is_small_at_1080_and_at_4k() {
         for (rate, share, (w, h)) in [(None, 7, (1920u32, 1080u32)), (None, 7, (2560, 1440)), (None, 7, (3840, 2160)),
@@ -1365,11 +1479,50 @@ mod tests {
         }
     }
 
+    /// The notice that Windows is out of memory, in every language: whole, at the right edge, and
+    /// clear of the popup, the meter and the title's foot.
+    #[test]
+    fn the_memory_notice_fits_in_every_language() {
+        let meter = perf::compact(&(0..200).map(|_| 6.9).collect(), Some(286.0), Some(cpu::row(Some(37), &[40; 6], 6)), Some(97), 128);
+        let text = |key: &str| larp_core::i18n::text(key).to_owned();
+        let keys = crate::pipeline::notice::MEMORY.into_iter().chain(crate::pipeline::notice::MEMORY_LOW);
+        assert!(keys.into_iter().all(|key| text(key) != key));
+        assert_eq!(crate::pipeline::notice::MEMORY.len(), crate::pipeline::notice::MEMORY_LOW.len(), "as tall");
+        for (name, w, h) in OUTPUTS {
+            // (the widest it may be: `crate::pipeline::notice` tests the texts of every language against it)
+            let panel = crate::pipeline::notice::memory_panel(|_| "m".repeat(crate::pipeline::notice::COLUMNS.into()));
+            let n = stands(&panel, (w, h), notice_corner);
+            assert!((n[2] - n[0]) * 3 < w && (n[3] - n[1]) * 7 < h && n[2] < w && n[3] * 2 < h, "{name}: {n:?}");
+            let clear = |o: [u32; 4]| n[2] <= o[0] || o[2] <= n[0] || n[3] <= o[1] || o[3] <= n[1];
+            assert!(clear(stands(&meter, (w, h), |_, _, inset| (inset, inset))), "{name}: the meter");
+            let popup = (712 * h / 1080, 192 * h / 1080);
+            for at in [PopupAt::Top, PopupAt::TopRight, PopupAt::BottomRight, PopupAt::Bottom] {
+                let (x, y) = popup_corner(at, (w, h), popup);
+                assert!(clear([x, y, x + popup.0, y + popup.1]), "{name}: {at:?}");
+            }
+        }
+    }
+
+    /// It is to be drawn once for each output before it is shown, and again with another text.
+    #[test]
+    fn the_memory_notice_is_made_ready_once_for_an_output() {
+        let (a, b) = ((1920, 1080, 28), (2560, 1440, 28));
+        assert!(!to_make_ready(a), "nothing to make before there is a notice");
+        keep_ready(crate::pipeline::notice::memory_panel(str::to_owned));
+        assert!(to_make_ready(a) && to_make_ready(b));
+        READY_FOR.store(output_key(a), Ordering::Relaxed);
+        assert!(!to_make_ready(a) && to_make_ready(b) && to_make_ready((1920, 1080, 24)));
+        assert!(!SLOTS[Place::Memory as usize].shown.load(Ordering::Relaxed), "ready is not shown");
+        READY_FOR.store(0, Ordering::Relaxed);
+    }
+
     #[test]
     fn the_notice_gives_way_to_the_menu_and_the_progress() {
         let with = |others: &[Place]| drawn_beside(Place::Notice, |p| p == Place::Notice || others.contains(&p));
         assert!(with(&[]) && with(&[Place::Meter, Place::Corner, Place::Popup]));
         assert!(!with(&[Place::Middle]) && !with(&[Place::Top]));
+        assert!(!drawn_beside(Place::Memory, |p| matches!(p, Place::Memory | Place::Middle)));
+        assert!(drawn_beside(Place::Memory, |p| matches!(p, Place::Memory | Place::Meter)));
         assert!(!drawn_beside(Place::Notice, |_| false));
         assert!(drawn_beside(Place::Meter, |_| true));
     }
@@ -1383,8 +1536,9 @@ mod tests {
         larp_core::i18n::initialize(None);
         let times: VecDeque<f32> = (0..200).map(|i| if i % 40 == 0 { 38.0 } else { 6.9 + (i % 7) as f32 * 0.3 }).collect();
         let meter = perf::compact(&times, Some(286.0), Some(cpu::row(Some(37), &[20, 45, 71, 12, 96, 30], 6)), Some(97), 128);
+        let memory = crate::pipeline::notice::memory_panel(|key| larp_core::i18n::text(key).to_owned());
         for (name, w, h) in OUTPUTS {
-            for (which, notice) in crate::pipeline::notice::examples() {
+            for (which, notice) in crate::pipeline::notice::examples().into_iter().chain([("memory", memory.clone())]) {
                 let mut output = vec![[96u8, 104, 112]; (w * h) as usize];
                 let mut lay = |panel: &Panel, [x, y, ..]: [u32; 4]| {
                     let p = raster(panel, copy::fit_corner(panel, by_height(h), w, h).expect("fits"));

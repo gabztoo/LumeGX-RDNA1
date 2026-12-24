@@ -736,9 +736,47 @@ pub(crate) fn creation_us() -> (u64, u64) {
 /// pipeline of the same name meanwhile is given this one.
 static QUEUED: Mutex<Option<HashMap<String, Arc<[u8]>>>> = Mutex::new(None);
 
+std::thread_local! {
+    /// The host had no memory for a pipeline this thread asked for ([`lacked`]).
+    static LACKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The host refused `e` for want of memory: [`lacked`] says so.
+pub(crate) fn note_lack(e: &windows::core::Error) {
+    if crate::shortmem::for_want_of_memory(e) {
+        LACKED.set(true);
+    }
+}
+
+/// Whether the host had no memory for something of a pipeline on this thread
+/// since the last ask.
+pub(crate) fn lacked() -> bool {
+    LACKED.take()
+}
+
+/// `make`, and once more where the host had no memory for it and `room`
+/// says some was made.
+fn with_room<T>(mut make: impl FnMut() -> windows::core::Result<T>, room: impl FnOnce() -> bool) -> windows::core::Result<T> {
+    match make() {
+        Err(e) if crate::shortmem::for_want_of_memory(&e) && room() => make(),
+        made => made,
+    }
+}
+
+/// What can be let go goes, if Windows is short of memory: whether it is.
+fn room() -> bool {
+    let short = crate::commitmem::tight();
+    if short {
+        crate::shortmem::make_room();
+    }
+    short
+}
+
 /// The pipeline named `name`, of `kind`: by `create` with its cached blob
 /// if there is one, else (or if the host refuses it) by `create(None)`,
-/// its blob then queued for the writer. Returned at once in every case.
+/// its blob then queued for the writer. Returned at once in every case, but
+/// where the host has no memory: it is asked once more then, after what can
+/// be let go went ([`lacked`] tells the caller if that did not help).
 pub(crate) fn pipeline(
     name: &str,
     kind: &str,
@@ -757,7 +795,7 @@ pub(crate) fn pipeline(
             let created = Instant::now();
             let made = {
                 let _call = call("load", name);
-                guarded(|| create(Some(&blob)))
+                with_room(|| guarded(|| create(Some(&blob))), room)
             };
             created_here(created.elapsed());
             match made {
@@ -774,6 +812,11 @@ pub(crate) fn pipeline(
                         )
                     });
                     return Ok(pso);
+                }
+                // (The blob is good, and compiling takes more memory.)
+                Err(e) if crate::shortmem::for_want_of_memory(&e) => {
+                    note_lack(&e);
+                    return Err(e);
                 }
                 Err(e) => {
                     let first = {
@@ -806,9 +849,9 @@ pub(crate) fn pipeline(
     let created = Instant::now();
     let pso = {
         let _call = call("make", name);
-        let made = guarded(|| create(None));
+        let made = with_room(|| guarded(|| create(None)), room);
         created_here(created.elapsed());
-        made?
+        made.inspect_err(note_lack)?
     };
     COUNTS.without[kind].add(created.elapsed());
     let how = if replace { super::lost::How::Refused } else { super::lost::How::New };
@@ -1215,6 +1258,33 @@ mod tests {
             let blob = blob.expect("a blob");
             std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize()).to_vec()
         }
+    }
+
+    #[test]
+    fn a_pipeline_refused_for_memory_is_asked_once_more_and_told_of() {
+        use windows::Win32::Foundation::{E_INVALIDARG, E_OUTOFMEMORY};
+        let run = |answers: &[Result<u32, windows::core::HRESULT>], short: bool| {
+            let (mut asks, mut rooms) = (0, 0);
+            let made = super::with_room(
+                || {
+                    asks += 1;
+                    answers[asks - 1].map_err(windows::core::Error::from)
+                },
+                || {
+                    rooms += 1;
+                    short
+                },
+            );
+            (made.inspect_err(super::note_lack).ok(), asks, rooms, super::lacked())
+        };
+        assert_eq!(run(&[Ok(1)], true), (Some(1), 1, 0, false));
+        assert_eq!(run(&[Err(E_OUTOFMEMORY), Ok(2)], true), (Some(2), 2, 1, false));
+        assert_eq!(run(&[Err(E_OUTOFMEMORY), Err(E_OUTOFMEMORY)], true), (None, 2, 1, true));
+        // Another cause is an answer.
+        assert_eq!(run(&[Err(E_INVALIDARG)], true), (None, 1, 0, false));
+        // With memory there it is not that: not compiled twice.
+        assert_eq!(run(&[Err(E_OUTOFMEMORY)], false), (None, 1, 1, true));
+        assert!(!super::lacked(), "told of once");
     }
 
     #[test]

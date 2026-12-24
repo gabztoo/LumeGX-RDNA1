@@ -14,17 +14,21 @@
 //! in place of a second
 //! (`MIMALLOC_PURGE_DELAY=200`): measured apart from the game, that gave
 //! memory back half a second sooner, and the slowest hundredth of the frames'
-//! work took five times as long, the pages being taken again and again.
+//! work took five times as long, the pages being taken again and again. This
+//! version would keep them four times the delay; the layer has it at once
+//! ([`ARENA_PURGE_MULT`]), as the version before did. A freed block of 32 MB or
+//! more goes back as it is freed, by the thread that frees it.
 //!
 //! The option numbers and the layout of [`Stats`] are those of mimalloc
-//! 3.3.2, which `libmimalloc-sys` 0.1.49 builds (`c_src/mimalloc/v3/include`,
+//! 3.7.3, which `libmimalloc-sys` 3.7.3 builds (`mimalloc/include`,
 //! `mimalloc.h` and `mimalloc-stats.h`): look at them again with another
-//! version. (Its `mi_process_info` gives, on Windows, the commit of the whole
+//! version, which `Cargo.toml` therefore names exactly. (Its `mi_process_info` gives, on Windows, the commit of the whole
 //! process and not mimalloc's.)
 
 use std::ffi::{c_int, c_long, c_void};
 
 const PURGE_DELAY: c_int = 15;
+const ARENA_PURGE_MULT: c_int = 24;
 const PAGE_COMMIT_ON_DEMAND: c_int = 40;
 
 /// `mi_stat_count_t`.
@@ -35,7 +39,7 @@ struct Count {
     current: i64,
 }
 
-/// `mi_stats_t`, version 5. mimalloc fills it only where size and version
+/// `mi_stats_t`, version 7. mimalloc fills it only where size and version
 /// are its own.
 #[repr(C)]
 struct Stats {
@@ -44,13 +48,16 @@ struct Stats {
     _pages: Count,
     _reserved: Count,
     committed: Count,
-    _more: [u64; 535],
+    _more: [u64; 551],
 }
-const _: () = assert!(size_of::<Stats>() == 4368 && std::mem::offset_of!(Stats, committed) == 64);
-const STATS_VERSION: usize = 5;
+const _: () = assert!(size_of::<Stats>() == 4496 && std::mem::offset_of!(Stats, committed) == 64);
+const STATS_VERSION: usize = 7;
+const NAME: &str = "mimalloc 3.7.3";
 
 unsafe extern "C" {
     fn mi_option_set_default(option: c_int, value: c_long);
+    #[cfg(test)]
+    fn mi_version() -> c_int;
     fn mi_option_get(option: c_int) -> c_long;
     // (`mi_subproc_id_t` is a structure of one pointer, which the x64
     // convention hands over as the pointer.)
@@ -63,9 +70,12 @@ unsafe extern "C" {
 /// ask mimalloc. At the start of `main`: mimalloc reads the setting at each
 /// new page.
 pub(crate) fn named() {
-    // SAFETY: an option of this version, a plain number; one set in the
+    // SAFETY: options of this version, plain numbers; one set in the
     // environment stays.
-    unsafe { mi_option_set_default(PAGE_COMMIT_ON_DEMAND, 1) };
+    unsafe {
+        mi_option_set_default(PAGE_COMMIT_ON_DEMAND, 1);
+        mi_option_set_default(ARENA_PURGE_MULT, 1);
+    }
     larp_gpu::ownheap::backed_by(larp_gpu::ownheap::Allocator { figures, give_back });
 }
 
@@ -90,12 +100,13 @@ fn figures() -> Option<larp_gpu::ownheap::Figures> {
         return None;
     }
     // SAFETY: options of this version.
-    let [purge, on_demand] = [PURGE_DELAY, PAGE_COMMIT_ON_DEMAND].map(|o| unsafe { mi_option_get(o) });
+    let [purge, times, on_demand] = [PURGE_DELAY, ARENA_PURGE_MULT, PAGE_COMMIT_ON_DEMAND].map(|o| unsafe { mi_option_get(o) });
     Some(larp_gpu::ownheap::Figures {
         committed: stats.committed.current.max(0) as u64,
         most: stats.committed.peak.max(0) as u64,
-        purge_ms: purge.into(),
+        purge_ms: i64::from(purge) * i64::from(times),
         on_demand: on_demand != 0,
+        name: NAME,
     })
 }
 
@@ -111,6 +122,9 @@ mod tests {
         if let Ok(want) = std::env::var(CHILD) {
             named();
             let f = figures().expect("mimalloc knows the structure by its size and version");
+            // SAFETY: a plain call.
+            let v = unsafe { mi_version() };
+            assert_eq!(f.name, format!("mimalloc {}.{}.{}", v / 10_000, v / 100 % 100, v % 100));
             assert_eq!(format!("{} {}", f.purge_ms, f.on_demand), want);
         }
     }
@@ -129,6 +143,7 @@ mod tests {
         child(&[], "1000 true");
         child(&[("MIMALLOC_PURGE_DELAY", "200")], "200 true");
         child(&[("MIMALLOC_PURGE_DELAY", "50"), ("MIMALLOC_PAGE_COMMIT_ON_DEMAND", "0")], "50 false");
+        child(&[("MIMALLOC_ARENA_PURGE_MULT", "4")], "4000 true");
     }
 
     #[test]
@@ -153,7 +168,8 @@ mod tests {
             return;
         }
         let before = figures().unwrap().committed;
-        drop(std::hint::black_box(vec![1u8; SIZE]));
+        // (Blocks of 4 MB: one of 32 or more goes back as it is freed.)
+        drop(std::hint::black_box((0..SIZE >> 22).map(|_| vec![1u8; 4 << 20]).collect::<Vec<_>>()));
         let held = figures().unwrap().committed;
         assert!(held >= before + SIZE as u64, "freed, and still held: {before} {held}");
         // On another thread than freed it.

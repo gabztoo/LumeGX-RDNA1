@@ -105,6 +105,79 @@ pub(crate) struct Pending {
     passed: AtomicBool,
     /// How it was made last, for the lines of waits ([`Making`]).
     making: Making,
+    /// The host had no memory for it ([`Lack`]).
+    lack: Lack,
+}
+
+/// A pipeline the host had no memory for. That is no answer to keep, as one
+/// that cannot be made is: an effect would be gone for the run after one short
+/// moment. It stands as not queued, and the first draw or dispatch after its
+/// wait asks for it again. Until then what asks goes without it and does not
+/// wait, as nobody makes it.
+#[derive(Default)]
+struct Lack {
+    /// Not before (ms, `crate::shortmem::now_ms`); 0: not refused.
+    until: AtomicU64,
+    times: AtomicU32,
+    /// It is counted in [`LACKING`].
+    counted: AtomicBool,
+}
+
+/// The pipelines the host had no memory for and that are not made yet, of those asked for.
+static LACKING: AtomicU64 = AtomicU64::new(0);
+
+/// [`LACKING`], for the line of what is missing.
+pub(crate) fn lacking() -> u64 {
+    LACKING.load(Ordering::Relaxed)
+}
+
+impl Lack {
+    /// The wait after the `n`th refusal (from 1), in ms: each compile that fails costs a
+    /// processor its time.
+    fn wait(n: u32) -> u64 {
+        const FIRST: u64 = 1_000;
+        const LONGEST: u64 = 30_000;
+        (FIRST << n.saturating_sub(1).min(8)).min(LONGEST)
+    }
+
+    /// Refused at `now`: how often so far.
+    fn refused(&self, now: u64) -> u32 {
+        let n = self.times.load(Ordering::Relaxed) + 1;
+        self.times.store(n, Ordering::Relaxed);
+        self.until.store((now + Self::wait(n)).max(1), Ordering::Relaxed);
+        n
+    }
+
+    /// Whether it is asked for again after this refusal: always while Windows is `short` of
+    /// memory. A driver says "no memory" of some programs it cannot compile too, with gigabytes
+    /// left: with memory there it is an answer like another after [`Lack::TRIES`].
+    fn worth(&self, short: bool) -> bool {
+        short || self.times.load(Ordering::Relaxed) + 1 < Self::TRIES
+    }
+
+    const TRIES: u32 = 3;
+
+    /// Whether it is not asked for at `now`.
+    fn holds(&self, now: impl FnOnce() -> u64) -> bool {
+        let until = self.until.load(Ordering::Relaxed);
+        until != 0 && now() < until
+    }
+
+    /// Something asks for it, or did, and goes without it.
+    fn missed(&self) {
+        if !self.counted.load(Ordering::Relaxed) && !self.counted.swap(true, Ordering::Relaxed) {
+            LACKING.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Answered, made or not: how often it was refused before.
+    fn over(&self) -> u32 {
+        self.until.store(0, Ordering::Relaxed);
+        if self.counted.swap(false, Ordering::Relaxed) {
+            LACKING.fetch_sub(1, Ordering::Relaxed);
+        }
+        self.times.swap(0, Ordering::Relaxed)
+    }
 }
 
 /// How a pipeline was made last: kept before it is answered, so whoever waited can say it.
@@ -189,6 +262,7 @@ impl Pending {
             needed: AtomicBool::new(false),
             passed: AtomicBool::new(false),
             making: Making::default(),
+            lack: Lack::default(),
         }
     }
 
@@ -222,6 +296,7 @@ impl Pending {
             needed: AtomicBool::new(false),
             passed: AtomicBool::new(false),
             making: Making::default(),
+            lack: Lack::default(),
         }
     }
 
@@ -291,6 +366,7 @@ impl Pending {
             let (lock, done) = &DONE;
             let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
             let now = self.made.set(None).is_ok();
+            self.answered(false);
             done.notify_all();
             now
         };
@@ -435,6 +511,54 @@ impl Pending {
                 "pipeline: made after draws or dispatches with it were dropped while it was being made"
             );
         }
+    }
+
+    /// The host had no memory for it: it stands as not queued, for the first ask after its wait
+    /// ([`Lack`]), and those who wait for it now go on without it.
+    #[cold]
+    fn put_off(&self) {
+        let n = {
+            // (An ask looks at both under this lock, [`start`].)
+            let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+            let n = self.lack.refused(crate::shortmem::now_ms());
+            leaves(self);
+            self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
+            n
+        };
+        if self.asked.load(Ordering::Relaxed) != u64::MAX {
+            self.lack.missed();
+        }
+        tracing::warn!(
+            pipeline = %self.key,
+            shaders = %self.named(),
+            times = n,
+            again_ms = Lack::wait(n),
+            commit_left_mb = crate::commitmem::left() >> 20,
+            "pipeline: no memory to make it: what it draws is missing until it is made; it is asked for again"
+        );
+        let (lock, done) = &DONE;
+        let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+        done.notify_all();
+    }
+
+    /// It is answered for: made, or cannot be for another cause than memory.
+    fn answered(&self, made: bool) {
+        let times = self.lack.over();
+        if times > 0 {
+            tracing::info!(pipeline = %self.key, shaders = %self.named(), times, made, "pipeline: had after there was no memory for it");
+        }
+    }
+
+    /// Whether it was refused for want of memory and nothing asked for it since: nobody makes it,
+    /// and a wait for it has no end. (By its state and not by its wait, which can be over before
+    /// the one that waits looks.)
+    fn put_back(&self) -> bool {
+        self.lack.times.load(Ordering::Relaxed) > 0 && self.queue_state.load(Ordering::Relaxed) == NOT_QUEUED
+    }
+
+    /// Whether it is not to be asked for now, for want of memory ([`Lack`]).
+    fn held_back(&self) -> bool {
+        self.lack.holds(crate::shortmem::now_ms)
     }
 
     /// Whether it is a compute pipeline.
@@ -1296,6 +1420,10 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     let frame = crate::frame::current();
     let first = first_ask(p, frame);
     if p.made.get().is_none() {
+        if p.held_back() {
+            p.lack.missed();
+            return None;
+        }
         let asked = first.then(Instant::now);
         start(p, REQUESTED);
         raise_maker(p);
@@ -1507,6 +1635,12 @@ pub(super) fn in_play() -> bool {
     !holding_input() && (PHASES_DONE.load(Ordering::Relaxed) || HEARTBEAT.load(Ordering::Relaxed) == 0)
 }
 
+/// Diagnostics: whether the title's render phases are built and it has its input.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn world_up() -> bool {
+    !holding_input() && PHASES_DONE.load(Ordering::Relaxed)
+}
+
 /// Whether a draw or dispatch whose pipeline is being made waits for it,
 /// however long that takes: nothing is dropped for a pipeline that is
 /// being made. On where the title's watchdog can be fed
@@ -1636,7 +1770,7 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
         // (In play sooner: a run that ends inside the wait has no other word of it.)
         let mut said = Duration::from_secs(if holding_input() { 60 } else { 10 });
-        while p.made.get().is_none() {
+        while p.made.get().is_none() && !p.put_back() {
             held = done.wait_timeout(held, Duration::from_secs(1)).unwrap_or_else(|e| e.into_inner()).0;
             if started.elapsed() >= said {
                 said *= 2;
@@ -2177,7 +2311,7 @@ fn until_made(p: &Pending, left: Duration) {
     let started = Instant::now();
     let (lock, done) = &DONE;
     let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
-    while p.made.get().is_none() {
+    while p.made.get().is_none() && !p.put_back() {
         let rest = left.saturating_sub(started.elapsed());
         if rest.is_zero() {
             break;
@@ -2958,7 +3092,9 @@ fn progress() {
         loop {
             std::thread::sleep(Duration::from_millis(250));
             let playing = in_play() && !AT_PHASES.load(Ordering::Relaxed);
-            super::notice::look(playing, WAITING.load(Ordering::Relaxed));
+            // (its front menu, before a world: the only time to close a program for the load)
+            let menu = !holding_input() && !playing && !AT_PHASES.load(Ordering::Relaxed);
+            super::notice::look(playing, menu, WAITING.load(Ordering::Relaxed));
             if drawn && PHASES_DONE.load(Ordering::Relaxed) {
                 let menu = WAITING.load(Ordering::Relaxed) != 0 && crate::pager::in_menu();
                 if IN_MENU.swap(menu, Ordering::Relaxed) != menu {
@@ -3526,6 +3662,9 @@ fn start(p: &Arc<Pending>, priority: u8) {
     // An ask looks under the lock ([`Queue::push`]): a worker may be about
     // to release the pipeline it is making ([`Pending::make`]).
     if priority != REQUESTED && p.queue_state.load(Ordering::Relaxed) >= priority {
+        return;
+    }
+    if p.held_back() {
         return;
     }
     if !workers() {
@@ -4650,6 +4789,138 @@ mod tests {
         assert!(worker.join().expect("the worker survives"));
         assert!(waiter.join().unwrap(), "the waiter was not told");
         assert!(matches!(p.made.get(), Some(None)));
+    }
+
+    /// Let go under the queue's lock and queued again before its worker counts it off: each count
+    /// is taken off once, whichever comes first.
+    #[test]
+    fn one_queued_again_before_it_is_counted_off_is_counted_off_twice() {
+        let p = pending("compute", "let go and queued again");
+        let queue = |ms| assert_eq!(Queue::new().ask(&p, QUEUED, Lane::First(ms)), Some(true));
+        let put_off = |p: &Pending| {
+            p.queue_state.store(MAKING, Ordering::Relaxed);
+            p.put_off();
+            p.lack.until.store(1, Ordering::Relaxed);
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        queue(5);
+        put_off(&p);
+        queue(9);
+        assert_eq!(counted_as(&p), Some((0, 5)), "the first one's");
+        p.queue_state.store(MAKING, Ordering::Relaxed);
+        assert_eq!(counted_as(&p), Some((0, 9)));
+        assert_eq!(counted_as(&p), None);
+        // One that was counted nowhere takes nothing off the next one's count.
+        p.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
+        put_off(&p);
+        queue(7);
+        assert_eq!(counted_as(&p), None);
+        p.queue_state.store(MAKING, Ordering::Relaxed);
+        assert_eq!(counted_as(&p), Some((0, 7)));
+    }
+
+    #[test]
+    fn a_hold_ends_only_after_three_minutes_without_progress() {
+        let start = Instant::now();
+        let at = |s: u64| start + Duration::from_secs(s);
+        let mut p = Progress::new(start);
+        // Twenty minutes with one made every 100 s.
+        assert!((1..1200).all(|s| !p.stopped(at(s), [s / 100, 9, 50, 1])));
+        // From 1,200 s on nothing.
+        let end = (1200..2000).find(|&s| p.stopped(at(s), [12, 9, 50, 1]));
+        assert_eq!(end, Some(1380));
+        // A PC that slept for an hour made nothing in it.
+        let mut p = Progress::new(start);
+        assert!(!p.stopped(at(1), [0; 4]));
+        assert!(!p.stopped(at(3600), [0; 4]) && !p.stopped(at(3601), [0; 4]));
+    }
+
+    #[test]
+    fn a_pipeline_there_was_no_memory_for_is_asked_for_again() {
+        let p = pending("compute", "no memory for it");
+        p.asked.store(1, Ordering::Relaxed);
+        p.queue_state.store(MAKING, Ordering::Relaxed);
+        let before = lacking();
+        p.put_off();
+        // No answer is kept, nobody waits for it, and nobody makes it at once.
+        assert!(p.made.get().is_none() && p.held_back());
+        assert_eq!(p.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
+        let began = Instant::now();
+        until_made(&p, Duration::from_secs(20));
+        assert!(began.elapsed() < Duration::from_secs(5), "waited for what nobody makes");
+        assert!(ready(&p).is_none());
+        assert!(lacking() > before);
+        // After its wait it is one like any other that is not queued.
+        p.lack.until.store(1, Ordering::Relaxed);
+        std::thread::sleep(Duration::from_millis(5));
+        assert!(!p.held_back());
+        assert!(p.put_back(), "one that waits still leaves");
+        assert_eq!(p.lack.times.load(Ordering::Relaxed), 1);
+        p.answered(true);
+        assert_eq!(p.lack.times.load(Ordering::Relaxed), 0);
+        assert!(!p.lack.counted.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn an_ask_that_looked_before_it_was_put_off_does_not_queue_it() {
+        // The ask looks, the worker puts it off, the ask gets the lock.
+        let p = pending("compute", "put off under an ask");
+        p.queue_state.store(MAKING, Ordering::Relaxed);
+        assert!(!p.held_back());
+        p.put_off();
+        for (priority, lane) in [(REQUESTED, Lane::Rest), (QUEUED, Lane::First(5))] {
+            assert_eq!(Queue::new().ask(&p, priority, lane), None);
+        }
+        assert_eq!(p.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
+        assert!(!p.first.load(Ordering::Relaxed), "not counted again");
+        // Its wait over, it is queued and counted once.
+        p.lack.until.store(1, Ordering::Relaxed);
+        std::thread::sleep(Duration::from_millis(5));
+        assert_eq!(Queue::new().ask(&p, QUEUED, Lane::First(5)), Some(true));
+        assert!(p.first.load(Ordering::Relaxed));
+
+        // The same with both at once.
+        for round in 0..50 {
+            let p = pending("compute", &format!("put off, round {round}"));
+            p.queue_state.store(MAKING, Ordering::Relaxed);
+            let (ready, off) = (std::sync::Barrier::new(2), AtomicBool::new(false));
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    ready.wait();
+                    p.put_off();
+                    off.store(true, Ordering::Release);
+                });
+                ready.wait();
+                while !off.load(Ordering::Acquire) {
+                    if !p.held_back() {
+                        let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+                        assert_eq!(queue.ask(&p, REQUESTED, Lane::Rest), None, "round {round}");
+                    }
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn a_pipeline_refused_again_and_again_costs_a_compile_in_half_a_minute() {
+        let lack = Lack::default();
+        let mut now = 5_000;
+        let mut asks = Vec::new();
+        for _ in 0..8 {
+            assert!(!lack.holds(|| now));
+            asks.push(now);
+            lack.refused(now);
+            while lack.holds(|| now) {
+                now += 100;
+            }
+        }
+        let waits: Vec<u64> = asks.windows(2).map(|w| w[1] - w[0]).collect();
+        assert_eq!(waits, [1_000, 2_000, 4_000, 8_000, 16_000, 30_000, 30_000]);
+        // One the driver refuses with memory there is given up; not while memory is short.
+        assert!(lack.worth(true) && !lack.worth(false));
+        let lack = Lack::default();
+        let asks = (0..10).take_while(|_| lack.worth(false)).map(|_| lack.refused(0)).count();
+        assert_eq!(asks, 2, "and the third is the answer");
     }
 
     #[test]
