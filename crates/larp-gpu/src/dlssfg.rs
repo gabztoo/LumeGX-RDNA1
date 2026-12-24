@@ -2915,6 +2915,7 @@ pub(crate) fn show_in_place(host: &Host) -> bool {
     if !MARK.reached() {
         return false;
     }
+    let step = p.line.step();
     let Some(due) = p.line.in_place(Instant::now()) else {
         MARK.set(None);
         return false;
@@ -2923,30 +2924,31 @@ pub(crate) fn show_in_place(host: &Host) -> bool {
     p.how = How::Placed;
     let took = p.show(host, &due);
     p.how = How::Clock;
-    placed_call(took);
+    placed_call(took, step);
     p.tally();
     p.mark_place();
     true
 }
 
-/// A Present at a picture's place took `took`, with the title's submissions held: where
+/// A Present at a picture's place took `took`, with the title's submissions held and the
+/// pictures `step` apart: where
 /// that is long again and again the pictures go by the clock for a while.
-fn placed_call(took: Duration) {
+fn placed_call(took: Duration, step: Duration) {
     let us = took.as_micros() as u64;
     PLACED_CALLS.fetch_add(1, Relaxed);
     PLACED_CALLED_US.fetch_add(us, Relaxed);
     PLACED_CALLED_MOST_US.fetch_max(us, Relaxed);
-    let Some(left) = held(&fgplace::CALLS).took(Instant::now(), took) else { return };
-    let last = format_args!("{:.1}", took.as_secs_f64() * 1e3);
+    let Some(left) = held(&fgplace::CALLS).took(Instant::now(), took, step) else { return };
+    let (last, rest) = (format_args!("{:.1}", took.as_secs_f64() * 1e3), left.rest.as_secs());
     if left.first {
+        tracing::info!(last_ms = last, rest, "frame generation: Present was held for long; the pictures go by the clock for so many seconds");
+    } else {
         tracing::warn!(
             last_ms = last,
-            "frame generation: Present is held for long, and with it the game's work for the card (a frame limit or an \
-             overlay of another program?); for a minute no picture goes among the game's lists, they are sent by the clock \
-             as in 1.0.13 (LARP_FG_PLACE=0: always)"
+            rest,
+            "frame generation: Present is held for long again, and with it the game's work for the card (a frame limit or an \
+             overlay of another program?); the pictures go by the clock for so many seconds (LARP_FG_PLACE=0: always)"
         );
-    } else if left.for_good {
-        tracing::warn!(last_ms = last, "frame generation: Present was held for long a third time; the pictures go by the clock to the end of the run");
     }
 }
 

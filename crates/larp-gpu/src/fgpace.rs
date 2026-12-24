@@ -200,6 +200,12 @@ impl<T: Clone> Line<T> {
         Line { frames: VecDeque::new(), cadence: Cadence::new(), before: None, looked: None, last: None, has_place: false, told: Told::default() }
     }
 
+    /// The time between the pictures of the oldest frame that waits.
+    pub(crate) fn step(&self) -> Duration {
+        let shown = self.frames.front().map_or(1, |f| f.each + 1);
+        self.cadence.interval() / shown
+    }
+
     /// Whether one frame more needs the oldest shown out first ([`Line::out`]).
     pub(crate) fn full(&self) -> bool {
         self.frames.len() >= MOST_FRAMES

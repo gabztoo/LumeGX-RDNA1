@@ -118,34 +118,47 @@ pub(crate) fn on() -> bool {
 /// holds a call while three pictures wait for the screen, for two refreshes of a 60 Hz
 /// screen at the longest: 33 ms. Measured there (RX 5700 XT): at 2x 31 ms at the
 /// longest, at 3x 8 to 13 on average.
+///
+/// Those pictures are the card's to finish: where it makes them further apart than a
+/// refresh, two of their steps are no longer than Windows' own hold (35 to 41 ms measured
+/// at 20 frames a second and 2x, 25 ms a step), up to [`LONGEST`].
 const LONG: Duration = Duration::from_millis(34);
+const LONGEST: Duration = Duration::from_millis(100);
 /// So many of them within [`LATELY`] (one of twice the length counts for two), or this
 /// share of that time spent in such calls (3x at 1440p came to a third there): places
 /// are left for [`REST`].
 const MOST_LONG: u32 = 4;
 const MOST_SHARE: f64 = 0.5;
+/// A refresh of a 60 Hz screen. What the pictures' step is over it, a call waits for the
+/// card alone, and that is not counted in the share: with the pictures 33 ms apart, calls of
+/// 25 ms came to half the time with nothing holding them.
+const REFRESH: Duration = Duration::from_micros(16_667);
 const LATELY: Duration = Duration::from_secs(2);
-const REST: Duration = Duration::from_secs(60);
-/// The rest that lasts to the end of the run.
-const LAST_REST: u32 = 3;
+/// The first rest: a hitch of the game's is over by then. Each one more is twice as long, up
+/// to [`LONGEST_REST`], until places did well for [`WELL`]: what holds every call does so
+/// again at once.
+const REST: Duration = Duration::from_secs(2);
+const LONGEST_REST: Duration = Duration::from_secs(60);
+const WELL: Duration = Duration::from_secs(10);
 
 /// How long the `Present` calls at a picture's place take. They run on the thread that
 /// sends the title's lists, under the submission lock, so what holds one (another
 /// program's frame limit or overlay) holds all of the title's submissions.
 pub(crate) struct Calls {
-    lately: VecDeque<(Instant, Duration)>,
+    /// When each ended, what it took over the card's own steps, and for how many long ones it counts.
+    lately: VecDeque<(Instant, Duration, u32)>,
     rests: u32,
     until: Option<Instant>,
 }
 
 pub(crate) static CALLS: Mutex<Calls> = Mutex::new(Calls::new());
 
-/// Places are left for a while, or for good.
+/// Places are left for a while.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Left {
-    pub(crate) for_good: bool,
-    /// The first time.
+    /// The first time, or the first since places did well.
     pub(crate) first: bool,
+    pub(crate) rest: Duration,
 }
 
 impl Calls {
@@ -155,24 +168,32 @@ impl Calls {
 
     /// Whether pictures go by the clock now, as they did before there were places.
     pub(crate) fn rest(&self, now: Instant) -> bool {
-        self.rests >= LAST_REST || self.until.is_some_and(|until| now < until)
+        self.until.is_some_and(|until| now < until)
     }
 
-    /// A call that ended `now` took `took`.
-    pub(crate) fn took(&mut self, now: Instant, took: Duration) -> Option<Left> {
-        self.lately.push_back((now, took));
-        while self.lately.front().is_some_and(|&(at, _)| now.saturating_duration_since(at) > LATELY) {
+    /// A call that ended `now` took `took`, with the pictures `step` apart. Rests are
+    /// forgotten once places have done well for [`WELL`].
+    pub(crate) fn took(&mut self, now: Instant, took: Duration, step: Duration) -> Option<Left> {
+        if self.until.is_some_and(|until| now >= until + WELL) {
+            self.rests = 0;
+            self.until = None;
+        }
+        let long = LONG.max((step * 2).min(LONGEST));
+        let held = took.saturating_sub(step.min(LONGEST).saturating_sub(REFRESH));
+        self.lately.push_back((now, held, (took.as_micros() / long.as_micros()) as u32));
+        while self.lately.front().is_some_and(|&(at, ..)| now.saturating_duration_since(at) > LATELY) {
             self.lately.pop_front();
         }
-        let long: u32 = self.lately.iter().map(|(_, took)| (took.as_micros() / LONG.as_micros()) as u32).sum();
-        let all: Duration = self.lately.iter().map(|(_, took)| *took).sum();
+        let long: u32 = self.lately.iter().map(|&(.., long)| long).sum();
+        let all: Duration = self.lately.iter().map(|&(_, took, _)| took).sum();
         if long < MOST_LONG && all < LATELY.mul_f64(MOST_SHARE) {
             return None;
         }
         self.lately.clear();
+        let rest = (REST * (1 << self.rests.min(5))).min(LONGEST_REST);
         self.rests += 1;
-        self.until = Some(now + REST);
-        Some(Left { for_good: self.rests >= LAST_REST, first: self.rests == 1 })
+        self.until = Some(now + rest);
+        Some(Left { first: self.rests == 1, rest })
     }
 }
 
@@ -351,7 +372,7 @@ mod tests {
         let left = |calls: &mut Calls, from: Instant, long: &dyn Fn(u64) -> u64, apart: u64| {
             (0..2000).find_map(|n| {
                 let now = from + ms(n * apart);
-                calls.took(now, ms(long(n))).map(|left| (now, left))
+                calls.took(now, ms(long(n)), ms(16)).map(|left| (now, left))
             })
         };
         // Windows' own limit on a 60 Hz screen, as measured: 2x with up to 31 ms once in a
@@ -370,13 +391,50 @@ mod tests {
             let mut calls = Calls::new();
             let (at, first) = left(&mut calls, start, &|_| long, apart).expect("left");
             assert!(at <= start + ms(within), "{long}: {:?}", at - start);
-            assert_eq!(first, Left { for_good: false, first: true });
+            assert_eq!(first, Left { first: true, rest: REST });
             assert!(calls.rest(at) && calls.rest(at + REST - ms(1)) && !calls.rest(at + REST));
-            let (at, second) = left(&mut calls, at + REST, &|_| long, apart).expect("left again");
-            assert_eq!(second, Left { for_good: false, first: false });
-            let (at, third) = left(&mut calls, at + REST, &|_| long, apart).expect("left for good");
-            assert_eq!(third, Left { for_good: true, first: false });
-            assert!(calls.rest(at + REST * 100));
+            // Again at once after each rest: twice as long each time, a minute at the most.
+            let mut at = at + REST;
+            for secs in [4, 8, 16, 32, 60, 60] {
+                let (now, again) = left(&mut calls, at, &|_| long, apart).expect("left again");
+                assert_eq!(again, Left { first: false, rest: Duration::from_secs(secs) });
+                at = now + again.rest;
+                assert!(calls.rest(at - ms(1)) && !calls.rest(at));
+            }
+        }
+    }
+
+    #[test]
+    fn a_slow_games_own_waits_are_not_a_hold() {
+        let start = Instant::now();
+        let ms = Duration::from_millis;
+        // 20 frames a second at 2x, as measured: 22 ms on average, up to 41.
+        let took = |calls: &mut Calls, from: Instant, step: u64| {
+            (0..2000).find_map(|n| calls.took(from + ms(n * 50), ms(if n % 6 == 0 { 41 } else { 18 }), ms(step)))
+        };
+        assert_eq!(took(&mut Calls::new(), start, 25), None);
+        assert!(took(&mut Calls::new(), start, 16).is_some());
+        // The pictures 33 ms apart on average, 45 and 23 by turns, 30 calls a second.
+        let slow = |took: u64| {
+            let mut calls = Calls::new();
+            (0..2000).find_map(|n| calls.took(start + ms(n * 33), ms(took), ms(if n % 3 == 0 { 45 } else { 23 })))
+        };
+        assert_eq!(slow(25), None);
+        assert!(slow(33).is_some());
+        // Held for long at any pace.
+        let mut calls = Calls::new();
+        assert!((0..4).any(|n| calls.took(start + ms(n * 300), ms(210), ms(120)).is_some()));
+    }
+
+    #[test]
+    fn a_hitch_once_in_a_while_costs_a_short_rest() {
+        let ms = Duration::from_millis;
+        let (mut calls, mut now) = (Calls::new(), Instant::now());
+        for _ in 0..5 {
+            let left = (0..4).find_map(|_| calls.took(now, ms(200), ms(16))).expect("left");
+            assert_eq!(left, Left { first: true, rest: REST });
+            now += REST + WELL;
+            assert_eq!(calls.took(now, ms(5), ms(16)), None);
         }
     }
 
