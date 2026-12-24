@@ -1,12 +1,19 @@
 //! The generation of an AMD card, by its PCI device id rather than by what its driver offers.
 //!
-//! The RX 6000 workarounds (`LARP_HEAP_FIRST_LANE`, `LARP_HEAP_NONUNIFORM`) used to follow a
+//! The RX 6000 workarounds (`LARP_HEAP_NONUNIFORM`, on RX 5000 `LARP_HEAP_FIRST_LANE`) used to follow a
 //! driver property alone: an AMD card whose driver offers no byte offset views
 //! (`D3D12_OPTIONS22`) was taken for an RX 6000 card. An RX 9070 XT with the March 2026 driver
 //! (Adrenalin 26.3.1, 32.0.23033.1002) offers none either, so it got the RX 6000 workarounds
 //! (larp-amd #80). The card's device id says the generation whatever the driver: the id ranges
 //! below are AMD's discrete Navi chips. An id outside them (an integrated GPU, a card this table
 //! does not know) keeps the driver rule.
+//!
+//! What card it is at all comes from Windows' kernel where that answers ([`card_ids`]): a program
+//! beside the game can make DXGI name another.
+
+use windows::Win32::Graphics::Dxgi::DXGI_ADAPTER_DESC1;
+use windows_sys::Wdk::Graphics::Direct3D::*;
+use windows_sys::Win32::Foundation::LUID;
 
 /// An AMD card generation the device id names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,9 +82,92 @@ pub(crate) fn driver_version(umd: i64) -> String {
     format!("{}.{}.{}.{}", v >> 48, (v >> 32) & 0xffff, (v >> 16) & 0xffff, v & 0xffff)
 }
 
+/// `ids` (vendor and device) with the card's own maker. A DLL beside the game can tell NVIDIA's
+/// vendor id for an AMD card, so that a game offers DLSS (a player's RX 5700 XT was 10de:731f):
+/// the card then ran without the AMD workarounds, those against lost cards among them. The
+/// device id of a Navi card with a Radeon's name says what it is.
+pub(crate) fn own_vendor(ids: (u32, u32), name: &str) -> (u32, u32) {
+    if ids.0 != 0x1002 && generation(ids.1).is_some() && name.contains("Radeon") { (0x1002, ids.1) } else { ids }
+}
+
+/// The PCI vendor and device ids of the card behind `luid` as Windows' kernel has them from the
+/// bus. `None` if it does not answer, and under Wine, whose answer is no better than DXGI's.
+fn kernel_ids(luid: LUID) -> Option<(u32, u32)> {
+    if crate::host::on_wine() {
+        return None;
+    }
+    let mut open = D3DKMT_OPENADAPTERFROMLUID { AdapterLuid: luid, hAdapter: 0 };
+    // SAFETY: the structure the call reads and fills in.
+    if unsafe { D3DKMTOpenAdapterFromLuid(&mut open) } < 0 {
+        return None;
+    }
+    // (The first physical card of the adapter: `PhysicalAdapterIndex` 0.)
+    let mut data = D3DKMT_QUERY_DEVICE_IDS::default();
+    let mut q = D3DKMT_QUERYADAPTERINFO {
+        hAdapter: open.hAdapter,
+        Type: KMTQAITYPE_PHYSICALADAPTERDEVICEIDS,
+        pPrivateDriverData: (&raw mut data).cast(),
+        PrivateDriverDataSize: size_of::<D3DKMT_QUERY_DEVICE_IDS>() as u32,
+    };
+    // SAFETY: an open adapter and a structure of the size given.
+    let status = unsafe { D3DKMTQueryAdapterInfo(&mut q) };
+    // SAFETY: the adapter opened above.
+    unsafe { D3DKMTCloseAdapter(&D3DKMT_CLOSEADAPTER { hAdapter: open.hAdapter }) };
+    (status >= 0).then_some((data.DeviceIds.VendorID, data.DeviceIds.DeviceID))
+}
+
+/// The card's own ids: the kernel's where it named a card, else what DXGI `told`, put right by
+/// the card's name where that says enough ([`own_vendor`]).
+fn real_ids(told: (u32, u32), name: &str, kernel: Option<(u32, u32)>) -> (u32, u32) {
+    match kernel {
+        Some(ids) if !matches!(ids.0, 0 | 0xffff | u32::MAX) => ids,
+        _ => own_vendor(told, name),
+    }
+}
+
+/// The PCI vendor and device ids of the card `desc` describes, whatever a program beside the game
+/// makes DXGI say. OptiScaler, for one, can name an AMD card "NVIDIA GeForce RTX 4090", number
+/// and all, so that a game offers DLSS: the card then ran without any AMD workaround, and with
+/// what is made for NVIDIA's. (NVIDIA's own libraries are asked what they can do, not the ids:
+/// DLSS taken over by such a program goes on as it is.)
+pub(crate) fn card_ids(desc: &DXGI_ADAPTER_DESC1) -> (u32, u32) {
+    let luid = LUID { LowPart: desc.AdapterLuid.LowPart, HighPart: desc.AdapterLuid.HighPart };
+    real_ids((desc.VendorId, desc.DeviceId), &String::from_utf16_lossy(&desc.Description), kernel_ids(luid))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_kernels_ids_go_before_what_dxgi_tells() {
+        let (spoof, name) = ((0x10de, 0x2684), "NVIDIA GeForce RTX 4090");
+        // Number and name both another card's: only the kernel knows.
+        assert_eq!(real_ids(spoof, name, Some((0x1002, 0x731f))), (0x1002, 0x731f));
+        assert_eq!(real_ids(spoof, name, Some((0x8086, 0xe20b))), (0x8086, 0xe20b));
+        // The card it says it is.
+        assert_eq!(real_ids(spoof, name, Some(spoof)), spoof);
+        // No answer, or one that names no card: as without it.
+        for none in [None, Some((0, 0)), Some((0xffff, 0xffff)), Some((u32::MAX, u32::MAX))] {
+            assert_eq!(real_ids(spoof, name, none), spoof);
+            assert_eq!(real_ids((0x10de, 0x731f), "AMD Radeon RX 5700 XT", none), (0x1002, 0x731f));
+        }
+    }
+
+    /// Every card of this PC, whose DXGI nothing changes: the kernel answers, and says the same.
+    #[test]
+    fn the_kernel_names_the_cards_dxgi_names() {
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
+        // SAFETY: plain queries.
+        let Ok(factory) = (unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }) else { return };
+        for desc in (0..).map_while(|n| unsafe { factory.EnumAdapters1(n) }.ok()).filter_map(|a| unsafe { a.GetDesc1() }.ok()) {
+            let luid = LUID { LowPart: desc.AdapterLuid.LowPart, HighPart: desc.AdapterLuid.HighPart };
+            let kernel = kernel_ids(luid);
+            eprintln!("{:04x}:{:04x}, the kernel {kernel:04x?}", desc.VendorId, desc.DeviceId);
+            assert_eq!(card_ids(&desc), (desc.VendorId, desc.DeviceId));
+        }
+        assert_eq!(kernel_ids(LUID { LowPart: 0xdead_beef, HighPart: 0x7777 }), None);
+    }
 
     #[test]
     fn generation_by_device_id() {
@@ -99,6 +189,16 @@ mod tests {
         assert_eq!(generation(0x164e), None); // Ryzen 7000 desktop graphics
         assert_eq!(generation(0x7380), None);
         assert_eq!(generation(0x0000), None);
+    }
+
+    #[test]
+    fn a_radeon_under_another_makers_number_is_a_radeon() {
+        assert_eq!(own_vendor((0x10de, 0x731f), " AMD Radeon RX 5700 XT\0"), (0x1002, 0x731f));
+        assert_eq!(own_vendor((0x1002, 0x731f), "AMD Radeon RX 5700 XT"), (0x1002, 0x731f));
+        // A name or a number alone is not enough.
+        assert_eq!(own_vendor((0x10de, 0x2684), "AMD Radeon RX 5700 XT"), (0x10de, 0x2684));
+        assert_eq!(own_vendor((0x10de, 0x731f), "NVIDIA GeForce RTX 4090"), (0x10de, 0x731f));
+        assert_eq!(own_vendor((0x10de, 0x1b80), "NVIDIA GeForce GTX 1080"), (0x10de, 0x1b80));
     }
 
     #[test]

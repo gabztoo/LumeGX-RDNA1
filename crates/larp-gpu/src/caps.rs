@@ -75,6 +75,17 @@ pub fn card_vendor() -> Option<u32> {
     Some(VENDOR.load(std::sync::atomic::Ordering::Acquire)).filter(|&v| v != 0)
 }
 
+/// The vendor DXGI names for that card, 0 until it is asked: another than [`VENDOR`] where a
+/// program beside the game changes it.
+static TOLD_VENDOR: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Whether the card is NVIDIA's or a program beside the game says so, for what goes to NVIDIA's
+/// own libraries, which such a program takes over. None before the device is made.
+pub fn card_goes_as_nvidia() -> Option<bool> {
+    const NVIDIA: u32 = 0x10de;
+    card_vendor().map(|v| v == NVIDIA || TOLD_VENDOR.load(std::sync::atomic::Ordering::Acquire) == NVIDIA)
+}
+
 /// The own memory of the card the title draws with, in MB; 0 before the device is made or where
 /// it is not known.
 pub fn card_memory_mb() -> u64 {
@@ -88,6 +99,11 @@ static ON_CARD: std::sync::OnceLock<fn(&str)> = std::sync::OnceLock::new();
 /// when the host device is made (the runtime's crash records).
 pub fn on_card(tell: fn(&str)) {
     let _ = ON_CARD.set(tell);
+}
+
+/// The card's name for a crash record: said to be another's where the ids `told` are not its own.
+fn name_of(name: &str, told: Option<(u32, u32)>, ids: Option<(u32, u32)>) -> String {
+    if told == ids { name.to_owned() } else { format!("card shown as {name}") }
 }
 
 /// The card as a crash record names it.
@@ -112,7 +128,20 @@ impl Caps {
     pub(crate) fn read(device: &ID3D12Device, adapter: Option<&IDXGIAdapter3>) -> Caps {
         // SAFETY: plain queries of live objects into our own structures.
         let desc = adapter.and_then(|a| unsafe { a.GetDesc1() }.ok());
-        let ids = desc.as_ref().map(|d| (d.VendorId, d.DeviceId));
+        let ids = desc.as_ref().map(|d| {
+            let told = (d.VendorId, d.DeviceId);
+            let ids = crate::amdgen::card_ids(d);
+            TOLD_VENDOR.store(told.0, std::sync::atomic::Ordering::Release);
+            if ids != told {
+                tracing::warn!(
+                    told = format_args!("{:04x}:{:04x}", told.0, told.1),
+                    taken = format_args!("{:04x}:{:04x}", ids.0, ids.1),
+                    "host device: the card is not the one the game is told of (a mod or a DLL beside the game, such as \
+                     OptiScaler, changes what Windows says): taken for the card it is, with the workarounds it needs"
+                );
+            }
+            ids
+        });
         let amd_generation =
             ids.filter(|&(vendor, _)| vendor == 0x1002).and_then(|(_, id)| crate::amdgen::generation(id));
         // SAFETY: as above.
@@ -122,7 +151,8 @@ impl Caps {
                 let end = d.Description.iter().position(|&c| c == 0).unwrap_or(d.Description.len());
                 String::from_utf16_lossy(&d.Description[..end]).trim().to_owned()
             });
-            tell(&card_words(&name, ids, driver));
+            let told = desc.as_ref().map(|d| (d.VendorId, d.DeviceId));
+            tell(&card_words(&name_of(&name, told, ids), ids, driver));
         }
         let local_budget = adapter
             .and_then(|a| {
@@ -450,4 +480,7 @@ fn a_card_is_named_with_its_driver() {
         "AMD Radeon RX 5700 XT (1002:731f), driver 32.0.21045.29003"
     );
     assert_eq!(card_words("", None, None), "unknown card, driver unknown");
+    let (own, told) = (Some((0x1002, 0x731f)), Some((0x10de, 0x2684)));
+    assert_eq!(name_of("NVIDIA GeForce RTX 4090", told, own), "card shown as NVIDIA GeForce RTX 4090");
+    assert_eq!(name_of("AMD Radeon RX 5700 XT", own, own), "AMD Radeon RX 5700 XT");
 }

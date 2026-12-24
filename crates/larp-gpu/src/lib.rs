@@ -54,6 +54,14 @@ mod sparse;
 pub mod cardmem;
 mod commitmem;
 mod shortmem;
+#[cfg(test)]
+mod bounds;
+#[cfg(test)]
+mod nulltiles;
+#[cfg(test)]
+mod evictcard;
+#[cfg(test)]
+mod slotcard;
 mod budgets;
 mod hostmem;
 mod poolheap;
@@ -143,6 +151,7 @@ pub mod dxgi;
 pub mod fence;
 pub mod frame;
 mod finals;
+mod cardmarks;
 pub mod cardzones;
 pub mod phases;
 mod fillclose;

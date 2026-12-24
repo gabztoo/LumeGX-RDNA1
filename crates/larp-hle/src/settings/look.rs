@@ -1350,7 +1350,9 @@ fn hidden(s: &State, opt: &super::Opt) -> bool {
         "frame_generator" => is_on(s, "frame_generation") == Some(false),
         "motion_blur_scale" | "motion_blur_limit" => is_on(s, "motion_blur") == Some(false),
         "sync_interval" => is_on(s, "frame_rate") == Some(true),
-        "reflex" => larp_gpu::card_vendor().is_some_and(|v| v != NVIDIA),
+        // (Shown too where a program beside the game, such as OptiScaler, makes the card pass
+        // for NVIDIA's: it takes Reflex over.)
+        "reflex" => larp_gpu::card_goes_as_nvidia() == Some(false),
         "antilag2" => larp_gpu::card_vendor().is_some_and(|v| v != AMD),
         key => WITHOUT_READER.contains(&key),
     }

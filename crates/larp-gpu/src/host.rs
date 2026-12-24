@@ -2696,7 +2696,7 @@ unsafe fn pick_host_device() -> windows::core::Result<(ID3D12Device, Option<Host
                     String::from_utf16_lossy(&d.Description[..end])
                 })
                 .unwrap_or_else(|| format!("adapter #{idx}"));
-            let vendor = desc.as_ref().map_or(0, |d| d.VendorId);
+            let (vendor, device_id) = desc.as_ref().map_or((0, 0), crate::amdgen::card_ids);
             let vram_mb = desc.as_ref().map_or(0, |d| d.DedicatedVideoMemory >> 20);
             let mut candidate: Option<ID3D12Device> = None;
             let created = unsafe { D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut candidate) }
@@ -2720,7 +2720,7 @@ unsafe fn pick_host_device() -> windows::core::Result<(ID3D12Device, Option<Host
                             error = %e,
                             "host device: skipping adapter without enhanced barriers"
                         );
-                        crate::nodevice::refused(&name, vendor, desc.as_ref().map_or(0, |d| d.DeviceId), &e);
+                        crate::nodevice::refused(&name, vendor, device_id, &e);
                         last_err = Some(e);
                     }
                 },
@@ -2732,7 +2732,7 @@ unsafe fn pick_host_device() -> windows::core::Result<(ID3D12Device, Option<Host
                         error = %e,
                         "host device: skipping adapter (D3D12CreateDevice failed)"
                     );
-                    crate::nodevice::refused(&name, vendor, desc.as_ref().map_or(0, |d| d.DeviceId), &e);
+                    crate::nodevice::refused(&name, vendor, device_id, &e);
                     last_err = Some(e);
                 }
             }
@@ -8318,7 +8318,12 @@ impl Host {
     /// `copy_send_refs` submission with zero per-copy COM clones and batched retirement.
     fn small_and_heap_send(&self, number: u64) {
         let _zone = larp_tracy::zone!("small_and_heap_send");
-        let pieces = crate::pieces::take();
+        let mut pieces = crate::pieces::take();
+        if !pieces.is_empty() {
+            crate::sparse::send(self);
+            self.copies_behind_tiles();
+            with_memory(&mut pieces);
+        }
         let owned_all = if crate::shadow::owned_sends_waiting() {
             crate::shadow::owned_sends(number)
         } else {
@@ -8812,12 +8817,16 @@ impl Host {
     /// queue goes behind them ([`Host::copies_behind_tiles`]).
     fn pieces_send(&self, number: u64) {
         let _zone = larp_tracy::zone!("pieces_send");
-        let copies = crate::pieces::take();
+        let mut copies = crate::pieces::take();
         if copies.is_empty() {
             return;
         }
         crate::sparse::send(self);
         self.copies_behind_tiles();
+        with_memory(&mut copies);
+        if copies.is_empty() {
+            return;
+        }
         self.copy_send(number, &copies);
         crate::pieces::sent(&copies);
         // Until this submission has finished (it is counted started), whose
@@ -12105,6 +12114,8 @@ impl Host {
         };
         let mut text = String::new();
         let mut fault_va = None;
+        // SAFETY: a plain query.
+        let mut text = crate::sparse::at_loss(unsafe { dred.GetPageFaultAllocationOutput1() }.map_or(0, |f| f.PageFaultVA));
         // SAFETY: the outputs are the runtime's, valid while the device
         // lives; nodes are walked as linked, histories have their counts.
         unsafe {
@@ -14411,7 +14422,12 @@ impl HostList {
                 MESH_GROUPS[3].fetch_max(asked, Ordering::Relaxed);
                 crate::meshrecords::asked(asked);
                 crate::meshrecords::groups_asked(largest);
-                for k in 0..12 {
+                // Words 12 to 16: draws bounded alone that were left out, and the first one's words.
+                crate::indirect::left_out(
+                    words.add(12).read_volatile(),
+                    [13, 14, 15, 16].map(|k| words.add(k).read_volatile()),
+                );
+                for k in 0..crate::indirect::BUDGET_WORDS {
                     words.add(k).write_volatile(0);
                 }
             })));
@@ -14443,10 +14459,9 @@ impl HostList {
         let Ok(list2) = self.list().cast::<ID3D12GraphicsCommandList2>() else {
             return;
         };
-        // SAFETY: a live buffer.
-        let at = unsafe { card.GetGPUVirtualAddress() };
-        let zeros = [0u64, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44].map(|offset| D3D12_WRITEBUFFERIMMEDIATE_PARAMETER {
-            Dest: at + offset,
+        let at = card.gpu();
+        let zeros: [_; crate::indirect::BUDGET_WORDS] = std::array::from_fn(|k| D3D12_WRITEBUFFERIMMEDIATE_PARAMETER {
+            Dest: at + k as u64 * 4,
             Value: 0,
         });
         // SAFETY: an open list; the buffer is the list's own and in the

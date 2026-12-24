@@ -536,6 +536,16 @@ fn insist<T>(what: &str, make: impl FnMut() -> windows::core::Result<T>) -> wind
     made
 }
 
+/// Lets go what can be let go at once for something nothing can go on without, and has the page file
+/// grown: for one that asks again itself.
+pub(crate) fn make_room() {
+    use_reserve();
+    if crate::commitmem::watched() {
+        page_file(0);
+    }
+    give_back(Duration::from_millis(200));
+}
+
 /// [`repeated`] for a maker that says only that it has none: asked again only
 /// while the commit left is low.
 pub(crate) fn repeated_some<T>(what: &str, mut make: impl FnMut() -> Option<T>) -> Option<T> {
@@ -627,7 +637,12 @@ pub(crate) enum Point {
     Side = 4,
 }
 
-const POINTS: [&str; 5] = ["close", "ahead", "copies", "texture", "side"];
+const POINTS: [&str; 7] = ["close", "ahead", "copies", "texture", "side", "resident", "twins"];
+/// Not a [`Point`] of every so many times: evicted heaps are refused for so many seconds each time
+/// they are to come back ([`resident_refused_for`]).
+const RESIDENT: usize = 5;
+/// As that, for the depth twins the first submission brings in ([`twins_refused_for`]).
+const TWINS: usize = 6;
 
 /// `LARP_TEST_REFUSE` read: every how many times each point fails, 0 never.
 fn points(text: &str) -> [u64; 7] {
@@ -638,6 +653,22 @@ fn points(text: &str) -> [u64; 7] {
         }
     }
     every
+}
+
+static EVERY: LazyLock<Option<[u64; 7]>> =
+    LazyLock::new(|| std::env::var("LARP_TEST_REFUSE").ok().map(|t| points(&t)).filter(|e| *e != [0; 7]));
+
+/// How long evicted heaps are refused each time, by `LARP_TEST_REFUSE` (`resident=15`: seconds).
+pub(crate) fn resident_refused_for() -> Duration {
+    Duration::from_secs(EVERY.map_or(0, |e| e[RESIDENT]))
+}
+
+/// How long depth twins (`crate::twinaway`) are refused, the first time any is to come, by
+/// `LARP_TEST_REFUSE` (`twins=15`: seconds).
+pub(crate) fn twins_refused_for() -> Duration {
+    static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let seconds = EVERY.map_or(0, |e| e[TWINS]);
+    Duration::from_secs(if seconds != 0 && !ONCE.swap(true, Relaxed) { seconds } else { 0 })
 }
 
 /// For tests on a PC with memory enough: a made-up refusal at every so many

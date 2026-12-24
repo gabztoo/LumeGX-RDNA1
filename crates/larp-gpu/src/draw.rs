@@ -3874,6 +3874,36 @@ fn input_view_bytes(size: u32, left: u64) -> Option<u32> {
     (left > 0).then(|| u32::try_from(left).map_or(size, |left| size.min(left)))
 }
 
+#[cfg(test)]
+const R16_INDICES: u32 = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16_UINT.0 as u32;
+const R32_INDICES: u32 = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT.0 as u32;
+
+/// [`input_view_bytes`] of an index buffer of `format`; `None` too where less than one index
+/// is left: an indexed draw with an index buffer of no indices stops an RX 5000 card (Mesa's and
+/// AMD's own drivers name it a fault of GFX10.1), and would draw nothing.
+fn index_view_bytes(size: u32, left: u64, format: u32) -> Option<u32> {
+    let index = if format == R32_INDICES { 4 } else { 2 };
+    input_view_bytes(size, left).filter(|&bytes| bytes >= index)
+}
+
+#[test]
+fn an_index_view_holds_an_index() {
+    let (short, long) = (R16_INDICES, R32_INDICES);
+    for (size, left, format, made) in [
+        (0, 64, short, None),
+        (0, 64, long, None),
+        (0, 0, short, None),
+        (1, 64, short, None),
+        (2, 64, short, Some(2)),
+        (2, 64, long, None),
+        (4096, 3, long, None),
+        (4096, 4, long, Some(4)),
+        (4096, 65536, short, Some(4096)),
+    ] {
+        assert_eq!(index_view_bytes(size, left, format), made, "{size} {left} {format}");
+    }
+}
+
 #[test]
 fn an_input_view_ends_with_its_host_copy() {
     for (size, left, made) in [
@@ -5181,7 +5211,7 @@ impl State {
     /// up to date when the list is submitted. Recorded where the title set
     /// them anew or what a recording rests on moved ([`InputKey`]); a draw
     /// that finds both as recorded notes its use of the copies and records
-    /// nothing. False if the index buffer has no host copy (the draw is
+    /// nothing. False if the index buffer has no host copy or no index (the draw is
     /// dropped).
     fn input_buffers(&mut self, list: &HostList, slots: u32, indexed: bool) -> bool {
         let timer = crate::drawcalls::start();
@@ -5255,8 +5285,8 @@ impl State {
             let Some(shadow) = self.memo.find(v.address, u64::from(v.size), Asker::Index) else {
                 return false;
             };
-            let Some(size) = input_view_bytes(v.size, shadow.left(v.address)) else {
-                once!("index buffer view: its host copy ends before it, the draw is dropped");
+            let Some(size) = index_view_bytes(v.size, shadow.left(v.address), v.format) else {
+                once!(size = v.size, "index buffer view: of no indices, or its host copy ends before it, the draw is dropped");
                 return false;
             };
             if size < v.size {
@@ -10733,11 +10763,22 @@ impl State {
             // apply to it. Records executed in parts are clamped: a clamp
             // binds a compute pipeline of its own and copies clamped active
             // records into a place of a scratch buffer.
-            let unclamped = parts.is_none();
+            // (Bounded all the same: the draws of a short list, and with
+            // `LARP_INDIRECT_CLAMP=1` every such record.)
+            let alone = matches!(kind, DRAW | INDEXED)
+                && crate::indirect::alone(p.stages.iter().map(|stage| stage.shader.hash.as_str()));
+            let all = (alone || parts.is_none() && kind != MESH && crate::indirect::clamp_all())
+                .then(|| {
+                    let count = counter.as_ref().map(|(s, at)| (&s.buffer, s.offset(*at)));
+                    let bound = if alone { crate::indirect::bound_alone } else { crate::indirect::bound };
+                    bound(list, (&args.buffer, offset), count, (kind, stride, max))
+                })
+                .flatten();
+            let unclamped = parts.is_none() && all.is_none();
             let bounded = if parts.is_some() {
                 crate::indirect::bound_split(list, (&args.buffer, offset))
             } else {
-                Some((args.buffer.clone(), offset))
+                Some(all.unwrap_or_else(|| (args.buffer.clone(), offset)))
             };
             let Some((bounded, at)) = bounded else {
                 why("not bounded (no clamp, or arguments not 4-byte aligned)");

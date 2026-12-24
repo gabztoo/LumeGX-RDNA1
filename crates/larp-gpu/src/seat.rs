@@ -28,18 +28,33 @@
 //!   it yet, with the streamed textures evicted if they were not. An earlier
 //!   placement's heap is taken again only if it is not there ([`keeps`]). Where the two known ones are read alike, the check is blind: it
 //!   says so, and nothing is made again or moved on its word;
-//! - **looked at after** ([`Watch`]): once a second for a minute, by the same
-//!   copy and by the frames' times against those before the reset. Twice bad
-//!   in a row, the streamed textures are evicted again and the pool alone is
-//!   used until the system has moved it back ([`draw_in`]: 0.3 to 2 s, and not
-//!   every time: the reason to look before anything lies in the heap). A line
-//!   says how it stands.
+//! - **looked at after** ([`Watch`]): once a second for a minute, by the
+//!   frames' times against those before the reset, on a card nearly full.
+//!   Twice bad in a row, the queues are waited for, the streamed textures are
+//!   evicted again and the pool alone is used until the system has moved it
+//!   back ([`draw_in`]: 0.3 to 2 s, and not every time: the reason to look
+//!   before anything lies in the heap). A line says how it stands.
+//!
+//! **Nothing is asked of the card while the pool is in use.** The copies read
+//! the heap through a buffer over all of it, and of resources that share
+//! memory "only a single overlapping resource can be used at a time"
+//! (`CreatePlacedResource`). So the heap is read before anything lies in it,
+//! and by [`draw_in`] with every queue run dry and none sent to.
+//! (1.0.12 and 1.0.13 read it once a second in play too.)
+//!
+//! A heap the system moves to the PC's memory while the card has room is so
+//! not moved back in play: slow frames then are only said ([`Act::Doubt`]).
+//! It is at the title's next frame reset, with nothing in it: [`keeps`]
+//! refuses it, and a new one is made ([`make`]).
 //!
 //! **No list reads what is evicted.** Every submission of the layer's passes
 //! [`entering`], which holds [`GATE`] shared while the lists are handed over
 //! and first brings back what is away. Evicting takes the gate alone, then
 //! waits until the layer's queues have run all they were given ([`drain`]);
-//! if that takes too long nothing is evicted.
+//! if that takes too long nothing is evicted. A heap the system refuses to
+//! bring back keeps the gate shut ([`resident`]): it is asked for again for up
+//! to a minute, which the log says every 5 s, and then the run ends with the
+//! reason; a list that named it would lose the card.
 //!
 //! Evicting for a new pool is after clancy's alias pool, which evicts the
 //! heaps it lets go of; a priority given before the memory is made resident
@@ -61,6 +76,16 @@ const MB: u64 = 1 << 20;
 pub(crate) fn asked() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     crate::perf_flags::env_bool(&ON, "LARP_POOL_SEAT", "the alias pool kept in the card's memory over a frame reset")
+}
+
+/// Whether the check's objects ([`Probe`], 36 MB of the card's) stay for the run (`LARP_POOL_CHECK_KEEP`, on
+/// unless `0`). They went at the first frame after the last look, a minute after each frame reset, with
+/// their last list run by its fence: four players' runs on an RX 5700 XT lost the card within a second
+/// of just that, three of them with a page fault inside a buffer that had gone, at nearly the
+/// same address each time.
+fn kept() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::perf_flags::speed_on("LARP_POOL_CHECK_KEEP"))
 }
 
 fn on(host: &Host) -> bool {
@@ -100,40 +125,133 @@ fn bytes(heaps: &[ID3D12Heap]) -> u64 {
     heaps.iter().map(|h| unsafe { h.GetDesc() }.SizeInBytes).sum()
 }
 
-fn resident(device: &ID3D12Device, heaps: &[ID3D12Heap]) {
-    if heaps.is_empty() {
-        return;
-    }
-    let pages = pages(heaps);
-    let start = Instant::now();
-    // SAFETY: live heaps, each evicted once before.
-    while let Err(e) = unsafe { device.MakeResident(&pages) } {
-        // (A list that names one not resident loses the device: asked again until the system has
-        // the memory, as nothing can run without them.)
-        // SAFETY: a plain query.
-        let lost = unsafe { device.GetDeviceRemovedReason() }.is_err();
-        if lost || start.elapsed() > Duration::from_secs(10) {
-            tracing::error!(error = %e, mb = bytes(heaps) >> 20, "card memory: evicted heaps could not be made resident again");
-            return;
+/// How long evicted heaps are asked back for before the run ends: a minute with no frame is a hang
+/// to who plays, and nothing can be drawn without them.
+const NEVER: Duration = Duration::from_secs(60);
+/// How often it is said that they are asked for still.
+const SAY: Duration = Duration::from_secs(5);
+
+/// Makes `heaps` resident with `make`, asked again and again, `between` two rounds with those that
+/// are not and why (it frees memory and rests). What was had is not asked for again: where all do not
+/// fit at once, each is taken as there is room for it. `Err`: the ones that are away still, after
+/// [`NEVER`] or with the card `lost`.
+fn bring<H>(
+    mut heaps: Vec<H>,
+    mut make: impl FnMut(&[H]) -> windows::core::Result<()>,
+    lost: impl Fn() -> bool,
+    now: impl Fn() -> Duration,
+    mut between: impl FnMut(&[H], &windows::core::Error),
+) -> Result<(), (Vec<H>, windows::core::Error)> {
+    loop {
+        if heaps.is_empty() || make(&heaps).is_ok() {
+            return Ok(());
         }
-        crate::shortmem::give_back(Duration::from_millis(100));
-        std::thread::sleep(Duration::from_millis(20));
+        let mut why = None;
+        heaps.retain(|h| make(std::slice::from_ref(h)).map_err(|e| why = Some(e)).is_err());
+        let Some(why) = why else { return Ok(()) };
+        if lost() || now() >= NEVER {
+            return Err((heaps, why));
+        }
+        between(&heaps, &why);
     }
+}
+
+/// [`bring`] on the card. A list that names a heap that is not resident loses the device, and any
+/// may name one: so the lists stand at the gate for as long as this takes, and it does not end with
+/// a heap away but for a card that is lost. What a list could free by running cannot be had
+/// meanwhile (the title thins its textures by frames): only the caches, the empty heaps and the
+/// reserve go.
+fn resident(host: &Host, heaps: Vec<ID3D12Heap>) -> Result<(), (Vec<ID3D12Heap>, windows::core::Error)> {
+    let refused = crate::shortmem::resident_refused_for();
+    made_resident(&host.device, heaps, pages, bytes, "evicted heaps of streamed textures", refused)
+}
+
+/// Makes `things`, live and each evicted or made not resident once before, resident: [`bring`] with
+/// what frees memory between two rounds. `pages`, `bytes`: their objects and how much they take;
+/// `what`: they, for the log. The caller lets no list run that names one of those `Err` gives back.
+/// For tests: the system refuses them for `refused`.
+pub(crate) fn made_resident<H>(
+    device: &ID3D12Device,
+    things: Vec<H>,
+    pages: impl Fn(&[H]) -> Vec<Option<ID3D12Pageable>>,
+    bytes: impl Fn(&[H]) -> u64,
+    what: &str,
+    refused: Duration,
+) -> Result<(), (Vec<H>, windows::core::Error)> {
+    let start = Instant::now();
+    crate::lastchanges::note(crate::lastchanges::Kind::Resident, bytes(&things) >> 10);
+    let mut said = None;
+    let lost = || {
+        // SAFETY: a plain query.
+        unsafe { device.GetDeviceRemovedReason() }.is_err()
+    };
+    bring(
+        things,
+        |things| {
+            if start.elapsed() < refused {
+                return Err(crate::shortmem::no_room());
+            }
+            // SAFETY: the caller's: live objects, each evicted or made not resident once before.
+            unsafe { device.MakeResident(&pages(things)) }
+        },
+        lost,
+        || start.elapsed(),
+        |things, why| {
+            if said.is_none_or(|at: Instant| at.elapsed() >= SAY) {
+                said = Some(Instant::now());
+                tracing::warn!(
+                    error = %why,
+                    "card memory: {} {what}, {} MB, are refused still after {:.1} s: no list is sent \
+                     until they are back; {} MB of commit left (asked for {} s at the most)",
+                    things.len(),
+                    bytes(things) / MB,
+                    start.elapsed().as_secs_f64(),
+                    crate::commitmem::left() / MB,
+                    NEVER.as_secs()
+                );
+            }
+            // (The title's watchdog ends the run after 30 s of a frame in which nothing is done.)
+            crate::stall::progress();
+            crate::shortmem::make_room();
+            std::thread::sleep(Duration::from_millis(50));
+        },
+    )
+}
+
+/// Why the run ends with `n` heaps of `mb` MB away still after `seconds`. (The launcher shows the
+/// first 300 characters of what ended a run: what happened and what helps come first.)
+fn not_back(seconds: u64, n: usize, mb: u64, left: u64, why: &windows::core::Error) -> String {
+    format!(
+        "out of memory after a change of the graphics settings: Windows did not give the textures' memory back for {seconds} s, \
+         and nothing can be drawn without it. Closing other programs, a larger page file or lower settings prevent it. \
+         ({n} heaps of streamed textures, {mb} MB, evicted for new render targets, not resident again; {left} MB of commit \
+         left; {why}; LARP_POOL_SEAT=0: textures are not moved)"
+    )
 }
 
 fn bring_back() {
     let _gate = GATE.write().unwrap_or_else(|e| e.into_inner());
     let heaps = std::mem::take(&mut *lock(&AWAY));
-    if let Some(host) = crate::host::host() {
+    if let Some(host) = crate::host::host().filter(|_| !heaps.is_empty()) {
         let start = Instant::now();
-        resident(&host.device, &heaps);
-        if !heaps.is_empty() {
-            tracing::info!(
-                "card memory: {} heaps of streamed textures, {} MB, resident again in {} ms",
-                heaps.len(),
-                bytes(&heaps) / MB,
+        let (n, mb) = (heaps.len(), bytes(&heaps) / MB);
+        match resident(host, heaps) {
+            Ok(()) => tracing::info!(
+                "card memory: {n} heaps of streamed textures, {mb} MB, resident again in {} ms",
                 start.elapsed().as_millis()
-            );
+            ),
+            // SAFETY: a plain query.
+            Err((_, why)) if unsafe { host.device.GetDeviceRemovedReason() }.is_err() => {
+                // (Whoever sends the next list finds the card lost and says why.)
+                tracing::error!(error = %why, "card memory: evicted heaps were not made resident again: the card is lost");
+            }
+            Err((heaps, why)) => {
+                let (n, mb) = (heaps.len(), bytes(&heaps) / MB);
+                // The gate stays shut for any list still to come.
+                lock(&AWAY).extend(heaps);
+                let text = not_back(start.elapsed().as_secs(), n, mb, crate::commitmem::left() / MB, &why);
+                crate::host::fail(format_args!("{text}"));
+            }
         }
     }
     ANY_AWAY.store(false, Ordering::Release);
@@ -145,6 +263,7 @@ fn send_away(device: &ID3D12Device, heaps: Vec<ID3D12Heap>) -> bool {
     if heaps.is_empty() || unsafe { device.Evict(&pages(&heaps)) }.is_err() {
         return false;
     }
+    crate::lastchanges::note(crate::lastchanges::Kind::Evicted, bytes(&heaps) >> 10);
     lock(&AWAY).extend(heaps);
     ANY_AWAY.store(true, Ordering::Release);
     true
@@ -395,17 +514,19 @@ fn place(on_card: Option<bool>) -> &'static str {
 const DRAW_IN: Duration = Duration::from_millis(1500);
 
 /// With the streamed textures away and no other work on the card, the pool's heaps are used until
-/// the system has moved them to the card's memory: the time that took, `None` if it did not or
-/// the probe cannot tell (they are used all the same, for as long as the move takes at the most).
-fn draw_in(pool: &[Seat], probe: &mut Probe) -> Option<Duration> {
+/// the system has moved them to the card's memory: whether they are there by the last answer, `None`
+/// if the probe cannot tell (they are used all the same, for as long as the move takes at the most).
+fn draw_in(pool: &[Seat], probe: &mut Probe) -> Option<bool> {
     let start = Instant::now();
+    let mut at = None;
     while start.elapsed() < DRAW_IN {
-        match probe.ask(pool) {
-            Some(true) => return Some(start.elapsed()),
-            _ => std::thread::sleep(Duration::from_millis(1)),
+        at = probe.ask(pool);
+        if at == Some(true) {
+            break;
         }
+        std::thread::sleep(Duration::from_millis(1));
     }
-    None
+    at
 }
 
 /// A frame was presented, `us` after the one before. On the presenting thread, no list being
@@ -417,8 +538,7 @@ pub(crate) fn frame(us: u32) {
     state.let_read_go();
     state.watch.frame(us);
     if !state.watch.due(now) || state.pool.is_empty() {
-        // (Looked at for long enough: its 36 MB of the card's go.)
-        if state.watch.next.is_none() && state.probe.as_ref().is_some_and(|p| p.wait(Duration::ZERO)) {
+        if !kept() && state.watch.next.is_none() && state.probe.as_ref().is_some_and(|p| p.wait(Duration::ZERO)) {
             state.probe = None;
         }
         return;
@@ -426,16 +546,8 @@ pub(crate) fn frame(us: u32) {
     let Some(host) = crate::host::host().filter(|h| on(h)) else { return };
     let Some([own, _]) = host.video_memory_groups() else { return };
     let full = own[0] != 0 && own[1] > own[0] / 100 * 80;
-    let mut on_card = None;
-    if state.probe.is_none() {
-        state.probe = Probe::new(host);
-    }
-    if let Some(probe) = &mut state.probe {
-        on_card = probe.done();
-        probe.send(&state.pool);
-    }
     let median = state.watch.median();
-    let act = state.watch.looked(now, on_card, full);
+    let act = state.watch.looked(now, full);
     let mut done = None;
     if act == Act::Seat {
         // (With the state let go: a settle waits for threads that may want it.)
@@ -451,31 +563,42 @@ pub(crate) fn frame(us: u32) {
             && drain(host, DRAIN)
         {
             send_away(&host.device, heaps);
-            done = Some((mb, draw_in(&state.pool, probe).is_some(), start.elapsed().as_millis()));
+            done = Some((mb, draw_in(&state.pool, probe), start.elapsed().as_millis()));
         }
         drop(gate);
-        state.watch.seated(Instant::now(), done.is_some_and(|d| d.1));
+        state.watch.seated(Instant::now(), done.and_then(|d| d.1));
     }
     let state = &mut *held;
     if act == Act::Nothing {
         return;
     }
+    if act == Act::Doubt {
+        tracing::warn!(
+            "card memory: {:.0} s after the title's frame reset: frames of {:.1} ms, {:.1} before it, with {} MB in use of a \
+             budget of {} MB: the render targets' memory may lie in the PC's. The card has room, so nothing is moved \
+             before the next change of graphics settings (LARP_POOL_SEAT, said once a reset)",
+            state.watch.since(now),
+            median,
+            state.watch.before,
+            own[1] / MB,
+            own[0] / MB,
+        );
+        return;
+    }
     let bad = act == Act::Seat || !state.watch.good;
     let line = format!(
-        "card memory: {:.0} s after the title's frame reset: {}: frames of {:.1} ms, {:.1} before it; the alias pool in {}{}; {} MB \
+        "card memory: {:.0} s after the title's frame reset: {}: frames of {:.1} ms, {:.1} before it; {} MB \
          in use of a budget of {} MB{}",
         state.watch.since(now),
         if bad { "slow" } else { "good" },
         median,
         state.watch.before,
-        place(on_card),
-        state.probe.as_ref().map_or(String::new(), Probe::rates),
         own[1] / MB,
         own[0] / MB,
         match (&act, done) {
             (Act::Seat, Some((mb, moved, ms))) => format!(
                 "; with {mb} MB of streamed textures evicted for {ms} ms the pool {} (LARP_POOL_SEAT)",
-                if moved { "is in the card's memory" } else { "was not seen to move there" }
+                if moved == Some(true) { "is in the card's memory" } else { "was not seen to move there" }
             ),
             (Act::Seat, None) => "; the card was busy too long to move the pool".to_owned(),
             _ => String::new(),
@@ -495,6 +618,8 @@ enum Act {
     Say,
     /// The pool is seated again.
     Seat,
+    /// Frames are as long as with the pool in the PC's memory, on a card with room: only said.
+    Doubt,
 }
 
 /// The frames held against those before a reset: when to look, what to do.
@@ -506,10 +631,13 @@ struct Watch {
     /// When the next line is due.
     say: Option<Instant>,
     before: f64,
-    on_card: Option<bool>,
     good: bool,
     bad: u32,
     seats: u32,
+    /// The last seating left the pool in the PC's memory.
+    away: bool,
+    /// Looks in a row with slow frames on a card with room; past two it was said.
+    doubts: u32,
 }
 
 /// The frames a median is of.
@@ -518,6 +646,16 @@ const LOOK_EVERY: Duration = Duration::from_secs(1);
 /// How long after a reset it is looked at, and when the first line comes (frame generation is back
 /// by then and has taken its memory, unless frames are slow).
 const LOOK_FOR: Duration = Duration::from_secs(60);
+
+/// [`LOOK_FOR`], or `LARP_POOL_CHECK_SECONDS`: a few seconds with `LARP_POOL_CHECK_KEEP=0` lets the check's
+/// objects go after each of many resets in close succession (a test).
+fn look_for() -> Duration {
+    static FOR: OnceLock<Duration> = OnceLock::new();
+    *FOR.get_or_init(|| {
+        std::env::var("LARP_POOL_CHECK_SECONDS").ok().and_then(|v| v.trim().parse().ok()).map_or(LOOK_FOR, Duration::from_secs)
+    })
+}
+
 const SAY_AFTER: Duration = Duration::from_secs(5);
 /// The most times one reset's pool is seated again: each is a hitch of up to a second or two.
 const SEATS: u32 = 3;
@@ -529,10 +667,11 @@ impl Watch {
         next: None,
         say: None,
         before: 0.0,
-        on_card: None,
         good: true,
         bad: 0,
         seats: 0,
+        away: false,
+        doubts: 0,
     };
 
     fn frame(&mut self, us: u32) {
@@ -569,19 +708,23 @@ impl Watch {
         self.last.len() >= 5 && self.before > 0.0 && self.median() > (self.before * 2.5).max(self.before + 50.0)
     }
 
-    /// A look: `on_card` whether the pool is in the card's memory, if asked; `full` whether the
-    /// card's memory is nearly full.
-    fn looked(&mut self, now: Instant, on_card: Option<bool>, full: bool) -> Act {
+    /// A look: `full` whether the card's memory is nearly full.
+    fn looked(&mut self, now: Instant, full: bool) -> Act {
         let Some(from) = self.from else { return Act::Nothing };
-        self.next = (now - from < LOOK_FOR).then(|| now + LOOK_EVERY);
-        self.on_card = on_card.or(self.on_card);
-        let bad = on_card == Some(false) || full && self.slow();
+        self.next = (now - from < look_for()).then(|| now + LOOK_EVERY);
+        let bad = full && self.slow();
         self.bad = if bad { self.bad + 1 } else { 0 };
         self.good = !bad;
-        // (With the pool on the card by the probe, or the probe blind, slow frames alone are the
-        // reason: tried for once.)
-        if self.bad >= 2 && self.seats < if on_card == Some(false) { SEATS } else { 1 } {
+        // (Slow frames may have another reason: tried for again only where a try left the pool in the
+        // PC's memory.)
+        if self.bad >= 2 && self.seats < if self.away { SEATS } else { 1 } {
             return Act::Seat;
+        }
+        if self.doubts < 2 {
+            self.doubts = if self.slow() && !full { self.doubts + 1 } else { 0 };
+            if self.doubts == 2 {
+                return Act::Doubt;
+            }
         }
         if self.say.is_some_and(|at| now >= at) {
             self.say = None;
@@ -590,13 +733,13 @@ impl Watch {
         Act::Nothing
     }
 
-    fn seated(&mut self, now: Instant, on_card: bool) {
+    fn seated(&mut self, now: Instant, on_card: Option<bool>) {
         self.seats += 1;
         self.bad = 0;
         self.last.clear();
         self.next = Some(now + LOOK_EVERY);
         self.say = Some(now + SAY_AFTER);
-        self.on_card = on_card.then_some(true);
+        self.away = on_card == Some(false);
     }
 }
 
@@ -672,7 +815,9 @@ impl Probe {
             let mut made: Option<ID3D12Resource> = None;
             // SAFETY: plain creation.
             unsafe { d.CreateCommittedResource(&heap, flags, &desc, state, None, &mut made) }?;
-            made.ok_or_else(windows::core::Error::empty)
+            let made = made.ok_or_else(windows::core::Error::empty)?;
+            crate::host::name_kind(&made, || format!("alias pool check, {size} bytes"));
+            Ok(made)
         };
         let made = || -> windows::core::Result<Probe> {
             // SAFETY: plain creation.
@@ -856,6 +1001,47 @@ mod tests {
         assert!(!needs_room(4500 * MB, 3500 * MB, target(6969 * MB)));
     }
 
+    /// Heaps 0 to 3 asked back from a system that has room for `room` of them at each second: what came
+    /// of it, those had, and the seconds it took.
+    fn brought(room: impl Fn(u64) -> usize, lost: impl Fn(u64) -> bool) -> (Option<Vec<u32>>, Vec<u32>, u64) {
+        use std::cell::{Cell, RefCell};
+        let (clock, had) = (Cell::new(Duration::ZERO), RefCell::new(Vec::new()));
+        let end = bring(
+            vec![0, 1, 2, 3],
+            |heaps: &[u32]| {
+                if had.borrow().len() + heaps.len() > room(clock.get().as_secs()) {
+                    return Err(crate::shortmem::no_room());
+                }
+                had.borrow_mut().extend(heaps);
+                Ok(())
+            },
+            || lost(clock.get().as_secs()),
+            || clock.get(),
+            |_, _| clock.set(clock.get() + Duration::from_millis(500)),
+        );
+        (end.err().map(|(away, _)| away), had.into_inner(), clock.get().as_secs())
+    }
+
+    #[test]
+    fn the_end_says_what_helps_within_what_the_launcher_shows() {
+        let text = format!("larp: host GPU failure: {}", not_back(60, 31, 2048, 40, &crate::shortmem::no_room()));
+        let shown: String = text.chars().take(300).collect();
+        assert!(shown.contains("page file or lower settings prevent it."), "{shown}");
+    }
+
+    #[test]
+    fn no_list_runs_with_a_heap_away_however_long_it_is_refused() {
+        assert_eq!(brought(|_| 4, |_| false), (None, vec![0, 1, 2, 3], 0));
+        // Refused for longer than the 10 s after which lists ran without them.
+        assert_eq!(brought(|s| if s < 30 { 0 } else { 4 }, |_| false), (None, vec![0, 1, 2, 3], 30));
+        // Never room for all at once: each as there is some.
+        assert_eq!(brought(|s| (s / 10) as usize, |_| false), (None, vec![0, 1, 2, 3], 40));
+        // Never: the ones that are away are told, after a minute.
+        assert_eq!(brought(|_| 1, |_| false), (Some(vec![1, 2, 3]), vec![0], NEVER.as_secs()));
+        // A lost card is not asked further.
+        assert_eq!(brought(|_| 0, |s| s >= 3), (Some(vec![0, 1, 2, 3]), vec![], 3));
+    }
+
     #[test]
     fn memory_behind_the_bus_is_told_from_the_cards() {
         assert_eq!(lies(430e9, 700e9, 14e9), Some(true));
@@ -878,13 +1064,13 @@ mod tests {
         let at = |t: Instant, s: u64| t + Duration::from_secs(s);
         let (mut w, t) = watch(42_000);
         (0..15).for_each(|_| w.frame(52_000));
-        assert!((1..60).all(|s| w.looked(at(t, s), None, true) != Act::Seat));
+        assert!((1..60).all(|s| w.looked(at(t, s), true) != Act::Seat));
         let (mut w, t) = watch(42_000);
         let mut seats = 0;
         for s in 1..60 {
             (0..15).for_each(|_| w.frame(282_000));
-            if w.looked(at(t, s), None, true) == Act::Seat {
-                w.seated(at(t, s), false);
+            if w.looked(at(t, s), true) == Act::Seat {
+                w.seated(at(t, s), None);
                 seats += 1;
             }
         }
@@ -899,19 +1085,21 @@ mod tests {
     }
 
     #[test]
-    fn a_pool_in_the_pcs_memory_is_seated_again_at_the_second_look() {
+    fn slow_frames_seat_the_pool_at_the_second_look_and_the_looks_end() {
         let (mut w, t) = watch(42_000);
         let at = |s: u64| t + Duration::from_secs(s);
+        let frames = |w: &mut Watch, us| (0..15).for_each(|_| w.frame(us));
         assert!(!w.due(t) && w.due(at(1)));
-        assert_eq!(w.looked(at(1), Some(false), true), Act::Nothing);
-        assert_eq!(w.looked(at(2), Some(false), true), Act::Seat);
-        w.seated(at(3), true);
+        frames(&mut w, 282_000);
+        assert_eq!(w.looked(at(1), true), Act::Nothing);
+        assert_eq!(w.looked(at(2), true), Act::Seat);
+        w.seated(at(3), Some(true));
         // It is good then, and said once.
-        let acts: Vec<Act> = (4..12).map(|s| w.looked(at(s), Some(true), true)).collect();
+        frames(&mut w, 42_000);
+        let acts: Vec<Act> = (4..12).map(|s| w.looked(at(s), true)).collect();
         assert_eq!(acts.iter().filter(|&&a| a == Act::Say).count(), 1);
         assert!(!acts.contains(&Act::Seat) && w.good);
-        // The looks end.
-        w.looked(at(61), Some(true), true);
+        w.looked(at(61), true);
         assert!(!w.due(at(100)));
     }
 
@@ -920,50 +1108,70 @@ mod tests {
         let (mut w, t) = watch(42_000);
         let at = |s: u64| t + Duration::from_secs(s);
         (0..5).for_each(|_| w.frame(282_000));
-        assert_eq!(w.looked(at(1), None, false), Act::Nothing);
-        assert_eq!(w.looked(at(2), None, false), Act::Nothing);
-        assert_eq!(w.looked(at(3), Some(true), true), Act::Nothing);
-        assert_eq!(w.looked(at(4), Some(true), true), Act::Seat);
-        w.seated(at(4), true);
+        // With room on the card it is said, once, and nothing moved.
+        assert_eq!(w.looked(at(1), false), Act::Nothing);
+        assert_eq!(w.looked(at(2), false), Act::Doubt);
+        assert_eq!(w.looked(at(3), true), Act::Nothing);
+        assert_eq!(w.looked(at(4), true), Act::Seat);
+        w.seated(at(4), Some(true));
         // With the pool on the card it is tried once.
         (0..5).for_each(|_| w.frame(282_000));
-        assert!((5..30).all(|s| w.looked(at(s), Some(true), true) != Act::Seat));
+        assert!((5..30).all(|s| w.looked(at(s), true) != Act::Seat));
         // A setting that costs a fifth more is no fault.
         let (mut w, t) = watch(42_000);
         (0..15).for_each(|_| w.frame(52_000));
-        assert_eq!(w.looked(t + LOOK_EVERY, Some(true), true), Act::Nothing);
-        assert_eq!(w.looked(t + LOOK_EVERY * 2, Some(true), true), Act::Nothing);
+        assert_eq!(w.looked(t + LOOK_EVERY, true), Act::Nothing);
+        assert_eq!(w.looked(t + LOOK_EVERY * 2, true), Act::Nothing);
         assert!(w.good);
     }
 
     #[test]
-    fn a_pool_in_the_pcs_memory_counts_on_a_card_with_room_too() {
-        let (mut w, t) = watch(40_000);
-        assert_eq!(w.looked(t + LOOK_EVERY, Some(false), false), Act::Nothing);
-        assert_eq!(w.looked(t + LOOK_EVERY * 2, Some(false), false), Act::Seat);
+    fn slow_frames_on_a_card_with_room_are_said_once_and_move_nothing() {
+        let (mut w, t) = watch(42_000);
+        let acts: Vec<Act> = (1..60u64)
+            .map(|s| {
+                (0..15).for_each(|_| w.frame(282_000));
+                w.looked(t + Duration::from_secs(s), false)
+            })
+            .collect();
+        let of = |act| acts.iter().filter(|&&a| a == act).count();
+        assert_eq!([Act::Doubt, Act::Say, Act::Seat].map(of), [1, 1, 0]);
     }
 
     #[test]
-    fn seating_ends_after_some_tries() {
-        let (mut w, t) = watch(42_000);
-        let seats = (1..60u64)
-            .filter(|&s| {
-                let now = t + Duration::from_secs(s);
-                let seat = w.looked(now, Some(false), true) == Act::Seat;
-                if seat {
-                    w.seated(now, false);
-                }
-                seat
-            })
-            .count();
-        assert_eq!(seats, SEATS as usize);
-        assert!(!w.good);
+    fn seating_is_tried_again_only_where_the_pool_stayed_away() {
+        let seats = |left: Option<bool>| {
+            let (mut w, t) = watch(42_000);
+            (1..60u64)
+                .filter(|&s| {
+                    let now = t + Duration::from_secs(s);
+                    (0..15).for_each(|_| w.frame(282_000));
+                    let seat = w.looked(now, true) == Act::Seat;
+                    if seat {
+                        w.seated(now, left);
+                    }
+                    seat
+                })
+                .count()
+        };
+        assert_eq!([Some(false), None, Some(true)].map(seats), [SEATS as usize, 1, 1]);
     }
 }
 
 #[cfg(test)]
 mod card_tests {
     use super::*;
+
+    /// Evicted heaps are resident again, and the gate open, after the way a submission goes.
+    #[test]
+    #[ignore = "a test of the card and its driver"]
+    fn a_submission_finds_evicted_heaps_resident() {
+        let host = crate::host::host().expect("a host device");
+        assert!(send_away(&host.device, (0..4).map(|_| heap(host, 64)).collect()));
+        assert!(ANY_AWAY.load(Ordering::Acquire));
+        drop(entering());
+        assert!(!ANY_AWAY.load(Ordering::Acquire) && lock(&AWAY).is_empty());
+    }
 
     fn desc(mb: u64) -> D3D12_HEAP_DESC {
         D3D12_HEAP_DESC {
@@ -1123,5 +1331,101 @@ mod card_tests {
         }
         eprintln!("{} first heaps lay in the PC's memory and were made again", firsts.get());
         assert_eq!(bad, 0);
+    }
+
+    /// The check's own objects let go as soon as its last list has run, as they were a minute after a
+    /// frame reset, while other queues of the device have work: on an RX 5700 XT the card was lost
+    /// within a second of it, with a page fault inside a buffer that had gone. `SEAT_SECONDS` (10) for each of `SEAT_GO`: `all`
+    /// (all of it at once), `queue` (its queue and list alone), `buffers` (its buffers alone), `none`.
+    #[test]
+    #[ignore = "a test of the card and its driver: some seconds of full work"]
+    fn the_card_stays_as_a_check_is_let_go() {
+        let host = crate::host::host().expect("a host device");
+        let d = &host.device;
+        let seconds = std::env::var("SEAT_SECONDS").ok().and_then(|v| v.parse().ok()).unwrap_or(10u64);
+        let ways = std::env::var("SEAT_GO").unwrap_or("none all queue buffers".into());
+        let pool = Seat::new(host, heap(host, 256));
+        let from = Seat::new(host, heap(host, 256));
+        let (from, to) = (from.over.clone().unwrap(), Seat::new(host, heap(host, 256)));
+        let to = to.over.clone().unwrap();
+        const AHEAD: u64 = 11;
+        // SAFETY: plain creations; every list is waited for before its allocator is used again.
+        unsafe {
+            for way in ways.split_whitespace() {
+                let stop = AtomicBool::new(false);
+                let went = std::thread::scope(|s| {
+                    // Two queues with lists waiting, as the title's and frame generation's.
+                    for kind in [D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_LIST_TYPE_COMPUTE] {
+                        let (stop, from, to) = (&stop, from.clone(), to.clone());
+                        s.spawn(move || {
+                            let queue: ID3D12CommandQueue =
+                                d.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: kind, ..Default::default() }).unwrap();
+                            let fence: ID3D12Fence = d.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+                            let lists: Vec<(ID3D12CommandAllocator, ID3D12GraphicsCommandList)> = (0..AHEAD)
+                                .map(|_| {
+                                    let alloc: ID3D12CommandAllocator = d.CreateCommandAllocator(kind).unwrap();
+                                    let list: ID3D12GraphicsCommandList = d.CreateCommandList(0, kind, &alloc, None).unwrap();
+                                    list.Close().unwrap();
+                                    (alloc, list)
+                                })
+                                .collect();
+                            let mut value = 0u64;
+                            while !stop.load(Ordering::Relaxed) && d.GetDeviceRemovedReason().is_ok() {
+                                value += 1;
+                                while fence.GetCompletedValue() + AHEAD < value {
+                                    std::thread::yield_now();
+                                }
+                                let (alloc, list) = &lists[(value % AHEAD) as usize];
+                                if alloc.Reset().is_err() || list.Reset(alloc, None).is_err() {
+                                    break;
+                                }
+                                for k in 0..40u64 {
+                                    list.CopyBufferRegion(&to, (k * 7919 % 60) * 4 * MB, &from, ((k + value) * 104_729 % 60) * 4 * MB, 4 * MB);
+                                }
+                                if list.Close().is_err() {
+                                    break;
+                                }
+                                queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+                                let _ = queue.Signal(&fence, value);
+                            }
+                            while fence.GetCompletedValue() < value {
+                                std::thread::yield_now();
+                            }
+                        });
+                    }
+                    let (start, mut went) = (Instant::now(), 0u32);
+                    while start.elapsed() < Duration::from_secs(seconds) && d.GetDeviceRemovedReason().is_ok() {
+                        let Some(mut probe) = Probe::new(host) else { break };
+                        for _ in 0..1 + went % 3 {
+                            probe.ask(std::slice::from_ref(&pool));
+                        }
+                        probe.send(std::slice::from_ref(&pool));
+                        while !probe.wait(Duration::ZERO) {
+                            std::thread::yield_now();
+                        }
+                        match way {
+                            "all" => drop(probe),
+                            // (Kept for the run otherwise, some of them: the memory is the card's.)
+                            "queue" => std::mem::forget((probe.back.clone(), probe.to.clone(), probe.own.clone(), probe.pcs.clone())),
+                            "buffers" => std::mem::forget((probe.queue.clone(), probe.allocator.clone(), probe.list.clone(), probe.fence.clone(), probe.times.clone())),
+                            _ => {
+                                while start.elapsed() < Duration::from_secs(seconds) && d.GetDeviceRemovedReason().is_ok() {
+                                    probe.ask(std::slice::from_ref(&pool));
+                                    went += 1;
+                                }
+                            }
+                        }
+                        went += 1;
+                        if matches!(way, "queue" | "buffers") && went >= 100 {
+                            break;
+                        }
+                    }
+                    stop.store(true, Ordering::Relaxed);
+                    went
+                });
+                eprintln!("{way}: {went} checks let go, the card: {:?}", d.GetDeviceRemovedReason());
+                assert!(d.GetDeviceRemovedReason().is_ok(), "lost with {way} after {went}{}", host.removal_data(&[]));
+            }
+        }
     }
 }
