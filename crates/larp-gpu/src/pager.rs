@@ -116,7 +116,8 @@
 //! And at any other time to the loads of the title's loader, which are all but
 //! texture detail, by the card's room and what the textures can give ([`needed`]).
 //!
-//! Texture detail can have a limit of its own ([`limit`]).
+//! Texture detail can have a limit of its own ([`limit`]). What the title does about a full pool is
+//! in the log ([`pressure`]).
 //!
 //! **The GPU side.** Nothing of the arena is on the card: a buffer whose
 //! memory lies in it has a piece of the layer's buffers (`crate::pieces`),
@@ -147,12 +148,13 @@
 //! loudly ([`breach`]).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 
 pub(crate) mod hollow;
 pub mod limit;
 pub mod needed;
+pub mod pressure;
 
 /// The pager's page and a small page's slot.
 pub const PAGE: usize = 64 << 10;
@@ -313,7 +315,6 @@ static MENU_LAST: AtomicU64 = AtomicU64::new(0);
 
 /// The system's tick count, in ms: a full pool is asked for hundreds of
 /// thousands of times a second.
-#[cfg(not(test))]
 fn tick() -> u64 {
     // SAFETY: no arguments, no preconditions.
     unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() }
@@ -561,6 +562,7 @@ impl Title {
     }
     fn starve(&self) {
         limit::loads_refused();
+        pressure::refused(self);
         // SAFETY: the title's flag, a byte in its image. (Written only where it is not set: a
         // thread that is refused over and over leaves the counters' line to the others.)
         unsafe {
@@ -570,7 +572,8 @@ impl Title {
             }
         }
     }
-    /// Whether the title holds its streaming pause ([`STREAMING_PAUSE`]);
+    /// Whether the title holds its streaming pause ([`STREAMING_PAUSE`]), or a blocking load the
+    /// pool refused something in ([`pressure`]);
     /// never with `LARP_STREAM_LOAN=0` ([`stream_loan_on`]), which leaves
     /// the lowered budget as before the loan.
     fn streaming_pause(&self) -> bool {
@@ -581,7 +584,8 @@ impl Title {
         // under the title's own lock of its pause requests: a read without
         // it sees the byte before or after a change, either of which is a
         // state the title was in.
-        self.pause != 0 && unsafe { (self.pause as *const u8).read_volatile() } & STREAMING_PAUSE != 0
+        let held = self.pause != 0 && unsafe { (self.pause as *const u8).read_volatile() } & STREAMING_PAUSE != 0;
+        held || pressure::blocking_wants()
     }
 }
 
@@ -627,8 +631,17 @@ impl Locked {
     /// load's, [`needed`]), where no budget was lowered, with no
     /// figures of the card, or where it would not fit under the pause's
     /// ceiling ([`Locked::pause_ceiling`]). The first loan of a pause is
-    /// said, and a pause with no figures to lend by.
+    /// said, and a pause with no figures to lend by. Refused in a blocking load, the load counts
+    /// as the pause from here on, and the hand-out is asked for again; so it is where the hold
+    /// does not end by itself and goes past the title's own budget ([`pressure`]).
     fn lend(&self, asked: u64) -> bool {
+        self.lend_as_held(asked)
+            || self.counts_as_pause() && self.lend_as_held(asked)
+            || self.go_past(asked) && self.lend_as_held(asked)
+    }
+
+    /// [`Locked::lend`] by the pause and the menus as they are held.
+    fn lend_as_held(&self, asked: u64) -> bool {
         #[cfg(test)]
         tests::at_lend();
         let pause = self.settle();
@@ -682,7 +695,7 @@ impl Locked {
     /// at most [`MENU_LOAN`] past the lowered one and never past the title's.
     /// The first loan of a menu is said.
     fn lend_in_menu(&self, asked: u64) -> bool {
-        let lowered = LOWERED.load(Relaxed);
+        let lowered = needed::lowered();
         if lowered == 0 || !stream_loan_on() || !in_menu() {
             return false;
         }
@@ -721,7 +734,7 @@ impl Locked {
             return ceiling;
         }
         let used = self.used();
-        let fresh = pause_ceiling_for(used, OWN.load(Relaxed), Some(room), loan_past_room());
+        let fresh = pause_ceiling_for(used, OWN.load(Relaxed).saturating_add(pressure::extra()), Some(room), past_room());
         let ceiling = if ceiling == 0 { fresh } else { ceiling.min(fresh).max(used) };
         CEILING.store(ceiling, Relaxed);
         CEILING_LOOK.store(look, Relaxed);
@@ -762,9 +775,10 @@ impl Locked {
         }
     }
 
-    /// The budget and the count of loans now, for [`Locked::unlend`].
-    fn loans(&self) -> (u64, u64) {
-        (self.budget(), LOANS.load(Relaxed))
+    /// The budget, the count of loans and what is lent for the processor's part now, for
+    /// [`Locked::unlend`].
+    fn loans(&self) -> (u64, u64, u64) {
+        (self.budget(), LOANS.load(Relaxed), needed::processors::lent_so_far())
     }
 
     /// A hand-out refused after loans made for it ([`Locked::lend`]) leaves
@@ -774,8 +788,9 @@ impl Locked {
     /// back where it was then, and at most the budget then. The hand-out's
     /// last settle ([`alloc_map`]) then keeps it to the pause as it is by
     /// then.
-    fn unlend(&self, before: (u64, u64)) {
+    fn unlend(&self, before: (u64, u64, u64)) {
         LOANS.store(before.1, Relaxed);
+        needed::processors::lent_again(before.2);
         if self.budget() != before.0 {
             self.set_budget(before.0.max(self.used().saturating_add(0xFFFF) & !0xFFFF));
         }
@@ -798,12 +813,13 @@ impl Locked {
     /// a loan is decided by it ([`Locked::lend`]), so by the ceiling the
     /// budget was held to.
     fn settle(&self) -> Pause {
+        pressure::hold_over(self);
         if let Some(limit) = limit::active(self) {
             self.settle_limited(limit);
             return Pause::Off;
         }
         self.settle_without();
-        let lowered = LOWERED.load(Relaxed);
+        let lowered = needed::lowered();
         if lowered == 0 {
             return Pause::Off;
         }
@@ -833,8 +849,16 @@ impl Locked {
             let to = if budget < lowered { lowered } else { repaid(budget, lowered, self.used()) };
             if to != budget {
                 self.set_budget(to);
-                if budget > lowered && to == lowered && (needed::say_back() || said != 0) {
-                    tracing::info!("streamed memory: the budget lent is back at {} MB", mb(lowered));
+                if budget > lowered
+                    && to == lowered
+                    && (needed::say_back() || said != 0)
+                    && let Some(times) = BACKS.lock().unwrap_or_else(|e| e.into_inner()).say(std::time::Instant::now())
+                {
+                    tracing::info!(
+                        times,
+                        "streamed memory: the budget lent is back at {} MB (said at most once a minute, with the times since)",
+                        mb(lowered)
+                    );
                 }
             }
             return Pause::Off;
@@ -843,7 +867,7 @@ impl Locked {
         // With no figures of the card: blind, unless lent past the card's room anyway.
         let room = match room {
             Some(room) => room,
-            None if loan_past_room() => 0,
+            None if past_room() => 0,
             None => return Pause::Blind,
         };
         let ceiling = self.pause_ceiling(look, room);
@@ -889,17 +913,30 @@ pub(crate) fn pool_now() -> Option<(u64, u64)> {
 /// module comment, **The loan**). Nothing where no budget was lowered or none
 /// is lent.
 pub fn before_pressure_check() {
-    if LOWERED.load(Relaxed) == 0 {
+    let Some(t) = TITLE.get() else { return };
+    pressure::hold_over(t);
+    if LOWERED.load(Relaxed) == 0 && !pressure::held(t) {
         return;
     }
     let t = Locked::take();
+    // The title's check breaks in a blocking load as in the pause.
+    if t.starved() {
+        pressure::refused(&t);
+        t.counts_as_pause();
+    }
     // Out of the pause only to end one that was held: the budget goes back, and
     // the next pause is a new one, with no hand-out in between too.
     if !t.streaming_pause() && CEILING.load(Relaxed) == 0 {
         return;
     }
-    if let Pause::Held { ceiling, room } = t.settle() {
-        t.lend_before_check(ceiling, room);
+    let lend = || {
+        if let Pause::Held { ceiling, room } = t.settle() {
+            t.lend_before_check(ceiling, room);
+        }
+    };
+    lend();
+    if t.starved() && t.go_past(LOAN_STEP) {
+        lend();
     }
 }
 
@@ -933,13 +970,16 @@ fn menu_ceiling(lowered: u64) -> u64 {
 fn stays_refused(t: &Title, asked: u64) -> bool {
     let (used, budget) = (t.used(), t.budget());
     let Some(need) = used.checked_add(asked) else { return false };
+    if pressure::may_count() || pressure::may_go_past(t) {
+        return false;
+    }
     if limit::active(t).is_some() {
         return need > limit::load_cap(t);
     }
     if need <= budget {
         return false;
     }
-    let lowered = LOWERED.load(Relaxed);
+    let lowered = needed::lowered();
     if lowered == 0 {
         // Nothing to settle, nothing lent.
         return true;
@@ -948,7 +988,7 @@ fn stays_refused(t: &Title, asked: u64) -> bool {
     let ceiling = CEILING.load(Relaxed);
     if t.streaming_pause() {
         let (look, room) = crate::cardmem::room();
-        if room.is_none() && !loan_past_room() {
+        if room.is_none() && !past_room() {
             return said & SAID_BLIND != 0;
         }
         let known = ceiling != 0 && CEILING_LOOK.load(Relaxed) == look && said & SAID_PAUSE != 0;
@@ -1010,6 +1050,38 @@ fn pause_ceiling_for(used: u64, own: u64, room: Option<u64>, past_room: bool) ->
 /// never up.
 fn repaid(budget: u64, lowered: u64, used: u64) -> u64 {
     budget.min(lowered.max(used.saturating_add(0xFFFF) & !0xFFFF))
+}
+
+/// The line that a loan is back: said at most once a minute.
+static BACKS: Mutex<Backs> = Mutex::new(Backs { said: None, times: 0 });
+
+struct Backs {
+    said: Option<std::time::Instant>,
+    times: u32,
+}
+
+impl Backs {
+    /// One more is back at `now`: how many since the last line, if they are said now.
+    fn say(&mut self, now: std::time::Instant) -> Option<u32> {
+        self.times += 1;
+        if self.said.is_some_and(|at| now.saturating_duration_since(at).as_secs() < 60) {
+            return None;
+        }
+        self.said = Some(now);
+        Some(std::mem::take(&mut self.times))
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn loans_back_are_said_once_a_minute_and_counted() {
+    let start = std::time::Instant::now();
+    let at = |s: u64| start + std::time::Duration::from_secs(s);
+    let mut b = Backs { said: None, times: 0 };
+    assert_eq!(b.say(at(0)), Some(1));
+    assert!((0..1_458).all(|_| b.say(at(1)).is_none()));
+    assert_eq!(b.say(at(60)), Some(1_459));
+    assert_eq!(b.say(at(200)), Some(1));
 }
 
 /// What a block was handed out for.
@@ -1313,7 +1385,19 @@ impl State {
         }
         self.blocks.insert(page, Block { order: order as u8, kind, committed });
         self.counted += round64k(bytes);
+        if kind == Kind::Cpu {
+            needed::processors::took(round64k(bytes));
+        }
         Some(self.address(page))
+    }
+
+    /// Of what is counted, the bytes only the processor reads, block by block: what
+    /// [`needed::processors`] counts as it goes.
+    #[cfg(test)]
+    fn processors(&self) -> u64 {
+        let blocks: u64 = self.blocks.values().filter(|b| b.kind == Kind::Cpu).map(|b| u64::from(b.committed)).sum();
+        let small = self.small.values().filter(|s| !s.gpu).count() as u64;
+        (blocks + small) * PAGE as u64
     }
 
     /// Gives back the block at `address` that was handed out as `kind` for
@@ -1334,11 +1418,15 @@ impl State {
             return None;
         }
         self.blocks.remove(&page);
+        // The buffers whose memory lies in it have their pieces released, before
+        // its pages go (`crate::pieces::Source`), and the ray-tracing structures
+        // named in it end.
+        crate::pieces::released(address, PAGE << b.order);
         self.give(page, b.order as usize, b.committed);
         self.counted = self.counted.saturating_sub(round64k(bytes));
-        // The buffers whose memory lies in it have their pieces released, and the
-        // ray-tracing structures named in it end.
-        crate::pieces::released(address, PAGE << b.order);
+        if kind == Kind::Cpu {
+            needed::processors::gave_back(round64k(bytes));
+        }
         crate::rt::released(address, PAGE << b.order);
         Some(b)
     }
@@ -1433,6 +1521,9 @@ impl State {
         }
         t.set_used(t.used() + PAGE as u64);
         self.counted += PAGE as u64;
+        if !gpu {
+            needed::processors::took(PAGE as u64);
+        }
         self.set_small(page, Small { gpu, used: ((1u32 << n) - 1) as u16, resting: 0 });
         add(SMALL_PAGES, 1);
         Some(self.address(page))
@@ -1503,6 +1594,9 @@ impl State {
         self.give(page, 0, 1);
         t.set_used(t.used().wrapping_sub(PAGE as u64));
         self.counted = self.counted.saturating_sub(PAGE as u64);
+        if !s.gpu {
+            needed::processors::gave_back(PAGE as u64);
+        }
         add(SMALL_EMPTIED, 1);
         // The title's pager unmaps it for both processors.
         let at = self.address(page);
@@ -1550,6 +1644,7 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
     drop(t);
     if done {
         REFUSAL_STREAK.set((0, 0));
+        pressure::handed_out();
     } else {
         refused();
     }
@@ -1723,6 +1818,7 @@ pub unsafe fn free_map(map: *mut u8) {
         unsafe { (usize::from(map.read()), usize::from(map.add(1).read()), map.add(2).cast::<u16>().read_unaligned()) };
     // SAFETY: the map's chunks.
     let field = |i: usize, f: usize| unsafe { chunk(map, i).add(f).read_unaligned() };
+    let used = t.used();
     let mut g = state();
     let Some(st) = g.as_mut() else {
         breach(format_args!("a resource map's release before the arena was opened; nothing is given back"));
@@ -1761,6 +1857,9 @@ pub unsafe fn free_map(map: *mut u8) {
         if gpu {
             crate::texevents::unmapped(at, bytes as usize);
         }
+    }
+    if physicals == 0 {
+        needed::processors::repaid(used.saturating_sub(t.used()));
     }
     t.settle();
     // Refused threads start their streak again: something may fit now.
@@ -1890,6 +1989,7 @@ fn say_refused(budget: u64, room: u64, no_lock: u64) {
     // without its lock, for the log.
     let (used, now) = unsafe { ((t.used as *const u64).read_volatile(), (t.budget as *const u64).read_volatile()) };
     let [detail_mb, share_mb, ceiling_mb, left_out, naps] = needed::figures();
+    let [processors_mb, processors_lent_mb] = needed::processors::figures();
     tracing::info!(
         for_budget,
         for_room,
@@ -1900,6 +2000,8 @@ fn say_refused(budget: u64, room: u64, no_lock: u64) {
         in_menu = in_menu(),
         loans = LOANS.load(Relaxed),
         detail_mb,
+        processors_mb,
+        processors_lent_mb,
         share_mb,
         ceiling_mb,
         left_out,
@@ -1907,7 +2009,8 @@ fn say_refused(budget: u64, room: u64, no_lock: u64) {
         by_source = needed::refused_by_source(),
         waited = needed::waited_by_kind(),
         "streamed memory: hand-outs refused since the last such line (tries, said at most once a minute; waited: the \
-         kind of load, how many waited, the longest wait in seconds, how many wait now)"
+         kind of load, how many waited, the longest wait in seconds, how many wait now; processors_mb: of the pool, \
+         what the card never reads, and how much of the budget is lent for that)"
     );
 }
 
@@ -1994,6 +2097,11 @@ fn stream_loan_on() -> bool {
         });
         !off
     })
+}
+
+/// Whether what is lent in the pause held now goes past the card's room.
+fn past_room() -> bool {
+    loan_past_room() || pressure::extra() != 0
 }
 
 /// Whether a streaming pause lends past the card's room, up to the title's
@@ -2232,9 +2340,17 @@ mod tests {
         LOANS.store(0, Relaxed);
         PAUSE_SAID.store(0, Relaxed);
         unarm_lend();
+        needed::processors::clear();
         limit::tests::clear();
+        pressure::tests::clear();
         crate::cardmem::set_room(Some(4096 * MIB));
         serial
+    }
+
+    /// A hand-out of one block of `size` bytes, as the title asks for it.
+    pub(super) fn try_map(size: u64) -> bool {
+        // SAFETY: a map of the title's shape, the test's own for the call.
+        unsafe { alloc_map(map_of(&[size]).as_mut_ptr()) }
     }
 
     /// A thread refused for the budget over and over counts its refusals in a row, past the
@@ -2792,6 +2908,34 @@ mod tests {
         T_MENU.store(false, Relaxed);
     }
 
+    /// What only the processor reads is told apart, blocks and small pages alike, and goes as it
+    /// is given back.
+    #[test]
+    fn the_processors_part_of_the_pool_is_known() {
+        use windows_sys::Win32::System::Memory::{MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        let _serial = title_of_statics(0, 2000 * MIB);
+        // SAFETY: a new reservation, the test's own.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), 16 * PAGE, MEM_RESERVE, PAGE_READWRITE) } as usize;
+        assert_ne!(base, 0, "the test's arena was reserved");
+        let page = PAGE as u64;
+        let mut st = State::new(base, 16);
+        let t = Locked::take();
+        st.block(4 * page, Kind::Gpu).unwrap();
+        assert_eq!(st.processors(), 0);
+        let block = st.block(3 * page, Kind::Cpu).unwrap();
+        let slot = st.slots(&t, 1, false).unwrap();
+        st.slots(&t, 1, true).unwrap();
+        assert_eq!((st.processors(), st.counted), (4 * page, 9 * page));
+        assert_eq!(needed::processors::held(), 4 * page);
+        st.unblock(block, 3 * page, Kind::Cpu, "the test").unwrap();
+        st.unslot(&t, slot, 1, "the test");
+        assert_eq!((st.processors(), st.counted), (0, 5 * page));
+        assert_eq!(needed::processors::held(), 0);
+        drop((st, t));
+        // SAFETY: the reservation above, which nothing names any more.
+        assert_ne!(unsafe { VirtualFree(base as _, 0, MEM_RELEASE) }, 0);
+    }
+
     /// Slots given back while a read still writes them are not handed out
     /// until it does not, on a page that others still use; the slots beside
     /// them are.
@@ -2844,7 +2988,7 @@ mod tests {
 
     /// A resource map of `virtuals` (the CPU's chunks) then `physicals`
     /// (the GPU's).
-    fn map_of_kinds(virtuals: &[u64], physicals: &[u64]) -> Vec<u8> {
+    pub(super) fn map_of_kinds(virtuals: &[u64], physicals: &[u64]) -> Vec<u8> {
         let sizes: Vec<u64> = virtuals.iter().chain(physicals).copied().collect();
         let mut map = vec![0u8; 16 + 24 * sizes.len()];
         map[0] = virtuals.len() as u8;

@@ -18,9 +18,11 @@
 //! - for the title's scripts and the cutscenes they start ([`SCRIPTS`], by the
 //!   mark of who asked, which goes on to all a request pulls in) the title's own
 //!   budget;
-//! - for the interface's movies ([`SCREENS`]: the phone, menus, the parts of the HUD), from
-//!   their second try on, what a menu may take (`menu_ceiling`): a screen that is asked for
-//!   does not open without them, and the menu's own loan does not know the phone;
+//! - for the interface ([`INTERFACE`], by the mark of who asked, as for scripts: the phone's,
+//!   the menus' and the HUD's movies and the texture dictionaries they show) what a menu may
+//!   take (`menu_ceiling`): a screen that is asked for does not open without them, and the
+//!   menu's own loan does not know the phone. Its movies ([`SCREENS`]) from their second try
+//!   on, whoever asked;
 //! - for any other refused for [`LATE`], the same less [`KEPT`], which stays for the movies
 //!   and scripts: clothes, models and the base of textures come late, not after half a minute.
 //!   The title is told of a full pool with such a loan, as if the load were still refused;
@@ -29,6 +31,10 @@
 //!   on the card already (`cardmem::texture_room`). Geometry does not go there;
 //! - with no room on the card at most [`GIVE_WAY`] past the lowered budget, and
 //!   only while the textures hold more than half their share ([`Bound`]).
+//!
+//! What only the processor reads is in the title's count of the pool too, though it takes nothing
+//! of the card, by which the budget was lowered: a load of nothing else is lent for on top of all
+//! this ([`processors`]).
 //!
 //! The budget raised is the use itself, so no texture gains detail from a loan,
 //! and it comes down with the use at every release (`Locked::settle`). The title
@@ -52,11 +58,17 @@
 
 use super::*;
 use std::sync::Condvar;
+
+pub(super) mod processors;
 use std::time::{Duration, Instant};
 
 /// The sources the title gives requests of its scripts and of cutscenes: the
 /// ones its issue of requests keeps in one lane of their own.
 const SCRIPTS: std::ops::RangeInclusive<u16> = 40..=43;
+/// The sources of the interface's requests: movies and the textures they show, in a lane of their
+/// own too. (A movie waits in the title until all it depends on is with the loader, so letting only
+/// the movie past a full loader would not let it in.)
+const INTERFACE: std::ops::RangeInclusive<u16> = 44..=45;
 /// The store of the interface's movies, by the title's name for it.
 const SCREENS: &str = "ScaleformStore";
 /// The store of texture dictionaries.
@@ -100,7 +112,7 @@ const NAP: Duration = Duration::from_millis(1);
 pub(super) enum Who {
     /// A script's or a cutscene's.
     Script,
-    /// A movie of the interface ([`SCREENS`]).
+    /// The interface's ([`INTERFACE`], [`SCREENS`]).
     Screen,
     /// Anyone else's.
     Other,
@@ -201,13 +213,22 @@ fn by_room(used: u64) -> ([u64; 2], u64) {
     ([to(room), to(if of == look { textures } else { room })], look)
 }
 
-/// By the card's own room alone.
-fn bound(used: u64) -> Bound {
-    Bound::of(by_room(used).0[0], detail(), SHARE.load(Relaxed), LOWERED.load(Relaxed), OWN.load(Relaxed))
+/// The lowered budget as loads and the title go by it: with what is lent for the processor's part
+/// ([`processors`]), so that what the card reads has the room it had without that; 0: none lowered.
+pub(super) fn lowered() -> u64 {
+    match LOWERED.load(Relaxed) {
+        0 => 0,
+        l => l + processors::lent().min(OWN.load(Relaxed).saturating_sub(l)),
+    }
 }
 
-/// The most the pool may hold for the load this thread is at, where it is no script's or movie's
-/// and did not wait long.
+/// By the card's own room alone.
+fn bound(used: u64) -> Bound {
+    Bound::of(by_room(used).0[0], detail(), SHARE.load(Relaxed), lowered(), OWN.load(Relaxed))
+}
+
+/// The most the pool may hold for the load this thread is at, where it is no script's or
+/// screen's and did not wait long.
 fn ceiling(used: u64) -> u64 {
     let own = bound(used).ceiling;
     if IN_HEAPS.get() { own.max(by_room(used).0[1].min(OWN.load(Relaxed)) & !0xFFFF) } else { own }
@@ -330,15 +351,23 @@ fn lent(value: Option<&str>) -> Lent {
     }
 }
 
-/// The source by which the load `id`, marked `source`, is needed.
+/// Whether requests of `source` are a script's or the interface's.
+fn is_marked(source: u16) -> bool {
+    SCRIPTS.contains(&source) || INTERFACE.contains(&source)
+}
+
+/// The source by which the load `id`, marked `source`, is needed: a script's or the interface's.
 fn needed(k: &mut Known, id: u32, source: u16) -> Option<u16> {
     let at = k.ids.iter().rposition(|&(i, _)| i == id);
-    if SCRIPTS.contains(&source) {
-        if at.is_none() {
-            if k.ids.len() == REMEMBERED {
-                k.ids.pop_front();
+    if is_marked(source) {
+        match at {
+            Some(i) => k.ids[i].1 = source,
+            None => {
+                if k.ids.len() == REMEMBERED {
+                    k.ids.pop_front();
+                }
+                k.ids.push_back((id, source));
             }
-            k.ids.push_back((id, source));
         }
         return Some(source);
     }
@@ -356,7 +385,9 @@ fn stamp(who: Option<Who>, heaps: bool) -> [u64; 4] {
     let how = u64::from(t.streaming_pause())
         | u64::from(in_menu()) << 1
         | u64::from(heaps) << 2
-        | who.map_or(0, |w| w as u64 + 1) << 3;
+        | who.map_or(0, |w| w as u64 + 1) << 3
+        | u64::from(pressure::may_count()) << 8
+        | u64::from(pressure::may_go_past(t)) << 9;
     [t.used(), t.budget(), crate::cardmem::room().0, how]
 }
 
@@ -403,11 +434,14 @@ pub unsafe fn load(id: u32, source: u16, map: *mut u8, run: impl FnOnce() -> u8)
     let mode = if lowered { mode() } else { Lent::Nobody };
     let (script, who, was, heaps, waited_for, waits) = {
         let mut k = known();
-        let asks = mode != Lent::Nobody && (source == 0 || SCRIPTS.contains(&source));
-        let script = if asks { needed(&mut k, id, source) } else { None };
+        let marked = if source == 0 || is_marked(source) { needed(&mut k, id, source) } else { None };
+        let waited_for =
+            marked.is_some() || k.waits.get(&id).is_some_and(|w| w.late(Instant::now()) || is_screen(w.store));
+        let script = marked.filter(|s| SCRIPTS.contains(s) && mode != Lent::Nobody);
         let who = match (mode, script) {
             (Lent::Nobody, _) | (Lent::Scripts, None) => None,
             (_, Some(_)) => Some(Who::Script),
+            (Lent::All, None) if marked.is_some() => Some(Who::Screen),
             // (By the wait: its store is looked up once, as the first try is refused.)
             (Lent::All, None) if k.waits.get(&id).is_some_and(|w| is_screen(w.store)) => Some(Who::Screen),
             (Lent::All, None) if k.waits.get(&id).is_some_and(|w| w.late(Instant::now())) => Some(Who::Late),
@@ -422,7 +456,6 @@ pub unsafe fn load(id: u32, source: u16, map: *mut u8, run: impl FnOnce() -> u8)
         Some(Cause::Commit(bytes)) => !crate::shortmem::worth_asking(arena_of(waited_for), bytes),
         None => false,
     };
-    let same = mode != Lent::Nobody && was.is_some_and(|was| was == stamp(who, heaps));
     let (ran, left_out) = PASS.get();
     let done = if same {
         PASS.set((ran, left_out + 1));
@@ -442,7 +475,12 @@ pub unsafe fn load(id: u32, source: u16, map: *mut u8, run: impl FnOnce() -> u8)
         SHORT_HERE.set(0);
         LOADING.set(who);
         IN_HEAPS.set(heaps);
+        WAITED_FOR.set(waited_for);
+        // SAFETY: by the contract.
+        processors::load_begins(mode == Lent::All, unsafe { map.add(1).read() } == 0);
         let done = run();
+        processors::load_ends();
+        WAITED_FOR.set(false);
         LOADING.set(None);
         IN_HEAPS.set(false);
         done
@@ -467,7 +505,6 @@ pub unsafe fn load(id: u32, source: u16, map: *mut u8, run: impl FnOnce() -> u8)
             limit::long_refused();
         }
     }
-    let by = if same { was } else { (done == 0 && REFUSED_HERE.get()).then(|| stamp(who, heaps)) };
     // SAFETY: by the contract.
     waited(id, script, done != 0, cause, Instant::now(), || unsafe { estimate(map) });
     done
@@ -523,7 +560,7 @@ fn waited(id: u32, script: Option<u16>, done: bool, cause: Option<Cause>, now: I
 
 /// Bytes at `at`, or `None` where they cannot be read: for the log, of what the title may be
 /// changing.
-fn peek<const N: usize>(at: usize) -> Option<[u8; N]> {
+pub(super) fn peek<const N: usize>(at: usize) -> Option<[u8; N]> {
     use windows_sys::Win32::System::{Diagnostics::Debug::ReadProcessMemory, Threading::GetCurrentProcess};
     let mut to = [0u8; N];
     let mut done = 0;
@@ -563,6 +600,12 @@ fn store_of(id: u32) -> u8 {
         *table = ranges();
     }
     table.iter().take_while(|&&(_, first, _)| first <= id).last().map_or(NO_STORE, |&(.., index)| index)
+}
+
+/// The name of the store the number `id` is of, for the log.
+pub(super) fn store_name(id: u32) -> String {
+    let store = store_of(id);
+    ranges().iter().find(|r| r.2 == store).and_then(|r| name_at(r.0)).unwrap_or_else(|| format!("store {store}"))
 }
 
 /// Whether the store of index `store` is [`SCREENS`].
@@ -639,7 +682,7 @@ pub(super) fn waited_by_kind() -> String {
 /// For the line of refusals: texture detail in the pool, its share, and what a load may fill
 /// the pool to, in MB; tries left out and waits of a pass since this was last asked.
 pub(super) fn figures() -> [u64; 5] {
-    let ceiling = if mode() == Lent::All { bound(title().used()).ceiling } else { LOWERED.load(Relaxed) };
+    let ceiling = if mode() == Lent::All { bound(title().used()).ceiling } else { lowered() };
     [
         detail() >> 20,
         SHARE.load(Relaxed) >> 20,
@@ -691,9 +734,9 @@ pub(super) fn hold_look(used: u64) {
 pub(super) fn cap(used: u64) -> Option<u64> {
     Some(match LOADING.get()? {
         Who::Script => OWN.load(Relaxed),
-        Who::Screen => bound(used).ceiling.max(menu_ceiling(LOWERED.load(Relaxed))),
+        Who::Screen => ceiling(used).max(menu_ceiling(lowered())),
         Who::Other => ceiling(used),
-        Who::Late => ceiling(used).max(late_ceiling(LOWERED.load(Relaxed))),
+        Who::Late => ceiling(used).max(late_ceiling(lowered())),
     })
 }
 
@@ -710,14 +753,23 @@ pub(super) fn only_late(used: u64, to: u64) -> bool {
 
 /// Whether a hand-out of `asked` bytes on this thread is for a load that may be
 /// lent for and fits under its bound (module comment): the budget to raise the
-/// pool's to, the use with it and nothing more.
-pub(super) fn lends(used: u64, asked: u64) -> Option<u64> {
+/// pool's to, the use with it and nothing more; and how much of that is lent for the
+/// processor's part ([`processors`]).
+pub(super) fn lends(used: u64, asked: u64) -> Option<(u64, u64)> {
     let most = cap(used)?;
     if LOWERED.load(Relaxed) == 0 {
         return None;
     }
     let to = used.checked_add(asked)?.checked_add(0xFFFF)? & !0xFFFF;
-    (to <= most).then_some(to)
+    // What waited long asks for this before its own bound, past which the title is told to make room.
+    let plain = if LOADING.get() == Some(Who::Late) { ceiling(used) } else { most };
+    if to > plain && to <= OWN.load(Relaxed) {
+        let more = (to - plain).min(asked.checked_add(0xFFFF)? & !0xFFFF);
+        if processors::may_lend(more) {
+            return Some((to, more));
+        }
+    }
+    (to <= most).then_some((to, 0))
 }
 
 impl Locked {
@@ -729,14 +781,18 @@ impl Locked {
     pub(super) fn lend_needed(&self, asked: u64) -> bool {
         let used = self.used();
         hold_look(used);
-        let Some(to) = lends(used, asked) else { return false };
+        let Some((to, processors)) = lends(used, asked) else { return false };
         self.set_budget(to.max(self.budget()));
-        if bound(used).takes_back(to, detail(), SHARE.load(Relaxed)) || only_late(used, to) {
+        processors::lend(processors);
+        // (For what takes nothing of the card no texture and no object is to go.)
+        if processors == 0
+            && (bound(used).takes_back(to, detail(), SHARE.load(Relaxed)) || only_late(used, to))
+        {
             self.starve();
         }
         LOANS.fetch_add(1, Relaxed);
         OPEN.fetch_or(LENT, Relaxed);
-        let lowered = LOWERED.load(Relaxed);
+        let lowered = lowered();
         let mut k = known();
         k.loans += 1;
         k.most = k.most.max(to.saturating_sub(lowered));
@@ -747,6 +803,7 @@ impl Locked {
             OPEN.fetch_or(SAID, Relaxed);
             tracing::info!(
                 loans,
+                processors_lent_mb = processors::lent() >> 20,
                 let_past = LET_PAST.swap(0, Relaxed),
                 detail_mb = detail() >> 20,
                 share_mb = SHARE.load(Relaxed) >> 20,
@@ -870,8 +927,10 @@ unsafe fn keep_needed(manager: *mut u8) -> u32 {
             let mut to = 0;
             for r in 0..n {
                 let from = requests.add(r * REQUEST);
-                if SCRIPTS.contains(&from.add(REQUEST_SOURCE).cast::<u16>().read_unaligned())
-                    || screens && is_screen(store_of(from.cast::<u32>().read_unaligned()))
+                let source = from.add(REQUEST_SOURCE).cast::<u16>().read_unaligned();
+                if SCRIPTS.contains(&source)
+                    || screens
+                        && (INTERFACE.contains(&source) || is_screen(store_of(from.cast::<u32>().read_unaligned())))
                 {
                     if to != r {
                         std::ptr::copy_nonoverlapping(from, requests.add(to * REQUEST), REQUEST);
@@ -888,7 +947,7 @@ unsafe fn keep_needed(manager: *mut u8) -> u32 {
 
 #[cfg(test)]
 pub(super) mod tests {
-    use super::super::tests::{MIB, map_of, title_of_statics};
+    use super::super::tests::{MIB, PAST_ROOM, map_of, title_of_statics, try_map};
     use super::*;
 
     thread_local! {
@@ -1002,9 +1061,9 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn without_room_or_textures_to_take_from_only_a_scripts_load_is_lent_for() {
+    fn without_room_or_textures_to_take_from_no_load_of_the_world_is_lent_for() {
         let _serial = full();
-        for source in [0, 1, 16, 17, 25, 36, 39, 44, 46, 900] {
+        for source in [0, 1, 16, 17, 25, 36, 39, 46, 47, 900] {
             assert!(!try_load(7, source, 4 * MIB), "source {source}");
         }
         for (n, source) in SCRIPTS.enumerate() {
@@ -1100,6 +1159,22 @@ pub(super) mod tests {
         assert_eq!(title().budget(), LOWER);
         WHOSE.set(Lent::Scripts);
         assert!(!try_load(5004, 6, MIB) && !try_load(5004, 6, MIB));
+    }
+
+    /// What the interface asks for beside its movies (a dictionary here) is lent for as they are,
+    /// at once, with the further records of that load; the same store is not for anyone else.
+    #[test]
+    fn the_interfaces_textures_are_lent_for_as_its_movies() {
+        let _serial = full();
+        assert!(!try_load(5, 2, 4 * MIB) && !try_load(5, 2, 4 * MIB), "a dictionary of the world");
+        assert!(try_load(6, 44, 4 * MIB) && try_load(6, 0, 4 * MIB));
+        assert_eq!((title().budget(), title().used()), (LOWER + 8 * MIB, LOWER + 8 * MIB), "nothing for textures");
+        assert!(!try_load(7, 44, 377 * MIB) && try_load(8, 45, 376 * MIB), "to a menu's bound");
+        // One a script asks for too is the script's from then on.
+        assert!(!try_load(6, 44, MIB) && try_load(6, 40, MIB) && try_load(6, 0, MIB));
+        WHOSE.set(Lent::Scripts);
+        give_back(386 * MIB);
+        assert!(!try_load(10, 44, MIB) && try_load(9, 40, MIB));
     }
 
     /// The load `id`, refused before, was first refused this much earlier.
@@ -1744,6 +1819,15 @@ pub(super) mod tests {
         assert_eq!(m.issue(), 512 - 3);
         assert_eq!(m.loads(), 512, "put back");
         assert_eq!([0, 1, 2, 3].map(|i| m.numbers(i)), [vec![1, 3], vec![], vec![], vec![0]]);
+        // The interface's too, what its movies depend on with them; not with scripts alone let past.
+        let mut m = Manager::new(0, 512, &[&[1, 44, 16, 45, 40]]);
+        assert_eq!(m.issue(), 512 - 3);
+        assert_eq!(m.numbers(0), [1, 3, 4]);
+        WHOSE.set(Lent::Scripts);
+        let mut m = Manager::new(0, 512, &[&[1, 44, 16, 45, 40]]);
+        assert_eq!(m.issue(), 512 - 1);
+        assert_eq!(m.numbers(0), [4]);
+        WHOSE.set(Lent::All);
         // At most so many at once, and so many past the bound in all.
         let many = [40u16; 100];
         assert_eq!(Manager::new(0, 512, &[&many]).issue(), 512 - 32);

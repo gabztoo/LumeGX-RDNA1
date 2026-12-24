@@ -49,17 +49,22 @@ impl Views {
 
 /// The other addresses (block starts) whose views show the same section
 /// bytes as the block at `block` (a block start), if a view holds it.
-pub(crate) fn aliases_of_block(block: usize) -> Vec<usize> {
+/// `None` where there are `most` of them or more: counted, not gathered. The
+/// title shows one page at thousands of addresses, and a frame reset maps
+/// it at each of them anew: gathering all the others each time took longer
+/// with every one mapped.
+pub(crate) fn aliases_of_block(block: usize, most: usize) -> Option<Vec<usize>> {
     let v = views();
     let Some((&base, &(_, section, offset))) = v.views.range(..=block).next_back().filter(|(b, w)| **b + w.0 > block)
     else {
-        return Vec::new();
+        return Some(Vec::new());
     };
     let key = (section, offset + (block - base) as u64);
-    v.by_bytes
-        .get(&key)
-        .map(|set| set.iter().copied().filter(|&a| a != block).collect())
-        .unwrap_or_default()
+    let Some(set) = v.by_bytes.get(&key) else { return Some(Vec::new()) };
+    if set.len() - usize::from(set.contains(&block)) >= most {
+        return None;
+    }
+    Some(set.iter().copied().filter(|&a| a != block).collect())
 }
 
 fn views() -> std::sync::MutexGuard<'static, Views> {
@@ -118,4 +123,51 @@ pub(crate) fn shown(at: usize, len: usize) -> bool {
         reached += bytes;
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Addresses and a section no other test uses.
+    const AT: usize = 0x7A00_0000_0000;
+    const SECTION: usize = 0x5EC7;
+
+    #[test]
+    fn the_others_that_show_a_block_are_gathered_only_while_they_are_few() {
+        let at = |i: usize| AT + i * ALIAS_BLOCK;
+        // One page shown at 70 addresses, and two blocks shown twice.
+        for i in 0..70 {
+            title_memory_view(at(i), ALIAS_BLOCK, SECTION, 0);
+        }
+        title_memory_view(at(100), 2 * ALIAS_BLOCK, SECTION, 0x10_0000);
+        title_memory_view(at(200), 2 * ALIAS_BLOCK, SECTION, 0x10_0000);
+        assert_eq!(aliases_of_block(at(101), 64), Some(vec![at(201)]));
+        assert_eq!(aliases_of_block(at(300), 64), Some(Vec::new()), "no view holds it");
+        // The block itself is not one of its others.
+        assert_eq!(aliases_of_block(at(3), 69), None);
+        assert_eq!(aliases_of_block(at(3), 70).map(|a| a.len()), Some(69));
+        views_gone(at(0), 10 * ALIAS_BLOCK);
+        assert_eq!(aliases_of_block(at(12), 64).map(|a| a.len()), Some(59));
+        views_gone(at(0), 400 * ALIAS_BLOCK);
+        assert_eq!(aliases_of_block(at(101), 64), Some(Vec::new()));
+    }
+
+    /// For the cost of a frame reset's mappings: `cargo test --release -- --ignored maps_one_page`.
+    #[test]
+    #[ignore = "prints times"]
+    fn maps_one_page_at_many_addresses() {
+        for n in [2_000usize, 8_000, 32_000] {
+            let began = std::time::Instant::now();
+            for i in 0..n {
+                title_memory_view(AT + (1 << 40) + i * ALIAS_BLOCK, ALIAS_BLOCK, SECTION + 1, 0);
+            }
+            let mapped = began.elapsed();
+            // As it was: all the others gathered at each.
+            let began = std::time::Instant::now();
+            let all: usize = (0..n).filter_map(|i| aliases_of_block(AT + (1 << 40) + i * ALIAS_BLOCK, usize::MAX)).map(|a| a.len()).sum();
+            println!("{n} views of one page: mapped in {mapped:?}; every one's others gathered in {:?} ({all})", began.elapsed());
+            views_gone(AT + (1 << 40), n * ALIAS_BLOCK);
+        }
+    }
 }

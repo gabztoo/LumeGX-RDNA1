@@ -1256,6 +1256,8 @@ extern "system" fn pressure_check(streaming: usize) -> u64 {
     let told = larp_hle::pager::limit::before();
     let done = original(streaming);
     larp_hle::pager::limit::after(told);
+    // SAFETY: the object the title's check was given and has just worked on.
+    unsafe { larp_hle::pager::pressure::after_check(streaming) };
     done
 }
 
@@ -1311,6 +1313,36 @@ extern "system" fn issue_requests(manager: *mut u8) {
     original(manager);
     // SAFETY: as above.
     unsafe { larp_hle::pager::needed::after_issue(manager, was) };
+}
+
+/// The title's break over a starved pool becomes a count and the jump that follows it, with the
+/// pager's last net on (`larp_gpu::pager::pressure`): the check's hook lends by that count.
+fn starved_break(base: usize, b: &larp_game::hooks::StarvedBreak) {
+    use larp_hle::pager::pressure;
+    if !pressure::net_on() {
+        tracing::info!("hook: the title's break over a full pool in a load stays (LARP_STREAM_LAST_NET, LARP_STREAM_LOAN)");
+        return;
+    }
+    let stub = counted_jump(pressure::breaks().as_ptr() as usize, base + b.exit);
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`, and no title code runs
+    // yet; the bytes are compared, and entered only at the first.
+    match unsafe { larp_loader::call_stub(base + b.rva, &b.bytes, &stub) } {
+        Ok(()) => tracing::debug!("hook: the title's break over a full pool at title+{:#x} is a no-op that counts", b.rva),
+        Err(e) => tracing::warn!("hook: the title's break over a full pool at title+{:#x} not replaced: {e}; it can end the game \
+                                  in a load", b.rva),
+    }
+}
+
+/// Code that is called, counts at `count` (four bytes) and goes on at `to` with the stack as before
+/// the call: `add rsp, 8; mov rcx, count; lock inc dword [rcx]; mov rdx, to; jmp rdx`.
+fn counted_jump(count: usize, to: usize) -> [u8; 29] {
+    let mut code = [0u8; 29];
+    code[..6].copy_from_slice(&[0x48, 0x83, 0xC4, 0x08, 0x48, 0xB9]);
+    code[6..14].copy_from_slice(&(count as u64).to_le_bytes());
+    code[14..19].copy_from_slice(&[0xF0, 0xFF, 0x01, 0x48, 0xBA]);
+    code[19..27].copy_from_slice(&(to as u64).to_le_bytes());
+    code[27..].copy_from_slice(&[0xFF, 0xE2]);
+    code
 }
 
 /// Replaces the streaming pager's entry points in the image at `base` with
@@ -1375,6 +1407,14 @@ pub fn stream_pager(blake3_hex: &str, base: usize, budget: Option<u64>) -> Resul
         count: base + p.store_count,
         detail: base + p.texture_detail,
     });
+    if let Some(c) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.capacities.as_ref()) {
+        larp_hle::pager::pressure::install(larp_hle::pager::pressure::Watch {
+            blocking: base + p.blocking,
+            arenas: base + p.arenas,
+            heap_classes: p.heap_classes.map(|class| base + class),
+            wc_heap: base + c.wc_heap_allocator,
+        });
+    }
     for (name, f, hook) in replacements {
         // SAFETY: the table is for this exact image (its hash), mapped at
         // `base`, its entries compared above, and no title code runs yet.
@@ -1393,6 +1433,7 @@ pub fn stream_pager(blake3_hex: &str, base: usize, budget: Option<u64>) -> Resul
     } {
         Ok(()) => {
             tracing::debug!("hook: xmem_stream_pressure_frame_update_q at title+{:#x} (stream pager)", f.rva);
+            starved_break(base, &p.starved_break);
             let f = p.fit_reserve_of;
             // SAFETY: as above.
             match unsafe {
@@ -3540,6 +3581,45 @@ mod tests {
             assert!(FENCE_WAIT_TIMEOUT_MS >= 16);
             assert!(FENCE_WAIT_TIMEOUT_MS <= 100);
         }
+    }
+}
+
+#[cfg(test)]
+mod starved_break_tests {
+    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc};
+
+    #[test]
+    fn the_spare_heap_is_made_only_when_told() {
+        assert!([Some("1"), Some(" on ")].map(super::spare_heap).iter().all(|&made| made));
+        assert!([None, Some(""), Some("0"), Some(" off ")].map(super::spare_heap).iter().all(|&made| !made));
+        let takes = |args: &[&str]| super::takes_from_spare_heap(&args.iter().map(|a| a.to_string()).collect::<Vec<_>>());
+        assert!(takes(&["-skipToIIS", "+disableSharedPools"]) && takes(&["+disablesharedpools"]));
+        assert!(!takes(&[]) && !takes(&["-skipToIIS"]));
+    }
+
+    /// The break of the build's shape, in code made here: passed, counted, and the function ends as
+    /// by its plain exit. Other bytes there are left as they are.
+    #[test]
+    fn the_break_is_passed_and_counted() {
+        static COUNT: AtomicU32 = AtomicU32::new(0);
+        // push rbx; jmp to the break. Exit: mov eax, 42; pop rbx; ret. The break: int3; jmp exit; padding.
+        let code = [0x53, 0xEB, 0x07, 0xB8, 42, 0, 0, 0, 0x5B, 0xC3, 0xCC, 0xEB, 0xF6, 0xCC, 0xCC, 0xCC];
+        // SAFETY: fresh memory for the code above, which keeps the caller's registers and returns.
+        unsafe {
+            let page = VirtualAlloc(std::ptr::null(), 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE).cast::<u8>();
+            assert!(!page.is_null());
+            std::ptr::copy_nonoverlapping(code.as_ptr(), page, code.len());
+            let at = page as usize;
+            let stub = super::counted_jump(COUNT.as_ptr() as usize, at + 3);
+            let other = [0x90, 0xEB, 0xF6, 0xCC, 0xCC];
+            assert!(larp_loader::call_stub(at + 10, &other, &stub).is_err());
+            assert_eq!(std::slice::from_raw_parts(page, code.len()), code);
+            larp_loader::call_stub(at + 10, &[0xCC, 0xEB, 0xF6, 0xCC, 0xCC], &stub).expect("placed");
+            let run = std::mem::transmute::<*mut u8, extern "system" fn() -> u32>(page);
+            assert_eq!([run(), run()], [42, 42]);
+        }
+        assert_eq!(COUNT.load(Relaxed), 2);
     }
 }
 

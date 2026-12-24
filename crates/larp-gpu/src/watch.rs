@@ -82,6 +82,23 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
         return;
     }
     let _zone = larp_tracy::zone!("write watch: ask ahead");
+    let pieces = ahead_pieces(ranges);
+    if pieces.len() < 2 {
+        return;
+    }
+    let mut j = journal_write();
+    // The submission's one asking stands ([`ask_once`]): what it does not
+    // hold is left to `writes`.
+    if j.kept {
+        return;
+    }
+    ask_pieces(&mut j, &pieces);
+    #[cfg(feature = "diagnostics")]
+    calls::covering(&j.ahead, ranges);
+}
+
+/// The page ranges of `ranges` in order, without the known views.
+fn ahead_pieces(ranges: &[(usize, usize)]) -> Vec<(usize, usize)> {
     let mut pieces: Vec<(usize, usize)> = ranges
         .iter()
         .filter(|r| r.0 < r.1)
@@ -97,17 +114,14 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
             crate::vmcalls::spared();
         }
     }
-    if pieces.len() < 2 {
-        return;
-    }
     pieces.sort_unstable();
-    let mut j = journal_write();
-    // The submission's one asking stands ([`ask_once`]): what it does not
-    // hold is left to `writes`.
-    if j.kept {
-        return;
-    }
-    let j = &mut *j;
+    pieces
+}
+
+/// A new asking about `pieces` ([`ahead_pieces`]), those close together as one. The journal's
+/// lock is held from the number's making until the last page is noted under it: a number handed
+/// out before is then below every note made here.
+fn ask_pieces(j: &mut Journal, pieces: &[(usize, usize)]) {
     j.asked += 1;
     j.ahead_asked = j.asked;
     j.ahead.clear();
@@ -126,8 +140,6 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
         ask_run(j, &pieces[i..k]);
         i = k;
     }
-    #[cfg(feature = "diagnostics")]
-    calls::covering(&j.ahead, ranges);
 }
 
 /// Since the last frame line: the kernel askings that took a millisecond
@@ -186,14 +198,16 @@ pub(crate) fn ask_ahead_done() {
 pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     let _zone = larp_tracy::zone!("write watch: one asking");
     ask_once_end();
-    ask_ahead(ranges);
+    let pieces = ahead_pieces(ranges);
+    // One lock over both parts and one number for them. With the lock let go between them a
+    // reader could ask meanwhile ([`writes`]) and hold that number, or a higher one; a page the
+    // title wrote after that reader's copy, found by the second part, was then noted under a
+    // number the reader had already, and its copy kept the old bytes until the next write.
     let mut j = journal_write();
     let j = &mut *j;
-    if j.ahead.is_empty() {
-        // `ask_ahead` asked nothing (fewer than two ranges).
-        j.asked += 1;
-        j.ahead_asked = j.asked;
-    }
+    ask_pieces(j, &pieces);
+    #[cfg(test)]
+    tests::between();
     // `ask_ahead` leaves a range that lies alone to `writes`, which asks
     // once per flush: with one asking for the submission that was every
     // such range asked again at each of its 70 flushes (one run: 2,300
@@ -796,8 +810,7 @@ pub(crate) fn views_mapped(at: usize, len: usize) {
     }
     let mut others = Vec::new();
     for block in at / BLOCK..at.saturating_add(len).div_ceil(BLOCK) {
-        let aliases = crate::titleviews::aliases_of_block(block * BLOCK);
-        if aliases.len() < MANY_VIEWS {
+        if let Some(aliases) = crate::titleviews::aliases_of_block(block * BLOCK, MANY_VIEWS) {
             others.extend(aliases.into_iter().map(|a| a / BLOCK));
         }
     }
@@ -874,11 +887,10 @@ fn protect_aliases(g: &mut Guards, from: usize, to: usize) {
         if !g.protected.contains(&block) {
             continue;
         }
-        let aliases = crate::titleviews::aliases_of_block(block * BLOCK);
-        if aliases.len() >= MANY_VIEWS {
+        let Some(aliases) = crate::titleviews::aliases_of_block(block * BLOCK, MANY_VIEWS) else {
             ALIASES[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             continue;
-        }
+        };
         if !aliases.is_empty() && !g.alias_of.contains_key(&block) {
             ALIASES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
@@ -1811,4 +1823,66 @@ fn our_write_tells_of_its_bytes_once_they_are_in() {
     });
     assert_eq!(during, before, "told before the bytes were in");
     assert_eq!(told(), before + 1);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    thread_local! {
+        static BETWEEN: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    }
+
+    /// Between the two parts of [`ask_once`], on its thread: what a test put there.
+    pub(super) fn between() {
+        if let Some(f) = BETWEEN.with(|b| b.borrow_mut().take()) {
+            f();
+        }
+    }
+
+    /// Another thread copies a page and the title writes it again, both while a submission is
+    /// between the two parts of its asking: the write is still found by that thread's next look.
+    #[test]
+    fn a_write_during_the_one_asking_is_not_noted_under_a_number_handed_out() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        const MEM_WRITE_WATCH: u32 = 0x20_0000;
+        // Pages apart enough that each range lies alone: left to the second part.
+        let bytes = (4 * AHEAD_GAP) * PAGE;
+        // SAFETY: a reservation of the test's own.
+        let base = unsafe {
+            VirtualAlloc(std::ptr::null(), bytes, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)
+        } as usize;
+        assert_ne!(base, 0);
+        let (a, b) = ((base, base + PAGE), (base + 2 * AHEAD_GAP * PAGE, base + (2 * AHEAD_GAP + 1) * PAGE));
+        // SAFETY: inside the reservation.
+        let title = |at: usize| unsafe { std::ptr::write_volatile(at as *mut u8, 1) };
+        title(b.0);
+        let (copied, was_copied) = mpsc::channel();
+        BETWEEN.with(|f| {
+            *f.borrow_mut() = Some(Box::new(move || {
+                std::thread::spawn(move || {
+                    // Its copy of the page is as of this number; then the title writes.
+                    let (now, _) = writes(b.0, b.1).expect("write-watched");
+                    // SAFETY: inside the reservation.
+                    unsafe { std::ptr::write_volatile(b.0 as *mut u8, 2) };
+                    copied.send(now).expect("the test waits");
+                });
+                // Time for it to run where nothing keeps it out; it waits for the lock otherwise.
+                std::thread::sleep(Duration::from_millis(200));
+            }));
+        });
+        ask_once(&[a, b]);
+        let had = was_copied.recv_timeout(Duration::from_secs(10)).expect("the reader ends");
+        ask_once_end();
+        let (_, written) = writes(b.0, b.1).expect("write-watched");
+        // SAFETY: the test's reservation, used no more.
+        unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
+        let noted = written.iter().find(|w| w.0 == b.0 / PAGE).map_or(0, |w| w.1);
+        assert!(noted > had, "the write is noted {noted}, the reader's copy stands at {had}: it is never taken");
+    }
 }

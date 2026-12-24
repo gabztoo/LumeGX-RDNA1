@@ -953,6 +953,17 @@ pub struct StreamPager {
     /// in (`larp_gpu::pager` `STREAMING_PAUSE`). `xmem_stream_pressure_frame_update_q`
     /// breaks into the debugger over a starved pool while the byte is over 1.
     pub pause: usize,
+    /// The title's flag of a blocking load, a byte: 1 from the start of a load it does with its
+    /// game held to its end (one function writes it, +0x1C82B20), with no pause request held.
+    /// `xmem_stream_pressure_frame_update_q` breaks over a starved pool while bit 0 is up too.
+    pub blocking: usize,
+    /// That break.
+    pub starved_break: StarvedBreak,
+    /// The table of the title's nine heaps by arena number (pointers), and the classes of those
+    /// that keep their size, use, free bytes and the least ever free at +0x1230: the main heap's
+    /// and the general one's. (An arena of no size is an object of a third class.)
+    pub arenas: usize,
+    pub heap_classes: [usize; 2],
     /// `g_mem_pager_window_A_prereserved` and
     /// `g_mem_pager_window_size_prereserved`: the windows the boot reserved
     /// (`xmem_init_memtype_heaps`), whose size overrides the init's argument.
@@ -962,6 +973,17 @@ pub struct StreamPager {
     pub window_a: usize,
     pub window_size: usize,
     pub window_b: usize,
+}
+
+/// The break of `xmem_stream_pressure_frame_update_q` over a starved pool: `int3`, the jump to the
+/// function's plain exit that follows it, and two bytes of the padding after the function. The
+/// `int3` is entered by a jump or from before, nothing enters past it.
+#[derive(Debug, Clone, Copy)]
+pub struct StarvedBreak {
+    pub rva: usize,
+    pub bytes: [u8; 5],
+    /// The exit: it reads the stack alone.
+    pub exit: usize,
 }
 
 /// Title functions `xmem_readback_item_alloc_dest_q` calls, by offset.
@@ -1876,6 +1898,10 @@ const HOOKS: &[Hooks] = &[Hooks {
         // `sys_pause_update_q` at title+0x22264D0 (`or`/`and` of the byte at
         // +0x2226990/+0x22269A0); the kind 2 request at +0x23D5232.
         pause: 0x744_6278,
+        blocking: 0xAB7_31E0,
+        starved_break: StarvedBreak { rva: 0x227_9DAA, bytes: [0xCC, 0xEB, 0x94, 0xCC, 0xCC], exit: 0x227_9D41 },
+        arenas: 0xAAD_45B8,
+        heap_classes: [0x62F_C060, 0x618_7FE0],
         prereserved: 0x71B_F970,
         prereserved_size: 0x71B_F980,
         window_a: 0x9E1_DAC0,
