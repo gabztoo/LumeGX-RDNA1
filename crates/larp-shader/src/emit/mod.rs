@@ -116,6 +116,8 @@ mod lower;
 mod made;
 mod mesh_records;
 mod own_bits;
+#[cfg(test)]
+mod path_tests;
 mod rect;
 mod sampler;
 mod shader;
@@ -255,6 +257,46 @@ pub fn raw_unclamped() -> bool {
     *ON.get_or_init(|| !std::env::var("LARP_RAW_UNCLAMPED").is_ok_and(|v| v.trim() == "0"))
 }
 
+/// Nests of loops whose limits multiply have one for the whole nest too. On unless
+/// `LARP_NEST_LIMIT=0`. The shader cache keys on it.
+pub fn nest_limit() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("LARP_NEST_LIMIT").is_ok_and(|v| v.trim() == "0"))
+}
+
+/// The views a program writes are globally coherent where it swaps a word it read until no other
+/// thread came between. On for an AMD host, whose
+/// two compute units of a pair have caches of their own; `LARP_COHERENT_SWAPS=1` turns it on for
+/// any, `0` off. The shader cache keys on it.
+pub fn coherent_swaps() -> bool {
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    ASKED
+        .get_or_init(|| std::env::var("LARP_COHERENT_SWAPS").ok().map(|v| v.trim() != "0"))
+        .unwrap_or_else(lower::host_is_amd)
+}
+
+/// The programs whose written views are globally coherent under [`coherent_swaps`] though they
+/// swap no word: their group hands data on through a view across its barrier, and its waves may
+/// run on two compute units with caches of their own. By hand, not by that pattern: a view
+/// coherent in every such program takes AMD's compiler minutes for some.
+///
+/// - `0aa7934094794dbf`: the deformation of faces (torn mouths).
+pub(super) const COHERENT_PROGRAMS: [u64; 1] = [0x0aa7_9340_9479_4dbf];
+
+/// Group memory has a fence between a write and a later read in one wave. On unless
+/// `LARP_GROUP_FENCES=0`. The shader cache keys on it.
+pub fn group_fences() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("LARP_GROUP_FENCES").is_ok_and(|v| v.trim() == "0"))
+}
+
+/// Root buffers read at computed offsets end where the host's buffer does. On unless
+/// `LARP_ROOT_END=0`. The shader cache keys on it.
+pub fn root_end() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("LARP_ROOT_END").is_ok_and(|v| v.trim() == "0"))
+}
+
 /// Multi-dword scalar buffer loads read up to four dwords at a time. On unless `LARP_LOAD_X4=0`.
 /// The shader cache keys on it.
 pub fn load_x4() -> bool {
@@ -342,6 +384,26 @@ pub fn structured_exits_key() -> Option<String> {
 thread_local! {
     /// Tests: [`structured_exits`] on this thread, in place of the switch.
     pub(crate) static TEST_STRUCTURED_EXITS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether a lane's condition is lowered without what its way there has settled
+/// (`lower`'s `boolean_there`): in pixel programs, unless `LARP_PATH_CONDITIONS=0`. Exact
+/// either way: the switch is for telling a fault of it from another, and for measuring it.
+/// (Compute programs came out within 1 % of what they were, and each that changes is
+/// compiled again on every player's PC.)
+pub fn path_conditions(pixel: bool) -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_PATH_CONDITIONS.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    pixel && *ON.get_or_init(|| !std::env::var("LARP_PATH_CONDITIONS").is_ok_and(|v| v.trim() == "0"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: [`path_conditions`] on this thread, in place of the switch and the stage.
+    pub(crate) static TEST_PATH_CONDITIONS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// The clean-up passes that run over a translated program before it is
@@ -665,10 +727,17 @@ pub fn differs_by_diagnostics(container: &[u8]) -> bool {
 /// alpha-tested surface can differ.
 /// The pixel programs an AMD host translates with their killed lanes leaving at the kill
 /// when `LARP_NO_LIVE_QUADS` is not set: those device-removed reports name (two from
-/// larp's issue 353, one from larp-amd's issue 119 on an RX 6600), in order. Every such
+/// larp's issue 353, one from larp-amd's issue 119 on an RX 6600, two more it took from reports
+/// on RX 7000 and 9000), in order. Every such
 /// program (`all`) protects more, but its form makes AMD's driver compiler take hours on a
 /// first start (measured 6 December 2026: hours for all, under 5 minutes for this list).
-const DEFAULT_NO_LIVE_QUADS: [u64; 3] = [0x43fc_2af1_f709_20f1, 0x59b1_ba49_4f18_c894, 0xc10e_7d95_d826_6d2a];
+const DEFAULT_NO_LIVE_QUADS: [u64; 5] = [
+    0x35df_f737_5942_8365,
+    0x43fc_2af1_f709_20f1,
+    0x59b1_ba49_4f18_c894,
+    0xb375_6505_5f2f_7d3b,
+    0xc10e_7d95_d826_6d2a,
+];
 
 /// Pixel programs an earlier run on this PC removed the device at (the program of the
 /// command a list stopped at, from device-removed data: `larp_gpu`'s learned list in the
@@ -1660,8 +1729,8 @@ mod no_live_quads_tests {
         assert_eq!(key(Some("0"), false), None);
         assert_eq!(key(Some("0"), true), None);
         // An AMD host's default is its list, keyed as that list asked for is; `all` is another key.
-        assert_eq!(key(None, true).as_deref(), Some("43fc2af1f70920f1,59b1ba494f18c894,c10e7d95d8266d2a"));
-        assert_eq!(key(Some("c10e7d95d8266d2a,59b1ba494f18c894,43fc2af1f70920f1"), false), key(None, true));
+        assert_eq!(key(None, true).as_deref(), Some("35dff73759428365,43fc2af1f70920f1,59b1ba494f18c894,b37565055f2f7d3b,c10e7d95d8266d2a"));
+        assert_eq!(key(Some("c10e7d95d8266d2a,b37565055f2f7d3b,59b1ba494f18c894,43fc2af1f70920f1,35dff73759428365"), false), key(None, true));
         assert_eq!(key(Some("ALL"), false).as_deref(), Some("all"));
         assert_ne!(key(Some("1"), true), key(None, true));
         // A list is keyed by its programs, however it is written.

@@ -385,6 +385,18 @@ const LEGACY_ZERO: &[u64] = include!("by_hash/legacy_zero.rs");
 /// entries.
 const KEPT_LOOPS: &[u64] = include!("by_hash/kept_loops.rs");
 
+/// Compute programs that ask for waves of 64 lanes on AMD RDNA 1, though their translation runs in
+/// waves of any size (`lower::stated_wave`): the title wrote them for waves of 64, that card's
+/// driver makes 32 of them when not told, and these are faster with 64. Why these and no others:
+/// with the entries.
+const STATED_WAVE64: &[u64] = include!("by_hash/stated_wave64.rs");
+
+/// Vertex, mesh and pixel programs whose loop over the wave's values has a compute program's limit
+/// (`lower::Lower::round_limit`: 4,096 rounds) in place of their stage's 128 or 256: with right data
+/// it needs more. All others keep their stage's: with data that is not there yet, longer loops in
+/// them lost the card. Why these: with the entries.
+const FIRE_LISTS: &[u64] = include!("by_hash/fire_lists.rs");
+
 /// The lowering details switched on for one program. The default switches nothing on.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Lowering {
@@ -410,6 +422,10 @@ pub(super) struct Lowering {
     pub legacy_zero: bool,
     /// [`KEPT_LOOPS`].
     pub kept_loops: bool,
+    /// [`STATED_WAVE64`], on a host it is for.
+    pub stated_wave64: bool,
+    /// [`FIRE_LISTS`].
+    pub fire_lists: bool,
     /// Table view containing a scalar unsigned UAV: user-data index and table dword.
     pub uint_buffer: Option<(u8, u32)>,
 }
@@ -432,6 +448,8 @@ fn lowering_of(h: u64) -> Lowering {
         cube_array: CUBE_ARRAYS.iter().find(|e| e.0 == h).map(|e| e.1),
         legacy_zero: LEGACY_ZERO.contains(&h),
         kept_loops: KEPT_LOOPS.contains(&h),
+        stated_wave64: STATED_WAVE64.contains(&h) && super::lower::host_rdna1() && super::lower::host_runs_wave64(),
+        fire_lists: FIRE_LISTS.contains(&h),
         // The shadow and raster classifiers access packed tile flags through R32_UINT.
         uint_buffer: matches!(h, 0x9991e29feaa26e3e | 0x67353810417f6c19 | 0x4e9b58cc637d9272)
             .then_some((4, 480)),
@@ -453,6 +471,8 @@ thread_local! {
             cube_array: None,
             legacy_zero: false,
             kept_loops: false,
+            stated_wave64: false,
+            fire_lists: false,
             uint_buffer: None,
         }) };
 }
@@ -628,6 +648,12 @@ pub fn rules_for_code(container: &[u8], code: Option<(usize, u64)>) -> [u8; 32] 
         }
         if kept_loops {
             f.u64(11);
+        }
+        if stated_wave64 {
+            f.u64(14);
+        }
+        if fire_lists {
+            f.u64(15);
         }
         any = true;
     }

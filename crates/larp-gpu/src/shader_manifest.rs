@@ -10,6 +10,11 @@
 //! ```
 //!
 //! `LARP_CHECK_THREADS=<n>` translates on fewer threads than processors, where memory is short.
+//! A profile whose results in the tool's folder were made from these same sources, settings and
+//! programs is not translated again ([`made_before`]): a run cut short goes on where it was, a new
+//! profile costs its own time only, and profiles can be made one by one or side by side before
+//! ([`translation_profile`] with `LARP_CHECK_OUT=<folder>\<profile>.new`). `LARP_CHECK_AGAIN=1`
+//! translates all again.
 //!
 //! Each program is translated in every form a host of the profile asks for
 //! (`shader_cache::Form::asked`: a pixel program's quad mask variant, a mesh
@@ -67,7 +72,12 @@ struct Host {
 /// with the release's defaults and with the switches our bench launchers
 /// set (no ray queries, heap indices read as one value), and an RX 5000 card
 /// (RDNA 1: no mesh shaders, barycentrics or ray queries; the RX 6000
-/// workarounds by its driver), the no-mesh-shader host.
+/// workarounds by its driver), the no-mesh-shader host. Then the hosts
+/// players' logs show beside those: RX 6000 cards (RDNA 2) with ray queries
+/// and without, GTX 10 cards (no mesh shaders, barycentrics or ray queries),
+/// and RTX cards. NVIDIA's half math is not the console's (`half_check`), so
+/// none of it is used there. A log with `max_wave=0` is no card: no D3D12
+/// device could be made (`host::host`), and nothing told the translator.
 const HOSTS: &[Host] = &[
     Host {
         name: "rdna4",
@@ -106,6 +116,58 @@ const HOSTS: &[Host] = &[
         barycentrics: false,
         ray_queries: false,
         records: true,
+        env: &[],
+    },
+    Host {
+        name: "rdna2",
+        amd: true,
+        rdna2: true,
+        rdna1: false,
+        max_wave: 64,
+        native_half: true,
+        half: [CardHalf::Remainder, CardHalf::All],
+        barycentrics: true,
+        ray_queries: true,
+        records: false,
+        env: &[],
+    },
+    Host {
+        name: "rdna2-norays",
+        amd: true,
+        rdna2: true,
+        rdna1: false,
+        max_wave: 64,
+        native_half: true,
+        half: [CardHalf::Remainder, CardHalf::All],
+        barycentrics: true,
+        ray_queries: false,
+        records: false,
+        env: &[],
+    },
+    Host {
+        name: "gtx10-records",
+        amd: false,
+        rdna2: false,
+        rdna1: false,
+        max_wave: 32,
+        native_half: false,
+        half: [CardHalf::Off, CardHalf::Off],
+        barycentrics: false,
+        ray_queries: false,
+        records: true,
+        env: &[],
+    },
+    Host {
+        name: "rtx",
+        amd: false,
+        rdna2: false,
+        rdna1: false,
+        max_wave: 32,
+        native_half: false,
+        half: [CardHalf::Off, CardHalf::Off],
+        barycentrics: true,
+        ray_queries: true,
+        records: false,
         env: &[],
     },
 ];
@@ -344,6 +406,19 @@ fn verdict(entry: Option<&Profile>, last: Option<&Results>, last_stamp: &str, co
     ))
 }
 
+/// The results at `path`, if a run now would only make them again: from the sources, settings and
+/// programs of `now` (which has no results yet), and whole.
+fn made_before(path: &Path, now: &Results) -> Option<Results> {
+    let r = read_results(path)?;
+    let same = r.stamp == now.stamp
+        && r.corpus == now.corpus
+        && r.signature == now.signature
+        && r.revisions == now.revisions
+        && !r.programs.is_empty()
+        && r.outputs == outputs_of(&r.programs);
+    same.then_some(r)
+}
+
 /// One profile's run, in a process of its own (started by
 /// [`translation_manifest`] with `LARP_CHECK_PROFILE`, `LARP_CHECK_CORPUS_FILE`
 /// and `LARP_CHECK_OUT`); without them it does nothing.
@@ -383,17 +458,25 @@ fn translation_profile() {
     crate::pipeline::set_mesh_records_on(host.records);
     let corpus = corpus(&corpus_file);
     assert_settings(host);
-    let began = std::time::Instant::now();
-    let programs = translate_all(&corpus, crate::pipeline::mesh_records_on());
-    assert_settings(host);
-    let results = Results {
+    let mut results = Results {
         signature: super::shader_cache::host_signature(),
         revisions: larp_shader::emit::key::revisions_digest(),
-        outputs: outputs_of(&programs),
         stamp: stamp(),
         corpus: corpus_id(&corpus),
-        programs,
+        ..Results::default()
     };
+    if std::env::var("LARP_CHECK_AGAIN").map_or(true, |v| v.trim() != "1") {
+        let kept = check_dir().join(format!("{name}.detail"));
+        if let Some(before) = [&out, &kept].into_iter().find_map(|p| made_before(p, &results)) {
+            write_results(&out, &before);
+            eprintln!("{name}: {} programs, made before from these same sources", before.programs.len());
+            return;
+        }
+    }
+    let began = std::time::Instant::now();
+    results.programs = translate_all(&corpus, crate::pipeline::mesh_records_on());
+    assert_settings(host);
+    results.outputs = outputs_of(&results.programs);
     write_results(&out, &results);
     eprintln!("{name}: {} programs in {:.0} s", corpus.len(), began.elapsed().as_secs_f64());
 }
@@ -403,6 +486,12 @@ fn translation_profile() {
 fn assert_settings(host: &Host) {
     use larp_shader::emit as e;
     let first_lane = host.env.iter().find(|(k, _)| *k == "LARP_PS_NONUNIFORM_FIRST_LANE").map_or(host.rdna1, |(_, v)| *v == "1");
+    // (every AMD card but RDNA 1, and that one too where its driver asks for the RX 6000 workarounds)
+    let heap_first_lane = host
+        .env
+        .iter()
+        .find(|(k, _)| *k == "LARP_HEAP_FIRST_LANE")
+        .map_or(host.amd && (host.rdna2 || !host.rdna1), |(_, v)| *v == "1");
     let got = (
         e::host_is_amd_now(),
         e::host_max_wave(),
@@ -411,6 +500,7 @@ fn assert_settings(host: &Host) {
         e::host_ray_queries(),
         e::amd_split_joins(),
         e::ps_nonuniform_first_lane(),
+        e::heap_first_lane(),
         crate::pipeline::mesh_records_on(),
     );
     let want = (
@@ -421,6 +511,7 @@ fn assert_settings(host: &Host) {
         host.ray_queries,
         host.amd && !host.rdna1,
         first_lane,
+        heap_first_lane,
         host.records,
     );
     assert_eq!(got, want, "{}: the translator's settings are not the profile's", host.name);
@@ -452,7 +543,6 @@ fn translation_manifest() {
     let mut failed = Vec::new();
     for host in HOSTS {
         let out = dir.join(format!("{}.new", host.name));
-        let _ = std::fs::remove_file(&out);
         let status = std::process::Command::new(&exe)
             .args(["shader_manifest::translation_profile", "--exact", "--ignored", "--nocapture", "--test-threads=1"])
             .env("LARP_CHECK_PROFILE", host.name)
@@ -570,6 +660,35 @@ fn results_read_back_with_their_forms() {
     let back = read_results(&path).unwrap();
     assert_eq!(back.programs, r.programs);
     assert_eq!((back.outputs, back.stamp, back.corpus), (r.outputs, r.stamp, r.corpus));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn results_are_taken_over_only_from_the_same_sources_settings_and_programs() {
+    let dir = std::env::temp_dir().join(format!("larp-check-before-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("one.detail");
+    let mut kept = results("", &[("a", "r1", "o1", &[]), ("b", "r2", "o2", &[])]);
+    kept.outputs = outputs_of(&kept.programs);
+    let now = || results("", &[]);
+    assert!(made_before(&path, &now()).is_none(), "no file");
+    write_results(&path, &kept);
+    assert_eq!(made_before(&path, &now()).unwrap().programs, kept.programs);
+    let others: [fn(&mut Results); 4] = [
+        |r| r.stamp = "other".into(),
+        |r| r.signature = "other".into(),
+        |r| r.revisions = "other".into(),
+        |r| r.corpus = "other".into(),
+    ];
+    for other in others {
+        let mut now = now();
+        other(&mut now);
+        assert!(made_before(&path, &now).is_none());
+    }
+    // A file cut short: the digest of what it makes is not its own.
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, &text[..text.find("p b").unwrap()]).unwrap();
+    assert!(made_before(&path, &now()).is_none());
     let _ = std::fs::remove_dir_all(&dir);
 }
 

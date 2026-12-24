@@ -382,10 +382,15 @@ pub(crate) struct Shader {
     pub flags: u64,
     /// Every UAV heap handle is rasterizer ordered (`by_hash::ORDERED_VIEWS`).
     pub ordered_views: bool,
+    /// Every UAV is globally coherent ([`super::coherent_swaps`]).
+    pub coherent_views: bool,
     /// A compute shader with this thread-group size.
     pub threads: Option<[u32; 3]>,
     /// The wave size a compute shader requires (`WaveSize`).
     pub wave_size: Option<u32>,
+    /// The wave size a compute shader asks for though nothing in it needs one (with
+    /// `wave_size` unset): the code is the same with and without, so only the speed differs.
+    pub stated_wave: Option<u32>,
     /// Thread-group shared memory, in dwords.
     pub lds_dwords: u32,
     lds: Option<V>,
@@ -471,8 +476,10 @@ impl Shader {
             root_uavs: Vec::new(),
             flags: 0,
             ordered_views: false,
+            coherent_views: false,
             threads: None,
             wave_size: None,
+            stated_wave: None,
             lds_dwords: 0,
             lds: None,
             main,
@@ -750,7 +757,9 @@ impl Shader {
     pub fn annotate(&mut self, block: usize, h: V, props0: u32, props1: u32) -> V {
         #[cfg(test)]
         record(|| format!("handle {props0:#x} {props1:#x}"));
-        let p = [self.m.i32(props0), self.m.i32(props1)];
+        // (bit 12: a UAV; bit 14: globally coherent)
+        let coherent = if self.coherent_views && props0 & 0x1000 != 0 { 0x4000 } else { 0 };
+        let p = [self.m.i32(props0 | coherent), self.m.i32(props1)];
         let p = self.m.aggregate(self.t.props, &p);
         self.op(
             block,
@@ -941,6 +950,8 @@ impl Shader {
         }
         #[cfg(test)]
         LISTING.with(|l| l.replace(self.m.listing()));
+        #[cfg(test)]
+        super::path_tests::made(&self.m);
         let mut resources = None;
         let mut bindings = Vec::new();
         let i32c = |s: &mut Self, v: u32| {
@@ -1055,6 +1066,13 @@ impl Shader {
                 let u = self.m.undef(p);
                 let no = self.m.bool(false);
                 let no = self.m.md_value(no);
+                // (a second value only where it is another: the others' output stays as it was)
+                let coherent = if self.coherent_views {
+                    let yes = self.m.bool(true);
+                    self.m.md_value(yes)
+                } else {
+                    no
+                };
                 let mut list = Vec::new();
                 for (n, (slot, _)) in self.root_uavs.clone().into_iter().enumerate() {
                     // Id, variable, name, space, lower bound, range size,
@@ -1068,7 +1086,7 @@ impl Shader {
                         Some(i32c(&mut self, u32::from(slot))),
                         Some(i32c(&mut self, 1)),
                         Some(i32c(&mut self, 11)),
-                        Some(no),
+                        Some(coherent),
                         Some(no),
                         Some(no),
                         None,
@@ -1217,7 +1235,7 @@ impl Shader {
                 }
             }
         }
-        if let Some(n) = self.wave_size {
+        if let Some(n) = self.wave_size.or(self.stated_wave) {
             props.push(i32c(&mut self, 11));
             let n = Some(i32c(&mut self, n));
             props.push(self.m.md_node(vec![n]));
@@ -1334,7 +1352,7 @@ impl Shader {
             geometry: self.geometry.map(|g| g.max_vertices),
             bindings: &bindings,
             threads: self.host_threads().unwrap_or_default(),
-            wave_size: self.wave_size,
+            wave_size: self.wave_size.or(self.stated_wave),
         });
         let hash = [0u8; 20];
         let psg1 = container::signature(&self.prims, false);

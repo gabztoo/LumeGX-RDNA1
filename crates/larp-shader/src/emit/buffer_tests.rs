@@ -500,6 +500,108 @@ mod gpu {
         read: Option<[u32; 2]>,
     }
 
+    thread_local! {
+        /// Whether [`run`] puts a view of [`pyramid`] in the view heap, at slot 2.
+        static PYRAMID: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// The value of a texel of [`pyramid`]: none is 0.
+    fn pyramid_texel(level: u32, x: u32, y: u32) -> f32 {
+        (1 + x + 8 * y + 100 * level) as f32
+    }
+
+    /// A texture of 8 x 8 texels and all its levels, in memory the processor writes.
+    fn pyramid(device: &ID3D12Device) -> ID3D12Resource {
+        let props = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_CUSTOM,
+            CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+            MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+            ..Default::default()
+        };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 8,
+            Height: 8,
+            DepthOrArraySize: 1,
+            MipLevels: 4,
+            Format: DXGI_FORMAT_R32_FLOAT,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        let mut r: Option<ID3D12Resource> = None;
+        // SAFETY: valid descriptions and out pointer; each level is written from as many texels as it has.
+        unsafe {
+            device
+                .CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut r)
+                .expect("the pyramid");
+            let r = r.expect("a texture");
+            for level in 0..4u32 {
+                let n = 8 >> level;
+                let texels: Vec<f32> = (0..n * n).map(|k| pyramid_texel(level, k % n, k / n)).collect();
+                r.Map(level, None, None).expect("Map");
+                r.WriteToSubresource(level, None, texels.as_ptr().cast(), 4 * n, 4 * n * n).expect("WriteToSubresource");
+                r.Unmap(level, None);
+            }
+            r
+        }
+    }
+
+    /// A gather at a named level reads its sampler's border past the level's edges, as the title's
+    /// meshlet culling needs of its depth pyramid; with a sampler that clamps, the edge's texels.
+    #[test]
+    fn a_gather_at_a_level_reads_the_border_past_the_edge() {
+        let warp = match device(true) {
+            Ok(host) => host,
+            Err(why) => return eprintln!("skipped: {why}"),
+        };
+        // The meshlet culling's sampler (the border on every axis, transparent black); the same
+        // with opaque white; clamped to the edge; the border on y alone.
+        let samplers = [(0x1B6u32, 0u32), (0x1B6, 2), (0x92, 0), (0x1B2, 0)];
+        for (word0, colour) in samplers {
+            let axes = [word0 & 7 == 6, word0 >> 3 & 7 == 6];
+            // Without an offset, and moved by (2, 0) and (0, -3).
+            for offset in [None, Some((2i32, 0i32)), Some((0, -3))] {
+                for k in 0..4u8 {
+                    // s7 = 0, the heap address's high half; s[16:23] the view at byte s3 of the
+                    // heap, s[12:15] the sampler; the addresses in v[0:3], the texels to v[4:7].
+                    let literal = |s: u8, x: u32| [s_mov_b32(s, 0xFF), x];
+                    let mut body = vec![s_mov_b32(7, 0x80)];
+                    body.extend([0x3D << 26 | 0x03 << 18 | 16 << 6 | 6 >> 1, 3 << 25]);
+                    body.extend(literal(12, word0));
+                    body.extend(literal(13, 0x00C0_0000));
+                    body.extend(literal(14, 0x1850_0000));
+                    body.extend(literal(15, colour << 30));
+                    let (op, from) = match offset {
+                        None => (0xF110_0108, 1),
+                        Some((x, y)) => {
+                            body.extend([vop1(0x001, 0, 0xFF), (x & 0x3F) as u32 | ((y & 0x3F) as u32) << 8]);
+                            (0xF150_0108, 0)
+                        }
+                    };
+                    body.extend([op, 3 << 21 | 4 << 16 | 4 << 8 | from]);
+                    body.push(vop1(0x001, 0, vgpr(4 + k)));
+                    let shader = build_cs_with(&body, true, [1, 1, 1], false, true);
+                    let places = [(0.5f32, 0.5f32), (0.0, 0.5), (1.0, 0.5), (0.5, 0.0), (0.5, 1.0), (1.0, 1.0), (1.4, 0.25)];
+                    let cases: Vec<[u32; 4]> =
+                        places.iter().map(|&(u, v)| [u.to_bits(), v.to_bits(), 1f32.to_bits(), 64]).collect();
+                    PYRAMID.set(true);
+                    let got = run(&warp, &shader, &cases, None);
+                    PYRAMID.set(false);
+                    for (&(u, v), got) in places.iter().zip(got.expect("run")) {
+                        // Level 1 is 4 x 4; the texels in the order (0,1) (1,1) (1,0) (0,0).
+                        let (i, j) = [(0, 1), (1, 1), (1, 0), (0, 0)][k as usize];
+                        let (dx, dy) = offset.unwrap_or((0, 0));
+                        let at = [(u * 4.0 - 0.5).floor() as i32 + dx + i, (v * 4.0 - 0.5).floor() as i32 + dy + j];
+                        let past = (0..2).any(|a| axes[a] && !(0..4).contains(&at[a]));
+                        let [x, y] = at.map(|a| a.clamp(0, 3) as u32);
+                        let want = if past { if colour == 2 { 1.0 } else { 0.0 } } else { pyramid_texel(1, x, y) };
+                        assert_eq!(f32::from_bits(got), want, "sampler {word0:#x}, border {colour}, offset {offset:?}, ({u}, {v}), texel {k}");
+                    }
+                }
+            }
+        }
+    }
+
     /// The lanes a wave of the device may have, least to most.
     fn waves(host: &Host) -> std::ops::RangeInclusive<u32> {
         let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
@@ -614,6 +716,12 @@ mod gpu {
                 }
             }
             strides.Unmap(0, None);
+            let _pyramid = PYRAMID.get().then(|| {
+                let texture = pyramid(device);
+                let at = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu.ptr + 2 * step };
+                device.CreateShaderResourceView(&texture, None, at);
+                texture
+            });
             list.SetDescriptorHeaps(&[Some(heap.clone())]);
             list.SetComputeRootSignature(&root);
             list.SetPipelineState(&pso);

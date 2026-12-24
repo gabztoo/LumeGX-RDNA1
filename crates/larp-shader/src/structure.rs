@@ -490,6 +490,83 @@ impl Bools {
         go(self, b, gone, &mut Map::default())
     }
 
+    /// [`Self::import`] that gives up (`None`) once this table has `limit` nodes.
+    fn import_within(
+        &mut self,
+        other: &Bools,
+        x: Bool,
+        memo: &mut Map<Bool, Bool>,
+        limit: usize,
+    ) -> Option<Bool> {
+        if x == Bool::TRUE || x == Bool::FALSE {
+            return Some(x);
+        }
+        if let Some(&r) = memo.get(&x) {
+            return Some(r);
+        }
+        let (v, lo, hi) = other.nodes[x.0 as usize];
+        let lo = self.import_within(other, lo, memo, limit)?;
+        let hi = self.import_within(other, hi, memo, limit)?;
+        if self.nodes.len() >= limit {
+            return None;
+        }
+        let var = self.ids[&other.atoms[v as usize]];
+        let var = self.mk(var, Bool::FALSE, Bool::TRUE);
+        let r = self.ite(var, hi, lo);
+        memo.insert(x, r);
+        Some(r)
+    }
+
+    /// The nodes of `b` that are not constants; `most` where there are as many or more.
+    fn size(&self, b: Bool, most: usize) -> usize {
+        let (mut seen, mut stack) = (Set::default(), vec![b]);
+        while let Some(b) = stack.pop() {
+            let (v, lo, hi) = self.nodes[b.0 as usize];
+            if v != TERMINAL && seen.len() < most && seen.insert(b) {
+                stack.extend([lo, hi]);
+            }
+        }
+        seen.len()
+    }
+
+    /// A function that equals `f` wherever `care` holds, and is free elsewhere: what a
+    /// lane known to be in `care` has to test for `f`.
+    ///
+    /// The rule, from the root down: where `care` fails on one side of the atom `f` tests,
+    /// no lane goes there and `f` is its other side. Where `care` tests an atom above
+    /// `f`'s, a lane may be on either side of it, so `f` must be right on both: `care`
+    /// becomes the two sides joined, which holds wherever either did. Each step keeps
+    /// "equal to `f` wherever `care` holds" for the whole, given it for the parts. No atom
+    /// is tested that `f` does not test: one that only `care` has may have no value here.
+    fn reduce(&mut self, f: Bool, care: Bool, memo: &mut Map<(Bool, Bool), Bool>) -> Bool {
+        let v = self.nodes[f.0 as usize].0;
+        if v == TERMINAL || care == Bool::TRUE || care == Bool::FALSE {
+            return f;
+        }
+        if let Some(&r) = memo.get(&(f, care)) {
+            return r;
+        }
+        let (above, c0, c1) = self.nodes[care.0 as usize];
+        let r = if above < v {
+            let either = self.or(c0, c1);
+            self.reduce(f, either, memo)
+        } else {
+            let (_, f0, f1) = self.nodes[f.0 as usize];
+            let (c0, c1) = self.split(care, v);
+            if c0 == Bool::FALSE {
+                self.reduce(f1, c1, memo)
+            } else if c1 == Bool::FALSE {
+                self.reduce(f0, c0, memo)
+            } else {
+                let lo = self.reduce(f0, c0, memo);
+                let hi = self.reduce(f1, c1, memo);
+                self.mk(v, lo, hi)
+            }
+        };
+        memo.insert((f, care), r);
+        r
+    }
+
     /// `b` with each atom that `known` decides replaced by its value.
     fn given(&mut self, mut b: Bool, known: Bool) -> Bool {
         for v in self.vars(b) {
@@ -525,7 +602,33 @@ pub(crate) struct Reordered {
     /// Diagnostics builds: a table with the structurisation's nodes, and the nodes of
     /// this one imported back into it.
     back: Option<(Bools, Map<Bool, Bool>)>,
+    /// Path conditions asked for so far ([`Self::care`]), by the structurisation's nodes.
+    cares: Map<(Bool, Option<(Bool, bool)>), Option<Bool>>,
 }
+
+/// Tests [`Reordered::on_path`] has to save to change a condition. Fewer are not worth it: the
+/// card's compiler does as well without most of them, and each program whose code changes is
+/// compiled again on every player's PC.
+const MIN_SAVED: usize = 16;
+#[cfg(test)]
+thread_local! {
+    /// Tests: [`MIN_SAVED`] on this thread, for programs too small to save that much.
+    pub(crate) static TEST_MIN_SAVED: std::cell::Cell<usize> = const { std::cell::Cell::new(MIN_SAVED) };
+}
+
+fn min_saved() -> usize {
+    #[cfg(test)]
+    return TEST_MIN_SAVED.get();
+    #[cfg(not(test))]
+    MIN_SAVED
+}
+
+/// Functions [`Reordered::on_path`] looks at have fewer nodes than this.
+const MAX_REDUCED: usize = 1 << 10;
+/// And the path conditions it looks at fewer than this.
+const MAX_CARE: usize = 1 << 12;
+/// Nodes one path condition may add to the table while it is built.
+const MAX_CARE_NODES: usize = 1 << 15;
 
 impl Reordered {
     /// An empty table over the atoms of `of`.
@@ -534,6 +637,7 @@ impl Reordered {
             b: of.reversed(),
             from: Map::default(),
             back: None,
+            cares: Map::default(),
         }
     }
 
@@ -554,6 +658,37 @@ impl Reordered {
             );
         }
         Some(r)
+    }
+
+    /// `f`, a node of this table, as a lane tests it that is known to be in `reach` and,
+    /// with `way`, to have found the condition `way.0` to be `way.1` (both nodes of `of`):
+    /// [`Bools::reduce`], or `f` itself where that saves too little ([`MIN_SAVED`]) or the conditions are too
+    /// large to look at.
+    pub(crate) fn on_path(&mut self, of: &Bools, f: Bool, reach: Bool, way: Option<(Bool, bool)>) -> Bool {
+        let own = self.b.size(f, MAX_REDUCED);
+        if own <= min_saved() || own == MAX_REDUCED {
+            return f;
+        }
+        let Some(care) = self.care(of, reach, way) else { return f };
+        let r = self.b.reduce(f, care, &mut Map::default());
+        if self.b.overflowed() || self.b.size(r, own) + min_saved() > own { f } else { r }
+    }
+
+    /// `reach` and, with `way`, its condition as `way.1` says, as one node here; `None`
+    /// where it is too large, or the table is filling up.
+    fn care(&mut self, of: &Bools, reach: Bool, way: Option<(Bool, bool)>) -> Option<Bool> {
+        if let Some(&c) = self.cares.get(&(reach, way)) {
+            return c;
+        }
+        let limit = (self.b.nodes.len() + MAX_CARE_NODES).min(MAX_NODES / 2);
+        let c = self.b.import_within(of, reach, &mut self.from, limit).and_then(|c| {
+            let Some((when, holds)) = way else { return Some(c) };
+            let w = self.b.import_within(of, when, &mut self.from, limit)?;
+            Some(if holds { self.b.and(c, w) } else { self.b.ite(w, Bool::FALSE, c) })
+        });
+        let c = c.filter(|&c| self.b.size(c, MAX_CARE) < MAX_CARE);
+        self.cares.insert((reach, way), c);
+        c
     }
 
     /// [`Bools::node`] of a node of this table.
@@ -1761,5 +1896,102 @@ fn check_reducible(p: &Program, order: &[usize], index: &[usize]) -> Result<(), 
             what: "irreducible control flow",
         }),
         None => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A table of `n` atoms and functions of them made at random.
+    fn functions(n: u64, count: usize, seed: &mut u64) -> (Bools, Vec<Bool>) {
+        let mut b = Bools::new();
+        let mut all: Vec<Bool> = (0..n).map(|k| b.atom(Atom::Constant(k), 0)).collect();
+        let mut next = |m: usize| {
+            *seed = seed.wrapping_mul(0x5851_F42D_4C95_7F2D).wrapping_add(0x1405_7B7E_F767_814F);
+            (*seed >> 33) as usize % m
+        };
+        for _ in 0..count {
+            let (x, y, z) = (all[next(all.len())], all[next(all.len())], all[next(all.len())]);
+            let nz = b.not(z);
+            let r = match next(4) {
+                0 => b.and(x, nz),
+                1 => b.or(x, z),
+                2 => b.xor(x, y),
+                _ => b.ite(x, y, nz),
+            };
+            all.push(r);
+        }
+        (b, all)
+    }
+
+    #[test]
+    fn a_reduced_condition_is_the_same_wherever_the_care_holds_and_asks_no_new_atom() {
+        let mut seed = 7;
+        let mut smaller = 0;
+        for round in 0..60 {
+            let (mut b, all) = functions(3 + round % 6, 40, &mut seed);
+            for (i, &f) in all.iter().enumerate() {
+                let care = all[(i * 7 + 3) % all.len()];
+                let r = b.reduce(f, care, &mut Map::default());
+                assert_eq!(b.and(r, care), b.and(f, care));
+                let had = b.support(f);
+                assert!(b.support(r).iter().all(|a| had.contains(a)));
+                smaller += usize::from(b.size(r, 999) < b.size(f, 999));
+            }
+        }
+        assert!(smaller > 100, "only {smaller} got smaller");
+    }
+
+    #[test]
+    fn on_a_path_a_condition_is_the_same_for_the_lanes_on_it() {
+        let mut seed = 11;
+        // (functions this small never save what a changed program is worth)
+        TEST_MIN_SAVED.set(1);
+        let mut changed = 0;
+        for round in 0..60 {
+            let (of, all) = functions(3 + round % 6, 40, &mut seed);
+            let mut re = Reordered::new(&of);
+            for (i, &f) in all.iter().enumerate() {
+                let (reach, when) = (all[(i * 5 + 1) % all.len()], all[(i * 11 + 2) % all.len()]);
+                let own = re.import(&of, f).unwrap();
+                for way in [None, Some((when, true)), Some((when, false))] {
+                    let r = re.on_path(&of, own, reach, way);
+                    changed += usize::from(r != own);
+                    assert!(re.b.size(r, 999) <= re.b.size(own, 999));
+                    // (back in the first table, to compare by node)
+                    let mut back = of.same_nodes();
+                    let r = back.import(&re.b, r, &mut Map::default());
+                    let mut care = reach;
+                    if let Some((w, holds)) = way {
+                        let w = if holds { w } else { back.not(w) };
+                        care = back.and(care, w);
+                    }
+                    assert_eq!(back.and(r, care), back.and(f, care));
+                }
+            }
+        }
+        assert!(changed > 100, "{changed}");
+    }
+
+    /// Past its limits a condition is left as it is, and the table stays usable.
+    #[test]
+    fn a_condition_too_large_to_look_at_is_left_alone() {
+        TEST_MIN_SAVED.set(0);
+        // x0 = y0, x1 = y1, ...: small with each pair side by side, exponential otherwise
+        let mut b = Bools::new();
+        let n = 18;
+        let xs: Vec<Bool> = (0..n).map(|k| b.atom(Atom::Constant(k), 0)).collect();
+        let ys: Vec<Bool> = (0..n).map(|k| b.atom(Atom::Constant(100 + k), 0)).collect();
+        let mut care = Bool::TRUE;
+        for k in 0..n as usize {
+            let e = b.xor(xs[k], ys[k]);
+            care = b.and(care, e);
+        }
+        let f = b.and(xs[0], ys[1]);
+        let mut re = Reordered::new(&b);
+        let own = re.import(&b, f).unwrap();
+        assert_eq!(re.on_path(&b, own, care, None), own);
+        assert!(!re.b.overflowed());
     }
 }

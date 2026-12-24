@@ -600,6 +600,8 @@ struct Lower<'a> {
     /// With `split_lds`: the meetings left out where no LDS write can lie since the halves last
     /// met ([`lds_left_out`]).
     lds_left: LdsLeft,
+    /// The group memory reads a fence goes before ([`lds_fences`]).
+    lds_fences: HashSet<Site>,
     /// With `split_lds`: the LDS meetings made and those left out, for the log.
     lds_counts: [u32; 2],
     /// A console wave64 program run as two host waves of 32 that exchange through LDS: the first
@@ -2015,6 +2017,71 @@ pub(super) fn wave_local(p: &Program, st: &Structured) -> Result<(), (usize, &'s
 /// a wait for the group with a shared-memory fence.
 const MEETING_MODE: u32 = 1 | 8;
 
+/// The mode of the fence of [`lds_fences`]: shared memory, with no wait for the group.
+const FENCE_MODE: u32 = 8;
+
+/// The group memory reads that can follow a write with no barrier of the program's between.
+///
+/// The console runs a wave's lanes in step, so its compiler leaves the barrier out where one
+/// wave is the whole group: a lane then reads what another wrote an instruction before. A host
+/// compiler sees one lane's accesses, at places that differ, and may put the read first.
+fn lds_fences(p: &crate::ir::Program) -> HashSet<Site> {
+    let access = |i: &crate::ir::Inst| {
+        let name = i.name();
+        (matches!(i.fields, Fields::Ds { gds: false, .. }) && !name.starts_with("ds_swizzle") && !name.contains("permute"))
+            .then(|| name.starts_with("ds_read"))
+    };
+    let mut fences = HashSet::new();
+    let n = p.blocks.len();
+    let (mut start, mut exit) = (vec![false; n], vec![false; n]);
+    let mut again = true;
+    while again {
+        again = false;
+        for (b, block) in p.blocks.iter().enumerate() {
+            start[b] = block.preds.iter().any(|&q| exit[q]);
+            let mut written = start[b];
+            for (i, inst) in block.insts.iter().enumerate() {
+                match access(inst) {
+                    Some(true) if written => {
+                        fences.insert((b, i));
+                        written = false;
+                    }
+                    Some(false) => written = true,
+                    None if inst.name() == "s_barrier" => written = false,
+                    _ => {}
+                }
+            }
+            again |= written != exit[b];
+            exit[b] = written;
+        }
+    }
+    fences
+}
+
+/// Whether a loop of `p` reads a word through a view and swaps it if it is still the same: with
+/// the read answered by the compute unit's own cache, the swap can fail each time.
+fn swaps_until_unchanged(p: &crate::ir::Program) -> bool {
+    let has = |b: usize, f: fn(&str) -> bool| p.blocks[b].insts.iter().any(|i| f(i.name()));
+    let swap = |n: &str| n.contains("_atomic_cmpswap") && !n.starts_with("ds_");
+    let load = |n: &str| ["buffer_load", "tbuffer_load", "image_load", "global_load"].iter().any(|l| n.starts_with(l));
+    // Blocks on a way from a swap back to it: with a load among them, a loop holds both.
+    (0..p.blocks.len()).filter(|&b| has(b, swap)).any(|b| {
+        let reach = |from: usize, next: &dyn Fn(usize) -> Vec<usize>| {
+            let mut seen = vec![false; p.blocks.len()];
+            let mut work = next(from);
+            while let Some(x) = work.pop() {
+                if !std::mem::replace(&mut seen[x], true) {
+                    work.extend(next(x));
+                }
+            }
+            seen
+        };
+        let before = reach(b, &|x| p.blocks[x].preds.clone());
+        let after = reach(b, &|x| (0..p.blocks.len()).filter(|&y| p.blocks[y].preds.contains(&x)).collect());
+        (0..p.blocks.len()).any(|x| before[x] && after[x] && has(x, load))
+    })
+}
+
 /// LDS accesses of a console wave run as two host waves, where some sit in blocks that only
 /// some lanes run (`all` is [`all_lane_blocks`]): per IR block, whether the host waves meet (a
 /// group barrier) at its start and before its exit. `None` if barriers cannot keep the
@@ -2442,6 +2509,30 @@ pub(super) fn host_rdna1() -> bool {
     HOST_RDNA1.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// The wave size a console compute program of 64-lane waves asks for where its translation runs in
+/// waves of any size: nothing in it depends on the size, so its code and results are the same with
+/// and without. None by default, the driver chooses, but for the programs of
+/// `by_hash::STATED_WAVE64` on AMD RDNA 1. `LARP_HOST_WAVE`: `any` leaves all of them to the driver,
+/// `32` or `64` asks for that in all of them, on every host that runs waves of 64.
+fn stated_wave() -> Option<u32> {
+    let listed = super::by_hash::current_lowering().stated_wave64;
+    stated_wave_for(host_runs_wave64(), listed, std::env::var("LARP_HOST_WAVE").ok().as_deref())
+}
+
+/// [`stated_wave`] on a host that runs waves of 64 or not, for a program listed for it or not,
+/// with `LARP_HOST_WAVE` set to `asked`.
+fn stated_wave_for(wave64: bool, listed: bool, asked: Option<&str>) -> Option<u32> {
+    if !wave64 {
+        return None;
+    }
+    match asked.map(str::trim) {
+        Some("any" | "0") => None,
+        Some("32") => Some(32),
+        Some("64") => Some(64),
+        _ => listed.then_some(64),
+    }
+}
+
 static HOST_RAY_QUERIES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 /// Tells the translator whether the host GPU runs inline ray queries
@@ -2503,6 +2594,25 @@ pub fn host_barycentrics() -> bool {
 /// (`by_hash::CUBE_ARRAYS`).
 fn array_kind(offset: usize) -> u8 {
     if super::by_hash::current_lowering().cube_array == Some(offset) { 9 } else { 7 }
+}
+
+/// Whether a gather at a named level reads its sampler's border past the level's edges
+/// ([`gather_border`]). On unless `LARP_GATHER_BORDER=0` (clamped to the edge).
+fn gather_border_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("LARP_GATHER_BORDER").is_ok_and(|v| v.trim() == "0"))
+}
+
+/// The axes (u, v) on which the immediate sampler `sampler` reads its border colour past the edge,
+/// and that colour (`StaticSampler::border`); none for a sampler with no border there, and for one
+/// that is not in the code.
+fn gather_border(sampler: &Source) -> Option<([bool; 2], u32)> {
+    let Source::Constant(words) = sampler else { return None };
+    let words: [u32; 4] = words.get(..4)?.try_into().ok()?;
+    let s = super::sampler::StaticSampler::from_words(words);
+    // D3D12_TEXTURE_ADDRESS_MODE_BORDER
+    let axes = [s.address[0] == 4, s.address[1] == 4];
+    (axes != [false; 2] && gather_border_on()).then_some((axes, s.border))
 }
 
 /// Whether a heap index that is not marked non-uniform is read as one value for the wave
@@ -3156,6 +3266,8 @@ impl<'a> Lower<'a> {
             s.flags |= flags::EARLY_DEPTH;
         }
         s.ordered_views = super::by_hash::current_lowering().ordered_views;
+        s.coherent_views = super::coherent_swaps()
+            && (swaps_until_unchanged(p) || super::COHERENT_PROGRAMS.contains(&super::by_hash::current_hash()));
         let insts = || p.blocks.iter().flat_map(|b| &b.insts);
         let writes_uavs = insts().any(|i| {
             matches!(i.fields, Fields::Image { .. } | Fields::Buffer { .. })
@@ -3358,6 +3470,8 @@ impl<'a> Lower<'a> {
             }
             if console_lanes || one_wave && s.lds_dwords > 0 {
                 s.wave_size = Some(wave);
+            } else if wave == 64 && !LANE_PAIRS.get() {
+                s.stated_wave = stated_wave();
             }
         }
         let mut no_barrier = HashSet::new();
@@ -3473,6 +3587,12 @@ impl<'a> Lower<'a> {
             Some((_, false, all)) if !LOCAL_WAVES.get() && MADE.get() => super::made::find(p, x.st, all),
             _ => Default::default(),
         };
+        // (host waves that meet before each access have their fence)
+        let lds_fences = if super::group_fences() && !split_lds && s.threads.is_some_and(|t| t.iter().product::<u32>() > 1) {
+            lds_fences(p)
+        } else {
+            HashSet::new()
+        };
         Lower {
             s,
             x,
@@ -3540,6 +3660,7 @@ impl<'a> Lower<'a> {
             lds_turns,
             lds_meet,
             lds_left,
+            lds_fences,
             lds_counts: [0; 2],
             local: exchange.is_some() && LOCAL_WAVES.get(),
             local_ok: false,
@@ -6110,6 +6231,36 @@ impl<'a> Lower<'a> {
         }
     }
 
+    /// [`Self::boolean`] for a lane that is in IR block `from` and, with `to`, leaves it for
+    /// that block: what the way there settled is not tested again ([`Reordered::on_path`]).
+    ///
+    /// The value is only right in lanes that are there. Behind a branch a stripped form left
+    /// out a lane may have come by a way the path conditions do not describe
+    /// ([`Self::gone`]), so programs with one keep the whole condition.
+    fn boolean_there(&mut self, b: Bool, at: usize, from: usize, to: Option<usize>) -> Result<V, Why> {
+        let (b, reordered) = self.there(b, from, to);
+        self.lowered(b, reordered, at)
+    }
+
+    /// The node [`Self::boolean_there`] lowers, and which table it is of ([`Self::lowered`]).
+    fn there(&mut self, b: Bool, from: usize, to: Option<usize>) -> (Bool, bool) {
+        let st = self.x.st;
+        let Some(r) = self.reordered.import(&st.bools, b) else {
+            return (b, false);
+        };
+        if !self.left.is_empty() || !super::path_conditions(self.s.pixel) {
+            return (r, true);
+        }
+        let way = match (st.exits[from], to) {
+            // (a branch the whole wave takes together says nothing of the lane's own bit)
+            (LaneExit::Branch { when, taken, not_taken }, Some(to)) if taken != not_taken && !st.wide.contains(&from) => {
+                Some((when, to == taken))
+            }
+            _ => None,
+        };
+        (self.reordered.on_path(&st.bools, r, st.reach[from], way), true)
+    }
+
     /// The code of `b`, a node of [`Self::reordered`] (`reordered`) or of the
     /// structurisation's table, node by node: a node's code is made once per block.
     fn lowered(&mut self, b: Bool, reordered: bool, at: usize) -> Result<V, Why> {
@@ -6495,7 +6646,7 @@ impl<'a> Lower<'a> {
         }
         let g = match self.x.st.guards[b][i] {
             None => None,
-            Some(g) => Some(self.boolean(g, self.cur)?),
+            Some(g) => Some(self.boolean_there(g, self.cur, b, None)?),
         };
         // Behind a branch a stripped form left out, a lane that was not in EXEC there
         // writes and stores nothing, whatever the guard says: no instruction of the region
@@ -8531,8 +8682,14 @@ impl<'a> Lower<'a> {
             self.lds_counts[usize::from(left)] += 1;
             lds_barrier = !left;
         }
-        if live.is_none() || lds_barrier {
+        let lds_fence = self.lds_fences.contains(&(b, i));
+        if live.is_none() || lds_barrier || lds_fence {
             self.close_span();
+        }
+        if lds_fence {
+            let mode = self.s.m.i32(FENCE_MODE);
+            let void = self.s.t.void;
+            self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
         }
         if lds_barrier {
             // the two host waves of a console wave meet before each LDS access: what the other
@@ -11820,7 +11977,7 @@ impl<'a> Lower<'a> {
                     .read(Reg::S(crate::ir::VCC))
                     .and_then(|v| self.x.st.masks.get(&v).copied())
                     .ok_or("v_div_fmas_f32 without VCC")?;
-                let vcc = self.boolean(m, c)?;
+                let vcc = self.boolean_there(m, c, self.cur_ir, None)?;
                 let tmp = self.fmad(a, bb, cc);
                 let ci = self.as_int(cc);
                 let (k23, k255, k128) = (self.s.m.i32(23), self.s.m.i32(0xFF), self.s.m.i32(128));
@@ -12186,7 +12343,7 @@ impl<'a> Lower<'a> {
                 }
                 let cond = match mask.and_then(|m| self.x.st.masks.get(&m).copied()) {
                     _ if answer.is_some() => answer.expect("checked"),
-                    Some(m) => self.boolean(m, c)?,
+                    Some(m) => self.boolean_there(m, c, self.cur_ir, None)?,
                     // A mask the code holds as a number (a constant bit
                     // pattern: every other lane, every other pair...):
                     // this lane's bit of it. Exact where host lanes are
@@ -12236,7 +12393,7 @@ impl<'a> Lower<'a> {
                     let m = m
                         .and_then(|m| self.x.st.masks.get(&m).copied())
                         .ok_or("a carry-in from an untracked mask")?;
-                    Some(self.boolean(m, c)?)
+                    Some(self.boolean_there(m, c, self.cur_ir, None)?)
                 } else {
                     None
                 };
@@ -14522,17 +14679,12 @@ impl<'a> Lower<'a> {
             // (Kind 9: a cube array, `array_kind`.)
             let cube = kind == 5 || kind == 9;
             let grads = if cube { 2 } else { spatial };
-            let deriv_regs = if op == 63 {
-                if *a16 {
-                    grads.div_ceil(2)
-                } else {
-                    grads
-                }
-            } else {
-                0
-            };
+            // Whole floats, a register each, with a16 too (only the `_g16`
+            // forms, refused above, pack them; `gfx10::fields`
+            // `image_addr_dwords`).
+            let deriv_regs = if op == 63 { grads } else { 0 };
             let coord_base = first + 2 * deriv_regs;
-            // With a16, sampling coordinates, gradients, LOD and clamp are f16.
+            // With a16, sampling coordinates, LOD and clamp are f16.
             let to_float = |l: &mut Self, x: V| {
                 if *a16 {
                     let f = l.s.t.f32;
@@ -14765,8 +14917,8 @@ impl<'a> Lower<'a> {
                     for (axis, slot) in len.iter_mut().enumerate() {
                         let mut sum = self.s.m.f32(0);
                         for k in 0..2 {
-                            let x = addr_packed(self, first + axis * deriv_regs, k)?;
-                            let x = to_float(self, x);
+                            let x = addr_u32(self, first + axis * deriv_regs + k)?;
+                            let x = self.as_float(x);
                             let sq = self.s.m.bin(c, Bin::Mul, x, x);
                             sum = self.s.m.bin(c, Bin::Add, sum, sq);
                         }
@@ -14801,10 +14953,10 @@ impl<'a> Lower<'a> {
                 63 => {
                     let mut g = vec![fu; 6];
                     for k in 0..spatial {
-                        let x = addr_packed(self, first, k)?;
-                        g[k] = to_float(self, x);
-                        let y = addr_packed(self, first + deriv_regs, k)?;
-                        g[3 + k] = to_float(self, y);
+                        let x = addr_u32(self, first + k)?;
+                        g[k] = self.as_float(x);
+                        let y = addr_u32(self, first + deriv_regs + k)?;
+                        g[3 + k] = self.as_float(y);
                     }
                     args.extend(&os);
                     args.extend(g);
@@ -14871,9 +15023,13 @@ impl<'a> Lower<'a> {
                         // two texels beside the first one's place, so a
                         // meshlet three or four texels wide was tested
                         // against a quarter of what it covers.
-                        // shortcut: the level is rounded to a whole one and
-                        // coordinates past the edge are clamped, whatever
-                        // the sampler says.
+                        // Past the level's edge the sampler's border is
+                        // read where it has one: transparent black in all of
+                        // them, a depth of 0, the farthest, so that a meshlet
+                        // whose block runs past the screen's edge is kept.
+                        // shortcut: the level is rounded to a whole one, and
+                        // the other address modes are all clamped.
+                        let border = gather_border(ss);
                         let lod = addr_packed(self, coord_base, coords)?;
                         let lod = to_float(self, lod);
                         let (i32t, f32t) = (self.s.t.i32, self.s.t.f32);
@@ -14888,6 +15044,7 @@ impl<'a> Lower<'a> {
                         let half = self.s.m.f32(0.5f32.to_bits());
                         let one = self.s.m.f32(1.0f32.to_bits());
                         let (mut lo, mut hi) = ([iu; 2], [iu; 2]);
+                        let mut past = [[None; 2]; 2];
                         for k in 0..2 {
                             let n = self.s.m.extract(c, d, k as u32);
                             let n = self.s.m.cast(c, Cast::UiToFp, n, f32t);
@@ -14899,6 +15056,13 @@ impl<'a> Lower<'a> {
                             let by = self.s.m.cast(c, Cast::SiToFp, os[k], f32t);
                             let first = self.s.m.bin(c, Bin::Add, first, by);
                             let next = self.s.m.bin(c, Bin::Add, first, one);
+                            if border.is_some_and(|(axes, _)| axes[k]) {
+                                past[k] = [first, next].map(|x| {
+                                    let before = self.s.m.cmp(c, pred::OLT, x, zero);
+                                    let behind = self.s.m.cmp(c, pred::OGT, x, last);
+                                    Some(self.s.m.bin(c, Bin::Or, before, behind))
+                                });
+                            }
                             for (slot, x) in [(&mut lo[k], first), (&mut hi[k], next)] {
                                 let x = self.binary(35, x, zero); // maximum
                                 let x = self.binary(36, x, last); // minimum
@@ -14907,8 +15071,10 @@ impl<'a> Lower<'a> {
                         }
                         let ch = dmask.trailing_zeros();
                         let mut g = [fu; 4];
-                        let texels = [(lo[0], hi[1]), (hi[0], hi[1]), (hi[0], lo[1]), (lo[0], lo[1])];
-                        for (slot, (x, y)) in g.iter_mut().zip(texels) {
+                        // (0 the lower texel of the axis, 1 the upper)
+                        let texels = [(0, 1), (1, 1), (1, 0), (0, 0)];
+                        for (slot, (i, j)) in g.iter_mut().zip(texels) {
+                            let (x, y) = ([lo[0], hi[0]][i], [lo[1], hi[1]][j]);
                             let r = self.s.op(
                                 c,
                                 "textureLoad.f32",
@@ -14918,6 +15084,13 @@ impl<'a> Lower<'a> {
                                 &[h, mip, x, y, iu, iu, iu, iu],
                             );
                             *slot = self.s.m.extract(c, r, ch);
+                            for out in [past[0][i], past[1][j]].into_iter().flatten() {
+                                let colour = border.map_or(0, |(_, colour)| colour);
+                                // (opaque black, opaque white: 1 in alpha, 1 in all)
+                                let lit = colour == 2 || colour == 1 && ch == 3;
+                                let colour = self.s.m.f32(if lit { 1f32 } else { 0f32 }.to_bits());
+                                *slot = self.s.m.select(c, out, colour, *slot);
+                            }
                         }
                         gathered = Some(g);
                         None
@@ -16124,10 +16297,19 @@ impl<'a> Lower<'a> {
                         (a, not_taken, taken)
                     }
                     _ => {
-                        let c = self
-                            .boolean(when, self.cur)
-                            .map_err(|w| unsupported(offset, w))?;
-                        (c, taken, not_taken)
+                        let (r, reordered) = self.there(when, b, None);
+                        let node = if reordered { self.reordered.node(r) } else { None };
+                        match node {
+                            // (what is left of it may be a negation too)
+                            Some((atom, Bool::TRUE, Bool::FALSE)) => {
+                                let a = self.atom(atom, self.cur).map_err(|w| unsupported(offset, w))?;
+                                (a, not_taken, taken)
+                            }
+                            _ => {
+                                let c = self.lowered(r, reordered, self.cur).map_err(|w| unsupported(offset, w))?;
+                                (c, taken, not_taken)
+                            }
+                        }
                     }
                 };
                 // Behind a branch a stripped form left out, a wave with no lane left takes
@@ -16490,7 +16672,7 @@ impl<'a> Lower<'a> {
             for (n, &q) in p.blocks[b].preds.iter().enumerate() {
                 let Some(qb) = self.tail[q] else { continue };
                 let qb = self.edges.get(&(q, b)).copied().unwrap_or(qb);
-                let mut x = self.boolean(args[n], qb).map_err(|w| unsupported(offset, w))?;
+                let mut x = self.boolean_there(args[n], qb, q, Some(b)).map_err(|w| unsupported(offset, w))?;
                 // EXEC as a region hands it on behind a branch a stripped form left out:
                 // without the lanes that were out of EXEC at the branch (it holds none of
                 // them on the console, `settle_left`; here such a lane may have come by a
@@ -17740,6 +17922,30 @@ mod cube_least_level_tests {
     /// The compute shader samples a cube with zero gradients in v5..v8, then stores
     /// the sampled value. v9..v12 supply the coordinates and optional least level.
     fn sample_dxil(sample: [u32; 2], level_source: u32, wave64: bool) -> Vec<u8> {
+        // Keep both least levels in both programs. Only the source of v12 changes.
+        let select_level = 0x7E18_0300 | level_source; // v_mov_b32 v12, v13/v14
+        let moves = [
+            0x7E0A_0280, // v_mov_b32 v5, 0
+            0x7E0C_0280, // v_mov_b32 v6, 0
+            0x7E0E_0280, // v_mov_b32 v7, 0
+            0x7E10_0280, // v_mov_b32 v8, 0
+            0x7E12_02FF,
+            1.5f32.to_bits(), // v9: coordinates
+            0x7E14_02FF,
+            1.5f32.to_bits(), // v10: second coordinate
+            0x7E16_02FF,
+            2.0f32.to_bits(), // v11: face
+            0x7E1A_02FF,
+            1.0f32.to_bits(), // v13: low least level
+            0x7E1C_02FF,
+            4.0f32.to_bits(), // v14: high least level
+            select_level,
+        ];
+        moved_dxil(&moves, sample, wave64)
+    }
+
+    /// The same with other `moves` ahead of the sample.
+    fn moved_dxil(moves: &[u32], sample: [u32; 2], wave64: bool) -> Vec<u8> {
         let root = |user_data, slot| RootParam {
             root: RootType::Table,
             table_offset_dwords: 0,
@@ -17758,9 +17964,7 @@ mod cube_least_level_tests {
             user_data,
             slot,
         };
-        // Keep both least levels in both programs. Only the source of v12 changes.
-        let select_level = 0x7E18_0300 | level_source; // v_mov_b32 v12, v13/v14
-        let words = [
+        let mut words = vec![
             0xBE84_0300u32, // s_mov_b32 s4, s0
             0xBE85_0380,    // s_mov_b32 s5, 0
             0xBE86_0301,    // s_mov_b32 s6, s1
@@ -17771,27 +17975,15 @@ mod cube_least_level_tests {
             0xFA00_0000, // s_load_dwordx4 s[16:19], s[6:7], 0
             0xF408_0502,
             0xFA00_0040, // s_load_dwordx4 s[20:23], s[4:5], 64
-            0x7E0A_0280, // v_mov_b32 v5, 0
-            0x7E0C_0280, // v_mov_b32 v6, 0
-            0x7E0E_0280, // v_mov_b32 v7, 0
-            0x7E10_0280, // v_mov_b32 v8, 0
-            0x7E12_02FF,
-            1.5f32.to_bits(), // v9: coordinates
-            0x7E14_02FF,
-            1.5f32.to_bits(), // v10: second coordinate
-            0x7E16_02FF,
-            2.0f32.to_bits(), // v11: face
-            0x7E1A_02FF,
-            1.0f32.to_bits(), // v13: low least level
-            0x7E1C_02FF,
-            4.0f32.to_bits(), // v14: high least level
-            select_level,
+        ];
+        words.extend(moves);
+        words.extend([
             sample[0],
             sample[1],
             0xE070_0000,
             0x8005_0400, // buffer_store_dword v4, off, s[20:23], 0
             0xBF81_0000, // s_endpgm
-        ];
+        ]);
         let native = NativeProgram {
             stage: HwStage::Cs,
             wave64,
@@ -17851,6 +18043,74 @@ mod cube_least_level_tests {
                 sample(SAMPLE_D_CL, 13) != sample(SAMPLE_D_CL, 14),
                 "ignored clamp, wave64={wave64}"
             );
+        }
+    }
+
+    const SAMPLE_D_2D: u32 = 0xF088_0108;
+    const SAMPLE_D_CL_2D: u32 = 0xF08C_0108;
+    const A16: u32 = A32 | 1 << 30;
+    /// The gradients in v5..v8, whole floats, and what follows them in v9 and v10, halves: the
+    /// coordinates 0.5 and 0.25, then 2.0 (a cube's face, else the least level) and 4.0 (a
+    /// cube's least level).
+    const PACKED: [u32; 6] = [
+        0.125f32.to_bits(),
+        0.25f32.to_bits(),
+        0.375f32.to_bits(),
+        0.5f32.to_bits(),
+        0x3400_3800,
+        0x4400_4000,
+    ];
+
+    fn packed_moves(regs: [u32; 6]) -> Vec<u32> {
+        (5u32..).zip(regs).flat_map(|(r, x)| [0x7E00_02FF | r << 17, x]).collect()
+    }
+
+    /// With `a16` and no `_g16` the gradients stay whole floats, a register each, and the
+    /// coordinates begin after the four of them: every half the instruction takes shows in the
+    /// translation, and none it does not.
+    #[test]
+    fn a16_gradients_are_whole_registers_and_the_coordinates_follow_them() {
+        for wave64 in [false, true] {
+            for (opcode, halves) in [(SAMPLE_D_2D, 2), (SAMPLE_D_CL_2D, 3), (SAMPLE_D, 3), (SAMPLE_D_CL, 4)] {
+                // Both values are in both programs, in v13 and v14 (a constant shows in the
+                // translation though nothing reads it): only which of them the register gets
+                // differs.
+                let changed = |r: usize, by: u32| {
+                    let from = |source: u32| {
+                        let to = 0x7E00_0000 | (5 + r as u32) << 17;
+                        let mut moves = packed_moves(PACKED);
+                        moves.extend([0x7E1A_02FF, PACKED[r], 0x7E1C_02FF, PACKED[r] ^ by, to | 0x0300 | source]);
+                        moved_dxil(&moves, [opcode, A16], wave64)
+                    };
+                    from(13) != from(14)
+                };
+                for r in 0..4 {
+                    assert!(changed(r, 1), "{opcode:#x}: gradient register {r}, wave64={wave64}");
+                }
+                for half in 0..4 {
+                    let read = changed(4 + half / 2, 0x0400 << (16 * (half % 2)));
+                    assert_eq!(read, half < halves, "{opcode:#x}: half {half} after the gradients, wave64={wave64}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires dxc on PATH to disassemble emitted DXIL"]
+    fn a16_gradients_reach_the_sampler_as_given() {
+        for (opcode, clamp) in [(SAMPLE_D_2D, false), (SAMPLE_D_CL_2D, true)] {
+            let dump = super::test_dxc::disassemble(&moved_dxil(&packed_moves(PACKED), [opcode, A16], false));
+            let call = dump.lines().find(|l| l.contains("@dx.op.sampleGrad.f32(i32 63,")).expect("sampleGrad");
+            assert!(
+                call.contains("float 1.250000e-01, float 2.500000e-01, float undef, float 3.750000e-01, float 5.000000e-01, float undef"),
+                "{call}"
+            );
+            // (The halves, by the word and the shift they come from.)
+            let halves: Vec<&str> = dump.lines().filter(|l| l.contains("@dx.op.legacyF16ToF32(i32 131,")).collect();
+            assert_eq!(halves.len(), 2 + usize::from(clamp), "{dump}");
+            for (line, want) in halves.iter().zip([0x3800, 0x3400, 0x4000]) {
+                assert!(line.contains(&format!("i32 {want})")), "{line}, want {want:#x}");
+            }
         }
     }
 
@@ -18065,6 +18325,24 @@ mod legacy_mul_tests {
                     assert!(same || underflow, "{x} * {k}: {got} vs {want}");
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod stated_wave_tests {
+    use super::stated_wave_for;
+
+    /// Only a listed program asks for waves of 64 by itself, and no host without them is asked.
+    #[test]
+    fn only_a_listed_program_states_a_wave_it_does_not_need() {
+        assert_eq!(stated_wave_for(true, true, None), Some(64));
+        assert_eq!(stated_wave_for(true, false, None), None);
+        assert_eq!(stated_wave_for(true, true, Some("any")), None);
+        assert_eq!(stated_wave_for(true, false, Some("64")), Some(64));
+        assert_eq!(stated_wave_for(true, true, Some(" 32 ")), Some(32));
+        for asked in [None, Some("64"), Some("32")] {
+            assert_eq!(stated_wave_for(false, true, asked), None);
         }
     }
 }
