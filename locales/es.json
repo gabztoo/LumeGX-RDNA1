@@ -113,6 +113,7 @@
     "look.start.invert_y.label": "Invertir el eje Y del ratón",
     "look.start.mfg_unlocker.about": "Carga el desbloqueador de generación multifotograma de la carpeta mods, para tarjetas sin generación multifotograma de DLSS.",
     "look.start.mfg_unlocker.label": "MFG Unlocker",
+    "look.start.mfg_unlocker.not_nvidia": "No se ha cargado: es solo para tarjetas NVIDIA.",
     "look.start.perf_overlay.about": "Muestra el medidor de fotogramas desde el inicio: compacto o el panel completo. F9: una vez el compacto, otra en menos de 5 segundos el completo, luego se oculta.",
     "look.start.perf_overlay.label": "Panel de rendimiento al iniciar (F9)",
     "look.start.prompts.about": "Qué botones muestra el juego: según el mando conectado (auto), Xbox, PlayStation o teclas del teclado.",

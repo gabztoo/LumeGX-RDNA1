@@ -581,6 +581,7 @@ impl Drop for Context {
         // feature, `crate::dlssfg`). The SDK's shutdown configures the
         // context off first to flush its replacement swap chain's work,
         // which there is none of here.
+        let _one = crate::fgaside::library();
         // SAFETY: a context the runtime made.
         let result = unsafe { (api.destroy)(&mut self.handle, std::ptr::null()) };
         if result != OK {
@@ -647,6 +648,7 @@ impl Context {
         flags: u32,
         fixes: crate::fgcar::swap::Wanted,
     ) -> Result<Context, String> {
+        let _part = crate::firsttargets::timed(crate::firsttargets::Part::FrameGeneration);
         let api = ffx::api().ok_or("no FidelityFX runtime")?;
         card_there()?;
         // One creation, with the chain made anew for it: the version of the headers, the
@@ -664,9 +666,12 @@ impl Context {
                 format: ffx::surface_format(format),
             };
             let mut handle: ffx::Context = std::ptr::null_mut();
-            // SAFETY: a chain of descriptions that live until the call returns;
-            // no allocation callbacks.
-            let result = unsafe { ffx::create_frame_generation(&mut handle, &mut desc.header) };
+            let result = {
+                let _one = crate::fgaside::library();
+                // SAFETY: a chain of descriptions that live until the call returns;
+                // no allocation callbacks.
+                unsafe { ffx::create_frame_generation(&mut handle, &mut desc.header) }
+            };
             Ok((result, handle))
         };
         let pinned = pinned_version();

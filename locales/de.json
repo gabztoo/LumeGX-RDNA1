@@ -113,6 +113,7 @@
     "look.start.invert_y.label": "Maus-Y-Achse umkehren",
     "look.start.mfg_unlocker.about": "Lädt den Multi-Frame-Generation-Unlocker aus dem Mods-Ordner, für Karten ohne DLSS-Multi-Frame-Generierung.",
     "look.start.mfg_unlocker.label": "MFG Unlocker",
+    "look.start.mfg_unlocker.not_nvidia": "Nicht geladen: nur für NVIDIA-Karten.",
     "look.start.perf_overlay.about": "Zeigt die Bildraten-Anzeige ab dem Start: kompakt oder das volle Panel. F9: einmal kompakt, erneut innerhalb von 5 Sekunden das volle Panel, danach aus.",
     "look.start.perf_overlay.label": "Leistungsanzeige beim Start (F9)",
     "look.start.prompts.about": "Welche Tasten das Spiel zeigt: nach angeschlossenem Controller (auto), Xbox, PlayStation oder Tastatur.",

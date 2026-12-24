@@ -113,6 +113,7 @@
     "look.start.invert_y.label": "反轉滑鼠 Y 軸",
     "look.start.mfg_unlocker.about": "從 mods 資料夾載入多影格生成解鎖器，用於不支援 DLSS 多影格生成的顯示卡。",
     "look.start.mfg_unlocker.label": "MFG Unlocker",
+    "look.start.mfg_unlocker.not_nvidia": "未載入：僅適用於 NVIDIA 顯示卡。",
     "look.start.perf_overlay.about": "啟動時顯示幀率表：精簡或完整面板。F9：按一次為精簡，5 秒內再按為完整，之後隱藏。",
     "look.start.perf_overlay.label": "啟動時顯示效能面板 (F9)",
     "look.start.prompts.about": "遊戲顯示的按鈕：依連接的手把（自動）、Xbox、PlayStation 或鍵盤按鍵。",

@@ -213,6 +213,7 @@
     "look.start.invert_y.label": "Invert mouse Y axis",
     "look.start.mfg_unlocker.about": "Loads the multi-frame generation unlocker from the mods folder, for cards without DLSS multi-frame generation.",
     "look.start.mfg_unlocker.label": "MFG Unlocker",
+    "look.start.mfg_unlocker.not_nvidia": "Not loaded: it is for NVIDIA cards only.",
     "look.start.perf_overlay.about": "Shows the frame meter from the start: Compact (rate, frame time, short graph) or the full panel. F9 steps through them: once for compact, again within 5 seconds for the full panel, then off.",
     "look.start.perf_overlay.label": "Performance panel at start (F9)",
     "look.start.prompts.about": "Which buttons the game shows, chosen at the start: automatic (keyboard keys with mouse and keyboard or no controller; the controller's with the controller input or one connected, PlayStation for a DualSense or DualShock 4), Xbox, PlayStation or keyboard keys. Takes effect at the next start.",

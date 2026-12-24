@@ -1174,6 +1174,9 @@ fn view(s: &State) -> View {
             if o.key == super::extra::FG_QUEUE && let Some(dll) = larp_gpu::other_dxgi() {
                 notes.push(larp_core::i18n::format("look.start.fg_present_queue.other_dxgi", &[&dll]));
             }
+            if o.key == "mfg_unlocker" && larp_core::mfg::NOT_FOR_CARD.load(std::sync::atomic::Ordering::Relaxed) {
+                notes.push(t("look.start.mfg_unlocker.not_nvidia").to_owned());
+            }
             (
                 t(&format!("look.start.{}.label", o.key)).to_owned(),
                 t(&format!("look.start.{}.about", o.key)).to_owned(),

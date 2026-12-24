@@ -107,10 +107,12 @@ mod thrown;
 pub mod fsr;
 mod fsrfg;
 mod fgcar;
+mod fgaside;
 mod fgclock;
 mod fgcommit;
 mod fgdrain;
 mod fgpace;
+mod fgplace;
 mod hairtables;
 #[cfg(test)]
 #[path = "../build/patch.rs"]
@@ -251,7 +253,7 @@ pub mod heapdemand;
 mod writers;
 
 pub use host::{
-    HostAdapter, host_adapter,
+    HostAdapter, host_adapter, nvidia_card,
     WindowMessageHandler, alt_enter, ask_borderless, borderless_status, dispatch_presenter_message, dred_after_crash, name_window,
     on_every_report, on_failure, on_frame_thread, on_presenter_message, on_report, window_name,
 };

@@ -8,7 +8,8 @@
 //
 // passes: 1 prep (B's motion dilated by nearest depth), 0 clear (keys and level 0, before each generated frame),
 // 2 scatter keys (B's texels to time t, 2x2 footprint, the nearest wins), 3 scatter motion (the winners),
-// 4 pyramid down (farthest valid child), 5 pyramid up (holes take the parent), 6 resolve at the picture's size.
+// 4 pyramid down (farthest valid child), 5 pyramid up (holes take the parent), 6 resolve at the picture's size, with the
+// title's interface over it where the frames are given without (F_BARE).
 
 cbuffer Constants : register(b0)
 {
@@ -37,6 +38,7 @@ cbuffer Constants : register(b0)
 #define F_NOCORE 64u
 #define F_NOBOTH 128u
 #define F_MVFLIP 256u  // the title's vectors point the other way
+#define F_BARE 512u    // frames A and B are without the title's interface; `shown` is B with it
 #define F_NOFRINGE 0x80000000u
 
 Texture2D<float4> frameA : register(t0);
@@ -45,6 +47,7 @@ Texture2D<float4> depthB : register(t2);
 Texture2D<float4> mvB : register(t3);
 Texture2D<float4> depthA : register(t4);
 Texture2D<float4> mvA : register(t5);
+Texture2D<float4> shown : register(t6);  // F_BARE: B with the title's interface
 RWTexture2D<float4> dil : register(u0);
 RWBuffer<uint> keys : register(u1);
 RWTexture2D<float4> lvl[7] : register(u2);
@@ -144,6 +147,19 @@ float2 mA(int2 q) { return mv_of(mvA, motion_coord(q, rszA, vszA), vscaleA); }
     lvl[0][o] = float4(0.0, 0.0, 0.0, 0.0);
 }
 #elif PASS == 2 || PASS == 3 // ---------------- scatter: B's texels to their place at time t ----------------
+// The nearest texel wins a place, but depth is B's, and the road just behind a car has come nearer since the time being
+// generated: depths within 20 % tie (log steps), and of those the slower texel wins - what stands still on screen is what
+// was in front. The low half is the texel's own place, so that of several alike it is always the same one that wins: with
+// equal keys each of them wrote its motion in pass 3, and which came last was chance, a shimmer on moving outlines.
+// Bits 24-31 the depth's step, 16-23 the slowness, 8-15 and 0-7 the low bits of y and x. 0 is a hole (pass 6).
+uint key_of(int2 o, float4 v)
+{
+    const uint place = ((uint(o.y) & 255u) << 8) | (uint(o.x) & 255u);
+    if (!(v.z > 0.0))
+        return (1u << 24) | place; // the sky (depth 0) still counts, whatever its speed
+    const uint q = uint(clamp(int(floor((log2(v.z) + 40.0) * 3.8018)) + 2, 2, 255)); // 1 / log2(1.2)
+    return (q << 24) | (uint(255 - min(int(length(v.xy)), 255)) << 16) | place;
+}
 void splat(float2 pos, uint key, float4 v)
 {
     const int2 f = int2(floor(pos));
@@ -170,16 +186,7 @@ void splat(float2 pos, uint key, float4 v)
     const float4 v = dil[o];
     if (v.w < 0.5)
         return;
-    // The nearest texel wins a place, but depth is B's, and the road just behind a car has come nearer since the time
-    // being generated: depths within 20 % tie (log steps), and of those the slower texel wins - what stands still on
-    // screen is what was in front.
-    uint key = 1u; // the sky (depth 0) still counts
-    if (v.z > 0.0)
-    {
-        const int q = max(int(floor((log2(v.z) + 40.0) * 3.8018)), 0); // 1 / log2(1.2)
-        key = ((uint(q) << 8) | uint(255 - min(int(length(v.xy)), 255))) + 1u;
-    }
-    splat(float2(o) + (1.0 - t) * v.xy, key, float4(v.xy, v.z, 1.0));
+    splat(float2(o) + (1.0 - t) * v.xy, key_of(o, v), float4(v.xy, v.z, 1.0));
 }
 #elif PASS == 4 // ---------------- pyramid down: each cell = its farthest valid child ----------------
 [numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID)
@@ -273,7 +280,7 @@ bool near_edge(bool inA_, int2 q, float zP)
         return;
     if ((flags & F_SHOW_B) != 0u)
     {
-        outImg[p] = frameB.Load(int3(p, 0));
+        outImg[p] = shown.Load(int3(p, 0)); // (without F_BARE that is frame B)
         return;
     }
     const float2 sc = float2(osz) / float2(rsz);
@@ -485,6 +492,20 @@ bool near_edge(bool inA_, int2 q, float zP)
         const float dw = max(dwv.r, max(dwv.g, dwv.b));
         if (du < 0.25 * dw && du < 24.0 && dw > 48.0)
             o = a0 * (1.0 - t) + b0 * t;
+    }
+    // The interface over it, unmoved: where the picture with it is clearly another than the one without, that picture;
+    // where it is a trace (a letter's soft edge), what it adds here goes over the generated scene.
+    if ((flags & F_BARE) != 0u)
+    {
+        const float4 own = shown.Load(int3(p, 0));
+        const float3 adds = enc(own).rgb - b0.rgb;
+        const float there = saturate(max(abs(adds.r), max(abs(adds.g), abs(adds.b))) / 4.0);
+        if (there >= 1.0)
+        {
+            outImg[p] = own;
+            return;
+        }
+        o.rgb = lerp(o.rgb + adds, enc(own).rgb, there);
     }
     outImg[p] = out_of(o.rgb, b0.a);
 }

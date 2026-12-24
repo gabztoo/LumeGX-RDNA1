@@ -14,11 +14,17 @@
 //! instance). One copy a list ([`crate::host::HostList::hudless`]); a
 //! list that recorded one has it taken at its submission
 //! ([`submitted`], from `crate::host`), and the present of its target
-//! ([`presented`], from `crate::dlssfg`) takes the first copy submitted
+//! ([`presented`], from `crate::host`) takes the first copy submitted
 //! for it since the target's last present.
+//!
+//! The title draws its interface into the scene's picture only where it
+//! was not told to give it a plane of its own: as a Series X (and PS5 Pro)
+//! at 3840x2160, chosen or by default. As a Series S, and at every other
+//! output size (`larp_hle::settings`), the interface is the present's
+//! second plane and nothing here runs.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST,
@@ -38,7 +44,7 @@ use crate::pipeline::host::HostPipeline;
 pub(crate) const INTERFACE_COMPOSITE: [&str; 2] = ["0602c2384acbb3b2", "a78d088fa55aa495"];
 
 /// Whether draws are looked at for the colour without the interface:
-/// frame generation is on (`crate::dlssfg`), and the capture has not been
+/// frame generation is on (`crate::dlssfg`, or Intel's, `crate::xefg`), and the capture has not been
 /// switched off with `LARP_FG_HUDLESS=0` (the escape hatch if the composite
 /// detection ever misbehaves on a machine: frame generation then works
 /// exactly as it did before this capture existed).
@@ -55,7 +61,7 @@ pub(crate) fn wanted() -> bool {
             tracing::info!("hudless: LARP_FG_HUDLESS=0, interface capture off");
         }
     }
-    !OFF.load(Ordering::Relaxed) && crate::dlssfg::generated_each() != 0
+    !OFF.load(Ordering::Relaxed) && (crate::dlssfg::generated_each() != 0 || crate::xefg::on())
 }
 
 /// The host textures of the last presents (their addresses): the textures
@@ -68,7 +74,21 @@ struct Copied {
     id: u64,
     /// The host texture copied (its address).
     target: usize,
-    texture: ID3D12Resource,
+    texture: Clean,
+}
+
+/// One of our textures with a frame's colour without the interface. While one of these is there it is not written over:
+/// who reads it keeps it until its list has run.
+#[derive(Clone)]
+pub(crate) struct Clean {
+    pub(crate) texture: ID3D12Resource,
+    held: Arc<()>,
+}
+
+impl Clean {
+    fn free(&self) -> bool {
+        Arc::strong_count(&self.held) == 1
+    }
 }
 
 /// The copies recorded in lists not submitted yet, and those submitted and
@@ -78,12 +98,16 @@ static HUD_SUBMITTED: Mutex<Vec<Copied>> = Mutex::new(Vec::new());
 static HUD_NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
 /// The textures the copies go to in turn (a present reads one while later
-/// lists may already be recorded), with their size and format.
+/// lists may already be recorded), with their size and format. Made as they
+/// are needed, [`MOST`] at most.
 struct HudlessTextures {
     size: [u32; 2],
     format: i32,
-    textures: [ID3D12Resource; 4],
+    textures: Vec<Clean>,
 }
+
+/// One recorded, one waiting for its present, and those the graphics card has not read yet.
+const MOST: usize = 6;
 
 static HUD_TEXTURES: Mutex<Option<HudlessTextures>> = Mutex::new(None);
 
@@ -171,9 +195,9 @@ pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostP
     // SAFETY: an open list; the source is in a copy-source layout in it,
     // ours is a copy's destination; same size, one level, formats of one
     // family.
-    unsafe { list.list().CopyResource(&copy, texture) };
+    unsafe { list.list().CopyResource(&copy.texture, texture) };
     crate::barriers::record_textures(&list.list(), std::slice::from_ref(&back));
-    list.keep(&copy);
+    list.keep(&copy.texture);
     // The host copy outlives the title's release of its resource until the
     // list has run.
     list.hold(Box::new(host_texture));
@@ -199,12 +223,17 @@ pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostP
     }
 }
 
-/// One of the four textures the colour without the interface is copied to
-/// (the first of them, from `id` on, that no pending or submitted copy
-/// still names), made like `target` in the swap chain's format; `None` if
-/// `target` is no plain 2D texture of a format that is shown, or all four
-/// are in use.
-fn hudless_texture(target: &ID3D12Resource, id: u64) -> Option<ID3D12Resource> {
+/// The next of `textures` from `id` on that nobody holds.
+fn free_one(textures: &[Clean], id: u64) -> Option<Clean> {
+    let n = textures.len();
+    (0..n).map(|i| &textures[(id as usize).wrapping_add(i) % n]).find(|t| t.free()).cloned()
+}
+
+/// One of the textures the colour without the interface is copied to, that
+/// no copy still to be presented and no reader holds, made like `target` in
+/// the swap chain's format; `None` if `target` is no plain 2D texture of a
+/// format that is shown, or all [`MOST`] are in use.
+fn hudless_texture(target: &ID3D12Resource, id: u64) -> Option<Clean> {
     // SAFETY: a live texture.
     let desc = unsafe { target.GetDesc() };
     let plain = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
@@ -228,31 +257,22 @@ fn hudless_texture(target: &ID3D12Resource, id: u64) -> Option<ID3D12Resource> {
     let size = [desc.Width as u32, desc.Height];
     let mut slot = lock(&HUD_TEXTURES);
     if slot.as_ref().is_none_or(|t| t.size != size || t.format != format.0) {
+        *slot = Some(HudlessTextures { size, format: format.0, textures: Vec::new() });
+    }
+    let textures = &mut slot.as_mut()?.textures;
+    if let Some(free) = free_one(textures, id) {
+        return Some(free);
+    }
+    if textures.len() < MOST {
         let mut ours = desc;
         ours.Format = format;
         ours.Flags = D3D12_RESOURCE_FLAG_NONE;
         ours.Alignment = 0;
-        let textures = (0..4)
-            .map(|_| crate::dlssfg::texture(&ours, D3D12_RESOURCE_STATE_COPY_DEST))
-            .collect::<Option<Vec<_>>>()?;
-        let textures: [ID3D12Resource; 4] = textures.try_into().ok()?;
-        *slot = Some(HudlessTextures { size, format: format.0, textures });
+        let texture = crate::dlssfg::texture(&ours, D3D12_RESOURCE_STATE_COPY_DEST)?;
+        let made = Clean { texture, held: Arc::new(()) };
+        textures.push(made.clone());
+        return Some(made);
     }
-    let textures = &slot.as_ref()?.textures;
-    // A texture a copy still to be presented names is not written over.
-    let pending = lock(&HUD_PENDING);
-    let submitted = lock(&HUD_SUBMITTED);
-    let busy = |t: &ID3D12Resource| {
-        let at = t.as_raw() as usize;
-        pending.iter().chain(submitted.iter()).any(|c| c.texture.as_raw() as usize == at)
-    };
-    for i in 0..4 {
-        let pick = (id as usize + i) % 4;
-        if !busy(&textures[pick]) {
-            return Some(textures[pick].clone());
-        }
-    }
-    drop((pending, submitted));
     HUD_COUNTS[HUD_BUSY].fetch_add(1, Ordering::Relaxed);
     None
 }
@@ -290,8 +310,9 @@ pub(crate) fn forget() {
 /// ([`SHOWN`]), and the first copy of it submitted since its last present,
 /// if any, is the frame's colour without the interface. Called for every
 /// present, frame generation or not: a copy is never left for a later
-/// frame's present to take.
-pub(crate) fn presented(shown: &ID3D12Resource) -> Option<ID3D12Resource> {
+/// frame's present to take. Whoever has it read keeps it until that list has
+/// run ([`Clean`]).
+pub(crate) fn presented(shown: &ID3D12Resource) -> Option<Clean> {
     let shown_addr = shown.as_raw() as usize;
     if !SHOWN.iter().any(|s| s.load(Ordering::Relaxed) == shown_addr) {
         SHOWN[SHOWN_NEXT.fetch_add(1, Ordering::Relaxed) as usize % SHOWN.len()].store(shown_addr, Ordering::Relaxed);
@@ -324,4 +345,55 @@ pub(crate) fn presented(shown: &ID3D12Resource) -> Option<ID3D12Resource> {
         );
     }
     first.map(|c| c.texture)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A texture that is handed out is not written over before the last who holds it lets it go.
+    #[test]
+    fn a_copy_that_is_read_is_not_taken_again() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory4};
+        // SAFETY: plain creations on the system's software device.
+        let texture: ID3D12Resource = unsafe {
+            let factory: IDXGIFactory4 = CreateDXGIFactory1().expect("a factory");
+            let adapter: IDXGIAdapter = factory.EnumWarpAdapter().expect("the software adapter");
+            let mut device: Option<ID3D12Device> = None;
+            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device).expect("a device");
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: 256,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                ..Default::default()
+            };
+            let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+            let mut made = None;
+            device
+                .expect("a device")
+                .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut made)
+                .expect("a resource");
+            made.expect("a resource")
+        };
+        assert!(free_one(&[], 7).is_none());
+        let textures: Vec<Clean> = (0..3).map(|_| Clean { texture: texture.clone(), held: Arc::new(()) }).collect();
+        let is = |c: &Clean, at: usize| Arc::ptr_eq(&c.held, &textures[at].held);
+        let first = free_one(&textures, 1).expect("one is free");
+        assert!(is(&first, 1));
+        // The present hands it on, and a list keeps it.
+        let kept_by_a_list = first.clone();
+        drop(first);
+        let next = free_one(&textures, 1).expect("two are free");
+        let last = free_one(&textures, 1).expect("one is free");
+        assert!(is(&next, 2) && is(&last, 0));
+        assert!(free_one(&textures, 1).is_none());
+        drop(kept_by_a_list);
+        assert!(is(&free_one(&textures, 1).expect("the list has run"), 1));
+    }
 }

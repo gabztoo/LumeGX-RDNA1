@@ -10,6 +10,7 @@
 
 pub mod aside;
 pub mod config;
+pub mod displays;
 pub mod i18n;
 pub mod logging;
 pub mod logqueue;

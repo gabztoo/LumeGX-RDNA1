@@ -113,6 +113,7 @@
     "look.start.invert_y.label": "Odwróć oś Y myszy",
     "look.start.mfg_unlocker.about": "Wczytuje odblokowanie generowania wielu klatek z folderu mods, dla kart bez DLSS MFG.",
     "look.start.mfg_unlocker.label": "MFG Unlocker",
+    "look.start.mfg_unlocker.not_nvidia": "Nie wczytano: tylko dla kart NVIDIA.",
     "look.start.perf_overlay.about": "Pokazuje licznik klatek od startu: kompaktowy lub pełny panel. F9: raz – kompaktowy, ponownie w ciągu 5 sekund – pełny, potem wyłączony.",
     "look.start.perf_overlay.label": "Panel wydajności przy starcie (F9)",
     "look.start.prompts.about": "Jakie przyciski pokazuje gra: według podłączonego kontrolera (auto), Xbox, PlayStation lub klawisze.",

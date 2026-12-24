@@ -113,6 +113,7 @@
     "look.start.invert_y.label": "Fare Y eksenini ters çevir",
     "look.start.mfg_unlocker.about": "Mods klasöründen çoklu kare üretimi kilit açıcıyı yükler; DLSS çoklu kare üretimi olmayan kartlar için.",
     "look.start.mfg_unlocker.label": "MFG Unlocker",
+    "look.start.mfg_unlocker.not_nvidia": "Yüklenmedi: yalnızca NVIDIA kartları içindir.",
     "look.start.perf_overlay.about": "Kare sayacını baştan gösterir: kompakt veya tam panel. F9: bir kez kompakt, 5 saniye içinde yine basınca tam panel, sonra kapanır.",
     "look.start.perf_overlay.label": "Başlangıçta performans paneli (F9)",
     "look.start.prompts.about": "Oyunun gösterdiği düğmeler: bağlı kumandaya göre (otomatik), Xbox, PlayStation veya klavye tuşları.",

@@ -2847,6 +2847,21 @@ pub fn host_adapter() -> windows::core::Result<HostAdapter> {
     unsafe { pick_host_device() }?.1.ok_or_else(windows::core::Error::empty)
 }
 
+/// Whether the card a run uses is NVIDIA's, asked without making a device: the first card in the
+/// order of [`pick_host_device`], held against the PC's own list of devices, as a DLL beside the
+/// game can make DXGI tell NVIDIA's ids for another maker's card.
+pub fn nvidia_card() -> bool {
+    // SAFETY: plain queries.
+    let told = unsafe { CreateDXGIFactory2::<IDXGIFactory6>(DXGI_CREATE_FACTORY_FLAGS(0)) }.ok().and_then(|factory| {
+        (0..)
+            .map_while(|n| unsafe { factory.EnumAdapterByGpuPreference::<IDXGIAdapter1>(n, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE) }.ok())
+            .filter_map(|adapter| unsafe { adapter.GetDesc1() }.ok())
+            .find(|d| d.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) == 0)
+            .map(|d| crate::amdgen::card_ids(&d))
+    });
+    larp_core::displays::is_nvidia_card(told, larp_core::displays::present().as_deref())
+}
+
 /// The device, and its card where the enumeration named it (not for the default adapter).
 unsafe fn pick_host_device() -> windows::core::Result<(ID3D12Device, Option<HostAdapter>)> {
     // Before any D3D12 device: the request removes devices made before it.
@@ -11100,6 +11115,7 @@ impl Host {
         queue: usize,
         lists: &[Option<ID3D12CommandList>],
         cuts: &[usize],
+        firsts: &[usize],
         from: usize,
         submission: u64,
     ) -> windows::core::Result<u64> {
@@ -11107,7 +11123,7 @@ impl Host {
         // the signal is sent.)
         if from < lists.len() {
             crate::cardzones::sending(self, queue, submission, lists.len() - from);
-            self.execute_parted(queue, lists, cuts, from, lists.len());
+            self.execute_parted(queue, lists, cuts, firsts, from, lists.len());
         }
         #[cfg(feature = "diagnostics")]
         {
@@ -11124,13 +11140,46 @@ impl Host {
 
     /// `lists[from..to]` go to host queue `queue`: one `ExecuteCommandLists`
     /// call, more where `cuts` (places in `lists`) part them
-    /// (`crate::scopes`).
-    fn execute_parted(&self, queue: usize, lists: &[Option<ID3D12CommandList>], cuts: &[usize], from: usize, to: usize) {
-        for call in crate::scopes::calls(cuts, from, to) {
-            crate::submitwork::executed(queue, call.len());
-            // SAFETY: closed lists and our queue.
-            unsafe { crate::listguard::execute(&self.queues[queue], &lists[call]) };
+    /// (`crate::scopes`), or a picture of frame generation's has its place in
+    /// front of one of the title's lists, which begin at `firsts`
+    /// (`crate::fgplace`).
+    fn execute_parted(
+        &self,
+        queue: usize,
+        lists: &[Option<ID3D12CommandList>],
+        cuts: &[usize],
+        firsts: &[usize],
+        from: usize,
+        to: usize,
+    ) {
+        for mut call in crate::scopes::calls(cuts, from, to) {
+            let send = |part: std::ops::Range<usize>| {
+                crate::submitwork::executed(queue, part.len());
+                // SAFETY: closed lists and our queue.
+                unsafe { crate::listguard::execute(&self.queues[queue], &lists[part]) };
+            };
+            if queue == crate::queues::GRAPHICS {
+                while let Some(at) = crate::fgplace::MARK.cut(firsts, call.start, call.end) {
+                    if at > call.start {
+                        crate::fgplace::MARK.add(at - call.start);
+                        send(call.start..at);
+                        call.start = at;
+                    }
+                    if !crate::dlssfg::show_in_place(self) {
+                        break;
+                    }
+                }
+                crate::fgplace::MARK.add(call.len());
+            }
+            send(call);
         }
+    }
+
+    /// Whether the graphics queue has run every submission sent to it so far.
+    pub(crate) fn graphics_idle(&self) -> bool {
+        // SAFETY: a plain query.
+        let done = unsafe { self.fences[crate::queues::GRAPHICS].GetCompletedValue() };
+        done >= self.signalled[crate::queues::GRAPHICS].load(Ordering::Acquire)
     }
 
     /// [`Host::send_lists`] in groups: `lists` up to each of `ends` (places
@@ -11148,6 +11197,7 @@ impl Host {
         lists: &[Option<ID3D12CommandList>],
         ends: &[usize],
         cuts: &[usize],
+        firsts: &[usize],
         submission: u64,
     ) -> windows::core::Result<(Vec<u64>, u64)> {
         let mut marks = Vec::with_capacity(ends.len());
@@ -11156,13 +11206,13 @@ impl Host {
             crate::cardzones::sending(self, queue, submission, end - start);
             // (A group whose lists were all left out sends none; its signal stands.)
             if end > start {
-                self.execute_parted(queue, lists, cuts, start, end);
+                self.execute_parted(queue, lists, cuts, firsts, start, end);
             }
             marks.push(self.signal(submitted, queue)?);
             crate::queues::marked(queue);
             start = end;
         }
-        let last = self.send_lists(submitted, queue, lists, cuts, start, submission)?;
+        let last = self.send_lists(submitted, queue, lists, cuts, firsts, start, submission)?;
         Ok((marks, last))
     }
 
@@ -12106,7 +12156,7 @@ impl Host {
                 // thread queued it: the lists may read what any of them
                 // copies.
                 self.behind_copies(queue);
-                self.send_groups(&mut submitted, queue, &lists, &ends, scope.parted(), this_submission)
+                self.send_groups(&mut submitted, queue, &lists, &ends, scope.parted(), &firsts, this_submission)
             });
             self.card_sent(queue);
             crate::submitzones::to(crate::submitzones::Place::After);
@@ -12186,7 +12236,7 @@ impl Host {
             let started = std::time::Instant::now();
             // SAFETY: closed lists; the fence and event are ours.
             unsafe {
-                let waited = self.send_lists(&mut submitted, crate::queues::GRAPHICS, &lists[..to], cuts, from, this_submission).and_then(|value| {
+                let waited = self.send_lists(&mut submitted, crate::queues::GRAPHICS, &lists[..to], cuts, &firsts, from, this_submission).and_then(|value| {
                     self.card_sent(crate::queues::GRAPHICS);
                     self.fences[crate::queues::GRAPHICS].SetEventOnCompletion(value, self.event)
                 });
@@ -17109,9 +17159,10 @@ impl Host {
         let has = |p: &Presenter| ([p.width, p.height], p.format);
         let (mut size, mut format) = shape_shown(has(p), wants, p.refused, std::time::Instant::now());
         let buffers = buffers();
-        // Frame generation was turned on: a swap chain on the presents' own queue.
-        let to_own = crate::presentqueue::own().is_none() && crate::presentqueue::wanted();
-        if to_own || (p.width, p.height, p.format, p.buffers) != (width, height, format, buffers) {
+        if crate::presentqueue::own().is_none() && crate::presentqueue::wanted() {
+            crate::presentqueue::from_the_next_start();
+        }
+        if (has(p), p.buffers) != ((size, format), buffers) {
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
             if !crate::dlssfg::before_resize() {
@@ -17190,7 +17241,11 @@ impl Host {
         // (Nor where the buffers' format is another than the picture's, which was refused.)
         let aside = read_now || pictured != format;
         let laid: Vec<crate::dlssfg::Over> = over.iter().map(|plane| (plane.0, plane.1)).collect();
-        if crate::dlssfg::present(self, &p.swap_chain, shown, &laid, [own.0, own.1], [width, height], format, read_now) {
+        // The frame's picture without the interface: this present's texture joins the ring of textures the title
+        // presents, and the first copy submitted for it since its last present, if any, is it (`crate::hudless`).
+        // Taken whether or not this frame is generated from: a copy of an earlier frame's is never a later one's.
+        let clean = crate::hudless::presented(texture).filter(|_| over.is_empty());
+        if crate::dlssfg::present(self, &p.swap_chain, shown, &laid, [own.0, own.1], [width, height], format, aside, clean.clone()) {
             p.meter.frame(p.hwnd);
             return Some(false);
         }
@@ -17244,8 +17299,21 @@ impl Host {
             // drawn on it scaled, below: Intel's swap chain takes no HUD-less picture of another size than its back
             // buffer (play77, RX 5700 XT: a 1920x1080 picture under a 3840x2160 interface, "hudless and backbuffer
             // resource resolutions must match", every frame paused). As Clancy's port (ka1qux/clancy-larp 3f8aeffe).
+            // Where the title drew its interface into its picture, the copy of that from before it (`crate::hudless`)
+            // takes the first plane's place.
+            let mut tagged = None;
+            let clean = clean.filter(|_| crate::xefg::presents());
+            let clean_to = |from, to| {
+                if let Some(clean) = &clean {
+                    list.ResourceBarrier(&[transition(&clean.texture, from, to)]);
+                }
+            };
+            const CLEAN_REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_COPY_DEST;
             if whole {
-                crate::xefg::tag(list, texture, D3D12_RESOURCE_STATE_COPY_SOURCE, [width, height]);
+                clean_to(CLEAN_REST, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                let bare = clean.as_ref().map_or(texture, |clean| &clean.texture);
+                tagged = crate::xefg::tag(list, bare, D3D12_RESOURCE_STATE_COPY_SOURCE, [width, height]);
+                clean_to(D3D12_RESOURCE_STATE_COPY_SOURCE, CLEAN_REST);
             }
             // The picture: the first plane, then the others over it. With
             // planes drawn, a saved frame is read from the picture.
@@ -17262,9 +17330,15 @@ impl Host {
             if drawn {
                 to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
                 if !whole {
-                    crate::planes::record(self, list, &back, [width, height], format, texture, format, false);
+                    let bare = clean.as_ref().map_or(texture, |clean| &clean.texture);
+                    clean_to(CLEAN_REST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+                    crate::planes::record(self, list, &back, [width, height], format, bare, format, false);
+                    clean_to(D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, CLEAN_REST);
                     // Taken now (valid only now), before the interface planes go over it; left as a render target.
-                    crate::xefg::tag(list, &back, D3D12_RESOURCE_STATE_RENDER_TARGET, [width, height]);
+                    tagged = crate::xefg::tag(list, &back, D3D12_RESOURCE_STATE_RENDER_TARGET, [width, height]);
+                    if clean.is_some() {
+                        crate::planes::record(self, list, &back, [width, height], format, texture, format, false);
+                    }
                 }
                 for plane in &over {
                     crate::planes::record(self, list, &back, [width, height], format, &plane.0.texture, plane.1, true);
@@ -17311,6 +17385,13 @@ impl Host {
             if let Some(panel) = overlay {
                 // Until the list that copies from it has run.
                 retire(panel);
+            }
+            if let Some(inputs) = tagged {
+                // The same: the frame's copies XeSS frame generation reads in it.
+                retire(inputs);
+            }
+            if let Some(clean) = clean {
+                retire(clean);
             }
             if let Some((buffer, footprint)) = capture {
                 crate::capture::save_read_back(frame, &buffer, &footprint);

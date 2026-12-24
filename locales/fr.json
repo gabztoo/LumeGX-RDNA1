@@ -113,6 +113,7 @@
     "look.start.invert_y.label": "Inverser l’axe Y de la souris",
     "look.start.mfg_unlocker.about": "Charge le déblocage de génération multi-images depuis le dossier mods, pour les cartes sans génération multi-images DLSS.",
     "look.start.mfg_unlocker.label": "MFG Unlocker",
+    "look.start.mfg_unlocker.not_nvidia": "Non chargé : réservé aux cartes NVIDIA.",
     "look.start.perf_overlay.about": "Affiche le compteur d’images dès le démarrage : compact ou panneau complet. F9 : une fois pour le compact, de nouveau sous 5 secondes pour le complet, puis masqué.",
     "look.start.perf_overlay.label": "Panneau de performances au démarrage (F9)",
     "look.start.prompts.about": "Les boutons affichés : selon la manette branchée (auto), Xbox, PlayStation ou touches du clavier.",

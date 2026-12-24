@@ -113,6 +113,7 @@
     "look.start.invert_y.label": "反转鼠标 Y 轴",
     "look.start.mfg_unlocker.about": "从 mods 文件夹加载多帧生成解锁器，用于不支持 DLSS 多帧生成的显卡。",
     "look.start.mfg_unlocker.label": "MFG Unlocker",
+    "look.start.mfg_unlocker.not_nvidia": "未加载：仅适用于 NVIDIA 显卡。",
     "look.start.perf_overlay.about": "启动时显示帧率表：精简或完整面板。F9：按一次为精简，5 秒内再按为完整，之后隐藏。",
     "look.start.perf_overlay.label": "启动时显示性能面板 (F9)",
     "look.start.prompts.about": "游戏显示的按钮：按所连接的手柄（自动）、Xbox、PlayStation 或键盘按键。",

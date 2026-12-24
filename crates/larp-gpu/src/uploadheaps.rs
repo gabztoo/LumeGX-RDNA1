@@ -131,6 +131,22 @@ pub fn proxy() -> Option<&'static str> {
         .as_deref()
 }
 
+/// Whether a way of showing pictures that other programs' hooks have not been tried
+/// with (`what`, for the log, by its switch `switch`) is taken: `asked`, and no
+/// [`proxy`]. OptiScaler and the like stand between us and every present and every
+/// change of the swap chain's buffers.
+pub(crate) fn without_proxy(asked: bool, what: &str, switch: &str) -> bool {
+    alone(asked, proxy(), what, switch)
+}
+
+fn alone(asked: bool, proxy: Option<&str>, what: &str, switch: &str) -> bool {
+    let Some(proxy) = proxy.filter(|_| asked) else { return asked };
+    tracing::info!(
+        "{what}: off, as in 1.0.13, as a {proxy} beside LumeGX is loaded (another program's, such as OptiScaler); {switch} does not change that"
+    );
+    false
+}
+
 /// Windows' build number (`RtlGetVersion`, which no compatibility shim
 /// changes); 0 if not known.
 fn windows_build() -> u32 {
@@ -205,7 +221,7 @@ pub(crate) fn opt_in() -> OptIn {
 
 #[cfg(test)]
 mod tests {
-    use super::{NATIVE_FROM_BUILD, OptIn, loaded_modules, own_folder, proxy_beside, should_ask};
+    use super::{alone, NATIVE_FROM_BUILD, OptIn, loaded_modules, own_folder, proxy_beside, should_ask};
 
     #[test]
     fn a_proxy_is_a_dxgi_or_d3d12_in_our_own_folder_only() {
