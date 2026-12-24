@@ -38,20 +38,32 @@ static CLOCK: Mutex<Option<Clock>> = Mutex::new(None);
 /// The title's frame-rate cap (its settings' `video.frameRateLimit`), 0 while not known or none.
 static RATE: AtomicU32 = AtomicU32::new(0);
 static FRAME: AtomicU64 = AtomicU64::new(0);
-/// When the last frame began, for even pacing ([`even_pacing`]).
-static LAST_BEGIN: Mutex<Option<Instant>> = Mutex::new(None);
+/// When the last blocking wait for each kind of event ended, for even pacing ([`even_pacing`]).
+static ENDED: Mutex<[Option<Instant>; 3]> = Mutex::new([None; 3]);
 
-/// `LARP_EVEN_PACING=1`: frames begin at least one interval apart, never
-/// sooner to catch up (see [`wait`]). Off unless set. (Zelbrad/VIda-LARP 6426a77.)
+/// The title's blocking waits end at least one interval apart, never sooner to catch up
+/// (see [`wait`]). `LARP_EVEN_PACING=0` turns it off. (After Zelbrad/VIda-LARP 6426a77.)
 fn even_pacing() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("LARP_EVEN_PACING").is_ok_and(|v| v.trim() == "1");
-        if on {
-            tracing::info!("frame pacing: even (a frame begins at least one interval after the last, never sooner to catch up)");
+        let on = std::env::var("LARP_EVEN_PACING").map_or(true, |v| v.trim() != "0");
+        if !on {
+            tracing::info!("frame pacing: by the clock's ticks (a frame after a late one comes sooner than the cap, to catch up)");
         }
         on
     })
+}
+
+/// When the next wait may end: one interval after the last one's `ended`, or `now` where that
+/// has passed.
+fn even_end(ended: Option<Instant>, now: Instant, interval: Duration) -> Instant {
+    ended.map_or(now, |at| (at + interval).max(now))
+}
+
+/// What a wait that ended `now` is taken to have ended at: the time it was `due`, where it is
+/// only the sleep that ran a little over (that does not add up), else now.
+fn even_ended(due: Instant, now: Instant) -> Instant {
+    if now.saturating_duration_since(due) < Duration::from_millis(2) { due } else { now }
 }
 
 fn clock() -> std::sync::MutexGuard<'static, Option<Clock>> {
@@ -136,8 +148,12 @@ pub fn current() -> u64 {
 /// wait for it ended on.
 static LAST: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
+fn slot(kind: u32) -> usize {
+    (kind as usize).min(LAST.len() - 1)
+}
+
 fn last(kind: u32) -> &'static AtomicU64 {
-    &LAST[(kind as usize).min(LAST.len() - 1)]
+    &LAST[slot(kind)]
 }
 
 /// The next tick after now and after the last one a wait for `kind` ended
@@ -191,15 +207,18 @@ pub(crate) extern "system" fn wait(
     // tick that passed: sleeping on to the next one cost 17 ms of every
     // 730 ms frame (one run: "2.0 frame waits sleeping 16.8 ms"). Polls (a
     // time-out shorter than a tick) answer as before.
-    let even = origin && even_pacing() && limit >= clock_interval();
+    // (The title polls the origin and blocks on the flip before each present: that one paces it.)
+    let even = even_pacing() && limit >= clock_interval();
+    let mut due = None;
     if even {
-        // Even pacing (`LARP_EVEN_PACING=1`): a frame begins one interval after the last one
-        // began, or at once if it is late, but never sooner. On the grid a late frame is
-        // followed by one begun at once to catch up (presents 14 ms apart after 45 ms ones at a
-        // 33 ms cap), which frame generation shows as a judder.
-        let begun = *LAST_BEGIN.lock().unwrap_or_else(|e| e.into_inner());
+        // Even pacing: this wait ends one interval after the last one, or at once if it is
+        // late, but never sooner. On the grid a late frame was followed by one begun at once
+        // to catch up (presents 14 ms apart after 45 ms ones at a 33 ms cap): over the
+        // player's cap for that moment, and a judder with frame generation.
         let now = Instant::now();
-        wait = begun.map_or(Duration::ZERO, |b| (b + clock_interval()).saturating_duration_since(now));
+        let end = even_end(ENDED.lock().unwrap_or_else(|e| e.into_inner())[slot(kind)], now, clock_interval());
+        due = Some(end);
+        wait = end - now;
     } else if limit >= wait
         && tick > last(kind).load(Ordering::Relaxed) + 1
     {
@@ -214,13 +233,8 @@ pub(crate) extern "system" fn wait(
     } else {
         std::thread::sleep(wait);
         last(kind).fetch_max(tick, Ordering::Relaxed);
-        if even {
-            // The begin kept on the even schedule when on time (the sleep's few hundred
-            // microseconds over do not add up), moved to now when late.
-            let now = Instant::now();
-            let mut begun = LAST_BEGIN.lock().unwrap_or_else(|e| e.into_inner());
-            let target = begun.map_or(now, |b| b + clock_interval());
-            *begun = Some(if now.saturating_duration_since(target) < Duration::from_millis(2) { target } else { now });
+        if let Some(due) = due {
+            ENDED.lock().unwrap_or_else(|e| e.into_inner())[slot(kind)] = Some(even_ended(due, Instant::now()));
         }
         S_OK
     };
@@ -280,6 +294,38 @@ pub(crate) extern "system" fn statistics(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Frames that take the title `work` ms each: from one present to the next, ms.
+    fn presents(work: &[u64]) -> Vec<f64> {
+        let interval = Duration::from_micros(33_333);
+        let mut now = Instant::now();
+        let (mut ended, mut before) = (None, now);
+        let mut steps = Vec::new();
+        for &work in work {
+            now += Duration::from_millis(work);
+            let due = even_end(ended, now, interval);
+            // The sleep runs a little over.
+            now = if due > now { due + Duration::from_micros(400) } else { now };
+            ended = Some(even_ended(due, now));
+            steps.push((now - before).as_secs_f64() * 1e3);
+            before = now;
+        }
+        steps.split_off(1)
+    }
+
+    #[test]
+    fn a_late_frame_is_not_made_up_for_over_the_cap() {
+        let steps = presents(&[20, 20, 20, 45, 20, 20, 230, 20, 10, 5, 36, 20, 20]);
+        assert!(steps.iter().all(|&ms| ms > 32.9), "{steps:?}");
+        assert!((steps[2] - 44.6).abs() < 0.5 && (steps[5] - 229.6).abs() < 0.5, "{steps:?}");
+    }
+
+    #[test]
+    fn the_cap_is_met_and_the_sleeps_over_do_not_add_up() {
+        let steps = presents(&[20; 301]);
+        let mean = steps.iter().sum::<f64>() / steps.len() as f64;
+        assert!((mean - 33.333).abs() < 0.01, "{mean}");
+    }
 
     #[test]
     fn a_cap_the_display_cannot_divide_is_kept() {
