@@ -33,6 +33,19 @@ uint simple_steps(float3 o, float3 n, float3 d, uint first) {
     return met;
 }
 
+#ifdef SIMPLE_COLOUR
+// Light `c` with its colour at a share of its strength, its luminance as it is. The light that goes round a room comes from
+// what the camera saw of it, over and over off the same coloured surfaces: it has about twice the colour (in EV) of the
+// ray-traced light of the same rooms.
+static const float COLOUR_SHARE = 0.6;
+float3 less_coloured(float3 c) {
+    float l = dot(c, LUMA);
+    if (!(l > 1e-12) || !(l < 1e20)) return c;
+    float3 x = pow(max(c / l, 1e-3), COLOUR_SHARE);
+    return x * (l / dot(x, LUMA));
+}
+#endif
+
 // A group a probe slot, a thread a texel. By full day outside each four threads look one way, somewhere else within it each
 // frame; otherwise the light of the air about the surface.
 [numthreads(8, 8, 1)]
@@ -77,8 +90,15 @@ void simple_probes(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi
         if (gi < a) simple_open[gi] += simple_open[gi + a];
         GroupMemoryBarrierWithGroupSync();
     }
+#ifdef SIMPLE_COLOUR
+    if (inside && mend_on()) light = less_coloured(light);
+#endif
     float2 on_it = simple_open[0].zw;
     if (on_it.x > 0) light *= clamp(dot(due, LUMA) * on_it.y / on_it.x, 0.25, 4);
+#ifdef SIMPLE_STEADY
+    float steady = steady_factor(dot(due, LUMA), inside, levels.sky, day);
+    light *= steady;
+#endif
     if (day > 0 && levels.sky > 0) {
         float2 open = simple_open[0].xy;
         uint way = met == 0 ? OCC_WAY_OPEN : blocked ? OCC_WAY_BLOCKED : OCC_WAY_UNSEEN;
@@ -98,6 +118,17 @@ void simple_probes(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi
         GroupMemoryBarrierWithGroupSync();
     }
     if (gi != 0) return;
+#ifdef SIMPLE_LEVELS
+    if (active && inv_k > 0 && inv_k < 1e20 && (hygiene & HY_HOLD) == 0) {
+        uint material = has_stencil != 0 ? stencil[clamp(pixel, 0, int2(size) - 1)].g : 0;
+        float level = dot((lights[0].rgb + lights[1].rgb) / 64, LUMA) / inv_k;
+#ifdef SIMPLE_STEADY
+        levels_count(day < 1 ? level / steady : level, level, inside, surface, n, material);
+#else
+        levels_count(level, level, inside, surface, n, material);
+#endif
+    }
+#endif
     air_told(p, active, inside);
     if (active) {
         means.Store(p * 4, e5((lights[0].rgb + lights[1].rgb) / 64));

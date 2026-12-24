@@ -10,7 +10,11 @@ mod cost;
 mod held;
 mod levels;
 mod normal;
+mod recorded;
 mod rooms;
+mod signs;
+mod skips;
+mod steady;
 
 const W: u32 = 1920;
 const H: u32 = 1072;
@@ -36,6 +40,7 @@ fn unit(a: V3) -> V3 {
 }
 
 /// A solid box of one colour.
+#[derive(Clone)]
 struct Solid(V3, V3, f32);
 /// What the cameras look at.
 #[derive(Default)]
@@ -51,6 +56,8 @@ struct Scene {
     glow: Vec<(usize, f32)>,
     /// The solid that is the player's figure.
     figure: Option<usize>,
+    /// The solids that are not grey: their colour and glow by channel.
+    tints: Vec<(usize, V3)>,
     /// The light of the distant ground where it is over 250.
     ground: f32,
     /// Clouds over all of the sky: no sun, the sky alike on every side.
@@ -147,6 +154,9 @@ impl Scene {
             }
         }
         l
+    }
+    fn tint(&self, i: usize) -> V3 {
+        self.tints.iter().find(|t| t.0 == i).map_or([1.0; 3], |t| t.1)
     }
     fn glows(&self, i: usize) -> f32 {
         self.glow.iter().find(|g| g.0 == i).map_or(0.0, |g| g.1)
@@ -265,6 +275,8 @@ struct Seen {
     records: Vec<u32>,
     /// A texel of the kept colour: its light but the probes', its colour, its probe, its depth.
     lit: std::rc::Rc<Vec<(f32, f32, u32, f32)>>,
+    /// The same texels' tints, where anything has one.
+    tint: Option<std::rc::Rc<Vec<V3>>>,
     /// Each probe's place and normal.
     at: Vec<Option<(V3, V3)>>,
 }
@@ -275,6 +287,10 @@ const NOW: [&str; 7] = ["WORLD_CACHE", "OCC_OWN", "OCC_START", "OCC_THIN", "OCC_
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Way {
     Simple,
+    /// The simple light that keeps what glows whole.
+    Glowing,
+    /// The simple light held steady, its levels counted.
+    Steady,
     Trace,
     /// The trace as in play, with the parts of the lighting set that keep light by its place.
     Now,
@@ -313,6 +329,7 @@ struct Bench {
     means: Vec<f32>,
     /// The picture of the frame before, but for its probes' light.
     before: Option<std::rc::Rc<Vec<(f32, f32, u32, f32)>>>,
+    tint_before: Option<std::rc::Rc<Vec<V3>>>,
     /// How many times a frame's passes are recorded, and the milliseconds they took on the card.
     repeat: u32,
     /// Probes a tile.
@@ -324,6 +341,22 @@ struct Bench {
     /// The probes' light of the frame before as the title's resolve has it.
     words: Vec<u32>,
     took: f64,
+    /// The steps of a ray on screen.
+    steps: u32,
+    /// Asked for: what the trace writes for the filter, each texel's light and its ray's length (its means are not
+    /// written then).
+    texels: Option<Vec<u8>>,
+}
+
+/// The text with the light kept by place, or the simple light, from the files LARP_BENCH_KEPT and LARP_BENCH_SIMPLE name.
+fn tried(mut text: String) -> String {
+    for (name, now) in [("LARP_BENCH_KEPT", include_str!("../../screenprobes_kept.hlsli")), ("LARP_BENCH_SIMPLE", include_str!("../../screenprobes_simple.hlsl"))] {
+        if let Ok(f) = std::env::var(name) {
+            assert!(text.contains(now), "{name}");
+            text = text.replace(now, &std::fs::read_to_string(f).expect(name));
+        }
+    }
+    text
 }
 
 impl Bench {
@@ -335,7 +368,9 @@ impl Bench {
     }
     fn on(card: Card, way: Way, day: f32, scene: Scene) -> Bench {
         let text = match way {
-            Way::Simple => super::source(),
+            Way::Simple => tried(super::mended().to_owned() + &super::text(true, false, false)),
+            Way::Glowing => super::mended().to_owned() + &super::text(false, false, false),
+            Way::Steady => super::mended().to_owned() + &super::text(true, true, true),
             Way::Trace => source_with(true, false, &["OCC_OWN", "OCC_START", "OCC_THIN", "OCC_NO_BODIES"]),
             Way::Now => source_with(true, false, &NOW),
             Way::Before => source_with(true, false, &[&[traced::WHOLE], &NOW[..]].concat()),
@@ -346,10 +381,13 @@ impl Bench {
             (card.pso(&text, s!("occ_solid")), [W.div_ceil(16), H.div_ceil(16), 1], true),
         ];
         let kept_steps = || kept::tests::steps(&card, &text, (W, H)).into_iter().map(|(p, g)| (p, g, true));
+        let traced = (!way.simple()).then(|| traced::Traced::new(&card.device, &card.pass.root, &card.pass.root_bytes, &text).expect("the trace"));
+        let traced_steps = || [(card.pso(&text, s!("keep_view")), TRACED, true)].into_iter();
         let (mut passes, light) = match way {
-            Way::Simple => (
+            Way::Simple | Way::Glowing | Way::Steady => (
                 vec![],
                 kept_steps()
+                    .chain((way == Way::Steady).then(|| (card.pso(&text, s!("simple_level")), [1, 1, 1], true)))
                     .chain([(card.pso(&text, s!("simple_probes")), [PROBES, 1, 1], true), (card.pso(&text, s!("keep_view")), [W.div_ceil(16), H.div_ceil(16), 1], true)])
                     .collect::<Vec<_>>(),
             ),
@@ -369,7 +407,7 @@ impl Bench {
         let store = way.in_play().then(|| (card.buffer(&vec![0u8; 163_840 * 64 + 512]), [card.pso(&text, s!("cache_room")), card.pso(&text, s!("cache_fill"))], consts()));
         // (No haze in the house: lit by the sky, it would light a dark room.)
         let haze = if scene.rooms.is_empty() { 0.004 } else { 0.0 };
-        Bench { card, way, scene, cube, day, haze, passes, sky, occ, frame: 1, means: vec![0.0; PROBES as usize], before: None, repeat: 1, sets: 1, openings: Vec::new(), store, words: vec![0; PROBES as usize], took: 0.0 }
+        Bench { card, way, scene, cube, day, haze, passes, traced, sky, occ, frame: 1, means: vec![0.0; PROBES as usize], before: None, tint_before: None, repeat: 1, sets: 1, openings: Vec::new(), store, words: vec![0; PROBES as usize], took: 0.0, steps: STEPS, texels: None }
     }
 
     fn look(&self, eye: V3, yaw: f32) -> Seen {
@@ -382,6 +420,7 @@ impl Bench {
         let n8 = |n: V3| (0..3).fold(0u32, |w, k| w | (((n[k] * 0.5 + 0.5) * 255.0).round() as u32) << (8 * k));
         let (mut depth, mut albedo, mut stencil, mut lit) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let mut records = vec![0u32; (PROBES * 3) as usize];
+        let mut tint = Vec::new();
         let mut at = vec![None; PROBES as usize];
         // Each pixel's ray, what it meets and the light straight on it (every second pixel of every second row), on a few
         // threads.
@@ -413,11 +452,13 @@ impl Bench {
                 };
                 let figure = got.is_some_and(|h| self.scene.figure == Some(h.3));
                 stencil.extend([0u32, if got.is_some_and(indoors) { INTERIOR_BITS } else { 0 } | if figure { 0x41 } else { 0 }]);
-                let c = got.map_or(0, |h| (h.2.powf(1.0 / 2.2) * 255.0).round() as u8);
-                albedo.extend([c, c, c, 255]);
+                let of = got.map_or([1.0; 3], |h| self.scene.tint(h.3));
+                albedo.extend(of.map(|t| got.map_or(0, |h| ((h.2 * t).powf(1.0 / 2.2) * 255.0).round() as u8)));
+                albedo.push(255);
                 let probe = (y / TILE) * ACROSS + x / TILE;
                 if x % 2 == 0 && y % 2 == 0 {
-                    let air = sky_at(unit(d), self.day, self.scene.ground);
+                    tint.push(of);
+                    let air = sky_at(unit(d), self.day, self.scene.ground, self.scene.overcast);
                     lit.push(match got {
                         None => (air, 0.0, 0, 0.0),
                         Some((z, _, rho, _)) => {
@@ -453,6 +494,7 @@ impl Bench {
             globals: card.input(&bytes32(&globals)),
             records,
             lit: std::rc::Rc::new(lit),
+            tint: (!self.scene.tints.is_empty()).then(|| std::rc::Rc::new(tint)),
             at,
         }
     }
@@ -463,13 +505,19 @@ impl Bench {
         let card = &self.card;
         let had = self.before.replace(seen.lit.clone());
         let have_history = u32::from(had.is_some());
+        let tint = self.tint_before.replace(seen.tint.clone().unwrap_or_default());
+        let tint = if have_history == 1 { tint.unwrap_or_default() } else { seen.tint.clone().unwrap_or_default() };
         let lit: Vec<u8> = had
             .unwrap_or_else(|| seen.lit.clone())
             .iter()
-            .flat_map(|&(own, rho, probe, z)| {
-                let l = half_bits(own / K + rho * self.means[probe as usize]).to_le_bytes();
+            .enumerate()
+            .flat_map(|(i, &(own, rho, probe, z))| {
+                let l: [[u8; 2]; 3] = match tint.get(i) {
+                    None => [half_bits(own / K + rho * self.means[probe as usize]).to_le_bytes(); 3],
+                    Some(t) => std::array::from_fn(|c| half_bits(t[c] * (own / K + rho * self.colour(probe as usize)[c])).to_le_bytes()),
+                };
                 let z = half_bits(z).to_le_bytes();
-                [l[0], l[1], l[0], l[1], l[0], l[1], z[0], z[1]]
+                [l[0][0], l[0][1], l[1][0], l[1][1], l[2][0], l[2][1], z[0], z[1]]
             })
             .collect();
         let lit = card.texture(W / 2, H / 2, DXGI_FORMAT_R16G16B16A16_FLOAT, 8, &lit, true);
@@ -492,7 +540,7 @@ impl Bench {
         (c[8], c[9], c[10], c[11], c[12]) = (self.steps, REACH.to_bits(), W / 2, H / 2, INTERIOR_BITS);
         c[6] = have_history;
         (c[13], c[14], c[15], c[16], c[17], c[23]) = (1, 1, 1, TILE, 1, self.sets);
-        let hygiene = if self.way == Way::Simple {
+        let hygiene = if self.way.simple() {
             HY_JITTER | HY_OCC_QUICK | HY_REPROJECT | HY_EYE
         } else {
             HY_EXPIRE | HY_SUN | HY_SCRUB | HY_SCALE | HY_JITTER | HY_SKY_CUBE | HY_ROBUST | HY_REJECT_FILL | HY_OCC_QUICK | HY_LOCAL_CAP | HY_OPEN_SOLID
@@ -612,6 +660,12 @@ impl Bench {
         let got = card.read(&means, 0, u64::from(PROBES) * 4);
         self.words = got.chunks_exact(4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
         self.means = self.words.iter().map(|w| (w >> 9 & 511) as f32 * 2f32.powi((w >> 27) as i32 - 24)).collect();
+    }
+
+    /// A probe's light of the frame before, by channel.
+    fn colour(&self, probe: usize) -> V3 {
+        let w = self.words[probe];
+        std::array::from_fn(|c| (w >> (9 * c) & 511) as f32 * 2f32.powi((w >> 27) as i32 - 24))
     }
 
     /// `frames` of `seen`, and the light at each of the places over the last 16.
