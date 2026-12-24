@@ -51,11 +51,12 @@ static NAMED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 static CARD: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
 /// Every crash record from now on names `build` and the run, with its play
-/// log where the launcher keeps one.
+/// log where the launcher keeps one, and Wine where it runs under it.
 pub fn crash_records_name(build: &str) {
     let (run, launcher) = larp_core::runlog::this_run();
     let log = if *launcher { larp_core::runlog::kept_name(run) } else { "not kept".to_owned() };
-    let _ = NAMED.set(format!(", {build}, run {run}, play log {log}"));
+    let wine = larp_core::wine::mark().map(|w| format!(", under {w}")).unwrap_or_default();
+    let _ = NAMED.set(format!(", {build}, run {run}, play log {log}{wine}"));
 }
 
 /// Every crash record from now on names the card and its driver, `card`.
@@ -881,7 +882,7 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool, sta
         }
     }
     if to_file {
-        let said = pointed_to(context) + &damaged_files() + &title_output();
+        let said = pointed_to(context) + &larp_core::refused::line() + &damaged_files() + &title_output();
         eprint!("{said}");
         text.push_str(&said);
         append_to_log(&text);

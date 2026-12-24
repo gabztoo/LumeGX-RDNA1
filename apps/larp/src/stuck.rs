@@ -4,8 +4,9 @@
 //! From three seconds on, once a second:
 //! - title threads that turn in a table lookup without an end are let out of it
 //!   (`larp_loader::spin`; `LARP_PROBE_FREE=0` only tells of them);
-//! - the title's two pools of job workers are read: jobs ready while workers sleep get their
-//!   workers woken, by the title's own events (`LARP_JOB_WAKE=0` only tells), and what the pools
+//! - the title's four pools of job workers are read: jobs ready while workers sleep get their
+//!   workers woken, by the title's own events (`LARP_JOB_WAKE=0` only tells; `LARP_WAKE_POOLS=2`:
+//!   those of the first two pools alone, as before), and what the pools
 //!   hold is said once, so that a stall with every worker asleep names itself.
 //!
 //! A lookup left once is likely to be met again in the next frames (the object is still in the
@@ -165,22 +166,33 @@ unsafe fn pool(at: usize, number: u32) -> Option<Pool> {
 }
 
 impl Pool {
+    fn said(self, number: u32) -> String {
+        format!("pool {number}: {} of {} workers busy, {} jobs ready", self.busy, self.workers, self.ready)
+    }
     /// The workers to have busy where jobs are ready and workers asleep.
     fn wanted(self) -> Option<u32> {
         (self.ready != 0 && self.busy < self.workers).then(|| self.busy.saturating_add(self.ready).min(self.workers))
     }
 }
 
+/// How many of the title's `count` pools have their workers woken (`LARP_WAKE_POOLS`): all, or the
+/// first so many. The others are told of alone.
+fn wakes(asked: Option<&str>, count: u32) -> u32 {
+    asked.and_then(|v| v.trim().parse().ok()).map_or(count, |n: u32| n.min(count))
+}
+
 fn look_at_pools(base: usize, p: &JobPools, first: bool) {
     static WAKE: OnceLock<bool> = OnceLock::new();
     static WOKEN: AtomicU32 = AtomicU32::new(0);
+    static POOLS: OnceLock<u32> = OnceLock::new();
+    let woken = *POOLS.get_or_init(|| wakes(std::env::var("LARP_WAKE_POOLS").ok().as_deref(), p.count));
     let mut said = Vec::new();
-    for number in 0..2u32 {
+    for number in 0..p.count {
         let at = base + p.pools + number as usize * 0x40;
         // SAFETY: the table is for this exact image; the pools are words of its data.
         let Some(pool) = (unsafe { pool(at, number) }) else { continue };
-        said.push(format!("{} of {} workers busy, {} jobs ready", pool.busy, pool.workers, pool.ready));
-        let Some(wanted) = pool.wanted() else { continue };
+        said.push(pool.said(number));
+        let Some(wanted) = pool.wanted().filter(|_| number < woken) else { continue };
         // SAFETY: the title's own code, checked before the call.
         let entry = unsafe { std::slice::from_raw_parts((base + p.wake.rva) as *const u8, p.wake.entry.len()) };
         if entry != p.wake.entry || !*WAKE.get_or_init(|| on("LARP_JOB_WAKE")) {
@@ -270,6 +282,7 @@ mod tests {
         assert_eq!(read.and_then(Pool::wanted), Some(3));
         // SAFETY: as above.
         assert_eq!(unsafe { pool(at, 0) }, None, "another's number");
+        assert_eq!(read.map(|p| p.said(1)).as_deref(), Some("pool 1: 1 of 4 workers busy, 2 jobs ready"));
         assert_eq!(Pool { workers: 4, busy: 4, ready: 9 }.wanted(), None);
         assert_eq!(Pool { workers: 4, busy: 0, ready: 0 }.wanted(), None);
     }

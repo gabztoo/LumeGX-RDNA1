@@ -434,6 +434,47 @@ struct DeferredMesh {
     /// With device-removed data on: its pipeline's name, noted before each of its commands in
     /// the batch ([`note_batched`]).
     note: Option<String>,
+    /// With `LARP_MESH_ZONES=1` and the card's times on: the names of its compute pass's and its
+    /// draw's pipelines, each a zone of the card's time of its own in the batch ([`mesh_zone`]).
+    zones: Option<(&'static str, &'static str)>,
+}
+
+/// `LARP_MESH_ZONES=1` (a diagnostic switch for `LARP_CARD_TIMES=1`, nothing changes in what is
+/// drawn): the card's time of each batched mesh execution's compute pass and draw goes under its
+/// pipeline's name ("mesh records compute: ...", "mesh records draws: ..."), not under the
+/// batch's one zone; one timestamp more where the pipeline changes within a batch.
+fn mesh_zones() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_MESH_ZONES").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// The zone of `it`'s compute pass (`draw` false) or draw in the batch ([`mesh_zones`]).
+fn mesh_zone(list: &HostList, it: &DeferredMesh, draw: bool) {
+    let Some((compute, drawn)) = it.zones else { return };
+    let (name, tag, kind) = if draw { (drawn, 0x6d64_0000_0000_0000u64, "draws") } else { (compute, 0x6d63_0000_0000_0000u64, "compute") };
+    crate::cardzones::mark(list, name.as_ptr() as u64 ^ tag, || {
+        std::borrow::Cow::Owned(format!("mesh records {kind}: {}", name.strip_prefix("draws: ").unwrap_or(name)))
+    });
+}
+
+impl DeferredMesh {
+    /// Sets the draw's pipeline `pso` with its depth bias, as far as the list has not both from
+    /// `prior`, the draw before it.
+    ///
+    /// # Safety
+    /// `list` is open, and `pso` is the item's.
+    unsafe fn set_draw_pipeline(&self, list: &HostList, pso: &ID3D12PipelineState, prior: Option<&DeferredMesh>) {
+        let of = |pso: &ID3D12PipelineState, bias| Bound::new(pso.as_raw() as usize, bias);
+        let mut has = prior.and_then(|p| Some(of(&p.draw.as_ref()?.0, p.bias))).unwrap_or_default();
+        let (pipeline, bias) = has.turn(of(pso, self.bias));
+        if pipeline {
+            // SAFETY: the caller's.
+            self.first[1].run(|| unsafe { list.list().SetPipelineState(pso) });
+        }
+        if let Some(bias) = bias {
+            bias.set(list.list9());
+        }
+    }
 }
 
 /// Keep a batch going across stencil reference changes (`LARP_MESH_BATCH_STENCIL=0` turns it off).
@@ -5412,7 +5453,10 @@ impl State {
         if compute || crate::cardzones::draws_by_pipeline() {
             crate::cardzones::mark(list, p.pso.as_raw() as u64, || crate::cardzones::pipeline(p));
         } else {
-            crate::cardzones::mark(list, self.targets_key | 2, || self.targets_name());
+            // (For a lost card alone the first pipeline says more than the targets' size, and is a name kept.)
+            crate::cardzones::mark(list, self.targets_key | 2, || {
+                if crate::cardzones::on() { self.targets_name() } else { crate::cardzones::pipeline(p) }
+            });
         }
         let l = &list.list();
         CAST_USE.with_borrow_mut(CastUse::clear);
@@ -7832,6 +7876,8 @@ impl State {
             note: crate::host::dred_on().then(|| format!("{} | state at its bind:{}", p.name, self.op_text(String::new(), false))),
             #[cfg(not(feature = "diagnostics"))]
             note: crate::host::dred_on().then(|| p.name.clone()),
+            zones: (mesh_zones() && crate::cardzones::on())
+                .then(|| (crate::cardzones::pipeline_name(&r.cs), crate::cardzones::pipeline_name(p))),
         };
         crate::meshsteps::lap(crate::meshsteps::Step::D_COM);
         if crate::meshsteps::on() {
@@ -7989,6 +8035,7 @@ impl State {
                     if !prior.is_some_and(|p| p.cs.0.as_raw() == it.cs.0.as_raw()) {
                         it.first[0].run(|| l.SetPipelineState(&it.cs.0));
                     }
+                    mesh_zone(list, it, false);
                     note_batched(list, it, "compute");
                     l.ExecuteIndirect(signature, 1, res, *at + crate::indirect::BATCH_DISPATCH_WORDS_AT, None, 0);
                     prev = Some(it);
@@ -8022,6 +8069,7 @@ impl State {
                     it.first[0].run(|| l.SetPipelineState(&it.cs.0));
                 }
                 lap(Step::C_PSO);
+                mesh_zone(list, it, false);
                 note_batched(list, it, "compute");
                 l.ExecuteIndirect(signature, 1, res, *at, None, 0);
                 lap(Step::C_EXEC);
@@ -8094,6 +8142,7 @@ impl State {
                 replay_args(l, false, &it.graphics_args, Some(param), prior.filter(|_| same_root).map(|p| before(p, false)));
                 it.set_draw_pipeline(list, pso, prior);
                 lap(Step::G_PSO);
+                mesh_zone(list, it, true);
                 note_batched(list, it, "draw");
                 l.ExecuteIndirect(signature, 1, res, *at + crate::indirect::BATCH_DRAW_AT, None, 0);
                 lap(Step::G_EXEC);

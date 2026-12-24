@@ -14,6 +14,8 @@
 //! thread (its id and name), what it waits for, where, and for how long;
 //! and the state of the locks it can look at without waiting (the guards'
 //! and the journal's: held or free, and the thread that last took each).
+//! From five seconds on the card is asked about as well: one that is lost ends the run
+//! (`crate::lastword`).
 //! One run stopped for 4 min 30 s with nothing said; this says who waits for
 //! whom.
 
@@ -75,6 +77,7 @@ pub(crate) enum Making {
     Resource = 1,
     Submission,
     Upscaler,
+    FrameGeneration,
 }
 
 /// Calls of title threads that got something done ([`title_call`], [`progress`]).
@@ -135,7 +138,9 @@ impl SlowFrame {
 
     /// A look at `now`: whether the watchdog is fed for the frame under way.
     pub(crate) fn feeds(&mut self, now: std::time::Instant) -> bool {
-        self.look(now, crate::frame::current(), PROGRESS.load(Relaxed), in_title_call())
+        let feeds = self.look(now, crate::frame::current(), PROGRESS.load(Relaxed), in_title_call());
+        // (A driver that does not say whether the card is lost: nothing speaks for the frame.)
+        feeds && !crate::lastword::unanswered()
     }
 
     fn look(&mut self, now: std::time::Instant, frame: u64, progress: u64, in_call: bool) -> bool {
@@ -452,6 +457,59 @@ impl Short {
     }
 }
 
+/// When the title went on after a stall whose stacks were being written: that takes the watching
+/// thread seconds on a busy or slow PC, and it would take the time it was at it for the stall's.
+struct WentOn {
+    /// The frame that stood still; `u64::MAX`: none is asked about.
+    frame: AtomicU64,
+    /// When the next one began ([`now_ms`]); 0: not yet.
+    at_ms: AtomicU64,
+}
+
+static WENT_ON: WentOn = WentOn::new();
+
+impl WentOn {
+    const fn new() -> WentOn {
+        WentOn { frame: AtomicU64::new(u64::MAX), at_ms: AtomicU64::new(0) }
+    }
+
+    /// `frame` stands still: when it goes on is asked for later.
+    fn ask(&self, frame: u64) {
+        self.at_ms.store(0, Relaxed);
+        self.frame.store(frame, Relaxed);
+    }
+
+    /// The title was at frame `current` after [`WentOn::ask`]: one that began right before it is
+    /// not waited for.
+    fn asked(&self, frame: u64, current: u64, now_ms: u64) {
+        if current != frame && self.at_ms.load(Relaxed) == 0 {
+            self.at_ms.store(now_ms.max(1), Relaxed);
+        }
+    }
+
+    /// Frame `frame` begins at the time `now` gives, asked only after a stall.
+    fn begins(&self, frame: u64, now: impl Fn() -> u64) {
+        if self.frame.load(Relaxed) == frame.wrapping_sub(1) {
+            self.at_ms.store(now().max(1), Relaxed);
+            self.frame.store(u64::MAX, Relaxed);
+        }
+    }
+
+    /// How long a stall seen to begin at `since_ms` and to be over by `now_ms` lasted.
+    fn lasted(&self, since_ms: u64, now_ms: u64) -> u64 {
+        match self.at_ms.load(Relaxed) {
+            0 => now_ms,
+            at => at.min(now_ms),
+        }
+        .saturating_sub(since_ms)
+    }
+}
+
+/// Frame `frame` begins (`crate::frame`).
+pub(crate) fn frame_begins(frame: u64) {
+    WENT_ON.begins(frame, now_ms);
+}
+
 /// Starts the thread that watches for stalls, once.
 pub(crate) fn start() {
     static ONCE: std::sync::Once = std::sync::Once::new();
@@ -469,8 +527,13 @@ pub(crate) fn start() {
             let mut said = 0;
             let mut short = Short::default();
             let mut short_said = false;
+            let mut since_ms = now_ms();
+            // What the last stacks took to write.
+            let mut wrote_ms = 0;
             // Threads at a pipeline in the stall under way.
             let mut at_pipeline = None;
+            // How old the stall was as the card was last asked about.
+            let mut card_asked = 0;
             loop {
                 std::thread::sleep(std::time::Duration::from_millis(100));
                 COARSE.store(now_ms(), Relaxed);
@@ -478,7 +541,10 @@ pub(crate) fn start() {
                 let now = crate::frame::current();
                 if now != frame {
                     if std::mem::take(&mut short_said) {
-                        tracing::warn!("stall: frame {frame} went on after about {} ms", since.elapsed().as_millis());
+                        tracing::warn!(
+                            "stall: frame {frame} went on after about {} ms (every thread's stack took {wrote_ms} ms to write)",
+                            WENT_ON.lasted(since_ms, now_ms())
+                        );
                     }
                     if let Some(threads) = at_pipeline.take() {
                         tracing::info!(
@@ -489,7 +555,9 @@ pub(crate) fn start() {
                         );
                     }
                     short.look(0, short_ms(), now_ms(), 0);
+                    card_asked = 0;
                     (frame, since, said) = (now, std::time::Instant::now(), 0);
+                    since_ms = now_ms();
                     continue;
                 }
                 let quiet = since.elapsed().as_millis() as u64;
@@ -498,15 +566,23 @@ pub(crate) fn start() {
                 {
                     look(quiet);
                 }
+                // With every thread in a call of the driver's no wait of ours finds a lost card.
+                if crate::lastword::asks(quiet, &mut card_asked) {
+                    crate::lastword::ask(quiet);
+                }
                 let (threads, longest) = at_pipelines();
                 match short.look(quiet, short_ms(), now_ms(), longest) {
                     Look::Nothing => {}
                     Look::Pipeline => at_pipeline = Some(threads),
                     Look::Stacks => {
                         short_said = true;
+                        WENT_ON.ask(frame);
+                        WENT_ON.asked(frame, crate::frame::current(), now_ms());
                         say(&format!("a short one: no frame begun for {quiet} ms (frame {frame})"));
                         if let Some(dump) = STACKS.get() {
+                            let begun = now_ms();
                             dump();
+                            wrote_ms = now_ms() - begun;
                         }
                     }
                 }
@@ -694,7 +770,26 @@ pub(crate) fn say(why: &str) {
 
 #[cfg(test)]
 mod short_tests {
-    use super::{Look, Short};
+    use super::{Look, Short, WentOn};
+
+    /// The time the stacks took to write is not the stall's.
+    #[test]
+    fn a_stall_ends_where_the_next_frame_begins() {
+        let w = WentOn::new();
+        w.begins(8, || unreachable!("nobody asked"));
+        w.ask(8);
+        assert_eq!(w.lasted(1_000, 1_400), 400, "it still stands");
+        w.begins(9, || 1_700);
+        w.begins(10, || unreachable!("the first one after it counts"));
+        assert_eq!(w.lasted(1_000, 42_000), 700);
+        // One more, over before the stacks were begun.
+        w.ask(20);
+        w.asked(20, 21, 50_300);
+        assert_eq!(w.lasted(50_000, 58_000), 300);
+        w.ask(30);
+        w.asked(30, 30, 60_300);
+        assert_eq!(w.lasted(60_000, 60_900), 900, "it stood on");
+    }
 
     /// [`Short::look`] with no thread at a pipeline: whether it says every thread's stack.
     trait Says {

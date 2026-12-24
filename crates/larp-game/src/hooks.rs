@@ -462,6 +462,7 @@ pub struct Watchdog {
 #[derive(Debug, Clone, Copy)]
 pub struct JobPools {
     pub pools: usize,
+    pub count: u32,
     pub wake: Function,
 }
 
@@ -1054,6 +1055,18 @@ pub struct DescriptorTables {
     pub table_at: usize,
 }
 
+/// The records of the lamps the card lights with.
+#[derive(Debug, Clone, Copy)]
+pub struct LightRecords {
+    /// Offset in the image of the pointer to their ring (two buffers of 384 records of 512 bytes,
+    /// one a frame; made by `light_create_resources`): its first words point to the buffers, each
+    /// with its memory at +0x18.
+    pub ring: usize,
+    /// Offset in the image of how many records the last pass wrote (u32). `light_pass_deferred`
+    /// writes records 0 to that number in order, closes its lock, and then stores the number.
+    pub count: usize,
+}
+
 /// The render phases of a frame: the stretches the title's render thread
 /// and its recording workers record one after another, each a numbered
 /// kind of work.
@@ -1615,6 +1628,7 @@ pub struct Hooks {
     pub fence_wait: Option<FenceWait>,
     pub global_tables: Option<GlobalTables>,
     pub descriptor_tables: Option<DescriptorTables>,
+    pub light_records: Option<LightRecords>,
     pub wcheap: Option<WcHeapWrites>,
     pub upscaler_mode: Option<UpscalerMode>,
     pub capacities: Option<Capacities>,
@@ -1914,6 +1928,7 @@ const HOOKS: &[Hooks] = &[Hooks {
     watchdog: Some(Watchdog { fed: 0x71B_6338, told: 0x71B_6348, for_render: 0x23C_F620 }),
     job_pools: Some(JobPools {
         pools: 0x71B_FD00,
+        count: 4,
         // push r14, rsi, rdi, rbp, rbx; sub rsp, 20h; mov esi, [rcx+14h].
         wake: Function { rva: 0x4DA_4240, entry: &[0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x8B, 0x71, 0x14], rip_relative: &[] },
     }),
@@ -1989,6 +2004,7 @@ const HOOKS: &[Hooks] = &[Hooks {
         written: 0x765_1190,
         blocks: 62,
     }),
+    light_records: Some(LightRecords { ring: 0x8FD_C530, count: 0x876_9D2C }),
     descriptor_tables: Some(DescriptorTables {
         // Each begins with eight pushes and the frame's allocation; the
         // first four pushes (r15, r14, r13, r12) are displaced.

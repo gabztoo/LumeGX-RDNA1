@@ -234,11 +234,13 @@ pub(crate) extern "system" fn wait(
     if origin && (hr == S_OK || flags & TOKEN_ON_TIMEOUT != 0) {
         // Tokens count frames (consecutive), not ticks.
         let frame = FRAME.fetch_add(1, Ordering::Relaxed) + 1;
+        crate::stall::frame_begins(frame);
         // The title's frame as it begins one: the origin event's new token.
         larp_tracy::frame_mark_named!("title frame (origin event)");
         crate::host::tick();
         #[cfg(not(feature = "diagnostics"))]
         crate::draw::heap_ahead();
+        crate::firsttargets::frame();
         crate::stall::start();
         crate::reflex::submit_begin();
         if !token.is_null() {

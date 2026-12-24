@@ -259,6 +259,7 @@ pub fn run(
     crate::hooks::global_tables(&hash, image.base());
     crate::hooks::descriptor_tables(&hash, image.base());
     crate::hooks::wcheap_final(&hash, image.base());
+    crate::hooks::light_records(&hash, image.base());
     dlss(&hash, &image)?;
     crate::hooks::view_pool_free(&hash, image.base());
     crate::hooks::rt_scene_pass(&hash, image.base());

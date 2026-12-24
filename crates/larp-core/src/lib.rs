@@ -21,6 +21,8 @@ pub mod refused;
 pub mod runlog;
 pub mod stack;
 pub mod switch;
+#[cfg(windows)]
+pub mod wine;
 
 pub use config::Config;
 pub use policy::{PolicyError, ensure_outside_repo};

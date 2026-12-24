@@ -87,7 +87,7 @@
 use crate::host::HostList;
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_READBACK, D3D12_QUERY_HEAP_DESC,
@@ -111,7 +111,7 @@ pub(crate) fn times() -> bool {
 
 /// Whether lists take timestamps at all in this run.
 #[inline(always)]
-fn on() -> bool {
+pub(crate) fn on() -> bool {
     larp_tracy::ON || times()
 }
 
@@ -140,6 +140,7 @@ static FRAMES: AtomicU64 = AtomicU64::new(0);
 pub(crate) fn frame() {
     if times() {
         FRAMES.fetch_add(1, Ordering::Relaxed);
+        rows::frame();
     }
 }
 
@@ -169,10 +170,23 @@ struct Stamps {
     count: u32,
 }
 
+/// List `list` goes in submission `number` as its `place`th on host queue `queue` (`crate::cardmarks`).
+pub(crate) fn sent(list: &HostList, number: u64, place: usize, queue: usize) {
+    list.zones.card.sent(number, place, queue);
+}
+
+/// The words of a list that is not run, for the one in its place (`crate::cardmarks`).
+pub(crate) fn card_marks(list: &HostList) -> &crate::cardmarks::Marks {
+    &list.zones.card
+}
+
 /// A place in a list where its work became another kind.
 struct Mark {
     scope: Option<&'static str>,
     name: Cow<'static, str>,
+    /// How often work of its kind was recorded before the next mark: draws, dispatches or
+    /// indirect executions, one each.
+    calls: u32,
 }
 
 #[derive(Default)]
@@ -199,7 +213,11 @@ unsafe impl Send for Marks {}
 pub(crate) struct OnList {
     /// What the last mark was for (0: none since the reset).
     key: AtomicU64,
+    /// The calls for the last mark so far ([`Mark::calls`]).
+    calls: AtomicU32,
     marks: Mutex<Marks>,
+    /// Its words for the report of a lost card.
+    card: crate::cardmarks::Marks,
 }
 
 impl OnList {
@@ -209,6 +227,10 @@ impl OnList {
 
     /// For a list taken into use again.
     pub(crate) fn reset(&self) {
+        if crate::cardmarks::on() {
+            self.key.store(0, Ordering::Relaxed);
+            self.card.reset();
+        }
         if !on() {
             return;
         }
@@ -265,14 +287,27 @@ fn stamps(count: u32) -> Option<Stamps> {
 /// named by `name` if the last one was for another kind or under another
 /// phase of the title's.
 #[inline(always)]
-pub(crate) fn mark(list: &HostList, what: u64, name: impl FnOnce() -> Cow<'static, str>) {
-    if !on() {
+pub(crate) fn mark(list: &HostList, what: u64, name: impl Fn() -> Cow<'static, str>) {
+    let (zones, card) = (on(), crate::cardmarks::on());
+    if !zones && !card {
         return;
     }
-    let scope = SCOPE.get();
+    let scope = SCOPE.get().filter(|_| zones);
     let key = (what ^ scope.map_or(0, |s| (s.as_ptr() as u64).rotate_left(32))) | 1;
-    if list.zones.key.load(Ordering::Relaxed) != key {
+    if list.zones.key.load(Ordering::Relaxed) == key {
+        if zones {
+            // (one thread records a list)
+            list.zones.calls.store(list.zones.calls.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
+        }
+        return;
+    }
+    if card {
+        list.zones.card.mark(list.list(), name());
+    }
+    if zones {
         marked(|| list.list(), &list.zones, key, scope, name());
+    } else {
+        list.zones.key.store(key, Ordering::Relaxed);
     }
 }
 
@@ -280,6 +315,10 @@ pub(crate) fn mark(list: &HostList, what: u64, name: impl FnOnce() -> Cow<'stati
 /// report of a lost card: a list with a pass of ours and no program of the title's else says nothing there.
 #[inline(always)]
 pub(crate) fn own(list: &HostList, name: &'static str) {
+    // (A list's start is nothing the card does.)
+    if name == START && !on() {
+        return;
+    }
     if reported(name) {
         list.used_pipeline(name);
     }
@@ -304,6 +343,10 @@ fn marked<'a>(
 ) {
     zones.key.store(key, Ordering::Relaxed);
     let mut m = zones.marks();
+    let calls = zones.calls.swap(1, Ordering::Relaxed);
+    if let Some(last) = m.marks.last_mut() {
+        last.calls += calls;
+    }
     if m.marks.is_empty() {
         m.on = times() || larp_tracy::connected();
         if m.on && m.stamps.is_none() {
@@ -323,12 +366,15 @@ fn marked<'a>(
         // SAFETY: an open list and its own heap.
         unsafe { list().EndQuery(&stamps.heap, D3D12_QUERY_TYPE_TIMESTAMP, at) };
     }
-    m.marks.push(Mark { scope, name });
+    m.marks.push(Mark { scope, name, calls: 0 });
 }
 
 /// At the close of `list`, behind everything recorded into it: the last
 /// timestamp, and all of them into the list's buffer.
 pub(crate) fn close(list: &HostList) {
+    if crate::cardmarks::on() && !list.unopened() {
+        list.zones.card.close(list.list());
+    }
     if !on() {
         return;
     }
@@ -345,6 +391,7 @@ fn close_on<'a>(list: impl FnOnce() -> &'a ID3D12GraphicsCommandList, zones: &On
     let Some(stamps) = &m.stamps else {
         return;
     };
+    let calls = zones.calls.swap(0, Ordering::Relaxed);
     let list = list();
     // One close in so many measures what the read-back takes: the same
     // read-back first, into the buffer's second half, and a timestamp
@@ -361,6 +408,9 @@ fn close_on<'a>(list: impl FnOnce() -> &'a ID3D12GraphicsCommandList, zones: &On
         list.ResolveQueryData(&stamps.heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, count + 1 + u32::from(probed), &stamps.back, 0);
     }
     (m.closed, m.probed) = (count as usize + 1, probed);
+    if let Some(last) = m.marks.last_mut() {
+        last.calls += calls;
+    }
 }
 
 /// A list's read-back of its timestamps is on the card behind its last
@@ -412,6 +462,7 @@ static SPARE: Mutex<Vec<Layer>> = Mutex::new(Vec::new());
 /// else it runs among them. [`layer_close`] takes its last.
 pub(crate) fn layer(list: &ID3D12GraphicsCommandList, ahead: bool, name: &'static str) {
     crate::host::label(list, || name.to_owned());
+    crate::cardmarks::layer(list, ahead, name);
     if !on() || !(times() || larp_tracy::connected()) {
         return;
     }
@@ -438,6 +489,7 @@ pub(crate) fn layer(list: &ID3D12GraphicsCommandList, ahead: bool, name: &'stati
 /// Before `list`, a list of the layer's own that [`layer`] began, is
 /// closed: [`close`] for it.
 pub(crate) fn layer_close(list: &ID3D12GraphicsCommandList) {
+    crate::cardmarks::layer_close(list);
     if !on() {
         return;
     }
@@ -730,6 +782,7 @@ static PHASE_SUMS: [Mutex<Option<std::collections::HashMap<&'static str, Sum>>>;
 
 /// Adds a landed list's stretches to the sums of `queue`.
 fn sum(queue: usize, marks: &[Mark], t: &[u64]) {
+    rows::sum(queue, marks, t);
     {
         let mut by_phase = PHASE_SUMS[queue].lock().unwrap_or_else(|e| e.into_inner());
         let by_phase = by_phase.get_or_insert_with(Default::default);
@@ -750,6 +803,91 @@ fn sum(queue: usize, marks: &[Mark], t: &[u64]) {
         s.stretches += 1;
         s.ticks += ticks;
         s.longest = s.longest.max(ticks);
+    }
+}
+
+/// Every kind of work in a file (`LARP_CARD_TIMES_FILE=<path>`, with `LARP_CARD_TIMES`): the log
+/// names the heaviest forty only. Every [`rows::FRAMES`] frames a tab-separated row for each kind
+/// under each of the title's render phases on each queue: the window, its frames, the queue,
+/// the phase, milliseconds, stretches and calls in the whole window, the longest stretch, the name.
+mod rows {
+    use super::{Mark, Sum};
+    use std::collections::HashMap;
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Mutex, OnceLock};
+
+    /// Frames a window: about a second.
+    const FRAMES: u64 = 30;
+
+    type Kinds = HashMap<(&'static str, String), (Sum, u64)>;
+
+    static SUMS: [Mutex<Option<Kinds>>; 2] = [const { Mutex::new(None) }; 2];
+    static SEEN: AtomicU64 = AtomicU64::new(0);
+
+    fn file() -> Option<&'static Mutex<std::io::BufWriter<std::fs::File>>> {
+        static FILE: OnceLock<Option<Mutex<std::io::BufWriter<std::fs::File>>>> = OnceLock::new();
+        FILE.get_or_init(|| {
+            let path = std::env::var_os("LARP_CARD_TIMES_FILE").filter(|p| !p.is_empty())?;
+            match std::fs::File::create(&path) {
+                Ok(f) => {
+                    let mut f = std::io::BufWriter::new(f);
+                    let _ = writeln!(f, "window\tutc_ms\tframes\tqueue\tphase\tms\tstretches\tcalls\tlongest_ms\tname");
+                    Some(Mutex::new(f))
+                }
+                Err(e) => {
+                    tracing::warn!("LARP_CARD_TIMES_FILE: {}: {e}", path.display());
+                    None
+                }
+            }
+        })
+        .as_ref()
+    }
+
+    pub(super) fn sum(queue: usize, marks: &[Mark], t: &[u64]) {
+        if file().is_none() {
+            return;
+        }
+        let mut sums = SUMS[queue].lock().unwrap_or_else(|e| e.into_inner());
+        let sums = sums.get_or_insert_with(Default::default);
+        for (k, mark) in marks.iter().enumerate() {
+            let (s, calls) = sums.entry((mark.scope.unwrap_or("-"), mark.name.as_ref().to_owned())).or_default();
+            let ticks = t[k + 1].saturating_sub(t[k]);
+            s.stretches += 1;
+            s.ticks += ticks;
+            s.longest = s.longest.max(ticks);
+            *calls += u64::from(mark.calls);
+        }
+    }
+
+    /// At each present.
+    pub(super) fn frame() {
+        let Some(file) = file() else { return };
+        let n = SEEN.fetch_add(1, Ordering::Relaxed) + 1;
+        if n % FRAMES != 0 {
+            return;
+        }
+        let utc = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
+        let mut f = file.lock().unwrap_or_else(|e| e.into_inner());
+        for queue in 0..2 {
+            let Some(hz) = crate::host::host().and_then(|h| h.queue_clock(queue)).map(|(_, hz)| hz).filter(|&hz| hz != 0)
+            else {
+                continue;
+            };
+            let Some(sums) = SUMS[queue].lock().unwrap_or_else(|e| e.into_inner()).take() else { continue };
+            let ms = |ticks: u64| ticks as f64 * 1e3 / hz as f64;
+            for ((phase, name), (s, calls)) in sums {
+                let _ = writeln!(
+                    f,
+                    "{}\t{utc}\t{FRAMES}\t{queue}\t{phase}\t{:.4}\t{}\t{calls}\t{:.4}\t{name}",
+                    n / FRAMES,
+                    ms(s.ticks),
+                    s.stretches,
+                    ms(s.longest),
+                );
+            }
+        }
+        let _ = f.flush();
     }
 }
 
@@ -1040,6 +1178,14 @@ pub(crate) fn pipeline(p: &crate::pipeline::host::HostPipeline) -> Cow<'static, 
         };
         Box::leak(text.into_boxed_str())
     }))
+}
+
+/// [`pipeline`] as text that lives as long as the process (kept per pipeline).
+pub(crate) fn pipeline_name(p: &crate::pipeline::host::HostPipeline) -> &'static str {
+    match pipeline(p) {
+        Cow::Borrowed(s) => s,
+        Cow::Owned(s) => Box::leak(s.into_boxed_str()),
+    }
 }
 
 /// A program's name in a mark: the name the names file gives its hash
