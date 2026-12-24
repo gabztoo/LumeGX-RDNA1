@@ -341,6 +341,11 @@ pub struct Capacities {
     /// draws on it; `xmem_allocator_alloc_or_break` breaks when no free
     /// range fits.
     pub wc_heap: [(usize, u64); 2],
+    /// The size of the title's heap of arena 4 in the same two rows: committed whole at the start,
+    /// with no code found that allocates from it. A size of 0 gives the arena the object the title
+    /// makes for its arenas of no size (1, 3, 6 to 8), which hands out nothing; the sizes are read
+    /// by nothing else (`LARP_SPARE_HEAP`).
+    pub spare_heap: [(usize, u64); 2],
     /// `g_mem_wc_heap_allocator`, that heap's allocator object: +48 the
     /// heap's size, +88 the bytes handed out (what its entry +0x60
     /// returns), +128 the largest allocation made.
@@ -368,6 +373,12 @@ pub struct Capacities {
     /// bytes (three in the placer, one in the page allocation). No other
     /// code names the table.
     pub alias_page_table_uses: [(usize, [u8; 3]); 4],
+    /// `xmem_aliaspool_place_resources_q(group, entries, n) -> bytes`: gives
+    /// one group's resources their addresses and pages. An entry is three
+    /// words: a record (at +0 the resource, at +16 and +20 the first and the
+    /// last render step that uses it, u32), the bytes (u32), and the address,
+    /// which it writes.
+    pub alias_place: Function,
 }
 
 /// The title's range allocator with 16-bit node indices (its node array
@@ -2060,6 +2071,7 @@ const HOOKS: &[Hooks] = &[Hooks {
     subrender: Some(&crate::subrender::SUBRENDER),
     capacities: Some(Capacities {
         wc_heap: [(0x618_6268, 0x4FD0_0000), (0x618_62B8, 0x8970_0000)],
+        spare_heap: [(0x618_6278, 0x0C20_0000), (0x618_62C8, 0x2330_0000)],
         wc_heap_allocator: 0x71C_2808,
         // Four pushes and the frame's allocation.
         wc_heap_alloc: Function {
@@ -2077,6 +2089,12 @@ const HOOKS: &[Hooks] = &[Hooks {
             (0x247_40EC, [0x4C, 0x8D, 0x1D]),
             (0x5EB_278D, [0x4C, 0x8D, 0x05]),
         ],
+        // push rbp, r15, r14, r13, r12, rsi, rdi, rbx.
+        alias_place: Function {
+            rva: 0x247_3E20,
+            entry: &[0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x53],
+            rip_relative: &[],
+        },
     }),
     range_allocator: Some(RangeAllocator {
         // push rsi; push rdi; push rbp; push rbx; sub rsp, 28h.
@@ -2663,6 +2681,34 @@ mod tests {
         // A call elsewhere, or other bytes, is refused.
         let moved = RtScenePass { calls: [p.calls[0] + 1, p.calls[1]], ..p };
         assert!(!moved.calls_hold(|at, len| image_bytes(&image, at, len)));
+    }
+
+    /// The break over a starved pool is followed by the jump to the exit named, and is in the
+    /// executable `LARP_TITLE_EXE` names (not compared when it names none).
+    #[test]
+    fn the_starved_pools_break_is_followed_by_the_exit() {
+        let b = HOOKS[0].stream_pager.expect("the build's pager").starved_break;
+        assert_eq!(b.bytes[..2], [0xCC, 0xEB]);
+        assert_eq!((b.rva + 3).wrapping_add_signed(b.bytes[2] as i8 as isize), b.exit);
+        if let Ok(image) = std::env::var("LARP_TITLE_EXE").map_err(drop).and_then(|p| std::fs::read(p).map_err(drop)) {
+            assert_eq!(image_bytes(&image, b.rva, 5).as_deref(), Some(&b.bytes[..]));
+        }
+    }
+
+    /// The heaps' sizes lie in the two rows of the table, sixteen bytes apart, and are those of the
+    /// executable `LARP_TITLE_EXE` names (not compared when it names none).
+    #[test]
+    fn the_heaps_sizes_are_in_the_consoles_rows() {
+        let c = HOOKS[0].capacities.as_ref().expect("the build's capacities");
+        for (wc, spare) in c.wc_heap.iter().zip(&c.spare_heap) {
+            assert_eq!(wc.0 + 16, spare.0, "arena 2, then arena 4");
+        }
+        assert_eq!(c.spare_heap[0].0 + 0x50, c.spare_heap[1].0);
+        if let Ok(image) = std::env::var("LARP_TITLE_EXE").map_err(drop).and_then(|p| std::fs::read(p).map_err(drop)) {
+            for (rva, size) in c.wc_heap.into_iter().chain(c.spare_heap) {
+                assert_eq!(image_bytes(&image, rva, 8).as_deref(), Some(&size.to_le_bytes()[..]));
+            }
+        }
     }
 
     /// The three calls name the one layout initializer, and hold in the

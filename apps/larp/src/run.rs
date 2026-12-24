@@ -242,7 +242,8 @@ pub fn run(
     crate::hooks::constant_uploads(&hash, image.base());
     crate::hooks::fence_wait(&hash, image.base());
     crate::hooks::audio_mix_unlock(&hash, image.base());
-    crate::hooks::capacities(&hash, image.base());
+    crate::hooks::capacities(&hash, image.base(), title_args);
+    crate::hooks::alias_lives(&hash, image.base());
     crate::hooks::range_allocator(&hash, image.base());
     crate::pieces::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hooks::stream_pager(&hash, image.base(), stream_budget.map(StreamBudget::bytes)).map_err(anyhow::Error::msg)?;

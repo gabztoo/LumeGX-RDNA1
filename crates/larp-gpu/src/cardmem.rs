@@ -258,11 +258,58 @@ pub(crate) fn compacts(host: &crate::host::Host) -> bool {
     on
 }
 
+/// A card of under 7 GiB of its own memory: what `auto` of the switches that save card memory at some
+/// cost goes by. Not by the budget: that of an 8 GB card falls under 7 in play.
+fn under_7_gb(size: CardSize) -> bool {
+    matches!(size, CardSize::Gb4 | CardSize::Gb6)
+}
+
+/// [`under_7_gb`] of this host's card.
+pub(crate) fn small_card(host: &crate::host::Host) -> bool {
+    // (As at `card_size`, from the host given.)
+    under_7_gb(size_of(host.caps.dedicated_memory, HELD_BYTES.load(Relaxed), ASKED.load(Relaxed), host.caps.uma))
+}
+
+/// Whether the streamed textures' heaps are kept less full of free space (`crate::texheap::lean`) with
+/// `LARP_TEXHEAP_LEAN` `switch` on a card of `size`: `auto` on one under 7 GiB of its own memory, `1` on
+/// any, `0` never. Only where the heaps are compacted at all (`compacts`, `LARP_TEXHEAP_COMPACT`).
+fn lean_for(switch: crate::caps::Switch, compacts: bool, size: CardSize) -> bool {
+    use crate::caps::Switch;
+    compacts
+        && match switch {
+            Switch::Off => false,
+            Switch::On => true,
+            Switch::Auto => under_7_gb(size),
+        }
+}
+
+/// [`lean_for`] on this host: off unless asked for. Said by its caller's one ask.
+pub(crate) fn lean(host: &crate::host::Host) -> bool {
+    use crate::caps::Switch;
+    let compact = Switch::from_env_or("LARP_TEXHEAP_COMPACT", Switch::Auto);
+    let compacts = compact_for(compact, host.caps.uma, layer_budget(host.caps.local_budget));
+    // (As at `card_size`, from the host given.)
+    let size = size_of(host.caps.dedicated_memory, HELD_BYTES.load(Relaxed), ASKED.load(Relaxed), host.caps.uma);
+    let on = lean_for(Switch::from_env_or("LARP_TEXHEAP_LEAN", Switch::Off), compacts, size);
+    crate::caps::said(
+        "less free space kept in the streamed textures' heaps past the card's budget (LARP_TEXHEAP_LEAN)",
+        "LARP_TEXHEAP_LEAN",
+        on,
+        "off unless asked for; auto: a card under 7 GB, with LARP_TEXHEAP_COMPACT",
+    );
+    on
+}
+
 /// Whether the card is short of memory now: its use with the free space the streamed textures'
 /// heaps are to have ([`Figures::reserve`]) is past the target, where `crate::mips` drops kept
 /// textures too. No with no figures.
 pub(crate) fn short() -> bool {
     figures().is_some_and(|f| short_by(&f))
+}
+
+/// The card's use is past the budget itself: the system keeps the excess in the PC's memory.
+pub(crate) fn over() -> bool {
+    figures().is_some_and(|f| f.budget != 0 && f.used > f.budget)
 }
 
 fn short_by(f: &Figures) -> bool {
@@ -477,7 +524,9 @@ impl Look {
             Some(now) => now.saturating_sub(self.heaps).checked_add(self.growing)?,
             None => 0,
         };
-        if f.used.checked_add(next)?.checked_add(heaps)? > f.budget / 10 * 8 {
+        // (The fifth is for the targets too: those made ahead of the world are not counted twice.)
+        let used = f.used.saturating_sub(crate::firsttargets::not_counted());
+        if used.checked_add(next)?.checked_add(heaps)? > f.budget / 10 * 8 {
             return None;
         }
         self.placed = next;
@@ -1375,6 +1424,16 @@ mod placement_budget_tests {
         let mut l = Look::NONE;
         l.sample(figures, 0);
         l
+    }
+
+    #[test]
+    fn heaps_are_kept_lean_when_asked_and_by_auto_under_7_gb() {
+        use crate::caps::Switch::{Auto, Off, On};
+        for size in [CardSize::Gb4, CardSize::Gb6, CardSize::Gb8, CardSize::Larger] {
+            assert_eq!(lean_for(Auto, true, size), matches!(size, CardSize::Gb4 | CardSize::Gb6));
+            assert!(lean_for(On, true, size) && !lean_for(Off, true, size));
+            assert!(!lean_for(On, false, size) && !lean_for(Auto, false, size), "with no compacting nothing of it");
+        }
     }
 
     #[test]

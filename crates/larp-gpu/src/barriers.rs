@@ -734,6 +734,10 @@ pub(crate) struct Read {
     /// other layout is UNDEFINED: nothing is held). Last, the host layout
     /// the entry leaves the depth texture in.
     twins: Vec<(bool, usize, std::sync::Arc<crate::resource::Twin>, [u32; 6], u32)>,
+    /// The entries that take a depth texture with a twin into UNORDERED_ACCESS (true) or out of it,
+    /// from or to any layout: its place in `copies`, its twin and the range
+    /// (`crate::host::HostList::twin_open`).
+    opens: Vec<(bool, usize, std::sync::Arc<crate::resource::Twin>, [u32; 6])>,
     /// Depth textures with twins (places in `copies`) an entry discards or
     /// takes from or to UNDEFINED: their twins are no longer known to hold
     /// what they do (`crate::host::HostList::twin_forget`).
@@ -772,6 +776,7 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
     read.copies.clear();
     read.says.clear();
     read.twins.clear();
+    read.opens.clear();
     read.forget.clear();
     read.refused = 0;
     read.zeroed.clear();
@@ -977,6 +982,11 @@ impl Read {
             let [from, to] = r.layout;
             if from == LAYOUT_UNDEFINED || to == LAYOUT_UNDEFINED || r.flags != 0 {
                 self.forget.push(at);
+            }
+            // (The layouts of one kind of queue too: a shader may write there as well.)
+            let open = |l| matches!(l, LAYOUT_UNORDERED_ACCESS | LAYOUT_DIRECT_UNORDERED_ACCESS | LAYOUT_COMPUTE_UNORDERED_ACCESS);
+            if open(from) || open(to) {
+                self.opens.push((open(to), at, twin.clone(), r.sub));
             }
             if to == LAYOUT_UNORDERED_ACCESS && !matches!(from, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED) {
                 self.twins.push((true, at, twin, r.sub, after.0));
@@ -1288,6 +1298,9 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             let none = texture.sync.map(|sync| sync == SYNC_NONE);
             list.stated(&read.copies[at], texture.sub, texture.layout, none, says, discard);
         }
+        for (into, at, twin, sub) in &read.opens {
+            list.twin_open(&read.copies[*at], twin, *into, *sub);
+        }
         for at in &read.forget {
             list.twin_forget(Some(&read.copies[*at]));
         }
@@ -1315,6 +1328,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         read.textures.clear();
         read.copies.clear();
         read.twins.clear();
+        read.opens.clear();
         read.forget.clear();
         read.orders_indirect
     })

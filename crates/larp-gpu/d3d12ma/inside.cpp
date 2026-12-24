@@ -10,6 +10,8 @@
 // allocator's own function for one heap and under its write lock, as `BlockVector::Allocate` does.
 #include "D3D12MemAlloc.cpp"
 
+#include <atomic>
+
 namespace {
 
 template <typename Tag, typename Tag::type Member> struct Reach {
@@ -52,6 +54,25 @@ struct FullestFirst {
     friend type get(FullestFirst);
 };
 template struct Reach<FullestFirst, &D3D12MA::BlockVector::SortByFreeSize>;
+
+struct ItsBlocks {
+    using type = D3D12MA::BlockVector* D3D12MA::PoolPimpl::*;
+    friend type get(ItsBlocks);
+};
+template struct Reach<ItsBlocks, &D3D12MA::PoolPimpl::m_BlockVector>;
+
+struct Blocks {
+    using type = D3D12MA::Vector<D3D12MA::NormalBlock*> D3D12MA::BlockVector::*;
+    friend type get(Blocks);
+};
+template struct Reach<Blocks, &D3D12MA::BlockVector::m_Blocks>;
+
+// Pieces placed in a heap since the start, by its pool and number. Two heaps may share a count, which
+// only makes an empty one rest anew.
+std::atomic<UINT64> PLACED[4096];
+std::atomic<UINT64>& placed_in(const D3D12MA::Pool* pool, UINT64 id) {
+    return PLACED[(id * 3 + (reinterpret_cast<UINT_PTR>(pool) >> 4)) % 4096];
+}
 
 D3D12MA::BlockVector* blocks_of(D3D12MA::Pool* pool) {
     return (pool->*get(PoolInner{}))->GetBlockVector();
@@ -122,7 +143,7 @@ extern "C" void larp_d3d12ma_pool_fill(D3D12MA::Pool* pool, LarpPoolFill* out) {
 // One heap of a pool: its number (never given again, unlike its address; 0 is none), its size, its
 // free bytes and the pieces taken in it.
 struct LarpHeapFill {
-    UINT64 id, size, free, pieces;
+    UINT64 id, size, free, pieces, placed;
 };
 
 static UINT64 number(const D3D12MA::NormalBlock* block) { return UINT64(block->GetId()) + 1; }
@@ -136,9 +157,70 @@ extern "C" UINT64 larp_d3d12ma_pool_heaps(D3D12MA::Pool* pool, LarpHeapFill* out
     for (size_t i = 0; i < blocks->GetBlockCount() && n < most; ++i) {
         D3D12MA::NormalBlock* block = blocks->GetBlock(i);
         const D3D12MA::BlockMetadata* m = block->m_pMetadata;
-        out[n++] = { number(block), m->GetSize(), m->GetSumFreeSize(), m->GetAllocationCount() };
+        out[n++] = { number(block), m->GetSize(), m->GetSumFreeSize(), m->GetAllocationCount(),
+                     placed_in(pool, number(block)).load() };
     }
     return n;
+}
+
+// From here on `pool`, just made and empty, releases no heap by itself: its block list is made anew
+// with a least count no pool reaches (`BlockVector::Free` keeps an emptied heap up to that count; the
+// pool's own description would have that many made at once).
+extern "C" void larp_d3d12ma_pool_keeps(D3D12MA::Pool* pool) {
+    D3D12MA::PoolPimpl* inner = pool->*get(PoolInner{});
+    D3D12MA::BlockVector* old = inner->GetBlockVector();
+    D3D12MA::AllocatorPimpl* allocator = inner->GetAllocator();
+    inner->*get(ItsBlocks{}) = D3D12MA_NEW(allocator->GetAllocs(), D3D12MA::BlockVector)(
+        allocator, old->GetHeapProperties(), old->GetHeapFlags(), old->GetPreferredBlockSize(), SIZE_MAX, UINT_MAX, true,
+        D3D12MA_DEFAULT_ALIGNMENT, old->GetAlgorithm(), old->DeniesMsaaTextures(), nullptr, old->GetResidencyPriority(), inner);
+    D3D12MA_DELETE(allocator->GetAllocs(), old);
+}
+
+// `piece` was placed in its heap of `pool`. Called while the piece is held, so before its heap can be empty again.
+extern "C" void larp_d3d12ma_pool_placed(D3D12MA::Pool* pool, D3D12MA::Allocation* piece) {
+    if (D3D12MA::NormalBlock* block = (piece->*get(HeapOf{}))()) placed_in(pool, number(block)).fetch_add(1);
+}
+
+// The heap numbered `id` goes back to the system if it is empty and nothing was placed in it since it was
+// read with `placed`. The release itself is made with no lock held.
+extern "C" BOOL larp_d3d12ma_pool_let_go(D3D12MA::Pool* pool, UINT64 id, UINT64 placed) {
+    D3D12MA::BlockVector* blocks = blocks_of(pool);
+    D3D12MA::NormalBlock* gone = nullptr;
+    {
+        D3D12MA::MutexLockWrite lock(blocks->GetMutex(), true);
+        auto& all = blocks->*get(Blocks{});
+        for (size_t i = 0; i < all.size() && !gone; ++i) {
+            if (number(all[i]) != id) continue;
+            if (!all[i]->m_pMetadata->IsEmpty() || placed_in(pool, id).load() != placed) return FALSE;
+            gone = all[i];
+            all.remove(i);
+        }
+    }
+    if (!gone) return FALSE;
+    D3D12MA_DELETE((pool->*get(PoolInner{}))->GetAllocator()->GetAllocs(), gone);
+    return TRUE;
+}
+
+// A heap for `pool`, made with no lock held and put in as an empty one.
+extern "C" HRESULT larp_d3d12ma_pool_make_ahead(D3D12MA::Pool* pool) {
+    D3D12MA::BlockVector* blocks = blocks_of(pool);
+    D3D12MA::AllocatorPimpl* allocator = (pool->*get(PoolInner{}))->GetAllocator();
+    UINT id;
+    {
+        D3D12MA::MutexLockWrite lock(blocks->GetMutex(), true);
+        id = (blocks->*get(HeapsMade{}))++;
+    }
+    D3D12MA::NormalBlock* made = D3D12MA_NEW(allocator->GetAllocs(), D3D12MA::NormalBlock)(
+        allocator, blocks, blocks->GetHeapProperties(), blocks->GetHeapFlags(), blocks->GetPreferredBlockSize(), id);
+    const HRESULT hr = made->Init(blocks->GetAlgorithm(), nullptr, blocks->DeniesMsaaTextures());
+    if (FAILED(hr)) {
+        D3D12MA_DELETE(allocator->GetAllocs(), made);
+        return hr;
+    }
+    allocator->SetResidencyPriority(made->GetHeap(), blocks->GetResidencyPriority());
+    D3D12MA::MutexLockWrite lock(blocks->GetMutex(), true);
+    (blocks->*get(Blocks{})).push_back(made);
+    return S_OK;
 }
 
 // The pool's heaps themselves, at most `most` of them into `out`, each with a reference the caller

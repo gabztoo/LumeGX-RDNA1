@@ -43,13 +43,23 @@
 
 use std::ffi::c_void;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DESC, D3D12_RESOURCE_STATES, ID3D12Heap, ID3D12Resource};
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter, IDXGIFactory4};
 use windows::core::{HRESULT, Interface};
 
 unsafe extern "C" {
-    fn larp_d3d12ma_create(device: *mut c_void, adapter: *mut c_void, block: u64, heaps: *mut *mut c_void) -> HRESULT;
+    fn larp_d3d12ma_create(
+        device: *mut c_void,
+        adapter: *mut c_void,
+        block: u64,
+        small_block: u64,
+        keeps: i32,
+        heaps: *mut *mut c_void,
+    ) -> HRESULT;
+    fn larp_d3d12ma_let_go(heaps: *mut c_void, pool: u32, id: u64, placed: u64) -> i32;
+    fn larp_d3d12ma_make_ahead(heaps: *mut c_void, pool: u32) -> HRESULT;
     fn larp_d3d12ma_texture(
         heaps: *mut c_void,
         device: *mut c_void,
@@ -81,7 +91,8 @@ unsafe extern "C" {
 }
 
 /// One heap of a pool (`d3d12ma/inside.cpp`'s `LarpHeapFill`): its number,
-/// size and free bytes, and the pieces taken in it.
+/// size and free bytes, the pieces taken in it, and a count that moves with each piece placed in it
+/// (where the heaps are [`lean`]).
 #[repr(C)]
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub(crate) struct HeapFill {
@@ -89,6 +100,7 @@ pub(crate) struct HeapFill {
     pub(crate) size: u64,
     pub(crate) free: u64,
     pub(crate) pieces: u64,
+    pub(crate) placed: u64,
 }
 
 impl HeapFill {
@@ -141,6 +153,102 @@ pub(crate) fn block() -> u64 {
     *SIZE.get_or_init(|| if crate::heaps::small() { SMALL_BLOCK } else { BLOCK })
 }
 
+/// The heaps of the textures on 4 KiB where the heaps are [`lean`]: such a texture takes 128 KiB at
+/// most, and what each heap and the pool's reserve hold free is less.
+const LEAN_SMALL_BLOCK: u64 = 8 << 20;
+
+/// Whether the pools keep less free space (`LARP_TEXHEAP_LEAN`, `crate::cardmem::lean`; settled as the
+/// allocator is made):
+/// - the textures on 4 KiB have heaps of [`LEAN_SMALL_BLOCK`];
+/// - past the card's budget a calm pool keeps one heap's bytes free, not two and a sixteenth
+///   (`crate::mips::compact`);
+/// - an emptied heap stays in its pool for some seconds, over the budget too, for the next textures;
+///   the allocator by itself releases it at once there. Other layers met reads of the card in heaps
+///   released so;
+/// - each pool has [`RESERVE`] empty heaps, and as the last of them is begun the next is made by a
+///   thread of its own with no lock of the pool's held ([`refill`]).
+pub(crate) fn lean() -> bool {
+    LEAN.load(Relaxed)
+}
+static LEAN: AtomicBool = AtomicBool::new(false);
+
+/// The empty heaps a pool keeps where they are [`lean`]: 32 and 16 MB.
+pub(crate) const RESERVE: [usize; 3] = [1, 0, 2];
+
+/// Heaps made ahead, those that could not be, and heaps let go ([`let_go`]).
+static AHEAD: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+pub(crate) fn ahead() -> [u64; 3] {
+    [0, 1, 2].map(|i| AHEAD[i].load(Relaxed))
+}
+
+/// A heap of `pool` was begun: the thread that makes the next ones looks whether one is wanted.
+fn begun(pool: usize) {
+    static WANTED: [AtomicBool; 3] = [const { AtomicBool::new(false) }; 3];
+    static THREAD: OnceLock<Option<std::thread::Thread>> = OnceLock::new();
+    WANTED[pool].store(true, Ordering::Release);
+    let thread = THREAD.get_or_init(|| {
+        let made = std::thread::Builder::new().name("larp-tex-ahead".into()).spawn(|| {
+            larp_core::stack::commit();
+            loop {
+                for pool in MOVABLE {
+                    if WANTED[pool as usize].swap(false, Ordering::AcqRel) {
+                        refill(pool);
+                    }
+                }
+                if !WANTED.iter().any(|w| w.load(Ordering::Acquire)) {
+                    std::thread::park();
+                }
+            }
+        });
+        if let Err(e) = &made {
+            tracing::warn!(error = %e, "placed textures: no thread to make heaps ahead: each is made as a texture asks for it");
+        }
+        made.ok().map(|t| t.thread().clone())
+    });
+    if let Some(thread) = thread {
+        thread.unpark();
+    }
+}
+
+/// Makes the empty heaps `pool` is short of ([`RESERVE`]), none where the host is short of memory.
+fn refill(pool: u32) {
+    let Some(Some(a)) = ALLOCATOR.get() else { return };
+    let _zone = larp_tracy::zone!("placed textures: a heap made ahead");
+    let empty = heaps(pool).iter().filter(|h| h.pieces == 0).count();
+    for _ in empty..RESERVE[pool as usize] {
+        let size = if pool == 2 { LEAN_SMALL_BLOCK } else { block() };
+        if !crate::shortmem::may_ask(crate::shortmem::Of::Card, size) {
+            return;
+        }
+        // (Counted as growing until it is in the allocator's count, as at a texture's heap.)
+        let (_, _growing) = crate::cardmem::grow(size);
+        // SAFETY: the allocator is live for the run.
+        let made = unsafe { larp_d3d12ma_make_ahead(a.0, pool) };
+        if made.is_err() {
+            AHEAD[1].fetch_add(1, Relaxed);
+            crate::shortmem::refused(crate::shortmem::Of::Card, size, &windows::core::Error::from(made));
+            return;
+        }
+        crate::shortmem::granted(crate::shortmem::Of::Card, size);
+        AHEAD[0].fetch_add(1, Relaxed);
+        crate::lastchanges::note(crate::lastchanges::Kind::TextureHeapMade, size >> 10);
+    }
+}
+
+/// The heap `id` of `pool` goes back to the system, if it is empty and nothing was placed in it since it
+/// was read with the count `placed` ([`HeapFill`]). Whether it went.
+pub(crate) fn let_go(pool: u32, id: u64, placed: u64) -> bool {
+    let Some(Some(a)) = ALLOCATOR.get() else { return false };
+    // SAFETY: the allocator is live for the run.
+    let gone = unsafe { larp_d3d12ma_let_go(a.0, pool, id, placed) } != 0;
+    AHEAD[2].fetch_add(gone.into(), Relaxed);
+    if gone {
+        crate::lastchanges::note(crate::lastchanges::Kind::TextureHeapGone, 0);
+    }
+    gone
+}
+
 /// The allocator and its pools (the shim's `Heaps`), kept for the run.
 struct Allocator(*mut c_void);
 // SAFETY: D3D12 Memory Allocator's allocator is made for use from any
@@ -161,7 +269,11 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                     let adapter: IDXGIAdapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))?
                         .EnumAdapterByLuid(host.device.GetAdapterLuid())?;
                     let mut allocator = std::ptr::null_mut();
-                    larp_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), block(), &mut allocator).ok()?;
+                    let lean = crate::cardmem::lean(host);
+                    let small = if lean { LEAN_SMALL_BLOCK.min(block()) } else { block() };
+                    larp_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), block(), small, lean.into(), &mut allocator)
+                        .ok()?;
+                    LEAN.store(lean, Relaxed);
                     Ok(Allocator(allocator))
                 })()
             };
@@ -236,6 +348,10 @@ pub(crate) fn texture(
     if how & 4 != 0 {
         crate::cardmem::add(crate::cardmem::PLACED_SMALL, 1);
         crate::cardmem::add(crate::cardmem::PLACED_SMALL_SAVED, saved);
+    }
+    if how & 8 != 0 {
+        crate::lastchanges::note(crate::lastchanges::Kind::TextureHeapBegun, bytes >> 10);
+        begun(if how & 4 != 0 { 2 } else { 0 });
     }
     crate::made::at("texture placed in a heap", bytes);
     // SAFETY: a reference the call gave us.

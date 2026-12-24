@@ -188,7 +188,7 @@ pub(crate) struct HostHeap {
     /// index heaps directly, so a slot the title has not rewritten since it
     /// released the resource may still be read, and a freed host resource
     /// read there is a GPU page fault (the console reads stale memory).
-    kept: Vec<Mutex<Option<ID3D12Resource>>>,
+    kept: Vec<Mutex<Kept>>,
     /// The free dynamic slots, as runs ([`DynamicSlots`]).
     next: Mutex<DynamicSlots>,
     /// How many dynamic slots are free (changed under `next`'s lock): with
@@ -1718,7 +1718,7 @@ impl HostHeap {
 
     /// Makes slot `index` (a single slot of a list) from `view`, a null view if the host cannot: the host resource it
     /// shows, for the list to hold.
-    pub(crate) fn make_held(&self, index: u32, view: &View) -> Option<ID3D12Resource> {
+    pub(crate) fn make_held(&self, index: u32, view: &View) -> Kept {
         #[cfg(feature = "diagnostics")]
         {
             crate::nullviews::clear();
@@ -1747,7 +1747,7 @@ impl HostHeap {
     }
 
     /// Slot `index` now views `resource` (or nothing of the host's).
-    fn keep(&self, index: u32, resource: Option<ID3D12Resource>) {
+    fn keep(&self, index: u32, resource: Kept) {
         #[cfg(feature = "diagnostics")]
         if let Some(resource) = &resource {
             crate::host::shown_after_let_go(resource, index, "kept by the slot");
@@ -1769,6 +1769,8 @@ impl HostHeap {
     /// (the fed heap's), and a reference taken and the old one
     /// retired for each is a count all recording threads write, and with a
     /// submission running a lock they share and an allocation.
+    /// (`resource` alone, also where it is a part's buffer, `crate::uppack`: the list that reads the slot
+    /// holds the copy, and with it the part's place, until it has run.)
     fn keep_shown(&self, index: u32, resource: &ID3D12Resource) {
         use windows::core::Interface;
         #[cfg(feature = "diagnostics")]
@@ -1779,7 +1781,7 @@ impl HostHeap {
             if kept.as_ref().is_some_and(|k| k.as_raw() == resource.as_raw()) {
                 return;
             }
-            let old = kept.replace(resource.clone());
+            let old = kept.replace(resource.clone().into());
             drop(kept);
             // As in `keep`.
             if let Some(old) = old {
@@ -2231,7 +2233,7 @@ impl HostHeap {
                 // (`crate::rt`, programs that pick it from the heap), its
                 // shift the mark those programs trace only a slot with.
                 crate::rt::show(handle, title, self.cpu(index))
-                    .map(|k| (Some(k), larp_shader::emit::SHIFT_STRUCTURE))
+                    .map(|k| (Some(k.into()), larp_shader::emit::SHIFT_STRUCTURE))
             } else if let Some(found) = judged {
                 // A placed texture of the registry (every such record was
                 // judged above): the texture `crate::texevents::hold` found
@@ -2308,11 +2310,10 @@ impl HostHeap {
         Some(view)
     }
 
-    /// Whether host slot `index` shows `buffer`; `None` if it shows no
-    /// resource (diagnostics: a buffer view's slot must show the host copy
-    /// that is brought up to date for it).
-    #[cfg(feature = "diagnostics")]
-    pub(crate) fn shows(&self, index: u32, buffer: &ID3D12Resource) -> Option<bool> {
+    /// Whether host slot `index` shows `copy`, the same part of its buffer (`crate::uppack`); `None` if it shows no
+    /// resource (a buffer view's slot must show the host copy that is
+    /// brought up to date for it, [`HostHeap::show_copy`]).
+    pub(crate) fn shows(&self, index: u32, copy: ShownKey) -> Option<bool> {
         let kept = self.kept.get(index as usize)?.lock().unwrap_or_else(|e| e.into_inner());
         let shown = kept.as_ref()?;
         Some(windows::core::Interface::as_raw(shown) == windows::core::Interface::as_raw(buffer))
@@ -2375,7 +2376,7 @@ impl HostHeap {
         let kept = self
             .kept
             .get(index as usize)
-            .and_then(|k| k.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|r| windows::core::Interface::as_raw(r) as usize))
+            .and_then(|k| k.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|r| windows::core::Interface::as_raw(&**r) as usize))
             .unwrap_or(0);
         let title = handle.filter(|&h| h != 0).map_or(0, |h| {
             let [tag, i, generation] = super::read_record::<3>(h);
@@ -2663,7 +2664,54 @@ fn unordered_range(base: u64, words: &[u32; 10]) -> Option<(u64, u64)> {
 }
 
 /// The host resource a slot made by [`make`] views, if any.
-pub(super) type Kept = Option<ID3D12Resource>;
+pub(super) type Kept = Option<Shown>;
+
+/// What a slot shows, to compare: the resource's address, and its place's number (`crate::uppack`; 0:
+/// it is no part).
+pub(crate) type ShownKey = (usize, u64);
+
+/// A host resource a slot shows, and with it what else has to stay while the slot does: the place of
+/// a copy that is a part of a buffer others are parts of too (`crate::uppack`).
+#[derive(Clone)]
+pub(crate) struct Shown {
+    resource: ID3D12Resource,
+    hold: Option<std::sync::Arc<crate::uppack::Hold>>,
+}
+
+impl Shown {
+    pub(crate) fn part(resource: ID3D12Resource, hold: Option<std::sync::Arc<crate::uppack::Hold>>) -> Self {
+        Shown { resource, hold }
+    }
+
+    /// What tells it from every other that lives.
+    fn key(&self) -> ShownKey {
+        Self::key_of(&self.resource, self.hold.as_deref())
+    }
+
+    /// [`Shown::key`] of `resource` with `hold`, taking no reference on either.
+    pub(crate) fn key_of(resource: &ID3D12Resource, hold: Option<&crate::uppack::Hold>) -> ShownKey {
+        (windows::core::Interface::as_raw(resource) as usize, hold.map_or(0, |h| h.number()))
+    }
+
+    /// Whether both are one resource, and one part of it: keeping one keeps all the other does.
+    pub(crate) fn same(&self, other: &Shown) -> bool {
+        self.key() == other.key()
+    }
+}
+
+impl From<ID3D12Resource> for Shown {
+    fn from(resource: ID3D12Resource) -> Self {
+        Shown { resource, hold: None }
+    }
+}
+
+impl std::ops::Deref for Shown {
+    type Target = ID3D12Resource;
+
+    fn deref(&self) -> &ID3D12Resource {
+        &self.resource
+    }
+}
 
 /// An untyped buffer view (`first`, `count` elements of `element` bytes,
 /// `offset` bytes into its host copy: a structured view and its stride, or
@@ -2987,7 +3035,7 @@ fn buffer_srv(
         return None;
     };
     let (on_grid, shift) = buffer_srv_on(&shadow, address, len, desc, at)?;
-    Some((Some(on_grid.unwrap_or_else(|| shadow.buffer.clone())), shift))
+    Some((Some(on_grid.map_or_else(|| shadow.shown(), Shown::from)), shift))
 }
 
 /// Why a placed shader view of a buffer has no [`fed_bytes`].
@@ -3291,7 +3339,7 @@ fn buffer_uav(
         window.map(|w| w.2),
         offset,
     );
-    Some((Some(shadow.buffer.clone()), shift))
+    Some((Some(shadow.shown()), shift))
 }
 
 /// Whether the mips and slices a view names are ones `texture` has.
@@ -3574,7 +3622,7 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
             crate::entrysteps::ev(crate::entrysteps::EV_D3D_CBV);
             unsafe { device.CreateConstantBufferView(Some(&desc), at) };
             crate::shows::wrote(at, Some(&shadow.buffer), "as a constant view");
-            Some((Some(shadow.buffer.clone()), 0))
+            Some((Some(shadow.shown()), 0))
         }
         View::Shader(resource, desc) => {
             let resource = *resource as crate::object::This;
@@ -3623,7 +3671,7 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
                     )
                 };
                 crate::shows::wrote(at, Some(texture), "as a shader view of an object");
-                Some((Some(texture.clone()), 0))
+                Some((Some(texture.clone().into()), 0))
             } else if let (Some((data, len)), Some(desc)) =
                 (crate::resource::buffer_bytes(resource), desc)
             {
@@ -3692,7 +3740,7 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
                 )
             };
             crate::shows::wrote(at, Some(texture), "as an unordered view of an object");
-            Some((Some(texture.clone()), 0))
+            Some((Some(texture.clone().into()), 0))
         }
         // Not in a heap of views, which `at` is in: D3D12 allows no sampler there, and AMD's driver is said to fault
         // later on one (found by the Ravana project). A sampler heap's slots are [`make_sampler`]'s.
@@ -3823,7 +3871,7 @@ fn make_event_found(
     crate::entrysteps::ev(crate::entrysteps::EV_D3D_SRV);
     unsafe { host.device.CreateShaderResourceView(texture, Some(&desc), at) };
     crate::shows::wrote(at, Some(texture), "as a view of a placed texture");
-    Some((Some(texture.clone()), hosted))
+    Some((Some(texture.clone().into()), hosted))
 }
 
 /// A shader view of a texture the title placed in memory itself, as a view
@@ -4530,7 +4578,7 @@ mod tests {
         let keeps = |index: u32| heap.kept[index as usize].lock().unwrap().is_some();
         for (index, unordered, reads, stays) in [(5, false, true, true), (6, false, false, false), (7, true, true, false)] {
             // As a look for a draw leaves the slot.
-            heap.keep(index, Some(shown.clone()));
+            heap.keep(index, Some(shown.clone().into()));
             heap.set_reads_buffer(index, reads);
             heap.made[index as usize].store(1 << 32 | 1, Relaxed);
             for _ in 0..2 {

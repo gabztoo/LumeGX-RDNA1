@@ -3731,6 +3731,18 @@ pub(crate) fn object_made(resource: crate::object::This, host: &Arc<crate::resou
     feed(memory as u64, vec![t], Fill::Made, &MADE_COUNTS, from);
 }
 
+/// Whether [`object_made`] fills the whole of a host copy made for `resource` now: the title's events have said
+/// all its levels written, the host has not written it, and its layout can be read. (An upload the PC has no memory
+/// for is missing all the same.)
+pub(crate) fn filled_as_made(resource: crate::object::This) -> bool {
+    let Some((memory, desc)) = crate::resource::texture_memory(resource) else { return false };
+    !crate::texture::host_wrote(resource as usize)
+        && with_objects(|o| o.filled.get(&(memory as u64)).is_some_and(|p| p.told && p.from == 0))
+        && crate::resource::texture_layout(&desc)
+            .and_then(|l| l.planes.first().map(|p| !p.layout.desc.swizzle.xor()))
+            .unwrap_or(false)
+}
+
 /// Where one class of event counts its uploads: textures uploaded, their
 /// bytes, and textures not uploaded, each two (by kind: a texture placed
 /// views show, the title's own object).

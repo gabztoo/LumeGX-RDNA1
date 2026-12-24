@@ -181,7 +181,11 @@ fn benchmark_closes_on_several_threads() {
                                 gate.wait();
                                 let from = Instant::now();
                                 for _ in 0..CLOSES {
-                                    if new { close_upload(shadow) } else { under_lock(shadow) }
+                                    if new {
+                                        close_upload(shadow);
+                                    } else {
+                                        under_lock(shadow);
+                                    }
                                 }
                                 left.fetch_sub(1, Ordering::Release);
                                 from.elapsed().as_nanos() as f64 / CLOSES as f64 / 1e3
@@ -270,5 +274,57 @@ fn benchmark_unchanged_parts() {
             took.sort_by(f64::total_cmp);
             println!("{changed} of 10 parts change, {name}: {:.1} us a close of {} KB (median)", took[30], BYTES >> 10);
         }
+    }
+}
+
+/// The first upload of a copy that shares its 64 KiB writes all that is the copy's, zeros behind
+/// the title's bytes: an old copy's may be there. A later one, and one of a copy with memory of
+/// its own, writes the title's bytes alone. (On the software device.)
+#[test]
+fn a_first_upload_ends_in_zeros_where_a_place_is_used_again() {
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter, IDXGIFactory4};
+    use windows::Win32::Graphics::Direct3D12::*;
+    const LEN: usize = 1000;
+    const ROOM: usize = 4096;
+    let _alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: plain creations on the software adapter; no list is run.
+    let buffer = unsafe {
+        let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).expect("a factory");
+        let adapter: IDXGIAdapter = factory.EnumWarpAdapter().expect("the software adapter");
+        let mut device: Option<ID3D12Device> = None;
+        D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).expect("a device");
+        let device = device.expect("a device");
+        let heap: ID3D12Heap = {
+            let mut heap = None;
+            let desc = D3D12_HEAP_DESC {
+                SizeInBytes: 1 << 16,
+                Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                Alignment: 0,
+                Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+            };
+            device.CreateHeap(&desc, &mut heap).expect("a heap");
+            heap.expect("a heap")
+        };
+        crate::host::placed_buffer(&device, &heap, 0, ROOM as u64).expect("a buffer")
+    };
+    let title: Vec<u8> = (0..LEN).map(|n| n as u8 | 1).collect();
+    for (packed, why, sent) in [
+        (Some(ROOM as u64), Upload::First, ROOM),
+        (Some(ROOM as u64), Upload::Written, LEN),
+        (None, Upload::First, LEN),
+    ] {
+        let mut shadow = Shadow::for_test(&buffer, title.as_ptr() as u64, LEN as u64, true, false);
+        shadow.packed = packed;
+        let shadow = Arc::new(shadow);
+        assert_eq!(shadow.sent_bytes(why), sent as u64);
+        let mut up = vec![0xAAu8; ROOM];
+        let sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+        let piece = crate::staging::Piece { buffer: buffer.clone(), offset: 0, data: up.as_mut_ptr(), arena: None };
+        owned_upload_held(sends, piece, &shadow, why);
+        let queued = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner()).sends.pop().expect("queued");
+        assert_eq!(queued.len, sent as u64);
+        assert_eq!(up[..LEN], title);
+        assert!(up[LEN..sent].iter().all(|&b| b == 0) && up[sent..].iter().all(|&b| b == 0xAA));
     }
 }

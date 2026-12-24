@@ -35,14 +35,20 @@ struct Heaps {
     // [0] textures that are no targets, [1] targets, [2] textures placed on 4 KiB (no targets).
     D3D12MA::Pool* pools[3];
     UINT64 block;
+    BOOL keeps;
 };
 
 static D3D12_HEAP_FLAGS holds(int target) {
     return target ? D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES : D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES;
 }
 
-// The allocator and its pools of heaps of `block` bytes.
-extern "C" HRESULT larp_d3d12ma_create(ID3D12Device* device, IDXGIAdapter* adapter, UINT64 block, Heaps** heaps) {
+extern "C" void larp_d3d12ma_pool_keeps(D3D12MA::Pool* pool);
+extern "C" void larp_d3d12ma_pool_placed(D3D12MA::Pool* pool, D3D12MA::Allocation* piece);
+
+// The allocator and its pools of heaps of `block` bytes, `small_block` for the textures on 4 KiB. With
+// `keeps` an emptied heap stays in its pool until it is let go by its number (`larp_d3d12ma_let_go`).
+extern "C" HRESULT larp_d3d12ma_create(ID3D12Device* device, IDXGIAdapter* adapter, UINT64 block, UINT64 small_block,
+                                       BOOL keeps, Heaps** heaps) {
     *heaps = nullptr;
     D3D12MA::ALLOCATOR_DESC desc = {};
     desc.pDevice = device;
@@ -51,13 +57,15 @@ extern "C" HRESULT larp_d3d12ma_create(ID3D12Device* device, IDXGIAdapter* adapt
     desc.Flags = D3D12MA::ALLOCATOR_FLAG_DEFAULT_POOLS_NOT_ZEROED;
     Heaps made = {};
     made.block = block;
+    made.keeps = keeps;
     HRESULT hr = D3D12MA::CreateAllocator(&desc, &made.allocator);
     for (int i = 0; SUCCEEDED(hr) && i < 3; ++i) {
         D3D12MA::POOL_DESC pool = {};
         pool.HeapProperties.Type = D3D12_HEAP_TYPE_DEFAULT;
         pool.HeapFlags = holds(i == 1) | D3D12MA_RECOMMENDED_HEAP_FLAGS;
-        pool.BlockSize = block;
+        pool.BlockSize = i == 2 ? small_block : block;
         hr = made.allocator->CreatePool(&pool, &made.pools[i]);
+        if (SUCCEEDED(hr) && keeps) larp_d3d12ma_pool_keeps(made.pools[i]);
     }
     if (FAILED(hr)) {
         for (D3D12MA::Pool* pool : made.pools)
@@ -175,6 +183,11 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
         }
     }
     if (FAILED(hr)) return hr;
+    if (heaps->keeps && *how != 2) {
+        larp_d3d12ma_pool_placed(heaps->pools[on_small ? 2 : target], piece);
+        // (The first piece of an empty heap lies at its start; so may another, which costs a look.)
+        if (piece->GetOffset() == 0) *how |= 8;
+    }
     return placed_at(device, piece, desc, state, texture);
 }
 
@@ -241,7 +254,7 @@ extern "C" void larp_d3d12ma_fill(Heaps* heaps, LarpPoolFill out[3]) {
 
 // The heaps of pool `pool`, one by one (`inside.cpp`).
 struct LarpHeapFill {
-    UINT64 id, size, free, pieces;
+    UINT64 id, size, free, pieces, placed;
 };
 extern "C" UINT64 larp_d3d12ma_pool_heaps(D3D12MA::Pool* pool, LarpHeapFill* out, UINT64 most);
 extern "C" UINT64 larp_d3d12ma_piece_heap(D3D12MA::Pool* pool, D3D12MA::Allocation* piece);
@@ -256,6 +269,16 @@ extern "C" UINT64 larp_d3d12ma_heaps(Heaps* heaps, UINT32 pool, LarpHeapFill* ou
 extern "C" UINT64 larp_d3d12ma_pool_held(D3D12MA::Pool* pool, ID3D12Heap** out, UINT64 most);
 extern "C" UINT64 larp_d3d12ma_heaps_held(Heaps* heaps, UINT32 pool, ID3D12Heap** out, UINT64 most) {
     return larp_d3d12ma_pool_held(heaps->pools[pool], out, most);
+}
+
+extern "C" BOOL larp_d3d12ma_pool_let_go(D3D12MA::Pool* pool, UINT64 id, UINT64 placed);
+extern "C" BOOL larp_d3d12ma_let_go(Heaps* heaps, UINT32 pool, UINT64 id, UINT64 placed) {
+    return larp_d3d12ma_pool_let_go(heaps->pools[pool], id, placed);
+}
+
+extern "C" HRESULT larp_d3d12ma_pool_make_ahead(D3D12MA::Pool* pool);
+extern "C" HRESULT larp_d3d12ma_make_ahead(Heaps* heaps, UINT32 pool) {
+    return larp_d3d12ma_pool_make_ahead(heaps->pools[pool]);
 }
 
 extern "C" void larp_d3d12ma_sort(Heaps* heaps, UINT32 pool) { larp_d3d12ma_pool_sort(heaps->pools[pool]); }
@@ -297,6 +320,7 @@ extern "C" HRESULT larp_d3d12ma_relocate(Heaps* heaps, ID3D12Device* device, ID3
     for (int i : { 0, 2 }) {
         if (larp_d3d12ma_piece_heap(heaps->pools[i], from) == 0) continue;
         hr = larp_d3d12ma_piece_fuller(heaps->pools[i], from, avoid, avoided, &piece);
+        if (SUCCEEDED(hr) && heaps->keeps) larp_d3d12ma_pool_placed(heaps->pools[i], piece);
         break;
     }
     from->Release();

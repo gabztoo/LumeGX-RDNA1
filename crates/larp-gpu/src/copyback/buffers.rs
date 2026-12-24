@@ -337,7 +337,7 @@ fn make_kept(resource: usize, case: Case) -> Result<usize, &'static str> {
     }
     // A host copy made before the ask may hold a write sent before it.
     let before = crate::resource::host_copy_made(this);
-    let Some(copy) = before.clone().or_else(|| crate::resource::host_copy(this)) else {
+    let Some(copy) = before.clone().or_else(|| crate::resource::host_copy_needed(this)) else {
         return Err("no host copy of the texture");
     };
     let host = crate::host::host().ok_or("no host")?;

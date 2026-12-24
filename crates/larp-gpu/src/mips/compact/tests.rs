@@ -12,6 +12,14 @@ pub(super) fn clock() -> u64 {
 pub(super) fn short() -> bool {
     SHORT.load(Relaxed)
 }
+/// The milliseconds: 33 a frame.
+pub(super) fn now_ms() -> u64 {
+    clock() * 33
+}
+static OVER: AtomicBool = AtomicBool::new(false);
+pub(super) fn over() -> bool {
+    OVER.load(Relaxed)
+}
 pub(super) fn on(_: &crate::host::Host) -> bool {
     true
 }
@@ -19,7 +27,7 @@ pub(super) fn on(_: &crate::host::Host) -> bool {
 const MB: u64 = 1 << 20;
 
 fn heap(id: u64, taken_mb: u64) -> HeapFill {
-    HeapFill { id, size: 32 * MB, free: (32 - taken_mb) * MB, pieces: taken_mb.min(1) + taken_mb / 2 }
+    HeapFill { id, size: 32 * MB, free: (32 - taken_mb) * MB, pieces: taken_mb.min(1) + taken_mb / 2, placed: 0 }
 }
 
 #[test]
@@ -29,7 +37,7 @@ fn the_emptiest_heaps_are_chosen_and_the_pool_keeps_its_slack() {
     heaps.extend((0..32).map(|i| heap(i + 20, 26)));
     let mut given_back = 0;
     loop {
-        let chosen = choose(&heaps, |_| true);
+        let chosen = choose(&heaps, false, |_| true);
         if chosen.is_empty() {
             break;
         }
@@ -52,22 +60,92 @@ fn the_emptiest_heaps_are_chosen_and_the_pool_keeps_its_slack() {
 
 #[test]
 fn nothing_is_chosen_from_a_pool_with_little_free_or_of_full_heaps() {
-    assert!(choose(&[], |_| true).is_empty());
+    assert!(choose(&[], false, |_| true).is_empty());
     let full: Vec<HeapFill> = (0..40).map(|i| heap(i + 1, 30)).collect();
-    assert!(choose(&full, |_| true).is_empty());
+    assert!(choose(&full, false, |_| true).is_empty());
     // Free space enough, but every heap is more than half taken.
     let holes: Vec<HeapFill> = (0..40).map(|i| heap(i + 1, 17)).collect();
-    assert!(choose(&holes, |_| true).is_empty());
+    assert!(choose(&holes, false, |_| true).is_empty());
     // Sparse heaps, and nowhere to put what they hold.
     let sparse: Vec<HeapFill> = (0..6).map(|i| heap(i + 1, 16)).collect();
-    assert!(choose(&sparse, |_| true).len() <= 2);
+    assert!(choose(&sparse, false, |_| true).len() <= 2);
+}
+
+/// The two pools of a card of 6 GB past its budget, in a scene that stands: 172 MB free of 768 and
+/// 109 of 288, which the slack leaves as they are for good.
+#[test]
+fn past_the_budget_a_calm_pool_keeps_one_heap_free() {
+    let mut large = vec![heap(1, 4), heap(2, 6), heap(3, 14)];
+    large.extend((0..21).map(|i| heap(i + 4, if i < 4 { 26 } else { 27 + u64::from(i % 2) })));
+    let mut small = vec![heap(1, 5), heap(2, 6), heap(3, 14)];
+    small.extend((0..6).map(|i| heap(i + 4, 25 + u64::from(i < 4))));
+    for (heaps, least) in [(large, 64), (small, 64)] {
+        let free = |h: &[HeapFill]| h.iter().map(|h| h.free).sum::<u64>();
+        assert!(choose(&heaps, false, |_| true).is_empty(), "{} MB free", free(&heaps) / MB);
+        let chosen = choose(&heaps, true, |_| true);
+        let gone = chosen.len() as u64 * 32;
+        println!("{} MB free: {gone} MB go", free(&heaps) / MB);
+        assert!(gone >= least && free(&heaps) - gone * MB >= 32 * MB);
+        assert!(chosen.iter().all(|id| *id < 4));
+    }
+}
+
+fn empty(id: u64, placed: u64) -> HeapFill {
+    HeapFill { placed, ..heap(id, 0) }
+}
+
+#[test]
+fn an_emptied_heap_rests_and_one_used_meanwhile_rests_anew() {
+    let mut r = Room::default();
+    r.note(&[heap(1, 4), empty(2, 7), empty(3, 9)], 1000);
+    assert_eq!(r.goes(1, 1000 + REST_MS - 1), None);
+    // Used and empty again between two looks: only its count tells.
+    r.note(&[heap(1, 4), empty(2, 8), empty(3, 9)], 5000);
+    assert_eq!(r.goes(1, 1000 + REST_MS), Some((3, 9)), "the other rested");
+    r.note(&[heap(1, 4), empty(2, 8)], 1000 + REST_MS);
+    assert_eq!(r.goes(1, 90_000), None, "the reserve stays");
+    assert_eq!(r.goes(0, 5000 + REST_MS - 1), None);
+    assert_eq!(r.goes(0, 5000 + REST_MS), Some((2, 8)));
+}
+
+#[test]
+fn a_pool_that_wants_a_heap_soon_after_giving_one_back_waits_longer_each_time() {
+    let mut r = Room::default();
+    let (mut now, mut id) = (0, 1);
+    let mut rests = Vec::new();
+    for _ in 0..7 {
+        r.note(&[heap(id, 4)], now);
+        assert!(!r.calm(now) && r.calm(now + r.rest()));
+        rests.push(r.rest() / 1000);
+        now += r.rest();
+        r.note(&[heap(id, 4)], now);
+        r.gave = Some(now);
+        (now, id) = (now + 5000, id + 1);
+    }
+    assert_eq!(rests, [10, 20, 40, 80, 160, 160, 160]);
+    // One wanted long after is no fault of the giving back.
+    r.note(&[heap(id, 4)], now + AGAIN_MS);
+    assert_eq!(r.rest(), 160_000);
+    r.note(&[heap(id, 4)], now + AGAIN_MS + FORGET_MS);
+    assert_eq!(r.rest(), REST_MS);
+}
+
+#[test]
+fn heaps_on_their_way_back_are_no_free_space_to_plan_with() {
+    let mut heaps: Vec<HeapFill> = (0..10).map(|i| heap(i + 1, 28)).collect();
+    heaps.push(heap(11, 6));
+    heaps.extend((0..5).map(|i| empty(i + 20, 0)));
+    assert_eq!(staying(&heaps, 1).len(), 12);
+    assert_eq!(staying(&heaps, 0).len(), 11);
+    // 66 MB free in those used and a heap in reserve: the sparse one may go, once.
+    assert_eq!(choose(&staying(&heaps, 1), true, |_| true), [11]);
 }
 
 #[test]
 fn a_heap_that_may_not_go_is_passed_over() {
     let mut heaps: Vec<HeapFill> = (0..6).map(|i| heap(i + 1, 1 + i)).collect();
     heaps.extend((0..20).map(|i| heap(i + 10, 20)));
-    let chosen = choose(&heaps, |id| id != 1);
+    let chosen = choose(&heaps, false, |id| id != 1);
     assert!(!chosen.is_empty() && !chosen.contains(&1));
 }
 
@@ -179,6 +257,7 @@ fn place_of(handle: u64) -> (*const Hosted, Option<u64>) {
 fn the_textures_left_in_sparse_heaps_are_moved_whole_and_the_heaps_go_back() {
     // SAFETY: before the device and the heaps are made; this test is run alone.
     unsafe { std::env::set_var("LARP_SMALL_HEAPS", "1") };
+    // (`LARP_TEXHEAP_LEAN=1` from outside: the lean heaps.)
     let host = crate::host::host().expect("a device");
     println!("debug layer: {}", if host.checked().0 { "on" } else { "not asked for" });
     SHORT.store(false, Relaxed);
@@ -250,14 +329,24 @@ fn the_textures_left_in_sparse_heaps_are_moved_whole_and_the_heaps_go_back() {
         frame(host);
     }
     let idle = began.elapsed() / 300;
-    assert_eq!(pools(), before, "nothing moves while the card has room");
+    let lean = crate::texheap::lean();
+    println!("lean: {lean}, made ahead {:?}", crate::texheap::ahead());
+    if !lean {
+        assert_eq!(pools(), before, "nothing moves while the card has room");
+    }
     // (The layer's own work, not the wait for the card.)
     let pooled = [heaps_of(0), heaps_of(2)];
 
     SHORT.store(true, Relaxed);
     let (mut most, mut sum, mut frames) = (Duration::ZERO, Duration::ZERO, 0u32);
     let began = Instant::now();
+    let mut slack_kept = [0; 3];
     for i in 0..3000 {
+        // From the middle on the card is past its budget: one heap's bytes stay free, no more.
+        if i == 1500 {
+            slack_kept = pools();
+            OVER.store(true, Relaxed);
+        }
         let at = Instant::now();
         let busy = WAITING.load(Relaxed) > 0;
         frame(host);
@@ -274,6 +363,7 @@ fn the_textures_left_in_sparse_heaps_are_moved_whole_and_the_heaps_go_back() {
     let took = began.elapsed();
     println!("{}", Compactor::default().said_as(before, pools()));
     SHORT.store(false, Relaxed);
+    OVER.store(false, Relaxed);
     while BUSY.load(Relaxed) {
         frame(host);
         std::thread::sleep(Duration::from_millis(1));
@@ -282,6 +372,25 @@ fn the_textures_left_in_sparse_heaps_are_moved_whole_and_the_heaps_go_back() {
         frame(host);
     }
     let after = pools();
+    println!("with the slack {} heaps, {} MB free; past the budget {} heaps, {} MB free", slack_kept[0], slack_kept[2] / MB, after[0], after[2] / MB);
+    assert!(after[1] <= slack_kept[1]);
+    if lean {
+        let empty = |p: u32| crate::texheap::heaps(p).iter().filter(|h| h.pieces == 0).count();
+        assert_eq!([empty(0), empty(2)], [1, 2], "the reserve");
+        assert!(crate::texheap::heaps(2).iter().all(|h| h.size == 8 * MB));
+        // What comes next begins the reserve, and another is made ahead by the thread for it.
+        let made = crate::texheap::ahead()[0];
+        let mut more: Vec<_> = (0..80).map(|i| fill(90_000_000 + i, 1)).collect();
+        for _ in 0..200 {
+            frame(host);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        println!("lean: made ahead {:?} after 80 more textures, empty {:?}", crate::texheap::ahead(), [empty(0), empty(2)]);
+        assert!(crate::texheap::ahead()[0] > made && empty(0) >= 1);
+        for (h, _) in more.drain(..) {
+            crate::mips::field_names(h, false);
+        }
+    }
     for (i, &(h, mips)) in left.iter().enumerate() {
         assert_eq!(image(h, mips), images[i], "texture {i} after");
     }

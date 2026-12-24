@@ -212,6 +212,21 @@ pub(crate) fn committed(pool: Pool, heap: &D3D12_HEAP_PROPERTIES, resource: &ID3
     let round = if place == Place::Card && bytes >= 64 << 10 { bytes.next_multiple_of(256 << 10) - bytes } else { 0 };
     let target = desc.Flags.0 & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0 | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0) != 0;
     tag_rounded(resource, pool, place, bytes, round, target);
+    crate::host::name_kind(resource, || format!("{pool:?}, {bytes} bytes"));
+}
+
+/// A committed resource of `bytes` in `pool` leaves the card's memory while it lives (`away`,
+/// `crate::twinaway`), or is back. Back before its end, which takes out what [`committed`] put in.
+pub(crate) fn away(pool: Pool, bytes: u64, away: bool) {
+    let round = if bytes >= 64 << 10 { bytes.next_multiple_of(256 << 10) - bytes } else { 0 };
+    let counts = [(&BYTES[pool as usize][Place::Card as usize], bytes), (&ROUNDED[1], round), (&ROUNDED_BY[pool as usize], round)];
+    for (count, bytes) in counts {
+        if away {
+            count.fetch_sub(bytes, Ordering::Relaxed);
+        } else {
+            count.fetch_add(bytes, Ordering::Relaxed);
+        }
+    }
 }
 
 /// `heap`, made for `pool` and used whole by it, is counted into it until
@@ -448,6 +463,8 @@ pub(crate) fn second() {
     }
     crate::pager::limit::second(crate::cardmem::figures().map(|f| (f.used, f.target())));
     crate::poolheap::let_go_stale();
+    crate::host::trim_scratch();
+    crate::heaps::second();
     crate::commitmem::second();
     crate::ownheap::second();
     crate::missing::second();
@@ -498,7 +515,7 @@ fn card_line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
     tracing::info!(
         "card memory{}: the card's own {} MB in use of a budget of {} MB{}; the PC's shared with the card {} MB in use; \
          the layer's account on the card {} MB, largest: {pools}; committed of 64 KiB or more {}, rounded to 256 KiB \
-         steps about {} MB more ({rounded}); free in the layer's heaps {} MB (of it streamed textures' {}); {}{}{}",
+         steps about {} MB more ({rounded}); free in the layer's heaps {} MB (of it streamed textures' {}); {}{}{}{}",
         if passed { ", as its use passes the budget" } else { "" },
         mb(own[1]),
         mb(own[0]),
@@ -510,6 +527,7 @@ fn card_line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
         mb(a.free[Place::Card as usize]),
         mb(a.streamed_free),
         crate::heaps::line(),
+        crate::sparse::line(),
         crate::poolheap::earlier_alive().map_or(String::new(), |s| format!("; {s}")),
         crate::uppack::counts().map_or(String::new(), |[n, live, backing, fallbacks]| format!(
             "; uploaded copies packed {n}, {} MB in {} MB of heaps, {fallbacks} committed instead",
@@ -524,16 +542,33 @@ fn card_line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
     tracing::info!(
         "card memory in no pool: {} MB past the account and its rounding (the host's own: allocators, pipelines, view \
          heaps, swap chain, upscaler). Alive: command allocators {allocators} ({copies} of the copy queue; {reset} reset \
-         and free), host lists {} ({} kept idle); made since the start: pipelines {} ({} from the cache), view heaps \
+         and free), host lists {} ({} kept idle); made since the start: pipelines {} ({} from the cache; {}), view heaps \
          {heaps} with {views} views. Of the rounding, targets and depth {} MB in {} objects",
         (own[1] as i64 - a.total(Place::Card) as i64 - rounding as i64) / (1 << 20),
         crate::host::ALIVE[0].load(Ordering::Relaxed),
         crate::list::idle_lists(),
         pipelines[0] + pipelines[1],
         pipelines[0],
+        crate::pipeline::live::text(),
         mb(ROUNDED_TARGETS[1].load(Ordering::Relaxed)),
         ROUNDED_TARGETS[0].load(Ordering::Relaxed),
     );
+    tracing::info!("{}", crate::listpool::line());
+    let [lists, constants, args, upload] = crate::list::idle_keep();
+    tracing::info!(
+        "card memory, the host lists kept idle: {lists} keep a buffer of constants, {} KB in all, and {} KB of indirect \
+         arguments; upload memory {} KB",
+        constants >> 10,
+        args >> 10,
+        upload >> 10
+    );
+    tracing::info!("card memory, small buffers on 64 KiB: {}", crate::truebytes::line());
+    if let Some(twins) = crate::twinaway::line() {
+        tracing::info!("card memory, {twins}");
+    }
+    if let Some(small) = crate::smallpool::line() {
+        tracing::info!("card memory, {small}");
+    }
     if let Some(fill) = crate::texheap::fill() {
         tracing::info!("card memory, streamed textures' heaps: {}", crate::texheap::fill_line(&fill));
     }

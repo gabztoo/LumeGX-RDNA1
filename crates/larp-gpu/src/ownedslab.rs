@@ -73,6 +73,8 @@ impl Drop for Book {
 pub(crate) struct Placed {
     book: Arc<Book>,
     bytes: u64,
+    /// Its share of the counts of true bytes ([`place`]).
+    _true: Option<crate::truebytes::Counted>,
 }
 
 impl Drop for Placed {
@@ -142,6 +144,7 @@ impl<H: Clone> Slabs<H> {
             let placed = Placed {
                 book: n.book.clone(),
                 bytes,
+                _true: None,
             };
             out.placed = Some((n.heap.clone(), at, placed));
             return out;
@@ -160,6 +163,7 @@ impl<H: Clone> Slabs<H> {
         let placed = Placed {
             book: book.clone(),
             bytes,
+            _true: None,
         };
         self.now = Some(Now {
             heap: heap.clone(),
@@ -186,7 +190,9 @@ pub(crate) fn place(size: u64) -> Option<(ID3D12Heap, u64, Placed)> {
         .place(size, make);
     // After the lock: the heap let go may be released here.
     drop(p.gone);
-    p.placed
+    let (heap, at, mut placed) = p.placed?;
+    placed._true = Some(crate::truebytes::count(crate::truebytes::Of::Written, size, placed.bytes));
+    Some((heap, at, placed))
 }
 
 fn make() -> Option<ID3D12Heap> {
@@ -217,6 +223,7 @@ fn make() -> Option<ID3D12Heap> {
         return None;
     };
     crate::shortmem::granted(crate::shortmem::Of::Card, HEAP);
+    crate::lastchanges::note(crate::lastchanges::Kind::HeapMade, HEAP >> 10);
     crate::hostmem::heap(crate::hostmem::Pool::Copies, &heap);
     crate::host::name(&heap, || "host copies of memory the GPU owns".to_owned());
     tracing::debug!(

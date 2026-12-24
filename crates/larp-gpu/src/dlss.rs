@@ -258,6 +258,16 @@ pub fn reset_asked() {
     RESET_ASKED.store(true, Release);
 }
 
+/// [`reset_asked`] for a need of the layer's own (`crate::poolheap`): `false`,
+/// with nothing asked, where the title's request is not known.
+pub(crate) fn reset_wanted() -> bool {
+    let known = RESET_BYTE.load(Relaxed) != 0 && RENDER_THREAD.load(Relaxed);
+    if known {
+        reset_asked();
+    }
+    known
+}
+
 /// Whether the title still makes its render phases ([`title_starts`]).
 static STARTING: AtomicBool = AtomicBool::new(false);
 
@@ -1908,7 +1918,15 @@ mod reset_ask_tests {
         title_started();
         render_frame_begins();
         assert!(BYTE.swap(false, Relaxed));
+        // One the layer needs itself, only where the title's request is known.
+        render_thread_hooked();
+        assert!(reset_wanted());
+        render_frame_begins();
+        assert!(BYTE.swap(false, Relaxed));
         reset_asks_hooked(0);
+        assert!(!reset_wanted());
+        render_frame_begins();
+        assert!(!BYTE.load(Relaxed));
     }
 }
 
