@@ -27,7 +27,8 @@ chegar à página do jogo na Steam (`steam_page.rs`, `steam_page.js`) seguem o *
 Launcher**, de GabrielTaiga (Apache-2.0), e se inspira no **NativeGameLink for Steam** e no **Millennium** (MIT).
 O código aqui foi reescrito em Rust e JavaScript para o LumeGX; nenhuma imagem ou pacote deles vem junto.
 
-As figuras das 55 conquistas (`crates/larp-achievements/art`) são do LumeGX: silhuetas geradas por IA (Google Gemini)
+O launcher não mostra mais ilustrações: as cenas geradas saíram, e a página Conquistas usa ícones vetoriais. As figuras
+das 55 conquistas (`crates/larp-achievements/art`), usadas no aviso dentro do jogo e na página da Steam, são do LumeGX: silhuetas geradas por IA (Google Gemini)
 a partir de descrições próprias, com a moldura, a textura e as cores aplicadas por código do projeto. Nenhuma é da
 Rockstar nem foi copiada de outro jogo.
 

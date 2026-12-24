@@ -243,7 +243,7 @@ impl App {
                 ("LumeGX", self.root.version.as_str())
             };
             egui::Frame::new()
-                .fill(c::FIELD)
+                .fill(c::FIELD())
                 .corner_radius(8.)
                 .inner_margin(12)
                 .show(ui, |ui| {
@@ -254,7 +254,7 @@ impl App {
                             ui.label(
                                 RichText::new(format!("{old}   →   {}", r.version_text()))
                                     .font(body())
-                                    .color(c::TEXT),
+                                    .color(c::TEXT()),
                             );
                             if r.ready {
                                 let how = self.tr(
@@ -262,7 +262,7 @@ impl App {
                                     "Baixar e verificar com SHA-256",
                                     "Download and verify with SHA-256",
                                 );
-                                ui.label(RichText::new(format!("{how}{}", size_of_package(r))).font(small()).color(c::SUB));
+                                ui.label(RichText::new(format!("{how}{}", size_of_package(r))).font(small()).color(c::SUB()));
                             }
                         });
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -337,7 +337,7 @@ impl App {
         );
         let h = slot(ui, 40.);
         let p = ui.painter();
-        p.rect_filled(area(h.left(), h.top() + 6., 4., 26.), 2., PINK);
+        p.rect_filled(area(h.left(), h.top() + 6., 4., 26.), 2., c::PINK());
         txt(
             p,
             h.left_center() + vec2(13., 0.),
@@ -347,13 +347,13 @@ impl App {
         );
         let check = area(h.right() - 138., h.top() + 2., 138., 34.);
         let response = hit(ui, check, "refresh_upd");
-        panel(p, check, CORAL, false, response.hovered() && active);
+        panel(p, check, c::CORAL(), false, response.hovered() && active);
         center(
             p,
             check.center(),
             self.t("b_check"),
             strong(),
-            if active { CORAL } else { c::DIM },
+            if active { c::CORAL() } else { c::DIM() },
         );
         if active && response.clicked() {
             self.start_check()
@@ -367,15 +367,15 @@ impl App {
             (
                 self.tr("INSTALADA", "INSTALADA", "INSTALLED"),
                 self.root.version.as_str(),
-                c::TEXT,
+                c::TEXT(),
             ),
             (
                 self.tr("ÚLTIMA DEL CANAL", "ÚLTIMA DO CANAL", "LATEST ON CHANNEL"),
                 latest.as_str(),
                 if matches!(self.check, Check::New(_)) {
-                    CORAL
+                    c::CORAL()
                 } else {
-                    c::GOOD
+                    c::GOOD()
                 },
             ),
         ]
@@ -390,7 +390,7 @@ impl App {
                 a.left_top() + vec2(15., 20.),
                 k,
                 face("head", 11.),
-                c::SUB,
+                c::SUB(),
             );
             txt(
                 p,
@@ -480,10 +480,10 @@ impl App {
         };
         ui.horizontal_wrapped(|ui| {
             let col = match self.check {
-                Check::New(_) => CORAL,
-                Check::Failed(_) => c::WARN,
-                Check::Latest => c::GOOD,
-                _ => c::SUB,
+                Check::New(_) => c::CORAL(),
+                Check::Failed(_) => c::WARN(),
+                Check::Latest => c::GOOD(),
+                _ => c::SUB(),
             };
             if matches!(self.check, Check::Checking(_)) {
                 ui.spinner();
@@ -500,9 +500,9 @@ impl App {
             _ if self.updating() => None,
             _ if self.hub.cancelled => Some((
                 self.tr("Actualización cancelada. No cambió nada.", "Atualização cancelada. Nada mudou.", "Update cancelled. Nothing was changed.").to_owned(),
-                c::SUB,
+                c::SUB(),
             )),
-            _ if self.hub.updated => Some((fmt(self.tr("Actualizado a la versión {0}", "Atualizado para a versão {0}", "Updated to version {0}"), &[&self.root.version]), c::GOOD)),
+            _ if self.hub.updated => Some((fmt(self.tr("Actualizado a la versión {0}", "Atualizado para a versão {0}", "Updated to version {0}"), &[&self.root.version]), c::GOOD())),
             Check::New(r) if self.skipped(r) => Some((
                 self.tr(
                     "Omitiste esta versión. Aún puedes instalarla aquí.",
@@ -510,7 +510,7 @@ impl App {
                     "You skipped this version. It can still be installed here.",
                 )
                 .to_owned(),
-                c::SUB,
+                c::SUB(),
             )),
             _ => None,
         };
@@ -529,7 +529,7 @@ impl App {
                         self.tr("Faltan archivos en esta instalación", "Faltam arquivos nesta instalação", "Files are missing from this installation")
                     })
                         .font(strong())
-                        .color(c::WARN),
+                        .color(c::WARN()),
                 );
                 ui.add_enabled_ui(active, |ui| {
                     if button(ui, self.tr("Reparar", "Reparar", "Repair"), true, 110., 32.).clicked() {
@@ -603,7 +603,7 @@ impl App {
         self.pad(ui);
         self.group(ui, self.tr("Recuperación", "Recuperação", "Recovery"));
         if self.hub.backup.is_none() && self.hub.vista_backup.is_none() {
-            ui.label(RichText::new(self.tr("La primera actualización creará una copia local para volver a la versión anterior.","A primeira atualização criará uma cópia local para voltar à versão anterior.","The first update will create a local backup so you can return to the previous version.")).font(desc()).color(c::SUB));
+            ui.label(RichText::new(self.tr("La primera actualización creará una copia local para volver a la versión anterior.","A primeira atualização criará uma cópia local para voltar à versão anterior.","The first update will create a local backup so you can return to the previous version.")).font(desc()).color(c::SUB()));
         }
         for item in [self.hub.backup.as_ref(), self.hub.vista_backup.as_ref()]
             .into_iter()
@@ -719,7 +719,7 @@ impl App {
  _=>"",
  };
         egui::Frame::new()
-            .fill(c::CARD)
+            .fill(c::CARD())
             .corner_radius(10)
             .inner_margin(12)
             .show(ui, |ui| {
@@ -728,10 +728,10 @@ impl App {
                     ui.label(RichText::new(format!("v{ver}")).font(strong()));
                     ui.label(
                         RichText::new(lane)
-                            .color(if r.beta() { CORAL } else { c::GOOD })
+                            .color(if r.beta() { c::CORAL() } else { c::GOOD() })
                             .font(small()),
                     );
-                    ui.label(RichText::new(&r.date).font(small()).color(c::SUB));
+                    ui.label(RichText::new(&r.date).font(small()).color(c::SUB()));
                     if ui.link("GitHub").clicked() {
                         paths::open(&url)
                     }
@@ -747,7 +747,7 @@ impl App {
                     }
                 });
                 if !summary.is_empty() {
-                    ui.label(RichText::new(summary).font(desc()).color(c::SUB));
+                    ui.label(RichText::new(summary).font(desc()).color(c::SUB()));
                 }
                 if !r.body.is_empty() {
                     let body = crate::notes::part(&r.body, matches!(self.lang, Lang::Es | Lang::Pt));
@@ -781,13 +781,13 @@ fn show_notes(ui: &mut egui::Ui, body: &str) {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 0.;
             for bit in bits(text) {
-                let rich = |t: &str| RichText::new(t).font(if head { head_font(14.) } else { desc() }).color(if head { c::WHITE } else { c::TEXT });
+                let rich = |t: &str| RichText::new(t).font(if head { head_font(14.) } else { desc() }).color(if head { c::WHITE } else { c::TEXT() });
                 match bit {
                     Bit::Text(t) => drop(ui.label(rich(t))),
                     Bit::Bold(t) => drop(ui.label(rich(&t.replace('`', "")).font(if head { head_font(14.) } else { face("semibold", 12.7) }).color(c::WHITE))),
-                    Bit::Code(t) => drop(ui.label(rich(t).color(CORAL))),
+                    Bit::Code(t) => drop(ui.label(rich(t).color(c::CORAL()))),
                     Bit::Link(t, url) => {
-                        if ui.link(rich(&t.replace("**", "")).color(CORAL).underline()).on_hover_text(url).clicked() {
+                        if ui.link(rich(&t.replace("**", "")).color(c::CORAL()).underline()).on_hover_text(url).clicked() {
                             paths::open(url);
                         }
                     }
@@ -810,7 +810,7 @@ fn show_notes(ui: &mut egui::Ui, body: &str) {
                 ui.horizontal_top(|ui| {
                     ui.add_space(6. + 14. * f32::from(depth));
                     let mark = number.map_or_else(|| "•".to_owned(), |n| format!("{n}."));
-                    ui.label(RichText::new(mark).font(desc()).color(c::SUB));
+                    ui.label(RichText::new(mark).font(desc()).color(c::SUB()));
                     ui.vertical(|ui| line(ui, text, false));
                 });
             }

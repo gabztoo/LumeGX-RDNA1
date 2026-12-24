@@ -17,6 +17,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Launcher
 
+#### Changed
+- **Five tabs in place of nine: Home, Graphics, Controls, Game and More.** Quality and Display are under Graphics; Tools, Achievements, Community and Advanced are under More. PLAY stands along the top of every page. `Ctrl+1` to `Ctrl+5` open the tabs, `Ctrl+Page Up` and `Ctrl+Page Down` go through all pages.
+- **Home has the settings changed most in one list**, frame generation among them.
+
+#### Added
+- **Controls shows the keyboard, the mouse, an Xbox controller and a DualSense, with every button to change.** Click a key or a button on the picture, or press it. Dead zones and stick sensitivity are set per controller, and layouts can be saved by name. The keyboard's keys go to `controls.ini` as before, a controller's to `gamepads.ini` beside it, which larp reads when the game starts. The options that were on the page are under Game options.
+
+#### Removed
+- **The generated pictures** on Home, beside the settings, on Community and on the achievements in the launcher. Without a connection a game put in Steam has Steam's plain tile until the store's own pictures are fetched.
+
 #### Fixed
 - **Home's *Upscaling* list shows both of HelixSR's networks.** With Preset K installed beside Model E the list only said "(HelixSR)", and the choice between them stood on the Quality page alone. Each DLSS mode now has both next to it, and one click picks the mode and the network.
 

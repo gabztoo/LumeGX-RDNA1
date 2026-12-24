@@ -14,6 +14,7 @@
 #![windows_subsystem = "windows"]
 
 mod community;
+mod gear;
 mod lab;
 mod notes;
 mod deps;

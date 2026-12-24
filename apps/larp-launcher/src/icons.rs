@@ -18,6 +18,10 @@ enum Ink {
 }
 use Ink::{InkArc, InkBox, InkDot, InkLine, InkRing};
 
+/// A cup (an achievement) and a padlock (a secret one).
+const CUP: &str = "\u{ed15}";
+const LOCK: &str = "\u{e72e}";
+
 fn icon_ink(glyph: char) -> Option<&'static [Ink]> {
     Some(match glyph {
         // Chevrons, arrows, window buttons.
@@ -90,6 +94,14 @@ fn icon_ink(glyph: char) -> Option<&'static [Ink]> {
             InkLine(&[(12., 2.5), (12., 6.)], false),
             InkLine(&[(18., 6.5), (19.5, 5.)], false),
         ],
+        '\u{ed15}' => &[
+            InkLine(&[(7., 3.5), (17., 3.5), (17., 9.), (15.6, 12.4), (12., 14.), (8.4, 12.4), (7., 9.)], true),
+            InkLine(&[(7., 5.5), (3.5, 5.5), (3.8, 8.6), (7.4, 10.8)], false),
+            InkLine(&[(17., 5.5), (20.5, 5.5), (20.2, 8.6), (16.6, 10.8)], false),
+            InkLine(&[(12., 14.), (12., 20.)], false),
+            InkLine(&[(8., 20.5), (16., 20.5)], false),
+        ],
+        '\u{e72e}' => &[InkBox(5., 10.5, 14., 10., 2.), InkLine(&[(8., 10.5), (8., 7.5)], false), InkArc(12., 7.5, 4., 180., 360.), InkLine(&[(16., 7.5), (16., 10.5)], false), InkDot(12., 15.5, 1.3)],
         // Things.
         '\u{e74d}' => &[
             InkLine(&[(4., 6.5), (20., 6.5)], false),

@@ -19,18 +19,18 @@ impl App {
         let mut transfer = None;
         ui.scope_builder(egui::UiBuilder::new().max_rect(rect),|ui|{
             ui.set_clip_rect(rect);
-            egui::Frame::new().inner_margin(17).corner_radius(12.).fill(c::CARD).stroke(Stroke::new(1.,c::CARD_LINE)).show(ui,|ui|{
+            egui::Frame::new().inner_margin(17).corner_radius(12.).fill(c::CARD()).stroke(Stroke::new(1.,c::CARD_LINE())).show(ui,|ui|{
                 ui.set_width(ui.available_width());
                 ui.spacing_mut().item_spacing.y=6.;
-                ui.label(RichText::new(tr("LABORATORIO · RETIRADO","LABORATÓRIO · ENCERRADO","LAB · RETIRED")).font(face("head",12.)).color(CORAL));
+                ui.label(RichText::new(tr("LABORATORIO · RETIRADO","LABORATÓRIO · ENCERRADO","LAB · RETIRED")).font(face("head",12.)).color(c::CORAL()));
                 ui.label(RichText::new(tr(
                     "El Laboratorio ya no instala ni inicia la versión experimental de SonicRaT: era una versión fija (2d0f590) para LumeGX 1.0.7 y 1.0.8 que ya no se mantiene. Tu partida del Laboratorio sigue en su carpeta y puedes pasarla al juego oficial.",
                     "O Laboratório não instala nem inicia mais a versão experimental do SonicRaT: era uma versão fixa (2d0f590) para o LumeGX 1.0.7 e 1.0.8 que não é mais mantida. Seu save do Laboratório continua na pasta dele e você pode passá-lo para o jogo oficial.",
                     "The Lab no longer installs or starts SonicRaT's experimental build: it was a fixed build (2d0f590) for LumeGX 1.0.7 and 1.0.8 that is no longer maintained. Your Lab save is still in its folder, and you can bring it into the official game."
-                )).font(body()).color(c::TEXT));
+                )).font(body()).color(c::TEXT()));
                 ui.add_space(4.);
                 if self.game_was_running {
-                    ui.colored_label(GOLD,self.t("m_close_game"));
+                    ui.colored_label(c::GOLD(),self.t("m_close_game"));
                 }
                 ui.add_enabled_ui(idle,|ui|{
                     ui.horizontal_wrapped(|ui|{
@@ -39,7 +39,7 @@ impl App {
                             if button(ui,tr("Restaurar última copia","Restaurar último backup","Restore latest backup"),false,166.,32.).clicked(){transfer=Some(true);}
                             if ui.link(tr("Ver copias","Ver backups","Show backups")).clicked(){paths::open(&backups.display().to_string())}
                         } else {
-                            ui.colored_label(c::SUB,tr("Con confirmación y copia de seguridad","Com confirmação e backup","With confirmation and backup"));
+                            ui.colored_label(c::SUB(),tr("Con confirmación y copia de seguridad","Com confirmação e backup","With confirmation and backup"));
                         }
                         if save && ui.link(tr("Abrir carpeta","Abrir pasta","Open folder")).clicked(){paths::open(&dir.display().to_string())}
                     });

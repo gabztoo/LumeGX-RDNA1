@@ -1,4 +1,4 @@
-// Illustrated interior pages. The original LumeGX settings, actions and dialogs are reused.
+// The settings pages. The original LumeGX settings, actions and dialogs are reused.
 fn fit(
     p: &egui::Painter,
     rect: Rect,
@@ -34,7 +34,7 @@ fn panel(p: &egui::Painter, r: Rect, tone: Color32, sel: bool, hover: bool) {
     // The hover look fades in and out (keyed by the card's place: the same card next frame).
     let key = egui::Id::unique(("panel_fade", r.min.x as i32, r.min.y as i32, r.max.x as i32, r.max.y as i32));
     let h = p.ctx().animate_bool_with_time(key, hover, 0.2);
-    p.rect_filled(r, 11., c::CARD.lerp_to_gamma(c::FIELD, h));
+    p.rect_filled(r, 11., c::CARD().lerp_to_gamma(c::FIELD(), h));
     if sel {
         p.rect_filled(r, 11., tone.gamma_multiply(0.13));
     }
@@ -46,7 +46,7 @@ fn panel(p: &egui::Painter, r: Rect, tone: Color32, sel: bool, hover: bool) {
             if sel {
                 tone
             } else {
-                c::CARD_LINE.lerp_to_gamma(tone.gamma_multiply(0.8), h)
+                c::CARD_LINE().lerp_to_gamma(tone.gamma_multiply(0.8), h)
             },
         ),
         StrokeKind::Inside,
@@ -56,7 +56,7 @@ fn panel(p: &egui::Painter, r: Rect, tone: Color32, sel: bool, hover: bool) {
         p.circle_filled(at, 8., tone);
         p.add(egui::Shape::line(
             vec![at + vec2(-3.8, 0.), at + vec2(-1., 2.8), at + vec2(4., -3.)],
-            Stroke::new(1.7, c::BASE),
+            Stroke::new(1.7, c::BASE()),
         ));
     }
 }
@@ -133,137 +133,9 @@ mod rate_slider {
     }
 }
 impl App {
+    /// The one accent of every settings page.
     fn color(&self) -> Color32 {
-        [
-            Color32::from_rgb(255, 111, 114),
-            Color32::from_rgb(80, 204, 255),
-            Color32::from_rgb(215, 139, 255),
-            GOLD,
-            Color32::from_rgb(255, 92, 172),
-            Color32::from_rgb(65, 223, 195),
-        ][self.page.min(5)]
-    }
-    fn side(&mut self, ui: &mut egui::Ui) {
-        let r = ui.max_rect();
-        let p = ui.painter();
-        let w = r.width();
-        let a = self.color();
-        let texture = self.gallery.get_or_insert_with(|| {
-            let im = image::load_from_memory(include_bytes!("../assets/districts.jpg"))
-                .expect("districts")
-                .into_rgba8();
-            ui.ctx().load_texture(
-                "districts",
-                egui::ColorImage::from_rgba_unmultiplied(
-                    [im.width() as usize, im.height() as usize],
-                    im.as_raw(),
-                ),
-                egui::TextureOptions::LINEAR,
-            )
-        });
-        let texture = texture.clone();
-        let page = self.page;
-        let title = self
-            .t([
-                "tab_game",
-                "tab_display",
-                "tab_quality",
-                "tab_controls",
-                "tab_advanced",
-                "tab_tools",
-            ][page])
-            .to_uppercase();
-        let pic = area(r.left(), r.top(), w, r.height() * 0.61);
-        let uv = area(
-            (page % 2) as f32 * 0.5 + 0.006,
-            (page / 2) as f32 / 3. + 0.005,
-            0.488,
-            0.323,
-        );
-        let ratio = uv.width() / uv.height() * texture.resolution()[0] as f32
-            / texture.resolution()[1] as f32;
-        let size = vec2(
-            uv.width().min(uv.width() * pic.aspect_ratio() / ratio),
-            uv.height().min(uv.height() * ratio / pic.aspect_ratio()),
-        );
-        p.image(
-            texture.id(),
-            pic,
-            Rect::from_center_size(uv.center(), size),
-            c::WHITE,
-        );
-        linear(
-            p,
-            area(
-                pic.left(),
-                pic.top() + pic.height() * 0.22,
-                w,
-                pic.height() * 0.78,
-            ),
-            shade(8),
-            c::BASE,
-            true,
-        );
-        let left = r.left() + w * 0.085;
-        let width = w * 0.83;
-        let y = pic.bottom() - r.height() * 0.135;
-        let eyebrow = format!("LUMEGX    /    0{}   /   06", page + 1);
-        txt(p, pos2(left, y - 39.), &eyebrow, face("head", 12.), a);
-        fit(
-            p,
-            area(left - 1., y - 27., width, 79.),
-            Align2::LEFT_CENTER,
-            &title,
-            face("poster", 62.),
-            c::WHITE,
-        );
-        let lines = [
-            [("console", "console"), ("language", "game_language")],
-            [("resolution", "resolution"), ("frame_rate", "rate")],
-            [("upscaler", "upscaler"), ("texture_detail", "texture")],
-            [("input", "input"), ("keyboard", "keyboard")],
-            [("recording_threads", "beta_workers"), ("pipeline_wait", "wait")],
-            [("console", "console"), ("resolution", "resolution")],
-        ];
-        let bottom = r.bottom() - 88.;
-        let first = y + 62.;
-        let step = (bottom - first) / 2.;
-        for (i, (key, label)) in lines[page].iter().enumerate() {
-            let cy = first + step * (i as f32 + 0.5);
-            let name = self.t(label);
-            let name = if *key == "upscaler" {
-                self.tr("Reescalado", "Upscaling", "Upscaling")
-            } else {
-                name
-            };
-            let value = self.label_of(key, self.s.get(key));
-            p.hline(
-                left..=left + width,
-                cy - step * 0.5,
-                Stroke::new(1., white(24)),
-            );
-            // The name has what the value leaves it.
-            let value = value.split(" (").next().unwrap_or(&value);
-            let font = face("semibold", if w < 352. { 12.5 } else { 14. });
-            let taken = p.layout_no_wrap(value.to_owned(), font.clone(), c::WHITE).size().x;
-            fit(
-                p,
-                area(left, cy - 13., (width - taken - 12.).max(width * 0.51), 26.),
-                Align2::LEFT_CENTER,
-                name,
-                body(),
-                c::SUB,
-            );
-            fit(
-                p,
-                area(left + width * 0.52, cy - 12., width * 0.48, 24.),
-                Align2::RIGHT_CENTER,
-                value,
-                font,
-                c::WHITE,
-            );
-        }
-        self.play_cta(ui, area(left, r.bottom() - 72., width, 48.));
+        c::CORAL()
     }
     fn group(&self, ui: &mut egui::Ui, name: &str) {
         let r = slot(ui, 28.);
@@ -279,7 +151,7 @@ impl App {
         p.hline(
             t.right() + 14.0..=r.right(),
             r.center().y,
-            Stroke::new(1., c::LINE),
+            Stroke::new(1., c::LINE()),
         );
     }
     fn pad(&self, ui: &mut egui::Ui) {
@@ -297,7 +169,7 @@ impl App {
         let cy = r.center().y;
         center(p, pos2(r.left() + 26., cy), "\u{e9e9}", icon(15.), tone);
         let x = r.left() + 50.;
-        fit(p, area(x, cy - 21., 104., 18.), Align2::LEFT_CENTER, self.t("fg_rate"), face("semibold", 12.5), c::SUB);
+        fit(p, area(x, cy - 21., 104., 18.), Align2::LEFT_CENTER, self.t("fg_rate"), face("semibold", 12.5), c::SUB());
         let value = area(x, cy - 2., 104., 24.);
         let mut left = x + 112.;
         for fps in play::FG_TARGETS {
@@ -309,8 +181,8 @@ impl App {
                 rate.clone_from(&to);
             }
             let on = rate == to;
-            p.rect_filled(chip, 15., if on { tone } else { c::FIELD.lerp_to_gamma(tone, 0.25 * ease_hover(&res)) });
-            fit(p, chip.shrink2(vec2(6., 0.)), Align2::CENTER_CENTER, &format!("Auto {fps}"), face("semibold", 12.5), if on { c::BASE } else { c::WHITE });
+            p.rect_filled(chip, 15., if on { tone } else { c::FIELD().lerp_to_gamma(tone, 0.25 * ease_hover(&res)) });
+            fit(p, chip.shrink2(vec2(6., 0.)), Align2::CENTER_CENTER, &format!("Auto {fps}"), face("semibold", 12.5), if on { c::BASE() } else { c::WHITE });
         }
         let track = Rect::from_min_max(pos2(left + 20., cy - 7.), pos2(r.right() - 26., cy - 2.));
         let (first, last) = (*play::FG_TENTHS.start(), *play::FG_TENTHS.end());
@@ -323,11 +195,11 @@ impl App {
         let grab = grab.on_hover_cursor(egui::CursorIcon::PointingHand);
         let f = ease_hover(&grab);
         let times = play::fg_tenths(&rate);
-        p.rect_filled(track, 2.5, c::OFF);
+        p.rect_filled(track, 2.5, c::OFF());
         // The whole multipliers and the least one marked under the track.
         for n in [first, 20, 30, last] {
             let on = times == Some(n);
-            center(p, pos2(place(n), track.bottom() + 15.), &play::fg_times(n).replace('x', "\u{d7}"), face("semibold", 11.), if on { c::WHITE } else { c::SUB });
+            center(p, pos2(place(n), track.bottom() + 15.), &play::fg_times(n).replace('x', "\u{d7}"), face("semibold", 11.), if on { c::WHITE } else { c::SUB() });
         }
         // With a target the track waits: a grey knob at its start.
         let at = place(times.unwrap_or(first));
@@ -335,8 +207,8 @@ impl App {
             p.rect_filled(Rect::from_min_max(track.min, pos2(at, track.bottom())), 2.5, tone);
         }
         let knob = pos2(at, track.center().y);
-        p.circle_filled(knob, 8. + 1.5 * f, if times.is_some() { tone } else { c::OFF });
-        p.circle_filled(knob, 5.5 + 1.5 * f, if times.is_some() { c::WHITE } else { c::SUB });
+        p.circle_filled(knob, 8. + 1.5 * f, if times.is_some() { tone } else { c::OFF() });
+        p.circle_filled(knob, 5.5 + 1.5 * f, if times.is_some() { c::WHITE } else { c::SUB() });
         let shown = if rate.is_empty() { self.t("v_off_f").to_owned() } else { rate.replace('x', "\u{d7}").replace("auto", "Auto") };
         fit(p, value, Align2::LEFT_CENTER, &shown, face("head", 16.), c::WHITE);
         let choice = format!("mvfg {rate}");
@@ -355,8 +227,6 @@ impl App {
     ) {
         let tone = self.color();
         let p = ui.painter();
-        let choices = self.choices(key);
-        let (vs, names) = &*choices;
         let val = self.label_of(key, self.s.get(key));
         let res = if enabled {
             hit(ui, r, ("choose", key))
@@ -377,7 +247,7 @@ impl App {
             pos2(r.left() + 26., cy),
             gl,
             icon(15.),
-            if enabled { tone } else { c::DIM },
+            if enabled { tone } else { c::DIM() },
         );
         let x = r.left() + 50.;
         let w = r.width() - x + r.left() - 32.;
@@ -387,7 +257,7 @@ impl App {
             Align2::LEFT_CENTER,
             self.t(label),
             face("semibold", 12.5),
-            c::SUB,
+            c::SUB(),
         );
         fit(
             p,
@@ -395,43 +265,36 @@ impl App {
             Align2::LEFT_CENTER,
             &val,
             face("head", 16.),
-            if enabled { c::WHITE } else { c::DIM },
+            if enabled { c::WHITE } else { c::DIM() },
         );
-        center(p, pos2(r.right() - 18., cy), "\u{e70d}", icon(8.), c::SUB);
+        center(p, pos2(r.right() - 18., cy), "\u{e70d}", icon(8.), c::SUB());
         if !note.is_empty() {
             res.clone().on_hover_text(self.t(note));
         }
         if enabled {
-            popup.show(|ui| {
-                ui.set_min_width((r.width() - 16.).max(230.));
-                egui::ScrollArea::vertical()
-                    .max_height(275.)
-                    .show(ui, |ui| {
-                        for (v, n) in vs.iter().zip(names.iter()) {
-                            // (Its name says where to get it.)
-                            let there = !(key == "frame_generation" && v == play::HELIX_FG)
-                                || play::has_helix_fg(self.root.layer.as_ref());
-                            if ui
-                                .add_enabled_ui(there, |ui| {
-                                    ui.selectable_label(
-                                        v == self.s.get(key),
-                                        RichText::new(n).font(body()),
-                                    )
-                                })
-                                .inner
-                                .clicked()
-                            {
-                                self.s.set(key, v.clone());
-                                if v == play::HELIX_FG {
-                                    play::helix_fg_anew(&self.s, self.root.layer.as_ref());
-                                }
-                                ui.close();
-                                ui.ctx().request_repaint();
-                            }
-                        }
-                    });
-            });
+            popup.show(|ui| self.choice_list(ui, key, (r.width() - 16.).max(230.)));
         }
+    }
+    /// The choices of `key` as a popup lists them: a press takes one.
+    fn choice_list(&mut self, ui: &mut egui::Ui, key: &str, wide: f32) {
+        let choices = self.choices(key);
+        ui.set_min_width(wide);
+        ui.spacing_mut().button_padding = vec2(10., 6.);
+        egui::ScrollArea::vertical().max_height(275.).show(ui, |ui| {
+            for (v, n) in choices.0.iter().zip(choices.1.iter()) {
+                // (Its name says where to get it.)
+                let there = !(key == "frame_generation" && v == play::HELIX_FG) || play::has_helix_fg(self.root.layer.as_ref());
+                let row = ui.add_enabled_ui(there, |ui| ui.selectable_label(v == self.s.get(key), RichText::new(n).font(body())));
+                if row.inner.clicked() {
+                    self.set_choice(key, v);
+                    if v == play::HELIX_FG {
+                        play::helix_fg_anew(&self.s, self.root.layer.as_ref());
+                    }
+                    ui.close();
+                    ui.ctx().request_repaint();
+                }
+            }
+        });
     }
     fn switch(&mut self, ui: &egui::Ui, r: Rect, key: &str, title: &str, note: &str, gl: &str) {
         let on = self.s.on(key);
@@ -468,7 +331,7 @@ impl App {
             pos2(r.left() + 25., cy),
             gl,
             icon(15.),
-            if on { a } else { c::SUB },
+            if on { a } else { c::SUB() },
         );
         let title_width = if feature.is_some() { main.width() - 54. } else { r.width() - 116. };
         if p.layout_no_wrap(self.t(title).into(), face("semibold", 12.), c::WHITE)
@@ -501,11 +364,11 @@ impl App {
                 pos2(r.left() + 48., cy + 11.),
                 if on { self.t("on") } else { self.t("off") },
                 desc(),
-                if on { a } else { c::SUB },
+                if on { a } else { c::SUB() },
             );
         }
         let sw = area(r.right() - 53., cy - 10., 38., 20.);
-        p.rect_filled(sw, 10., if on { a } else { c::FIELD_LINE });
+        p.rect_filled(sw, 10., if on { a } else { c::FIELD_LINE() });
         p.circle_filled(
             pos2(
                 if on {
@@ -516,7 +379,7 @@ impl App {
                 cy,
             ),
             7.,
-            if on { c::BASE } else { c::WHITE },
+            if on { c::BASE() } else { c::WHITE },
         );
         if let Some(feature) = feature {
             self.show_feature(ui, r, feature);
@@ -546,7 +409,7 @@ impl App {
             9.,
             tone.gamma_multiply(0.10),
         );
-        center(p, at, gl, icon(14.), if ready { tone } else { c::DIM });
+        center(p, at, gl, icon(14.), if ready { tone } else { c::DIM() });
         let x = r.left() + 57.;
         fit(
             p,
@@ -554,7 +417,7 @@ impl App {
             Align2::LEFT_CENTER,
             name,
             face("semibold", 15.5),
-            if ready { c::WHITE } else { c::SUB },
+            if ready { c::WHITE } else { c::SUB() },
         );
         let short = if id == "suggest"
             && let Some(h) = &self.hw
@@ -572,14 +435,14 @@ impl App {
             Align2::LEFT_CENTER,
             &short,
             face("semibold", 12.),
-            c::SUB,
+            c::SUB(),
         );
         center(
             p,
             pos2(r.right() - 18., at.y),
             "\u{e76c}",
             icon(9.),
-            if h { tone } else { c::SUB },
+            if h { tone } else { c::SUB() },
         );
         hit.on_hover_text(desc).clicked() && ready
     }
@@ -640,7 +503,7 @@ impl App {
                 self.set_choice(key, value);
             }
             let on = self.s.get(key) == *value;
-            let col = if on { a } else { c::SUB };
+            let col = if on { a } else { c::SUB() };
             let pt = tile.center();
             panel(p, tile, a, on, res.hovered());
             if wide {
@@ -676,10 +539,10 @@ impl App {
                     p.rect_filled(
                         area(base.x + j as f32 * 5., base.y - bh, 3., bh),
                         1.,
-                        if j <= i + 2 { col } else { c::FIELD_LINE },
+                        if j <= i + 2 { col } else { c::FIELD_LINE() },
                     );
                 }
-                txt(p, pos2(pt.x - 14., pt.y), label, face("head", 18.), c::TEXT);
+                txt(p, pos2(pt.x - 14., pt.y), label, face("head", 18.), c::TEXT());
             } else {
                 let at = pt - vec2(0., 14.);
                 if key == "window_mode" {
@@ -756,45 +619,7 @@ impl App {
             "\u{e774}",
             true,
         );
-        self.choose(
-            ui,
-            cell(row, 1, 2),
-            "prompts",
-            ("prompts",
-            "prompts_note"),
-            "\u{e7fc}",
-            true,
-        );
-        let row = slot(ui, 64.);
-        self.switch(ui, row, "discord", "discord", "discord_note", "\u{e8bd}");
-        self.pad(ui);
-        // The suggestion for this PC.
-        let pair = slot(ui, 65.);
-        let note = match &self.hw {
-            Some(hw) => fmt(
-                self.t("reco_note"),
-                &[
-                    &hw.gpu,
-                    &format!("{:.0}", hw.vram_gb),
-                    &hw.screen_w.to_string(),
-                    &hw.screen_h.to_string(),
-                    &hw.hz.to_string(),
-                    &format!("{:.0}", hw.ram_gb),
-                ],
-            ),
-            None => self.t("reco_wait").to_owned(),
-        };
-        if self.action(
-            ui,
-            pair,
-            "suggest",
-            (self.t("reco"),
-            &note),
-            "\u{e945}",
-            self.hw.is_some(),
-        ) {
-            self.recommend(false);
-        }
+        self.switch(ui, cell(row, 1, 2), "discord", "discord", "discord_note", "\u{e8bd}");
         self.pad(ui);
         self.group(ui, self.t("game_folder"));
         let mut dir = self.s.get("game_dir").to_owned();
@@ -814,9 +639,9 @@ impl App {
             browse_rect,
             7.,
             if res.hovered() {
-                c::FIELD_HOVER
+                c::FIELD_HOVER()
             } else {
-                c::FIELD
+                c::FIELD()
             },
         );
         center(
@@ -824,7 +649,7 @@ impl App {
             browse_rect.center(),
             self.t("browse"),
             face("semibold", 13.),
-            c::TEXT,
+            c::TEXT(),
         );
         let browse = res.clicked();
         ui.put(
@@ -864,16 +689,16 @@ impl App {
             return;
         }
         let button = 84.;
-        let galley = ui.painter().layout(self.t("dev_mode").to_owned(), desc(), c::BANNER_TEXT, ui.available_width() - 44. - button - 24.);
+        let galley = ui.painter().layout(self.t("dev_mode").to_owned(), desc(), c::BANNER_TEXT(), ui.available_width() - 44. - button - 24.);
         let r = slot(ui, (galley.size().y + 22.).max(48.));
         let p = ui.painter();
         panel(p, r, self.color(), false, false);
-        center(p, pos2(r.left() + 20., r.center().y), "\u{e946}", icon(12.), c::SUB);
-        p.galley(pos2(r.left() + 39., r.center().y - galley.size().y / 2.), galley, c::BANNER_TEXT);
+        center(p, pos2(r.left() + 20., r.center().y), "\u{e946}", icon(12.), c::SUB());
+        p.galley(pos2(r.left() + 39., r.center().y - galley.size().y / 2.), galley, c::BANNER_TEXT());
         let open = area(r.right() - button - 7., r.center().y - 17., button, 34.);
         let res = hit(ui, open, "developer_mode").on_hover_text("ms-settings:developers");
-        p.rect_filled(open, 7., if res.hovered() { c::FIELD_HOVER } else { c::FIELD });
-        center(p, open.center(), self.t("b_open"), face("semibold", 13.), c::TEXT);
+        p.rect_filled(open, 7., if res.hovered() { c::FIELD_HOVER() } else { c::FIELD() });
+        center(p, open.center(), self.t("b_open"), face("semibold", 13.), c::TEXT());
         if res.clicked() {
             paths::open("ms-settings:developers");
         }
@@ -1103,10 +928,10 @@ impl App {
                 let r = cell(row, i, pair.len());
                 let p = ui.painter();
                 let tone = match dot {
-                    Dot::Good => c::GOOD,
-                    Dot::Offer => c::SUB,
-                    Dot::Warn => GOLD,
-                    Dot::Bad => c::BAD,
+                    Dot::Good => c::GOOD(),
+                    Dot::Offer => c::SUB(),
+                    Dot::Warn => c::GOLD(),
+                    Dot::Bad => c::BAD(),
                 };
                 let can = set.is_some() && !busy && l.is_some();
                 let res = if can {
@@ -1145,7 +970,7 @@ impl App {
                     Align2::LEFT_CENTER,
                     self.t(key),
                     face("semibold", 13.5),
-                    c::TEXT,
+                    c::TEXT(),
                 );
                 // A set that is there but not as fetched: its state shown, a click puts it back.
                 let replaced = set.is_some_and(|s| self.swaps.iter().any(|(x, _)| *x == s)) && *dot == Dot::Warn;
@@ -1265,7 +1090,7 @@ impl App {
             pos + vec2(34., -12.),
             self.tr("Monitor", "Monitor", "Monitor"),
             desc(),
-            c::SUB,
+            c::SUB(),
         );
         if let Some(hw) = &self.hw {
             fit(
@@ -1334,7 +1159,7 @@ impl App {
             r.left_center() + vec2(24., 0.),
             "\u{e708}",
             icon(14.),
-            c::SUB,
+            c::SUB(),
         );
         center(
             p,
@@ -1348,25 +1173,19 @@ impl App {
             p.vline(
                 x,
                 bar.top() - 9.0..=bar.top() - 4.,
-                Stroke::new(1., c::FIELD_LINE),
+                Stroke::new(1., c::FIELD_LINE()),
             );
         }
         let f = (step as f32 + 20.) / 40.;
-        p.rect_filled(bar, 3., c::FIELD_LINE);
+        p.rect_filled(bar, 3., c::FIELD_LINE());
         if f > 0. {
-            linear(
-                p,
-                area(bar.left(), bar.top(), bar.width() * f, 6.),
-                Color32::from_rgb(125, 94, 255),
-                a,
-                false,
-            );
+            p.rect_filled(area(bar.left(), bar.top(), bar.width() * f, 6.), 3., a);
         }
         let at = pos2(bar.left() + f * bar.width(), bar.center().y);
         p.circle_filled(at, 9., c::WHITE);
         p.circle_filled(at, 5., a);
         let reset = area(r.right() - 84., r.center().y - 18., 71., 36.);
-        p.rect_filled(reset, 7., c::FIELD);
+        p.rect_filled(reset, 7., c::FIELD());
         center(
             p,
             reset.center(),
@@ -1455,13 +1274,20 @@ impl App {
         self.choose(
             ui,
             cell(row, 1, 2),
-            "fsr_version",
-            ("fsr_version",
-            "fsr_version_note"),
-            "\u{e8b1}",
-            // It is the upscaler's: DLSS and XeSS run without it.
-            fsr && self.s.get("upscaler").starts_with("fsr "),
+            "frame_generation",
+            ("framegen",
+            "framegen_note"),
+            "\u{e9d9}",
+            uses_fsr,
         );
+        // With frame generation off too, so that it is found; another generator has its rate in its name.
+        if uses_fsr && (self.s.get("frame_generation") == "off" || self.s.get("frame_generation").starts_with("mvfg ")) {
+            let row = slot(ui, 64.);
+            self.rate_slider(ui, row);
+            if let Some(fps) = self.s.get("frame_generation").strip_prefix("mvfg auto ").map(str::to_owned) {
+                banner(ui, &fmt(self.t("fg_rate_auto"), &[&fps]), false);
+            }
+        }
         if !self.has_rtx && play::helixsr_k_dll(self.root.layer.as_ref()).is_some() {
             let r = slot(ui, 65.);
             self.choose(
@@ -1490,20 +1316,13 @@ impl App {
         self.choose(
             ui,
             cell(row, 1, 2),
-            "frame_generation",
-            ("framegen",
-            "framegen_note"),
-            "\u{e9d9}",
-            uses_fsr,
+            "fsr_version",
+            ("fsr_version",
+            "fsr_version_note"),
+            "\u{e8b1}",
+            // It is the upscaler's: DLSS and XeSS run without it.
+            fsr && self.s.get("upscaler").starts_with("fsr "),
         );
-        // With frame generation off too, so that it is found; another generator has its rate in its name.
-        if uses_fsr && (self.s.get("frame_generation") == "off" || self.s.get("frame_generation").starts_with("mvfg ")) {
-            let row = slot(ui, 64.);
-            self.rate_slider(ui, row);
-            if let Some(fps) = self.s.get("frame_generation").strip_prefix("mvfg auto ").map(str::to_owned) {
-                banner(ui, &fmt(self.t("fg_rate_auto"), &[&fps]), false);
-            }
-        }
         if play::helix_fg_refused(&self.s, self.root.layer.as_ref()) {
             banner(ui, self.t("helixsr_fg_refused"), true);
         }
@@ -1608,6 +1427,11 @@ impl App {
         }
     }
     fn page_controls(&mut self, ui: &mut egui::Ui) {
+        // Where the game reads the layouts from: beside the `controls.ini` it is started with.
+        let dir = self.root.layer.as_ref().and_then(|l| Some(play::controls_ini(l).parent()?.to_path_buf())).unwrap_or_else(|| self.root.dir.clone());
+        if !self.deck.show(ui, &dir, &mut self.s, self.lang) {
+            return;
+        }
         self.group(ui, self.t("grp_input"));
         self.options(
             ui,
@@ -1748,7 +1572,7 @@ impl App {
         self.group(ui, self.t("extra_title"));
         let row = slot(ui, 54.);
         self.extra_field(ui, row);
-        ui.label(RichText::new(self.t("extra")).font(desc()).color(c::SUB));
+        ui.label(RichText::new(self.t("extra")).font(desc()).color(c::SUB()));
     }
 
     fn extra_field(&mut self, ui: &mut egui::Ui, row: Rect) {
@@ -1772,7 +1596,7 @@ impl App {
         let copy = hit(ui, paste, "paste_extra").on_hover_text(
             self.tr("Pegar desde el portapapeles", "Colar da área de transferência", "Paste from clipboard")
         );
-        p.rect_filled(paste, 7., if copy.hovered() { c::FIELD_HOVER } else { c::FIELD });
+        p.rect_filled(paste, 7., if copy.hovered() { c::FIELD_HOVER() } else { c::FIELD() });
         center(&p, paste.center(), "Ctrl+V", face("semibold", 12.), c::WHITE);
         if copy.clicked() {
             input.request_focus();
@@ -1828,7 +1652,7 @@ impl App {
                 };
                 let p = ui.painter();
                 let a = if op == "reset" || op == "cache" {
-                    CORAL
+                    c::CORAL()
                 } else {
                     self.color()
                 };
@@ -1838,7 +1662,7 @@ impl App {
                     r.left_center() + vec2(30., 0.),
                     gl,
                     icon(18.),
-                    if ready { a } else { c::DIM },
+                    if ready { a } else { c::DIM() },
                 );
                 fit(
                     p,

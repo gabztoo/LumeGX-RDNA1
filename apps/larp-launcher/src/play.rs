@@ -817,7 +817,7 @@ fn encode_ini(text: &str, encoding: IniEncoding) -> Vec<u8> {
 
 /// The values of an ini file by key (lower case; the last line of a key wins; comments,
 /// sections and a byte-order mark skipped); none without the file.
-fn ini_values(path: &Path) -> std::collections::HashMap<String, String> {
+pub(crate) fn ini_values(path: &Path) -> std::collections::HashMap<String, String> {
     let mut out = std::collections::HashMap::new();
     let Ok((text, _)) = read_ini(path) else { return out };
     for line in text.trim_start_matches('\u{FEFF}').lines() {

@@ -78,6 +78,8 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     // Where it stands and how big it is (`LARP_ACHIEVEMENT_PLACE`, `LARP_ACHIEVEMENT_SIZE`).
     ("achievement_place", "bottom"),
     ("achievement_size", "medium"),
+    // The window's look: `lumegx` or `ember` (see `ui_colors`).
+    ("theme", "lumegx"),
     ("music", "on"),
     ("music_volume", "60"),
     // Hidden (no control in the window): how loud the music is at the slider's top, in percent
@@ -120,7 +122,7 @@ pub const DENSITY_STEPS: &[&str] = &["0%", "10%", "25%", "40%", "50%", "65%", "7
 /// The keys a Reset (`play::reset`) leaves; it puts the others back to their defaults: every choice of the pages (the game folder is
 /// kept by the caller) but the language, as its question says; the hidden keys are not touched. Nor is the player's answer about
 /// automated logs, nor a Discord profile turned off: a Reset must not turn them back on.
-pub const RESET_KEEPS: &[&str] = &["music", "music_volume", "music_cap", "game_dir", "language", "nv_heap", "nv_heap_crash", "update_check", "auto_install", "update_skip", "update_done", "saves_import", "crash_seen", "full_told", "texture_step", "share_logs", "install_id", "logs_sent", "logs_notice", "discord", "game_seen"];
+pub const RESET_KEEPS: &[&str] = &["theme", "music", "music_volume", "music_cap", "game_dir", "language", "nv_heap", "nv_heap_crash", "update_check", "auto_install", "update_skip", "update_done", "saves_import", "crash_seen", "full_told", "texture_step", "share_logs", "install_id", "logs_sent", "logs_notice", "discord", "game_seen"];
 
 /// Keys of earlier launchers that nothing reads any more: a file that has them loads as without
 /// them, and the next save leaves them out (they are not kept as another launcher's options).

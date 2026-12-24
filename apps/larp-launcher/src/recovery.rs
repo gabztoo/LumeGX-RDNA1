@@ -198,7 +198,7 @@ pub fn build_note(larp: &Path) -> Option<String> {
 /// The player's own files and folders, beside the release's: an update never brings them.
 fn players(rel: &str) -> bool {
     let rel = rel.to_ascii_lowercase();
-    ["data", "cache", "logs", "mods", "steam-backup", "launcher.ini", "controls.ini", "bindings.ini"].contains(&rel.as_str())
+    ["data", "cache", "logs", "mods", "steam-backup", "launcher.ini", "controls.ini", "bindings.ini", "gamepads.ini", "input-profiles.json", "input-devices.json"].contains(&rel.as_str())
         || rel.starts_with("lumevista.")
         || rel == STORE.to_ascii_lowercase()
 }

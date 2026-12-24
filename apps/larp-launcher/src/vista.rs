@@ -1,19 +1,10 @@
 // LumeGX Vista — UI only. Keep the beta's play, tools and settings implementations.
 use egui::{Pos2, ViewportCommand as VC};
-const CORAL: Color32 = Color32::from_rgb(255, 111, 89);
-const PINK: Color32 = Color32::from_rgb(252, 38, 103);
-const GOLD: Color32 = Color32::from_rgb(255, 178, 98);
 fn area(x: f32, y: f32, w: f32, h: f32) -> Rect {
     Rect::from_min_size(pos2(x, y), vec2(w, h))
 }
 fn face(name: &str, size: f32) -> FontId {
     FontId::new(size, FontFamily::Name(name.into()))
-}
-fn white(alpha: u8) -> Color32 {
-    Color32::from_white_alpha(alpha)
-}
-fn shade(alpha: u8) -> Color32 {
-    Color32::from_rgba_unmultiplied(14, 11, 24, alpha)
 }
 fn linear(p: &egui::Painter, r: Rect, a: Color32, b: Color32, down: bool) {
     let mut m = egui::Mesh::default();
@@ -33,6 +24,10 @@ fn linear(p: &egui::Painter, r: Rect, a: Color32, b: Color32, down: bool) {
 /// their hover look says they can be clicked. Only links to web pages show the hand.
 fn hit(ui: &egui::Ui, r: Rect, id: impl std::hash::Hash + std::fmt::Debug) -> egui::Response {
     let res = ui.interact(r, ui.scope_id().with(id), Sense::click());
+    // Reached with Tab below the page's edge: the page scrolls to it.
+    if res.gained_focus() {
+        res.scroll_to_me(None);
+    }
     note_glow(ui, &res);
     res
 }
@@ -51,6 +46,8 @@ struct Glow {
     rect: Rect,
     from: Pos2,
     t: f32,
+    /// Reached with Tab: a ring shows where the keyboard is.
+    focus: bool,
 }
 
 const GLOWS: &str = "vista_glows";
@@ -60,13 +57,16 @@ fn note_glow(ui: &egui::Ui, res: &egui::Response) {
     let ctx = &res.ctx;
     let key = res.id.with("glow");
     let t = ctx.animate_bool_with_time(key, res.hovered(), 0.35);
+    let focus = res.has_focus();
     if t <= 0. {
         ctx.data_mut(|d| d.remove::<Pos2>(key));
-        return;
+        if !focus {
+            return;
+        }
     }
     let pointer = ctx.pointer_hover_pos().unwrap_or(res.rect.center());
     let from = ctx.data_mut(|d| *d.get_temp_mut_or_insert_with(key, || pointer));
-    let glow = Glow { layer: res.layer_id, clip: ui.clip_rect(), rect: res.rect, from, t };
+    let glow = Glow { layer: res.layer_id, clip: ui.clip_rect(), rect: res.rect, from, t, focus };
     ctx.data_mut(|d| d.get_temp_mut_or_default::<Vec<Glow>>(egui::Id::unique(GLOWS)).push(glow));
 }
 
@@ -75,6 +75,13 @@ fn note_glow(ui: &egui::Ui, res: &egui::Response) {
 fn paint_glows(ctx: &egui::Context) {
     let glows = ctx.data_mut(|d| std::mem::take(d.get_temp_mut_or_default::<Vec<Glow>>(egui::Id::unique(GLOWS))));
     for g in glows {
+        if g.focus {
+            let ring = ctx.layer_painter(g.layer).with_clip_rect(g.clip);
+            ring.rect_stroke(g.rect, 9., Stroke::new(2., c::FOCUS()), StrokeKind::Inside);
+        }
+        if g.t <= 0. {
+            continue;
+        }
         let small = g.rect.height() < 40.;
         let ease = 1. - (1. - g.t).powi(3);
         let (clip, center, radius, alpha) = if small {
@@ -88,7 +95,8 @@ fn paint_glows(ctx: &egui::Context) {
             (g.rect.shrink(2.), g.from, far * (0.2 + 0.95 * ease), 26.)
         };
         let painter = ctx.layer_painter(g.layer).with_clip_rect(clip.intersect(g.clip));
-        let warm = |a: f32| Color32::from_rgba_unmultiplied(255, 118, 146, (a * g.t).round() as u8);
+        let tone = c::GLOW();
+        let warm = |a: f32| Color32::from_rgba_unmultiplied(tone.r(), tone.g(), tone.b(), (a * g.t).round() as u8);
         let mut mesh = egui::Mesh::default();
         mesh.colored_vertex(center, warm(alpha));
         let n = 40;
@@ -231,7 +239,79 @@ fn bands(p: &egui::Painter, r: Rect, stacked: bool, colors: [Color32; 3]) {
         p.rect_filled(band, 0., color);
     }
 }
+/// The tabs along the top, each with the pages behind it: the first is the one it opens.
+/// What is changed often has a tab of its own; what is opened now and then is under More.
+const TABS: [&[usize]; 5] = [&[6], &[2, 1], &[3], &[0], &[5, TROPHIES, 7, 4]];
+
+/// The tab `page` is behind.
+fn tab_of(page: usize) -> usize {
+    TABS.iter().position(|pages| pages.contains(&page)).unwrap_or(0)
+}
+
+/// The page `by` steps from `page`, through every page in the tabs' order and round again.
+fn page_beside(page: usize, by: isize) -> usize {
+    let all = TABS.concat();
+    let at = all.iter().position(|&p| p == page).unwrap_or(0) as isize;
+    all[(at + by).rem_euclid(all.len() as isize) as usize]
+}
+
+/// The widest a page of settings gets: wider, a label and its value drift apart.
+const SETTINGS_WIDTH: f32 = 980.;
+
 impl App {
+    /// Opens tab `i`; the one already open keeps its page.
+    fn open_tab(&mut self, i: usize) {
+        if tab_of(self.page) != i {
+            self.page = TABS[i][0];
+        }
+    }
+    fn tab_name(&self, i: usize) -> &'static str {
+        match i {
+            0 => self.tr("Inicio", "Início", "Home"),
+            1 => self.tr("Gráficos", "Gráficos", "Graphics"),
+            2 => self.t("tab_controls"),
+            3 => self.t("tab_game"),
+            _ => self.tr("Más", "Mais", "More"),
+        }
+    }
+    /// A page's name and icon in the row under the tabs.
+    fn page_name(&self, page: usize) -> (&'static str, &'static str) {
+        match page {
+            1 => (self.t("tab_display"), "\u{e7f4}"),
+            2 => (self.t("tab_quality"), "\u{e735}"),
+            4 => (self.t("tab_advanced"), "\u{e9e9}"),
+            5 => (self.t("tab_tools"), "\u{e713}"),
+            7 => (self.tr("Comunidad", "Comunidade", "Community"), "\u{e8bd}"),
+            TROPHIES => (self.tr("Logros", "Conquistas", "Achievements"), CUP),
+            _ => (self.tab_name(tab_of(page)), ""),
+        }
+    }
+    /// The row under the tabs: the pages of a tab that has more than one, all in sight.
+    fn subtabs(&mut self, ui: &mut egui::Ui) {
+        let r = ui.max_rect();
+        let p = ui.painter().clone();
+        let font = face("semibold", 14.);
+        let names: Vec<_> = TABS[tab_of(self.page)].iter().map(|&page| (page, self.page_name(page))).collect();
+        let wide = |name: &str| p.layout_no_wrap(name.into(), font.clone(), c::WHITE).size().x + 52.;
+        let all: f32 = names.iter().map(|(_, (name, _))| wide(name) + 6.).sum::<f32>() - 6.;
+        let mut x = r.center().x - all / 2.;
+        for (page, (name, glyph)) in names {
+            let b = area(x, r.center().y - 17., wide(name), 34.);
+            x = b.right() + 6.;
+            let mut res = hit(ui, b, ("page", page));
+            let on = page == self.page;
+            p.rect_filled(b, 9., if on { c::FIELD() } else { c::CARD().gamma_multiply(ease_hover(&res)) });
+            center(&p, b.left_center() + vec2(22., 0.), glyph, icon(12.5), if on { c::CORAL() } else { c::SUB() });
+            txt(&p, b.left_center() + vec2(38., 0.), name, font.clone(), if on { c::WHITE } else { c::SUB() });
+            if let Some(kind) = self.highlights.tab(page) {
+                kind.dot(&p, b.right_top() + vec2(-7., 7.));
+                res = res.on_hover_text(self.tr("Hay novedades", "Há novidades", "What's new"));
+            }
+            if res.clicked() {
+                self.page = page;
+            }
+        }
+    }
     fn tr(&self, es: &'static str, pt: &'static str, en: &'static str) -> &'static str {
         match self.lang {
             Lang::Es => es,
@@ -332,7 +412,7 @@ impl App {
                 .fixed_pos(screen.min)
                 .interactable(false)
                 .show(ctx, |ui| {
-                    ui.painter().rect_filled(screen.expand(4.), 0., c::PAGE.gamma_multiply(cover));
+                    ui.painter().rect_filled(screen.expand(4.), 0., c::PAGE().gamma_multiply(cover));
                 });
         }
         ctx.request_repaint();
@@ -372,7 +452,7 @@ impl App {
                 .icon_size(32.)
                 .gap(7.)
                 .trigger(lumegx_hero::Trigger::Manual(true))
-                .glow(1. + 0.6 * ease_hover(&brand))
+                .glow(if c::ember() { 0. } else { 0.35 + 0.6 * ease_hover(&brand) })
                 .show(ui);
         });
         if self.lang.chinese() {
@@ -380,12 +460,12 @@ impl App {
         }
         let right = r.right() - 117.;
         // The language's name where the bar has room for it, its two letters where not.
-        let named = p.layout_no_wrap(self.lang.name().into(), strong(), c::TEXT).size().x + 56.;
+        let named = p.layout_no_wrap(self.lang.name().into(), strong(), c::TEXT()).size().x + 56.;
         let lang_width = if w >= 1040. && (named <= 125. || w >= 1110.) { named } else { 82. };
         let lang = area(right - lang_width, cy - 16., lang_width - 7., 32.);
         let res = hit(ui, lang, "language").on_hover_text(self.t("lang_tip"));
         if res.hovered() {
-            p.rect_filled(lang, 6., c::FIELD);
+            p.rect_filled(lang, 6., c::FIELD());
         }
         flag(p, area(lang.left() + 4., cy - 6.5, 19., 13.), self.lang);
         let label = if lang_width > 82. {
@@ -404,13 +484,13 @@ impl App {
                 Lang::ZhTw => "繁",
             }
         };
-        txt(p, pos2(lang.left() + 29., cy), label, strong(), c::TEXT);
+        txt(p, pos2(lang.left() + 29., cy), label, strong(), c::TEXT());
         center(
             p,
             pos2(lang.right() - 11., cy),
             "\u{e70d}",
             icon(7.),
-            c::SUB,
+            c::SUB(),
         );
         egui::Popup::menu(&res).width(180.).show(|ui| {
             ui.set_min_width(170.);
@@ -445,11 +525,11 @@ impl App {
         let zr = hit(ui, zoom_btn, "zoom").on_hover_text(if big_now { "125 %" } else { "100 %" });
         let zf = ease_hover(&zr);
         if zf > 0. {
-            p.rect_filled(zoom_btn, 6., c::FIELD.gamma_multiply(zf));
+            p.rect_filled(zoom_btn, 6., c::FIELD().gamma_multiply(zf));
         }
         let grow = ctx.animate_bool_with_time(egui::Id::unique("vista_zoom_icon"), big_now, 0.25);
         let m = zoom_btn.center();
-        let line = c::SUB.lerp_to_gamma(c::WHITE, grow.max(zf * 0.7));
+        let line = c::SUB().lerp_to_gamma(c::WHITE, grow.max(zf * 0.7));
         p.rect_stroke(Rect::from_center_size(m, vec2(8., 8.)), 1.5, Stroke::new(1.3, line), StrokeKind::Middle);
         let off = 6.5 + 2.5 * grow;
         for (sx, sy) in [(-1., -1.), (1., -1.), (-1., 1.), (1., 1.)] {
@@ -462,69 +542,57 @@ impl App {
             self.set_zoom(ctx, z);
             let _ = std::fs::write(self.root.dir.join("LumeVista.zoom"), if big_now { "100" } else { "125" });
         }
-        let labels = [
-            self.tr("Inicio", "Início", "Home"),
-            self.t("tab_game"),
-            self.t("tab_display"),
-            self.t("tab_quality"),
-            self.t("tab_controls"),
-            self.t("tab_advanced"),
-            self.t("tab_tools"),
-            self.tr("Comunidad", "Comunidade", "Community"),
-            self.tr("Logros", "Conquistas", "Achievements"),
-        ];
-        let size = if w < 970. {
-            11.6
-        } else if w < 1110. {
-            13.
-        } else {
-            14.
-        };
-        let font = face("semibold", size);
-        let widths = labels.map(|name| {
-            p.layout_no_wrap(name.into(), font.clone(), c::WHITE)
-                .size()
-                .x
-        });
-        let mut x = l + if w < 990. { 174. } else { 185. };
-        let interval = ((zoom_btn.left() - x - 14. - widths.iter().sum::<f32>()) / 8.).clamp(4., 27.);
+        // The window's look, LumeGX or Ember: a dot in the two looks' colours, the one in use filled.
+        let look_btn = area(zoom_btn.left() - 38., cy - 16., 34., 32.);
+        let look = hit(ui, look_btn, "look").on_hover_text(if c::ember() { "Ember  →  LumeGX" } else { "LumeGX  →  Ember" });
+        let lf = ease_hover(&look);
+        if lf > 0. {
+            p.rect_filled(look_btn, 6., c::FIELD().gamma_multiply(lf));
+        }
+        let m = look_btn.center();
+        #[cfg(test)]
+        ctx.data_mut(|d| d.insert_temp(egui::Id::unique("look_at"), m));
+        p.circle_filled(m, 6.5, c::CORAL());
+        p.with_clip_rect(area(m.x, m.y - 9., 9., 18.)).circle_filled(m, 6.5, c::PAGE());
+        p.circle_stroke(m, 7., Stroke::new(1.4, c::SUB().lerp_to_gamma(c::WHITE, lf * 0.7)));
+        if look.clicked() {
+            self.s.set("theme", if c::ember() { "lumegx" } else { "ember" });
+            ctx.request_repaint();
+        }
+        // PLAY, on every page but Home, which has its own.
+        let mut end = look_btn.left();
+        if self.page != 6 {
+            let title = self.t("play").to_uppercase();
+            let wide = p.layout_no_wrap(title, face("cond", 14.), c::WHITE).size().x + 50.;
+            let play = area(end - 10. - wide, cy - 17., wide, 34.);
+            self.play_cta(ui, play);
+            end = play.left();
+        }
+        let labels: [&str; TABS.len()] = std::array::from_fn(|i| self.tab_name(i));
+        let font = face("semibold", if w < 990. { 14. } else { 15. });
+        let widths = labels.map(|name| p.layout_no_wrap(name.into(), font.clone(), c::WHITE).size().x);
+        let mut x = l + if w < 990. { 180. } else { 205. };
+        let interval = ((end - x - 14. - widths.iter().sum::<f32>()) / labels.len() as f32).clamp(8., 34.);
         for (i, name) in labels.iter().enumerate() {
-            let page = [6, 0, 1, 2, 3, 4, 5, 7, TROPHIES][i];
-            let active = page == self.page;
-            let rect = area(
-                x - interval * 0.4,
-                r.top() + 3.,
-                widths[i] + interval * 0.8,
-                r.height() - 6.,
-            );
-            let mut hint = format!("Ctrl+{i}");
-            if let Some(kind) = self.highlights.tab(page) {
-                kind.dot(p, pos2(x + widths[i] - 2., cy - 14.));
+            let active = i == tab_of(self.page);
+            let rect = area(x - interval * 0.45, r.top() + 3., widths[i] + interval * 0.9, r.height() - 6.);
+            let mut hint = format!("Ctrl+{}", i + 1);
+            if let Some(kind) = TABS[i].iter().find_map(|&page| self.highlights.tab(page)) {
+                kind.dot(p, pos2(x + widths[i] + 3., cy - 11.));
                 hint.push_str(self.tr("  ·  Hay novedades", "  ·  Há novidades", "  ·  What's new"));
             }
             let nav = hit(ui, rect, ("nav", i)).on_hover_text(hint);
             if nav.clicked() {
-                self.page = page;
+                self.open_tab(i);
             }
-            txt(
-                p,
-                pos2(x, cy),
-                name,
-                font.clone(),
-                if active { c::WHITE } else { c::SUB.lerp_to_gamma(c::WHITE, ease_hover(&nav)) },
-            );
+            let tone = if active { c::WHITE } else { c::SUB().lerp_to_gamma(c::WHITE, ease_hover(&nav)) };
+            txt(p, pos2(x, cy), name, font.clone(), tone);
             if active {
-                linear(
-                    p,
-                    area(x - 1., r.bottom() - 3., widths[i] + 2., 3.),
-                    PINK,
-                    CORAL,
-                    false,
-                );
+                p.rect_filled(area(x - 1., r.bottom() - 3., widths[i] + 2., 3.), 1.5, c::CORAL());
             }
             x += widths[i] + interval;
         }
-        p.vline(right + 1., cy - 10.0..=cy + 10., Stroke::new(1., c::LINE));
+        p.vline(right + 1., cy - 10.0..=cy + 10., Stroke::new(1., c::LINE()));
         for (i, (glyph, action)) in [
             ("\u{e921}", VC::Minimized(true)),
             (
@@ -540,9 +608,9 @@ impl App {
             let h = hit(ui, cell, ("window", i));
             let f = ease_hover(&h);
             if f > 0. {
-                p.rect_filled(cell, 6., (if i == 2 { c::ACCENT } else { c::FIELD }).gamma_multiply(f));
+                p.rect_filled(cell, 6., (if i == 2 { c::ACCENT() } else { c::FIELD() }).gamma_multiply(f));
             }
-            center(p, cell.center(), glyph, icon(8.), c::TEXT);
+            center(p, cell.center(), glyph, icon(8.), c::TEXT());
             if h.clicked() {
                 ctx.send_viewport_cmd(action);
             }
@@ -552,43 +620,30 @@ impl App {
         let p = ui.painter();
         let enabled = self.root.layer.is_some() && self.task.is_none() && self.share_rx.is_none();
         let response = hit(ui, r, "play").on_hover_text(self.t("play_tip"));
-        let hovered = response.hovered() && enabled;
         let f = if enabled { ease_hover(&response) } else { 0. };
         let (a, b) = if !enabled {
-            (c::OFF, c::OFF)
+            (c::OFF(), c::OFF())
         } else if response.is_pointer_button_down_on() {
-            (c::ACCENT_DOWN, c::ACCENT)
+            (c::ACCENT_DOWN(), c::ACCENT())
         } else {
             (
-                PINK.lerp_to_gamma(c::ACCENT_HOVER, f),
-                Color32::from_rgb(255, 103, 54).lerp_to_gamma(Color32::from_rgb(255, 148, 74), f),
+                c::PINK().lerp_to_gamma(c::ACCENT_HOVER(), f),
+                c::PLAY_END().lerp_to_gamma(Color32::from_rgb(255, 148, 74), f),
             )
         };
-        if enabled {
-            for j in 1..=5 {
-                p.rect_filled(
-                    r.expand(j as f32 * 2.),
-                    9. + j as f32 * 2.,
-                    Color32::from_rgba_unmultiplied(255, 46, 87, if hovered { 10 } else { 5 }),
-                );
-            }
-        }
         gradient_btn(p, r, a, b);
         let title = self.t("play").to_uppercase();
-        let f = face("cond", 20.);
-        let x = r.center().x
-            - (p.layout_no_wrap(title.clone(), f.clone(), c::WHITE)
-                .size()
-                .x
-                + 28.)
-                / 2.;
+        // As big as the button: Home's, or the small one along the top.
+        let k = (r.height() / 48.).clamp(0.7, 1.2);
+        let f = face("cond", 20. * k);
+        let x = r.center().x - (p.layout_no_wrap(title.clone(), f.clone(), c::WHITE).size().x + 25. * k) / 2.;
         let y = r.center().y;
         p.add(egui::Shape::convex_polygon(
-            vec![pos2(x, y - 8.), pos2(x + 13., y), pos2(x, y + 8.)],
+            vec![pos2(x, y - 8. * k), pos2(x + 13. * k, y), pos2(x, y + 8. * k)],
             c::WHITE,
             Stroke::NONE,
         ));
-        txt(p, pos2(x + 26., y - 1.), &title, f, c::WHITE);
+        txt(p, pos2(x + 25. * k, y - 1.), &title, f, c::WHITE);
         if enabled && response.clicked() {
             self.play(ui.ctx(), 0);
         }
@@ -597,21 +652,21 @@ impl App {
         let r = ui.max_rect();
         let p = ui.painter();
         let cy = r.center().y;
-        p.hline(r.x_range(), r.top(), Stroke::new(1., c::LINE));
+        p.hline(r.x_range(), r.top(), Stroke::new(1., c::LINE()));
         let gpu = self
             .hw
             .as_ref()
             .map(|h| format!("{}   ·   {:.0} GB", h.gpu, h.vram_gb))
             .unwrap_or_else(|| self.t("reco_wait").into());
-        center(p, pos2(r.left() + 34., cy), "\u{e950}", icon(12.), c::SUB);
-        let g = txt(p, pos2(r.left() + 52., cy), &gpu, strong(), c::SUB);
+        center(p, pos2(r.left() + 34., cy), "\u{e950}", icon(12.), c::SUB());
+        let g = txt(p, pos2(r.left() + 52., cy), &gpu, strong(), c::SUB());
         let label = self.t("hide_on_play");
         let text = p.text(
             pos2(r.right() - 30., cy),
             Align2::RIGHT_CENTER,
             label,
             body(),
-            c::SUB,
+            c::SUB(),
         );
         let sw = area(text.left() - 47., cy - 9., 36., 18.);
         let hide = hit(
@@ -624,7 +679,7 @@ impl App {
             on = !on;
             self.s.set("hide_on_play", if on { "on" } else { "off" });
         }
-        p.rect_filled(sw, 9., if on { c::ACCENT } else { c::OFF });
+        p.rect_filled(sw, 9., if on { c::CORAL() } else { c::OFF() });
         p.circle_filled(
             pos2(if on { sw.right() - 9. } else { sw.left() + 9. }, cy),
             6.,
@@ -645,14 +700,14 @@ impl App {
             }
         }
         let grab = grab.on_hover_text(format!("{level:.0} %"));
-        let lit = if self.s.on("music") { c::ACCENT } else { c::OFF };
+        let lit = if self.s.on("music") { c::CORAL() } else { c::OFF() };
         let f = ease_hover(&grab);
-        p.rect_filled(track, 2., c::OFF.gamma_multiply(0.7));
+        p.rect_filled(track, 2., c::OFF().gamma_multiply(0.7));
         let fill = area(track.left(), track.top(), track.width() * level / 100., track.height());
         p.rect_filled(fill, 2., lit);
         p.circle_filled(pos2(fill.right(), track.center().y), 5. + 1.5 * f, c::WHITE);
         // Music, on or off: the same switch, to the left.
-        let music_text = p.text(pos2(track.left() - 14., cy), Align2::RIGHT_CENTER, self.t("music_toggle"), body(), c::SUB);
+        let music_text = p.text(pos2(track.left() - 14., cy), Align2::RIGHT_CENTER, self.t("music_toggle"), body(), c::SUB());
         let msw = area(music_text.left() - 47., cy - 9., 36., 18.);
         let music = hit(ui, Rect::from_min_max(msw.left_top(), music_text.right_bottom()).expand(4.), "music_switch");
         let mut playing = self.s.on("music");
@@ -664,21 +719,21 @@ impl App {
                 audio.set_intro_volume(intro_gain(&self.s));
             }
         }
-        p.rect_filled(msw, 9., if playing { c::ACCENT } else { c::OFF });
+        p.rect_filled(msw, 9., if playing { c::CORAL() } else { c::OFF() });
         p.circle_filled(pos2(if playing { msw.right() - 9. } else { msw.left() + 9. }, cy), 6., c::WHITE);
         let sw = msw;
         let vista_update = self.hub.vista.candidate(false).filter(|r| r.newer(update::VISTA));
         let (info, col) = match (&self.check, vista_update) {
-            (Check::New(rel), _) => (fmt(self.t("upd_banner"), &[&rel.version_text()]), CORAL),
-            (_, Some(rel)) => (format!("Vista  ·  {}",fmt(self.t("upd_banner"), &[&rel.version_text()])), CORAL),
-            _ => (format!("LumeGX  v{}", self.root.version), c::SUB),
+            (Check::New(rel), _) => (fmt(self.t("upd_banner"), &[&rel.version_text()]), c::CORAL()),
+            (_, Some(rel)) => (format!("Vista  ·  {}",fmt(self.t("upd_banner"), &[&rel.version_text()])), c::CORAL()),
+            _ => (format!("LumeGX  v{}", self.root.version), c::SUB()),
         };
         let tw = p.layout_no_wrap(info.clone(), strong(), col).size().x;
         if sw.left() - g.right() > tw + 52. {
             p.vline(
                 g.right() + 17.,
                 cy - 8.0..=cy + 8.,
-                Stroke::new(1., c::FIELD_LINE),
+                Stroke::new(1., c::FIELD_LINE()),
             );
             let t = txt(p, pos2(g.right() + 34., cy), &info, strong(), col);
             if hit(ui, t.expand(6.), "ver")
@@ -689,63 +744,53 @@ impl App {
             }
         }
     }
-    /// One card of Home's quick settings: its frame, name and value; what a press opens is the
-    /// caller's.
-    fn quick_card(ui: &egui::Ui, r: Rect, key: &str, (label, glyph, tone): (&str, &str, Color32), shown: &str) -> egui::Response {
+    /// One row of Home's quick settings: its name and value; what a press opens is the caller's.
+    fn quick_row(ui: &egui::Ui, r: Rect, key: &str, (label, glyph): (&str, &str), shown: &str, enabled: bool) -> egui::Response {
         let p = ui.painter();
-        let h = hit(ui, r, ("quick", key));
-        let on = h.hovered() || egui::Popup::menu(&h).is_open();
-        p.rect_filled(r, 10., if on { c::FIELD } else { c::CARD });
-        p.rect_stroke(
-            r,
-            10.,
-            Stroke::new(1., if on { tone } else { c::CARD_LINE }),
-            StrokeKind::Inside,
-        );
-        let pad = if r.width() > 227. { 19. } else { 12. };
-        let left = r.left() + pad;
-        txt(p, pos2(left, r.center().y - 14.), glyph, icon(11.), tone);
-        // Shrunk to the card, which is narrow in a small window.
-        let room = |from: f32, y: f32, h: f32, end: f32| area(from, y - h / 2., r.right() - end - from, h);
-        fit(p, room(left + 23., r.center().y - 14., 20., 6.), Align2::LEFT_CENTER, &label.to_uppercase(), face("head", 11.5), c::SUB);
-        fit(p, room(left, r.center().y + 12., 28., pad + 10.), Align2::LEFT_CENTER, shown, face("head", 18.), c::WHITE);
-        center(
-            p,
-            pos2(r.right() - pad - 1., r.center().y + 11.),
-            "\u{e70d}",
-            icon(8.5),
-            c::SUB,
-        );
+        let h = if enabled { hit(ui, r, ("quick", key)) } else { ui.interact(r, ui.scope_id().with(("quick", key)), Sense::hover()) };
+        let open = enabled && egui::Popup::menu(&h).is_open();
+        let lit = if open { 1. } else if enabled { ease_hover(&h) } else { 0. };
+        p.rect_filled(r, 9., c::FIELD().gamma_multiply(lit));
+        let cy = r.center().y;
+        center(p, pos2(r.left() + 24., cy), glyph, icon(14.), if enabled { c::CORAL() } else { c::DIM() });
+        let left = r.left() + 46.;
+        let half = (r.width() - 46. - 36.) * 0.46;
+        fit(p, area(left, cy - 14., half, 28.), Align2::LEFT_CENTER, label, face("semibold", 14.), c::SUB());
+        let value = Rect::from_min_max(pos2(left + half + 12., cy - 14.), pos2(r.right() - 36., cy + 14.));
+        fit(p, value, Align2::RIGHT_CENTER, shown, face("head", 15.5), if enabled { c::WHITE } else { c::DIM() });
+        center(p, pos2(r.right() - 18., cy), "\u{e70d}", icon(8.), c::SUB());
         h
     }
-    fn quick(&mut self, ui: &egui::Ui, r: Rect, key: &str, look: (&str, &str, Color32)) {
+    fn quick(&mut self, ui: &egui::Ui, r: Rect, key: &str, look: (&str, &str), enabled: bool) {
         let value = self.label_of(key, self.s.get(key));
-        let h = Self::quick_card(ui, r, key, look, value.split(" (").next().unwrap_or(&value));
-        // With both of HelixSR's networks there, each DLSS mode is offered on either.
-        let networks = key == "upscaler" && !self.has_rtx && play::helixsr_k_dll(self.root.layer.as_ref()).is_some();
-        let least = if networks { 390. } else { 230. };
-        let pop = egui::Popup::menu(&h).width(r.width().max(least));
+        let h = Self::quick_row(ui, r, key, look, value.split(" (").next().unwrap_or(&value), enabled);
+        if !enabled {
+            return;
+        }
         // The choices (with their filesystem checks for which upscalers are
         // there) are made only while the popup is open, not every frame
         // Home is shown.
-        pop.show(|ui| {
+        // With both of HelixSR's networks there, each DLSS mode is offered on either.
+        let networks = key == "upscaler" && !self.has_rtx && play::helixsr_k_dll(self.root.layer.as_ref()).is_some();
+        let wide = if networks { 390. } else { 300. };
+        egui::Popup::menu(&h).align(egui::RectAlign::BOTTOM_END).width(wide).show(|ui| {
+            if !networks {
+                return self.choice_list(ui, key, wide - 16.);
+            }
             let cached = self.choices(key);
             let (choices, labels) = &*cached;
-            ui.set_min_width((r.width() - 16.).max(least - 14.));
-            for (v, name) in choices.iter().zip(labels.iter()) {
-                if networks && v.starts_with("dlss ") {
-                    self.network_row(ui, v, name.trim_end_matches(" (HelixSR)"));
-                    continue;
+            ui.set_min_width(wide - 16.);
+            egui::ScrollArea::vertical().max_height(275.).show(ui, |ui| {
+                for (v, name) in choices.iter().zip(labels.iter()) {
+                    if v.starts_with("dlss ") {
+                        self.network_row(ui, v, name.trim_end_matches(" (HelixSR)"));
+                    } else if ui.selectable_label(self.s.get(key) == v, RichText::new(name).font(body())).clicked() {
+                        self.set_choice(key, v);
+                        ui.close();
+                        ui.ctx().request_repaint();
+                    }
                 }
-                if ui
-                    .selectable_label(self.s.get(key) == v, RichText::new(name).font(body()))
-                    .clicked()
-                {
-                    self.set_choice(key, v);
-                    ui.close();
-                    ui.ctx().request_repaint();
-                }
-            }
+            });
         });
     }
     /// A DLSS mode of the upscaling list with HelixSR's two networks to run it on: a press picks both.
@@ -769,13 +814,14 @@ impl App {
             });
         });
     }
-    /// The profile's card: the one in use, all of them to pick, and the suggestion for this PC.
-    fn quick_profile(&mut self, ui: &egui::Ui, r: Rect, tone: Color32) {
+    /// The profile's row: the one in use, all of them to pick, and the suggestion for this PC.
+    fn quick_profile(&mut self, ui: &egui::Ui, r: Rect) {
         let now = profiles::detect(&self.s, &self.profile_host());
         let shown = now.map_or("prof_custom", |id| profiles::profile(id).name);
-        let h = Self::quick_card(ui, r, "profile", (self.t("profiles"), "\u{e945}", tone), self.t(shown));
-        egui::Popup::menu(&h).width(r.width().max(230.)).show(|ui| {
-            ui.set_min_width((r.width() - 16.).max(216.));
+        let h = Self::quick_row(ui, r, "profile", (self.t("profiles"), "\u{e945}"), self.t(shown), true);
+        egui::Popup::menu(&h).align(egui::RectAlign::BOTTOM_END).width(300.).show(|ui| {
+            ui.set_min_width(284.);
+            ui.spacing_mut().button_padding = vec2(10., 6.);
             for p in profiles::PROFILES {
                 let row = ui.selectable_label(now == Some(p.id), RichText::new(self.t(p.name)).font(body()));
                 if row.on_hover_text(self.t(p.tip)).clicked() {
@@ -792,185 +838,112 @@ impl App {
             }
         });
     }
-    fn home(&mut self, ui: &egui::Ui) {
-        if !self.hero_tried {
-            self.hero_tried = true;
-            // Its own scrims off: the page draws its own below, over either picture.
-            self.hero = lumegx_hero::HeroScene::coast().ok().map(|mut scene| {
-                scene.scrims = lumegx_hero::Scrims { background: shade(255), ..lumegx_hero::Scrims::NONE };
-                // The car idles a little more visibly: thicker exhaust wisps and more heat shimmer.
-                scene.tuning.smoke = 1.5;
-                scene.tuning.heat = 3.2;
-                scene
-            });
-        }
-        let r = ui.max_rect();
-        let w = r.width();
-        let inset = (w * 0.045).clamp(34., 92.);
-        let quick_h = (r.height() * 0.247).clamp(130., 178.);
-        let hero = area(r.left(), r.top(), w, r.height() - quick_h);
-        let h = hero.height();
-        let l = hero.left() + inset;
-        let p = ui.painter().with_clip_rect(hero);
-        // Alive only while this window is the one in use and no game of ours runs: an idle or
-        // background launcher draws nothing.
-        let live = ui.input(|i| i.focused) && self.game_rx.is_none();
-        // Its art is built in, so it is there; were it not, the page's own colour shows.
-        if let Some(scene) = self.hero.as_mut() {
-            scene.set_motion(live, ui.ctx());
-            scene.paint(ui, hero);
-        }
-        p.rect_filled(area(r.left(), r.top(), w * 0.16, h), 0., shade(255));
-        linear(
-            &p,
-            area(r.left() + w * 0.16, r.top(), w * 0.38, h),
-            shade(255),
-            shade(0),
-            false,
-        );
-        linear(
-            &p,
-            area(r.left(), hero.bottom() - h * 0.27, w, h * 0.27),
-            shade(0),
-            c::PAGE,
-            true,
-        );
-        let scale = (h / 460.).clamp(0.68, 1.35).min(w / 1060.);
-        let y = hero.center().y - 155. * scale;
+    /// Home: whether the game can start and PLAY on the left, the settings changed most on the
+    /// right. What the launcher has to ask or offer stands above them.
+    fn home(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let view = ui.max_rect();
+        egui::ScrollArea::vertical().id_salt("home").auto_shrink([false, false]).show(ui, |ui| {
+            let top = ui.cursor().top();
+            let wide = (view.width() - 68.).min(1040.);
+            let inner = |r: Rect| Rect::from_center_size(r.center(), vec2(wide, r.height()));
+            if self.reco_offer.is_some() {
+                ui.add_space(12.);
+                let r = inner(slot(ui, 54.));
+                ui.painter().rect_filled(r, 10., c::CARD());
+                ui.painter().rect_stroke(r, 10., Stroke::new(1., c::CARD_LINE()), StrokeKind::Inside);
+                self.reco_strip(&mut ui.new_child(egui::UiBuilder::new().max_rect(r)), ctx);
+            }
+            // In a build that sends logs, until it is answered. One notice at a time: with both, a small
+            // window had no room left for PLAY.
+            if self.notice && self.reco_offer.is_none() {
+                ui.add_space(12.);
+                self.logs_card(ui, wide);
+            }
+            let left = view.height() - (ui.cursor().top() - top) - ui.spacing().item_spacing.y;
+            let r = inner(slot(ui, left.max(368.)));
+            self.home_main(ui, r);
+        });
+    }
+    fn home_main(&mut self, ui: &egui::Ui, r: Rect) {
+        let p = ui.painter();
+        let card = Rect::from_min_max(pos2(r.left() + r.width() * 0.45, r.top()), r.max);
+        let step = ((r.height() - 32. - 64.) / 6.).clamp(44., 60.);
+        let card = Rect::from_center_size(card.center(), vec2(card.width(), 64. + 6. * step));
+
+        // Left: what there is to know, and PLAY.
+        let wide = card.left() - r.left() - 48.;
         let ok = self.ok();
-        // The game can start, but not with the upscaler chosen: said here, not only in Quality.
+        // The game can start, but not with the upscaler chosen: said here, not only in Graphics.
         let without = if ok { play::missing_upscaler(&self.s, self.root.layer.as_ref()) } else { None };
         let says = match without {
             Some(name) => fmt(self.t("ready_without"), &[name]),
             None => self.t(if ok { "ready" } else { "missing" }).to_owned(),
         };
-        let col = if ok && without.is_none() { c::GOOD } else { GOLD };
-        p.circle_filled(pos2(l + 5., y), 8., col.gamma_multiply(0.14));
-        p.circle_filled(pos2(l + 5., y), 4., col);
-        let status = txt(
-            &p,
-            pos2(l + 19., y),
-            &says.to_uppercase(),
-            face("head", 12.5),
-            c::TEXT,
-        );
-        if hit(ui, status.expand(5.), "status")
-            .on_hover_text(self.t("grp_status"))
-            .clicked()
-        {
+        let col = if ok && without.is_none() { c::GOOD() } else { c::GOLD() };
+        let words = p.layout(says, face("head", 32.), c::WHITE, wide);
+        let (l, mut y) = (r.left(), r.center().y - (28. + words.size().y + 26. + 58. + 20. + 18.) / 2.);
+        p.circle_filled(pos2(l + 5., y + 8.), 4.5, col);
+        let version = format!("LumeGX  {}   \u{b7}   {}", self.root.version.replace("-beta.", " beta "), self.tr("EDICIÓN RDNA 1", "EDIÇÃO RDNA 1", "RDNA 1 EDITION"));
+        fit(p, area(l + 19., y - 2., wide - 19., 20.), Align2::LEFT_CENTER, &version, face("semibold", 13.), c::SUB());
+        y += 28.;
+        let line = Rect::from_min_size(pos2(l, y), words.size());
+        p.galley(line.min, words, c::WHITE);
+        if hit(ui, line.expand(4.), "status").on_hover_text(self.t("grp_status")).clicked() {
             self.page = 0;
         }
-        // The launcher's own name, never the game's: "LUME" in white, "GX" in the sunset's colours.
-        let f = face("poster", 134. * scale);
-        let mid = y + 106. * scale;
-        let lume = txt(&p, pos2(l - 3., mid), "LUME", f.clone(), c::WHITE);
-        let gx = pos2(lume.right() + 2. * scale, mid);
-        let gradient =
-            |k: f32| Color32::from_rgb(255, (145. - 112. * k) as u8, (68. + 49. * k) as u8);
-        let (tall, wide) = (160. * scale, 260. * scale);
-        for i in 0..28 {
-            let k = i as f32 / 28.;
-            let stripe = area(gx.x - 5., mid + (k - 0.5) * tall, wide, tall / 28. + 0.2);
-            txt(&p.with_clip_rect(stripe), gx, "GX", f.clone(), gradient(k));
-        }
-        let sub = self.tr("EDICIÓN RDNA 1", "EDIÇÃO RDNA 1", "RDNA 1 EDITION");
-        let subtitle = format!(
-            "{}    /    {}",
-            sub,
-            self.root.version.replace("-beta.", "  BETA ")
-        );
-        txt(
-            &p,
-            pos2(l + 1., y + 209. * scale),
-            &subtitle,
-            face("head", 13.),
-            Color32::from_rgb(218, 201, 224),
-        );
-        let b = area(
-            l,
-            y + 257. * scale,
-            220. * scale.max(0.85),
-            54. * scale.max(0.85),
-        );
+        y = line.bottom() + 26.;
+        let b = area(l, y, (wide - 72.).min(300.), 58.);
         self.play_cta(ui, b);
-        let folder = area(b.right() + 15., b.top(), b.height(), b.height());
-        let access = hit(ui, folder, "folder").on_hover_text(self.tr(
-            "Abrir carpeta del port",
-            "Abrir pasta do port",
-            "Open port folder",
-        ));
-        p.rect_filled(folder, 10., white(if access.hovered() { 46 } else { 21 }));
-        p.rect_stroke(folder, 10., Stroke::new(1., white(54)), StrokeKind::Inside);
-        center(&p, folder.center(), "\u{e8b7}", icon(15.), c::WHITE);
+        let p = ui.painter();
+        let folder = area(b.right() + 12., b.top(), b.height(), b.height());
+        let access = hit(ui, folder, "folder").on_hover_text(self.tr("Abrir carpeta del port", "Abrir pasta do port", "Open port folder"));
+        p.rect_filled(folder, 9., c::CARD().lerp_to_gamma(c::FIELD(), ease_hover(&access)));
+        p.rect_stroke(folder, 9., Stroke::new(1., c::CARD_LINE()), StrokeKind::Inside);
+        center(p, folder.center(), "\u{e8b7}", icon(16.), c::SUB());
         if access.clicked() {
             paths::open(&self.root.dir.display().to_string());
         }
         // Under PLAY: the game's own startup video, skipped or not. The footer's kind of switch.
-        let sw = area(l + 1., b.bottom() + 19., 36., 18.);
+        let sw = area(l + 1., b.bottom() + 20., 36., 18.);
         let mut on = self.s.on("skip_intro");
-        let name = txt(&p, pos2(sw.right() + 11., sw.center().y), self.t("skip_intro"), body(), if on { c::TEXT } else { c::SUB });
+        let name = txt(p, pos2(sw.right() + 11., sw.center().y), self.t("skip_intro"), body(), if on { c::TEXT() } else { c::SUB() });
         let skip = hit(ui, sw.union(name).expand(5.), "skip_intro").on_hover_text(self.t("skip_intro_note"));
         if skip.clicked() {
             on = !on;
             self.s.set("skip_intro", if on { "on" } else { "off" });
         }
-        p.rect_filled(sw, 9., if on { c::ACCENT } else { c::OFF });
+        p.rect_filled(sw, 9., if on { c::CORAL() } else { c::OFF() });
         p.circle_filled(pos2(if on { sw.right() - 9. } else { sw.left() + 9. }, sw.center().y), 6., c::WHITE);
-        let p = ui.painter();
-        let top = hero.bottom() + 14.;
-        let heading = self.tr("AJUSTES RÁPIDOS", "AJUSTES RÁPIDOS", "QUICK SETTINGS");
-        p.rect_filled(area(l, top - 7., 3., 15.), 1., PINK);
-        txt(p, pos2(l + 13., top), heading, face("head", 13.5), c::WHITE);
+
+        // Right: how the game looks and how fast it runs.
+        p.rect_filled(card, 14., c::CARD());
+        p.rect_stroke(card, 14., Stroke::new(1., c::CARD_LINE()), StrokeKind::Inside);
+        let cy = card.top() + 30.;
         let all = self.tr("Todos los ajustes", "Todos os ajustes", "All settings");
-        let lab = p.text(
-            pos2(r.right() - inset - 21., top),
-            Align2::RIGHT_CENTER,
-            all,
-            face("semibold", 13.),
-            c::SUB,
-        );
-        center(
-            p,
-            pos2(r.right() - inset - 6., top + 1.),
-            "\u{e72a}",
-            icon(10.),
-            CORAL,
-        );
-        if hit(ui, lab.expand2(vec2(22., 7.)), "all").clicked() {
-            self.page = 0;
+        center(p, pos2(card.right() - 26., cy + 1.), "\u{e72a}", icon(11.), c::CORAL());
+        let lab = p.text(pos2(card.right() - 40., cy), Align2::RIGHT_CENTER, all, face("semibold", 13.), c::SUB());
+        if hit(ui, Rect::from_min_max(lab.min, pos2(card.right() - 16., lab.bottom())).expand(5.), "all").clicked() {
+            self.page = 2;
         }
-        // How the game looks, how fast it runs, then the three changed most.
-        let cw = (w - 2. * inset - 56.) / 5.;
+        let heading = area(card.left() + 22., cy - 12., lab.left() - card.left() - 40., 24.);
+        fit(p, heading, Align2::LEFT_CENTER, self.tr("AJUSTES RÁPIDOS", "AJUSTES RÁPIDOS", "QUICK SETTINGS"), face("head", 13.), c::WHITE);
+        let row = |i: usize| area(card.left() + 8., card.top() + 56. + i as f32 * step, card.width() - 16., step);
+        for i in 0..6 {
+            p.hline(card.left() + 22.0..=card.right() - 22., row(i).top(), Stroke::new(1., c::CARD_LINE()));
+        }
+        let row = |i: usize| row(i).shrink2(vec2(0., 2.));
+        self.quick_profile(ui, row(0));
+        // Frame generation is made from the upscaler's pictures, as Graphics has it.
+        let made = play::has_fsr(self.root.layer.as_ref()) && self.s.get("upscaler") != "game taa";
         let items = [
-            (
-                "console",
-                self.t("console"),
-                "\u{e7fc}",
-                Color32::from_rgb(255, 87, 134),
-            ),
-            (
-                "resolution",
-                self.t("resolution"),
-                "\u{e7f4}",
-                Color32::from_rgb(255, 156, 93),
-            ),
-            (
-                "upscaler",
-                self.tr("Reescalado", "Upscaling", "Upscaling"),
-                "\u{e740}",
-                Color32::from_rgb(183, 141, 255),
-            ),
-            (
-                "frame_rate",
-                self.tr("Límite de FPS", "Limite de FPS", "FPS limit"),
-                "\u{e9d9}",
-                Color32::from_rgb(94, 206, 246),
-            ),
+            ("console", self.t("console"), "\u{e7fc}", true),
+            ("resolution", self.t("resolution"), "\u{e7f4}", true),
+            ("upscaler", self.tr("Reescalado", "Upscaling", "Upscaling"), "\u{e740}", true),
+            ("frame_generation", self.t("framegen"), "\u{e9d9}", made),
+            ("frame_rate", self.tr("Límite de FPS", "Limite de FPS", "FPS limit"), "\u{e916}", true),
         ];
-        let card = |i: usize| area(l + i as f32 * (cw + 14.), top + 26., cw, quick_h - 62.);
-        self.quick_profile(ui, card(1), Color32::from_rgb(255, 122, 110));
-        for (i, (k, name, gl, col)) in items.into_iter().enumerate() {
-            self.quick(ui, card(if i == 0 { 0 } else { i + 1 }), k, (name, gl, col));
+        for (i, (key, name, glyph, enabled)) in items.into_iter().enumerate() {
+            self.quick(ui, row(i + 1), key, (name, glyph), enabled);
         }
     }
     /// The opening, over the whole window: dark, the LGX eclipse rises in, opens to LumeGX as
@@ -1025,7 +998,7 @@ impl App {
             .fixed_pos(screen.min)
             .show(ctx, |ui| {
                 let (r, _) = ui.allocate_exact_size(screen.size(), Sense::click());
-                ui.painter().rect_filled(r, 0., c::PAGE.gamma_multiply(stay));
+                ui.painter().rect_filled(r, 0., c::PAGE().gamma_multiply(stay));
                 let size = (screen.width() * 0.07).clamp(40., 84.);
                 let band = egui::Rect::from_center_size(
                     screen.center() + egui::vec2(0., (1. - enter) * 16.),
@@ -1059,7 +1032,7 @@ impl App {
         let r = ui.max_rect();
         let p = ui.painter().clone();
         let cy = r.center().y;
-        center(&p, pos2(r.left() + 28., cy), "\u{ea80}", icon(16.), CORAL);
+        center(&p, pos2(r.left() + 28., cy), "\u{ea80}", icon(16.), c::CORAL());
         let close = area(r.right() - 34., cy - 13., 26., 26.);
         let apply = area(close.left() - 84., cy - 14., 78., 28.);
         let words = p.with_clip_rect(area(r.left() + 52., r.top(), apply.left() - r.left() - 62., r.height()));
@@ -1070,13 +1043,13 @@ impl App {
             face("semibold", 13.5),
             c::WHITE,
         );
-        words.text(pos2(r.left() + 54., cy + 10.), Align2::LEFT_CENTER, brief, body(), c::SUB);
+        words.text(pos2(r.left() + 54., cy + 10.), Align2::LEFT_CENTER, brief, body(), c::SUB());
         let yes = hit(ui, apply, "reco_apply");
         let shut = hit(ui, close, "reco_close");
-        p.rect_filled(apply, 7., if yes.hovered() { c::FIELD_HOVER } else { c::FIELD });
-        p.rect_stroke(apply, 7., Stroke::new(1., c::FIELD_LINE), StrokeKind::Inside);
+        p.rect_filled(apply, 7., if yes.hovered() { c::FIELD_HOVER() } else { c::FIELD() });
+        p.rect_stroke(apply, 7., Stroke::new(1., c::FIELD_LINE()), StrokeKind::Inside);
         center(&p, apply.center(), self.t("b_apply"), face("semibold", 12.5), c::WHITE);
-        center(&p, close.center(), "\u{e8bb}", icon(10.), if shut.hovered() { c::WHITE } else { c::SUB });
+        center(&p, close.center(), "\u{e8bb}", icon(10.), if shut.hovered() { c::WHITE } else { c::SUB() });
         if yes.clicked()
             && let Some((_, _, changes)) = self.reco_offer.take()
         {
@@ -1088,37 +1061,27 @@ impl App {
     }
     /// The card that asks the player about automated logs: a heart, a thank you, why the logs
     /// help and what is in them, and "Yes" or "Opt out". It comes back at each open until one
-    /// is clicked, and only "Yes" sends anything. It
-    /// sits in Home's picture, over the sky on the right, and covers no control.
-    fn logs_card(&mut self, ui: &mut egui::Ui, width: f32) {
-        let pad = 18.;
+    /// is clicked, and only "Yes" sends anything. It stands above Home's page, and covers nothing.
+    fn logs_card(&mut self, ui: &mut egui::Ui, wide: f32) {
         let p = ui.painter().clone();
-        let text_w = width - 2. * pad;
-        let words = p.layout(self.t("logs_notice").to_owned(), body(), c::TEXT, text_w);
-        let height = pad + 30. + 10. + words.size().y + 16. + 34. + pad;
-        let (r, _) = ui.allocate_exact_size(vec2(width, height), Sense::click());
-        p.rect_filled(r, 14., c::CARD.gamma_multiply(0.95));
-        p.rect_stroke(r, 14., Stroke::new(1., c::LINE), StrokeKind::Inside);
-        // The heart, with a soft warm glow behind it.
-        let at = pos2(r.left() + pad + 14., r.top() + pad + 15.);
-        for (grow, alpha) in [(16., 18), (10., 34), (5., 60)] {
-            p.circle_filled(at, 10. + grow, Color32::from_rgba_unmultiplied(255, 80, 120, alpha));
-        }
-        heart(&p, at, 13., CORAL);
-        p.text(pos2(at.x + 26., at.y), Align2::LEFT_CENTER, self.t("logs_thanks"), face("semibold", 17.), c::WHITE);
-        let top = r.top() + pad + 30. + 10.;
-        p.galley(pos2(r.left() + pad, top), words.clone(), c::TEXT);
-        let row = top + words.size().y + 16.;
-        let half = (text_w - 10.) / 2.;
-        let yes = area(r.left() + pad, row, half, 34.);
-        let out = area(yes.right() + 10., row, half, 34.);
+        let words = p.layout(self.t("logs_notice").to_owned(), body(), c::TEXT(), wide - 58. - 170.);
+        let height = (words.size().y + 62.).max(108.);
+        let r = Rect::from_center_size(slot(ui, height).center(), vec2(wide, height));
+        p.rect_filled(r, 14., c::CARD());
+        p.rect_stroke(r, 14., Stroke::new(1., c::CARD_LINE()), StrokeKind::Inside);
+        let x = r.left() + 52.;
+        heart(&p, pos2(r.left() + 30., r.top() + 27.), 15., c::CORAL());
+        p.text(pos2(x, r.top() + 26.), Align2::LEFT_CENTER, self.t("logs_thanks"), face("semibold", 16.), c::WHITE);
+        p.galley(pos2(x, r.top() + 46.), words, c::TEXT());
+        let yes = area(r.right() - 146., r.center().y - 39., 128., 34.);
+        let out = yes.translate(vec2(0., 44.));
         let ok = hit(ui, yes, "logs_yes");
         let opt = hit(ui, out, "logs_opt_out");
-        p.rect_filled(yes, 8., c::ACCENT.lerp_to_gamma(c::ACCENT_HOVER, ease_hover(&ok)));
-        center(&p, yes.center(), self.t("b_yes"), face("semibold", 13.), c::WHITE);
-        p.rect_filled(out, 8., c::FIELD.lerp_to_gamma(c::FIELD_HOVER, ease_hover(&opt)));
-        p.rect_stroke(out, 8., Stroke::new(1., c::FIELD_LINE), StrokeKind::Inside);
-        center(&p, out.center(), self.t("b_opt_out"), face("semibold", 13.), c::WHITE);
+        p.rect_filled(yes, 8., c::FIELD_HOVER().lerp_to_gamma(c::FIELD_LINE(), ease_hover(&ok)));
+        fit(&p, yes.shrink(6.), Align2::CENTER_CENTER, self.t("b_yes"), face("semibold", 13.), c::WHITE);
+        p.rect_filled(out, 8., c::FIELD().lerp_to_gamma(c::FIELD_HOVER(), ease_hover(&opt)));
+        p.rect_stroke(out, 8., Stroke::new(1., c::FIELD_LINE()), StrokeKind::Inside);
+        fit(&p, out.shrink(6.), Align2::CENTER_CENTER, self.t("b_opt_out"), face("semibold", 13.), c::WHITE);
         if ok.clicked() {
             self.answer_logs(true);
         }
@@ -1127,9 +1090,13 @@ impl App {
         }
     }
     fn shell(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let ember = self.s.get("theme") == "ember";
+        if ember != c::ember() {
+            c::set_ember(ember);
+            style(ctx);
+        }
         self.highlights.visit(&self.root.dir, self.page);
         let outer = ui.max_rect();
-        let w = outer.width();
         if !ctx.input(|i| i.viewport().maximized.unwrap_or(false))
             && let Some(pt) = ctx.pointer_hover_pos()
         {
@@ -1168,19 +1135,20 @@ impl App {
         egui::Panel::top("vista_header")
             .show_separator_line(false)
             .exact_size(64.)
-            .frame(egui::Frame::new().fill(c::BASE))
+            .frame(egui::Frame::new().fill(c::BASE()))
             .show(ui, |ui| self.topbar(ui, ctx));
         egui::Panel::bottom("vista_status")
             .show_separator_line(false)
             .exact_size(50.)
-            .frame(egui::Frame::new().fill(c::BASE))
+            .frame(egui::Frame::new().fill(c::BASE()))
             .show(ui, |ui| self.bottom(ui));
-        // Above the footer, on every page, until it is applied or closed: the first open's
-        // suggestion. No dialog: the window stays as it is and takes every click.
-        // It lies over the page's bottom edge and takes no room: nothing moves or resizes
-        // when it comes or goes.
-        // On Home only, as a card in the picture's top right corner: over sky, and over no
-        // control.
+        if TABS[tab_of(self.page)].len() > 1 {
+            egui::Panel::top("vista_pages")
+                .show_separator_line(false)
+                .exact_size(52.)
+                .frame(egui::Frame::new().fill(c::PAGE()))
+                .show(ui, |ui| self.subtabs(ui));
+        }
         // The player made one of its changes by hand: the offer is worked out again, and is
         // gone when nothing is left to change.
         if let Some((_, _, changes)) = &self.reco_offer
@@ -1189,58 +1157,31 @@ impl App {
             self.reco_offer = None;
             self.recommend(true);
         }
-        if self.reco_offer.is_some() && self.page == 6 {
-            let wide = (w - 36.).min(590.);
-            egui::Area::new(egui::Id::unique("vista_reco_offer"))
-                .order(egui::Order::Foreground)
-                .fixed_pos(pos2(outer.right() - wide - 18., outer.top() + 58. + 16.))
-                .show(ctx, |ui| {
-                    let (r, _) = ui.allocate_exact_size(vec2(wide, 54.), Sense::click());
-                    ui.painter().rect_filled(r, 10., c::CARD.gamma_multiply(0.94));
-                    ui.painter().rect_stroke(r, 10., Stroke::new(1., c::LINE), StrokeKind::Inside);
-                    ui.scope_builder(egui::UiBuilder::new().max_rect(r), |ui| self.reco_strip(ui, ctx));
-                });
-        }
-        // On Home, in a build that sends logs, until it is answered: a card over the sky on the
-        // picture's right, below the suggestion card if that shows too. It takes no room.
-        if self.notice && self.page == 6 {
-            let width = (w * 0.3).clamp(280., 360.);
-            let below = if self.reco_offer.is_some() { 54. + 12. } else { 0. };
-            egui::Area::new(egui::Id::unique("vista_logs_notice"))
-                .order(egui::Order::Foreground)
-                .fixed_pos(pos2(outer.right() - width - 24., outer.top() + 58. + 64. + below))
-                .show(ctx, |ui| self.logs_card(ui, width));
-        }
         if self.page == 7 {
             egui::CentralPanel::default()
-                .frame(egui::Frame::new().fill(c::PAGE))
+                .frame(egui::Frame::new().fill(c::PAGE()))
                 .show(ui, |ui| self.news(ui));
         } else if self.page == TROPHIES {
             egui::CentralPanel::default()
-                .frame(egui::Frame::new().fill(c::PAGE))
+                .frame(egui::Frame::new().fill(c::PAGE()))
                 .show(ui, |ui| self.trophies_page(ui));
         } else if self.page == 6 {
             egui::CentralPanel::default()
-                .frame(egui::Frame::new().fill(c::PAGE))
-                .show(ui, |ui| self.home(ui));
+                .frame(egui::Frame::new().fill(c::PAGE()))
+                .show(ui, |ui| self.home(ui, ctx));
         } else {
-            egui::Panel::left("vista_district")
-                .show_separator_line(false)
-                .exact_size((w * 0.345).clamp(282., 560.))
-                .resizable(false)
-                .frame(egui::Frame::new().fill(c::BASE))
-                .show(ui, |ui| self.side(ui));
             egui::CentralPanel::default()
-                .frame(egui::Frame::new().fill(c::PAGE))
+                .frame(egui::Frame::new().fill(c::PAGE()))
                 .show(ui, |ui| {
                     egui::ScrollArea::vertical()
                         .id_salt(("settings", self.page))
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
-                            egui::Frame::new()
-                                .inner_margin(egui::Margin::symmetric(26, 17))
-                                .show(ui, |ui| {
-                                    ui.set_width(ui.available_width());
+                            let full = ui.available_width();
+                            let wide = (full - 52.).min(SETTINGS_WIDTH);
+                            let at = ui.cursor().min + vec2((full - wide) / 2., 12.);
+                            ui.scope_builder(egui::UiBuilder::new().max_rect(Rect::from_min_size(at, vec2(wide, 100.))), |ui| {
+                                    ui.set_width(wide);
                                     match self.page {
                                         0 => self.page_game(ui),
                                         1 => self.page_display(ui),
@@ -1249,6 +1190,7 @@ impl App {
                                         4 => self.page_advanced(ui),
                                         _ => self.page_tools(ui),
                                     }
+                                    ui.add_space(17.);
                                 });
                         });
                 });
@@ -1282,7 +1224,7 @@ mod sound {
 mod quick_upscaling {
     use super::*;
 
-    /// Draws Home's upscaling card for a frame; where each text of that frame was painted.
+    /// Draws Home's upscaling row for a frame; where each text of that frame was painted.
     fn frame(app: &mut App, ctx: &egui::Context, time: f64, click: Option<Pos2>) -> Vec<(String, Rect)> {
         let mut events = vec![];
         if let Some(pos) = click {
@@ -1292,7 +1234,7 @@ mod quick_upscaling {
             }
         }
         let input = egui::RawInput { screen_rect: Some(area(0., 0., 900., 560.)), time: Some(time), events, ..Default::default() };
-        let mut out = ctx.run_ui(input, |ui| app.quick(ui, area(110., 460., 164., 90.), "upscaler", ("Upscaling", "", CORAL)));
+        let mut out = ctx.run_ui(input, |ui| app.quick(ui, area(500., 240., 380., 44.), "upscaler", ("Upscaling", ""), true));
         out.textures_delta.clear();
         out.shapes
             .iter()
@@ -1305,7 +1247,7 @@ mod quick_upscaling {
 
     fn open(app: &mut App, ctx: &egui::Context, time: f64) -> Vec<(String, Rect)> {
         frame(app, ctx, time, None);
-        frame(app, ctx, time + 0.1, Some(pos2(190., 505.)));
+        frame(app, ctx, time + 0.1, Some(pos2(690., 262.)));
         for i in 0..5 {
             frame(app, ctx, time + 0.3 + f64::from(i) * 0.1, None);
         }
@@ -1363,12 +1305,164 @@ mod quick_upscaling {
             let chips: Vec<Rect> = seen.iter().filter(|(t, _)| t == "Preset K").map(|(_, r)| *r).collect();
             assert_eq!(chips.len(), 5, "{lang:?}");
             for k in chips {
-                let mut row: Vec<_> = seen.iter().filter(|(_, r)| (r.center().y - k.center().y).abs() < 6. && r.left() >= 110. && r.right() <= k.right()).collect();
+                let mut row: Vec<_> = seen.iter().filter(|(_, r)| (r.center().y - k.center().y).abs() < 6. && r.left() >= k.right() - 390. && r.right() <= k.right()).collect();
                 row.sort_by(|a, b| a.1.left().total_cmp(&b.1.left()));
                 assert_eq!(row.len(), 3, "{lang:?}: {row:?}");
                 assert!(row.windows(2).all(|w| w[0].1.right() < w[1].1.left()), "{lang:?}: {row:?}");
             }
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod tabs {
+    use super::*;
+
+    const LANGS: [Lang; 10] = [Lang::Es, Lang::En, Lang::Pt, Lang::Fr, Lang::Pl, Lang::Ru, Lang::De, Lang::Tr, Lang::ZhCn, Lang::ZhTw];
+
+    fn app(name: &str) -> (App, egui::Context, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("lumegx-tabs-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut app = App::new(Root::at(&dir), Some("en".into()), None);
+        // Neither GitHub nor Steam is asked.
+        app.news.entered = true;
+        app.news.last_try = feed::now();
+        app.trophies.steam_look = Some(channel().1);
+        let ctx = egui::Context::default();
+        fonts(&ctx);
+        lumegx_hero::fonts::install_wordmark(&ctx);
+        style(&ctx);
+        (app, ctx, dir)
+    }
+
+    /// One frame of the whole window: the texts on it and where they are.
+    fn frame(app: &mut App, ctx: &egui::Context, size: [f32; 2], events: Vec<egui::Event>) -> Vec<(String, Rect)> {
+        let input = egui::RawInput { screen_rect: Some(area(0., 0., size[0], size[1])), events, ..Default::default() };
+        let mut out = ctx.run_ui(input, |ui| {
+            app.keys(ctx);
+            app.shell(ui, ctx);
+        });
+        out.textures_delta.clear();
+        let text = |s: egui::epaint::ClippedShape| if let egui::Shape::Text(t) = s.shape { Some((t.galley.text().to_owned(), t.visual_bounding_rect())) } else { None };
+        out.shapes.into_iter().filter_map(text).collect()
+    }
+
+    /// Clicks `name` where it stands between `top` and `bottom`.
+    fn press(app: &mut App, ctx: &egui::Context, size: [f32; 2], name: &str, top: f32, bottom: f32) {
+        frame(app, ctx, size, vec![]);
+        let there = frame(app, ctx, size, vec![]);
+        let at = there.iter().find(|(t, r)| t == name && r.center().y > top && r.center().y < bottom).unwrap_or_else(|| panic!("{name} is not there: {there:?}")).1.center();
+        frame(app, ctx, size, vec![egui::Event::PointerMoved(at)]);
+        for pressed in [true, false] {
+            frame(app, ctx, size, vec![egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() }]);
+        }
+    }
+
+    #[test]
+    fn every_page_is_reached_by_clicks_from_the_five_tabs() {
+        let (mut app, ctx, dir) = app("reach");
+        for size in [[1160., 736.], [900., 560.]] {
+            let mut seen = std::collections::BTreeSet::new();
+            for (i, pages) in TABS.iter().enumerate() {
+                let name = app.tab_name(i);
+                press(&mut app, &ctx, size, name, 0., 64.);
+                assert_eq!(app.page, pages[0], "{name}");
+                seen.insert(app.page);
+                if pages.len() > 1 {
+                    for &page in *pages {
+                        let name = app.page_name(page).0;
+                        press(&mut app, &ctx, size, name, 64., 116.);
+                        assert_eq!(app.page, page, "{name}");
+                        seen.insert(page);
+                    }
+                }
+            }
+            // Game, Display, Quality, Controls, Advanced, Tools, Home, Community, Achievements.
+            assert_eq!(seen.into_iter().collect::<Vec<_>>(), [0, 1, 2, 3, 4, 5, 6, 7, TROPHIES]);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn every_page_is_reached_with_the_keyboard() {
+        let (mut app, ctx, dir) = app("keys");
+        let key = |app: &mut App, key| {
+            let event = egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::CTRL };
+            frame(app, &ctx, [1160., 736.], vec![egui::Event::ModifiersChanged(egui::Modifiers::CTRL), event]);
+            app.page
+        };
+        let start = app.page;
+        let mut seen: Vec<usize> = (0..9).map(|_| key(&mut app, egui::Key::PageDown)).collect();
+        assert_eq!(app.page, start, "round again");
+        assert_eq!(key(&mut app, egui::Key::PageUp), seen[7]);
+        seen.sort_unstable();
+        assert_eq!(seen, [0, 1, 2, 3, 4, 5, 6, 7, TROPHIES]);
+        let tabs = [egui::Key::Num1, egui::Key::Num2, egui::Key::Num3, egui::Key::Num4, egui::Key::Num5].map(|k| key(&mut app, k));
+        assert_eq!(tabs, TABS.map(|pages| pages[0]));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The suggestion, then the question about logs, stands above Home's page, and PLAY stays in sight.
+    #[test]
+    fn homes_notices_cover_nothing() {
+        let (mut app, ctx, dir) = app("notices");
+        app.notice = true;
+        for size in [[1160., 736.], [900., 560.]] {
+            for offer in [true, false] {
+                app.reco_offer = offer.then(|| ("this PC".into(), "changes".into(), vec![]));
+                let notice = if offer { "changes" } else { app.t("logs_notice") };
+                frame(&mut app, &ctx, size, vec![]);
+                let there = frame(&mut app, &ctx, size, vec![]);
+                let place = |name: &str| there.iter().find(|(t, r)| t == name && r.center().y > 64.).unwrap_or_else(|| panic!("{name}: {there:?}")).1;
+                assert!(place(notice).bottom() < place("QUICK SETTINGS").top(), "{size:?} {notice}");
+                assert!(place(notice).bottom() < place(app.t("missing")).top(), "{size:?} {notice}");
+                assert!(place("PLAY").bottom() < size[1] - 50., "{size:?} {notice}");
+                assert!(!offer || !there.iter().any(|(t, _)| t == app.t("logs_notice")), "one at a time");
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The button beside the window's scale changes the look, there and back, and the settings keep it.
+    #[test]
+    fn the_look_is_changed_by_its_button() {
+        let (mut app, ctx, dir) = app("look");
+        app.page = 0;
+        app.lang = Lang::En;
+        let size = [1160., 736.];
+        frame(&mut app, &ctx, size, vec![]);
+        assert_eq!((app.s.get("theme"), c::CARD()), ("lumegx", Color32::from_rgb(28, 25, 41)));
+        for (name, card) in [("ember", Color32::from_rgb(27, 27, 30)), ("lumegx", Color32::from_rgb(28, 25, 41))] {
+            let at = ctx.data(|d| d.get_temp::<Pos2>(egui::Id::unique("look_at"))).expect("the button was drawn");
+            for pressed in [true, false] {
+                let button = egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+                frame(&mut app, &ctx, size, vec![egui::Event::PointerMoved(at), button]);
+            }
+            frame(&mut app, &ctx, size, vec![]);
+            assert_eq!((app.s.get("theme"), c::CARD(), ctx.global_style().visuals.window_fill), (name, card, card));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// In every language and at the smallest window, the tabs stand clear of each other and of PLAY.
+    #[test]
+    fn the_tabs_have_room_in_every_language() {
+        let (mut app, ctx, dir) = app("room");
+        app.page = 0;
+        for lang in LANGS {
+            app.lang = lang;
+            frame(&mut app, &ctx, [900., 560.], vec![]);
+            let there = frame(&mut app, &ctx, [900., 560.], vec![]);
+            let names: Vec<String> = (0..TABS.len()).map(|i| app.tab_name(i).to_owned()).chain([app.t("play").to_uppercase()]).collect();
+            let places: Vec<Rect> = names
+                .iter()
+                .map(|n| there.iter().find(|(t, r)| t == n && r.center().y < 64.).unwrap_or_else(|| panic!("{lang:?} {n}: {there:?}")).1)
+                .collect();
+            for (pair, name) in places.windows(2).zip(&names) {
+                assert!(pair[0].right() + 7. < pair[1].left(), "{lang:?} {name}: {pair:?}");
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

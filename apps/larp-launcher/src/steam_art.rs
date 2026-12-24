@@ -4,7 +4,8 @@
 //! They are the game's own, fetched for the player from the public catalogue of the Microsoft
 //! Store when the game is put in Steam (by the store's number in the player's own
 //! `MicrosoftGame.config`), and kept on the player's PC only: none is in this repository or in a
-//! release. Without a connection the launcher's own art stands in.
+//! release. Without a connection there is none: Steam shows the
+//! game's name on a plain tile until they are fetched.
 
 use std::path::Path;
 
@@ -57,19 +58,6 @@ pub fn official(store_id: &str, scratch: &Path) -> Result<Vec<Picture>> {
         (ICON, png(&square(&logo))?),
         (LOGO, png(&logo)?),
         (PLACE, br#"{"nVersion":1,"logoPosition":{"pinnedPosition":"BottomLeft","nWidthPct":40,"nHeightPct":62}}"#.to_vec()),
-    ])
-}
-
-/// The launcher's own art in the sizes the library needs.
-pub fn own() -> Result<Vec<Picture>> {
-    let art = image::load_from_memory(include_bytes!("../assets/districts.jpg"))?.into_rgb8();
-    // Its panels are two across and three down; the seam between them is left out.
-    let (pw, ph) = (art.width() / 2, art.height() / 3);
-    let panel = |column: u32, row: u32| crop_imm(&art, column * pw + 4, row * ph + 4, pw - 8, ph - 8).to_image();
-    Ok(vec![
-        (COVER, jpeg(&fill(&panel(0, 0), 600, 900, 0.5))?),
-        (WIDE, jpeg(&fill(&panel(1, 1), 920, 430, 0.5))?),
-        (HERO, jpeg(&fill(&panel(0, 1), 1920, 620, 0.5))?),
     ])
 }
 
@@ -236,12 +224,6 @@ mod tests {
         });
         assert_eq!(cut_out(&gap).unwrap().get_pixel(10, 10).0[3], 0);
         assert_eq!(square(&logo).dimensions(), (256, 256));
-    }
-
-    #[test]
-    fn own_art_has_the_librarys_sizes() {
-        let sizes: Vec<(&str, u32, u32)> = own().unwrap().iter().map(|(n, b)| image::load_from_memory(b).map(|i| (*n, i.width(), i.height())).unwrap()).collect();
-        assert_eq!(sizes, [(COVER, 600, 900), (WIDE, 920, 430), (HERO, 1920, 620)]);
     }
 
     /// Fetches the real ones into `LUMEGX_ART_OUT`, to be looked at.

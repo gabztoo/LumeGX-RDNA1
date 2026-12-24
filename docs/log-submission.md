@@ -6,7 +6,7 @@ game the problem happened — those lines are what turn a log into a fix.
 
 ## The 30-second version
 
-1. **Zip before you relaunch.** In the launcher: **Tools → Report a problem**
+1. **Zip before you relaunch.** In the launcher: **More → Tools → Report a problem**
    (after a crash it also offers this when it next opens). Or run
    `larp.exe zip-logs` from `Larp\bin\`. The zip lands in `Larp\logs\` as
    `larp-logs-<timestamp>.zip`.

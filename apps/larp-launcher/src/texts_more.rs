@@ -377,7 +377,7 @@ pub static FR: [(&str, &str); 372] = [
     ("world_traffic_note", "Règle la densité des véhicules en circulation et garés. Garder F10 laisse le choix fait en jeu."),
     ("xess_missing", "absent ou incomplet : Obtenir (73 Mo) pour les choix d'upscaler et de génération d'images Intel XeSS"),
 ];
-pub static FR_INLINE: [(&str, &str); 186] = [
+pub static FR_INLINE: [(&str, &str); 188] = [
     ("\n\nSome official data differs at the same or a higher revision. Only confirm if you prefer the SonicRaT progress.", "\n\nCertaines données officielles diffèrent à révision égale ou supérieure. Ne confirmez que si vous préférez la progression SonicRaT."),
     ("\n\nVista will back up the official saves in Vista-Lab\\Backups first. SonicRaT stays unchanged.", "\n\nVista copiera d'abord les sauvegardes officielles dans Vista-Lab\\Backups. SonicRaT reste inchangé."),
     ("  ·  What's new", "  ·  Nouveautés"),
@@ -426,6 +426,7 @@ pub static FR_INLINE: [(&str, &str); 186] = [
     ("Fixes recurring crashes indoors in the first mission.", "Corrige les plantages récurrents en intérieur dans la première mission."),
     ("Frame generation on vs. off", "Génération d'images : avec ou sans"),
     ("GPU reports", "Rapports GPU"),
+    ("Graphics", "Graphismes"),
     ("Higher visual detail", "Plus de détail visuel"),
     ("Highlights for new and updated controls in each tab.", "Mise en évidence des réglages nouveaux et modifiés dans chaque onglet."),
     ("Home", "Accueil"),
@@ -448,6 +449,7 @@ pub static FR_INLINE: [(&str, &str); 186] = [
     ("Medium", "Moyenne"),
     ("Merged", "Fusionné"),
     ("Monitor", "Écran"),
+    ("More", "Plus"),
     ("New release available", "Nouvelle version disponible"),
     ("No data. Try refreshing the feed.", "Aucune donnée. Essayez d'actualiser le flux."),
     ("No matches for these filters.", "Aucun résultat pour ces filtres."),
@@ -939,7 +941,7 @@ pub static PL: [(&str, &str); 372] = [
     ("world_traffic_note", "Skaluje gęstość pojazdów na drogach i zaparkowanych. Zachowaj F10 nie zmienia wyboru z gry."),
     ("xess_missing", "brak lub niekompletne: Pobierz (73 MB), aby mieć opcje skalowania i generowania klatek Intel XeSS"),
 ];
-pub static PL_INLINE: [(&str, &str); 186] = [
+pub static PL_INLINE: [(&str, &str); 188] = [
     ("\n\nSome official data differs at the same or a higher revision. Only confirm if you prefer the SonicRaT progress.", "\n\nCzęść oficjalnych danych różni się przy tej samej lub wyższej rewizji. Potwierdź tylko w przypadku preferowania postępu z SonicRaT."),
     ("\n\nVista will back up the official saves in Vista-Lab\\Backups first. SonicRaT stays unchanged.", "\n\nVista najpierw utworzy kopię oficjalnych zapisów w Vista-Lab\\Backups. SonicRaT pozostanie bez zmian."),
     ("  ·  What's new", "  ·  Co nowego"),
@@ -988,6 +990,7 @@ pub static PL_INLINE: [(&str, &str); 186] = [
     ("Fixes recurring crashes indoors in the first mission.", "Naprawia powtarzające się awarie we wnętrzach w pierwszej misji."),
     ("Frame generation on vs. off", "Generowanie klatek: wł. a wył."),
     ("GPU reports", "Raporty GPU"),
+    ("Graphics", "Grafika"),
     ("Higher visual detail", "Więcej szczegółów obrazu"),
     ("Highlights for new and updated controls in each tab.", "Wyróżnienia nowych i zmienionych opcji na każdej karcie."),
     ("Home", "Start"),
@@ -1010,6 +1013,7 @@ pub static PL_INLINE: [(&str, &str); 186] = [
     ("Medium", "Średni"),
     ("Merged", "Scalono"),
     ("Monitor", "Monitor"),
+    ("More", "Więcej"),
     ("New release available", "Dostępne nowe wydanie"),
     ("No data. Try refreshing the feed.", "Brak danych. Spróbuj odświeżyć kanał."),
     ("No matches for these filters.", "Brak wyników dla tych filtrów."),
@@ -1501,7 +1505,7 @@ pub static RU: [(&str, &str); 372] = [
     ("world_traffic_note", "Масштабирует плотность движущихся и припаркованных машин. «Оставить F10» не трогает выбор из игры."),
     ("xess_missing", "нет или неполный: «Скачать» (73 МБ) для апскейлера и генерации кадров Intel XeSS"),
 ];
-pub static RU_INLINE: [(&str, &str); 186] = [
+pub static RU_INLINE: [(&str, &str); 188] = [
     ("\n\nSome official data differs at the same or a higher revision. Only confirm if you prefer the SonicRaT progress.", "\n\nЧасть официальных данных отличается при той же или более высокой ревизии. Подтверждайте, только если предпочитаете прогресс SonicRaT."),
     ("\n\nVista will back up the official saves in Vista-Lab\\Backups first. SonicRaT stays unchanged.", "\n\nСначала Vista сохранит резервную копию официальных сохранений в Vista-Lab\\Backups. SonicRaT не изменится."),
     ("  ·  What's new", "  ·  Что нового"),
@@ -1550,6 +1554,7 @@ pub static RU_INLINE: [(&str, &str); 186] = [
     ("Fixes recurring crashes indoors in the first mission.", "Исправляет повторяющиеся сбои в помещениях в первой миссии."),
     ("Frame generation on vs. off", "Генерация кадров: вкл. и выкл."),
     ("GPU reports", "Отчёты по GPU"),
+    ("Graphics", "Графика"),
     ("Higher visual detail", "Выше детализация"),
     ("Highlights for new and updated controls in each tab.", "Отметки новых и обновлённых параметров на каждой вкладке."),
     ("Home", "Главная"),
@@ -1572,6 +1577,7 @@ pub static RU_INLINE: [(&str, &str); 186] = [
     ("Medium", "Средний"),
     ("Merged", "Слито"),
     ("Monitor", "Монитор"),
+    ("More", "Ещё"),
     ("New release available", "Доступен новый релиз"),
     ("No data. Try refreshing the feed.", "Нет данных. Попробуйте обновить ленту."),
     ("No matches for these filters.", "Нет совпадений для этих фильтров."),
@@ -2063,7 +2069,7 @@ pub static DE: [(&str, &str); 372] = [
     ("world_traffic_note", "Skaliert die Dichte fahrender und parkender Fahrzeuge. F10 beibehalten lässt die Wahl im Spiel unberührt."),
     ("xess_missing", "fehlt oder unvollständig: Holen (73 MB) für Intel-XeSS-Upscaler und Frame-Generierung"),
 ];
-pub static DE_INLINE: [(&str, &str); 186] = [
+pub static DE_INLINE: [(&str, &str); 188] = [
     ("\n\nSome official data differs at the same or a higher revision. Only confirm if you prefer the SonicRaT progress.", "\n\nEinige offizielle Daten weichen bei gleicher oder höherer Revision ab. Nur bestätigen, wenn der SonicRaT-Fortschritt bevorzugt wird."),
     ("\n\nVista will back up the official saves in Vista-Lab\\Backups first. SonicRaT stays unchanged.", "\n\nVista sichert zuerst die offiziellen Spielstände in Vista-Lab\\Backups. SonicRaT bleibt unverändert."),
     ("  ·  What's new", "  ·  Neuigkeiten"),
@@ -2112,6 +2118,7 @@ pub static DE_INLINE: [(&str, &str); 186] = [
     ("Fixes recurring crashes indoors in the first mission.", "Behebt wiederkehrende Abstürze in Innenräumen der ersten Mission."),
     ("Frame generation on vs. off", "Frame-Generierung an vs. aus"),
     ("GPU reports", "GPU-Berichte"),
+    ("Graphics", "Grafik"),
     ("Higher visual detail", "Mehr Bilddetails"),
     ("Highlights for new and updated controls in each tab.", "Markierungen für neue und geänderte Optionen in jedem Tab."),
     ("Home", "Start"),
@@ -2134,6 +2141,7 @@ pub static DE_INLINE: [(&str, &str); 186] = [
     ("Medium", "Mittel"),
     ("Merged", "Gemergt"),
     ("Monitor", "Monitor"),
+    ("More", "Mehr"),
     ("New release available", "Neues Release verfügbar"),
     ("No data. Try refreshing the feed.", "Keine Daten. Bitte den Feed aktualisieren."),
     ("No matches for these filters.", "Keine Treffer für diese Filter."),
@@ -2625,7 +2633,7 @@ pub static TR: [(&str, &str); 372] = [
     ("world_traffic_note", "Yoldaki ve park halindeki araç yoğunluğunu ölçekler. F10'u koru, oyundaki seçime dokunmaz."),
     ("xess_missing", "yok veya eksik: Intel XeSS ölçekleyici ve kare üretimi seçenekleri için İndir (73 MB)"),
 ];
-pub static TR_INLINE: [(&str, &str); 186] = [
+pub static TR_INLINE: [(&str, &str); 188] = [
     ("\n\nSome official data differs at the same or a higher revision. Only confirm if you prefer the SonicRaT progress.", "\n\nBazı resmî veriler aynı veya daha yüksek bir revizyonda farklı. Yalnızca SonicRaT ilerlemesini tercih ediyorsanız onaylayın."),
     ("\n\nVista will back up the official saves in Vista-Lab\\Backups first. SonicRaT stays unchanged.", "\n\nVista önce resmî kayıtları Vista-Lab\\Backups içine yedekler. SonicRaT değişmeden kalır."),
     ("  ·  What's new", "  ·  Yenilikler"),
@@ -2674,6 +2682,7 @@ pub static TR_INLINE: [(&str, &str); 186] = [
     ("Fixes recurring crashes indoors in the first mission.", "İlk görevde iç mekânda yinelenen çökmeleri düzeltir."),
     ("Frame generation on vs. off", "Kare üretimi: açık / kapalı"),
     ("GPU reports", "GPU bildirimleri"),
+    ("Graphics", "Grafik"),
     ("Higher visual detail", "Daha yüksek görsel ayrıntı"),
     ("Highlights for new and updated controls in each tab.", "Her sekmede yeni ve güncellenen kontroller için vurgular."),
     ("Home", "Ana sayfa"),
@@ -2696,6 +2705,7 @@ pub static TR_INLINE: [(&str, &str); 186] = [
     ("Medium", "Orta"),
     ("Merged", "Birleştirildi"),
     ("Monitor", "Monitör"),
+    ("More", "Daha fazla"),
     ("New release available", "Yeni sürüm var"),
     ("No data. Try refreshing the feed.", "Veri yok. Akışı yenilemeyi deneyin."),
     ("No matches for these filters.", "Bu filtrelerle eşleşme yok."),
@@ -3187,7 +3197,7 @@ pub static ZH_CN: [(&str, &str); 372] = [
     ("world_traffic_note", "缩放道路上行驶和停放车辆的密度。保留 F10 不改动游戏内的选择。"),
     ("xess_missing", "缺失或不完整：获取（73 MB）以使用 Intel XeSS 超分与帧生成选项"),
 ];
-pub static ZH_CN_INLINE: [(&str, &str); 186] = [
+pub static ZH_CN_INLINE: [(&str, &str); 188] = [
     ("\n\nSome official data differs at the same or a higher revision. Only confirm if you prefer the SonicRaT progress.", "\n\n部分官方数据的修订版本相同或更高。仅当你更想保留 SonicRaT 的进度时才确认。"),
     ("\n\nVista will back up the official saves in Vista-Lab\\Backups first. SonicRaT stays unchanged.", "\n\nVista 会先将官方存档备份到 Vista-Lab\\Backups。SonicRaT 保持不变。"),
     ("  ·  What's new", "  ·  更新内容"),
@@ -3236,6 +3246,7 @@ pub static ZH_CN_INLINE: [(&str, &str); 186] = [
     ("Fixes recurring crashes indoors in the first mission.", "修复第一个任务中室内反复崩溃的问题。"),
     ("Frame generation on vs. off", "帧生成开启 vs. 关闭"),
     ("GPU reports", "GPU 报告"),
+    ("Graphics", "图形"),
     ("Higher visual detail", "更高的画面细节"),
     ("Highlights for new and updated controls in each tab.", "突出显示各选项卡中新增和更新的控件。"),
     ("Home", "主页"),
@@ -3258,6 +3269,7 @@ pub static ZH_CN_INLINE: [(&str, &str); 186] = [
     ("Medium", "中"),
     ("Merged", "已合并"),
     ("Monitor", "显示器"),
+    ("More", "更多"),
     ("New release available", "有新版本可用"),
     ("No data. Try refreshing the feed.", "无数据。请尝试刷新动态。"),
     ("No matches for these filters.", "没有符合这些筛选条件的结果。"),
@@ -3749,7 +3761,7 @@ pub static ZH_TW: [(&str, &str); 372] = [
     ("world_traffic_note", "縮放道路上行駛和停放車輛的密度。保留 F10 不更動遊戲內的選擇。"),
     ("xess_missing", "缺少或不完整：取得（73 MB）以使用 Intel XeSS 超解析度與影格生成選項"),
 ];
-pub static ZH_TW_INLINE: [(&str, &str); 186] = [
+pub static ZH_TW_INLINE: [(&str, &str); 188] = [
     ("\n\nSome official data differs at the same or a higher revision. Only confirm if you prefer the SonicRaT progress.", "\n\n部分官方資料的修訂版本相同或更高。僅在你較想保留 SonicRaT 的進度時才確認。"),
     ("\n\nVista will back up the official saves in Vista-Lab\\Backups first. SonicRaT stays unchanged.", "\n\nVista 會先將官方存檔備份到 Vista-Lab\\Backups。SonicRaT 維持不變。"),
     ("  ·  What's new", "  ·  更新內容"),
@@ -3798,6 +3810,7 @@ pub static ZH_TW_INLINE: [(&str, &str); 186] = [
     ("Fixes recurring crashes indoors in the first mission.", "修正第一個任務中室內反覆當機的問題。"),
     ("Frame generation on vs. off", "影格生成開啟 vs. 關閉"),
     ("GPU reports", "GPU 回報"),
+    ("Graphics", "圖形"),
     ("Higher visual detail", "更高的畫面細節"),
     ("Highlights for new and updated controls in each tab.", "醒目標示各分頁中新增與更新的控制項。"),
     ("Home", "首頁"),
@@ -3820,6 +3833,7 @@ pub static ZH_TW_INLINE: [(&str, &str); 186] = [
     ("Medium", "中"),
     ("Merged", "已合併"),
     ("Monitor", "顯示器"),
+    ("More", "更多"),
     ("New release available", "有新版本可用"),
     ("No data. Try refreshing the feed.", "沒有資料。請嘗試重新整理動態。"),
     ("No matches for these filters.", "沒有符合這些篩選條件的結果。"),

@@ -30,6 +30,7 @@ mod haptics;
 mod taps;
 mod events;
 mod playstation;
+mod profiles;
 mod ps5_trigger;
 mod script;
 mod sdl;
@@ -1835,7 +1836,7 @@ mod host {
                         | (u32::from(state.Gamepad.bRightTrigger >= TRIGGER_DOWN) << 17);
                     let pad = convert(&state.Gamepad);
                     self.packets.read(slot, state.dwPacketNumber, down, &pad);
-                    return Some(pad);
+                    return Some(super::profiles::mapped(pad, false));
                 }
                 CONNECTED[slot].store(false, Ordering::Relaxed);
                 self.packets.gone(slot);
@@ -1847,7 +1848,7 @@ mod host {
             if let Some(&(ps_id, ps_pad)) = self.ps_cache.get(empty_before) {
                 ps_slot(slot, ps_id);
                 ACTIVITY.observe(slot, &ps_pad, now());
-                return Some(ps_pad);
+                return Some(super::profiles::mapped(ps_pad, true));
             }
             ps_slot(slot, u64::MAX);
             None
