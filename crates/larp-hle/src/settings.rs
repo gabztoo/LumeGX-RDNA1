@@ -26,6 +26,7 @@ mod menu;
 pub(crate) mod popup;
 mod restore;
 mod share;
+mod vram;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -1185,6 +1186,9 @@ pub fn hooked(manager: &'static SettingsManager, live: bool) {
     if let Some(s) = state().as_mut() {
         s.manager = Some(manager);
         s.live = live;
+        if live {
+            vram::start(&s.path);
+        }
     }
     #[cfg(feature = "diagnostics")]
     if live {

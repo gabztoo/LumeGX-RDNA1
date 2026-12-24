@@ -6,6 +6,7 @@ pub mod cascades;
 #[cfg(windows)]
 pub mod faults;
 pub mod hooks;
+pub mod impact;
 pub mod mips;
 pub mod prompts;
 pub mod settings;

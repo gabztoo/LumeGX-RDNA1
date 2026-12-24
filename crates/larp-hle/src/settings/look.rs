@@ -21,6 +21,8 @@ use larp_game::settings::{Page, Target, When};
 
 use crate::modules::gameinput::mouse;
 
+mod meter;
+
 use super::State;
 use super::menu::{self, BACK, CONFIRM, DOWN, LEFT, NEXT_PAGE, PREV_PAGE, RESET, RESET_ALL, RIGHT, UP};
 
@@ -827,6 +829,8 @@ struct View {
     tab: usize,
     lines: Vec<Line>,
     picked: usize,
+    /// What the rows weigh on performance.
+    impact: meter::Impacts,
     /// How far the list is scrolled.
     scroll: f32,
     /// Whether the values at the right can be pressed.
@@ -1276,6 +1280,7 @@ fn view(s: &State) -> View {
     drop(scrolls);
     let pressable = list.get(at).is_some_and(|i| values_of(s, i).is_some());
     View {
+        impact: meter::of(s, &tabs[tab], at),
         scroll,
         pressable,
         chinese,
@@ -1372,7 +1377,7 @@ fn is_switch(opt: &super::Opt) -> bool {
 }
 
 /// The choice the layer takes for one of its own options left at default, where it is one of them.
-fn default_choice(opt: &super::Opt) -> Option<usize> {
+pub(super) fn default_choice(opt: &super::Opt) -> Option<usize> {
     let text = match opt.def.target.layer_default()? {
         "English" => "en",
         text => text.trim_end_matches(" EV"),
@@ -2237,6 +2242,9 @@ fn paint_with(
                 let label = c.fitted(label, label_font, label_room);
                 c.text(geo.x(lx0 + 16.0), mid, &label, label_font, ink);
                 let label_end = geo.x(lx0 + 16.0) + c.width(&label, label_font);
+                // What it weighs, where the value leaves room for the mark.
+                let value_from = geo.x(855.0) - c.width(value, label_font);
+                let label_end = v.impact.draw_mark(&mut c, geo, i, label_end, mid, value_from - geo.s(40.0));
                 draw_control(&mut c, geo, *control, value, values, mid, arrow_right, picked, *dim, label_font, label_end, (&yes_no.0, &yes_no.1));
                 let (n, ya, yb) = (counter.1 - 1, geo.y(y0), geo.y(y1));
                 c.parts.push(((geo.x(lx0), ya, geo.x(lx1), yb), Hit::Row(n)));
@@ -2275,6 +2283,7 @@ fn paint_with(
     c.text(geo.x(hx0), geo.y(hy + 35.0), &v.help_title, heading_font, TEXT);
     c.rect(geo.x(hx0), geo.y(hy + 63.0), geo.x(hx1), geo.y(hy + 63.0) + line_t, ACCENT, 0.9, true);
     hy += 109.0;
+    hy += v.impact.draw_meter(&mut c, geo, (hx0, hx1), hy, v.choosing);
     let step = 39.0;
     for l in c.wrap(&v.help_text, help_font, geo.s(hx1 - hx0)) {
         c.text(geo.x(hx0), geo.y(hy), &l, help_font, TEXT);
@@ -2284,23 +2293,28 @@ fn paint_with(
         hy += 18.0;
         c.text(geo.x(hx0), geo.y(hy), &v.words.options, help_strong, TEXT);
         hy += 40.0;
+        // Many values stand closer together, as far as their letters let them.
+        let gap = ((976.0 - hy) / (v.options.len() - 1) as f32).clamp((26.0 * geo.text).min(38.0), 38.0);
+        let half = gap / 2.0;
         for (n, (o, current)) in v.options.iter().enumerate() {
-            if hy > 960.0 {
+            if hy > 976.5 {
                 break;
             }
             if v.choosing == Some(n) {
-                c.gradient(geo.x(hx0), geo.y(hy - 19.0), geo.x(hx1), geo.y(hy + 19.0), PICKED_LEFT, PICKED_RIGHT);
-                c.rect(geo.x(hx0), geo.y(hy - 19.0), geo.x(hx0 + 6.0), geo.y(hy + 19.0), ACCENT, 1.0, true);
+                c.gradient(geo.x(hx0), geo.y(hy - half), geo.x(hx1), geo.y(hy + half), PICKED_LEFT, PICKED_RIGHT);
+                c.rect(geo.x(hx0), geo.y(hy - half), geo.x(hx0 + 6.0), geo.y(hy + half), ACCENT, 1.0, true);
             }
+            v.impact.draw_value(&mut c, geo, n, geo.x(hx0 + 13.0), geo.y(hy));
             // A long name goes on in the next line, not past the edge.
             let (f, ink) = if *current { (help_strong, TEXT) } else { (help_font, if v.choosing == Some(n) { TEXT } else { SUB }) };
-            let from = hy - 19.0;
-            for l in c.wrap(o, f, geo.s(hx1 - hx0 - 26.0)) {
+            let from = hy - half;
+            let room = v.impact.draw_figure(&mut c, geo, n, hx1, geo.y(hy));
+            for l in c.wrap(o, f, geo.s(hx1 - hx0 - 26.0) - room) {
                 c.text(geo.x(hx0 + 26.0), geo.y(hy), &l, f, ink);
-                hy += 38.0;
+                hy += gap;
             }
             if v.pressable {
-                c.parts.push(((geo.x(hx0), geo.y(from), geo.x(hx1), geo.y(hy - 19.0)), Hit::Value(n)));
+                c.parts.push(((geo.x(hx0), geo.y(from), geo.x(hx1), geo.y(hy - half)), Hit::Value(n)));
             }
         }
     }
@@ -2718,6 +2732,7 @@ mod tests {
             pending: true,
         };
         View {
+            impact: Default::default(),
             scroll: 0.0,
             pressable: true,
             chinese: false,
@@ -2814,9 +2829,12 @@ mod tests {
     const OUTPUTS: [(u32, u32); 9] =
         [(1280, 720), (1280, 800), (1366, 768), (1920, 1080), (2560, 1080), (3440, 1440), (2560, 1440), (3840, 2160), (1024, 768)];
 
+    /// Held by the tests that go through the languages, of which one is set for all.
+    pub(super) static LANGUAGE: Mutex<()> = Mutex::new(());
+
     /// What is wrong with the layout of `v` at `w` x `h`: a text past the edge of the screen or of
     /// the 16:9 area the menu is laid out in, past its column, or over another text.
-    fn layout_faults(v: &View, w: u32, h: u32) -> Vec<String> {
+    pub(super) fn layout_faults(v: &View, w: u32, h: u32) -> Vec<String> {
         let (_, placed, _) = paint_with(v, w, h, true).expect("laid out");
         let k = (w as f32 / 1920.0).min(h as f32 / 1080.0);
         let (ox, oy) = ((w as f32 - 1920.0 * k) / 2.0, (h as f32 - 1080.0 * k) / 2.0);
@@ -2860,6 +2878,7 @@ mod tests {
     /// and none over another.
     #[test]
     fn the_layout_holds_at_every_size_text_size_and_language() {
+        let _one = LANGUAGE.lock().unwrap_or_else(|e| e.into_inner());
         let mut faults: Vec<String> = Vec::new();
         let mut seen = std::collections::HashSet::new();
         for lang in ["en", "de", "zh-CN"] {

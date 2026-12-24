@@ -957,10 +957,14 @@ fn step(s: &State, o: usize, e: usize, by: usize) -> usize {
 /// The file's value of option `o` becomes `to`: written to the file at
 /// once, and given to the title at once or at the next start.
 pub(super) fn change(s: &mut State, o: usize, to: Pick) {
-    let opt = &mut s.opts[o];
-    if opt.wanted == to {
+    if s.opts[o].wanted == to {
         return;
     }
+    let when = s.opts[o].when(s.live);
+    if !matches!(when, When::Start(_)) {
+        super::vram::changed(s, o, to, when == When::Reset);
+    }
+    let opt = &mut s.opts[o];
     let (was, def) = (opt.text(opt.wanted), opt.def);
     opt.wanted = to;
     let text = to.map_or("default", |i| def.choices[i].text);
@@ -1334,6 +1338,13 @@ fn show(s: &State) {
         return;
     }
     show_classic(s);
+}
+
+/// The open menu once more, for news that no key brought (`super::vram`).
+pub(super) fn show_again() {
+    if let Some(s) = state().as_ref().filter(|s| s.menu.open) {
+        show(s);
+    }
 }
 
 /// The classic panel for the menu as it stands.
