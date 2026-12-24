@@ -263,6 +263,8 @@
     "setting.draw_scale.label": "Sichtweiten-Skala",
     "setting.exposure.about": "Live-Helligkeitskorrektur in EV für das fertige Bild (-2,0 bis +2,0 EV). Wirkt sofort.",
     "setting.exposure.label": "Belichtung (EV)",
+    "setting.field_of_view.about": "Wie viel du links und rechts von der Welt siehst, in der Verfolgeransicht zu Fuß und im Fahrzeug. 100% ist die Sicht des Spiels (zu Fuß etwa 79° bei 16:9), 115% etwa 91°, 130% etwa 102°. Zwischensequenzen, Zielen, Zielfernrohre und Ego-Perspektive bleiben unverändert. Mehr Sicht heißt mehr zu zeichnen und kostet Bildrate. Im Spiel noch nicht bestätigt. Nur Spielversion 1.0.2.1.",
+    "setting.field_of_view.label": "Sichtfeld",
     "setting.first_person.about": "Sicht aus den Augen der Figur, zu Fuß und im Fahrzeug (im Spiel vorhanden, aber ohne Taste). F7 schaltet sie ebenfalls um. Nur Spielversion 1.0.2.1.",
     "setting.first_person.label": "Ego-Perspektive",
     "setting.darner_mouse.about": "Die Maus dreht die Kamera 1:1, die Tasten kommen aus bindings.ini (Darners Format). In das Fenster klicken, um die Maus einzufangen; F6 gibt sie frei; [ und ] ändern die Empfindlichkeit. Aus: Die Maus bewegt wie bisher den rechten Stick.",

@@ -365,6 +365,8 @@
     "setting.draw_scale.label": "Draw distance",
     "setting.exposure.about": "Makes the finished picture darker or brighter.",
     "setting.exposure.label": "Brightness",
+    "setting.field_of_view.about": "How much of the world you see to the left and right in third person, on foot and in a vehicle. 100% is the game’s own view (about 79° across at 16:9 on foot), 115% about 91°, 130% about 102°. Cutscenes, aiming, scopes and first person stay as they are. A wider view draws more and costs frame rate. Not yet confirmed in game. Game build 1.0.2.1 only.",
+    "setting.field_of_view.label": "Field of view",
     "setting.first_person.about": "See through the character’s eyes, on foot and driving. F7 switches it too.",
     "setting.first_person.label": "First-person view",
     "setting.darner_mouse.about": "The mouse turns the camera directly, and the keys come from bindings.ini. Click into the window to capture the mouse, F6 lets it go, [ and ] change the sensitivity. Off: the mouse acts as the right stick.",

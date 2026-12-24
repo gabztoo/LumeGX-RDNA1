@@ -43,12 +43,13 @@
 //! is streamed, and it is not known to do without its textures there.
 //!
 //! **By the card's room** ([`Auto`], `auto`) there is no limit until the card is past its target for two
-//! seconds. Then it goes by the card's room, a step a second: down at once by what the card is
+//! seconds with more detail in the pool than half the textures' share, which is what they keep
+//! whatever the card holds: most of a full card is not theirs. Then it goes by the card's room, a step a second: down at once by what the card is
 //! over, up slowly, and gone again once it has held nothing back for a minute. Memory a texture
 //! gave back leaves the card only with its heap, some seconds later, so a cut is given time before
-//! another, and cuts that do not show on the card end. On a card that stays past its target
-//! whatever the textures give back this ends at the least: textures are very coarse then, and the
-//! title reads a full pool where half of it is free. So it is a choice, not the default.
+//! another. One that does not show on the card, less what else the title loaded meanwhile, is taken
+//! back, and the next is a minute away, after another such twice as long, and so on: on a card
+//! that is full whatever the textures give, they are left as they are. It is a choice, not the default.
 
 use super::*;
 
@@ -248,6 +249,11 @@ pub(super) fn start(native: u64, share: u64) {
     take();
 }
 
+/// The title's own pool budget and the share of its categories, as [`start`] took them.
+pub(super) fn titles() -> (u64, u64) {
+    (NATIVE.load(Relaxed), SHARE_OF.load(Relaxed))
+}
+
 /// Takes what was last asked for.
 fn take() {
     let asked = {
@@ -324,7 +330,7 @@ impl Locked {
 }
 
 pub(super) fn load_cap(t: &Title) -> u64 {
-    let lowered = LOWERED.load(Relaxed);
+    let lowered = needed::lowered();
     if lowered == 0 {
         return NATIVE.load(Relaxed);
     }
@@ -443,14 +449,24 @@ struct Auto {
     /// Seconds in a row the card was past its target, and with room to spare.
     over: u32,
     calm: u32,
-    /// Seconds a cut still has to show; the card's use before it and its size.
+    /// Seconds a cut still has to show, and what it is held against.
     settle: u32,
-    cut: Option<(u64, u64)>,
+    cut: Option<Cut>,
     /// Cuts in a row that did not show, and seconds no further one is made for that.
     idle: u32,
     rest: u32,
     /// Seconds in a row the limit held nothing back and the card had room.
     loose: u32,
+}
+
+/// A cut that has yet to show.
+#[derive(Debug)]
+struct Cut {
+    size: u64,
+    /// Before it: the limit, the card's use, and what the pool held that is no detail.
+    limit: u64,
+    used: u64,
+    others: u64,
 }
 
 /// Seconds past the target before a cut: a load passes it for a moment.
@@ -461,9 +477,10 @@ const CUT: u64 = 256 * MB;
 const SETTLE_SECONDS: u32 = 5;
 /// A cut shows where the card's use fell by this part of it.
 const SHOWS: u64 = 4;
-/// Cuts in a row that did not show before none is made for a while, in seconds.
-const IDLE_CUTS: u32 = 2;
+/// Seconds without a further cut after one that did not show, twice as many after each more in a
+/// row, up to this many times as many.
 const REST_SECONDS: u32 = 60;
+const REST_MOST: u32 = 32;
 /// Room under the target past which the limit rises, once it stood for so many seconds, by a step
 /// a second. (Loads leave as much of the room, [`super::needed`].)
 const RISE_ROOM: u64 = 256 * MB;
@@ -473,14 +490,15 @@ const RISE: u64 = 32 * MB;
 const LOOSE_SECONDS: u32 = 60;
 
 impl Auto {
-    /// None yet; down to a quarter of `share` at the least, up to `native`.
+    /// None yet; down to half of `share` at the least, which is what the textures keep of it
+    /// elsewhere ([`yields`]), up to `native`.
     fn new(share: u64, native: u64) -> Auto {
-        Auto { limit: 0, least: share / 4, most: native, over: 0, calm: 0, settle: 0, cut: None, idle: 0, rest: 0, loose: 0 }
+        Auto { limit: 0, least: share / 2, most: native, over: 0, calm: 0, settle: 0, cut: None, idle: 0, rest: 0, loose: 0 }
     }
 
     /// A second with `used` of the card in use, aimed to stay under `target`, and `detail` in the
-    /// pool: the limit from now on, 0 for none.
-    fn step(&mut self, used: u64, target: u64, detail: u64) -> u64 {
+    /// pool beside `others`: the limit from now on, 0 for none.
+    fn step(&mut self, used: u64, target: u64, detail: u64, others: u64) -> u64 {
         self.rest = self.rest.saturating_sub(1);
         self.over = if used > target { self.over + 1 } else { 0 };
         self.calm = if used + RISE_ROOM < target { self.calm + 1 } else { 0 };
@@ -490,10 +508,15 @@ impl Auto {
                 return self.limit;
             }
         }
-        if let Some((before, size)) = self.cut.take() {
-            self.idle = if used + size / SHOWS <= before { 0 } else { self.idle + 1 };
-            if self.idle >= IDLE_CUTS {
-                (self.idle, self.rest) = (0, REST_SECONDS);
+        if let Some(cut) = self.cut.take() {
+            // (What was loaded meanwhile took the room the cut made: that is what it is for.)
+            if used + cut.size / SHOWS <= cut.used + others.saturating_sub(cut.others) {
+                self.idle = 0;
+            } else {
+                self.limit = cut.limit;
+                self.rest = REST_SECONDS * (1 << self.idle).min(REST_MOST);
+                self.idle = (self.idle + 1).min(REST_MOST.ilog2());
+                return self.limit;
             }
         }
         if self.over >= OVER_SECONDS && self.rest == 0 {
@@ -501,8 +524,8 @@ impl Auto {
             let from = if self.limit == 0 { detail } else { self.limit.min(detail) };
             let to = from.saturating_sub((used - target).min(CUT)).max(self.least.min(from)) & !0xFFFF;
             if to < from {
+                (self.settle, self.cut) = (SETTLE_SECONDS, Some(Cut { size: from - to, limit: self.limit, used, others }));
                 self.limit = to;
-                (self.settle, self.cut) = (SETTLE_SECONDS, Some((used, from - to)));
             }
         } else if self.limit != 0 && self.calm >= RISE_SECONDS {
             // Free past what a thinning leaves and a step: it holds nothing back.
@@ -538,7 +561,7 @@ pub(crate) fn second(card: Option<(u64, u64)>) {
     if let (Some((used, target)), Some(auto)) = (card, AUTO.lock().unwrap_or_else(|e| e.into_inner()).as_mut()) {
         // Neither while it rests: the card fills for the place the title waits for.
         if !t.streaming_pause() && !in_menu() {
-            let limit = auto.step(used, target, detail);
+            let limit = auto.step(used, target, detail, t.used().saturating_sub(detail));
             let was = LIMIT.swap(limit, Relaxed);
             if (was == 0) != (limit == 0) {
                 tracing::info!(
@@ -1227,7 +1250,7 @@ pub(super) mod tests {
             needed::IN_HEAPS.set(false);
             let card = others + t.used();
             (of.pool, of.card) = (of.pool.max(t.used()), of.card.max(card));
-            LIMIT.store(auto.step(card, SIX_TARGET, detail), Relaxed);
+            LIMIT.store(auto.step(card, SIX_TARGET, detail, rest), Relaxed);
             if LIMIT.load(Relaxed) != 0 && of.limited.is_none() {
                 of.limited = Some(s);
             }
@@ -1248,8 +1271,10 @@ pub(super) mod tests {
                 let of = six_gb(SIX_TARGET + over * MIB - 2000 * MIB, free * MIB);
                 assert!(of.limited.unwrap() < of.refused.unwrap(), "{over} {free}: {of:?}");
                 assert!(of.detail_then < 700 * MIB, "{over} {free}: {of:?}");
-                assert_eq!(of.pool, 2756 * MIB, "{over} {free}");
-                assert_eq!(of.card - SIX_TARGET, (over + 756) * MIB, "{over} {free}");
+                // (To a load of 4 MB: the detail left is no multiple of it.)
+                let full = |most: u64, is: u64| is <= most && is + 4 * MIB > most;
+                assert!(full(2756 * MIB, of.pool), "{over} {free}: {of:?}");
+                assert!(full((over + 756) * MIB, of.card - SIX_TARGET), "{over} {free}: {of:?}");
             }
         }
         // At its target with the budget full: past it by what late loads take, once.
@@ -1272,7 +1297,7 @@ pub(super) mod tests {
                 let detail = held(auto.limit);
                 past.push(detail);
                 let card = others(s) + past[past.len() - 4] * follows / 100;
-                (auto.step(card, target, detail), card)
+                (auto.step(card, target, detail, 0), card)
             })
             .collect()
     }
@@ -1319,16 +1344,35 @@ pub(super) mod tests {
         assert!(run.iter().all(|r| r.0 == 0));
     }
 
-    /// Cuts that do not show on the card end, with the detail not taken down to nothing for it.
+    /// A cut that does not show on the card is taken back, and the next ones are ever further apart.
     #[test]
-    fn cuts_that_do_not_show_end() {
+    fn a_cut_that_does_not_show_is_taken_back() {
         let mut a = Auto::new(1446 * MIB, 3977 * MIB);
-        let run = drive(&mut a, 6594 * MIB, |_| 6900 * MIB, 0, 60);
-        let cuts = run.windows(2).filter(|w| w[1].0 < w[0].0 || w[0].0 == 0 && w[1].0 != 0).count();
-        assert!(cuts <= IDLE_CUTS as usize, "{cuts}");
-        assert!(run[59].0 >= WANTED - u64::from(IDLE_CUTS) * CUT);
-        // Never under a quarter of the share, however long.
         let run = drive(&mut a, 6594 * MIB, |_| 6900 * MIB, 0, 3000);
-        assert!(run.iter().all(|r| r.0 >= 1446 * MIB / 4 - 0xFFFF));
+        let cuts: Vec<_> = (1..run.len()).filter(|&s| run[s].0 != 0 && run[s - 1].0 == 0).collect();
+        let limited = run.iter().filter(|r| r.0 != 0).count();
+        assert!(cuts.windows(3).all(|w| w[2] - w[1] >= w[1] - w[0]) && cuts.len() <= 7, "{cuts:?}");
+        assert!(limited <= cuts.len() * SETTLE_SECONDS as usize, "{limited} s with a limit");
+        assert!(run.iter().all(|r| r.0 == 0 || r.0 >= WANTED - CUT - 0xFFFF), "none on top of another");
+        assert_eq!(run[2999].0, 0);
+    }
+
+    /// A card of 6 GB as players had it: 52 MB past its target for good, whatever the 450 MB of
+    /// detail in the pool, which are under half their share, give back. Nothing is cut.
+    #[test]
+    fn a_full_card_is_no_reason_where_the_detail_is_little() {
+        let mut a = Auto::new(922 * MIB, 3977 * MIB);
+        assert!((0..600).all(|_| a.step(5067 * MIB, 5015 * MIB, 450 * MIB, 1500 * MIB) == 0));
+        // More of it is cut to that and no further, and stays cut as loads take the room.
+        let (mut detail, mut others) = (700 * MIB, 1500 * MIB);
+        for _ in 0..600 {
+            let limit = a.step(5600 * MIB, 5015 * MIB, detail, others);
+            if limit != 0 && limit < detail {
+                others += detail - limit;
+                detail = limit;
+            }
+            assert!(limit == 0 || limit >= 461 * MIB - 0xFFFF);
+        }
+        assert!(detail < 462 * MIB, "{}", detail / MIB);
     }
 }

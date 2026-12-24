@@ -24,7 +24,7 @@ use larp_game::settings::{SETTINGS, When};
 use crate::modules::gameinput::mouse::{self, AutoCenterMode, ControlsImport, Profile};
 
 use super::extra::{self, STARTS, Store};
-use super::{Pick, State, look, menu, parse as parse_choice, save};
+use super::{Pick, State, look, menu, parse as parse_choice, save, withdrawn_said};
 
 /// The columns a note has in the classic panel's one line.
 const NOTE_COLUMNS: usize = 74;
@@ -45,7 +45,7 @@ const CONTROLS_SECTION: &str = "controls";
 /// Keys that are never exported and never imported: the memory budgets, which depend on the machine's
 /// card and memory; the menus' language and the output size, the player's own and their monitor's
 /// (a shared file would put someone else's on them).
-const EXCLUDED: &[&str] = &["stream_budget", "card_budget", "fg_present_queue", "texture_memory", "language", "resolution"];
+const EXCLUDED: &[&str] = &["stream_budget", "card_budget", "fg_present_queue", "tearing", "texture_memory", "language", "resolution"];
 /// The options of `settings.ini` among them.
 #[cfg(test)]
 const PERSONAL: &[&str] = &["texture_memory", "language", "resolution"];
@@ -258,7 +258,12 @@ pub(super) fn plan(lines: &[Line]) -> Plan {
             SETTINGS_SECTION => match SETTINGS.iter().position(|d| d.key == l.key) {
                 None => plan.ignored.push(name),
                 Some(i) => match parse_choice(&SETTINGS[i], &l.value) {
-                    Some(pick) => plan.settings.push((i, pick)),
+                    Some(pick) => {
+                        if let Some(said) = withdrawn_said(&SETTINGS[i], &l.value) {
+                            println!("settings       import: {said}");
+                        }
+                        plan.settings.push((i, pick));
+                    }
                     None => bad(&mut plan),
                 },
             },
@@ -806,6 +811,15 @@ mod tests {
     }
 
     #[test]
+    fn a_withdrawn_value_is_imported_as_the_one_in_its_place() {
+        let plan = plan(&parse("[larp-settings]\nversion = 1\n[settings]\nvehicle_lod_bias = -1\n").unwrap());
+        assert!(plan.skipped.is_empty() && plan.ignored.is_empty(), "{:?}", plan.skipped);
+        let (i, pick) = plan.settings[0];
+        assert_eq!(SETTINGS[i].key, "vehicle_lod_bias");
+        assert_eq!(pick.map(|p| SETTINGS[i].choices[p].text), Some("-0.5"));
+    }
+
+    #[test]
     fn unknown_keys_are_ignored_and_invalid_values_are_skipped() {
         let text = "[larp-settings]\nversion = 1\n[settings]\nno_such_option = 3\ngamma = banana\nupscaler = default\n\
                     [menu]\nsee = 33\nstyle = sideways\nfuture_thing = 1\n[controls]\nsensitivity = 99\nmove_up = NotAKey\n\
@@ -843,7 +857,7 @@ mod tests {
             assert_eq!(excluded(def.key), PERSONAL.contains(&def.key), "{}", def.key);
         }
         for st in STARTS {
-            assert_eq!(excluded(st.key), matches!(st.key, "stream_budget" | "card_budget" | "fg_present_queue"), "{}", st.key);
+            assert_eq!(excluded(st.key), matches!(st.key, "stream_budget" | "card_budget" | "fg_present_queue" | "tearing"), "{}", st.key);
         }
         for m in mouse::CONTROLS {
             assert!(!excluded(m.key), "{} would never be exported", m.key);

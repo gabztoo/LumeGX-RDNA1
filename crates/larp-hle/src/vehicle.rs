@@ -429,6 +429,21 @@ unsafe fn cinematic_camera_active_in(base: usize) -> (bool, &'static str) {
     }
 }
 
+/// Whether the title shows its gameplay camera, not a cutscene's, a script's
+/// or its cinematic one; `None` out of play (front end, pause, map).
+///
+/// # Safety
+/// `base` is the mapped build 1.0.2.1 image.
+pub unsafe fn gameplay_camera(base: usize) -> Option<bool> {
+    // SAFETY: the caller's image; the directors' globals lie in its `.data`.
+    unsafe {
+        in_play(base).then(|| {
+            let shown = ((base + CAM_DOMINANT_DIRECTOR) as *const u64).read_unaligned();
+            ptr_ok(shown) && !cinematic_camera_active_in(base).0
+        })
+    }
+}
+
 /// Returns `true` when the title's Cinematic Camera (or another non-gameplay camera
 /// director) is rendering (`0x144e747b0`, `0x1420096c3`, `0x14123ede3`).
 pub fn is_cinematic_camera_active() -> bool {

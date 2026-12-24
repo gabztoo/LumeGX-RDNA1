@@ -263,6 +263,8 @@
     "setting.draw_scale.label": "绘制距离缩放",
     "setting.exposure.about": "成品画面的实时亮度 EV 偏移（-2.0 到 +2.0 EV），无需重启立即生效。",
     "setting.exposure.label": "曝光 (EV)",
+    "setting.field_of_view.about": "第三人称视角下（步行和驾车时）左右能看到多宽。100% 为游戏自带视野（步行时 16:9 下横向约 79°），115% 约 91°，130% 约 102°。过场动画、瞄准、瞄准镜和第一人称保持不变。视野越宽，绘制内容越多，帧率越低。尚未在游戏中确认。仅限游戏版本 1.0.2.1。",
+    "setting.field_of_view.label": "视野",
     "setting.first_person.about": "以角色视角观看，步行和驾驶时均可（游戏自带但没有按键可开启）。也可按 F7 切换。仅限游戏版本 1.0.2.1。",
     "setting.first_person.label": "第一人称视角",
     "setting.darner_mouse.about": "鼠标以 1:1 转动镜头，按键来自 bindings.ini（Darner 的格式）。点击窗口以捕获鼠标；F6 释放；[ 和 ] 调整灵敏度。关闭：鼠标像以前一样控制右摇杆。",

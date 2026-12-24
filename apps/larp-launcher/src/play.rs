@@ -248,8 +248,51 @@ fn budget_note(s: &mut Settings) -> Option<String> {
     })
 }
 
+/// The game's options that are not offered for now, as the game has them (`larp_game::settings::HIDDEN`):
+/// no choice in the window, nothing of them written or passed on, and what is saved, here and in the
+/// game's file, stays as it is for the day they come back.
+pub const HIDDEN: &[&str] = &["texture_memory"];
+
+/// Whether the option `key` is not offered ([`HIDDEN`]).
+pub fn hidden(key: &str) -> bool {
+    #[cfg(test)]
+    if OFFER_ALL.get() {
+        return false;
+    }
+    HIDDEN.contains(&key)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The tests of a hidden option's own ways, on this thread: as if it were offered.
+    static OFFER_ALL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Once for a launcher's file: `auto` in the game's `settings.ini` of the title `id` is the default
+/// of 1.0.12 as well, not a choice, unless it was chosen here since ([`Settings::parse`] did the
+/// same for the launcher's own). [`write_choices`] then writes the launcher's over it; from here on
+/// an `auto` in that file is a choice made in F10.
+fn texture_step(s: &mut Settings, layer: &Layer, id: &str) {
+    if s.get("texture_step") == "done" || hidden("texture_memory") {
+        return;
+    }
+    s.set("texture_step", "done");
+    if s.get("texture_memory") != "auto" && auto_in_game(layer, id) {
+        s.set("texture_auto", "was");
+    }
+}
+
+/// Whether the game's own file has the automatic texture limit.
+fn auto_in_game(layer: &Layer, id: &str) -> bool {
+    let file = layer.home.join("data").join(id).join("settings.ini");
+    ini_values(&file).get("texture_memory").is_some_and(|v| v.eq_ignore_ascii_case("auto"))
+}
+
 /// What the game's log says, once, of a saved automatic texture limit that is off now.
 fn texture_note(s: &mut Settings) -> Option<String> {
+    if hidden("texture_memory") {
+        return None;
+    }
     let was = !s.get("texture_auto").is_empty();
     s.set("texture_auto", "");
     (was && s.get("texture_memory") == "off").then(|| {
@@ -534,7 +577,9 @@ pub fn menu_choices(s: &Settings, layer: Option<&Layer>) -> (Values, Values) {
     }
     file.push(("texture_detail", s.get("texture_detail").into()));
     // The default as no choice, so that nothing of the launcher's fixes the F10 row.
-    file.push(("texture_memory", match s.get("texture_memory") { "off" => "default", v => v }.into()));
+    if !hidden("texture_memory") {
+        file.push(("texture_memory", match s.get("texture_memory") { "off" => "default", v => v }.into()));
+    }
     // The world's load, only where a choice was made (`keep`: the title's own, F10's).
     for &(key, _) in WORLD_LOAD {
         if s.get(key) != "keep" {
@@ -781,7 +826,8 @@ fn held(layer: &Layer, id: &str) -> Held {
     {
         for (k, v) in values {
             let key = format!("{place}.{k}");
-            if !v.is_empty() && HELD.iter().any(|keys| keys.contains(&key.as_str())) {
+            // (A hidden option's is not looked at: news again on the day it is offered.)
+            if !v.is_empty() && !hidden(&k) && HELD.iter().any(|keys| keys.contains(&key.as_str())) {
                 all.insert(key, v.replace(';', ","));
             }
         }
@@ -857,10 +903,8 @@ fn write_choices(s: &mut Settings, layer: &Layer, id: &str) -> std::io::Result<(
         s.set("budget_raised", old.trim());
     }
     // The automatic texture limit in the game's file from when that was the default: put back too.
-    if !s.get("texture_auto").is_empty()
-        && s.get("texture_memory") == "off"
-        && ini_values(&data.join("settings.ini")).get("texture_memory").is_some_and(|v| v.eq_ignore_ascii_case("auto"))
-    {
+    if !hidden("texture_memory") && !s.get("texture_auto").is_empty() && s.get("texture_memory") != "auto" && auto_in_game(layer, id) {
+        let mine = if s.get("texture_memory") == "off" { "default" } else { s.get("texture_memory") };
         file.retain(|(k, _)| *k != "texture_memory");
         file.push(("texture_memory", "default".into()));
     }
@@ -1033,7 +1077,7 @@ pub fn sync_from_game(s: &mut Settings, layer: Option<&Layer>) -> Vec<&'static s
     };
     if let Some(at) = now.get("m.restored") && seen.as_ref().is_some_and(|m| m.get("m.restored") != Some(at)) {
         let fresh = fresh(Some(layer));
-        for &key in F10_HAS {
+        for &key in F10_HAS.iter().filter(|k| !hidden(k)) {
             put(s, key, fresh.get(key).to_owned());
         }
         put(s, "keyboard", keys_scheme(layer));
@@ -1100,7 +1144,7 @@ pub fn sync_from_game(s: &mut Settings, layer: Option<&Layer>) -> Vec<&'static s
         let text = crate::profiles::encode(&kept);
         put(s, "title_options", text);
     }
-    match get(&file, "texture_memory") {
+    match get(&file, "texture_memory").filter(|_| !hidden("texture_memory")) {
         Some("default" | "off") => put(s, "texture_memory", "off".to_owned()),
         // (Not one from before it was off by default: see `write_choices`.)
         Some("auto") if s.get("texture_auto").is_empty() => put(s, "texture_memory", "auto".to_owned()),
@@ -2489,9 +2533,38 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// The launcher hides what the game hides. What was saved of it, here and in the game's file, is
+    /// neither used nor changed by opening, PLAY and a change of another choice.
+    #[test]
+    fn a_hidden_option_is_passed_over_and_stays_as_it_was_saved() {
+        assert_eq!(HIDDEN, larp_game::settings::HIDDEN);
+        for (here, in_game) in [("800 MB", "auto"), ("auto", "1500 MB"), ("off", "400 MB"), ("1200 MB", "default")] {
+            let (d, layer, mut s) = played("hidden", true, &[]);
+            let ini = layer.home.join("data").join("7952987A").join("settings.ini");
+            let value = || ini_values(&ini).get("texture_memory").cloned();
+            s.set("texture_memory", here);
+            set_ini_values(&ini, &vec![("texture_memory", in_game.into())]).unwrap();
+            for detail in ["full", "1 level down"] {
+                s = reopened(&s, &layer);
+                s.set("texture_detail", detail);
+                write_as_play(&mut s, &layer);
+                assert_eq!((s.get("texture_memory"), value().as_deref()), (here, Some(in_game)));
+                assert_eq!(texture_note(&mut s), None);
+            }
+            // Nor by a variable, where the game's file is not known; the player's own passes.
+            let to_game = |s: &Settings| environment(s, &layer, false, "").into_iter().filter(|(n, _)| n == "LARP_TEXTURE_LIMIT").count();
+            assert_eq!(to_game(&s), 0, "{here}");
+            s.set("extra", "LARP_TEXTURE_LIMIT=800");
+            assert_eq!(to_game(&s), 1);
+            assert!(!setting_defaults(&layer).contains("texture_memory"));
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+
     /// The limit of texture memory likewise.
     #[test]
     fn the_texture_memory_follows_f10_and_the_launcher_and_holds_no_row() {
+        OFFER_ALL.set(true);
         let (d, layer, mut s) = played("texture-memory", true, &[]);
         let ini = layer.home.join("data").join("7952987A").join("settings.ini");
         let value = || ini_values(&ini).get("texture_memory").cloned();
@@ -2752,7 +2825,7 @@ mod tests {
                 s = reopened(&s, &layer);
                 apply_keyboard(&s, &layer).unwrap();
                 write_as_play(&mut s, &layer);
-                for key in put_back().filter(|k| !by_f10 || F10_HAS.contains(k) || *k == "keyboard") {
+                for key in put_back().filter(|k| !by_f10 || F10_HAS.contains(k) && !hidden(k) || *k == "keyboard") {
                     assert_eq!(s.get(key), first.get(key), "{key}, {gb} GB, fsr {fsr}, dlss {dlss}, F10 {by_f10}");
                 }
                 // (F10 has no switch for the intro movie: there the launcher's stands.)
@@ -2826,6 +2899,7 @@ mod tests {
     /// and the game's, and the game's log says so once; an amount of MB stays, and `auto` chosen since.
     #[test]
     fn the_automatic_texture_limit_that_was_the_default_is_off_once() {
+        OFFER_ALL.set(true);
         for in_game in ["default", "auto"] {
             let (d, layer, _) = played("texture-auto", true, &[]);
             let ini = d.join("launcher.ini");
@@ -3105,7 +3179,8 @@ mod tests {
             restored_in_f10(&ini, &menu, &layer, "1");
             for _ in 0..2 {
                 s = reopened(&s, &layer);
-                for key in F10_HAS {
+                // (F10 leaves alone what it does not offer.)
+                for key in F10_HAS.iter().filter(|k| !hidden(k)) {
                     assert_eq!(s.get(key), fresh(Some(&layer)).get(key), "{key}");
                 }
                 assert_eq!(s.get("keyboard"), "custom", "the keys stay");

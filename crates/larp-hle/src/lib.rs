@@ -32,6 +32,7 @@ pub mod achievements;
 mod chime;
 pub mod firstperson;
 mod host;
+pub mod fov;
 pub mod modules;
 pub mod mousehook;
 pub mod population;

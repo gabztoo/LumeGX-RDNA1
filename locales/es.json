@@ -263,6 +263,8 @@
     "setting.draw_scale.label": "Escala de distancia de dibujo",
     "setting.exposure.about": "Ajuste de brillo en directo en EV de la imagen final (-2,0 a +2,0 EV). Funciona al momento sin reiniciar.",
     "setting.exposure.label": "Exposición (EV)",
+    "setting.field_of_view.about": "Cuánto ves del mundo a izquierda y derecha en tercera persona, a pie y en vehículo. 100% es la vista del juego (unos 79° a lo ancho en 16:9 a pie), 115% unos 91°, 130% unos 102°. Las cinemáticas, el apuntado, las miras y la primera persona no cambian. Una vista más amplia dibuja más y cuesta FPS. Aún sin confirmar en el juego. Solo versión 1.0.2.1 del juego.",
+    "setting.field_of_view.label": "Campo de visión",
     "setting.first_person.about": "La vista desde los ojos del personaje, a pie y conduciendo (el título la tiene, pero ningún control la alcanza). F7 también la activa. Solo build 1.0.2.1.",
     "setting.first_person.label": "Vista en primera persona",
     "setting.darner_mouse.about": "El ratón gira la cámara 1:1 y las teclas vienen de bindings.ini (formato de Darner). Haz clic en la ventana para capturar el ratón; F6 lo suelta; [ y ] cambian la sensibilidad. Desactivado: el ratón mueve el stick derecho, como antes.",

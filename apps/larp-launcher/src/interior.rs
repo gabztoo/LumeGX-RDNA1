@@ -820,6 +820,10 @@ impl App {
                 None,
             )),
         }
+        // Not Windows: said near the top, as what fails there is another matter.
+        if let Some(wine) = larp_core::wine::mark() {
+            rows.push(("st_wine", Dot::Good, wine.to_owned(), wine.to_owned(), None));
+        }
         if play::has_agility(l) {
             rows.push(there(
                 "st_agility",
@@ -1448,8 +1452,10 @@ impl App {
             "\u{e950}",
             true,
         );
-        let row = slot(ui, 64.);
-        self.choose(ui, cell(row, 0, 2), "texture_memory", ("texture_memory", "texture_memory_note"), "\u{e950}", true);
+        if !play::hidden("texture_memory") {
+            let row = slot(ui, 64.);
+            self.choose(ui, cell(row, 0, 2), "texture_memory", ("texture_memory", "texture_memory_note"), "\u{e950}", true);
+        }
         let r = slot(ui, 56.);
         if self.action(
             ui,
@@ -1820,6 +1826,39 @@ mod paste_tests {
         input.events.push(egui::Event::Paste(data.to_owned()));
         ctx.run_ui(input, |ui| app.extra_field(ui, row)).textures_delta.clear();
         assert_eq!(app.s.get("extra"), data);
+    }
+}
+
+#[cfg(test)]
+mod hidden_tests {
+    use super::*;
+
+    /// The quality page, drawn whole, does not show a hidden option in any language; its neighbour is there.
+    #[test]
+    fn a_hidden_option_is_not_on_the_page_in_any_language() {
+        let dir = std::env::temp_dir().join(format!("vista-test-hidden-{}", std::process::id()));
+        let mut app = App::new(Root::at(&dir), Some("en".into()), Some(3));
+        app.highlights = Highlights::default();
+        app.s.set("texture_memory", "800 MB");
+        let ctx = egui::Context::default();
+        fonts(&ctx);
+        style(&ctx);
+        for lang in [Lang::Es, Lang::En, Lang::Pt, Lang::Fr, Lang::Pl, Lang::Ru, Lang::De, Lang::Tr, Lang::ZhCn, Lang::ZhTw] {
+            app.lang = lang;
+            let mut texts = Vec::new();
+            for _ in 0..3 {
+                let input = egui::RawInput { screen_rect: Some(area(0., 0., 1200., 4000.)), ..Default::default() };
+                let mut out = ctx.run_ui(input, |ui| app.page_quality(ui));
+                out.textures_delta.clear();
+                texts = out
+                    .shapes
+                    .into_iter()
+                    .filter_map(|s| if let egui::Shape::Text(t) = s.shape { Some(t.galley.text().to_owned()) } else { None })
+                    .collect();
+            }
+            assert!(texts.iter().any(|t| t == app.t("budget")), "{lang:?}: {texts:?}");
+            assert!(!texts.iter().any(|t| t == app.t("texture_memory") || t == "800 MB"), "{lang:?}");
+        }
     }
 }
 

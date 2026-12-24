@@ -263,6 +263,8 @@
     "setting.draw_scale.label": "繪製距離縮放",
     "setting.exposure.about": "成品畫面的即時亮度 EV 偏移（-2.0 到 +2.0 EV），無需重啟立即生效。",
     "setting.exposure.label": "曝光 (EV)",
+    "setting.field_of_view.about": "第三人稱視角下（步行和駕車時）左右能看到多寬。100% 為遊戲原本的視野（步行時 16:9 下橫向約 79°），115% 約 91°，130% 約 102°。過場動畫、瞄準、瞄準鏡和第一人稱維持不變。視野越寬，繪製內容越多，幀率越低。尚未在遊戲中確認。僅限遊戲版本 1.0.2.1。",
+    "setting.field_of_view.label": "視野",
     "setting.first_person.about": "以角色視角觀看，步行和駕駛時皆可（遊戲內建但沒有按鍵可開啟）。也可按 F7 切換。僅限遊戲版本 1.0.2.1。",
     "setting.first_person.label": "第一人稱視角",
     "setting.darner_mouse.about": "滑鼠以 1:1 轉動鏡頭，按鍵來自 bindings.ini（Darner 的格式）。點擊視窗以擷取滑鼠；F6 釋放；[ 和 ] 調整靈敏度。關閉：滑鼠像以前一樣控制右搖桿。",

@@ -263,6 +263,8 @@
     "setting.draw_scale.label": "Échelle de distance d’affichage",
     "setting.exposure.about": "Décalage de luminosité en direct en EV pour l'image finale (-2,0 à +2,0 EV). Sans redémarrage.",
     "setting.exposure.label": "Exposition (EV)",
+    "setting.field_of_view.about": "Ce que vous voyez du monde à gauche et à droite en vue à la troisième personne, à pied et en véhicule. 100% est la vue du jeu (environ 79° de large en 16:9 à pied), 115% environ 91°, 130% environ 102°. Les cinématiques, la visée, les lunettes et la vue à la première personne ne changent pas. Une vue plus large affiche plus de choses et coûte des images par seconde. Pas encore confirmé en jeu. Version 1.0.2.1 du jeu uniquement.",
+    "setting.field_of_view.label": "Champ de vision",
     "setting.first_person.about": "Vue depuis les yeux du personnage, à pied et en conduisant (présente dans le jeu, sans commande pour l'activer). F7 la bascule aussi. Version du jeu 1.0.2.1 uniquement.",
     "setting.first_person.label": "Vue à la première personne",
     "setting.darner_mouse.about": "La souris tourne la caméra en 1:1 et les touches viennent de bindings.ini (format de Darner). Cliquez dans la fenêtre pour capturer la souris ; F6 la relâche ; [ et ] changent la sensibilité. Désactivé : la souris déplace le stick droit, comme avant.",

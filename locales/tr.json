@@ -263,6 +263,8 @@
     "setting.draw_scale.label": "Çizim mesafesi ölçeği",
     "setting.exposure.about": "Son görüntü için canlı parlaklık EV sapması (-2,0 ile +2,0 EV). Yeniden başlatmadan çalışır.",
     "setting.exposure.label": "Pozlama (EV)",
+    "setting.field_of_view.about": "Üçüncü şahıs görünümünde, yaya ve araçtayken, dünyanın sağında ve solunda ne kadarını gördüğün. 100% oyunun kendi görünümüdür (yayayken 16:9 ekranda yaklaşık 79°), 115% yaklaşık 91°, 130% yaklaşık 102°. Ara sahneler, nişan alma, dürbünler ve birinci şahıs görünümü değişmez. Daha geniş görünüm daha çok şey çizer ve kare hızını düşürür. Oyunda henüz doğrulanmadı. Yalnızca oyun sürümü 1.0.2.1.",
+    "setting.field_of_view.label": "Görüş alanı",
     "setting.first_person.about": "Karakterin gözünden görünüm, yürürken ve sürerken (oyunda var ama hiçbir kontrol açmıyor). F7 de değiştirir. Yalnızca oyun sürümü 1.0.2.1.",
     "setting.first_person.label": "Birinci şahıs görünümü",
     "setting.darner_mouse.about": "Fare kamerayı 1:1 döndürür, tuşlar bindings.ini dosyasından gelir (Darner biçimi). Fareyi yakalamak için pencereye tıklayın; F6 bırakır; [ ve ] hassasiyeti değiştirir. Kapalı: fare eskisi gibi sağ çubuğu hareket ettirir.",

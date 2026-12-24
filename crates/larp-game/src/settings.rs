@@ -60,6 +60,8 @@ pub enum Target {
     /// The title's first-person view (`larp_hle::firstperson`): 0 off,
     /// 1 on.
     FirstPerson,
+    /// The width of the third-person view in play (`larp_hle::fov`): 1 the title's own.
+    FieldOfView,
     /// Mouse and keyboard as in Darner (`larp_hle` `gameinput::mnk`): 0 off, 1 on.
     DarnerMouse,
     /// Display language for the layer's menu, overlay and advisor
@@ -110,7 +112,7 @@ impl Target {
             Target::Language => Some("English"),
             Target::FirstPerson => Some("off"),
             Target::DarnerMouse => Some("off"),
-            Target::DrawScale | Target::CrowdDensity | Target::TrafficDensity => Some("100%"),
+            Target::DrawScale | Target::CrowdDensity | Target::TrafficDensity | Target::FieldOfView => Some("100%"),
             Target::Vignette | Target::FilmGrain | Target::LensFlares => Some("on"),
             Target::ShaderNotice => Some("needed"),
             Target::Lighting => Some("normal"),
@@ -134,6 +136,7 @@ impl Target {
             | Target::TextureDetail
             | Target::TextureMemory
             | Target::FirstPerson
+            | Target::FieldOfView
             | Target::DarnerMouse
             | Target::Language
             | Target::CrowdDensity
@@ -241,6 +244,18 @@ const DRAW_SCALE: &[Choice] = &[
     c("125%", 1.25),
     c("150%", 1.50),
 ];
+/// Not narrower than 90%: there the normal view nears the one for aiming, which stays the title's.
+const FIELD_OF_VIEW: &[Choice] = &[
+    c("90%", 0.90),
+    c("95%", 0.95),
+    c("100%", 1.0),
+    c("105%", 1.05),
+    c("110%", 1.10),
+    c("115%", 1.15),
+    c("120%", 1.20),
+    c("125%", 1.25),
+    c("130%", 1.30),
+];
 const DENSITY_SCALE: &[Choice] = &[
     c("0%", 0.0),
     c("10%", 0.10),
@@ -287,6 +302,41 @@ const SHADOW_TEXTURE: When = When::Start("its shadow texture is made only as the
 /// title's first settings apply, before it has a graphics device. (Found by
 /// vodka, f00685be.)
 const LOCAL_SHADOW_SCENE: When = When::Start("the scene its rays are traced in is made once, as the title starts");
+
+/// A value an option had in an earlier build and no longer offers, because the
+/// title cannot take it: a file that still has it gets `now` instead.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Withdrawn {
+    pub key: &'static str,
+    pub value: f64,
+    /// The text of the choice taken for it.
+    pub now: &'static str,
+    /// What the title does with the value.
+    pub why: &'static str,
+}
+
+/// Options that are not offered for now: no row in the menu, no choice in the
+/// launcher, and a value saved in the file is passed over and left in it. The
+/// variable of such an option still works. (The launcher has the same list:
+/// `play::HIDDEN`.)
+/// `texture_memory`: its limits bring coarse textures and late objects with
+/// them; back when it was tested more.
+pub const HIDDEN: &[&str] = &["texture_memory"];
+
+/// Whether the option `key` is not offered ([`HIDDEN`]).
+pub fn hidden(key: &str) -> bool {
+    HIDDEN.contains(&key)
+}
+
+/// The title multiplies each detail distance of a car by the bias + 1
+/// (title+0x5518790). At -1 all of them are 0, and where it finds the nearest
+/// one so it stores -1 for that car's own (title+0x1426EC0).
+pub const WITHDRAWN: &[Withdrawn] = &[Withdrawn {
+    key: "vehicle_lod_bias",
+    value: -1.0,
+    now: "-0.5",
+    why: "it makes every detail distance of a car 0",
+}];
 
 /// Every option, in the order of the file and the menu. Left out of the
 /// title's graphics, advanced graphics and video parts: what the layer's
@@ -514,6 +564,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: SWITCH,
         when: When::Now,
         env: Some("LARP_FIRST_PERSON"),
+    },
+    Setting {
+        key: "field_of_view",
+        page: Page::Picture,
+        label: "Field of view",
+        about: "How much of the world you see to the left and right in third person, on foot and in a vehicle. 100% is the game's own view (about 79 degrees across at 16:9 on foot), 115% about 91, 130% about 102. Cutscenes, aiming, scopes and first person stay as they are. A wider view draws more and costs frame rate. Not yet confirmed in game. Game build 1.0.2.1 only.",
+        target: Target::FieldOfView,
+        choices: FIELD_OF_VIEW,
+        when: When::Now,
+        env: Some("LARP_FIELD_OF_VIEW"),
     },
     Setting {
         key: "darner_mouse",
@@ -765,7 +825,7 @@ pub const SETTINGS: &[Setting] = &[
     untested("tree_quality", "Tree quality", "Quality of trees.", 0x5c8, Kind::I32, QUALITY, When::Now),
     untested("tree_tessellation_enabled", "Tree tessellation", "Tessellation of trees.", 0x5cc, Kind::Bool, SWITCH, When::Now),
     untested("imposter_quality", "Imposter quality", "Quality of imposters (flat stand-ins for distant objects).", 0x5d0, Kind::I32, QUALITY, When::Now),
-    untested("vehicle_lod_bias", "Vehicle detail bias", "Detail bias of vehicles.", 0x5d4, Kind::F32, &[c("-1", -1.0), c("-0.5", -0.5), c("0", 0.0), c("0.5", 0.5), c("1", 1.0)], When::Now),
+    untested("vehicle_lod_bias", "Vehicle detail bias", "Detail bias of vehicles.", 0x5d4, Kind::F32, &[c("-0.5", -0.5), c("0", 0.0), c("0.5", 0.5), c("1", 1.0)], When::Now),
     untested("vehicle_max_texture_quality", "Vehicle texture limit", "Highest texture quality of vehicles.", 0x5d8, Kind::I32, QUALITY, When::Now),
     untested("vehicle_hd_count", "High-detail vehicles", "Vehicles in high detail at once.", 0x5dc, Kind::I32, &[c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0), c("4", 4.0), c("6", 6.0), c("8", 8.0)], When::Now),
     untested("volumetrics_lighting_quality", "Volumetric lighting quality", "Quality of the lighting of volumetric effects.", 0x5e0, Kind::I32, QUALITY, When::Reset),
@@ -918,6 +978,28 @@ mod table_tests {
         }
     }
 
+    /// The title multiplies its distances by these (a car's by the bias + 1): none may be 0 or less.
+    #[test]
+    fn no_choice_makes_a_detail_distance_zero() {
+        for c in setting("vehicle_lod_bias").choices {
+            assert!(c.value + 1.0 > 0.0, "vehicle_lod_bias {}", c.text);
+        }
+        for s in SETTINGS.iter().filter(|s| {
+            matches!(s.key, "lod_scale" | "grass_lod" | "draw_scale") || s.key.starts_with("tex_lod_scale_")
+        }) {
+            assert!(s.choices.iter().all(|c| c.value > 0.0), "{}", s.key);
+        }
+    }
+
+    #[test]
+    fn a_withdrawn_value_is_not_offered_and_has_a_choice_in_its_place() {
+        for w in WITHDRAWN {
+            let choices = setting(w.key).choices;
+            assert!(choices.iter().all(|c| c.value != w.value), "{} {}", w.key, w.value);
+            assert!(choices.iter().any(|c| c.text == w.now), "{} {}", w.key, w.now);
+        }
+    }
+
     #[test]
     fn the_scales_run_the_way_their_names_say() {
         // Upscaler modes, sharpest first: each renders fewer pixels than the one before.
@@ -936,7 +1018,7 @@ mod table_tests {
         );
 
         // The world-load scales rise step by step and pass through 100% = the title's own.
-        for key in ["draw_scale", "crowd_density", "traffic_density"] {
+        for key in ["draw_scale", "crowd_density", "traffic_density", "field_of_view"] {
             let choices = setting(key).choices;
             assert!(choices.windows(2).all(|w| w[0].value < w[1].value), "{key}");
             let full = choices.iter().find(|c| c.text == "100%").expect("100% is offered");

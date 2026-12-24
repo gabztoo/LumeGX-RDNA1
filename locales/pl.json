@@ -263,6 +263,8 @@
     "setting.draw_scale.label": "Skala zasięgu rysowania",
     "setting.exposure.about": "Korekta jasności w EV na żywo (-2,0 do +2,0 EV). Działa od razu bez restartu.",
     "setting.exposure.label": "Ekspozycja (EV)",
+    "setting.field_of_view.about": "Ile świata widać po lewej i prawej stronie w widoku z trzeciej osoby, pieszo i w pojeździe. 100% to widok gry (pieszo około 79° wszerz przy 16:9), 115% około 91°, 130% około 102°. Przerywniki, celowanie, lunety i widok z pierwszej osoby pozostają bez zmian. Szerszy widok to więcej rysowania i mniej klatek na sekundę. Jeszcze niepotwierdzone w grze. Tylko wersja gry 1.0.2.1.",
+    "setting.field_of_view.label": "Pole widzenia",
     "setting.first_person.about": "Widok oczami postaci, pieszo i w pojeździe (gra go ma, ale żadne sterowanie go nie włącza). F7 też go przełącza. Tylko wersja gry 1.0.2.1.",
     "setting.first_person.label": "Widok z pierwszej osoby",
     "setting.darner_mouse.about": "Mysz obraca kamerę 1:1, a klawisze pochodzą z bindings.ini (format Darnera). Kliknij w okno, aby przechwycić mysz; F6 ją zwalnia; [ i ] zmieniają czułość. Wyłączone: mysz porusza prawą gałką, jak wcześniej.",
