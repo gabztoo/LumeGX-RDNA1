@@ -16,7 +16,8 @@ static const uint KEPT_LIFE = 450;
 // - the sky cube's ground (three words) and sky level, and how far it is day (`daylight_gate`: 0 at night or without one);
 // - the clock (ticks of a 30th of a second), the time before which nothing kept is read (in 8 ticks), for how many ticks
 //   the light in view has been changed (below 0: darker) and by how much it was last frame; this frame's sums for that;
-// - whether any surface takes light from the air (not by full day outside), and how far it is night (`street_night`).
+// - whether any surface takes light from the air (not by full day outside), and how far it is night (`street_night`);
+// - when a switch was last seen (ticks).
 static const uint KEPT_STATE = 2048;
 static const uint KEPT_HELD = KEPT_STATE;
 static const uint KEPT_CUBE = KEPT_STATE + 32;
@@ -24,6 +25,13 @@ static const uint KEPT_CLOCK = KEPT_STATE + 52;
 static const uint KEPT_SUMS = KEPT_STATE + 68;
 static const uint KEPT_AIR_ON = KEPT_STATE + 76;
 static const uint KEPT_NIGHT = KEPT_STATE + 80;
+static const uint KEPT_SWITCHED = KEPT_STATE + 84;
+// - the sky's level as it was a moment ago, and when the last cut was (ticks): with SIMPLE_FORGET.
+static const uint KEPT_SKY_WAS = KEPT_STATE + 88;
+// - whether most of what was in view last frame was outside (past the steady light's words).
+static const uint KEPT_OUTSIDE = KEPT_STATE + 116;
+// - how often what was kept was dropped for an hour skipped, for the log (`simple::DROPPED`).
+static const uint KEPT_DROPPED = KEPT_STATE + 120;
 // The share of the light kept that a probe takes (under 1: our own light in it cannot grow without end).
 static const float KEPT_SHARE = 0.9;
 // A slot's share of the new light a tick, and what bounds that: a pixel's to so many times the mean of its slot's others
@@ -32,10 +40,18 @@ static const float KEPT_EASE = 0.2;
 static const float KEPT_PIXEL = 8;
 static const float KEPT_RISE = 4;
 static const float KEPT_LEAST = 0.02;
+// A slot counts for no more than this change of its light (`kept_means`): it takes most of what is in view to make a
+// switch, and a car's headlights or a sign on one wall, however bright, are none.
+static const float KEPT_CHANGE = 0.3;
+// Switches closer than this one after the other are one light that flashes (ticks): all but the first drop nothing. What
+// is kept then is hardly older than the first.
+static const float KEPT_FLASHES = 60;
 
 // 1 by night, 0 by day and at dusk: the sky's level (30 degrees up, the scene's units) is about 0.01 by night, 600 at sunset
 // and 7000 at noon; from 20 up the sky outshines what street lamps give by far.
 float street_night() { return 1 - saturate(log2(max(cube_level_at(0.5), 1e-9) / 2.5) / 3); }
+
+float kept_night() { return asfloat(sky.Load(KEPT_NIGHT)); }
 
 uint kept_tag(int3 c) {
     uint3 w = uint3(c >> 6) & 15;
@@ -54,6 +70,20 @@ uint2 kept_clock() {
     uint2 w = sky.Load2(KEPT_CLOCK);
     return uint2(uint(asfloat(w.x) / 8) + 1, w.y);
 }
+
+// Whether the simple light's mends are at work (with LARP_SIMPLE_MEND_KEY a key turns them off and on: `HY_MEND`).
+#ifdef SIMPLE_MEND_KEY
+bool mend_on() { return (hygiene & (1u << 29)) != 0; }
+#else
+bool mend_on() { return true; }
+#endif
+#ifdef SIMPLE_SIGNS
+// The most light a surface outside is kept with (the scene's units), and how much of the sky's level more. By night the
+// brightest hundredth of a street the lamps light has 0.7, only what stands right under a lamp has over 1, and a lit motel
+// sign 20 to 3000; by day nothing the sun lights has over 5 times the sky's level, so that nothing is held then.
+static const float SIGNS_LAMP = 1;
+static const float SIGNS_SKY = 8;
+#endif
 
 groupshared uint kept_slot[64];
 groupshared float3 kept_light_of[64];
@@ -97,6 +127,13 @@ void kept_find(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)
                 stands = stands && above >= 0 && occ.Load(above) == OCC_SOLID;
             }
             light = kept.rgb * k;
+#ifdef SIMPLE_SIGNS
+            // Outside, what glows (a sign, a lamp's glass, a fire) counts for no more than a lit surface. (Without a level of
+            // the sky nothing says whether it is day.)
+            float level_sky = asfloat(sky.Load(KEPT_CUBE + 12));
+            if (has_stencil != 0 && (s & stencil_bits) == 0 && level_sky > 0)
+                light *= min(1, (SIGNS_LAMP + SIGNS_SKY * level_sky) / max(dot(light, LUMA), 1e-9));
+#endif
             if (h.x >= 0 && cell >= 0 && !stands && !thin_at(at, z) && all(light >= 0) && all(light < 1e20))
                 slot = uint(cell / 4) * 6 + axis * 2 + (back ? 1 : 0);
         }
@@ -126,7 +163,7 @@ void kept_find(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)
                 // (What has just come into view again may well have changed since; that is no switch.)
                 if (age <= 2) {
                     InterlockedAdd(kept_seen, 1);
-                    InterlockedAdd(kept_more, int(256 * (min((dot(now, LUMA) + 1e-3 * k) / (dot(old, LUMA) + 1e-3 * k), 2) - 1)));
+                    InterlockedAdd(kept_more, int(256 * clamp((dot(now, LUMA) + 1e-3 * k) / (dot(old, LUMA) + 1e-3 * k) - 1, -KEPT_CHANGE, KEPT_CHANGE)));
                 }
                 now = sun_held(now, KEPT_RISE * max(dot(old, LUMA), KEPT_LEAST * k));
                 now = lerp(old, now, (hygiene & HY_RESET) != 0 || abs(asfloat(sky.Load(KEPT_CLOCK + 8))) >= 4 ? 0.5 : eased(KEPT_EASE));
@@ -149,9 +186,9 @@ groupshared float4 kept_in[64];
 groupshared uint kept_rooms;
 
 // Once a frame, for every probe: the held means from what the probes' ways ended on last frame, the sky cube's levels,
-// the clock. Where the surfaces that stay in view have, from one frame to the next, a fifth more or less light on the
-// mean than is kept for them, and still have it after a flash's time, a light was switched: what is kept off screen from
-// before is not read any more, and what is in view follows quickly.
+// the clock. Where most of the surfaces that stay in view have, from one frame to the next, clearly more or less light
+// than is kept for them (a fifth on the mean, `KEPT_CHANGE` at most each), and still have it after a flash's time, a light
+// was switched: what is kept off screen from before is not read any more, and what is in view follows quickly.
 [numthreads(64, 1, 1)]
 void kept_means(uint gi : SV_GroupIndex)
 {
@@ -192,6 +229,34 @@ void kept_means(uint gi : SV_GroupIndex)
         sky.Store4(KEPT_HELD + m * 16, asuint(float4(kept, 1)));
     }
     float4 t = asfloat(sky.Load4(KEPT_CLOCK));
+#ifdef SIMPLE_FORGET
+    sky.Store(KEPT_OUTSIDE, kept_out[0].w > kept_in[0].w ? 1 : 0);
+    // By night, with the street about the camera in view and no room: a room seen earlier, by day perhaps, is taken for no
+    // brighter than the street, for the rooms far off and the ways whose end is not known.
+    float4 street = asfloat(sky.Load4(KEPT_HELD)), room = asfloat(sky.Load4(KEPT_HELD + 16));
+    float over = dot(room.rgb, LUMA) / max(dot(street.rgb, LUMA), 1e-9);
+    if (kept_out[0].w > 0 && !(kept_in[0].w > 0) && street.w > 0 && room.w > 0 && over > 1 && mend_on())
+        sky.Store4(KEPT_HELD + 16, asuint(float4(room.rgb / over, 1)));
+    // The hour was skipped (a rest, a mission's start, another save): within two seconds of a cut the sky has twice or half the
+    // light it had. Nothing kept from before is read any more; the clock goes two steps on, so that what was seen just before
+    // goes too.
+    float2 sky_was = asfloat(sky.Load2(KEPT_SKY_WAS));
+    if ((hygiene & HY_RESET) != 0) sky_was.y = t.x + 1;
+    float sky_now = (g4_flags & G4_CUBE) != 0 ? cube.sky : 0;
+    if (sky_now > 0 && sky_now < 1e20) {
+        bool skipped = mend_on() && sky_was.x > 0 && sky_was.y > 0 && t.x - sky_was.y < 60 && abs(log2(sky_now / sky_was.x)) > 1;
+        if (skipped) {
+            t.x += 16;
+            sky_was.y += 16;
+            sky.Store(KEPT_CLOCK + 4, uint(t.x / 8));
+            sky.Store(KEPT_HELD + 12, 0);
+            sky.Store(KEPT_HELD + 28, 0);
+            sky.Store(KEPT_DROPPED, sky.Load(KEPT_DROPPED) + 1);
+        }
+        sky_was.x = sky_was.x > 0 && !skipped ? exp2(lerp(log2(sky_was.x), log2(sky_now), eased(0.1))) : sky_now;
+    }
+    sky.Store2(KEPT_SKY_WAS, asuint(sky_was));
+#endif
     uint2 sums = sky.Load2(KEPT_SUMS);
     float more = sums.x >= 16 ? asint(sums.y) / (256.0 * sums.x) : 0;
     float was = t.z;
@@ -201,7 +266,14 @@ void kept_means(uint gi : SV_GroupIndex)
     else if (was == 0) t.z = abs(t.w) < 0.05 && abs(more) > 0.18 ? sign(more) : 0;
     else t.z = more * sign(was) > 0.12 || (was == 100 && more < -0.12) ? was + sign(was) * steps_now() : 0;
     t.w = more;
-    if (abs(was) < 4 && abs(t.z) >= 4 && (hygiene & HY_RESET) == 0) sky.Store(KEPT_CLOCK + 4, uint(t.x / 8));
+    if ((hygiene & HY_RESET) == 0) {
+        float last = asfloat(sky.Load(KEPT_SWITCHED));
+        bool flashes = last > 0 && t.x - last < KEPT_FLASHES;
+        bool found = abs(was) < 4 && abs(t.z) >= 4;
+        if (found && !flashes) sky.Store(KEPT_CLOCK + 4, uint(t.x / 8));
+        // (Not every flash lasts long enough to be found: one that begins goes on with those before it.)
+        if (found || (flashes && was == 0 && t.z != 0)) sky.Store(KEPT_SWITCHED, asuint(t.x));
+    }
     sky.Store(KEPT_CLOCK, asuint(t.x));
     sky.Store2(KEPT_CLOCK + 8, asuint(t.zw));
     sky.Store2(KEPT_SUMS, uint2(0, 0));
@@ -369,6 +441,26 @@ void kept_air(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
         // What a way takes whose end no camera has seen: the mean of the others, the held one among them as 4 of 64.
         float4 held = asfloat(sky.Load4(KEPT_HELD + 16));
         air_mean = float4((sum.rgb + 4 * (all(abs(held.rgb) < 1e30) ? held.rgb : 0)) / (sum.w + 4), sum.w);
+#if defined(SIMPLE_FORGET) || defined(SIMPLE_STEADY)
+        // (That is the room's the camera was in last. By night in a street: the street's; and after a cut, which no one can
+        // tell from where to where, the others' alone. The cut's flag is a frame late: a jump of the camera is one.)
+        float3 jump = eye() - asfloat(sky.Load3(VIEW_AT + 36));
+        bool new_place = all_of_them || dot(jump, jump) > 8 * 8;
+#ifdef SIMPLE_STEADY
+        bool outside = sky.Load(KEPT_STATE + 112) != 0;            // (PLACE_OUTSIDE)
+        float4 place = asfloat(sky.Load4(KEPT_STATE + 96));        // (PLACE_AT)
+#else
+        bool outside = sky.Load(KEPT_OUTSIDE) != 0;
+        float4 place = asfloat(sky.Load4(KEPT_HELD));
+#endif
+#ifndef SIMPLE_STEADY
+        sum.w = mend_on() ? sum.w : 0;
+#endif
+        [branch] if ((new_place || outside) && sum.w > 0) {
+            float n = place.w > 0 && all(abs(place.rgb) < 1e30) && !new_place ? 4 : 0;
+            air_mean.rgb = lerp(air_mean.rgb, (sum.rgb + n * place.rgb) / (sum.w + n), kept_night());
+        }
+#endif
     }
     GroupMemoryBarrierWithGroupSync();
     uint at = air_at(k, s);
@@ -401,6 +493,9 @@ groupshared float air_weight[64];
 groupshared uint air_of[64];
 groupshared float3 air_faces[6];
 groupshared float air_got;
+#ifdef SIMPLE_STEADY
+groupshared float air_far;   // how far a surface goes over to the light of the place
+#endif
 
 // Whether the air of two cells is one: a way of single cells along the axes, in one of two orders, meets no solid one.
 bool air_joined(int3 a, int3 b, int3 origin) {
@@ -432,6 +527,9 @@ void air_about(uint gi, uint p, bool wanted, float3 surface, float3 n) {
     float3 off = abs(surface) * float3(1, 1, 2);
     float reach = max(off.x, max(off.y, off.z)) + ray_offset(p + 7919).x;
     int s = reach < 6.5 ? 1 : 2;
+#ifdef SIMPLE_STEADY
+    if (gi == 0) air_far = smoothstep(7, 13, max(off.x, max(off.y, off.z)));
+#endif
     [branch] if (wanted && reach < 14) {
         // The air on the surface's own side of every wall: straight off it, or where that is solid for 0.8 m (along a wall)
         // towards the camera, which sees it.
@@ -476,6 +574,13 @@ void air_face(uint gi, bool inside) {
     }
     // Where no place about has light yet, the held mean.
     float4 held = asfloat(sky.Load4(KEPT_HELD + (inside ? 16 : 0)));
+#ifdef SIMPLE_STEADY
+    float4 place = inside ? 0 : asfloat(sky.Load4(KEPT_STATE + 96));   // (PLACE_AT)
+    if (place.w > 0) {
+        held = place;
+        if (all_w > 0) sum = lerp(sum, place.rgb * all_w, air_far);
+    }
+#endif
     air_faces[gi] = all_w > 0 ? sum / all_w : all(abs(held.rgb) < 1e30) ? held.rgb : 0;
     if (gi == 0) air_got = all_w;
 }
@@ -497,7 +602,6 @@ float3 air_half(float3 n) {
 }
 // Whether the air about the surface holds light (else the held mean stands for it).
 bool air_known() { return air_got > 0; }
-float kept_night() { return asfloat(sky.Load(KEPT_NIGHT)); }
 // One thread of a probe: its air's mean light, for the held means.
 void air_told(uint p, bool active, bool inside) {
     uint every = (probes + KEPT_PROBES - 1) / KEPT_PROBES;

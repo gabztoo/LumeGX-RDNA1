@@ -12,10 +12,13 @@
 //! picture (a mod's menu, an overlay) and keeps the queue it saw at the swap
 //! chain's making sends just such a list. So a swap chain now has one queue for
 //! its whole life: it is made on this one where frame generation is on by then
-//! ([`for_making`]); turned on later, a new swap chain takes the place of the
-//! old ([`remake`]), once, and it stays when frame generation goes off. A program
+//! ([`for_making`]), and stays there when it goes off. A program
 //! that keeps the first queue it ever saw lists on, whatever the swap chain,
-//! still loses the card.
+//! still loses the card. Turned on later, the pictures go through the graphics queue
+//! until the next start: 1.0.13 put a new swap chain in the place of the old one
+//! then, and on a player's PC Windows made the window none any more, on neither
+//! queue, though nothing we know of held the old one. The picture stood still
+//! from there on. A swap chain that works is not given up.
 //!
 //! On the title's graphics queue such a list, and the present behind it, stand
 //! in line with the title's next frame: where one of them waits for the
@@ -45,7 +48,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
-use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIFactory2, IDXGISwapChain3};
+use windows::Win32::Graphics::Dxgi::IDXGISwapChain3;
 use windows::core::{Interface, Result};
 
 use crate::host::transition;
@@ -171,58 +174,48 @@ pub(crate) fn for_making(
     make(graphics)
 }
 
-/// The references to `swap_chain`, this one among them.
-fn references(swap_chain: &IDXGISwapChain3) -> u32 {
-    let raw = swap_chain.as_raw();
-    // SAFETY: a live object; the reference taken is given back.
+/// Frame generation is on with the swap chain on the graphics queue, though this
+/// one is asked for: said once.
+pub(crate) fn from_the_next_start() {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        tracing::info!(
+            "frame generation: it was turned on in play, so the pictures go through the game's own queue until the next start \
+             (LARP_FG_PRESENT_QUEUE)"
+        );
+    });
+}
+
+/// For tests: a swap chain `make` makes on this queue, whatever is asked for.
+#[cfg(test)]
+pub(crate) fn made_on_own(
+    device: &ID3D12Device,
+    graphics: &ID3D12CommandQueue,
+    make: impl Fn(&ID3D12CommandQueue) -> Result<IDXGISwapChain3>,
+) -> Result<IDXGISwapChain3> {
+    let swap_chain = make(&made(device, graphics).expect("a queue of its own").queue)?;
+    is_own();
+    Ok(swap_chain)
+}
+
+/// Whether `queue` has run all sent to it so far within `most`, the presents behind the last lists
+/// too: they name the swap chain's buffers, and no fence of the lists is behind them.
+pub(crate) fn run_out(device: &ID3D12Device, queue: &ID3D12CommandQueue, most: std::time::Duration) -> bool {
+    // SAFETY: a new fence, which the queue holds until it has signalled it.
     unsafe {
-        let vtable = *raw.cast::<*const windows::core::IUnknown_Vtbl>();
-        ((*vtable).AddRef)(raw);
-        ((*vtable).Release)(raw)
+        let Ok(fence) = device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) else { return false };
+        crate::listguard::signal(queue, &fence, 1).is_ok() && reached(&fence, 1, most)
     }
 }
 
-/// A swap chain on this queue in place of `swap_chain`, one on `graphics` with the
-/// same description for the same window. Windows makes a window's next one only when the
-/// last is gone, so nothing may hold it but the caller: where another program
-/// does, it is given back as it is, and the queue not asked for again. No buffer is
-/// held, and `ResizeBuffers` was just called, at which such a program lets go of
-/// its own. `Err`: the window has none now; the caller makes one.
-pub(crate) fn remake(
-    swap_chain: IDXGISwapChain3,
-    graphics: &ID3D12CommandQueue,
-    device: &ID3D12Device,
-) -> Result<IDXGISwapChain3> {
-    let Some(own) = made(device, graphics) else { return Ok(swap_chain) };
-    // (The presents behind the last lists too.)
-    if !own.graphics_drained(std::time::Duration::from_secs(2)) {
-        refused(format_args!("the card is too far behind"));
-        return Ok(swap_chain);
-    }
-    let held_by = references(&swap_chain);
-    if held_by != 1 {
-        refused(format_args!("another program holds the one there is ({} references)", held_by - 1));
-        return Ok(swap_chain);
-    }
-    // SAFETY: plain queries and creations; the queues are ours.
-    unsafe {
-        let (desc, hwnd) = (swap_chain.GetDesc1()?, swap_chain.GetHwnd()?);
-        let factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
-        drop(swap_chain);
-        let make = |queue: &ID3D12CommandQueue| {
-            factory.CreateSwapChainForHwnd(queue, hwnd, &desc, None, None)?.cast::<IDXGISwapChain3>()
-        };
-        match make(&own.queue) {
-            Ok(new) => {
-                is_own();
-                Ok(new)
-            }
-            Err(e) => {
-                refused(format_args!("{e}"));
-                make(graphics)
-            }
-        }
-    }
+/// For card tests: the presents so far have run, and a picture they read may end.
+#[cfg(test)]
+pub(crate) fn shown_out(host: &crate::host::Host) {
+    const MOST: std::time::Duration = std::time::Duration::from_secs(5);
+    assert!(crate::dlssfg::before_resize());
+    crate::host::settle_now(0);
+    assert!(run_out(&host.device, host.graphics_queue(), MOST));
+    assert!(own().is_none_or(|own| own.drained(MOST)));
 }
 
 /// Whether `fence` comes to `value` within `most`.
@@ -334,6 +327,7 @@ impl PresentQueue {
     }
 
     /// Whether the graphics queue has run all sent to it so far within `most`.
+    #[cfg(test)]
     fn graphics_drained(&self, most: std::time::Duration) -> bool {
         let value = {
             let mut plain = held(&self.plain);
@@ -440,7 +434,6 @@ mod tests {
 #[cfg(test)]
 mod foreign_tests {
     use super::*;
-    use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::*;
     use windows::Win32::Graphics::Dxgi::*;
 
@@ -470,10 +463,6 @@ mod foreign_tests {
         MovedBusy,
         /// Made on its own queue.
         Own,
-        /// Made on the graphics queue, and a new one on its own by [`remake`].
-        Remade,
-        /// The same, while the other program holds the old one.
-        Held,
     }
     use Chain::*;
 
@@ -481,7 +470,7 @@ mod foreign_tests {
 
     /// The case's name; the swap chain; what draws besides us; that on the graphics
     /// queue (else on ours); whether the card is lost.
-    const CASES: [(&str, Chain, Draws, bool, bool); 15] = [
+    const CASES: [(&str, Chain, Draws, bool, bool); 12] = [
         ("graphics queue, overlay on it", Graphics, Draws::Current, true, false),
         ("graphics queue, another buffer on it", Graphics, Draws::Other, true, true),
         ("moved, nobody else", Moved, Draws::Nothing, false, false),
@@ -494,9 +483,6 @@ mod foreign_tests {
         ("made on its own, nobody else", Own, Draws::Nothing, false, false),
         ("made on its own, overlay on it", Own, Draws::Current, false, false),
         ("made on its own, overlay on the graphics queue", Own, Draws::Current, true, true),
-        ("made again on its own, overlay on it", Remade, Draws::Current, false, false),
-        ("made again on its own, overlay on the graphics queue", Remade, Draws::Current, true, true),
-        ("held by another, overlay on the graphics queue", Held, Draws::Current, true, false),
     ];
 
     /// How many presents went well, and why the device was lost, if it was.
@@ -520,7 +506,7 @@ mod foreign_tests {
                 ..Default::default()
             };
             let on = if chain_of == Own { &own.queue } else { &graphics };
-            let mut chain: IDXGISwapChain3 =
+            let chain: IDXGISwapChain3 =
                 factory.CreateSwapChainForHwnd(on, hwnd, &desc, None, None).expect("a swap chain").cast().unwrap();
             let heap: ID3D12DescriptorHeap = device
                 .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
@@ -588,20 +574,8 @@ mod foreign_tests {
                         .ResizeBuffers1(3, SIZE.0, SIZE.1, desc.Format, DXGI_SWAP_CHAIN_FLAG(0), nodes.as_ptr(), queues.as_ptr())
                         .expect("moved");
                 }
-                Remade | Held => {
-                    // Some presents on the first one, as before frame generation is turned on.
-                    for _ in 0..10 {
-                        run(&graphics, &chain.GetBuffer(chain.GetCurrentBackBufferIndex()).unwrap(), 0, Draws::Current).unwrap();
-                        chain.Present(0, DXGI_PRESENT(0)).unwrap();
-                    }
-                    chain.ResizeBuffers(3, SIZE.0, SIZE.1, desc.Format, DXGI_SWAP_CHAIN_FLAG(0)).expect("resized");
-                    let holds = (chain_of == Held).then(|| chain.clone());
-                    chain = remake(chain, &graphics, &device).expect("a swap chain");
-                    assert_eq!(super::own().is_some(), holds.is_none());
-                    assert_eq!(REFUSED.load(Relaxed), holds.is_some());
-                }
             }
-            let ours = if matches!(chain_of, Graphics | Held) { &graphics } else { &own.queue };
+            let ours = if chain_of == Graphics { &graphics } else { &own.queue };
             let mut went = 0;
             let result = (|| -> Result<()> {
                 for _ in 0..180 {
@@ -656,7 +630,8 @@ mod foreign_tests {
 
     /// The title's presents ([`crate::host::Host::present`]) with frame generation turned
     /// on in play, or on from the start, then off, and the window's picture made
-    /// larger: on which queue the swap chain is, and that the card stays.
+    /// larger: the swap chain stays on the queue it was made on, every present is
+    /// shown, and the card stays.
     #[test]
     #[ignore = "needs a card and a desktop (a window for some seconds)"]
     fn the_titles_presents_as_frame_generation_goes_on_and_off() {
@@ -711,12 +686,13 @@ mod foreign_tests {
             presents(&small, false);
         }
         assert_eq!(crate::dlssfg::ask(1), 1);
-        presents(&small, true);
+        presents(&small, from_the_start);
         assert_eq!(crate::dlssfg::ask(0), 0);
-        presents(&small, true);
-        presents(&large, true);
+        presents(&small, from_the_start);
+        presents(&large, from_the_start);
         assert_eq!(crate::dlssfg::ask(1), 1);
-        presents(&large, true);
+        presents(&large, from_the_start);
         assert!(!REFUSED.load(Relaxed));
+        shown_out(host);
     }
 }

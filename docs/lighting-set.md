@@ -74,7 +74,7 @@ carries the light for both:
   a second: about the title's own resolve's 16 frames, so a frame's jittered rays do not swing it, and a light turned
   on shows within a second). A slot a cell, at the cell's place in the world, tagged with that place and the frame it
   was last written: off screen it keeps its light for 30 s, then holds nothing, so light from before a change is not
-  replayed for ever. Outside nothing is written;
+  replayed for ever. It is written only while half of the probes or more are inside, the frames in which it is read;
 - only with `LARP_PROBE_KEPT_LIGHT=0`: the probes' rays inside that reach nothing on screen read the store: the last cell holding light along the ray
   before the occupancy grid's first solid cell (up to 8 cells of the finest level), times the room's mean colour, in
   place of the room's level. Where the store holds nothing that way, the room's level as before but without the
@@ -118,13 +118,16 @@ to 26 MB of graphics memory.
   Every frame a pixel of each 16 x 16 on screen puts last frame's colour of its surface into that surface's place: a
   cell of the occupancy grid (0.5 m) and the side it faces, so the two sides of a wall are apart. A place keeps its light
   while it is off screen, for two minutes. The player's figure, people and vehicles are not kept, and a small bright
-  thing (a lamp's bulb, a sign) counts for little of its cell. A
+  thing (a lamp's bulb, a sign) counts for little of its cell. Outside, what glows counts for no more than a lit surface,
+  whatever its size (`LARP_SIMPLE_SIGNS=0` leaves that out). A
   direction whose end no camera has seen takes half of what lies beyond one of the room's openings where it goes through
   one (so a window behind the camera since the start lights the room), else the mean of the place's others and of the probes; one that is open takes the sky outside, and what lies beyond the window
   inside. A probe takes 0.9 of what is kept, so its own light coming round cannot grow. Between day and night outside, the
   two ways are blended by the cube's sky level, as the reflections' fill is.
-- **A lamp switched off (or on)**: where the surfaces in view change by a fifth or more on the mean from one frame to the
-  next, and stay so for four ticks of 1/30 s, what is kept off screen from before is no longer read.
+- **A lamp switched off (or on)**: where most of the surfaces in view change clearly from one frame to the next (by a fifth
+  on the mean, of which each counts for 30 % at most), and stay so for four ticks of 1/30 s, what is kept off screen from
+  before is no longer read. A light on a part of the view (a car's headlights, a sign on a wall) is no switch, and of
+  switches less than two seconds apart (a sign that flashes over all of it) only the first counts.
 
 The light store stays on with it. Simple lighting writes every probe's texels and mean as the trace does, so after it
 the store takes the probes' light on screen inside a room, keeps it off screen, and gives the adaptive emitters (the

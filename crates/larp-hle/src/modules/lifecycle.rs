@@ -269,6 +269,7 @@ extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    say_window(message, wparam);
     // A user close (close button, Alt+F4, window or taskbar menu); a
     // console title never sees one, nor a WM_CLOSE from it.
     if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize {
@@ -333,11 +334,61 @@ extern "system" fn window_proc(
 /// default handling would destroy the window and leave the title running unseen. True for a
 /// close, which goes no further: the window stays until the process ends.
 pub(crate) fn own_window_closed(message: u32, wparam: usize) -> bool {
+    say_window(message, wparam);
     let close = message == wm::WM_CLOSE || (message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize);
     if close {
         end_title("window closed", Box::new(|| {}));
     }
     close
+}
+
+/// What the log says of the player and Windows at the window: a log that stops without an end is
+/// then of a game left in the background, closed, or taken down with Windows.
+#[derive(Default)]
+struct Told {
+    /// Since when another program has the focus.
+    away: Option<Instant>,
+    said: u32,
+}
+
+impl Told {
+    /// More in one run would be a program that takes the focus over and over.
+    const MOST: u32 = 200;
+
+    fn line(&mut self, message: u32, wparam: usize, now: Instant) -> Option<String> {
+        let line = match message {
+            // (Both windows get it, the title's and the layer's: one line.)
+            wm::WM_ACTIVATEAPP if wparam == 0 => {
+                if self.away.is_some() {
+                    return None;
+                }
+                self.away = Some(now);
+                "window: lost the focus to another program".to_owned()
+            }
+            wm::WM_ACTIVATEAPP => {
+                format!("window: has the focus again after {:.1} s", now.duration_since(self.away.take()?).as_secs_f32())
+            }
+            wm::WM_SYSCOMMAND if wparam & 0xFFF0 == wm::SC_CLOSE as usize => {
+                "window: closed by the player (its button, Alt+F4 or its menu)".to_owned()
+            }
+            wm::WM_CLOSE => "window: asked to close by another program (the task manager, Windows)".to_owned(),
+            wm::WM_ENDSESSION if wparam != 0 => "window: Windows ends the session (shut down, restarted or signed out)".to_owned(),
+            _ => return None,
+        };
+        self.said += 1;
+        (self.said <= Self::MOST).then_some(line)
+    }
+}
+
+fn say_window(message: u32, wparam: usize) {
+    if !matches!(message, wm::WM_ACTIVATEAPP | wm::WM_SYSCOMMAND | wm::WM_CLOSE | wm::WM_ENDSESSION) {
+        return;
+    }
+    static TOLD: Mutex<Told> = Mutex::new(Told { away: None, said: 0 });
+    let line = TOLD.lock().unwrap_or_else(|e| e.into_inner()).line(message, wparam, Instant::now());
+    if let Some(line) = line {
+        tracing::info!("{line}");
+    }
 }
 
 /// Suspends the title as the console does when it ends it, runs `then`
@@ -453,6 +504,7 @@ fn end() {
     if !super::xgamesave::settle(SAVE_DEADLINE) {
         tracing::warn!("title: a save was still being written as the game ended: the one before it is kept");
     }
+    larp_gpu::pager::pressure::at_end();
     // Compiled host pipelines kept for the next run.
     larp_gpu::pipeline::save_pipeline_cache();
     larp_core::runlog::ended();
@@ -481,6 +533,28 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_log_says_what_became_of_the_window() {
+        let mut told = Told::default();
+        let start = Instant::now();
+        let mut at = |message, wparam: u32, s: u64| told.line(message, wparam as usize, start + Duration::from_secs(s));
+        assert_eq!(at(wm::WM_ACTIVATEAPP, 1, 0), None, "its first focus");
+        assert!(at(wm::WM_ACTIVATEAPP, 0, 1).is_some_and(|l| l.contains("lost the focus")));
+        assert_eq!(at(wm::WM_ACTIVATEAPP, 0, 1), None, "the second window's");
+        assert!(at(wm::WM_ACTIVATEAPP, 1, 4).is_some_and(|l| l.ends_with("after 3.0 s")));
+        assert_eq!(at(wm::WM_ACTIVATEAPP, 1, 4), None);
+        assert_eq!(at(wm::WM_SYSCOMMAND, wm::SC_KEYMENU, 5), None);
+        // (Windows uses the four low bits itself.)
+        assert!(at(wm::WM_SYSCOMMAND, wm::SC_CLOSE | 3, 5).is_some_and(|l| l.contains("by the player")));
+        assert!(at(wm::WM_CLOSE, 0, 5).is_some_and(|l| l.contains("another program")));
+        assert_eq!(at(wm::WM_ENDSESSION, 0, 5), None, "called off");
+        assert!(at(wm::WM_ENDSESSION, 1, 5).is_some());
+        for _ in 0..Told::MOST {
+            at(wm::WM_CLOSE, 0, 6);
+        }
+        assert_eq!(at(wm::WM_CLOSE, 0, 6), None);
+    }
 
     /// A title as this one: its suspend waits, with no limit, for what only its
     /// constrained routine does.

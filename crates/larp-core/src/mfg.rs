@@ -2,6 +2,10 @@
 //! loads it, and by the launcher, which says when it is asked for and absent.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+
+/// Asked for and there, but not loaded: the card is not NVIDIA's. The settings menu says so.
+pub static NOT_FOR_CARD: AtomicBool = AtomicBool::new(false);
 
 /// The files looked for, in order; `bin` is `larp.exe`'s folder.
 pub fn places(bin: &Path) -> Vec<PathBuf> {

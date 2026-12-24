@@ -121,17 +121,6 @@ fn asked() -> f32 {
     })
 }
 
-/// The upper bound of the exposure (log2) the title's program last ran with,
-/// as bits: the title's, or the lowered one written in its place. 3.0 until
-/// one is read (the bound of play64's rooms and street).
-static UPPER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x4040_0000);
-
-/// The most the title's exposure opens now (log2), for the ambient fill's
-/// floor (`crate::ambient`).
-pub(crate) fn upper() -> f32 {
-    f32::from_bits(UPPER.load(std::sync::atomic::Ordering::Relaxed))
-}
-
 /// Whether the bounds are lowered or said at all.
 fn on() -> bool {
     said() || ceiling().is_some()
@@ -213,12 +202,6 @@ pub(crate) fn bound(address: u64, size: u32) {
         return;
     }
     if !on() {
-        // Only what looks like the exposure's bounds (the title's are -12.9 and 3.0): the
-        // program's other tables may hold a constants view at the same entry.
-        let (low, high) = (limits[0].min(limits[1]), limits[0].max(limits[1]));
-        if (-20.0..=0.0).contains(&low) && (0.0..=6.0).contains(&high) {
-            UPPER.store(high.to_bits(), std::sync::atomic::Ordering::Relaxed);
-        }
         return;
     }
     let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
@@ -243,7 +226,6 @@ pub(crate) fn bound(address: u64, size: u32) {
             "exposure: the upper bound of the title's exposure (log2) is held to a ceiling from here on (LARP_EXPOSURE_CEILING)"
         );
     }
-    UPPER.store(want.to_bits(), std::sync::atomic::Ordering::Relaxed);
     if want.to_bits() != now.to_bits() {
         // SAFETY: as above; one float of the same block.
         unsafe { at.add(upper).write_unaligned(want) };

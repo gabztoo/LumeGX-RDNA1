@@ -126,6 +126,10 @@ fn mark(line: &str) {
 /// Marks where this run starts, with `build` (what LumeGX it is), and says whose work it is.
 pub fn started(build: &str) {
     mark(&format!("{STARTED}{}, {build}\n{NOTICE}", this_run().0));
+    #[cfg(windows)]
+    if let Some(wine) = crate::wine::mark() {
+        mark(&format!("run: under {wine}\n"));
+    }
     RUNNING.store(true, Ordering::SeqCst);
 }
 

@@ -169,17 +169,24 @@ float start_way(float3 start, float3 n, uint i, float3 at, float3 v, int3 origin
 // Whether a ray from a camera-relative place on a surface (normal n) reaches the open sky through the grid: 16 coarse
 // steps out to about 15 metres, started half a cell off the surface. A solid cell blocks it; a cell never seen blocks
 // it from a probe inside a room (the room's walls not yet seen) and lets it through outside. Past the window it is open.
+// (The cells of four steps are read together, here and in the walks below: read one at a time each step waited for its own.)
 bool occ_open(float3 o, float3 n, float3 d, bool inside) {
     if ((g4_flags & G4_OCC) == 0) return !inside;
     float3 e = eye();
     int3 origin = int3(floor(e / occ_cell)) - int(occ_cells / 2);
     float3 from = e + o + n * (0.5 * occ_cell);
-    [loop] for (uint i = 0; i < 16; i++) {
-        float t = occ_cell * (0.7 + 1.1 * i) + 0.03 * i * i;
-        int cell = occ_at(int3(floor((from + d * t) / occ_cell)), origin);
-        if (cell < 0) return true;
-        uint w = occ.Load(cell);
-        if (w == OCC_SOLID || (w == OCC_UNSEEN && inside)) return false;
+    [loop] for (uint i = 0; i < 16; i += 4) {
+        int4 cells;
+        uint4 ws;
+        [unroll] for (uint m = 0; m < 4; m++) {
+            float t = occ_cell * (0.7 + 1.1 * (i + m)) + 0.03 * (i + m) * (i + m);
+            cells[m] = occ_at(int3(floor((from + d * t) / occ_cell)), origin);
+            ws[m] = occ.Load(max(cells[m], 0));
+        }
+        // The first of the four that settles it (1: open, 2: blocked).
+        uint4 said = cells < 0 ? 1 : (ws == OCC_SOLID || (ws == OCC_UNSEEN && inside) ? 2 : 0);
+        uint first = said.x != 0 ? said.x : (said.y != 0 ? said.y : (said.z != 0 ? said.z : said.w));
+        if (first != 0) return first == 1;
     }
     return true;
 }
@@ -211,14 +218,23 @@ uint occ_way_from(float3 e, float3 o, float3 n, float3 d) {
     int3 origin = int3(floor(e / occ_cell)) - int(occ_cells / 2);
     float3 from = e + o + n * (0.5 * occ_cell);
     uint way = OCC_WAY_OPEN;
+    int4 cells = 0;
+    uint4 ws = 0;
     [loop] for (uint i = 0; i < 16; i++) {
-        float t = occ_cell * (0.7 + 1.1 * i) + 0.03 * i * i;
-        int3 c = int3(floor((from + d * t) / occ_cell));
-        int cell = occ_at(c, origin);
-        if (cell < 0) break;
-        uint w = occ.Load(cell);
+        [branch] if ((i & 3) == 0) {
+            [unroll] for (uint m = 0; m < 4; m++) {
+                float tm = occ_cell * (0.7 + 1.1 * (i + m)) + 0.03 * (i + m) * (i + m);
+                cells[m] = occ_at(int3(floor((from + d * tm) / occ_cell)), origin);
+                ws[m] = occ.Load(max(cells[m], 0));
+            }
+        }
+        if (cells[i & 3] < 0) break;
+        uint w = ws[i & 3];
 #ifdef OCC_OWN
-        if (w == OCC_SOLID && occ_own(c, e, o, n, origin)) continue;
+        [branch] if (w == OCC_SOLID) {
+            float t = occ_cell * (0.7 + 1.1 * i) + 0.03 * i * i;
+            if (occ_own(int3(floor((from + d * t) / occ_cell)), e, o, n, origin)) continue;
+        }
 #endif
         if (w == OCC_SOLID) return OCC_WAY_BLOCKED;
         if (w == OCC_UNSEEN) way = OCC_WAY_UNSEEN;
@@ -263,9 +279,14 @@ float local_albedo(int2 pixel) {
     return saturate(s / 9);
 }
 
-// The room's openings, per probe: a slot an opening, at most 256 (the nearest the layer uploaded).
-groupshared float4 opening_dir[256];
-groupshared float4 opening_light_of[256];
+// The room's openings, per probe: a slot an opening (of the 64 looked at together): the way to it and how narrow its light
+// is about that way, and its light (0: none; below 0: with the open sky beyond it).
+groupshared float4 opening_dir[64];
+groupshared float opening_light_of[64];
+// Bits 0-7: a list of the openings whose ways are looked at. Bits 8-12: which of the ways to the opening of the slot's own
+// number are open.
+groupshared uint opening_ways[64];
+groupshared uint opening_listed;
 
 // The solid angle of the triangle (a, b, c) seen from the origin (Van Oosterom and Strackee).
 float triangle_angle(float3 a, float3 b, float3 c) {
@@ -306,12 +327,16 @@ float opening_way(float3 from, float3 v, int3 origin) {
     float dist = length(v);
     float3 dv = dist > 0 ? v / dist : 0;
     float reach = dist - 1.5 * occ_cell;
-    [loop] for (uint i = 0; i < 16; i++) {
-        float t = occ_cell * (0.7 + 1.1 * i);
-        if (t >= reach) break;
-        int cell = occ_at(int3(floor((from + dv * t) / occ_cell)), origin);
-        if (cell < 0) break;
-        if (occ.Load(cell) == OCC_SOLID) return 0;
+    [loop] for (uint i = 0; i < 16; i += 4) {
+        uint4 said;
+        [unroll] for (uint m = 0; m < 4; m++) {
+            float t = occ_cell * (0.7 + 1.1 * (i + m));
+            int cell = occ_at(int3(floor((from + dv * t) / occ_cell)), origin);
+            uint w = occ.Load(max(cell, 0));
+            said[m] = t >= reach || cell < 0 ? 1 : (w == OCC_SOLID ? 2 : 0);
+        }
+        uint first = said.x != 0 ? said.x : (said.y != 0 ? said.y : (said.z != 0 ? said.z : said.w));
+        if (first != 0) return first == 1 ? 1 : 0;
     }
     return 1;
 }
@@ -328,123 +353,194 @@ uint occ_plane_at(uint k) { return occ_origin_at() + 16 + k * 4; }
 // the probe's side (0.1 and 0.35 m): a point is shut where either cell is solid. Half of the points shut or fewer: 1;
 // all: 0; between, in proportion. An opening under two cells across either way is not tested (1): no point of it
 // is a cell from its frame. Cells never seen or empty leave it open.
-float opening_plane_open(float3 w0, float3 w1, float3 w2, float3 w3, bool quad, float3 probe, int3 origin, out uint shut, out uint total) {
-    shut = 0;
-    total = 0;
+// It depends on the opening and on which side of it the probe is, nothing else: `trace_planes` counts the shut points of
+// both sides once a trace, 16 bytes an opening in the trace's record (the plane's normal; then the points shut on the
+// normal's side and on the other, 8 bits each, and the points tested, 0: not tested), and the trace looks them up.
+static const uint PLANES_AT = TRACE_AT + 256;
+float3 opening_centre(float3 w0, float3 w1, float3 w2, float3 w3, bool quad) {
+    return quad ? (w0 + w1 + w2 + w3) * 0.25 : (w0 + w1 + w2) / 3;
+}
+uint openings_count() { return (g4_flags & G4_OPENINGS) != 0 && (g4_flags & G4_CUBE) != 0 ? min(portal_count, 256u) : 0; }
+uint4 opening_plane(float3 w0, float3 w1, float3 w2, float3 w3, bool quad, int3 origin) {
     float3 u = w1 - w0, v = (quad ? w3 : w2) - w0;
     float lu = length(u), lv = length(v);
     float3 nrm = cross(w1 - w0, w2 - w0);
     float ln = length(nrm);
-    if (ln <= 0 || (quad && min(lu, lv) < 2 * occ_cell)) return 1;
-    float3 centre = quad ? (w0 + w1 + w2 + w3) * 0.25 : (w0 + w1 + w2) / 3;
+    if (ln <= 0 || (quad && min(lu, lv) < 2 * occ_cell)) {
+        return 0;
+    }
+    float3 centre = opening_centre(w0, w1, w2, w3, quad);
     nrm /= ln;
-    if (dot(nrm, probe - centre) < 0) nrm = -nrm;
     float su = quad ? occ_cell / lu : 0, sv = quad ? occ_cell / lv : 0;
-    [loop] for (uint i = 0; i < (quad ? 9u : 4u); i++) {
-        float3 p;
+    uint total = quad ? 9 : 4, shut = 0;
+    [loop] for (uint i = 0; i < total * 2; i++) {
+        uint at = i % total;
+        float3 p, side = i < total ? nrm : -nrm;
         if (quad) {
-            float s = i % 3 == 0 ? su : (i % 3 == 1 ? 0.5 : 1 - su);
-            float t = i / 3 == 0 ? sv : (i / 3 == 1 ? 0.5 : 1 - sv);
+            float s = at % 3 == 0 ? su : (at % 3 == 1 ? 0.5 : 1 - su);
+            float t = at / 3 == 0 ? sv : (at / 3 == 1 ? 0.5 : 1 - sv);
             p = w0 + u * s + v * t;
         } else {
-            p = i == 0 ? centre : lerp(i == 1 ? w0 : (i == 2 ? w1 : w2), centre, 0.5);
+            p = at == 0 ? centre : lerp(at == 1 ? w0 : (at == 2 ? w1 : w2), centre, 0.5);
         }
-        int near_cell = occ_at(int3(floor((p + nrm * 0.1) / occ_cell)), origin);
-        int deep_cell = occ_at(int3(floor((p + nrm * 0.35) / occ_cell)), origin);
+        int near_cell = occ_at(int3(floor((p + side * 0.1) / occ_cell)), origin);
+        int deep_cell = occ_at(int3(floor((p + side * 0.35) / occ_cell)), origin);
         bool solid = (near_cell >= 0 && occ.Load(near_cell) == OCC_SOLID) || (deep_cell >= 0 && occ.Load(deep_cell) == OCC_SOLID);
-        shut += solid ? 1 : 0;
-        total += 1;
+        shut += solid ? (i < total ? 1 : 256) : 0;
     }
-    return saturate(2 - 2 * float(shut) / float(total));
+    return uint4(asuint(nrm), shut | total << 16);
+}
+[numthreads(64, 1, 1)]
+void trace_planes(uint3 id : SV_DispatchThreadID)
+{
+    uint k = id.x;
+    if (!OPEN_PLANE || k >= openings_count() || (g4_flags & G4_OCC) == 0) return;
+    float4 c0 = asfloat(portals.Load4(k * 64));
+    float3 w0 = c0.xyz, w1 = asfloat(portals.Load3(k * 64 + 16)), w2 = asfloat(portals.Load3(k * 64 + 32)), w3 = asfloat(portals.Load3(k * 64 + 48));
+    bool quad = c0.w >= 4;
+    sky.Store4(PLANES_AT + k * 16, opening_plane(w0, w1, w2, w3, quad, occ_origin()));
+}
+// The share of an opening left open for a probe at `probe` (the world's), from its record `w` (`opening_plane`).
+float opening_plane_open(uint4 w, float3 centre, float3 probe, out uint shut, out uint total) {
+    total = w.w >> 16;
+    shut = dot(asfloat(w.xyz), probe - centre) < 0 ? w.w >> 8 & 255 : w.w & 255;
+    return total == 0 ? 1 : saturate(2 - 2 * float(shut) / float(total));
 }
 // `any`: some ray of the probe may take them (an active probe inside); the group's openings are not looked at otherwise.
 // With HY_OPEN_SOLID each opening is looked at for the probe whether or not the ray of the thread that looks at it
 // reached a surface (else an opening was left out of every ray of the probe when that one ray hit), and `level` is this
 // thread's openings' share of the probe's mean light from them, worked out from their solid angles: the sum of seen x
 // omega x their light / 2 pi (the scene's units), whatever the probe's rays reach on screen.
+//
+// A thread an opening finds which of them count and lists their ways through the grid (five an opening), then the group's
+// threads walk those side by side, a way a thread: walked by the opening's own thread one after the other they kept the
+// whole group waiting for five walks, most of its threads idle. Past 64 openings (256 at most) they take turns: the group's
+// memory for all of them at once would keep other groups from running beside it, in every room.
+void openings_begin(uint gi) {
+    opening_ways[gi] = 0;
+    if (gi == 0) opening_listed = 0;
+}
 float3 openings_light(uint gi, bool use, bool any, float3 o, float3 n, float3 d, float inv_k, CubeLevels cube, out float3 level) {
     level = 0;
-    uint count = (g4_flags & G4_OPENINGS) != 0 && (g4_flags & G4_CUBE) != 0 ? min(portal_count, 256u) : 0;
+    uint count = openings_count();
     if (count == 0) return 0;
     bool solid = (hygiene & HY_OPEN_SOLID) != 0;
+    bool filled = (g4_flags & G4_OCC) != 0;
     float sky_level = cube.sky;
     float3 ground = cube.ground * k_street();
     float3 e = eye();
-#ifdef OCC_START
-    float3 start = any && gi < count && (g4_flags & G4_OCC) != 0 ? occ_start(e, o, n, occ_origin()) : 0;
-#endif
-    for (uint k = gi; k < (any ? count : 0); k += 64) {
-        float4 c0 = asfloat(portals.Load4(k * 64)), c1 = asfloat(portals.Load4(k * 64 + 16));
-        float4 c2 = asfloat(portals.Load4(k * 64 + 32)), c3 = asfloat(portals.Load4(k * 64 + 48));
-        float3 a = c0.xyz - e - o, b = c1.xyz - e - o, c = c2.xyz - e - o, q = c3.xyz - e - o;
-        float3 centre = (c0.w >= 4 ? (a + b + c + q) * 0.25 : (a + b + c) / 3);
-        float dist = length(centre);
-        float3 dc = dist > 0 ? centre / dist : 0;
-        float4 dir_out = 0;
-        float4 light_out = 0;
-        // The cheap culls first (as `rp_openings`): the solid angle's atan2s only for an opening that can count.
-        float omega = 0;
-        [branch] if ((solid ? any : use) && dist < 40 && dot(dc, n) > -0.1)
-            omega = triangle_angle(a, b, c) + (c0.w >= 4 ? triangle_angle(a, c, q) : 0);
-        if (omega > 1e-5) {
-            // The share of the opening not behind a solid cell short of it (the grid, if filled): the ways to its
-            // centre and to its corners a quarter of the way in. A couch in front of a window, which the grid
-            // holds once seen, shades the part of it it covers, not the whole (the player's figure is not held).
-            float seen = 1;
-            if ((g4_flags & G4_OCC) != 0) {
-                int3 origin = occ_origin();
-                bool quad = c0.w >= 4;
-                // What hangs at the opening itself (`opening_plane_open`) first: shut there, the ways to it
-                // (five marches) are multiplied by 0 and need not be walked. The log is kept either way.
-                float plane = 1;
+    int3 origin = occ_origin();
+    float all_w = 0, sky_w = 0;
+    [loop] for (uint first = 0; first < count; first += 64) {
+        if (first > 0) {
+            GroupMemoryBarrierWithGroupSync();
+            openings_begin(gi);
+            GroupMemoryBarrierWithGroupSync();
+        }
+        uint k = first + gi;
+        bool mine = any && k < count;
+        if (mine) {
+            float4 c0 = asfloat(portals.Load4(k * 64)), c1 = asfloat(portals.Load4(k * 64 + 16));
+            float4 c2 = asfloat(portals.Load4(k * 64 + 32)), c3 = asfloat(portals.Load4(k * 64 + 48));
+            float3 a = c0.xyz - e - o, b = c1.xyz - e - o, c = c2.xyz - e - o, q = c3.xyz - e - o;
+            bool quad = c0.w >= 4;
+            float3 centre = (quad ? (a + b + c + q) * 0.25 : (a + b + c) / 3);
+            float dist = length(centre);
+            float3 dc = dist > 0 ? centre / dist : 0;
+            // The cheap culls first (as `rp_openings`): the solid angle's atan2s only for an opening that can count.
+            float omega = 0;
+            [branch] if ((solid ? any : use) && dist < 40 && dot(dc, n) > -0.1)
+                omega = triangle_angle(a, b, c) + (quad ? triangle_angle(a, c, q) : 0);
+            // What hangs at the opening itself (`opening_plane_open`): shut there, the ways to it would be multiplied by 0
+            // and are not walked. The log is kept either way.
+            float plane = omega > 1e-5 ? 1 : 0;
+            if (omega > 1e-5 && filled) {
                 if (OPEN_PLANE) {
                     uint shut, total;
-                    plane = opening_plane_open(c0.xyz, c1.xyz, c2.xyz, c3.xyz, quad, e + o, origin, shut, total);
+                    plane = opening_plane_open(sky.Load4(PLANES_AT + k * 16), opening_centre(c0.xyz, c1.xyz, c2.xyz, c3.xyz, quad), e + o, shut, total);
                     if (OPEN_PLANE_LOG) occ.Store(occ_plane_at(k), (value & 0xffffu) << 16 | total << 8 | shut);
                 }
-                seen = 0;
-                [branch] if (plane > 0) {
-#ifdef OCC_START
-                    seen = plane * ((start_way(start, n, 0, e + o, centre, origin)
-                        + start_way(start, n, 1, e + o, lerp(a, centre, 0.25), origin) + start_way(start, n, 2, e + o, lerp(b, centre, 0.25), origin)
-                        + start_way(start, n, 3, e + o, lerp(c, centre, 0.25), origin)
-                        + (quad ? start_way(start, n, 4, e + o, lerp(q, centre, 0.25), origin) : 0)) / (quad ? 5 : 4));
-#else
-                    float3 from = e + o + n * (0.5 * occ_cell);
-                    seen = plane * ((opening_way(from, centre, origin) + opening_way(from, lerp(a, centre, 0.25), origin)
-                        + opening_way(from, lerp(b, centre, 0.25), origin) + opening_way(from, lerp(c, centre, 0.25), origin)
-                        + (quad ? opening_way(from, lerp(q, centre, 0.25), origin) : 0)) / (quad ? 5 : 4));
-#endif
+                if (plane > 0) {
+                    uint nth, old;
+                    InterlockedAdd(opening_listed, 1, nth);
+                    InterlockedOr(opening_ways[nth], gi, old);
                 }
             }
-            if (seen > 0) {
-                // Beyond the opening: the open sky where the grid lets the way out through (outside rules: unseen is
-                // open). What the ray meets there goes by the ray's own direction (`beyond_opening`), below.
-                bool sky_way = dc.z > 0.05 && occ_open(o + centre, dc, dc, false);
-                // A lobe as wide as the opening, or as a probe's texel (about 0.35 rad) where the opening is smaller.
-                float s2 = max(omega / 3.14159265, 0.35 * 0.35);
-                float kappa = 1 / s2;
-                dir_out = float4(dc, kappa);
-                light_out = float4(seen * omega * kappa / (2 * 3.14159265 * (1 - exp(-2 * kappa))), sky_way ? 1 : 0, 0, 1);
-                level += seen * omega / (2 * 3.14159265) * (sky_way ? beyond_opening(dc, ground, sky_level) : ground);
+            opening_dir[gi] = float4(dc, omega);
+            opening_light_of[gi] = plane;
+        }
+        GroupMemoryBarrierWithGroupSync();
+        // The share of an opening not behind a solid cell short of it (the grid, if filled): the ways to its centre and to
+        // its corners a quarter of the way in. A couch in front of a window, which the grid holds once seen, shades the part
+        // of it it covers, not the whole (the player's figure is not held). A bit a way that is open.
+        uint ways = filled && any ? opening_listed * 5 : 0;
+        if (gi < ways) {
+#ifdef OCC_START
+            float3 start = occ_start(e, o, n, origin);
+#else
+            float3 from = e + o + n * (0.5 * occ_cell);
+#endif
+            for (uint i = gi; i < ways; i += 64) {
+                uint slot = opening_ways[i / 5] & 255, at = (first + slot) * 64, way = i % 5;
+                float4 c0 = asfloat(portals.Load4(at));
+                float3 a = c0.xyz - e - o, b = asfloat(portals.Load3(at + 16)) - e - o;
+                float3 c = asfloat(portals.Load3(at + 32)) - e - o, q = asfloat(portals.Load3(at + 48)) - e - o;
+                bool quad = c0.w >= 4;
+                float3 centre = (quad ? (a + b + c + q) * 0.25 : (a + b + c) / 3);
+                if (way == 4 && !quad) continue;
+                float3 to = way == 0 ? centre : lerp(way == 1 ? a : (way == 2 ? b : (way == 3 ? c : q)), centre, 0.25);
+#ifdef OCC_START
+                bool open = start_way(start, n, way, e + o, to, origin) > 0;
+#else
+                bool open = opening_way(from, to, origin) > 0;
+#endif
+                uint old;
+                if (open) InterlockedOr(opening_ways[slot], 256u << way, old);
             }
         }
-        opening_dir[k] = dir_out;
-        opening_light_of[k] = light_out;
+        GroupMemoryBarrierWithGroupSync();
+        if (mine) {
+            float seen = opening_light_of[gi];
+            float3 dc = opening_dir[gi].xyz;
+            float omega = opening_dir[gi].w;
+            float4 dir_out = 0;
+            float light_out = 0;
+            if (seen > 0) {
+                float4 c0 = asfloat(portals.Load4(k * 64));
+                if (filled) seen *= float(countbits(opening_ways[gi] >> 8)) / (c0.w >= 4 ? 5 : 4);
+                [branch] if (seen > 0) {
+                    float3 a = c0.xyz - e - o, b = asfloat(portals.Load3(k * 64 + 16)) - e - o;
+                    float3 c = asfloat(portals.Load3(k * 64 + 32)) - e - o, q = asfloat(portals.Load3(k * 64 + 48)) - e - o;
+                    float3 centre = (c0.w >= 4 ? (a + b + c + q) * 0.25 : (a + b + c) / 3);
+                    // Beyond the opening: the open sky where the grid lets the way out through (outside rules: unseen is
+                    // open). What the ray meets there goes by the ray's own direction (`beyond_opening`), below.
+                    bool sky_way = dc.z > 0.05 && occ_open(o + centre, dc, dc, false);
+                    // A lobe as wide as the opening, or as a probe's texel (about 0.35 rad) where the opening is smaller.
+                    float s2 = max(omega / 3.14159265, 0.35 * 0.35);
+                    float kappa = 1 / s2;
+                    dir_out = float4(dc, kappa);
+                    light_out = seen * omega * kappa / (2 * 3.14159265 * (1 - exp(-2 * kappa))) * (sky_way ? -1 : 1);
+                    level += seen * omega / (2 * 3.14159265) * (sky_way ? beyond_opening(dc, ground, sky_level) : ground);
+                }
+            }
+            opening_dir[gi] = dir_out;
+            opening_light_of[gi] = light_out;
+        }
+        GroupMemoryBarrierWithGroupSync();
+        if (use) {
+            // The openings' lobes on this ray, all and those with the open sky beyond.
+            for (uint j = 0; j < min(count - first, 64); j++) {
+                float l = opening_light_of[j];
+                if (l == 0) continue;
+                float4 od = opening_dir[j];
+                float w = abs(l) * exp(od.w * (dot(d, od.xyz) - 1));
+                all_w += w;
+                sky_w += l < 0 ? w : 0;
+            }
+        }
     }
-    GroupMemoryBarrierWithGroupSync();
     float3 sum = 0;
     if (use) {
-        // The openings' lobes on this ray, all and those with the open sky beyond.
-        float all_w = 0, sky_w = 0;
-        for (uint j = 0; j < count; j++) {
-            float4 l = opening_light_of[j];
-            if (l.w == 0) continue;
-            float4 od = opening_dir[j];
-            float w = l.x * exp(od.w * (dot(d, od.xyz) - 1));
-            all_w += w;
-            sky_w += l.y > 0 ? w : 0;
-        }
         sum = (all_w * ground + sky_w * (beyond_opening(d, ground, sky_level) - ground)) * inv_k;
     }
     return all(sum == sum) && all(sum < 1e30) ? sum : 0;

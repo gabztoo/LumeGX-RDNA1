@@ -38,8 +38,7 @@ names! { Step, STEP_NAMES, NS,
     D_KEEP = "defer: list.keep x4-6",
     D_PUSH = "defer: push, heaps copy, set_topology, batch full test",
     F_PRE = "flush: take items, records(), cardzones",
-    F_BARRIER0 = "flush: before_compute and compute_to_compute barriers",
-    F_START = "flush: mesh_records_batch_start (clamp pass: 2 state, 5 views, constants, Dispatch)",
+    F_BARRIER0 = "flush: before_batch barrier",
     F_A_VALIDATE = "flush, per item clamp: validate_layout (twice)",
     F_A_LOOKUP = "flush, per item clamp: clamp(), list.budget()",
     F_A_SLOT = "flush, per item clamp: indirect_slot (mutex, scratch buffer clone)",
@@ -300,7 +299,7 @@ struct Thr {
     since: u32,
     /// The clamp pass before's addresses and constants.
     prev_clamp: Option<[u64; 5]>,
-    prev_words: [u32; 14],
+    prev_words: [u32; 15],
 }
 
 thread_local! {
@@ -517,7 +516,7 @@ pub(crate) fn clamp_pass(addresses: [u64; 5], words: &[u32]) {
                 }
             }
             let mut all = true;
-            for (i, w) in words.iter().enumerate().take(14) {
+            for (i, w) in words.iter().enumerate().take(15) {
                 t.acc.n[Ctr::CL_CONST_WORDS as usize] += 1;
                 if t.prev_words[i] == *w {
                     t.acc.n[Ctr::CL_CONST_SAME as usize] += 1;
@@ -530,7 +529,7 @@ pub(crate) fn clamp_pass(addresses: [u64; 5], words: &[u32]) {
             }
         }
         t.prev_clamp = Some(addresses);
-        for (i, w) in words.iter().enumerate().take(14) {
+        for (i, w) in words.iter().enumerate().take(15) {
             t.prev_words[i] = *w;
         }
         t.last = tsc();

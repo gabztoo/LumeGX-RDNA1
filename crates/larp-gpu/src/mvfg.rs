@@ -32,10 +32,10 @@ pub(crate) const MOST: u32 = 3;
 /// Pyramid levels below the render size (7 textures in all).
 const LEVELS: usize = 6;
 
-/// Descriptors in one generated frame's table: t0-t5, then u0 (dilated motion), u1 (keys), u2-u8 (the levels),
+/// Descriptors in one generated frame's table: t0-t6, then u0 (dilated motion), u1 (keys), u2-u8 (the levels),
 /// u9 (the output).
-const TABLE: u32 = 16;
-const SRVS: u32 = 6;
+const TABLE: u32 = 17;
+const SRVS: u32 = 7;
 
 /// Tables in our heap, used as a ring: each lasts until its list has run.
 const TABLES: u32 = 96;
@@ -57,6 +57,7 @@ const PASSES: usize = 7;
 const F_DEPTH_INVERTED: u32 = 1;
 const F_HDR: u32 = 2;
 const F_SHOW_B: u32 = 4;
+const F_BARE: u32 = 512;
 
 /// The rules turned off for comparing, as the shader's flag bits: `LARP_MVFG_OFF`, names separated by commas
 /// (nogap, noedge, noshade, nocore, noboth, nofringe), and `mvflip` for vectors that point the other way.
@@ -112,6 +113,9 @@ pub(crate) struct Frame<'a> {
     /// The title's picture, in the same state; and the generated ones' textures, in the state of unordered access.
     /// Each is left as it was.
     pub picture: &'a ID3D12Resource,
+    /// The picture without the title's interface, where that is drawn into it ([`crate::hudless`]), in the same state:
+    /// the frames are generated from it, and the interface goes over them where it is in `picture`.
+    pub hudless: Option<&'a ID3D12Resource>,
     pub outputs: &'a [ID3D12Resource],
     pub size: [u32; 2],
     pub format: DXGI_FORMAT,
@@ -255,6 +259,8 @@ struct History {
     vectors_size: [u32; 2],
     depth_inverted: bool,
     vectors_scale: [f32; 2],
+    /// Its picture is the one without the interface.
+    bare: bool,
     valid: bool,
 }
 
@@ -400,6 +406,7 @@ impl Context {
                 vectors_size: [0, 0],
                 depth_inverted: false,
                 vectors_scale: [0.0, 0.0],
+                bare: false,
                 valid: false,
             }),
             memory,
@@ -449,7 +456,15 @@ impl Context {
         let (Some(depth_a), Some(vectors_a)) = (history.depth.clone(), history.vectors.clone()) else {
             return Err("no copies of the frame before".to_owned());
         };
-        let show_b = !history.valid || f.reset || history.render != f.render
+        // The picture generated from: without the interface where there is one of the picture's kind.
+        let hudless = f.hudless.filter(|h| {
+            // SAFETY: a live resource.
+            let d = unsafe { h.GetDesc() };
+            (d.Width, d.Height, read_format(d.Format)) == (u64::from(f.size[0]), f.size[1], read_format(f.format))
+        });
+        let source = hudless.unwrap_or(f.picture);
+        // (Between a picture with the interface and one without it that would move with the scene.)
+        let show_b = !history.valid || f.reset || history.render != f.render || history.bare != hudless.is_some()
             || history.vectors_size != f.vectors_size || history.depth_inverted != f.depth_inverted;
         let mut flags = switches();
         if f.depth_inverted {
@@ -460,6 +475,9 @@ impl Context {
         }
         if show_b {
             flags |= F_SHOW_B;
+        }
+        if hudless.is_some() {
+            flags |= F_BARE;
         }
         let a_render = if show_b { f.render } else { history.render };
         let a_vectors_size = if show_b { f.vectors_size } else { history.vectors_size };
@@ -513,12 +531,13 @@ impl Context {
             let slot = (first + k as u32) % TABLES * TABLE;
             let cpu = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: shared.cpu + ((slot + at) * shared.step) as usize };
             srv(&history.picture, f.format, cpu(0));
-            srv(f.picture, f.format, cpu(1));
+            srv(source, f.format, cpu(1));
             srv(f.depth, format_of(f.depth), cpu(2));
             srv(f.vectors, format_of(f.vectors), cpu(3));
             srv(&depth_a, format_of(&depth_a), cpu(4));
             srv(&vectors_a, format_of(&vectors_a), cpu(5));
-            uav_tex(&self.dilated, DXGI_FORMAT_R16G16B16A16_FLOAT, cpu(6));
+            srv(f.picture, f.format, cpu(6));
+            uav_tex(&self.dilated, DXGI_FORMAT_R16G16B16A16_FLOAT, cpu(SRVS));
             let keys = D3D12_UNORDERED_ACCESS_VIEW_DESC {
                 Format: DXGI_FORMAT_R32_UINT,
                 ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
@@ -531,11 +550,11 @@ impl Context {
                 },
             };
             // SAFETY: a live buffer and a slot of our heap.
-            unsafe { device.CreateUnorderedAccessView(&self.keys, None::<&ID3D12Resource>, Some(&keys), cpu(7)) };
+            unsafe { device.CreateUnorderedAccessView(&self.keys, None::<&ID3D12Resource>, Some(&keys), cpu(SRVS + 1)) };
             for (l, level) in self.levels.iter().enumerate() {
-                uav_tex(level, DXGI_FORMAT_R16G16B16A16_FLOAT, cpu(8 + l as u32));
+                uav_tex(level, DXGI_FORMAT_R16G16B16A16_FLOAT, cpu(SRVS + 2 + l as u32));
             }
-            uav_tex(&f.outputs[k], write_format(f.format), cpu(15));
+            uav_tex(&f.outputs[k], write_format(f.format), cpu(TABLE - 1));
             tables.push(D3D12_GPU_DESCRIPTOR_HANDLE { ptr: shared.gpu + u64::from(slot * shared.step) });
         }
 
@@ -595,7 +614,7 @@ impl Context {
                     transition(to, D3D12_RESOURCE_STATE_COPY_DEST, HISTORY_REST),
                 ]);
             };
-            copy(f.picture, &history.picture);
+            copy(source, &history.picture);
             copy(f.depth, &depth_a);
             copy(f.vectors, &vectors_a);
         }
@@ -603,8 +622,263 @@ impl Context {
         history.vectors_size = f.vectors_size;
         history.depth_inverted = f.depth_inverted;
         history.vectors_scale = b_scale;
+        history.bare = hudless.is_some();
         history.valid = true;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod scatter {
+    use super::*;
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory4};
+    use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
+
+    const W: usize = 512; // eight bytes a texel: rows aligned as copies need, and wider than the key's low bits of x
+    const H: usize = 270;
+
+    /// The shader's `key_of`.
+    fn key_of(o: [usize; 2], z: f32, speed: f32) -> u32 {
+        let place = ((o[1] as u32 & 255) << 8) | (o[0] as u32 & 255);
+        if z <= 0.0 {
+            return (1 << 24) | place;
+        }
+        let q = (((z.log2() + 40.0) * 3.8018).floor() as i32 + 2).clamp(2, 255) as u32;
+        (q << 24) | ((255 - (speed as u32).min(255)) << 16) | place
+    }
+
+    #[test]
+    fn a_key_is_never_a_hole_and_depth_goes_before_speed_and_place() {
+        for o in [[0, 0], [256, 512], [255, 255], [3839, 2159]] {
+            for speed in [0.0, 3.0, 1e6] {
+                assert!(key_of(o, 0.0, speed) > 0);
+                // The farthest thing that is no sky wins over the sky, the nearest does not run over.
+                assert!(key_of([0, 0], f32::MIN_POSITIVE, 1e6) > key_of(o, 0.0, speed));
+                assert!(key_of([0, 0], 1.0, 1e6) > key_of(o, 0.5, speed));
+            }
+            assert_eq!(key_of(o, 0.0, 0.0), key_of(o, 0.0, 200.0));
+            assert!(key_of([0, 0], 0.1, 4.0) > key_of(o, 0.1, 5.0));
+        }
+    }
+
+    /// Texels of one depth step and one speed that land on one another, moving each its own way (a crowd of ties, and
+    /// sky among them): on Windows' software adapter each place holds the motion of the texel with the greatest key,
+    /// in each of several runs.
+    #[test]
+    fn of_texels_alike_the_same_one_always_wins() {
+        // SAFETY: plain creation of a software device.
+        let device = unsafe {
+            let factory: IDXGIFactory4 = CreateDXGIFactory1().expect("a factory");
+            let adapter: IDXGIAdapter = factory.EnumWarpAdapter().expect("the software adapter");
+            let mut device: Option<ID3D12Device> = None;
+            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).expect("a device");
+            device.expect("a device")
+        };
+        winners(&device);
+    }
+
+    /// The same on the graphics card.
+    #[test]
+    #[ignore = "makes a device"]
+    fn of_texels_alike_the_same_one_always_wins_on_the_card() {
+        let host = crate::host::host().expect("a device");
+        winners(&host.device);
+    }
+
+    fn winners(device: &ID3D12Device) {
+        // Halves and what they are: motions of a length from 5 to under 6, two depths of one step.
+        let half = |v: f32| match v {
+            0.0 => 0u16,
+            0.1 => 0x2E66,
+            0.105 => 0x2EB8,
+            1.0 => 0x3C00,
+            3.5 => 0x4300,
+            3.75 => 0x4380,
+            -4.0 => 0xC400,
+            4.25 => 0x4440,
+            5.5 => 0x4580,
+            -5.5 => 0xC580,
+            _ => unreachable!(),
+        };
+        let ways = [[5.5f32, 0.0], [0.0, -5.5], [3.5, 4.25], [-4.0, 3.75], [-5.5, 0.0], [0.0, 5.5]];
+        let texel = |x: usize, y: usize| {
+            let n = (x.wrapping_mul(7919) ^ y.wrapping_mul(104_729)).wrapping_mul(2_654_435_761) >> 7;
+            let [mx, my] = ways[n % ways.len()];
+            let z = if y / 32 % 4 == 3 { 0.0 } else if n / 8 % 2 == 0 { 0.1 } else { 0.105 };
+            [mx, my, z, 1.0f32]
+        };
+        let bytes = |v: [f32; 4]| v.map(half).into_iter().flat_map(u16::to_le_bytes).collect::<Vec<u8>>();
+        // What is to come out: the greatest key's texel at each place, for t = 0.5.
+        let mut best = vec![(0u32, [0.0f32; 4]); W * H];
+        let mut ties = 0;
+        for y in 0..H {
+            for x in 0..W {
+                let v = texel(x, y);
+                let key = key_of([x, y], v[2], v[0].hypot(v[1]));
+                let at = [(x as f32 + 0.5 * v[0]).floor() as i32, (y as f32 + 0.5 * v[1]).floor() as i32];
+                for j in 0..4 {
+                    let (qx, qy) = (at[0] + (j & 1), at[1] + (j >> 1));
+                    if qx < 0 || qy < 0 || qx >= W as i32 || qy >= H as i32 {
+                        continue;
+                    }
+                    let place = &mut best[qy as usize * W + qx as usize];
+                    ties += usize::from(place.0 >> 16 == key >> 16);
+                    assert_ne!(place.0, key, "two texels with one key");
+                    if key > place.0 {
+                        *place = (key, v);
+                    }
+                }
+            }
+        }
+        assert!(ties > W * H, "{ties} ties");
+
+        let shared = Shared::new(device).expect("the passes");
+        let pitch = W * 8;
+        let resource = |kind, desc: &D3D12_RESOURCE_DESC, state| {
+            let heap = D3D12_HEAP_PROPERTIES { Type: kind, ..Default::default() };
+            let mut made: Option<ID3D12Resource> = None;
+            // SAFETY: plain creation.
+            unsafe { device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, desc, state, None, &mut made) }.unwrap();
+            made.unwrap()
+        };
+        let buffer = |size: usize, flags| D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: size as u64,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: flags,
+            ..Default::default()
+        };
+        let format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        let (uav, none) = (D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_NONE);
+        let (written, dest, source) =
+            (D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        let image = texture_desc([W as u32, H as u32], format, uav);
+        let dilated = resource(D3D12_HEAP_TYPE_DEFAULT, &image, dest);
+        let level = resource(D3D12_HEAP_TYPE_DEFAULT, &image, written);
+        let keys = resource(D3D12_HEAP_TYPE_DEFAULT, &buffer(W * H * 4, uav), D3D12_RESOURCE_STATE_COMMON);
+        let up = resource(D3D12_HEAP_TYPE_UPLOAD, &buffer(pitch * H, none), D3D12_RESOURCE_STATE_GENERIC_READ);
+        let back = resource(D3D12_HEAP_TYPE_READBACK, &buffer(pitch * H, none), dest);
+        // SAFETY: an upload buffer of H rows of `pitch` bytes.
+        unsafe {
+            let mut p = std::ptr::null_mut();
+            up.Map(0, None, Some(&mut p)).unwrap();
+            let out = std::slice::from_raw_parts_mut(p.cast::<u8>(), pitch * H);
+            for (i, out) in out.chunks_exact_mut(8).enumerate() {
+                out.copy_from_slice(&bytes(texel(i % W, i / W)));
+            }
+            up.Unmap(0, None);
+        }
+        // u0 the dilated motion, u1 the keys, u2 level 0; the others are not touched by these passes.
+        let slot = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: shared.cpu + (at * shared.step) as usize };
+        let texture_view = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: format,
+            ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+            ..Default::default()
+        };
+        let keys_view = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_UINT,
+            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_UAV { NumElements: (W * H) as u32, ..Default::default() },
+            },
+        };
+        let empty = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: format,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() } },
+        };
+        // SAFETY: live resources and slots of the heap.
+        unsafe {
+            for at in 0..SRVS {
+                device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&empty), slot(at));
+            }
+            for at in SRVS..TABLE {
+                let of = if at == SRVS { &dilated } else { &level };
+                device.CreateUnorderedAccessView(of, None::<&ID3D12Resource>, Some(&texture_view), slot(at));
+            }
+            device.CreateUnorderedAccessView(&keys, None::<&ID3D12Resource>, Some(&keys_view), slot(SRVS + 1));
+        }
+        let c = Constants { rsz: [W as u32, H as u32], osz: [W as u32, H as u32], t: 0.5, ..Default::default() };
+        let copy = |list: &ID3D12GraphicsCommandList, texture: &ID3D12Resource, rows: &ID3D12Resource, up: bool| {
+            let mut t = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::ManuallyDrop::new(Some(texture.clone())),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            let mut b = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::ManuallyDrop::new(Some(rows.clone())),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                        Offset: 0,
+                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                            Format: format,
+                            Width: W as u32,
+                            Height: H as u32,
+                            Depth: 1,
+                            RowPitch: pitch as u32,
+                        },
+                    },
+                },
+            };
+            // SAFETY: live resources in copy states; the references cloned above are let go once.
+            unsafe {
+                if up { list.CopyTextureRegion(&t, 0, 0, 0, &b, None) } else { list.CopyTextureRegion(&b, 0, 0, 0, &t, None) }
+                std::mem::ManuallyDrop::drop(&mut t.pResource);
+                std::mem::ManuallyDrop::drop(&mut b.pResource);
+            }
+        };
+        let want: Vec<u8> = best.iter().flat_map(|(_, v)| bytes(*v)).collect();
+        for run in 0..6u64 {
+            // SAFETY: a list recorded, closed, run and waited for before anything of it is let go; a readback buffer
+            // of H rows, read once its copy is done.
+            unsafe {
+                let kind = D3D12_COMMAND_LIST_TYPE_DIRECT;
+                let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default()).unwrap();
+                let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+                let event = CreateEventW(None, false, false, None).unwrap();
+                let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(kind).unwrap();
+                let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, kind, &allocator, None).unwrap();
+                if run == 0 {
+                    copy(&list, &dilated, &up, true);
+                    list.ResourceBarrier(&[transition(&dilated, dest, written)]);
+                }
+                list.SetDescriptorHeaps(&[Some(shared.views.clone())]);
+                list.SetComputeRootSignature(&shared.root);
+                list.SetComputeRoot32BitConstants(0, CONSTANTS, (&raw const c).cast(), 0);
+                list.SetComputeRootDescriptorTable(1, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: shared.gpu });
+                let mut all = D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() };
+                all.Anonymous.UAV =
+                    std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: std::mem::ManuallyDrop::new(None) });
+                for pass in [CLEAR, KEYS, SCATTER] {
+                    list.SetPipelineState(&shared.pipelines[pass]);
+                    list.Dispatch(W.div_ceil(8) as u32, H.div_ceil(8) as u32, 1);
+                    list.ResourceBarrier(std::slice::from_ref(&all));
+                }
+                list.ResourceBarrier(&[transition(&level, written, source)]);
+                copy(&list, &level, &back, false);
+                list.ResourceBarrier(&[transition(&level, source, written)]);
+                list.Close().unwrap();
+                queue.ExecuteCommandLists(&[Some(windows::core::Interface::cast(&list).unwrap())]);
+                queue.Signal(&fence, 1).unwrap();
+                fence.SetEventOnCompletion(1, event).unwrap();
+                WaitForSingleObject(event, INFINITE);
+                device.GetDeviceRemovedReason().unwrap();
+                let _ = windows::Win32::Foundation::CloseHandle(event);
+                let mut p = std::ptr::null_mut();
+                back.Map(0, None, Some(&mut p)).unwrap();
+                let got = std::slice::from_raw_parts(p.cast::<u8>(), pitch * H);
+                let other = got.chunks_exact(8).zip(want.chunks_exact(8)).filter(|(a, b)| a != b).count();
+                back.Unmap(0, None);
+                assert_eq!(other, 0, "run {run}: places with another texel's motion, of {}", W * H);
+            }
+        }
     }
 }
 
@@ -716,16 +990,33 @@ mod card {
         };
         let (color, deep, motion) = (DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R16G16_FLOAT);
         let none = D3D12_RESOURCE_FLAG_NONE;
-        for count in 1..=MOST as usize {
+        // The title's interface in its picture: a mark beside the bar and a line in front of it.
+        let interface = |x: u32| match x {
+            40..50 => Some([128, 128, 128, 255]),
+            112..116 => Some([90, 90, 90, 255]),
+            _ => None,
+        };
+        #[derive(Clone, Copy, PartialEq, Debug)]
+        enum Given {
+            /// The title's picture has no interface.
+            Plain,
+            /// It has, and both frames come with the picture without it.
+            Bare,
+            /// Only the second does.
+            BareFromTheSecond,
+        }
+        for (count, given) in (1..=MOST as usize).flat_map(|n| [Given::Plain, Given::Bare, Given::BareFromTheSecond].map(|g| (n, g))) {
             let context = Context::make([W, H], color, [W, H]).unwrap();
             let outputs: Vec<_> = (0..count)
                 .map(|_| texture(color, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS))
                 .collect();
             let back: Vec<_> = (0..count).map(|_| buffer(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST)).collect();
             for bar in [100u32, 116] {
-                let made = [color, deep, motion].map(|f| (texture(f, none, D3D12_RESOURCE_STATE_COPY_DEST), f));
-                let ups = [0; 3].map(|_| buffer(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ));
-                fill(&ups[0], &|x| if (bar..bar + 32).contains(&x) { [255; 4] } else { [0, 0, 0, 255] });
+                let made = [color, deep, motion, color].map(|f| (texture(f, none, D3D12_RESOURCE_STATE_COPY_DEST), f));
+                let ups = [0; 4].map(|_| buffer(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ));
+                let scene = |x: u32| if (bar..bar + 32).contains(&x) { [255; 4] } else { [0, 0, 0, 255] };
+                fill(&ups[0], &|x| interface(x).filter(|_| given != Given::Plain).unwrap_or_else(|| scene(x)));
+                fill(&ups[3], &scene);
                 fill(&ups[1], &|_| 0.1f32.to_le_bytes());
                 // 16 pixels back to the frame before, across: -16 as a half, and 0.
                 fill(&ups[2], &|_| [0x00, 0xCC, 0, 0]);
@@ -740,6 +1031,11 @@ mod card {
                         depth: &made[1].0,
                         vectors: &made[2].0,
                         picture: &made[0].0,
+                        hudless: match given {
+                            Given::Plain => None,
+                            Given::Bare => Some(&made[3].0),
+                            Given::BareFromTheSecond => (bar == 116).then_some(&made[3].0),
+                        },
                         outputs: &outputs,
                         size: [W, H],
                         format: color,
@@ -769,9 +1065,26 @@ mod card {
                     let bytes = std::slice::from_raw_parts(p.cast::<u8>().add(PITCH * (H as usize / 2)), PITCH);
                     bytes.chunks_exact(4).map(|t| f32::from(t[0]) / 255.0).collect()
                 };
+                let want = 100.0 + 16.0 * (k + 1) as f32 / (count + 1) as f32;
+                if given != Given::Plain {
+                    // The interface stands where it is, to the last step; the scene behind it moved, or, where the frame
+                    // before had the interface in it, the title's picture is shown.
+                    let bar = if given == Given::Bare { want } else { 116.0 };
+                    for (x, v) in row.iter().enumerate() {
+                        let near_an_edge = [bar, bar + 32.0].iter().any(|e| (x as f32 + 0.5 - e).abs() < 1.5);
+                        match interface(x as u32) {
+                            Some(of) => assert_eq!((v * 255.0).round() as u8, of[0], "{given:?} {count} {k}: {x}"),
+                            None if near_an_edge && given == Given::Bare => {}
+                            None => {
+                                let of = if (bar..bar + 32.0).contains(&(x as f32 + 0.5)) { 1.0 } else { 0.0 };
+                                assert!((v - of).abs() < 0.01, "{given:?} {count} {k}: {v} at {x}, bar at {bar}");
+                            }
+                        }
+                    }
+                    continue;
+                }
                 let width: f32 = row.iter().sum();
                 let start = row.iter().enumerate().map(|(x, v)| x as f32 * v).sum::<f32>() / width - 15.5;
-                let want = 100.0 + 16.0 * (k + 1) as f32 / (count + 1) as f32;
                 println!("{}x, picture {}: bar at {start:.2} (wanted {want:.2}), {width:.1} wide", count + 1, k + 1);
                 assert!((start - want).abs() < 1.0 && (width - 32.0).abs() < 2.0, "{}x, picture {}", count + 1, k + 1);
             }

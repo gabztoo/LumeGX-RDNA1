@@ -12,7 +12,7 @@
 
 use std::path::{Path, PathBuf};
 
-use larp_game::settings::{Page, SETTINGS};
+use larp_game::settings::{Page, SETTINGS, hidden};
 
 use super::extra::{STARTS, Store};
 use super::file::File;
@@ -169,7 +169,7 @@ pub(super) fn report(settings: &Path, variables: &str) -> Result<String, String>
         faults.extend(variable_faults(variables, &program).into_iter().map(|f| ("variables", f)));
     }
     let (mut set, mut untested) = (0, 0);
-    for s in SETTINGS {
+    for s in SETTINGS.iter().filter(|s| !hidden(s.key)) {
         let last = File::parse(&text).entries().filter(|e| e.key == s.key).last().and_then(|e| parse(s, e.value));
         if matches!(last, Some(Some(_))) {
             set += 1;

@@ -267,6 +267,22 @@ fn texture(size: [u32; 2], format: DXGI_FORMAT, state: D3D12_RESOURCE_STATES, wh
     crate::dlssfg::texture(&desc, state).ok_or_else(|| format!("{what} could not be made"))
 }
 
+/// The two small textures of every mask, made once and never let go ([`crate::dlssfg`]'s shelf says why). Each
+/// list leaves the seed 0 as it found it and writes the box before it reads it, and all run on one queue.
+fn small() -> Result<[ID3D12Resource; 2], String> {
+    static SMALL: Mutex<Option<[ID3D12Resource; 2]>> = Mutex::new(None);
+    let mut small = SMALL.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(small) = &*small {
+        return Ok(small.clone());
+    }
+    let rest = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    let made = [
+        texture([1, 1], DXGI_FORMAT_R32_UINT, rest, "the nearest seed")?,
+        texture([4, 1], DXGI_FORMAT_R32_UINT, rest, "the mark's box")?,
+    ];
+    Ok(small.insert(made).clone())
+}
+
 impl Mask {
     pub(crate) fn new(size: [u32; 2]) -> Result<Mask, String> {
         let host = crate::host::host().ok_or("no host device")?;
@@ -274,6 +290,7 @@ impl Mask {
         if size[0] > LONGEST || size[1] > LONGEST {
             return Err(format!("render size {}x{} is past the spread's {LONGEST}", size[0], size[1]));
         }
+        let [nearest, bounds] = small()?;
         Ok(Mask {
             size,
             marks: [
@@ -283,8 +300,8 @@ impl Mask {
             next: 0,
             before_valid: false,
             fov_before: None,
-            nearest: texture([1, 1], DXGI_FORMAT_R32_UINT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "the nearest seed")?,
-            bounds: texture([4, 1], DXGI_FORMAT_R32_UINT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "the mark's box")?,
+            nearest,
+            bounds,
             field: texture(size, DXGI_FORMAT_R16G16_FLOAT, REST, "the distortion field")?,
         })
     }

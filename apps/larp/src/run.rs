@@ -239,10 +239,12 @@ pub fn run(
     // SAFETY: the title's image is mapped and nothing of it runs yet.
     unsafe { larp_loader::clzero::run_zero_loops_natively(image.base()) };
     bvh_builder(&image, &hash)?;
+    crate::cascadeturns::install(&hash, image.base());
     crate::hooks::constant_uploads(&hash, image.base());
     crate::hooks::fence_wait(&hash, image.base());
     crate::hooks::audio_mix_unlock(&hash, image.base());
-    crate::hooks::capacities(&hash, image.base());
+    crate::hooks::capacities(&hash, image.base(), title_args);
+    crate::hooks::alias_lives(&hash, image.base());
     crate::hooks::range_allocator(&hash, image.base());
     crate::pieces::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hooks::stream_pager(&hash, image.base(), stream_budget.map(StreamBudget::bytes)).map_err(anyhow::Error::msg)?;
@@ -252,12 +254,15 @@ pub fn run(
     crate::hooks::render_phases_create(&hash, image.base());
     crate::hooks::watchdog(&hash, image.base());
     crate::hooks::tint_lookup(&hash, image.base());
+    crate::wait_pools::install(&hash, image.base());
+    crate::record_sets::install(&hash, image.base());
     crate::stuck::install(&hash, image.base());
     crate::hooks::reflex(&hash, image.base());
     crate::hooks::frame_reset_ask(&hash, image.base());
     crate::hooks::global_tables(&hash, image.base());
     crate::hooks::descriptor_tables(&hash, image.base());
     crate::hooks::wcheap_final(&hash, image.base());
+    crate::hooks::light_records(&hash, image.base());
     dlss(&hash, &image)?;
     crate::hooks::view_pool_free(&hash, image.base());
     crate::hooks::rt_scene_pass(&hash, image.base());
@@ -289,6 +294,9 @@ pub fn run(
     // The vignette, film grain and lens flares switches (F10), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::screenfx::install(&hash, image.base()) };
+    // The field of view (F10), before the title runs.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::fov::install(&hash, image.base()) };
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),
@@ -437,7 +445,7 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
         crate::hooks::camera_source(hash, image.base());
         // Each generator's answer: NGX's where DLSS's prepare made it
         // ready, AMD's where its runtime loads (`larp_hle::ffx::prepare`).
-        for line in larp_hle::dlssfg::prepare() {
+        for line in larp_hle::dlssfg::prepare(larp_hle::runtime::title().settings_file().parent()) {
             println!("dlss           {line}");
         }
     }
@@ -765,7 +773,7 @@ pub fn menu_choices(exe: &Path, stream: Option<StreamBudget>, card: Option<u64>)
     let Ok(storage) = cfg.data_subdir(&format!("{:08X}/storage", title.id)) else { return (stream, card) };
     let settings = storage.with_file_name("settings.ini");
     let value = |key: &str| larp_hle::settings::menu_value(&settings, key);
-    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 7] = [
+    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 8] = [
         ("prompts", "LARP_PROMPTS", |v| match v {
             "xbox" => Some("xbox"),
             "playstation" => Some("playstation"),
@@ -787,6 +795,7 @@ pub fn menu_choices(exe: &Path, stream: Option<StreamBudget>, card: Option<u64>)
         }),
         ("advisor", "LARP_NO_ADVISOR", |v| (v == "0").then_some("1")),
         ("stretch", "LARP_STRETCH", |v| (v == "1").then_some("1")),
+        ("tearing", "LARP_TEARING", |v| (v == "1").then_some("1")),
     ];
     for (key, var, to) in vars {
         if std::env::var_os(var).is_some() {

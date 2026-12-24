@@ -202,7 +202,7 @@ fn scene(host: &'static crate::host::Host) -> Scene {
     let cube = kept(texture(host, [4, 4], 6, DXGI_FORMAT_R11G11B10_FLOAT, none, &[(DXGI_FORMAT_R11G11B10_FLOAT, 4, grey)]));
     let image = kept(texture(host, IMAGE, 1, DXGI_FORMAT_R32_UINT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, &[]));
     for (slot, t) in [(&ALBEDO, &albedo), (&RESOLVED, &resolved), (&SKY_CUBE, &cube)] {
-        *slot.lock().unwrap() = Some(Held { copy: Arc::downgrade(t) });
+        *slot.lock().unwrap() = Some(Held::of(t));
     }
     let w = |i: usize| all[i].words.clone();
     let trace = Trace {

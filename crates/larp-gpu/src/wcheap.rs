@@ -665,6 +665,7 @@ pub fn locked(lock: Lock) {
         if lock.mode == 1 {
             object.leave(crate::bufobj::Leave::ReadLock);
         } else {
+            crate::lightalarm::opened(object.start, object.len);
             crate::bufobj::lock_opened(&object);
         }
         return;
@@ -766,6 +767,7 @@ pub fn unlocking(lock: Lock) {
     // title memory, whether the lock's opening was seen or not; before its
     // first use nothing does.
     if let Some(object) = lock_object(&lock) {
+        crate::lightalarm::closing(object.start, object.len);
         crate::bufobj::lock_closing(&object);
         let how = crate::shadow::object_written(&object);
         crate::bufobj::closed(&object, how);

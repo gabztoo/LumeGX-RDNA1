@@ -971,7 +971,8 @@ impl Module {
     ///
     /// A buffer's size query has a non-uniform handle of its own, because AMD's compiler
     /// (`amdxc64`) crashes where it shares the loads' uniform one. It crashes the same way where
-    /// the two handles share one index value, so [`Self::merge`] keeps their indices apart.
+    /// the two handles share one index value, so [`Self::merge`] keeps their indices apart, also
+    /// where each is a join or a sum that comes to the same value.
     fn heap_index_kinds(&self) -> Vec<u8> {
         let mut kinds = vec![0; self.insts.len()];
         for inst in &self.insts {
@@ -1037,7 +1038,9 @@ impl Module {
                                 Some(_) => same = false,
                             }
                         }
-                        if let (true, Some(v)) = (same, one) {
+                        if let (true, Some(v)) = (same, one)
+                            && join_kinds(p, v)
+                        {
                             repl[p as usize] = Some(v);
                             again = true;
                             changed = true;
@@ -1151,6 +1154,7 @@ impl Module {
                 }
                 if passes & FOLD != 0
                     && let Some(v) = self.simplify(i, &mut changed)
+                    && join_kinds(i, v)
                 {
                     repl[i as usize] = Some(v);
                     changed = true;
@@ -1896,6 +1900,60 @@ mod tests {
         };
         assert_eq!(adds(true), 2);
         assert_eq!(adds(false), 1);
+    }
+
+    /// The same of indices that folding makes one value: joins of one value, and sums with 0.
+    #[test]
+    fn folding_keeps_the_indices_of_heap_handles_of_different_kinds_apart() {
+        let indices = |join: bool, nonuniform: bool| {
+            let mut m = Module::default();
+            let (i32t, i1t, void) = (m.int(32), m.int(1), m.void());
+            let main = m.func_ty(void, vec![]);
+            m.function("main", main, None, true);
+            let (entry, side, last) = (m.new_block(), m.new_block(), m.new_block());
+            let lane = m.func_ty(i32t, vec![i32t]);
+            let lane = m.function("dx.op.waveGetLaneIndex", lane, Some(Attr::NoUnwind), false);
+            let handle = m.func_ty(i32t, vec![i32t, i32t, i1t, i1t]);
+            let handle = m.function("dx.op.createHandleFromHeap", handle, Some(Attr::ReadNone), false);
+            let sink = m.func_ty(void, vec![i32t]);
+            let sink = m.function("dx.op.sink", sink, Some(Attr::NoUnwind), false);
+            let (op_lane, op, zero, no) = (m.i32(111), m.i32(218), m.i32(0), m.bool(false));
+            let root = m.call(entry, lane, vec![op_lane]);
+            let odd = m.cmp(entry, pred::NE, root, zero);
+            m.terminate(entry, Term::CondBr(odd, side, last));
+            // (something to do there, so that the branch stays)
+            m.call(side, sink, vec![root]);
+            m.terminate(side, Term::Br(last));
+            let joins = [0; 2].map(|_| if join { Some(m.phi(last, i32t)) } else { None });
+            for (phi, flag) in joins.into_iter().zip([false, nonuniform]) {
+                let index = match phi {
+                    Some(phi) => {
+                        m.set_phi(phi, vec![(root, entry), (root, side)]);
+                        phi
+                    }
+                    None => m.bin(last, Bin::Add, root, zero),
+                };
+                let flag = m.bool(flag);
+                let h = m.call(last, handle, vec![op, index, no, flag]);
+                m.call(last, sink, vec![h]);
+            }
+            m.terminate(last, Term::Ret);
+            m.optimise(ALL);
+            let mut of: Vec<V> = Vec::new();
+            for &i in &m.blocks[last].body {
+                if let Op::Call(f, args) = &m.insts[i as usize].op
+                    && *f as usize == m.funcs.iter().position(|f| f.name == "dx.op.createHandleFromHeap").unwrap()
+                    && !of.contains(&args[1])
+                {
+                    of.push(args[1]);
+                }
+            }
+            of.len()
+        };
+        for join in [true, false] {
+            assert_eq!(indices(join, true), 2, "join {join}");
+            assert_eq!(indices(join, false), 1, "join {join}");
+        }
     }
 
     #[test]

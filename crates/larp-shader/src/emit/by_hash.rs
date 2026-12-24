@@ -21,7 +21,7 @@
 //! - Rules by the program's own hash ([`Rule`], [`WHOLE`], [`IDLE_LDS_READS`], and the
 //!   lowering lists [`ALIKE`], [`HALF_WAVE_LDS`], [`BATCHED_LANE_READS`], [`COUNTED_VIEWS`],
 //!   [`CHOSEN_SAMPLERS`], [`OWN_BARRIERS`], [`ORDERED_VIEWS`], [`EXCHANGED_ADDS`],
-//!   [`CUBE_ARRAYS`], [`LEGACY_ZERO`], [`KEPT_LOOPS`], [`STRIPPED_GONE`]): a
+//!   [`CUBE_ARRAYS`], [`LEGACY_ZERO`], [`KEPT_LOOPS`], [`STATED_WAVE64`], [`FIRE_LISTS`], [`STRIPPED_GONE`]): a
 //!   form chosen for the program in `emit`, or a lowering detail ([`rule`], [`idle_lds_reads`],
 //!   [`lowering`], [`stripped_gone`]: the lists' analyses are general, the lists say for which
 //!   programs they are on). The key is the hash a program is known by ([`hash`]): the first 16 hex digits of the BLAKE3 of
@@ -385,6 +385,18 @@ const LEGACY_ZERO: &[u64] = include!("by_hash/legacy_zero.rs");
 /// entries.
 const KEPT_LOOPS: &[u64] = include!("by_hash/kept_loops.rs");
 
+/// Compute programs that ask for waves of 64 lanes on AMD RDNA 1, though their translation runs in
+/// waves of any size (`lower::stated_wave`): the title wrote them for waves of 64, that card's
+/// driver makes 32 of them when not told, and these are faster with 64. Why these and no others:
+/// with the entries.
+const STATED_WAVE64: &[u64] = include!("by_hash/stated_wave64.rs");
+
+/// Vertex, mesh and pixel programs whose loop over the wave's values has a compute program's limit
+/// (`lower::Lower::round_limit`: 4,096 rounds) in place of their stage's 128 or 256: with right data
+/// it needs more. All others keep their stage's: with data that is not there yet, longer loops in
+/// them lost the card. Why these: with the entries.
+const FIRE_LISTS: &[u64] = include!("by_hash/fire_lists.rs");
+
 /// The lowering details switched on for one program. The default switches nothing on.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Lowering {
@@ -410,6 +422,10 @@ pub(super) struct Lowering {
     pub legacy_zero: bool,
     /// [`KEPT_LOOPS`].
     pub kept_loops: bool,
+    /// [`STATED_WAVE64`], on a host it is for.
+    pub stated_wave64: bool,
+    /// [`FIRE_LISTS`].
+    pub fire_lists: bool,
     /// Table view containing a scalar unsigned UAV: user-data index and table dword.
     pub uint_buffer: Option<(u8, u32)>,
 }
@@ -432,6 +448,8 @@ fn lowering_of(h: u64) -> Lowering {
         cube_array: CUBE_ARRAYS.iter().find(|e| e.0 == h).map(|e| e.1),
         legacy_zero: LEGACY_ZERO.contains(&h),
         kept_loops: KEPT_LOOPS.contains(&h),
+        stated_wave64: STATED_WAVE64.contains(&h) && super::lower::host_rdna1() && super::lower::host_runs_wave64(),
+        fire_lists: FIRE_LISTS.contains(&h),
         // The shadow and raster classifiers access packed tile flags through R32_UINT.
         uint_buffer: matches!(h, 0x9991e29feaa26e3e | 0x67353810417f6c19 | 0x4e9b58cc637d9272)
             .then_some((4, 480)),
@@ -453,6 +471,8 @@ thread_local! {
             cube_array: None,
             legacy_zero: false,
             kept_loops: false,
+            stated_wave64: false,
+            fire_lists: false,
             uint_buffer: None,
         }) };
 }
@@ -598,7 +618,7 @@ pub fn rules_for_code(container: &[u8], code: Option<(usize, u64)>) -> [u8; 32] 
     if l != Lowering::default() {
         let Lowering {
             alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds, cube_array,
-            legacy_zero, kept_loops, uint_buffer,
+            legacy_zero, kept_loops, stated_wave64, fire_lists, uint_buffer,
         } = l;
         f.u64(4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
@@ -628,6 +648,12 @@ pub fn rules_for_code(container: &[u8], code: Option<(usize, u64)>) -> [u8; 32] 
         }
         if kept_loops {
             f.u64(11);
+        }
+        if stated_wave64 {
+            f.u64(14);
+        }
+        if fire_lists {
+            f.u64(15);
         }
         any = true;
     }
@@ -723,6 +749,37 @@ mod cascade_tests {
 
 
 
+}
+
+#[cfg(test)]
+mod stated_wave64_tests {
+    use super::STATED_WAVE64;
+
+    /// Nine programs, each once, and not the meshlet culling that the card's compiler can get wrong with 64 lanes.
+    #[test]
+    fn the_programs_that_ask_for_64_lanes() {
+        assert_eq!(STATED_WAVE64.len(), 9);
+        for (i, h) in STATED_WAVE64.iter().enumerate() {
+            assert!(!STATED_WAVE64[..i].contains(h), "{h:016x} twice");
+        }
+        assert!(!STATED_WAVE64.contains(&0x9f01_7d90_1137_7efa));
+    }
+}
+
+#[cfg(test)]
+mod fire_lists_tests {
+    use super::{FIRE_LISTS, lowering_of};
+
+    /// The map of fires' three programs and the seventeen of burning plants, each once.
+    #[test]
+    fn the_programs_with_lists_of_fires() {
+        assert_eq!(FIRE_LISTS.len(), 20);
+        for (i, h) in FIRE_LISTS.iter().enumerate() {
+            assert!(!FIRE_LISTS[..i].contains(h), "{h:016x} twice");
+            assert!(lowering_of(*h).fire_lists);
+        }
+        assert!(!lowering_of(0x9634_f40f_4b7a_835f).fire_lists); // PS_Cable: a round a value
+    }
 }
 
 #[cfg(test)]

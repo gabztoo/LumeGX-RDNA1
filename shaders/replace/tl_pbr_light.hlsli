@@ -44,6 +44,10 @@
     const float3 Ln = float3(il * Lv.x, il * Lv.y, il * Lv.z);
     const uint type = r10.z >> 30;
     const bool st1 = (stencil & 3u) == 1u;
+    // Worked out here, not where the light's type first needs them: on RDNA1 the compiler makes a faster
+    // program of it. (To leave a light out here by its range or cone, before its shadow is read, is slower.)
+    const float f0c = U(h_lo(r00.w));
+    const float dDL = mad(D.z, Lv.z, mad(D.x, Lv.x, D.y * Lv.y));
 
     float vis = 0.0f;
     if ((r10.z & 0x20000u) == 0u || st1) {
@@ -59,7 +63,7 @@
                 float cp = 1.0f;
                 uint r3c = ld1(lr, rb + 60u);
                 if (!(r3c < 0x1000000u)) {
-                    uint n = r3c >> 24, k = 0u;
+                    uint n = min(r3c >> 24, 11u), k = 0u; // (a record has room for 11, 32 bytes each from 0x90 to 0x1f0; one not written yet says up to 255)
                     do {
                         float4 pl = ldf4(lr, rb + 0xa0u + (k << 5));
                         float t = saturate(mad(-Lv.z, pl.z, mad(-Lv.x, pl.x, -Lv.y * pl.y)) + pl.w);
@@ -120,7 +124,6 @@
 #else
         if (lg(vis2, 0.0f)) {
 #endif
-            const float dDL = mad(D.z, Lv.z, mad(D.x, Lv.x, D.y * Lv.y));
             const float s75 = U(h_lo(r50.x)), s28 = U(h_hi(r50.x));
             const float r2l = U(s70 * s70);
             uint4 r30 = ld4(lr, rb + 0x30u);
@@ -134,7 +137,6 @@
                 float sq = sqrt(lodS);
                 lodS = mad(t, lodS - sq, sq);
             }
-            const float f0c = U(h_lo(r00.w));
             lodS = lodk * lodS;
             const float NL = mad(N.z, Ln.z, mad(N.x, Ln.x, N.y * Ln.y));
             const float f3c = U(h_lo(r30.w));

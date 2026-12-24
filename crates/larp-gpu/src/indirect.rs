@@ -52,8 +52,8 @@ cbuffer Record : register(b0) {
     uint records;
     uint args_offset;
     // Bit 0: a count buffer bounds the records. Bit 2: one dispatch,
-    // written as SPLIT records of at most 65,535 groups in x each. Bit 3:
-    // the check below.
+    // written as `parts` records of at most 65,535 groups in x each. Bit 3:
+    // the check below. Bit 12: draws bounded alone (`bound_alone`).
     uint has_count;
     // (In the check: the program's tag.)
     uint count_offset;
@@ -61,17 +61,15 @@ cbuffer Record : register(b0) {
     // (`crate::meshrecords`): each record's groups in parts of at most
     // per_part, each part written as a dispatch (its groups) and a draw
     // (corners vertices, its groups as instances), RECORD_WORDS words a part;
-    // parts of them a record (`record_parts`).
+    // parts of them a record (`record_parts`). Of a split dispatch: its parts.
     uint per_part;
     uint corners;
     uint parts;
     // Bit 6 of has_count, with bit 4: the records batched (`crate::draw`
     // `State::flush_mesh`): one part a record, its records' place taken
-    // from `alloc[0]` (rb bytes a group, from ring_lo/ring_hi on, at most
-    // ring_bytes), its address written before the dispatch's and the
-    // draw's words, BATCH_WORDS words a record. Bit 7: the batch's start,
-    // `alloc[0]` back to rb's bytes, or with bit 8 left where the batch
-    // before ended (the second of a pair takes what the first left). Bit 10,
+    // from the counter of `pair` (rb bytes a group, from ring_lo/ring_hi on,
+    // at most ring_bytes), its address written before the dispatch's and
+    // the draw's words, BATCH_WORDS words a record. Bit 10,
     // in a batched record: a second set of arguments follows those of all
     // the records, with the groups of a record the ring had no room for, at
     // the ring's start (empty for the others): it runs after the batch,
@@ -83,6 +81,11 @@ cbuffer Record : register(b0) {
     uint ring_hi;
     uint ring_bytes;
     uint spare;
+    // A pair of batches: the first one's records start at the ring's start,
+    // the second takes what the first left (bit 11 of has_count). Bits 0 to
+    // 15: its counter, bits 24 to 31: a tag, 1 to 255, which the pair that
+    // had the counter before it did not have.
+    uint pair;
 };
 StructuredBuffer<uint> src_args : register(t0);
 StructuredBuffer<uint> count_buf : register(t1);
@@ -95,14 +98,17 @@ static const uint BUDGET = 1u << 27;
 static const uint MOST_DRAW = 1u << 23;
 // Groups of one dispatch; more run empty.
 static const uint GROUPS = 1u << 20;
-static const uint SPLIT = 2;
 static const uint RECORD_WORDS = 8;
 static const uint BATCH_WORDS = 12;
-// Word 0: the batch's place in the ring, word 1: all its records asked for,
-// both in ROOM bytes. From PLACES on: each record's place in bytes (word
-// PLACES - 1 stays 0).
+// From PLACES on: each record's place in bytes (word PLACES - 1 stays 0).
+// From COUNTERS on, four words a counter: what of the ring a pair has taken,
+// then what its first and its second batch asked for, in ROOM bytes. The
+// high byte of each is the tag of the pair that wrote it; with another
+// pair's the word counts as 0, so that nothing has to set it back.
 RWStructuredBuffer<uint> alloc : register(u2);
 static const uint PLACES = 16;
+static const uint COUNTERS = 2064;
+static const uint TAG = 0xff000000u;
 // Bit 9 of has_count: a whole batch in one dispatch, one record a thread.
 // Per record: args offset, count offset, has count, place index, groups a
 // part, corners, bytes a group.
@@ -133,13 +139,6 @@ groupshared uint room_whole;
 groupshared uint spots[64];
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
-    if ((has_count & 128u) != 0) {
-        if (id.x == 0) {
-            if ((has_count & 256u) == 0) alloc[0] = rb / ROOM;
-            alloc[1] = 0u;
-        }
-        return;
-    }
     uint eff_count = records;
     // Bit 3: the check of one dispatch record executed as made (one group,
     // diagnostics): budget word 7 counts a record that asks more than
@@ -160,6 +159,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         eff_count = 0;
     }
     bool split = (has_count & 4u) != 0;
+    bool alone = (has_count & 4096u) != 0;
     if ((has_count & 1u) != 0) {
         eff_count = min(eff_count, count_buf[count_offset / 4u]);
     }
@@ -213,19 +213,43 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         uint instances = min(want.y, (1u << 26) / max(count, 1u));
         cost = count * instances;
         draw_counts = uint2(count, instances);
+        if (alone) {
+            // Whole or not at all, by itself alone: nothing of the list's
+            // budget. Budget word 12 counts those left out, the ones after
+            // hold the first one's words (`left_out`).
+            uint2 given = uint2(src_args[src_at], src_args[src_at + 1u]);
+            draw_counts = given;
+            cost = 0u;
+            if (given.y > MOST_DRAW / max(given.x, 1u)) {
+                draw_counts = uint2(0, 0);
+                uint before;
+                InterlockedAdd(budget[12], 1u, before);
+                if (before == 0u) {
+                    for (uint w = 0; w < 4u; w++) budget[13u + w] = src_args[src_at + w];
+                }
+            }
+        }
     } else if (active && rkind == 2) {
         uint3 given = uint3(src_args[src_at], src_args[src_at + 1u], src_args[src_at + 2u]);
         uint3 g = min(given, uint3(65535u, 65535u, 65535u));
-        // In parts: one dimension, and not the garbage of an argument
-        // nothing wrote.
-        if (split && g.y <= 1u && g.z <= 1u && given.x <= SPLIT * 65535u) {
-            g.x = given.x;
+        // In parts: one dimension. What the parts do not hold is left out, and
+        // told in budget word 4 (`past_the_parts`). An argument nothing wrote
+        // keeps its garbage up to here and runs empty below.
+        if (split && g.y == 1u && g.z == 1u) {
+            g.x = given.x > GROUPS ? given.x : min(given.x, parts * 65535u);
+            if (given.x > g.x) {
+                uint told;
+                InterlockedMax(budget[4], given.x, told);
+            }
         }
         // x * y fits 32 bits; the whole count may not.
         if (g.z != 0 && g.x * g.y > GROUPS / g.z) {
             g = uint3(0, 0, 0);
         }
-        cost = g.x * g.y * g.z * 64u;
+        // (a split one is bounded by its parts, and one that fills the screen
+        // takes an eighth of the budget: not charged, or those after it in
+        // the list would run empty)
+        cost = split ? 0u : g.x * g.y * g.z * 64u;
         groups = g;
     } else if (active) {
         // Mesh dispatches: the console's are one-dimensional.
@@ -364,21 +388,36 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             uint total = 0;
             [unroll] for (uint j = 0; j < 8; ++j) total += room_sums[j];
             uint end = ring_bytes / ROOM;
+            uint tag = pair & TAG;
+            uint taken = COUNTERS + 4u * (pair & 0xffffu);
+            uint held = 0;
             uint at = 0;
             room_whole = total == 0u ? 1u : 0u;
             if (total != 0u) {
+                uint word = taken + ((has_count & 2048u) != 0 ? 2u : 1u);
                 uint was;
-                InterlockedAdd(alloc[1], total, was);
-                InterlockedMax(budget[11], was + total, was);
-                InterlockedOr(alloc[0], 0, at);
+                InterlockedOr(alloc[word], 0, was);
+                uint asked;
+                [loop] while (true) {
+                    asked = min(((was & TAG) == tag ? was & ~TAG : 0u) + min(total, ~TAG), ~TAG);
+                    uint old;
+                    InterlockedCompareExchange(alloc[word], was, tag | asked, old);
+                    if (old == was) break;
+                    was = old;
+                }
+                InterlockedMax(budget[11], asked, was);
+                // (`held`: the word as it is, `at`: what it says)
+                InterlockedOr(alloc[taken], 0, held);
+                at = (held & TAG) == tag ? held & ~TAG : 0u;
                 while (at <= end && end - at >= total) {
                     uint old;
-                    InterlockedCompareExchange(alloc[0], at, at + total, old);
-                    if (old == at) {
+                    InterlockedCompareExchange(alloc[taken], held, tag | (at + total), old);
+                    if (old == held) {
                         room_whole = 1u;
                         break;
                     }
-                    at = old;
+                    held = old;
+                    at = (held & TAG) == tag ? held & ~TAG : 0u;
                 }
             }
             room_at = at;
@@ -397,9 +436,10 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
                     }
                     if (next == at) break;
                     uint old;
-                    InterlockedCompareExchange(alloc[0], at, next, old);
-                    if (old == at) break;
-                    at = old;
+                    InterlockedCompareExchange(alloc[taken], held, tag | next, old);
+                    if (old == held) break;
+                    held = old;
+                    at = (held & TAG) == tag ? held & ~TAG : 0u;
                 }
                 uint was;
                 if (again) InterlockedAdd(budget[3], lost, was);
@@ -518,7 +558,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             return;
         }
         if (split) {
-            for (uint part = 0; part < SPLIT; part++) {
+            for (uint part = 0; part < parts; part++) {
                 uint before = part * 65535u;
                 uint x = groups.x > before ? min(groups.x - before, 65535u) : 0u;
                 dst_args[dst_at + part * 3u] = x;
@@ -673,30 +713,180 @@ fn validate_layout(
     (bytes <= u64::from(u32::MAX)).then_some(bytes)
 }
 
-/// The parts [`bound_split`] makes of a dispatch, the most groups of each,
-/// and the bytes between them.
-pub(crate) const SPLIT: u32 = 2;
+/// The words of a list's budget and of what the clamp notes beside it (`HostList::budget`).
+pub(crate) const BUDGET_WORDS: usize = 17;
+
+/// The most groups of one part of a dispatch [`bound_split`] splits, and the bytes between parts.
 pub(crate) const PART: u32 = 65_535;
 pub(crate) const PART_BYTES: u64 = 12;
+/// The most parts of one dispatch: the 2^20 groups the clamp lets a dispatch have.
+const MOST_PARTS: u32 = 16;
+
+/// Parts of the widest split dispatch that asked for more than it was given, so far in the run
+/// ([`past_the_parts`]).
+static PARTS_ASKED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// A list's last run had a split dispatch of `asked` groups in x, more than its parts held: the
+/// ones after are given parts enough, up to the most, and the log says so once. 0: none had.
+pub(crate) fn past_the_parts(asked: u32) {
+    if asked == 0 {
+        return;
+    }
+    PARTS_ASKED.fetch_max(asked.div_ceil(PART).min(MOST_PARTS), std::sync::atomic::Ordering::Relaxed);
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        tracing::warn!(
+            groups = asked,
+            most = MOST_PARTS * PART,
+            "indirect dispatch: more groups than the parts made for it hold; the rest was left out this \
+             frame, and later ones get as many parts as that takes, up to the most"
+        );
+    });
+}
+
+/// The parts an indirect dispatch of program `hash` runs in while the title renders at `render`
+/// (`None`: it has asked for no size, as with its own upscaler, whose two thirds of a 2160p output
+/// are taken then): 1, as the title made it.
+///
+/// The width of a record is not known while recording, only what its program's records can come to
+/// at that size: `n` groups for each 16x16 tile of the picture ([`OVER`], [`WIDE`]). Each part
+/// costs an execution, empty or not, so there are no more than that takes.
+pub(crate) fn parts_of(hash: &str, render: impl FnOnce() -> Option<[u32; 2]>) -> u32 {
+    let (tile_groups, wider, least) = if OVER.binary_search(&hash).is_ok() {
+        // (two at least: some of them grow with what is in the picture, not with its size)
+        // The target of the wet in-scattering is 32 pixels wider than the picture.
+        if FINAL_GATHER.contains(&hash) { (8, 0, 2) } else { (4, 32, 2) }
+    } else if let Ok(i) = WIDE.binary_search_by(|(h, _)| (*h).cmp(hash)) {
+        (WIDE[i].1, 0, 1)
+    } else {
+        return 1;
+    };
+    let [width, height] = render().unwrap_or([2560, 1440]);
+    let groups = u64::from(width.saturating_add(wider).div_ceil(16)) * u64::from(height.div_ceil(16)) * tile_groups;
+    let parts = groups.div_ceil(u64::from(PART)).clamp(least, u64::from(MOST_PARTS)) as u32;
+    if parts == 1 { 1 } else { parts.max(PARTS_ASKED.load(std::sync::atomic::Ordering::Relaxed)) }
+}
 
 /// Records, in `list`, the non-destructive clamp of the record at `src` of
 /// one dispatch that a program with a group base runs
 /// (`larp_shader::emit::USER_GROUP_BASE`), one of [`OVER`], into a
-/// device-local scratch buffer ([`record_clamp_at`]): [`SPLIT`]
-/// records follow each
+/// device-local scratch buffer ([`record_clamp_at`]): `parts`
+/// ([`parts_of`]) records follow each
 /// other in the scratch buffer, of which the first has the first [`PART`]
 /// groups in x and the next the ones after (empty if there are none). The
 /// console runs 115,200 groups in one dispatch (the title's final
 /// gather of indirect light: 8 for each 16x16 tile of 2560x1440); clamped
 /// to what the host runs, the tiles at the bottom of the screen kept what
 /// they showed before. The scratch buffer, and where in it the records are.
-pub(crate) fn bound_split(list: &HostList, src: (&ID3D12Resource, u64)) -> Option<(ID3D12Resource, u64)> {
+pub(crate) fn bound_split(list: &HostList, src: (&ID3D12Resource, u64), parts: u32) -> Option<(ID3D12Resource, u64)> {
     let spec = (2, 12, 1);
     validate_layout(spec, src.1, None)?;
     let (c, budget) = (clamp()?, list.budget()?);
-    let bytes = u64::from(SPLIT) * PART_BYTES;
+    let bytes = u64::from(parts) * PART_BYTES;
     let (dst, at) = list.indirect_slot(bytes)?;
-    clamp_into_at(list, c, (&dst, at), budget, src, None, spec, IN_PARTS, [0; 8]).then_some((dst, at))
+    clamp_into_at(list, c, (&dst, at), budget, src, None, spec, IN_PARTS, [0, 0, parts, 0, 0, 0, 0, 0, 0]).then_some((dst, at))
+}
+
+/// `LARP_INDIRECT_CLAMP`: which indirect draws and dispatches are bounded before the card reads
+/// their record, beside those that run in parts and the mesh ones run as records. For a card that
+/// is lost in an indirect draw: a record nothing wrote asks for billions of vertices.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Which {
+    /// `0`.
+    Nothing,
+    /// Those of [`ALONE`] (the default).
+    Alone,
+    /// `1`: every one.
+    All,
+}
+
+impl Which {
+    fn of(asked: Option<&str>) -> Self {
+        match asked.map(str::trim) {
+            Some("0") => Self::Nothing,
+            Some("1") => Self::All,
+            _ => Self::Alone,
+        }
+    }
+}
+
+fn clamped() -> Which {
+    static HOW: std::sync::OnceLock<Which> = std::sync::OnceLock::new();
+    *HOW.get_or_init(|| {
+        let how = Which::of(std::env::var("LARP_INDIRECT_CLAMP").ok().as_deref());
+        match how {
+            Which::Nothing => tracing::info!("indirect draws: none is bounded alone (LARP_INDIRECT_CLAMP=0)"),
+            Which::Alone => {}
+            Which::All => {
+                tracing::info!("indirect draws and dispatches: every record is bounded first (LARP_INDIRECT_CLAMP=1)");
+            }
+        }
+        how
+    })
+}
+
+/// Every record is bounded.
+pub(crate) fn clamp_all() -> bool {
+    clamped() == Which::All
+}
+
+/// The programs whose draw's record is bounded by itself ([`bound_alone`]): a compute pass each and
+/// a barrier, so only where a card was lost in the draw.
+///
+/// The depth of field's tiles put on the picture: one draw a frame, its count of tiles made on the
+/// card. The most the title can ask for, a tile for 8x8 pixels at 4320p, is 3.1 million indices.
+const ALONE: &[&str] = &["456f02b52910aabc"];
+
+/// The draw of a pipeline of these programs is bounded alone.
+pub(crate) fn alone<'a>(mut programs: impl Iterator<Item = &'a str>) -> bool {
+    programs.any(|hash| ALONE.contains(&hash)) && clamped() != Which::Nothing
+}
+
+/// [`bound`] for a draw of [`ALONE`]: the same record, or one that draws nothing if it asks for
+/// more vertices than any of the title's draws has. Those are told ([`left_out`]).
+pub(crate) fn bound_alone(
+    list: &HostList,
+    src: (&ID3D12Resource, u64),
+    count: Option<(&ID3D12Resource, u64)>,
+    spec: (u32, u32, u32),
+) -> Option<(ID3D12Resource, u64)> {
+    let bytes = validate_layout(spec, src.1, count.map(|c| c.1)).filter(|&b| b > 0)?;
+    let (c, budget) = (clamp()?, list.budget()?);
+    let (dst, at) = list.indirect_slot(bytes)?;
+    clamp_into_at(list, c, (&dst, at), budget, src, count, spec, BY_ITSELF, [0; 9]).then_some((dst, at))
+}
+
+/// A list's last run left out `records` draws of [`ALONE`], `first` the first one's words: said
+/// once, with the values.
+pub(crate) fn left_out(records: u32, first: [u32; 4]) {
+    if let Some(said) = said_of(records, first) {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| tracing::warn!(program = ALONE[0], "{said}"));
+    }
+}
+
+fn said_of(records: u32, [count, instances, first, next]: [u32; 4]) -> Option<String> {
+    (records > 0).then(|| {
+        format!(
+            "indirect draw left out: its record asks for more than any draw of the game's, as one nothing wrote \
+             does ({records} so; the first: count {count:#x}, instances {instances:#x}, then {first:#x}, {next:#x})"
+        )
+    })
+}
+
+/// Records, in `list`, the clamp of the records `spec` (kind, bytes apart, how many) at `src` into
+/// a place of the list's scratch buffer, `count` bounding them: the same records within the
+/// bounds above, laid out as the title's. The scratch buffer, and where in it they are.
+pub(crate) fn bound(
+    list: &HostList,
+    src: (&ID3D12Resource, u64),
+    count: Option<(&ID3D12Resource, u64)>,
+    spec: (u32, u32, u32),
+) -> Option<(ID3D12Resource, u64)> {
+    let bytes = validate_layout(spec, src.1, count.map(|c| c.1)).filter(|&b| b > 0)?;
+    let (c, budget) = (clamp()?, list.budget()?);
+    let (dst, at) = list.indirect_slot(bytes)?;
+    clamp_into_at(list, c, (&dst, at), budget, src, count, spec, 0, [0; 9]).then_some((dst, at))
 }
 
 /// Bytes the clamp writes for one part of a mesh record run as records
@@ -752,7 +942,7 @@ pub(crate) fn mesh_records_args(
     let bytes = u64::from(records) * u64::from(parts) * RECORD_PART_BYTES;
     let (dst, at) = list.indirect_slot(bytes)?;
     let how = if indexed { RECORDS | RECORDS_INDEXED } else { RECORDS };
-    clamp_into_at(list, c, (&dst, at), budget, src, count, spec, how, [per_part, corners, parts, 0, 0, 0, 0, 0])
+    clamp_into_at(list, c, (&dst, at), budget, src, count, spec, how, [per_part, corners, parts, 0, 0, 0, 0, 0, 0])
         .then_some((dst, at))
 }
 
@@ -770,6 +960,11 @@ pub(crate) const BATCH_DRAW_WORDS_AT: u64 = 28;
 const PLACES: u64 = 16;
 pub(crate) const MOST_PLACES: usize = 1024;
 const PLACE_WORDS: usize = 2 * MOST_PLACES;
+/// The pairs' counters after them, four words each (`COUNTERS` in the clamp).
+const PAIR_COUNTERS: u32 = 2048;
+const COUNTERS_AT: usize = PLACES as usize + PLACE_WORDS;
+const _: () = assert!((COUNTERS_AT + 4 * PAIR_COUNTERS as usize) * 4 <= PLACE_BYTES as usize);
+const PLACE_BYTES: u64 = 1 << 16;
 
 /// Address of record `k`'s place word, or of a word that is always 0.
 pub(crate) fn mesh_place(k: Option<usize>) -> Option<u64> {
@@ -777,16 +972,20 @@ pub(crate) fn mesh_place(k: Option<usize>) -> Option<u64> {
     alloc_gpu().map(|a| a + 4 * word)
 }
 
-/// The batched records' allocation words (words 0 and 1: what of the ring a
-/// batch has taken and asked for, in 256 bytes), made on first use: 64 KiB, zeroed by D3D12.
 fn alloc_gpu() -> Option<u64> {
+    place_words().map(|(_, gpu)| *gpu)
+}
+
+/// The batched records' place words and counters, and their address, made on first use and zeroed
+/// by D3D12.
+pub(crate) fn place_words() -> Option<&'static (ID3D12Resource, u64)> {
     static MADE: crate::madeonce::MadeOnce<(ID3D12Resource, u64)> = crate::madeonce::MadeOnce::new();
-    MADE.get_or_try("mesh records' batch allocation", crate::shortmem::Of::Card, 1 << 16, || {
+    MADE.get_or_try("mesh records' batch allocation", crate::shortmem::Of::Card, PLACE_BYTES, || {
         let host = host().ok_or(crate::madeonce::Not::Off)?;
         let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-            Width: 1 << 16,
+            Width: PLACE_BYTES,
             Height: 1,
             DepthOrArraySize: 1,
             MipLevels: 1,
@@ -807,33 +1006,34 @@ fn alloc_gpu() -> Option<u64> {
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
         Ok((buffer, gpu))
     })
-    .map(|(_, gpu)| *gpu)
 }
 
-/// Records, in `list`, the start of a batch of mesh records: the ring's
-/// place back to 0, or with `after` left where the list's batch before
-/// ended (the caller orders it before the batch's clamps).
-pub(crate) fn mesh_records_batch_start(list: &HostList, after: bool) -> bool {
-    let (Some(c), Some(budget), Some(alloc)) = (clamp(), list.budget(), alloc_gpu()) else {
-        return false;
-    };
-    let mut constants = [0u32; CONSTANTS];
-    constants[4] = if after { BATCH_START | BATCH_AFTER } else { BATCH_START };
-    // SAFETY: an open list; our root signature and pipeline; live buffers.
-    unsafe {
-        let l = &list.list();
-        l.SetComputeRootSignature(&c.root);
-        l.SetPipelineState(&c.pso);
-        l.SetComputeRoot32BitConstants(0, CONSTANTS as u32, constants.as_ptr().cast(), 0);
-        l.SetComputeRootShaderResourceView(1, budget);
-        l.SetComputeRootShaderResourceView(2, budget);
-        l.SetComputeRootUnorderedAccessView(3, budget);
-        l.SetComputeRootUnorderedAccessView(4, budget);
-        l.SetComputeRootUnorderedAccessView(5, alloc);
-        l.SetComputeRootShaderResourceView(6, budget);
-        l.Dispatch(1, 1, 1);
+/// Two batches that share the ring, or one alone: what their records take is counted in words of
+/// their own ([`place_words`]), which need no setting back: a word another pair wrote counts as 0.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub(crate) struct Pair {
+    /// `pair` in the clamp.
+    word: u32,
+    /// The batch is the second: it takes what the first left.
+    pub second: bool,
+}
+
+impl Pair {
+    /// The next pair, on its first batch.
+    pub(crate) fn next() -> Self {
+        static PAIRS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        Self::numbered(PAIRS.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
     }
-    true
+
+    /// The counters go round (some thirty frames of play), and with each round the tag changes: it
+    /// comes back after 255 rounds.
+    fn numbered(n: u32) -> Self {
+        Self { word: (n % PAIR_COUNTERS) | ((1 + n / PAIR_COUNTERS % 255) << 24), second: false }
+    }
+
+    fn how(self) -> u32 {
+        if self.second { SECOND_OF_PAIR } else { 0 }
+    }
 }
 
 /// Records, in `list`, the clamp of one mesh dispatch record at `src`
@@ -854,6 +1054,7 @@ pub(crate) fn mesh_records_batch_args(
     (per_part, corners, rb): (u32, u32, u32),
     (ring, ring_bytes): (u64, u64),
     k: usize,
+    pair: Pair,
     again: bool,
 ) -> Option<Clamped> {
     let spec = (10, stride, 1);
@@ -872,8 +1073,9 @@ pub(crate) fn mesh_records_batch_args(
         (ring >> 32) as u32,
         ring_bytes.min(u64::from(u32::MAX)) as u32,
         k.min(PLACE_WORDS - 1) as u32,
+        pair.word,
     ];
-    let how = RECORDS | RECORDS_BATCHED | if again { RECORDS_AGAIN } else { 0 };
+    let how = RECORDS | RECORDS_BATCHED | pair.how() | if again { RECORDS_AGAIN } else { 0 };
     record_clamp_at(c, &list.list(), (&dst, at), budget, src, count, spec, how, words)
         .then_some((dst, at, at + BATCH_RECORD_BYTES))
 }
@@ -909,12 +1111,13 @@ pub(crate) fn mesh_batch_clamps(
     list: &HostList,
     items: &[FoldItem<'_>],
     (ring, ring_bytes): (u64, u64),
+    pair: Pair,
     again: bool,
 ) -> Vec<Option<Clamped>> {
     if !fold_on() {
         return items
             .iter()
-            .map(|it| mesh_records_batch_args(list, it.src, it.count, it.stride, it.sizes, (ring, ring_bytes), it.k, again))
+            .map(|it| mesh_records_batch_args(list, it.src, it.count, it.stride, it.sizes, (ring, ring_bytes), it.k, pair, again))
             .collect();
     }
     let mut out: Vec<Option<Clamped>> = (0..items.len()).map(|_| None).collect();
@@ -998,7 +1201,7 @@ pub(crate) fn mesh_batch_clamps(
             first.stride,
             n as u32,
             0,
-            RECORDS | RECORDS_BATCHED | RECORDS_FOLDED | if again { RECORDS_AGAIN } else { 0 },
+            RECORDS | RECORDS_BATCHED | RECORDS_FOLDED | pair.how() | if again { RECORDS_AGAIN } else { 0 },
             0,
             first.sizes.0.min(most_record_groups()),
             first.sizes.1,
@@ -1008,6 +1211,7 @@ pub(crate) fn mesh_batch_clamps(
             (ring >> 32) as u32,
             ring_bytes.min(u64::from(u32::MAX)) as u32,
             0,
+            pair.word,
         ];
         // SAFETY: a live D3D12 buffer resource.
         let dst_gpu = unsafe { dst.GetGPUVirtualAddress() } + at;
@@ -1021,25 +1225,25 @@ pub(crate) fn mesh_batch_clamps(
 /// Words of the clamp's constants (`b0`): the mesh records' three
 /// ([`mesh_records_args`]: groups a part, vertices a draw, parts a record),
 /// then the batched records' five ([`mesh_records_batch_args`]: bytes a
-/// group, the ring's address and bytes, one spare).
-const CONSTANTS: usize = 14;
+/// group, the ring's address and bytes, one spare) and their pair ([`Pair`]).
+const CONSTANTS: usize = 15;
 
 /// Bits of the clamp's `has_count`.
 const IN_PARTS: u32 = 4;
+/// Draws bounded alone ([`bound_alone`]).
+const BY_ITSELF: u32 = 4096;
 /// Mesh records ([`mesh_records_args`]).
 const RECORDS: u32 = 16;
 /// With [`RECORDS`]: each part's draw is indexed, `corners` indices a group in one instance.
 const RECORDS_INDEXED: u32 = 32;
 /// With [`RECORDS`]: batched records ([`mesh_records_batch_args`]).
 const RECORDS_BATCHED: u32 = 64;
-/// The start of a batch: the ring's place back to 0 ([`mesh_records_batch_start`]).
-const BATCH_START: u32 = 128;
-/// With [`BATCH_START`]: left where the batch before ended.
-const BATCH_AFTER: u32 = 256;
 /// With [`RECORDS_BATCHED`]: the whole batch in one dispatch ([`mesh_batch_clamps`]).
 const RECORDS_FOLDED: u32 = 512;
 /// With [`RECORDS_BATCHED`]: and the arguments of a second run for what the ring has no room for.
 const RECORDS_AGAIN: u32 = 1024;
+/// With [`RECORDS_BATCHED`]: the second batch of its pair ([`Pair::second`]).
+const SECOND_OF_PAIR: u32 = 2048;
 /// The check of a record executed as made ([`record_check`]).
 #[cfg(feature = "diagnostics")]
 const CHECK: u32 = 8;
@@ -1073,6 +1277,9 @@ pub(crate) enum Bound {
 /// lamps' shadow masks are cleaned up by other programs with traced lamp
 /// shadows set on, and by programs of one tile a group instead of two.
 /// By hash, in order.
+///
+/// The final gathers ([`FINAL_GATHER`]) ask for 8 groups a 16x16 tile, 259,200 at a native 2160p
+/// render size; the others whose record follows the picture for 4.
 const OVER: &[&str] = &[
     "04e36794ef6fdf63", // DenoiseShadowMask: as 0ea6fac38d096770
     "0ea6fac38d096770", // DenoiseShadowMaskLDSPacked: by content
@@ -1112,6 +1319,64 @@ const OVER: &[&str] = &[
     "dcfecfae48dceed5", // FinalGather_1_0_0_1: as 940c2635dc1312f4
     "e4a9f58e3acfcf7b", // ProjDecalResolve_Scalarized
     "fbfcd5cf080a1ed0", // FinalGather_1_0_0_0: as 940c2635dc1312f4
+];
+
+/// The final gathers of indirect light among [`OVER`], one for each set of the player's settings.
+const FINAL_GATHER: &[&str] = &[
+    "1990de5f0da40d2e", "20b29129b7ef19a1", "280ca1bc1c661b09", "2dc364df5d3278b8", "4ffbe3ba14ce55f2",
+    "50d8d611c254e5ed", "6a6ba6d64dfab671", "6f2179fb967ad15a", "6f6258015564a908", "743d27046a4314fb",
+    "940c2635dc1312f4", "c940b98b5601d7a8", "d0e2a82c01b3fdf1", "d19c3febe49c9d35", "dcfecfae48dceed5",
+    "fbfcd5cf080a1ed0",
+];
+
+/// The programs whose record fits [`PART`] at the usual render sizes and can pass it at larger
+/// ones, with the most groups they take for each 16x16 tile of the picture; run in parts only at a
+/// size where that passes [`PART`] ([`parts_of`]). By hash, in order.
+///
+/// - 8: a group for 32 rays, a ray a pixel (the reflections' traces, the probes' rays, the sun
+///   shadow's rays at full rate, whose programs take an eighth of the group's number for the tile).
+/// - 4: a group for an 8x8 tile of a list (the reflections' passes over their tiles, the blur and
+///   history of their denoiser), or the sun shadow's rays at half rate.
+/// - 2: the sun shadow's rays at a quarter, and those of distant shadows.
+const WIDE: &[(&str, u64)] = &[
+    ("03e3e26783a5799b", 4), // RayBudgeting_Cull_RayBinning
+    ("049459e0c78e0d50", 4), // RayPrePass_Water
+    ("0873f80dd84a3c5c", 8), // RaytraceShadows_Mixed
+    ("08e50a381bf0a55d", 8), // RaytraceVBuffer_RayBinning_ShaderBinning_Shared
+    ("09a73f5bcb3ee2e8", 4), // RayBudgeting_Fill
+    ("0fa0a1fcb90a8d21", 8), // RaytraceVBuffer_ShaderBinning
+    ("11276d0c8bbe180a", 4), // RayPrePass_Water_SSR
+    ("1250dc0656b3c091", 8), // RTShadowTrace32TemporalHQ_Tiled
+    ("22f3f0f74693bff9", 2), // RTShadowTrace32TemporalHQ_OneOver4RPP_TiledFarOnly
+    ("2d16a9b30ad8b6bb", 4), // BilateralBlurAndUpdateHistory
+    ("306e8053bb5c7b83", 8), // ScreenProbes_TraceRays_RayBinning_BVH_Shared_ShaderBinning_WithFar
+    ("381ef16494cc782d", 8), // RaytraceVBuffer_ShaderBinning_WithFar
+    ("3adb6fc86da11a5b", 8), // ScreenProbes_TraceRays_RayBinning_BVH_Shared_ShaderBinning
+    ("41d9434155880e8a", 8), // RaytraceVBuffer_RayBinning_ShaderBinning_Mixed
+    ("51ada146938b49a2", 8), // RaytraceShadows_Shared
+    ("534b3645dd344ab2", 8), // RTShadowTrace32HQ_TiledFarOnly
+    ("693d1d787d4a22eb", 2), // RTShadowTrace32TemporalHQ_OneOver4RPP_Tiled
+    ("697f2629f7dc5be0", 8), // RaytraceVBuffer_Voxels_RayBinning
+    ("6d7fe7745ab9c6d8", 8), // RaytraceVBuffer_RayBinning_ShaderBinning_Mixed_WithFar
+    ("6fad2980c2774c90", 4), // UpdateHistory
+    ("7168dd781ca7efb9", 4), // RayPrePass_Opaque_SSR
+    ("813783478ebb80e6", 8), // RTShadowTrace32TemporalHQ_TiledFarOnly
+    ("8673201660135e58", 4), // DeferredFallbacksWater_SkyProbe
+    ("88def822f75bd744", 4), // RayBudgeting_Cull
+    ("8e5d070d8d4793ea", 8), // RaytraceVBuffer_RayBinning_ShaderBinning_Shared_WithFar
+    ("9ac4b1d124bf5473", 8), // ScreenProbes_TraceRays_RayBinning_BVH_Mixed_ShaderBinning
+    ("a1b20bc47e3c9597", 2), // RTDistantShadowTrace32_Tiled
+    ("a41f0b553a07e79d", 4), // RTShadowTrace32TemporalHQ_OneOver2RPP_TiledFarOnly
+    ("b7953a05b189dfc1", 4), // DeferredFallbacksAlpha_SkyProbe
+    ("d2b169b82f67ec5b", 4), // RayPrePass_Alpha
+    ("dce085c07b9414b6", 4), // BilateralBlur
+    ("dd411d22d78b3625", 4), // GenerateRayBins
+    ("e8c962358d862e3f", 2), // RTDistantShadowTraceLeakPlug32_Tiled
+    ("edb8e66237fc38e6", 4), // RayPrePass_Alpha_SSR
+    ("f22a76fcb967ee59", 8), // ScreenProbes_TraceRays_RayBinning_BVH_Mixed_ShaderBinning_WithFar
+    ("fb515ca95d694c18", 8), // RTShadowTrace32HQ_Tiled
+    ("fd8393c7f4e0e3da", 4), // RayPrePass_Opaque
+    ("ffd9788ba9fec033", 4), // RTShadowTrace32TemporalHQ_OneOver2RPP_Tiled
 ];
 
 /// The programs whose record's bound is read ([`Bound`]), by hash, in
@@ -1203,7 +1468,7 @@ const BOUNDED: &[(&str, Bound)] = &[
 ];
 
 /// Whether an indirect dispatch of program `hash` is executed as the title
-/// made it, and why: every program but those of [`OVER`].
+/// made it, and why: every program but those of [`OVER`] (those of [`WIDE`] at a size they fit).
 pub(crate) fn bounded(hash: &str) -> Option<Bound> {
     if OVER.binary_search(&hash).is_ok() {
         return None;
@@ -1234,7 +1499,7 @@ pub(crate) fn record_check(list: &HostList, (src, src_offset): (&ID3D12Resource,
         return false;
     }
     list.note_op(|| "check (ours, the group counts of a record executed as made by its count's bound)".to_owned());
-    let constants = [2u32, 12, 1, args_offset, CHECK, tag, 0, 0, 0, 0, 0, 0, 0, 0];
+    let constants = [2u32, 12, 1, args_offset, CHECK, tag, 0, 0, 0, 0, 0, 0, 0, 0, 0];
     // SAFETY: an open list; our root signature and pipeline; the record's
     // buffer and the list's budget words, live. Nothing is written but the
     // budget's words 7 and 8, by atomics.
@@ -1278,7 +1543,7 @@ fn clamp_into_at(
     count: Option<(&ID3D12Resource, u64)>,
     spec: (u32, u32, u32),
     how: u32,
-    records_words: [u32; 8],
+    records_words: [u32; 9],
 ) -> bool {
     let recorded = record_clamp_at(c, &list.list(), (dst, at), budget, src, count, spec, how, records_words);
     if recorded {
@@ -1302,7 +1567,7 @@ fn record_clamp_at(
     count: Option<(&ID3D12Resource, u64)>,
     (kind, stride, records): (u32, u32, u32),
     how: u32,
-    records_words: [u32; 8],
+    records_words: [u32; 9],
 ) -> bool {
     let Some(bytes) = validate_layout(
         (kind, stride, records),
@@ -1348,7 +1613,7 @@ fn record_clamp_at(
         }
         None => (src_gpu, 0u32, 0u32),
     };
-    let [per_part, corners, parts, rb, ring_lo, ring_hi, ring_bytes, spare] = records_words;
+    let [per_part, corners, parts, rb, ring_lo, ring_hi, ring_bytes, spare, pair] = records_words;
     let constants = [
         kind,
         stride,
@@ -1364,6 +1629,7 @@ fn record_clamp_at(
         ring_hi,
         ring_bytes,
         spare,
+        pair,
     ];
     record_passes(c, l, budget, &[(src_gpu, count_gpu, dst_gpu, constants, records, src_gpu)]);
     true
@@ -1428,6 +1694,9 @@ mod tests {
             assert!(BOUNDED.binary_search_by(|(h, _)| (*h).cmp(hash)).is_err(), "{hash} in both");
             assert_eq!(bounded(hash), None, "{hash}");
         }
+        assert!(WIDE.windows(2).all(|w| w[0].0 < w[1].0), "WIDE is not sorted");
+        assert!(WIDE.iter().all(|(hash, _)| OVER.binary_search(hash).is_err()), "a program of WIDE is in OVER");
+        assert!(FINAL_GATHER.iter().all(|hash| OVER.binary_search(hash).is_ok()), "a final gather not in OVER");
     }
 
     /// What cleans up and traces the shadow masks is one of several
@@ -1475,10 +1744,10 @@ mod tests {
     }
 
     /// A batch's clamp run on `device`: records asking for `groups` groups of
-    /// `rb` bytes, in the ring from `start` to `end`. Each record's place and
+    /// `rb` bytes, in a ring of `end`. Each record's place and
     /// groups, then budget words 10 (left out) and 11 (asked for).
-    fn batch_on(device: &ID3D12Device, groups: &[u32], rb: u32, ring: (u32, u32)) -> (Vec<(u32, u32)>, u32, u32) {
-        let (places, budget) = batches_of(device, groups, &[groups.len()], rb, ring, false);
+    fn batch_on(device: &ID3D12Device, groups: &[u32], rb: u32, end: u32) -> (Vec<(u32, u32)>, u32, u32) {
+        let (places, budget) = batches_of(device, groups, &[groups.len()], rb, end, false, true, &[7]);
         (places.iter().map(|p| (p.0, p.1)).collect(), budget[10], budget[11])
     }
 
@@ -1490,8 +1759,10 @@ mod tests {
         groups: &[u32],
         sizes: &[usize],
         rb: u32,
-        (start, end): (u32, u32),
+        end: u32,
         again: bool,
+        ordered: bool,
+        pairs: &[u32],
     ) -> (Vec<(u32, u32, u32)>, Vec<u32>) {
         use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
         use windows::core::Interface;
@@ -1525,7 +1796,7 @@ mod tests {
         for k in 0..n as u32 {
             words.extend([k * 12, 0, 0, k, 4096, 3, rb, 0]);
         }
-        let (dst_bytes, alloc_bytes) = (2 * n * BATCH_RECORD_BYTES as usize, 8192);
+        let (dst_bytes, alloc_bytes) = (2 * n * BATCH_RECORD_BYTES as usize, PLACE_BYTES as usize);
         let given = buffer(D3D12_HEAP_TYPE_UPLOAD, words.len() * 4);
         let [dst, budget, alloc] = [dst_bytes, 256, alloc_bytes].map(|b| buffer(D3D12_HEAP_TYPE_DEFAULT, b));
         let back = buffer(D3D12_HEAP_TYPE_READBACK, dst_bytes + 256);
@@ -1550,19 +1821,21 @@ mod tests {
             }
             let uav = D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() };
             let mut from = 0usize;
-            for &size in sizes {
+            for (batch, &size) in sizes.iter().enumerate() {
                 l.SetComputeRootShaderResourceView(6, at + (table_at + from * FOLD_WORDS * 4) as u64);
                 l.SetComputeRootUnorderedAccessView(3, dst.GetGPUVirtualAddress() + 2 * from as u64 * BATCH_RECORD_BYTES);
-                let mut first = [0u32; CONSTANTS];
-                (first[4], first[9]) = (if from == 0 { BATCH_START } else { BATCH_START | BATCH_AFTER }, start);
-                l.SetComputeRoot32BitConstants(0, CONSTANTS as u32, first.as_ptr().cast(), 0);
-                l.Dispatch(1, 1, 1);
-                l.ResourceBarrier(std::slice::from_ref(&uav));
-                let how = RECORDS | RECORDS_BATCHED | RECORDS_FOLDED | if again { RECORDS_AGAIN } else { 0 };
-                let all = [10, 12, size as u32, 0, how, 0, 4096, 3, 1, rb, 0, 0, end, 0];
+                let how = RECORDS
+                    | RECORDS_BATCHED
+                    | RECORDS_FOLDED
+                    | if again { RECORDS_AGAIN } else { 0 }
+                    | if batch % 2 == 1 { SECOND_OF_PAIR } else { 0 };
+                let pair = Pair::numbered(pairs[batch / 2]).word;
+                let all = [10, 12, size as u32, 0, how, 0, 4096, 3, 1, rb, 0, 0, end, 0, pair];
                 l.SetComputeRoot32BitConstants(0, CONSTANTS as u32, all.as_ptr().cast(), 0);
                 l.Dispatch(size.div_ceil(64) as u32, 1, 1);
-                l.ResourceBarrier(std::slice::from_ref(&uav));
+                if ordered {
+                    l.ResourceBarrier(std::slice::from_ref(&uav));
+                }
                 from += size;
             }
             for (from, at, bytes) in [(&dst, 0, dst_bytes), (&budget, dst_bytes, 256)] {
@@ -1602,7 +1875,7 @@ mod tests {
         let mut one_large = many[..60].to_vec();
         one_large[9] = 1040;
         for groups in [&many, &one_large, &vec![3; 70]] {
-            let (places, budget) = batches_of(device, groups, &[groups.len()], rb, (0, mib), true);
+            let (places, budget) = batches_of(device, groups, &[groups.len()], rb, mib, true, true, &[0]);
             assert!(places.iter().zip(groups).all(|(p, &g)| p.1 + p.2 == g && (p.1 == 0 || p.2 == 0)));
             let second = places.iter().filter(|p| p.2 > 0).count();
             assert_eq!((budget[3] as usize, budget[10]), (second, 0));
@@ -1615,9 +1888,12 @@ mod tests {
     fn pairs_share_on(device: &ID3D12Device) {
         let (rb, mib) = (1024u32, 1u32 << 20);
         // (of 1,024 KiB: 700 and 300 fit, and 300 and 700; 700 and 400 do not)
-        for (sizes, lost) in [([700u32, 300], 0), ([300, 700], 0), ([700, 400], 1)] {
+        for (sizes, lost, ordered) in [([700u32, 300], 0), ([300, 700], 0), ([700, 400], 1)]
+            .into_iter()
+            .flat_map(|(sizes, lost)| [(sizes, lost, false), (sizes, lost, true)])
+        {
             let groups: Vec<u32> = sizes.iter().flat_map(|&s| [s / 10; 10]).collect();
-            let (places, budget) = batches_of(device, &groups, &[10, 10], rb, (0, mib), false);
+            let (places, budget) = batches_of(device, &groups, &[10, 10], rb, mib, false, ordered, &[9]);
             let mut taken: Vec<(u32, u32)> = places.iter().filter(|p| p.1 > 0).map(|p| (p.0, p.0 + p.1 * rb)).collect();
             taken.sort_unstable();
             assert!(taken.windows(2).all(|w| w[0].1 <= w[1].0) && taken.iter().all(|t| t.1 <= mib), "{sizes:?}");
@@ -1625,6 +1901,49 @@ mod tests {
             // What one batch asked for, not the pair.
             assert_eq!(budget[11] << 8, sizes[0].max(sizes[1]) * rb, "{sizes:?}");
         }
+    }
+
+    /// A pair starts at the ring's start again and its records do not overlap, also for batches of
+    /// more than one group of threads: with no barrier in the list while each has a counter of its
+    /// own, and on a counter that other pairs left their words in. What a batch asked for is its own.
+    fn pairs_start_again_on(device: &ID3D12Device) {
+        let (rb, mib) = (1024u32, 1u32 << 20);
+        let sizes = [100usize, 20, 128, 128, 7, 65, 64, 1];
+        let groups: Vec<u32> = (0..sizes.iter().sum::<usize>() as u32).map(|k| k * 7 % 6).collect();
+        let round = PAIR_COUNTERS;
+        for k in 0..20 {
+            let (pairs, ordered) =
+                if k % 2 == 0 { ([k, k + 1, k + 2, k + 3], false) } else { ([k, k + round, k + 254 * round, k + 255 * round], true) };
+            let (places, budget) = batches_of(device, &groups, &sizes, rb, mib, false, ordered, &pairs);
+            let (mut from, mut most) = (0, 0);
+            for (pair, two) in sizes.chunks(2).enumerate() {
+                let n = two[0] + two[1];
+                let own = from..from + n;
+                assert!(own.clone().all(|k| places[k].1 == groups[k]), "pair {pair}: a record without its room");
+                let mut taken: Vec<(u32, u32)> =
+                    places[own].iter().filter(|p| p.1 > 0).map(|p| (p.0, p.0 + p.1 * rb)).collect();
+                taken.sort_unstable();
+                assert_eq!(taken[0].0, 0, "pair {pair}: not at the ring's start");
+                assert!(taken.windows(2).all(|w| w[0].1 == w[1].0), "pair {pair}: records overlap, or leave a gap");
+                let asked = [from..from + two[0], from + two[0]..from + n].map(|r| groups[r].iter().sum::<u32>() * rb);
+                most = most.max(asked[0]).max(asked[1]);
+                from += n;
+            }
+            assert_eq!((budget[10], budget[11] << 8), (0, most));
+        }
+    }
+
+    /// Pairs near each other have other counters, one that takes a counter over has another tag, no
+    /// tag is 0 (what the words start with), and the clamp reads them where they are.
+    #[test]
+    fn a_pair_never_reads_the_words_of_the_one_before() {
+        for n in [0, 1, PAIR_COUNTERS * 254 + 5, PAIR_COUNTERS * 255 + 5, u32::MAX - PAIR_COUNTERS] {
+            let (a, b) = (Pair::numbered(n).word, Pair::numbered(n + PAIR_COUNTERS).word);
+            assert_eq!((a & 0xffff, a & 0xffff), (b & 0xffff, n % PAIR_COUNTERS));
+            assert!(a >> 24 != b >> 24 && a >> 24 != 0 && b >> 24 != 0);
+            assert_ne!(Pair::numbered(n + 1).word & 0xffff, a & 0xffff);
+        }
+        assert!(SOURCE.contains(&format!("static const uint COUNTERS = {COUNTERS_AT};")));
     }
 
     /// Records given room do not overlap and lie in the ring; one that is
@@ -1641,42 +1960,255 @@ mod tests {
         // Two groups of threads, past the room.
         let many: Vec<u32> = (0..128).map(|k| 1 + k * 7 % 40).collect();
         for (name, groups, whole) in [("small", &small, true), ("one large", &one_large, false), ("many", &many, false)] {
-            for start in [0, mib] {
-                let end = start + mib;
-                let (places, lost, asked) = batch_on(device, groups, rb, (start, end));
-                let mut taken: Vec<(u32, u32)> =
-                    places.iter().filter(|p| p.1 > 0).map(|&(at, g)| (at, at + size(g))).collect();
-                taken.sort_unstable();
-                assert!(taken.iter().all(|t| t.0 >= start && t.1 <= end), "{name}: out of the ring");
-                assert!(taken.windows(2).all(|w| w[0].1 <= w[1].0), "{name}: records overlap");
-                let left = mib - taken.iter().map(|t| t.1 - t.0).sum::<u32>();
-                let out: Vec<usize> = (0..groups.len()).filter(|&k| groups[k] > 0 && places[k].1 == 0).collect();
-                assert!(places.iter().zip(groups).all(|(p, &g)| p.1 == g || p.1 == 0), "{name}: cut");
-                assert_eq!(lost as usize, out.len(), "{name}");
-                assert_eq!(out.is_empty(), whole, "{name}");
-                assert!(out.iter().all(|&k| size(groups[k]) > left), "{name}: {out:?} left out with {left} bytes free");
-                assert_eq!(u64::from(asked) << 8, groups.iter().map(|&g| u64::from(size(g))).sum::<u64>(), "{name}");
-                if groups.len() <= 64 {
-                    // (where each lies may change: a card with several waves a group gives places in their order)
-                    let groups_of = |places: &[(u32, u32)]| places.iter().map(|p| p.1).collect::<Vec<u32>>();
-                    let again = batch_on(device, groups, rb, (start, end)).0;
-                    assert_eq!(groups_of(&again), groups_of(&places), "{name}: another choice");
-                }
+            let (places, lost, asked) = batch_on(device, groups, rb, mib);
+            let mut taken: Vec<(u32, u32)> =
+                places.iter().filter(|p| p.1 > 0).map(|&(at, g)| (at, at + size(g))).collect();
+            taken.sort_unstable();
+            assert!(taken.iter().all(|t| t.1 <= mib), "{name}: out of the ring");
+            assert!(taken.windows(2).all(|w| w[0].1 <= w[1].0), "{name}: records overlap");
+            let left = mib - taken.iter().map(|t| t.1 - t.0).sum::<u32>();
+            let out: Vec<usize> = (0..groups.len()).filter(|&k| groups[k] > 0 && places[k].1 == 0).collect();
+            assert!(places.iter().zip(groups).all(|(p, &g)| p.1 == g || p.1 == 0), "{name}: cut");
+            assert_eq!(lost as usize, out.len(), "{name}");
+            assert_eq!(out.is_empty(), whole, "{name}");
+            assert!(out.iter().all(|&k| size(groups[k]) > left), "{name}: {out:?} left out with {left} bytes free");
+            assert_eq!(u64::from(asked) << 8, groups.iter().map(|&g| u64::from(size(g))).sum::<u64>(), "{name}");
+            if groups.len() <= 64 {
+                // (where each lies may change: a card with several waves a group gives places in their order)
+                let groups_of = |places: &[(u32, u32)]| places.iter().map(|p| p.1).collect::<Vec<u32>>();
+                let again = batch_on(device, groups, rb, mib).0;
+                assert_eq!(groups_of(&again), groups_of(&places), "{name}: another choice");
             }
         }
+    }
+
+    /// The records `words` (`kind`, `stride` bytes apart) through the clamp on `device`.
+    fn bounded_on(device: &ID3D12Device, kind: u32, stride: u32, words: &[u32]) -> Vec<u32> {
+        clamped_on(device, (kind, stride), words, 0, 0).0
+    }
+
+    /// Those, or the one dispatch `words` in `parts` parts (0: not in parts), and the budget's words
+    /// after it.
+    fn clamped_on(device: &ID3D12Device, (kind, stride): (u32, u32), words: &[u32], how: u32, parts: u32) -> (Vec<u32>, Vec<u32>) {
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+        use windows::core::Interface;
+        let bytes = words.len() * 4;
+        let out = bytes * parts.max(1) as usize;
+        let buffer = |kind: D3D12_HEAP_TYPE, flags, state| -> ID3D12Resource {
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: (out + BUDGET_WORDS * 4).max(256) as u64,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                Flags: flags,
+                ..Default::default()
+            };
+            let mut made = None;
+            let heap = D3D12_HEAP_PROPERTIES { Type: kind, ..Default::default() };
+            // SAFETY: plain creation of a buffer.
+            unsafe { device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut made) }.expect("a buffer");
+            made.expect("a buffer")
+        };
+        let given = buffer(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
+        let [dst, budget, alloc] = [(); 3].map(|()| {
+            buffer(D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON)
+        });
+        let back = buffer(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+        // SAFETY: plain D3D12 calls on objects made here, which live until the queue is done.
+        unsafe {
+            let mut to = std::ptr::null_mut();
+            given.Map(0, None, Some(&mut to)).expect("mapped");
+            std::ptr::copy_nonoverlapping(words.as_ptr(), to.cast(), words.len());
+            let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default()).expect("a queue");
+            let allocator: ID3D12CommandAllocator =
+                device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).expect("an allocator");
+            let l: ID3D12GraphicsCommandList =
+                device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).expect("a list");
+            let c = make_for(device).expect("the clamp");
+            let at = given.GetGPUVirtualAddress();
+            l.SetComputeRootSignature(&c.root);
+            l.SetPipelineState(&c.pso);
+            for param in [1, 2, 6] {
+                l.SetComputeRootShaderResourceView(param, at);
+            }
+            for (param, buffer) in [(3, &dst), (4, &budget), (5, &alloc)] {
+                l.SetComputeRootUnorderedAccessView(param, buffer.GetGPUVirtualAddress());
+            }
+            let records = bytes as u32 / stride;
+            let mut constants = [0u32; CONSTANTS];
+            constants[..3].copy_from_slice(&[kind, stride, records]);
+            (constants[4], constants[8]) = (how, parts);
+            l.SetComputeRoot32BitConstants(0, CONSTANTS as u32, constants.as_ptr().cast(), 0);
+            l.Dispatch(records.div_ceil(64), 1, 1);
+            for from in [&dst, &budget] {
+                l.ResourceBarrier(&[crate::host::transition(from, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            }
+            l.CopyBufferRegion(&back, 0, &dst, 0, out as u64);
+            l.CopyBufferRegion(&back, out as u64, &budget, 0, BUDGET_WORDS as u64 * 4);
+            l.Close().expect("closed");
+            queue.ExecuteCommandLists(&[Some(l.cast().expect("a list"))]);
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("a fence");
+            queue.Signal(&fence, 1).expect("signalled");
+            fence.SetEventOnCompletion(1, windows::Win32::Foundation::HANDLE::default()).expect("done");
+            device.GetDeviceRemovedReason().expect("the device stays");
+            let mut from = std::ptr::null_mut();
+            back.Map(0, None, Some(&mut from)).expect("mapped");
+            let read = std::slice::from_raw_parts(from.cast::<u32>(), out / 4 + BUDGET_WORDS);
+            (read[..out / 4].to_vec(), read[out / 4..].to_vec())
+        }
+    }
+
+    fn software_device() -> ID3D12Device {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        use windows::Win32::Graphics::Dxgi::*;
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: plain device creation on the software adapter.
+        unsafe {
+            let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).expect("a factory");
+            let adapter: IDXGIAdapter = factory.EnumWarpAdapter().expect("the software adapter");
+            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).expect("a device");
+        }
+        device.expect("a device")
+    }
+
+    /// The parts hold every group of the record, in order, and what they cannot hold is told.
+    #[test]
+    #[ignore = "makes a device"]
+    fn a_wide_dispatch_runs_whole_in_its_parts() {
+        let device = software_device();
+        let run = |given: [u32; 3], parts| {
+            let (got, budget) = clamped_on(&device, (2, 12), &given, IN_PARTS, parts);
+            assert_eq!(budget[0], 0, "{given:?}: a split dispatch charges nothing");
+            let x: Vec<u32> = got.chunks(3).map(|g| if g[1] == 1 && g[2] == 1 { g[0] } else { 0 }).collect();
+            (x, budget[4])
+        };
+        const P: u32 = PART;
+        assert_eq!(run([259_200, 1, 1], 4), (vec![P, P, P, 259_200 - 3 * P], 0), "native 2160p");
+        assert_eq!(run([115_200, 1, 1], 2), (vec![P, 115_200 - P], 0), "1440p");
+        for (x, parts) in [(1, [1, 0]), (P, [P, 0]), (P + 1, [P, 1]), (2 * P, [P, P])] {
+            assert_eq!(run([x, 1, 1], 2), (parts.to_vec(), 0), "{x}");
+        }
+        assert_eq!(run([259_200, 1, 1], 2), (vec![P, P], 259_200), "too few parts: all they hold, and told");
+        assert_eq!(run([MOST_PARTS * P, 1, 1], MOST_PARTS), (vec![P; MOST_PARTS as usize], 0), "the most");
+        assert_eq!(run([1 << 20, 1, 1], MOST_PARTS), (vec![P; MOST_PARTS as usize], 1 << 20), "past the most");
+        assert_eq!(run([0, 1, 1], 4), (vec![0; 4], 0), "none");
+        assert_eq!(run([u32::MAX; 3], 4), (vec![0; 4], 0), "one nothing wrote");
+        assert_eq!(run([u32::MAX, 1, 1], 4), (vec![0; 4], 0), "garbage in x alone");
+    }
+
+    /// A draw bounded alone is the title's to the bit, up to the most it can ask for and whatever
+    /// the list has spent; one nothing wrote draws nothing, and the log line has its values.
+    #[test]
+    #[ignore = "makes a device"]
+    fn a_draw_bounded_alone_is_the_titles_or_none() {
+        let device = software_device();
+        const NONE: u32 = u32::MAX;
+        for draw in [
+            [6, 33_120, 0, 0, 0],
+            [6, 518_400, 3, 7, 9],
+            [6 * 518_400, 1, 0, NONE, 5],
+            [0, 0, 0, 0, 0],
+            [0, 1, 0, 0, 0],
+            [6, 0, 1, 2, 3],
+        ] {
+            let (got, budget) = clamped_on(&device, (1, 20), &draw, BY_ITSELF, 0);
+            assert_eq!(got, draw, "the title's draw");
+            assert_eq!((budget[0], budget[12]), (0, 0), "{draw:?}: nothing charged, nothing told");
+        }
+        for (draw, x) in [([NONE; 5], NONE), ([6, NONE, 0, 0, 0], 6), ([1 << 24, 1, 2, 3, 4], 1 << 24), ([6, 1 << 21, 0, 0, 0], 6)] {
+            let (got, budget) = clamped_on(&device, (1, 20), &draw, BY_ITSELF, 0);
+            assert_eq!(got[..2], [0, 0], "{draw:?}");
+            assert_eq!(budget[12..17], [1, x, draw[1], draw[2], draw[3]], "{draw:?}");
+        }
+        assert_eq!(said_of(0, [0; 4]), None);
+        assert!(said_of(1, [6, NONE, 0, 1]).is_some_and(|s| s.contains("count 0x6, instances 0xffffffff, then 0x0, 0x1")));
+    }
+
+    #[test]
+    fn the_short_list_is_bounded_unless_switched_off() {
+        assert_eq!([None, Some("auto"), Some("0"), Some(" 1 ")].map(Which::of), [
+            Which::Alone,
+            Which::Alone,
+            Which::Nothing,
+            Which::All
+        ]);
+        assert!(!alone(["e732a8b4bea4c0dd"].into_iter()));
+        assert!(clamped() == Which::Nothing || alone(["e732a8b4bea4c0dd", "456f02b52910aabc"].into_iter()));
+    }
+
+    #[test]
+    fn as_many_parts_as_the_picture_takes() {
+        let (gather, resolve, ray, tile) = ("940c2635dc1312f4", "34992f2b65a789a5", "0fa0a1fcb90a8d21", "dd411d22d78b3625");
+        for (size, parts) in [
+            ([1280, 720], [2, 2, 1, 1]),
+            ([1920, 1088], [2, 2, 1, 1]),
+            ([2560, 1440], [2, 2, 2, 1]),
+            // (by its rows of tiles, the last one half a tile: 214 by 90)
+            ([3413, 1440], [3, 2, 3, 2]),
+            ([3440, 1440], [3, 2, 3, 2]),
+            ([5120, 1440], [4, 2, 4, 2]),
+            ([3840, 2160], [4, 2, 4, 2]),
+            ([3840, 2176], [4, 3, 4, 2]),
+            ([5120, 2160], [6, 3, 6, 3]),
+            ([7680, 4320], [16, 8, 16, 8]),
+            ([15360, 8640], [16, 16, 16, 16]),
+        ] {
+            assert_eq!([gather, resolve, ray, tile].map(|hash| parts_of(hash, || Some(size))), parts, "{size:?}");
+        }
+        assert_eq!([gather, tile].map(|hash| parts_of(hash, || None)), [2, 1], "no size asked for");
+        assert_eq!(parts_of("0000000000000000", || unreachable!()), 1, "any other program");
+        assert!(MOST_PARTS * PART <= 1 << 20, "past what the clamp lets a dispatch have");
+    }
+
+    /// What [`bound`] records leaves the title's draws and dispatches as they are, and a record
+    /// nothing wrote asks for nothing. (On the software adapter: no card can be lost.)
+    #[test]
+    #[ignore = "makes a device"]
+    fn a_record_nothing_wrote_runs_empty() {
+        let device = software_device();
+        const NONE: u32 = u32::MAX;
+        let draws = [[4, 1200, 0, 7], [NONE, NONE, NONE, NONE], [6, 1, 3, 0], [0, 0, 0, 0]];
+        let got = bounded_on(&device, 0, 16, draws.as_flattened());
+        assert_eq!(got[..4], draws[0], "the title's draw");
+        assert_eq!(got[4..6], [0, 0], "a draw nothing wrote");
+        assert_eq!(got[8..], *draws[2..].as_flattened(), "the draws after it");
+        // Few vertices, instances nothing wrote: at most 2^26 vertices.
+        let got = bounded_on(&device, 0, 16, &[4, NONE, 0, 0]);
+        assert_eq!(got, [4, (1 << 26) / 4, 0, 0]);
+        assert_eq!(bounded_on(&device, 2, 12, &[120, 68, 1]), [120, 68, 1], "the title's dispatch");
+        assert_eq!(bounded_on(&device, 2, 12, &[NONE, NONE, NONE]), [0, 0, 0], "a dispatch nothing wrote");
     }
 
     #[test]
     #[ignore = "makes a device"]
     fn a_batch_leaves_out_only_what_does_not_fit() {
         use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
-        let mut device: Option<ID3D12Device> = None;
-        // SAFETY: plain device creation on the default adapter. (The software
-        // adapter faults on the clamp, as on the one before this test.)
-        unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.expect("a device");
-        let device = device.expect("a device");
-        batches_on(&device);
-        second_runs_on(&device);
-        pairs_share_on(&device);
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIFactory4};
+        // Every card of the machine. (Not the software adapter, which faults on the clamp, as on
+        // the one before this test.)
+        // SAFETY: plain DXGI and D3D12 calls with valid out pointers.
+        let devices: Vec<(String, ID3D12Device)> = unsafe {
+            let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).expect("a factory");
+            (0..)
+                .map_while(|i| factory.EnumAdapters1(i).ok())
+                .filter_map(|adapter| {
+                    let desc = adapter.GetDesc1().ok().filter(|d| d.Flags & 2 == 0 && d.VendorId != 0x1414)?;
+                    let mut device: Option<ID3D12Device> = None;
+                    D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).ok()?;
+                    Some((String::from_utf16_lossy(&desc.Description), device?))
+                })
+                .collect()
+        };
+        assert!(!devices.is_empty(), "a device");
+        for (name, device) in &devices {
+            println!("{}", name.trim_end_matches('\0'));
+            batches_on(device);
+            second_runs_on(device);
+            pairs_share_on(device);
+            pairs_start_again_on(device);
+        }
     }
 }

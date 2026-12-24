@@ -15,6 +15,11 @@
 //! middle of the strip kept the one frame's light it had, a thin black band behind the bumper in a building's shade.
 //! Not inside a room (the title's mark in the scene's stencil): what a turning camera brings into view there would
 //! take light from as far away for settled, and its own comes in by a sixteenth a frame.
+//!
+//! Over the whole picture that is eight dispatches that mostly find nothing to do. So a first one lists the tiles of
+//! 8 x 8 pixels that hold a pixel the fill could change (ground with a depth and a history short enough), and the rounds
+//! run over those alone. A pixel's count only ever grows in a round, so the list made before the first holds for all of
+//! them. The rounds read as far as they ever did.
 use super::*;
 
 pub(crate) fn on() -> bool {
@@ -172,9 +177,10 @@ bool in_room(int2 p) {\r
     for (uint k = 0; k < 8; k++) marks |= stencil[clamp(p + DIRS[k] * 8, 0, int2(width, height) - 1)].g;\r
     return (marks & 8) != 0;\r
 }\r
+// Whether a pixel of this count could take a neighbour's history, where it has a depth.\r
+bool counts_open(uint meta) { return meta < 64 && (meta & 15) + gap <= 15; }\r
 // The pixel's light and count as they are to be: its own, or its longer-lived neighbours'.\r
-[numthreads(8, 8, 1)]\r
-void fill(uint3 id : SV_DispatchThreadID) {\r
+void fill_at(uint2 id) {\r
     if (id.x >= width || id.y >= height) return;\r
     uint meta = counts[id.xy];\r
     // The pixel's own light is never written back (`back` writes only where the count changed, and then the\r
@@ -182,9 +188,7 @@ void fill(uint3 id : SV_DispatchThreadID) {\r
     uint2 result = uint2(0, meta);\r
     uint c = meta & 15;\r
     float z = 0;\r
-    [branch] if (meta < 64 && c + gap <= 15) z = abs(depth[id.xy]);\r
-    // The shade was moved for this frame.\r
-    if (cars != 0 && all(id.xy == 0)) shade.Store(now_half() + 72, 1);\r
+    [branch] if (counts_open(meta)) z = abs(depth[id.xy]);\r
     if (z > 0) {\r
         bool shaded = false;\r
         uint half_at = 0, tile = 1, across = 1;\r
@@ -237,42 +241,244 @@ void fill(uint3 id : SV_DispatchThreadID) {\r
     words.Store2((id.y * width + id.x) * 8, result);\r
 }\r
 // Written back where it changed.\r
-[numthreads(8, 8, 1)]\r
-void back(uint3 id : SV_DispatchThreadID) {\r
+void back_at(uint2 id) {\r
     if (id.x >= width || id.y >= height) return;\r
     uint2 result = words.Load2((id.y * width + id.x) * 8);\r
     if (result.y != counts[id.xy]) { light[id.xy] = result.x; counts[id.xy] = result.y; }\r
 }\r
+[numthreads(8, 8, 1)]\r
+void fill(uint3 id : SV_DispatchThreadID) { fill_at(id.xy); }\r
+[numthreads(8, 8, 1)]\r
+void back(uint3 id : SV_DispatchThreadID) { back_at(id.xy); }\r
+// The tiles that hold a pixel open to the fill: the group counts of the dispatch over them (rows of 64 groups) and of\r
+// the one over the whole picture, how many tiles, then from byte 32 each tile's place. One of the dispatches is empty:\r
+// where more than half of the tiles are listed (a cut) the whole picture in its own order is the faster.\r
+RWByteAddressBuffer listed : register(u3);\r
+ByteAddressBuffer tiles : register(t6);\r
+[numthreads(1, 1, 1)]\r
+void list_start() {\r
+    listed.Store4(0, uint4(64, 0, 1, 0));\r
+    listed.Store4(16, 0);\r
+    // The shade was moved for this frame.\r
+    if (cars != 0) shade.Store(now_half() + 72, 1);\r
+}\r
+[numthreads(1, 1, 1)]\r
+void list_end() {\r
+    uint2 all_of = (uint2(width, height) + 7) / 8;\r
+    if (listed.Load(24) * 2 <= all_of.x * all_of.y) return;\r
+    listed.Store(4, 0);\r
+    listed.Store3(12, uint3(all_of, 1));\r
+}\r
+groupshared uint any_open;\r
+[numthreads(8, 8, 1)]\r
+void list(uint3 id : SV_DispatchThreadID, uint3 tile : SV_GroupID, uint k : SV_GroupIndex) {\r
+    if (k == 0) any_open = 0;\r
+    GroupMemoryBarrierWithGroupSync();\r
+    if (id.x < width && id.y < height && counts_open(counts[id.xy]) && abs(depth[id.xy]) > 0) InterlockedOr(any_open, 1);\r
+    GroupMemoryBarrierWithGroupSync();\r
+    if (k == 0 && any_open != 0) {\r
+        uint n;\r
+        listed.InterlockedAdd(24, 1, n);\r
+        listed.InterlockedMax(4, n / 64 + 1);\r
+        listed.Store(32 + 4 * n, tile.x | (tile.y << 16));\r
+    }\r
+}\r
+bool tile_of(uint2 group, out uint2 tile) {\r
+    uint n = group.y * 64 + group.x;\r
+    bool there = n < tiles.Load(24);\r
+    uint t = there ? tiles.Load(32 + 4 * n) : 0;\r
+    tile = uint2(t & 0xffff, t >> 16);\r
+    return there;\r
+}\r
+[numthreads(8, 8, 1)]\r
+void fill_listed(uint3 group : SV_GroupID, uint3 t : SV_GroupThreadID) {\r
+    uint2 tile;\r
+    if (tile_of(group.xy, tile)) fill_at(tile * 8 + t.xy);\r
+}\r
+[numthreads(8, 8, 1)]\r
+void back_listed(uint3 group : SV_GroupID, uint3 t : SV_GroupThreadID) {\r
+    uint2 tile;\r
+    if (tile_of(group.xy, tile)) back_at(tile * 8 + t.xy);\r
+}\r
 ";
 
-struct Fill {
-    fill: ID3D12PipelineState,
-    back: ID3D12PipelineState,
+pub(super) struct Fill {
+    pub(super) fill: ID3D12PipelineState,
+    pub(super) back: ID3D12PipelineState,
+    list_start: ID3D12PipelineState,
+    list: ID3D12PipelineState,
+    fill_listed: ID3D12PipelineState,
+    back_listed: ID3D12PipelineState,
+    list_end: ID3D12PipelineState,
     moved: ID3D12PipelineState,
+    dispatch: ID3D12CommandSignature,
+}
+
+/// The signature of a dispatch whose groups are in a buffer.
+pub(super) fn dispatches(device: &ID3D12Device) -> windows::core::Result<ID3D12CommandSignature> {
+    let argument = D3D12_INDIRECT_ARGUMENT_DESC { Type: D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, ..Default::default() };
+    let desc = D3D12_COMMAND_SIGNATURE_DESC { ByteStride: 12, NumArgumentDescs: 1, pArgumentDescs: &argument, NodeMask: 0 };
+    let mut dispatch: Option<ID3D12CommandSignature> = None;
+    // SAFETY: a description of one argument, which needs no root signature; the out pointer is ours.
+    unsafe { device.CreateCommandSignature(&desc, None, &mut dispatch)? };
+    dispatch.ok_or_else(windows::core::Error::empty)
+}
+
+impl Fill {
+    pub(super) fn new(device: &ID3D12Device, pass: &Pass) -> windows::core::Result<Fill> {
+        use windows::core::s;
+        let entries = [s!("fill"), s!("back"), s!("list_start"), s!("list"), s!("fill_listed"), s!("back_listed"), s!("list_end"), s!("moved")];
+        let codes = crate::ours::codes(SOURCE, &entries, s!("cs_5_1"))?;
+        let pso = |code: &[u8]| crate::pipeline::ours_compute(device, &pass.root, &pass.root_bytes, code);
+        Ok(Fill {
+            fill: pso(&codes[0])?,
+            back: pso(&codes[1])?,
+            list_start: pso(&codes[2])?,
+            list: pso(&codes[3])?,
+            fill_listed: pso(&codes[4])?,
+            back_listed: pso(&codes[5])?,
+            list_end: pso(&codes[6])?,
+            moved: pso(&codes[7])?,
+            dispatch: dispatches(device)?,
+        })
+    }
+}
+
+static MADE: OnceLock<Option<Fill>> = OnceLock::new();
+
+/// Makes the fill's programs where this run uses them (`super::warm`). Left to its first use, the compiler and the driver
+/// make them on the title's own thread in the world's first frame, which waits: about half a second on a PC's first run.
+pub(super) fn warm(device: &ID3D12Device, pass: &Pass) {
+    if on() {
+        pipelines(device, pass);
+    }
 }
 
 fn pipelines(device: &ID3D12Device, pass: &Pass) -> Option<&'static Fill> {
-    static MADE: OnceLock<Option<Fill>> = OnceLock::new();
-    MADE.get_or_init(|| {
-        use windows::core::s;
-        let made = || -> windows::core::Result<Fill> {
-            let codes = crate::ours::codes(SOURCE, &[s!("fill"), s!("back"), s!("moved")], s!("cs_5_1"))?;
-            let pso = |code: &[u8]| crate::pipeline::ours_compute(device, &pass.root, &pass.root_bytes, code);
-            Ok(Fill { fill: pso(&codes[0])?, back: pso(&codes[1])?, moved: pso(&codes[2])? })
-        };
-        match made() {
-            Ok(f) => Some(f),
-            Err(e) => {
-                tracing::warn!(%e, "screen probes: the history fill's pipelines were not made; no fill");
-                None
-            }
+    MADE.get_or_init(|| match Fill::new(device, pass) {
+        Ok(f) => Some(f),
+        Err(e) => {
+            tracing::warn!(%e, "screen probes: the history fill's pipelines were not made; no fill");
+            None
         }
     })
     .as_ref()
 }
 
+/// The bytes of a list of the tiles of a picture: two dispatches' arguments and the count, then 4 bytes a tile.
+pub(super) fn list_bytes(width: u32, height: u32) -> u64 {
+    32 + 4 * u64::from(width.div_ceil(8)) * u64::from(height.div_ceil(8))
+}
+
+/// The wait for a buffer our passes write and then dispatch from (`read`), or the other way about.
+pub(super) fn use_list(list7: &ID3D12GraphicsCommandList7, b: &ID3D12Resource, read: bool) {
+    let (written, listed) = (
+        (D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS),
+        (D3D12_BARRIER_SYNC_COMPUTE_SHADING | D3D12_BARRIER_SYNC_EXECUTE_INDIRECT, D3D12_BARRIER_ACCESS_SHADER_RESOURCE | D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT),
+    );
+    let (before, after) = if read { (written, listed) } else { (listed, written) };
+    let g = D3D12_BUFFER_BARRIER {
+        SyncBefore: before.0,
+        SyncAfter: after.0,
+        AccessBefore: before.1,
+        AccessAfter: after.1,
+        // SAFETY: borrowed for the call below; not released.
+        pResource: unsafe { std::mem::transmute_copy(b) },
+        Offset: 0,
+        Size: u64::MAX,
+    };
+    let group = D3D12_BARRIER_GROUP { Type: D3D12_BARRIER_TYPE_BUFFER, NumBarriers: 1, Anonymous: D3D12_BARRIER_GROUP_0 { pBufferBarriers: &g } };
+    // SAFETY: an open list; a group pointing at a live barrier of a live buffer.
+    unsafe { list7.Barrier(&[group]) };
+}
+
+/// The rounds over a picture of `width` x `height` whose images, scratch (u0) and, with `tiles`, list (u3 and t6)
+/// are bound under our root signature. `tiles`: over the tiles listed there first, else over the whole picture.
+/// `reach`: what the first round's `far` is. `cars`: the bytes of a half of the vehicles' shade at u4 (0: none), which
+/// is moved to where the vehicles are now first. The caller waits before and behind.
+///
+/// Reads and writes: the list reads counts and depth and writes the list; a fill reads the three images and the
+/// list and writes the scratch; a back reads the scratch, the counts and the list and writes light and counts. All
+/// but the list are written as unordered access from pass to pass.
+///
+/// # Safety
+/// An open list with our heap, root signature and live resources bound as above; `tiles` in no other use.
+pub(super) unsafe fn rounds(l: &ID3D12GraphicsCommandList, list7: &ID3D12GraphicsCommandList7, fill: &Fill, (width, height): (u32, u32), reach: u32, cars: u32, tiles: Option<&ID3D12Resource>) {
+    let wait = || {
+        let g = D3D12_GLOBAL_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+            SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+            AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+            AccessAfter: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+        };
+        let group = D3D12_BARRIER_GROUP { Type: D3D12_BARRIER_TYPE_GLOBAL, NumBarriers: 1, Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &g } };
+        // SAFETY: an open list; a group pointing at a live barrier.
+        unsafe { list7.Barrier(&[group]) };
+    };
+    // SAFETY: as the function's.
+    unsafe {
+        let constants = |far: u32| {
+            let c = [width, height, GAP, far, cars];
+            l.SetComputeRoot32BitConstants(P_CONSTANTS, 5, c.as_ptr().cast(), 0);
+        };
+        constants(reach);
+        if cars != 0 {
+            l.SetPipelineState(&fill.moved);
+            l.Dispatch(width.div_ceil(8), height.div_ceil(8), 1);
+            wait();
+        }
+        if let Some(tiles) = tiles {
+            // The rounds before (another picture's, on this list) read it.
+            use_list(list7, tiles, false);
+            l.SetPipelineState(&fill.list_start);
+            l.Dispatch(1, 1, 1);
+            wait();
+            l.SetPipelineState(&fill.list);
+            l.Dispatch(width.div_ceil(8), height.div_ceil(8), 1);
+            wait();
+            l.SetPipelineState(&fill.list_end);
+            l.Dispatch(1, 1, 1);
+            use_list(list7, tiles, true);
+        }
+        let over = |pso: &ID3D12PipelineState, listed: &ID3D12PipelineState| match tiles {
+            Some(tiles) => {
+                l.SetPipelineState(listed);
+                l.ExecuteIndirect(&fill.dispatch, 1, tiles, 0, None, 0);
+                l.SetPipelineState(pso);
+                l.ExecuteIndirect(&fill.dispatch, 1, tiles, 12, None, 0);
+            }
+            None => {
+                l.SetPipelineState(pso);
+                l.Dispatch(width.div_ceil(8), height.div_ceil(8), 1);
+            }
+        };
+        for round in 0..ROUNDS {
+            if round > 0 {
+                wait();
+            }
+            if round < 2 {
+                constants(if round == 0 { reach } else { 0 });
+            }
+            over(&fill.fill, &fill.fill_listed);
+            wait();
+            over(&fill.back, &fill.back_listed);
+        }
+    }
+}
+
 /// The pixels' results between the two dispatches: 8 bytes a pixel, remade when the picture grows.
 static SCRATCH: Mutex<Option<(u64, ID3D12Resource)>> = Mutex::new(None);
+/// The list of the tiles, remade likewise.
+static TILES: Mutex<Option<(u64, ID3D12Resource)>> = Mutex::new(None);
+
+/// The buffer kept in `place`, made anew where it holds fewer than `bytes`.
+fn grown(device: &ID3D12Device, place: &Mutex<Option<(u64, ID3D12Resource)>>, bytes: u64) -> Option<ID3D12Resource> {
+    let mut s = place.lock().unwrap_or_else(|e| e.into_inner());
+    if s.as_ref().is_none_or(|(len, _)| *len < bytes) {
+        *s = Some((bytes, buffer(device, bytes).ok()?));
+    }
+    s.as_ref().map(|(_, b)| b.clone())
+}
 
 fn kind(format: DXGI_FORMAT, typeless: DXGI_FORMAT, typed: DXGI_FORMAT) -> bool {
     format == typeless || format == typed
@@ -310,17 +516,8 @@ pub(crate) fn dispatched(list: &HostList, views: &Views) -> bool {
     }
     let (width, height) = (a.Width as u32, a.Height);
     let bytes = u64::from(width) * u64::from(height) * 8;
-    let scratch = {
-        let mut s = SCRATCH.lock().unwrap_or_else(|e| e.into_inner());
-        if s.as_ref().is_none_or(|(len, _)| *len < bytes) {
-            match buffer(&host.device, bytes) {
-                Ok(b) => *s = Some((bytes, b)),
-                Err(_) => return false,
-            }
-        }
-        s.as_ref().map(|(_, b)| b.clone())
-    };
-    let Some(scratch) = scratch else { return false };
+    let Some(scratch) = grown(&host.device, &SCRATCH, bytes) else { return false };
+    let Some(tiles) = grown(&host.device, &TILES, list_bytes(width, height)) else { return false };
     // The scene's depth the trace of this frame read, for its stencil plane: the rooms the far reach leaves out.
     let rooms = far()
         .then(|| {
@@ -334,7 +531,7 @@ pub(crate) fn dispatched(list: &HostList, views: &Views) -> bool {
     // The vehicles' shade this frame's trace wrote, and the frame before's.
     let cars = carshade::halves();
     let Ok(list7) = list.list().cast::<ID3D12GraphicsCommandList7>() else { return false };
-    let (cpu, table) = pass.table(&host.device);
+    let (cpu, table) = pass.table_for(list, &host.device);
     let at = |k: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu + (k * pass.step) as usize };
     crate::cardzones::own(list, "layer: screen probes, history fill");
     if let Some((copy, _)) = &rooms {
@@ -351,42 +548,21 @@ pub(crate) fn dispatched(list: &HostList, views: &Views) -> bool {
         if let Some((copy, stencil)) = &rooms {
             host.device.CreateShaderResourceView(&copy.texture, Some(&srv(*stencil, 1)), at(1));
         }
-        let mut views = vec![(P_WORDS, scratch.GetGPUVirtualAddress())];
+        let listed = tiles.GetGPUVirtualAddress();
+        let mut views = vec![(P_WORDS, scratch.GetGPUVirtualAddress()), (P_RECORDS, listed), (P_LAMPS, listed)];
         if let Some((halves, _)) = &cars {
             views.push((P_MEANS, halves.GetGPUVirtualAddress()));
             list.keep(halves);
         }
         bind(l, pass, table, &views);
-        if let Some((_, half)) = &cars {
-            l.SetComputeRoot32BitConstants(P_CONSTANTS, 5, [width, height, GAP, 0, *half].as_ptr().cast(), 0);
-            l.SetPipelineState(&fill.moved);
-            l.Dispatch(width.div_ceil(8), height.div_ceil(8), 1);
-            barrier(&list7, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING);
-        }
-    }
-    for round in 0..ROUNDS {
-        if round > 0 {
-            barrier(&list7, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING);
-        }
-        // SAFETY: as above.
-        unsafe {
-            let constants = [width, height, GAP, if far() && round == 0 { 1 + u32::from(rooms.is_some()) } else { 0 }, cars.as_ref().map_or(0, |c| c.1)];
-            l.SetComputeRoot32BitConstants(P_CONSTANTS, 5, constants.as_ptr().cast(), 0);
-            l.SetPipelineState(&fill.fill);
-            l.Dispatch(width.div_ceil(8), height.div_ceil(8), 1);
-        }
-        barrier(&list7, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING);
-        // SAFETY: as above.
-        unsafe {
-            l.SetPipelineState(&fill.back);
-            l.Dispatch(width.div_ceil(8), height.div_ceil(8), 1);
-        }
+        rounds(l, &list7, fill, (width, height), if far() { 1 + u32::from(rooms.is_some()) } else { 0 }, cars.as_ref().map_or(0, |c| c.1), (!traced::whole()).then_some(&tiles));
     }
     barrier(&list7, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_ALL_SHADING);
     list.keep(&light.texture);
     list.keep(&counts.texture);
     list.keep(&depth.texture);
     list.keep(&scratch);
+    list.keep(&tiles);
     if let Some((copy, _)) = &rooms {
         list.keep(&copy.texture);
     }
@@ -394,4 +570,28 @@ pub(crate) fn dispatched(list: &HostList, views: &Views) -> bool {
     static FIRST: std::sync::Once = std::sync::Once::new();
     FIRST.call_once(|| tracing::info!(width, height, rooms = rooms.is_some(), "screen probes: history fill recorded behind the resolve"));
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// On the software adapter: no card needed.
+    #[test]
+    fn the_fill_is_made_ahead_of_its_first_dispatch() {
+        use windows::Win32::Graphics::{Direct3D::D3D_FEATURE_LEVEL_12_0, Dxgi::*};
+        // SAFETY: plain calls of the system's own D3D12, on its software adapter.
+        let device = unsafe {
+            let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).expect("DXGI");
+            let adapter: IDXGIAdapter = factory.EnumWarpAdapter().expect("the software adapter");
+            let mut device: Option<ID3D12Device> = None;
+            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).expect("a device on it");
+            device.expect("a device")
+        };
+        let pass = Pass::with(&device, None).expect("the probes' pass");
+        assert!(MADE.get().is_none(), "nothing made it yet");
+        warm(&device, &pass);
+        assert_eq!(MADE.get().is_some_and(Option::is_some), on(), "made whole where the fill runs, else left out");
+        assert!(pipelines(&device, &pass).is_some(), "its programs compile and fit the pass's root signature");
+    }
 }

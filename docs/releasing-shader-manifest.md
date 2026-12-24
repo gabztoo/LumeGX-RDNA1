@@ -48,6 +48,7 @@ two branches is for neither.
 | Manifest valid, same epoch and revisions | none (a program whose rule by hash changed: that one) | none, or that program's |
 | Manifest valid, epoch raised | all, once | only the programs whose output changed |
 | Manifest not for the sources | all, and again at every update with a translator edit | only the programs whose output changed |
+| Only flags of the root signatures changed, not their layout | none | none on AMD (seen on an RX 5700 XT: 0.15 to 0.46 ms a pipeline, against 45 to 156 for a new one); a changed layout: every pipeline with it |
 | New graphics driver, or its cache cleared | none | all |
 | A switch the translator reads changed (`larp_shader::SWITCHES`) | all, once per setting | the programs whose output changed |
 

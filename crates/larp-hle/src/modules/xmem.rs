@@ -205,7 +205,9 @@ pub extern "system" fn XMemVirtualAlloc(
     // The write-combined heap is committed as the title allocates from it
     // (`larp_gpu::wcdemand`), where its allocator's entries are hooked.
     let on_demand = base.is_null() && larp_gpu::wcdemand::on_demand(asked_kind, flags, asked_protect);
-    if on_demand {
+    // So are, if asked for, the fixed heaps, at their first use.
+    let first_touch = base.is_null() && larp_gpu::heapdemand::on_demand(asked_kind, flags, asked_protect, size);
+    if on_demand || first_touch {
         kind &= !MEM_COMMIT;
     }
     if placeholder {
@@ -309,6 +311,9 @@ pub extern "system" fn XMemVirtualAlloc(
     }
     if on_demand && !at.is_null() {
         larp_gpu::wcdemand::reserved(at as usize, size, protect);
+    }
+    if first_touch && !at.is_null() {
+        larp_gpu::heapdemand::reserved(at as usize, size, protect);
     }
     // What physical pages are mapped into, for their places
     // (`Physical::wanted`).
@@ -710,7 +715,7 @@ pub fn alias_pool_pages(count: usize) {
         //   by another library in the process is committed as well, and
         //   warned of below as the pool's: the address it names tells);
         // - a section committed whole has no reserved page;
-        // - a section made reserved because it could not be committed whole
+        // - a section made reserved, its pages committed as they are mapped,
         //   has every page of a view committed (`commit`) before the change
         //   that maps it ends, or the view is taken away again;
         // - during a change, a fault inside it is waited out by
@@ -797,6 +802,10 @@ unsafe impl Sync for Section {}
 
 impl Drop for Section {
     fn drop(&mut self) {
+        if !self.4 {
+            let bits: u32 = self.1.iter().map(|w| w.load(std::sync::atomic::Ordering::Relaxed).count_ones()).sum();
+            larp_gpu::ownheap::title_pages(-(self.2 as i64), -((bits as usize * PAGE).min(self.2) as i64));
+        }
         // SAFETY: our handle; views keep the section alive on their own.
         unsafe { CloseHandle(self.0) };
     }
@@ -950,6 +959,16 @@ fn physical() -> MutexGuard<'static, Physical> {
     PHYSICAL.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// `LARP_PAGES_ON_MAP` ([`XMemAllocatePhysicalPages`]).
+fn pages_on_map() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| {
+        let on = !matches!(std::env::var("LARP_PAGES_ON_MAP").as_deref().map(str::trim), Ok("0" | "off" | "false"));
+        tracing::info!(on, "physical pages committed as they are mapped (LARP_PAGES_ON_MAP)");
+        on
+    });
+    *ON
+}
+
 /// `count` is in and out (pages wanted, pages given); all or nothing here.
 pub extern "system" fn XMemAllocatePhysicalPages(
     flags: u64,
@@ -964,12 +983,13 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     let Some(size) = n.checked_mul(PAGE).filter(|&s| s > 0) else {
         return 0;
     };
-    // A pagefile-backed section of `size` bytes, committed whole. Under
-    // Wine it is a sparse file, free until touched; on Windows it is
-    // charged to the commit limit at once, and the title asks for 6.1 GiB
-    // at a time, which a busy host may not have (errors 1450, 1455): then a
-    // reserved section, its pages committed when first mapped or written
-    // (`commit`).
+    // A pagefile-backed section of `size` bytes. Committed whole it is
+    // charged to the commit limit at once, and a quarter of what the title
+    // allocates so it never maps. So it is reserved, and a page is committed
+    // when it is first mapped (`commit`), before the title has the address;
+    // it stays committed for all views from then on. (With
+    // `LARP_PAGES_ON_MAP=0` it is committed whole, and reserved only if the
+    // host has not that much: errors 1450, 1455.)
     let make = |kind| {
         // SAFETY: plain section creation.
         unsafe {
@@ -984,9 +1004,10 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         }
     };
     let pool = n == ALIAS_POOL_PAGES.load(std::sync::atomic::Ordering::Relaxed);
-    let mut handle = if pool { make(SEC_RESERVE) } else { make(SEC_COMMIT) };
-    let whole = !pool && !handle.is_null();
-    if !whole && !pool {
+    let late = pool || pages_on_map();
+    let mut handle = make(if late { SEC_RESERVE } else { SEC_COMMIT });
+    let whole = !late && !handle.is_null();
+    if !whole && !late {
         let error = std::io::Error::last_os_error();
         tracing::warn!(
             n,
@@ -1010,6 +1031,11 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     // Every page of a section committed whole is committed.
     let committed = (0..n.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(if whole { u64::MAX } else { 0 })).collect();
     let section = Arc::new(Section(handle, committed, size, Mutex::default(), pool));
+    if !pool {
+        larp_gpu::ownheap::title_pages(size as i64, if whole { size as i64 } else { 0 });
+    }
+    #[cfg(feature = "diagnostics")]
+    sections::note(&section);
     let mut physical = physical();
     let first = physical.next_page;
     physical.next_page += n * FRAMES;
@@ -1020,6 +1046,51 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         unsafe { pages.add(index).write(number) };
     }
     1
+}
+
+/// Diagnostics: how much of the title's physical pages is committed and how
+/// much of it mapped, for the memory map's lines.
+#[cfg(feature = "diagnostics")]
+mod sections {
+    use super::{Arc, Mutex, PAGE, Section, physical};
+    use std::sync::Weak;
+    use std::sync::atomic::Ordering::Relaxed;
+
+    static ALL: Mutex<Vec<Weak<Section>>> = Mutex::new(Vec::new());
+
+    pub(super) fn note(section: &Arc<Section>) {
+        larp_gpu::bigblocks::pages_from(figures);
+        ALL.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(section));
+    }
+
+    /// Allocations (the alias pool left out), and their bytes allocated,
+    /// committed and mapped (a page mapped twice counted once).
+    pub(super) fn figures() -> [u64; 4] {
+        let live: Vec<Arc<Section>> = {
+            let mut all = ALL.lock().unwrap_or_else(|e| e.into_inner());
+            all.retain(|s| s.strong_count() > 0);
+            all.iter().filter_map(Weak::upgrade).filter(|s| !s.4).collect()
+        };
+        let mut shown: Vec<(usize, usize, usize)> = {
+            let physical = physical();
+            physical.views.values().filter(|(_, s)| !s.section.4).map(|(len, s)| (s.section.0 as usize, s.index, s.index + len / PAGE)).collect()
+        };
+        shown.sort_unstable();
+        let (mut mapped, mut past) = (0, (0, 0));
+        for (section, from, to) in shown {
+            let from = if past.0 == section { from.max(past.1) } else { from };
+            if to > from {
+                (mapped, past) = (mapped + to - from, (section, to));
+            }
+        }
+        let pages = |s: &Arc<Section>| s.1.iter().map(|w| u64::from(w.load(Relaxed).count_ones())).sum::<u64>().min((s.2 / PAGE) as u64);
+        [
+            live.len() as u64,
+            live.iter().map(|s| s.2 as u64).sum(),
+            live.iter().map(pages).sum::<u64>() * PAGE as u64,
+            (mapped * PAGE) as u64,
+        ]
+    }
 }
 
 /// Page numbers count 4 KiB frames, so a 64 KiB page's is a multiple of
@@ -1552,9 +1623,8 @@ fn commit(base: usize, len: usize, slice: &Slice) -> bool {
         done = commit_again(commit_now);
     }
     if !done.is_null() {
-        for i in pages {
-            committed[i / 64].fetch_or(1 << (i % 64), Release);
-        }
+        let new = pages.filter(|i| committed[i / 64].fetch_or(1 << (i % 64), Release) >> (i % 64) & 1 == 0).count();
+        larp_gpu::ownheap::title_pages(0, (new * PAGE) as i64);
         return true;
     }
     let error = std::io::Error::last_os_error();
@@ -1907,5 +1977,63 @@ mod tests {
         let ordinary = layout(64, 4 << ALIGNMENT_SHIFT).expect("64 bytes at 16 alignment");
         assert_eq!(ordinary.align(), 16);
         assert!(ordinary.size() >= 64 + HEADER);
+    }
+
+    #[test]
+    fn a_page_is_committed_when_it_is_mapped_and_for_all_views() {
+        use windows_sys::Win32::System::Memory::{FILE_MAP_READ, MapViewOfFile, UnmapViewOfFile, VirtualQuery};
+        let (mut count, mut pages) = (16usize, [0usize; 16]);
+        assert_eq!(XMemAllocatePhysicalPages(0, &mut count, pages.as_mut_ptr()), 1);
+        let section = physical().pages[&pages[0]].section.clone();
+        // SAFETY: a view of the whole section, taken away below.
+        let whole = unsafe { MapViewOfFile(section.0, FILE_MAP_READ, 0, 0, 0) };
+        assert!(!whole.Value.is_null());
+        let committed = || -> Vec<usize> {
+            (0..16)
+                .filter(|i| {
+                    // SAFETY: plain data the query fills in.
+                    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+                    // SAFETY: a sized out structure.
+                    unsafe { VirtualQuery(whole.Value.byte_add(i * PAGE), &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) };
+                    info.State == MEM_COMMIT
+                })
+                .collect()
+        };
+        assert_eq!(committed(), Vec::<usize>::new());
+        // As the title reserves what it maps pages into.
+        // SAFETY: a new placeholder of this test's.
+        let at = unsafe {
+            VirtualAlloc2(
+                GetCurrentProcess(),
+                std::ptr::null(),
+                16 * PAGE,
+                MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+                PAGE_NOACCESS,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        assert!(!at.is_null());
+        physical().reservations.insert(at as usize, 16 * PAGE);
+        assert_eq!(XMemMapPhysicalPages(at, 4, pages.as_ptr()), at);
+        assert_eq!(committed(), [0, 1, 2, 3]);
+        // SAFETY: just mapped; both views show the same page.
+        unsafe {
+            at.byte_add(3 * PAGE).cast::<u64>().write_volatile(7);
+            assert_eq!(whole.Value.byte_add(3 * PAGE).cast::<u64>().read_volatile(), 7);
+        }
+        #[cfg(feature = "diagnostics")]
+        assert_eq!(sections::figures(), [1, 16, 4, 4].map(|n| if n == 1 { 1 } else { n * PAGE as u64 }));
+        // Taken away and mapped again: what it held is there.
+        assert_eq!(XMemMapPhysicalPages(at, 4, std::ptr::null()), at);
+        assert_eq!(XMemMapPhysicalPages(at, 6, pages.as_ptr()), at);
+        assert_eq!(committed(), [0, 1, 2, 3, 4, 5]);
+        // SAFETY: mapped again.
+        assert_eq!(unsafe { at.byte_add(3 * PAGE).cast::<u64>().read_volatile() }, 7);
+        XMemMapPhysicalPages(at, 6, std::ptr::null());
+        physical().reservations.remove(&(at as usize));
+        assert_eq!(XMemFreePhysicalPages(16, pages.as_ptr()), 1);
+        // SAFETY: the view made above.
+        unsafe { UnmapViewOfFile(whole) };
     }
 }

@@ -696,7 +696,20 @@ pub fn range_allocator(blake3_hex: &str, base: usize) {
     }
 }
 
-pub fn capacities(blake3_hex: &str, base: usize) {
+/// Whether the title makes its heap of arena 4, which nothing is known to use: only
+/// with `LARP_SPARE_HEAP=1` (or `on`).
+fn spare_heap(value: Option<&str>) -> bool {
+    value.map(str::trim).is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("on"))
+}
+
+/// Whether the title is started with `+disableSharedPools`: as a Series S it then moves 115 MB of
+/// arena 4's size to another arena, which a size of 0 does not have, and the title would stop at its
+/// start.
+fn takes_from_spare_heap(title_args: &[String]) -> bool {
+    title_args.iter().any(|arg| arg.trim().trim_start_matches(['+', '-']).eq_ignore_ascii_case("disableSharedPools"))
+}
+
+pub fn capacities(blake3_hex: &str, base: usize, title_args: &[String]) {
     let Some(c) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.capacities.as_ref()) else {
         tracing::warn!("hook: none for this build (capacities): the write-combined heap and the alias pool are the console's");
         return;
@@ -753,6 +766,18 @@ pub fn capacities(blake3_hex: &str, base: usize) {
         "hook: write-combined heap of {WC_HEAP:#x} bytes in {heap} of {} rows of the title's sizes",
         c.wc_heap.len()
     );
+    let left_out = !spare_heap(std::env::var("LARP_SPARE_HEAP").ok().as_deref());
+    if left_out && takes_from_spare_heap(title_args) {
+        tracing::warn!("hook: the title's spare heap is made: with +disableSharedPools the title takes memory from it (LARP_SPARE_HEAP)");
+    } else if left_out {
+        for (rva, size) in c.spare_heap {
+            // SAFETY: as above.
+            match unsafe { larp_loader::patch(base + rva, &size.to_le_bytes(), &0u64.to_le_bytes()) } {
+                Ok(()) => tracing::info!("hook: the title's spare heap of {} MB is not made (LARP_SPARE_HEAP=1 makes it)", size >> 20),
+                Err(e) => tracing::warn!("hook: the title's spare heap's size at title+{rva:#x} not patched: {e}"),
+            }
+        }
+    }
 
     let table = match larp_loader::near_data(base + c.alias_page_table, ALIAS_PAGES as usize * 8) {
         Ok(table) => table,
@@ -1231,6 +1256,8 @@ extern "system" fn pressure_check(streaming: usize) -> u64 {
     let told = larp_hle::pager::limit::before();
     let done = original(streaming);
     larp_hle::pager::limit::after(told);
+    // SAFETY: the object the title's check was given and has just worked on.
+    unsafe { larp_hle::pager::pressure::after_check(streaming) };
     done
 }
 
@@ -1286,6 +1313,36 @@ extern "system" fn issue_requests(manager: *mut u8) {
     original(manager);
     // SAFETY: as above.
     unsafe { larp_hle::pager::needed::after_issue(manager, was) };
+}
+
+/// The title's break over a starved pool becomes a count and the jump that follows it, with the
+/// pager's last net on (`larp_gpu::pager::pressure`): the check's hook lends by that count.
+fn starved_break(base: usize, b: &larp_game::hooks::StarvedBreak) {
+    use larp_hle::pager::pressure;
+    if !pressure::net_on() {
+        tracing::info!("hook: the title's break over a full pool in a load stays (LARP_STREAM_LAST_NET, LARP_STREAM_LOAN)");
+        return;
+    }
+    let stub = counted_jump(pressure::breaks().as_ptr() as usize, base + b.exit);
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`, and no title code runs
+    // yet; the bytes are compared, and entered only at the first.
+    match unsafe { larp_loader::call_stub(base + b.rva, &b.bytes, &stub) } {
+        Ok(()) => tracing::debug!("hook: the title's break over a full pool at title+{:#x} is a no-op that counts", b.rva),
+        Err(e) => tracing::warn!("hook: the title's break over a full pool at title+{:#x} not replaced: {e}; it can end the game \
+                                  in a load", b.rva),
+    }
+}
+
+/// Code that is called, counts at `count` (four bytes) and goes on at `to` with the stack as before
+/// the call: `add rsp, 8; mov rcx, count; lock inc dword [rcx]; mov rdx, to; jmp rdx`.
+fn counted_jump(count: usize, to: usize) -> [u8; 29] {
+    let mut code = [0u8; 29];
+    code[..6].copy_from_slice(&[0x48, 0x83, 0xC4, 0x08, 0x48, 0xB9]);
+    code[6..14].copy_from_slice(&(count as u64).to_le_bytes());
+    code[14..19].copy_from_slice(&[0xF0, 0xFF, 0x01, 0x48, 0xBA]);
+    code[19..27].copy_from_slice(&(to as u64).to_le_bytes());
+    code[27..].copy_from_slice(&[0xFF, 0xE2]);
+    code
 }
 
 /// Replaces the streaming pager's entry points in the image at `base` with
@@ -1350,6 +1407,14 @@ pub fn stream_pager(blake3_hex: &str, base: usize, budget: Option<u64>) -> Resul
         count: base + p.store_count,
         detail: base + p.texture_detail,
     });
+    if let Some(c) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.capacities.as_ref()) {
+        larp_hle::pager::pressure::install(larp_hle::pager::pressure::Watch {
+            blocking: base + p.blocking,
+            arenas: base + p.arenas,
+            heap_classes: p.heap_classes.map(|class| base + class),
+            wc_heap: base + c.wc_heap_allocator,
+        });
+    }
     for (name, f, hook) in replacements {
         // SAFETY: the table is for this exact image (its hash), mapped at
         // `base`, its entries compared above, and no title code runs yet.
@@ -1368,6 +1433,7 @@ pub fn stream_pager(blake3_hex: &str, base: usize, budget: Option<u64>) -> Resul
     } {
         Ok(()) => {
             tracing::debug!("hook: xmem_stream_pressure_frame_update_q at title+{:#x} (stream pager)", f.rva);
+            starved_break(base, &p.starved_break);
             let f = p.fit_reserve_of;
             // SAFETY: as above.
             match unsafe {
@@ -1755,6 +1821,13 @@ pub fn descriptor_tables(blake3_hex: &str, base: usize) {
     }
 }
 
+/// Tells the layer where the ring of the lamps' records is, for its look at them
+/// (`larp_gpu::lightalarm`). Call before the title runs.
+pub fn light_records(blake3_hex: &str, base: usize) {
+    let known = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.light_records);
+    larp_hle::lightalarm::install(known.map(|r| (base + r.ring, base + r.count)));
+}
+
 /// The title's functions as they were, for the write-combined heap's
 /// detours below.
 #[cfg(feature = "diagnostics")]
@@ -2083,7 +2156,9 @@ static UPSCALER_CAPS: AtomicUsize = AtomicUsize::new(0);
 /// not a Series S, FidelityFX (7) under the same condition on the caps as
 /// its Series S branch (0x40), read after the call (it fills them on first
 /// use), while the settings have DLSS or FSR as the title last took them
-/// (`larp_gpu::dlss` `answers`). FidelityFX is then answered by that.
+/// (`larp_gpu::dlss` `answers`). FidelityFX is then answered by that. With
+/// the title's own upscaler asked for it is the other way round: 6 also where
+/// a Series S picked 7 (`larp_gpu::dlss` `mode_for`).
 extern "system" fn upscaler_mode_picked() -> u32 {
     // SAFETY: what the detour stored before this could be reached: the
     // function as it was, which takes nothing and returns the mode in eax.
@@ -2091,7 +2166,7 @@ extern "system" fn upscaler_mode_picked() -> u32 {
     let picked = original();
     // SAFETY: the title's global, a byte in its mapped image.
     let caps = unsafe { (UPSCALER_CAPS.load(Ordering::Relaxed) as *const u8).read_volatile() };
-    let answered = if picked == 6 && caps & 0x40 != 0 && larp_hle::dlss::answers() { 7 } else { picked };
+    let answered = larp_hle::dlss::mode_for(picked, caps & 0x40 != 0, larp_hle::dlss::answers());
     larp_hle::dlss::mode_picked(picked, answered);
     answered
 }
@@ -2487,6 +2562,46 @@ pub fn rt_scene_pass(blake3_hex: &str, base: usize) {
 }
 
 /// `desc_view_pool_free` as it was.
+static ALIAS_PLACE: AtomicUsize = AtomicUsize::new(0);
+
+/// In place of `xmem_aliaspool_place_resources_q`: as it was, then a line in
+/// the log for each resource it placed.
+extern "system" fn alias_placed(group: u64, entries: *const [usize; 3], n: usize) -> u64 {
+    type Original = extern "system" fn(u64, *const [usize; 3], usize) -> u64;
+    // SAFETY: the detour stored the original's entry before the hook could run.
+    let original: Original = unsafe { std::mem::transmute(ALIAS_PLACE.load(Ordering::Acquire)) };
+    let most = original(group, entries, n);
+    tracing::info!("alias pool group {}: {n} resources, at most {most} bytes in use at one step", group as u32);
+    for i in 0..n {
+        // SAFETY: the title's `n` entries and their records, which the function just read and wrote.
+        let ([_, bytes, address], first, last) = unsafe {
+            let e = *entries.add(i);
+            (e, *((e[0] + 16) as *const u32), *((e[0] + 20) as *const u32))
+        };
+        tracing::info!("alias pool life: {address:#x} bytes {} steps {first}-{last} group {}", bytes as u32, group as u32);
+    }
+    most
+}
+
+/// With `LARP_ALIAS_POOL_DUMP=1` alone: the render steps each resource of the
+/// alias pool is used in, for the log, beside the layer's own lines on them
+/// (`larp_gpu::poolheap`). Call before the title runs.
+pub fn alias_lives(blake3_hex: &str, base: usize) {
+    if !std::env::var("LARP_ALIAS_POOL_DUMP").is_ok_and(|v| v.trim() == "1") {
+        return;
+    }
+    let Some(f) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.capacities.as_ref()).map(|c| c.alias_place) else {
+        return;
+    };
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`, and no title
+    // code runs yet.
+    if let Err(e) =
+        unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, alias_placed as *const () as usize, &ALIAS_PLACE) }
+    {
+        tracing::warn!("hook: the alias pool's placer at title+{:#x} not placed: {e}", f.rva);
+    }
+}
+
 static VIEW_POOL_FREE: AtomicUsize = AtomicUsize::new(0);
 
 /// In place of `desc_view_pool_free(slot)`: the layer is told that the
@@ -2698,7 +2813,7 @@ pub fn rain_height_range(blake3_hex: &str, base: usize) {
 /// at its own points. Call before the title runs, after the settings are
 /// loaded.
 /// Holds the title's world LOD scale at the value the layer's `lod_scale`
-/// option asked for, in the image at `base` (`larp_game::hooks::LodScale`):
+/// option, or else `draw_scale`, asked for, in the image at `base` (`larp_game::hooks::LodScale`):
 /// the title's LOD start-up stores 1.0 into it and a subsystem init 0.0, so
 /// the setting was ignored after the first seconds. The check runs inside
 /// the settings manager update's condition, every frame in the world; when
@@ -3466,6 +3581,45 @@ mod tests {
             assert!(FENCE_WAIT_TIMEOUT_MS >= 16);
             assert!(FENCE_WAIT_TIMEOUT_MS <= 100);
         }
+    }
+}
+
+#[cfg(test)]
+mod starved_break_tests {
+    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc};
+
+    #[test]
+    fn the_spare_heap_is_made_only_when_told() {
+        assert!([Some("1"), Some(" on ")].map(super::spare_heap).iter().all(|&made| made));
+        assert!([None, Some(""), Some("0"), Some(" off ")].map(super::spare_heap).iter().all(|&made| !made));
+        let takes = |args: &[&str]| super::takes_from_spare_heap(&args.iter().map(|a| a.to_string()).collect::<Vec<_>>());
+        assert!(takes(&["-skipToIIS", "+disableSharedPools"]) && takes(&["+disablesharedpools"]));
+        assert!(!takes(&[]) && !takes(&["-skipToIIS"]));
+    }
+
+    /// The break of the build's shape, in code made here: passed, counted, and the function ends as
+    /// by its plain exit. Other bytes there are left as they are.
+    #[test]
+    fn the_break_is_passed_and_counted() {
+        static COUNT: AtomicU32 = AtomicU32::new(0);
+        // push rbx; jmp to the break. Exit: mov eax, 42; pop rbx; ret. The break: int3; jmp exit; padding.
+        let code = [0x53, 0xEB, 0x07, 0xB8, 42, 0, 0, 0, 0x5B, 0xC3, 0xCC, 0xEB, 0xF6, 0xCC, 0xCC, 0xCC];
+        // SAFETY: fresh memory for the code above, which keeps the caller's registers and returns.
+        unsafe {
+            let page = VirtualAlloc(std::ptr::null(), 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE).cast::<u8>();
+            assert!(!page.is_null());
+            std::ptr::copy_nonoverlapping(code.as_ptr(), page, code.len());
+            let at = page as usize;
+            let stub = super::counted_jump(COUNT.as_ptr() as usize, at + 3);
+            let other = [0x90, 0xEB, 0xF6, 0xCC, 0xCC];
+            assert!(larp_loader::call_stub(at + 10, &other, &stub).is_err());
+            assert_eq!(std::slice::from_raw_parts(page, code.len()), code);
+            larp_loader::call_stub(at + 10, &[0xCC, 0xEB, 0xF6, 0xCC, 0xCC], &stub).expect("placed");
+            let run = std::mem::transmute::<*mut u8, extern "system" fn() -> u32>(page);
+            assert_eq!([run(), run()], [42, 42]);
+        }
+        assert_eq!(COUNT.load(Relaxed), 2);
     }
 }
 

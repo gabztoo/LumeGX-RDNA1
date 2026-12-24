@@ -2,7 +2,7 @@
 //! headers, with `;` or `#` comments. Kept as its lines, so that a value
 //! changed from the menu replaces its one line and every comment stays.
 
-use larp_game::settings::{Page, SETTINGS, Setting, When};
+use larp_game::settings::{Page, SETTINGS, Setting, When, hidden};
 
 pub(super) struct File {
     lines: Vec<String>,
@@ -200,7 +200,7 @@ pub(super) fn default_text() -> String {
             ),
         }
         out.push_str(&format!("[{}]\n", section(page)));
-        for s in SETTINGS.iter().filter(|s| s.page == page) {
+        for s in SETTINGS.iter().filter(|s| s.page == page && !hidden(s.key)) {
             out.push('\n');
             out.push_str(&format!("; {}. {}\n", s.label, s.about));
             let mut tail = format!("Values: {}. {}", values(s), when(s.when));
@@ -325,7 +325,7 @@ mod tests {
         let text = default_text();
         let file = File::parse(&text);
         let entries: Vec<(&str, &str)> = file.entries().map(|e| (e.key, e.value)).collect();
-        let want: Vec<(&str, &str)> = SETTINGS.iter().map(|s| (s.key, "default")).collect();
+        let want: Vec<(&str, &str)> = SETTINGS.iter().filter(|s| !hidden(s.key)).map(|s| (s.key, "default")).collect();
         assert_eq!(entries, want);
         assert_eq!(file.strays().count(), 0, "the generated file has no stray lines");
         for page in [Page::Picture, Page::Untested] {

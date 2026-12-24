@@ -619,7 +619,7 @@ void comp_main()
                     // Outputs at X: v24 (triangle) and v25 (instance) committed ? 1 : 0; the committed hit's
                     // instance +52 and triangle +48 >> 8 for the record reads after X (site1_contribution,
                     // site1_geometry); v27 (t) is dead after X.
-                    float rq_tmin = _1065;
+                    float rq_tmin = max(_1065, 0.0f);  // never below 0: not allowed in a ray
                     precise float rq_tmax = 4096.0f - _1065;
                     float3 rq_origin = float3(_1090, _1100, _1098);
                     float3 rq_direction = float3(_932, _927, _939);
@@ -783,7 +783,7 @@ void comp_main()
                             // t min v20 (0x2358), t max v21 = 4096 - v20 (0x191C, 0x2360). Mask, culling, accept-first and
                             // opacity as site 1. Outputs at X: v25 (triangle) committed ? 1 : 0; v21 the committed t,
                             // else its value at E.
-                            float rq_tmin = _1101;
+                            float rq_tmin = max(_1101, 0.0f);  // never below 0: not allowed in a ray
                             precise float rq_tmax = asfloat(_4549);
                             float3 rq_origin = float3(_1090, _1100, _1098);
                             float3 rq_direction = float3(_932, _927, _939);
@@ -1212,7 +1212,7 @@ void comp_main()
                                     // of structure view 0. The ray: origin v17 v18 v19, direction v14 v15 v16, t min v23 (0x36D0),
                                     // t max v28 = 4096 - v23 (0x36D8). As site 1 otherwise. Outputs at X: v25 (triangle) and v26
                                     // (instance) committed ? 1 : 0, and the committed hit's fields for the reads after X.
-                                    float rq_tmin = _8262;
+                                    float rq_tmin = max(_8262, 0.0f);  // never below 0: not allowed in a ray
                                     precise float rq_tmax = 4096.0f - _8262;
                                     float3 rq_origin = float3(_8293, _8291, _8289);
                                     float3 rq_direction = float3(_932, _927, _939);
@@ -1373,7 +1373,7 @@ void comp_main()
                                             // of structure view 1. The ray: site 3's origin and direction, t min v21 (0x4768), t max
                                             // v22 = 4096 - v21 (0x3D28, 0x4770). Outputs at X: v26 (triangle) committed ? 1 : 0; v22 the
                                             // committed t, else its value at E.
-                                            float rq_tmin = _8294;
+                                            float rq_tmin = max(_8294, 0.0f);  // never below 0: not allowed in a ray
                                             precise float rq_tmax = asfloat(_11690);
                                             float3 rq_origin = float3(_8293, _8291, _8289);
                                             float3 rq_direction = float3(_932, _927, _939);

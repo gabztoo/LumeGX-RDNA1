@@ -139,7 +139,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
     (
         "menu.page.picture",
         &[
-            ("look.section.output", &["*console", "resolution", "borderless", "+stretch"]),
+            ("look.section.output", &["*console", "resolution", "borderless", "+stretch", "+tearing"]),
             ("look.section.upscaler", &["upscaler", "upscaler_mode", "scaling_mode", "upscaler_sharpening", "manual_mip_bias", "taa"]),
             ("look.section.image", &["exposure", "gamma", "lighting"]),
             ("look.section.effects", &["motion_blur", "motion_blur_scale", "motion_blur_limit", "vignette", "film_grain", "lens_flares"]),
@@ -157,7 +157,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         "look.tab.controls",
         &[
             ("look.section.mouse", &["darner_mouse", "+sensitivity", "+invert_y", "+wheel_invert"]),
-            ("look.section.camera", &["first_person", "+vehicle_auto_center"]),
+            ("look.section.camera", &["field_of_view", "first_person", "+vehicle_auto_center"]),
             ("look.section.pad", &["+controls", "+prompts", "+ds_triggers"]),
             // Last: a row for each action.
             ("look.section.keys", &["*profile", "*keyboard_driving", "*reset_binds", "*binds"]),
@@ -180,6 +180,11 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
 /// Options nothing in the title was found to read: kept in the file and the classic panel, no row
 /// here.
 const WITHOUT_READER: [&str; 5] = ["desired_fps", "graphics_quality_preset", "texture_quality", "sharpen_intensity", "async_compute_enabled"];
+
+/// Whether the option `key` never has a row here: nothing reads it, or it is not offered for now.
+fn without_row(key: &str) -> bool {
+    WITHOUT_READER.contains(&key) || larp_game::settings::hidden(key)
+}
 
 /// The untested options' tabs, by their keys.
 const UNTESTED_TABS: [&str; 4] = ["look.tab.quality", "look.tab.shadows", "look.tab.textures", "look.tab.water"];
@@ -617,7 +622,7 @@ pub(super) fn act_on(s: &mut State, act: u32) {
             // The rows not shown as the others stand too, but not what has no row at all.
             for item in rows(&all_tabs(s)[tab]) {
                 match item {
-                    Item::Opt(o) if s.opts[o].env.is_none() && !WITHOUT_READER.contains(&s.opts[o].def.key) => {
+                    Item::Opt(o) if s.opts[o].env.is_none() && !without_row(s.opts[o].def.key) => {
                         let default = s.default_pick(o);
                         menu::change(s, o, default);
                     }
@@ -1174,6 +1179,9 @@ fn view(s: &State) -> View {
             if o.key == super::extra::FG_QUEUE && let Some(dll) = larp_gpu::other_dxgi() {
                 notes.push(larp_core::i18n::format("look.start.fg_present_queue.other_dxgi", &[&dll]));
             }
+            if o.key == "mfg_unlocker" && larp_core::mfg::NOT_FOR_CARD.load(std::sync::atomic::Ordering::Relaxed) {
+                notes.push(t("look.start.mfg_unlocker.not_nvidia").to_owned());
+            }
             (
                 t(&format!("look.start.{}.label", o.key)).to_owned(),
                 t(&format!("look.start.{}.about", o.key)).to_owned(),
@@ -1343,16 +1351,18 @@ fn is_on(s: &State, key: &str) -> Option<bool> {
 /// this card.
 fn hidden(s: &State, opt: &super::Opt) -> bool {
     const AMD: u32 = 0x1002;
-    const NVIDIA: u32 = 0x10DE;
     match opt.def.key {
         "scaling_mode" => upscaler_on(s),
         "upscaler_mode" | "upscaler_sharpening" => !upscaler_on(s),
         "frame_generator" => is_on(s, "frame_generation") == Some(false),
         "motion_blur_scale" | "motion_blur_limit" => is_on(s, "motion_blur") == Some(false),
         "sync_interval" => is_on(s, "frame_rate") == Some(true),
-        "reflex" => larp_gpu::card_vendor().is_some_and(|v| v != NVIDIA),
+        // (Shown too where a program beside the game, such as OptiScaler, makes the card pass
+        // for NVIDIA's: it takes Reflex over.)
+        "reflex" => larp_gpu::card_goes_as_nvidia() == Some(false),
         "antilag2" => larp_gpu::card_vendor().is_some_and(|v| v != AMD),
-        key => WITHOUT_READER.contains(&key),
+        "field_of_view" => crate::fov::left_out(),
+        key => without_row(key),
     }
 }
 
@@ -1374,7 +1384,7 @@ fn default_choice(opt: &super::Opt) -> Option<usize> {
 /// that is the default; a switch of the title's has off and on once the title's own value is known;
 /// for the others the first value is the default.
 fn picks(opt: &super::Opt) -> Vec<super::Pick> {
-    let all = 0..opt.def.choices.len();
+    let all = (0..opt.def.choices.len()).filter(|&i| super::offered(opt.def, i));
     match default_choice(opt) {
         Some(d) => all.map(|i| (i != d).then_some(i)).collect(),
         None if is_switch(opt) && opt.title.is_some() => all.map(Some).collect(),
@@ -1431,6 +1441,7 @@ fn choice_text(opt: &super::Opt, i: usize) -> String {
     match (opt.def.key, c.text) {
         ("upscaler", "off") => t("look.value.own_upscaler").to_owned(),
         ("upscaler" | "frame_generator", "xess") => "XeSS".to_owned(),
+        ("frame_generator", "helixsr") => super::display_choice(opt.def.target, c.text),
         ("upscaler" | "frame_generator", name) => name.to_uppercase(),
         ("upscaler_sharpening", text) if text != "off" => format!("{:.0}%", c.value * 100.0),
         ("taa", "0") => t("menu.choice.off").to_owned(),
@@ -2586,6 +2597,20 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// HelixSR's frame generation has no place in either menu where it is not there, but a saved one is read.
+    #[test]
+    fn helixsr_frame_generation_is_not_offered_without_its_dll() {
+        let mut s = crate::settings::test_state();
+        let o = at(&s, "frame_generator");
+        let def = s.opts[o].def;
+        let helix = def.choices.iter().position(|c| c.text == "helixsr").expect("the choice");
+        assert_eq!(crate::settings::parse(def, "helixsr"), Some(Some(helix)));
+        s.opts[o].wanted = Some(helix);
+        let picks = picks(&s.opts[o]);
+        assert!(!picks.contains(&Some(helix)) && picks.len() == def.choices.len());
+        assert_eq!(picks[picked_of(&s.opts[o], &picks)], None);
+    }
+
     /// Each value of each option once, by a name of its own, and the one it has found again.
     #[test]
     fn the_values_of_a_row_are_what_can_be_chosen() {
@@ -2616,6 +2641,24 @@ mod tests {
         let open: Vec<&str> =
             s.opts.iter().filter(|o| o.def.target.layer_default().is_some() && default_choice(o).is_none()).map(|o| o.def.key).collect();
         assert_eq!(open, ["upscaler", "borderless", "frame_generator"]);
+    }
+
+    /// An option that is not offered has no row in either style of the menu.
+    #[test]
+    fn a_hidden_option_has_no_row() {
+        let mut s = crate::settings::test_state();
+        for chosen in [None, Some(1)] {
+            for &key in larp_game::settings::HIDDEN {
+                let at = s.opts.iter().position(|o| o.def.key == key).expect(key);
+                s.opts[at].wanted = chosen;
+                assert!(!tabs(&s).iter().flat_map(rows).any(|i| i == Item::Opt(at)), "{key}");
+                assert!(!menu::has_row(&s, at), "{key} in the classic panel");
+            }
+            for key in ["texture_detail", "upscaler"] {
+                let at = s.opts.iter().position(|o| o.def.key == key).expect(key);
+                assert!(tabs(&s).iter().flat_map(rows).any(|i| i == Item::Opt(at)) && menu::has_row(&s, at), "{key}");
+            }
+        }
     }
 
     /// Every option and every start option is in exactly one section, the

@@ -297,7 +297,8 @@ fn on_page(s: &State, page: usize) -> Vec<usize> {
         _ => return Vec::new(),
     };
     let mut list: Vec<usize> = (0..s.opts.len())
-        .filter(|&i| s.opts[i].def.page == target)
+        .filter(|&i| s.opts[i].def.page == target && !larp_game::settings::hidden(s.opts[i].def.key))
+        .filter(|&i| s.opts[i].def.key != "field_of_view" || !crate::fov::left_out())
         .collect();
     // The first page ends with the menu's style (the way to the new look) and
     // the export and import of the settings.
@@ -305,6 +306,12 @@ fn on_page(s: &State, page: usize) -> Vec<usize> {
         list.extend([STYLE_ROW, EXPORT_ROW, IMPORT_ROW, LAUNCH_ROW, BUILTIN_ROW]);
     }
     list
+}
+
+/// Whether option `o` has a row in the classic panel.
+#[cfg(test)]
+pub(super) fn has_row(s: &State, o: usize) -> bool {
+    [TAB_PICTURE, TAB_UNTESTED].iter().any(|&page| on_page(s, page).contains(&o))
 }
 
 /// The menu's style as a row of the classic panel (not one of the options).
@@ -678,9 +685,9 @@ fn act_on(s: &mut State, act: u32) {
     if let Some(e) = s.menu.edit.filter(|_| !special(o)) {
         let n = s.opts[o].def.choices.len() + 1;
         if act & (UP | LEFT) != 0 {
-            s.menu.edit = Some((e + n - 1) % n);
+            s.menu.edit = Some(step(s, o, e, n - 1));
         } else if act & (DOWN | RIGHT) != 0 {
-            s.menu.edit = Some((e + 1) % n);
+            s.menu.edit = Some(step(s, o, e, 1));
         } else if act & CONFIRM != 0 {
             s.menu.edit = None;
             change(s, o, pick(e));
@@ -939,6 +946,12 @@ fn act_on_controls(s: &mut State, act: u32) {
         return;
     }
     keep_cursor_in_view(s);
+}
+
+/// The next place after `e` of option `o`'s values, `by` further each time, that is offered.
+fn step(s: &State, o: usize, e: usize, by: usize) -> usize {
+    let n = s.opts[o].def.choices.len() + 1;
+    (1..=n).map(|k| (e + k * by) % n).find(|&at| pick(at).is_none_or(|i| super::offered(s.opts[o].def, i))).unwrap_or(e)
 }
 
 /// The file's value of option `o` becomes `to`: written to the file at

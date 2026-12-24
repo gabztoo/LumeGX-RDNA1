@@ -23,6 +23,8 @@ use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_STATES, ID3D12CommandQ
 use windows::Win32::Graphics::Dxgi::{DXGI_SWAP_CHAIN_DESC1, IDXGIFactory2, IDXGISwapChain3, IDXGISwapChain4};
 use windows::core::{GUID, Interface};
 
+use crate::dlssfg::XefgInputs;
+
 type Handle = *mut c_void;
 type LogFn = unsafe extern "C" fn(*const c_char, u32, *mut c_void);
 
@@ -136,6 +138,9 @@ struct Api {
     xell_sleep_mode: unsafe extern "C" fn(Handle, *const SleepParams) -> i32,
     xell_sleep: unsafe extern "C" fn(Handle, u32) -> i32,
     xell_marker: unsafe extern "C" fn(Handle, u32, u32) -> i32,
+    /// Both let go what a making that failed half way left.
+    destroy: Option<unsafe extern "C" fn(Handle) -> i32>,
+    xell_destroy: Option<unsafe extern "C" fn(Handle) -> i32>,
 }
 
 static API: OnceLock<Result<Api, String>> = OnceLock::new();
@@ -212,6 +217,10 @@ fn load() -> Result<Api, String> {
         xell_sleep_mode: f!(xell, c"xellSetSleepMode"),
         xell_sleep: f!(xell, c"xellSleep"),
         xell_marker: f!(xell, c"xellAddMarkerData"),
+        // SAFETY: the SDK's exports of these signatures.
+        destroy: find(fg, c"xefgSwapChainDestroy").ok().map(|f| unsafe { std::mem::transmute::<usize, _>(f) }),
+        // SAFETY: as above.
+        xell_destroy: find(xell, c"xellDestroyContext").ok().map(|f| unsafe { std::mem::transmute::<usize, _>(f) }),
     })
 }
 
@@ -328,6 +337,32 @@ fn held() -> std::sync::MutexGuard<'static, Option<Running>> {
     RUNNING.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// What is made so far of Intel's swap chain. Let go before it is whole, all of it goes: its
+/// swap chain may have the window, and another one is refused there as long as it does.
+struct Half<'a> {
+    api: &'a Api,
+    xell: Handle,
+    fg: Handle,
+    chain: *mut c_void,
+}
+
+impl Drop for Half<'_> {
+    fn drop(&mut self) {
+        if !self.chain.is_null() {
+            // SAFETY: the one reference the SDK gave out.
+            drop(unsafe { windows::core::IUnknown::from_raw(self.chain) });
+        }
+        for (handle, destroy, what) in
+            [(self.fg, self.api.destroy, "xefgSwapChainDestroy"), (self.xell, self.api.xell_destroy, "xellDestroyContext")]
+        {
+            if let Some(destroy) = destroy.filter(|_| !handle.is_null()) {
+                // SAFETY: a context made and used by nobody.
+                said(what, unsafe { destroy(handle) });
+            }
+        }
+    }
+}
+
 /// Intel's proxy swap chain for `hwnd` in place of a plain one, when XeSS FG is asked for; `None` (asked for or
 /// not) leaves the plain one to the caller. Depth inverted, motion vectors at render size without jitter: the
 /// title's (1.0.2.1); a frame of another kind is presented without generation.
@@ -341,21 +376,33 @@ pub(crate) fn swap_chain(
     if !on() {
         return None;
     }
-    let api = api()?;
-    let mut xell = null_mut();
+    make(api()?, factory.as_raw(), device.as_raw(), queue.as_raw(), hwnd, desc)
+}
+
+/// [`swap_chain`] by `api`; the objects as the SDK takes them.
+fn make(
+    api: &Api,
+    factory: *mut c_void,
+    device: *mut c_void,
+    queue: *mut c_void,
+    hwnd: HWND,
+    desc: &DXGI_SWAP_CHAIN_DESC1,
+) -> Option<IDXGISwapChain3> {
+    let mut half = Half { api, xell: null_mut(), fg: null_mut(), chain: null_mut() };
     // SAFETY: the host device and room for the handle.
-    if unsafe { (api.xell_create)(device.as_raw(), &mut xell) } != SUCCESS || xell.is_null() {
+    if unsafe { (api.xell_create)(device, &mut half.xell) } != SUCCESS || half.xell.is_null() {
         tracing::warn!(asked = asked(), "XeSS frame generation: XeLL could not be made; presenting without it");
         return None;
     }
     // SAFETY: a made XeLL context. Latency reduction on (`bLowLatencyMode`, bit 0): Intel's swap chain generates
     // nothing while it is off ("Frame generation will be disabled if XeLL is not initialized and enabled",
     // xess_fg_developer_guide); each frame id is first given to `xellSleep` ([`sleep`]).
+    let xell = half.xell;
     let code = unsafe { (api.xell_sleep_mode)(xell, &SleepParams { minimum_interval_us: 0, bits: 1 }) };
     said("xellSetSleepMode", code);
-    let mut fg = null_mut();
     // SAFETY: as above.
-    let code = unsafe { (api.create)(device.as_raw(), &mut fg) };
+    let code = unsafe { (api.create)(device, &mut half.fg) };
+    let fg = half.fg;
     if code < SUCCESS || fg.is_null() {
         tracing::warn!(asked = asked(), code, "XeSS frame generation: not supported on this device; presenting without it");
         return None;
@@ -376,18 +423,23 @@ pub(crate) fn swap_chain(
         pipeline_library: null_mut(),
         ui_mode: UI_MODE_BACKBUFFER_HUDLESS,
     };
-    let mut chain = null_mut();
     // SAFETY: live handles; the description, factory and queue outlive the call.
     let code = unsafe {
         said("xefgSwapChainSetLoggingCallback", (api.set_logging)(fg, LOG_WARNING, log, null_mut()));
         said("xefgSwapChainSetLatencyReduction", (api.set_latency)(fg, xell));
-        let code = (api.init_from_desc)(fg, hwnd, desc, null(), queue.as_raw(), factory.as_raw(), &params);
-        if code == SUCCESS { (api.swap_chain_ptr)(fg, &IDXGISwapChain4::IID, &mut chain) } else { code }
+        let code = (api.init_from_desc)(fg, hwnd, desc, null(), queue, factory, &params);
+        if code == SUCCESS { (api.swap_chain_ptr)(fg, &IDXGISwapChain4::IID, &mut half.chain) } else { code }
     };
-    if code < SUCCESS || chain.is_null() {
+    if code < SUCCESS || half.chain.is_null() {
         tracing::warn!(asked = asked(), code, "XeSS frame generation: its swap chain could not be made; presenting without it");
         return None;
     }
+    // SAFETY: the SDK hands out an IDXGISwapChain4, whose reference stays with `half` until it is whole.
+    let shows = unsafe { IDXGISwapChain4::from_raw_borrowed(&half.chain) }.and_then(|chain| chain.cast().ok());
+    let Some(shows) = shows else {
+        tracing::warn!(asked = asked(), "XeSS frame generation: its swap chain is of an older kind; presenting without it");
+        return None;
+    };
     let mut props = Properties::default();
     // SAFETY: a made context and room for the answer.
     let code = unsafe { (api.properties)(fg, &mut props) };
@@ -405,8 +457,10 @@ pub(crate) fn swap_chain(
     );
     *held() = Some(Running { fg, xell, id: 1, flags, enabled: false, tagged: false, slept: None, meter: Meter::new() });
     SHOWN_EACH.store(0, Relaxed);
-    // SAFETY: the SDK hands out an IDXGISwapChain4 with a reference for us.
-    unsafe { IDXGISwapChain4::from_raw(chain) }.cast().ok()
+    // SAFETY: that one reference; ours is `shows`.
+    drop(unsafe { windows::core::IUnknown::from_raw(half.chain) });
+    std::mem::forget(half);
+    Some(shows)
 }
 
 fn flat(m: [[f32; 4]; 4]) -> [f32; 16] {
@@ -421,11 +475,18 @@ const IDENTITY: [f32; 16] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1
 
 /// Tags the frame about to be presented, on `list` (the one that copies it into the back buffer): its depth and
 /// motion vectors, `hudless` (the picture before the interface planes, in `hudless_state`, `size`) and constants.
-/// Without inputs (no dispatch of the layer's upscaler this frame) generation pauses.
-pub(crate) fn tag(list: &ID3D12GraphicsCommandList, hudless: &ID3D12Resource, hudless_state: D3D12_RESOURCE_STATES, size: [u32; 2]) {
+/// Without inputs (no dispatch of the layer's upscaler this frame) generation pauses. What comes back is read by
+/// `list` and kept by the caller until it has run: with new copies made, or none wanted any more, nothing else holds it.
+#[must_use]
+pub(crate) fn tag(
+    list: &ID3D12GraphicsCommandList,
+    hudless: &ID3D12Resource,
+    hudless_state: D3D12_RESOURCE_STATES,
+    size: [u32; 2],
+) -> Option<XefgInputs> {
     let mut running = held();
-    let Some(r) = running.as_mut() else { return };
-    let Some(api) = api() else { return };
+    let r = running.as_mut()?;
+    let api = api()?;
     let id = r.id;
     sleep(api, r);
     // SAFETY: a live XeLL context; markers of the frame's id.
@@ -438,8 +499,22 @@ pub(crate) fn tag(list: &ID3D12GraphicsCommandList, hudless: &ID3D12Resource, hu
     let Some(input) = crate::dlssfg::take_for_xefg() else {
         r.meter.untagged += 1;
         set_enabled(api, r, false);
-        return;
+        return None;
     };
+    tag_with(api, r, list, input, hudless, hudless_state, size)
+}
+
+/// [`tag`] with the frame's `input`; `None` where `list` reads none of it.
+fn tag_with(
+    api: &Api,
+    r: &mut Running,
+    list: &ID3D12GraphicsCommandList,
+    input: XefgInputs,
+    hudless: &ID3D12Resource,
+    hudless_state: D3D12_RESOURCE_STATES,
+    size: [u32; 2],
+) -> Option<XefgInputs> {
+    let id = r.id;
     let want = (if input.depth_inverted { INIT_INVERTED_DEPTH } else { 0 })
         | (if input.vectors_jittered { INIT_JITTERED_MV } else { 0 })
         | (if input.vectors_at_output { INIT_HIGH_RES_MV } else { 0 });
@@ -449,7 +524,7 @@ pub(crate) fn tag(list: &ID3D12GraphicsCommandList, hudless: &ID3D12Resource, hu
             tracing::warn!(made = r.flags, frame = want, "XeSS frame generation: the frame's motion vectors or depth are of another kind; presented as they are (said once)");
         }
         set_enabled(api, r, false);
-        return;
+        return None;
     }
     let tag = |kind: u32, res: &ID3D12Resource, size: [u32; 2], state: D3D12_RESOURCE_STATES| ResourceData {
         kind,
@@ -470,8 +545,8 @@ pub(crate) fn tag(list: &ID3D12GraphicsCommandList, hudless: &ID3D12Resource, hu
         frame_render_time: 0.0,
     };
     let raw = list.as_raw();
-    // SAFETY: a live context and an open list; the resources live until the list has run (the frame's copies are
-    // kept by the next frame's dispatch only after this present).
+    // SAFETY: a live context and an open list; the resources live until the list has run (the frame's copies by
+    // what this function gives back).
     let code = unsafe {
         let mut code = (api.tag_resource)(r.fg, raw, id, &tag(RES_DEPTH, &input.depth, input.render, rest));
         if code >= SUCCESS {
@@ -491,10 +566,12 @@ pub(crate) fn tag(list: &ID3D12GraphicsCommandList, hudless: &ID3D12Resource, hu
             tracing::warn!(code, "XeSS frame generation: a frame could not be tagged; presented as it is (said once)");
         }
         set_enabled(api, r, false);
-        return;
+        // (The list may read one of them all the same.)
+        return Some(input);
     }
     r.tagged = true;
     set_enabled(api, r, true);
+    Some(input)
 }
 
 /// Says a call that did not plainly succeed: an error (below 0) or a warning (above).
@@ -583,5 +660,193 @@ pub(crate) fn after_present() {
     } else if code < SUCCESS || r.enabled {
         // The panel names a multiplier only while the last present showed one.
         SHOWN_EACH.store(0, Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Handles made and let go by the calls below, in order.
+    static DONE: Mutex<Vec<(&str, usize)>> = Mutex::new(Vec::new());
+    /// The call that fails.
+    static FAILS: AtomicU32 = AtomicU32::new(0);
+
+    fn does(what: &'static str, handle: Handle) -> i32 {
+        DONE.lock().unwrap().push((what, handle as usize));
+        SUCCESS
+    }
+
+    fn api() -> Api {
+        unsafe extern "C" fn create(_: *mut c_void, out: *mut Handle) -> i32 {
+            if FAILS.load(Relaxed) == 1 {
+                return -1;
+            }
+            // SAFETY: the caller's place for the handle.
+            unsafe { *out = 0xF6 as Handle };
+            SUCCESS
+        }
+        unsafe extern "C" fn xell_create(_: *mut c_void, out: *mut Handle) -> i32 {
+            // SAFETY: as above.
+            unsafe { *out = 0xE1 as Handle };
+            SUCCESS
+        }
+        unsafe extern "C" fn init(_: Handle, _: HWND, _: *const DXGI_SWAP_CHAIN_DESC1, _: *const c_void, _: *mut c_void, _: *mut c_void, _: *const InitParams) -> i32 {
+            if FAILS.load(Relaxed) == 2 { -2 } else { SUCCESS }
+        }
+        unsafe extern "C" fn chain(_: Handle, _: *const GUID, _: *mut *mut c_void) -> i32 {
+            // (3: a success with none given.)
+            if FAILS.load(Relaxed) == 3 { SUCCESS } else { -3 }
+        }
+        unsafe extern "C" fn logging(_: Handle, _: u32, _: LogFn, _: *mut c_void) -> i32 {
+            SUCCESS
+        }
+        unsafe extern "C" fn two(_: Handle, _: Handle) -> i32 {
+            SUCCESS
+        }
+        unsafe extern "C" fn number(_: Handle, _: u32) -> i32 {
+            SUCCESS
+        }
+        unsafe extern "C" fn properties(_: Handle, _: *mut Properties) -> i32 {
+            SUCCESS
+        }
+        unsafe extern "C" fn resource(_: Handle, _: *mut c_void, _: u32, _: *const ResourceData) -> i32 {
+            SUCCESS
+        }
+        unsafe extern "C" fn constants(_: Handle, _: u32, _: *const FrameConstants) -> i32 {
+            SUCCESS
+        }
+        unsafe extern "C" fn status(_: Handle, _: *mut PresentStatus) -> i32 {
+            SUCCESS
+        }
+        unsafe extern "C" fn mode(_: Handle, _: *const SleepParams) -> i32 {
+            SUCCESS
+        }
+        unsafe extern "C" fn marker(_: Handle, _: u32, _: u32) -> i32 {
+            SUCCESS
+        }
+        unsafe extern "C" fn destroy(fg: Handle) -> i32 {
+            does("fg", fg)
+        }
+        unsafe extern "C" fn xell_destroy(xell: Handle) -> i32 {
+            does("xell", xell)
+        }
+        Api {
+            create,
+            set_logging: logging,
+            set_latency: two,
+            init_from_desc: init,
+            swap_chain_ptr: chain,
+            properties,
+            set_interpolated: number,
+            set_enabled: number,
+            tag_resource: resource,
+            tag_constants: constants,
+            set_present_id: number,
+            last_status: status,
+            xell_create,
+            xell_sleep_mode: mode,
+            xell_sleep: number,
+            xell_marker: marker,
+            destroy: Some(destroy),
+            xell_destroy: Some(xell_destroy),
+        }
+    }
+
+    /// Whatever call fails, nothing of Intel's is left that could hold the window.
+    #[test]
+    fn a_swap_chain_made_half_way_is_let_go() {
+        let api = api();
+        let null = null_mut();
+        for (fails, gone) in [
+            (1, vec![("xell", 0xE1)]),
+            (2, vec![("fg", 0xF6), ("xell", 0xE1)]),
+            (3, vec![("fg", 0xF6), ("xell", 0xE1)]),
+            (4, vec![("fg", 0xF6), ("xell", 0xE1)]),
+        ] {
+            FAILS.store(fails, Relaxed);
+            assert!(make(&api, null, null, null, HWND(null), &DXGI_SWAP_CHAIN_DESC1::default()).is_none());
+            assert_eq!(std::mem::take(&mut *DONE.lock().unwrap()), gone, "call {fails}");
+            assert!(!presents());
+        }
+    }
+
+    /// The frame's copies come back to the present, which holds them until its list has run, wherever the list may
+    /// read them: also where a later call failed. On the system's software device.
+    #[test]
+    fn what_the_list_reads_comes_back() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter, IDXGIFactory4};
+        // SAFETY: plain creations.
+        let (device, list) = unsafe {
+            let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).expect("a factory");
+            let adapter: IDXGIAdapter = factory.EnumWarpAdapter().expect("the software adapter");
+            let mut device: Option<ID3D12Device> = None;
+            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device).expect("a device");
+            let device = device.expect("a device");
+            let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).expect("an allocator");
+            let list: ID3D12GraphicsCommandList =
+                device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).expect("a list");
+            (device, list)
+        };
+        let texture = || {
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: 64,
+                Height: 64,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                ..Default::default()
+            };
+            let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+            let mut made: Option<ID3D12Resource> = None;
+            // SAFETY: a plain creation.
+            unsafe { device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut made) }
+                .expect("a texture");
+            made.unwrap()
+        };
+        unsafe extern "C" fn refused(_: Handle, _: u32, _: *const FrameConstants) -> i32 {
+            -1
+        }
+        let frame = |api: &Api, inverted: bool| {
+            let (depth, vectors) = (texture(), texture());
+            let raw = [depth.as_raw(), vectors.as_raw()];
+            let input = XefgInputs {
+                depth,
+                vectors,
+                render: [64, 64],
+                vectors_size: [64, 64],
+                vectors_scale: [1.0; 2],
+                jitter: [0.0; 2],
+                reset: false,
+                depth_inverted: inverted,
+                vectors_jittered: false,
+                vectors_at_output: false,
+                camera: None,
+            };
+            let mut r = Running {
+                fg: null_mut(),
+                xell: null_mut(),
+                id: 1,
+                flags: INIT_INVERTED_DEPTH,
+                enabled: false,
+                tagged: false,
+                slept: None,
+                meter: Meter::new(),
+            };
+            let back = tag_with(api, &mut r, &list, input, &texture(), D3D12_RESOURCE_STATE_COPY_SOURCE, [64, 64]);
+            (back.map(|i| [i.depth.as_raw(), i.vectors.as_raw()] == raw), r.tagged)
+        };
+        let whole = api();
+        let mut fails = api();
+        fails.tag_constants = refused;
+        assert_eq!(frame(&whole, true), (Some(true), true));
+        assert_eq!(frame(&fails, true), (Some(true), false));
+        // Of another kind than the swap chain was made for: nothing is tagged.
+        assert_eq!(frame(&whole, false), (None, false));
     }
 }

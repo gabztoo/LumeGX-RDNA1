@@ -20,6 +20,10 @@
 //! On the title's own queue a picture sent after the title's next present stands
 //! behind that whole frame. There the first is waited for at most just under a
 //! step ([`most_shift`]), and what still waits at the present is sent before it.
+//! With the card behind, the clock alone is wrong there: the picture stands behind
+//! all that the title has sent by its time. It is then put among the title's lists
+//! before its time ([`crate::fgplace`], [`Line::in_place`]); the clock is for a card
+//! that keeps up.
 //!
 //! Frames that stand in line past the title's present, each timed from when it
 //! was made, are from larp-more-better (GPL-3.0-or-later). The steps from the
@@ -170,6 +174,8 @@ pub(crate) struct Told {
     pub(crate) overdue: u64,
     /// Generated pictures let go for the next frame, which was there.
     pub(crate) overtaken: u64,
+    /// Pictures put among the title's lists ([`Line::in_place`]).
+    pub(crate) placed: u64,
 }
 
 /// The frames whose pictures are still to show, in the order of their presents.
@@ -182,12 +188,16 @@ pub(crate) struct Line<T> {
     looked: Option<Instant>,
     /// When the last picture was given out to be shown.
     last: Option<Instant>,
+    /// On the title's own queue: the picture that waits has a place among the
+    /// title's lists ([`crate::fgplace`]), which is reached before its time with the
+    /// card behind. The clock then goes by when the first was made alone, however late.
+    pub(crate) has_place: bool,
     pub(crate) told: Told,
 }
 
 impl<T: Clone> Line<T> {
     pub(crate) fn new() -> Line<T> {
-        Line { frames: VecDeque::new(), cadence: Cadence::new(), before: None, looked: None, last: None, told: Told::default() }
+        Line { frames: VecDeque::new(), cadence: Cadence::new(), before: None, looked: None, last: None, has_place: false, told: Told::default() }
     }
 
     /// Whether one frame more needs the oldest shown out first ([`Line::out`]).
@@ -252,6 +262,28 @@ impl<T: Clone> Line<T> {
         }
     }
 
+    /// The picture that is shown next where the frame's first has been, by its place
+    /// among those that wait, 1 the first, and the frame's generated ones: what
+    /// [`crate::fgplace`] finds a place for.
+    pub(crate) fn waits(&self) -> Option<(u32, u32)> {
+        let frame = self.frames.front()?;
+        (frame.alone.is_none() && frame.past > 0).then_some((frame.past, frame.each))
+    }
+
+    /// The card comes to the time of that picture: it is out of the line, to be shown now.
+    pub(crate) fn in_place(&mut self, now: Instant) -> Option<Due<T>> {
+        self.waits()?;
+        let frame = self.frames.front_mut()?;
+        self.last = Some(now);
+        self.told.placed += 1;
+        if frame.past < frame.each {
+            frame.past += 1;
+            return Some(Due { shown: Shown::Generated(frame.past as usize - 1), made_at: frame.made_at, of: frame.of.clone() });
+        }
+        let frame = self.frames.pop_front()?;
+        Some(Due { shown: Shown::Kept, made_at: frame.made_at, of: frame.of })
+    }
+
     /// What to do `now`; `made` says whether our fence has reached a value. A
     /// picture returned is out of the line.
     pub(crate) fn next(&mut self, now: Instant, by_card: bool, made: impl Fn(u64) -> bool) -> Next<T> {
@@ -310,20 +342,23 @@ impl<T: Clone> Line<T> {
                 let most = most_shift(interval, frame.each);
                 let took = now.saturating_duration_since(frame.since);
                 let there = made(frame.made_at);
-                if !there && took < most {
-                    return Next::In((most - took).min(LOOK));
+                if !there && (took < most || self.has_place) {
+                    let left = if took < most { most - took } else { LOOK };
+                    return Next::In(left.min(LOOK));
                 }
                 self.told.made += 1;
-                self.told.made_after += took.min(most);
+                let took = if self.has_place { took } else { took.min(most) };
+                self.told.made_after += took;
                 self.told.made_later += u64::from(!there);
-                *frame.from.insert(frame.since + took.min(most))
+                *frame.from.insert(frame.since + took)
             }
         };
         let step = interval / (frame.each + 1);
         // From three after the first (4x) the time to the title's present is too
         // short for a whole step each: they fit before it.
         let last = frame.since + step * frame.each;
-        let fits = !by_card && frame.each >= 3;
+        // (Made later than that, the card is behind, and that present sends what is left.)
+        let fits = !by_card && frame.each >= 3 && from <= frame.since + step;
         let at = |k: u32| if fits { from.min(last) + last.saturating_duration_since(from) * k / frame.each } else { from + step * k };
         if at(frame.past) > now && !over {
             let left = at(frame.past) - now;

@@ -41,6 +41,7 @@ pub fn use_shader_cache(dir: std::path::PathBuf) {
     // (the mesh programs run as records an earlier run removed the device at, beside the
     // learned pixel programs)
     larp_gpu::records_learned::use_dir(&dir);
+    larp_gpu::firsttargets::use_dir(&dir);
     larp_gpu::shader_cache::use_shader_cache(dir);
 }
 

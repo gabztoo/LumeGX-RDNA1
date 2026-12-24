@@ -2,7 +2,7 @@
 //! the `dx.op` declarations it calls, its signatures and bound resources,
 //! and the metadata and container that wrap it up (SM 6.6, validator 1.6).
 
-use super::bitcode::{Attr, Md, Module, Ty, V};
+use super::bitcode::{Attr, Bin, Md, Module, Ty, V, pred};
 use super::container::{self, Binding, Psv, SigElement};
 
 #[cfg(test)]
@@ -209,6 +209,13 @@ pub const USER_VIEW_ADDRESS: u32 = 0x101;
 /// view. Asked for every root UAV, and for the root SRVs of programs with
 /// a spilled user-data table.
 pub const USER_VIEW_BIAS: u32 = 0x103;
+/// `RootType::Other` code of a user-data dword the host computes: the bytes from the address the
+/// host binds for the root SRV of root parameter `slot` to the end of the buffer it lies in,
+/// rounded up to 16 (0: a view of zeros). A root view has no size, so nothing but the program
+/// keeps a read at an offset made of data inside the buffer; the console's reads past one meet
+/// other memory of the title's, a host card's meet none and it is lost. Asked for by programs
+/// that read such a view at a computed offset ([`Shader::root_ends`]).
+pub const USER_VIEW_END: u32 = 0x10A;
 /// `RootType::Other` code of a user-data dword the host sets: the number of
 /// the first thread group in x. The console dispatches any number of groups
 /// in one dimension; the host at most 65,535, so a larger dispatch runs in
@@ -377,15 +384,24 @@ pub(crate) struct Shader {
     pub root_cbvs: Vec<(u8, V)>,
     /// Root SRVs (raw buffers) read, likewise.
     pub root_srvs: Vec<(u8, V)>,
+    /// The ends of root SRVs read at computed offsets ([`USER_VIEW_END`]), by handle, and what
+    /// [`Shader::root_last`] made of them, by end and bytes read.
+    pub root_ends: Vec<(V, V)>,
+    root_lasts: Vec<((V, u32), V)>,
     /// Root UAVs (raw buffers) read or written, likewise.
     pub root_uavs: Vec<(u8, V)>,
     pub flags: u64,
     /// Every UAV heap handle is rasterizer ordered (`by_hash::ORDERED_VIEWS`).
     pub ordered_views: bool,
+    /// Every UAV is globally coherent ([`super::coherent_swaps`]).
+    pub coherent_views: bool,
     /// A compute shader with this thread-group size.
     pub threads: Option<[u32; 3]>,
     /// The wave size a compute shader requires (`WaveSize`).
     pub wave_size: Option<u32>,
+    /// The wave size a compute shader asks for though nothing in it needs one (with
+    /// `wave_size` unset): the code is the same with and without, so only the speed differs.
+    pub stated_wave: Option<u32>,
     /// Thread-group shared memory, in dwords.
     pub lds_dwords: u32,
     lds: Option<V>,
@@ -468,11 +484,15 @@ impl Shader {
             cmp_samplers: 0,
             root_cbvs: Vec::new(),
             root_srvs: Vec::new(),
+            root_ends: Vec::new(),
+            root_lasts: Vec::new(),
             root_uavs: Vec::new(),
             flags: 0,
             ordered_views: false,
+            coherent_views: false,
             threads: None,
             wave_size: None,
+            stated_wave: None,
             lds_dwords: 0,
             lds: None,
             main,
@@ -581,6 +601,23 @@ impl Shader {
             }
             _ => args,
         };
+        // A root SRV read at a computed offset: at 0 where the read would pass the buffer's end,
+        // and what is taken from it then is zeros (`Module::zero_unless`), as a card reads past
+        // the end of a view that has one.
+        let mut ended = [V::Const(0); 5];
+        let mut inside = None;
+        let args = match self.root_end(opcode, args) {
+            Some((end, bytes)) => {
+                let last = self.root_last(end, bytes);
+                let ok = self.m.cmp(block, pred::IULE, args[1], last);
+                let zero = self.m.i32(0);
+                ended.copy_from_slice(args);
+                ended[1] = self.m.select(block, ok, args[1], zero);
+                inside = Some(ok);
+                &ended[..]
+            }
+            None => args,
+        };
         let f = if let Some(f) = self.m.existing_dx_op(name, ret, self.t.i32, args) {
             f
         } else {
@@ -595,7 +632,35 @@ impl Shader {
         let mut all = Vec::with_capacity(1 + args.len());
         all.push(self.m.i32(opcode));
         all.extend_from_slice(args);
-        self.m.call(block, f, all)
+        let r = self.m.call(block, f, all);
+        if let Some(ok) = inside {
+            self.m.zero_unless(r, ok);
+        }
+        r
+    }
+
+    /// For a `rawBufferLoad` of a root SRV with an end ([`Shader::root_ends`]) at an offset that
+    /// is no constant: the end, and the bytes read.
+    fn root_end(&self, opcode: u32, args: &[V]) -> Option<(V, u32)> {
+        if opcode != 139 || args.len() != 5 || self.m.int_value(args[1]).is_some() {
+            return None;
+        }
+        let end = self.root_ends.iter().find(|e| e.0 == args[0])?.1;
+        let mask = self.m.int_value(args[3])? as u8;
+        Some((end, 4 * (8 - mask.leading_zeros())))
+    }
+
+    /// The last offset at which `bytes` bytes lie before `end`; 0 where none does (the zeros a
+    /// view without memory shows). Made once in the entry block, after `end`.
+    fn root_last(&mut self, end: V, bytes: u32) -> V {
+        if let Some(l) = self.root_lasts.iter().find(|l| l.0 == (end, bytes)) {
+            return l.1;
+        }
+        let (entry, i32t, n) = (self.entry, self.t.i32, self.m.i32(bytes));
+        let most = self.op(entry, "binary.i32", Attr::ReadNone, i32t, 39, &[end, n]);
+        let last = self.m.bin(entry, Bin::Sub, most, n);
+        self.root_lasts.push(((end, bytes), last));
+        last
     }
 
     /// The handle of the user-data constant buffer, made in the entry block.
@@ -750,7 +815,9 @@ impl Shader {
     pub fn annotate(&mut self, block: usize, h: V, props0: u32, props1: u32) -> V {
         #[cfg(test)]
         record(|| format!("handle {props0:#x} {props1:#x}"));
-        let p = [self.m.i32(props0), self.m.i32(props1)];
+        // (bit 12: a UAV; bit 14: globally coherent)
+        let coherent = if self.coherent_views && props0 & 0x1000 != 0 { 0x4000 } else { 0 };
+        let p = [self.m.i32(props0 | coherent), self.m.i32(props1)];
         let p = self.m.aggregate(self.t.props, &p);
         self.op(
             block,
@@ -772,7 +839,7 @@ impl Shader {
         nonuniform: bool,
         props: (u32, u32),
     ) -> V {
-        // On AMD RDNA 2 under Windows (`super::lower::heap_first_lane`): in a pixel program, an
+        // On AMD cards under Windows (`super::lower::heap_first_lane`): in a pixel program, an
         // index without the non-uniform mark is read as one value for the wave first, ahead of
         // the clamps below, so the driver makes the handle from a scalar (a tester's
         // measurements on an RX 6750 XT: the pixel programs drawn with the indirect mesh draws
@@ -941,6 +1008,8 @@ impl Shader {
         }
         #[cfg(test)]
         LISTING.with(|l| l.replace(self.m.listing()));
+        #[cfg(test)]
+        super::path_tests::made(&self.m);
         let mut resources = None;
         let mut bindings = Vec::new();
         let i32c = |s: &mut Self, v: u32| {
@@ -1055,6 +1124,13 @@ impl Shader {
                 let u = self.m.undef(p);
                 let no = self.m.bool(false);
                 let no = self.m.md_value(no);
+                // (a second value only where it is another: the others' output stays as it was)
+                let coherent = if self.coherent_views {
+                    let yes = self.m.bool(true);
+                    self.m.md_value(yes)
+                } else {
+                    no
+                };
                 let mut list = Vec::new();
                 for (n, (slot, _)) in self.root_uavs.clone().into_iter().enumerate() {
                     // Id, variable, name, space, lower bound, range size,
@@ -1068,7 +1144,7 @@ impl Shader {
                         Some(i32c(&mut self, u32::from(slot))),
                         Some(i32c(&mut self, 1)),
                         Some(i32c(&mut self, 11)),
-                        Some(no),
+                        Some(coherent),
                         Some(no),
                         Some(no),
                         None,
@@ -1217,7 +1293,7 @@ impl Shader {
                 }
             }
         }
-        if let Some(n) = self.wave_size {
+        if let Some(n) = self.wave_size.or(self.stated_wave) {
             props.push(i32c(&mut self, 11));
             let n = Some(i32c(&mut self, n));
             props.push(self.m.md_node(vec![n]));
@@ -1334,7 +1410,7 @@ impl Shader {
             geometry: self.geometry.map(|g| g.max_vertices),
             bindings: &bindings,
             threads: self.host_threads().unwrap_or_default(),
-            wave_size: self.wave_size,
+            wave_size: self.wave_size.or(self.stated_wave),
         });
         let hash = [0u8; 20];
         let psg1 = container::signature(&self.prims, false);

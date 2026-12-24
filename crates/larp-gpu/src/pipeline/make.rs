@@ -44,18 +44,24 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use super::Shader;
+use super::dynbias::DepthBias;
 use super::host::{GraphicsState, HostPipeline};
 
 /// What a host pipeline is made from, and the host pipeline once made.
 pub(crate) struct Pending {
     shaders: Vec<Arc<Shader>>,
-    pub(crate) graphics: Option<Box<GraphicsState>>,
+    /// The one record of its content ([`super::host::one_state`]).
+    pub(crate) graphics: Option<Arc<GraphicsState>>,
     queue_state: AtomicU8,
     // Most entries only warm a disk blob. Keep the full host state out of
     // those entries, but retain a stable address for pipelines used by draws.
     made: OnceLock<Option<Box<HostPipeline>>>,
     /// What identifies it across runs (shader containers and state).
     key: String,
+    /// The title's own keys of the pipelines it stands for ([`Pending::title_keys`]).
+    title_keys: OnceLock<Box<[(DepthBias, String)]>>,
+    /// The host refused it with a depth bias set on the list ([`Pending::bias_refused`]).
+    bias_refused: AtomicBool,
     /// The frame a draw or dispatch first asked for it in ([`first_ask`]).
     asked: AtomicU64,
     /// It was made with nothing asking for it and released
@@ -99,6 +105,79 @@ pub(crate) struct Pending {
     passed: AtomicBool,
     /// How it was made last, for the lines of waits ([`Making`]).
     making: Making,
+    /// The host had no memory for it ([`Lack`]).
+    lack: Lack,
+}
+
+/// A pipeline the host had no memory for. That is no answer to keep, as one
+/// that cannot be made is: an effect would be gone for the run after one short
+/// moment. It stands as not queued, and the first draw or dispatch after its
+/// wait asks for it again. Until then what asks goes without it and does not
+/// wait, as nobody makes it.
+#[derive(Default)]
+struct Lack {
+    /// Not before (ms, `crate::shortmem::now_ms`); 0: not refused.
+    until: AtomicU64,
+    times: AtomicU32,
+    /// It is counted in [`LACKING`].
+    counted: AtomicBool,
+}
+
+/// The pipelines the host had no memory for and that are not made yet, of those asked for.
+static LACKING: AtomicU64 = AtomicU64::new(0);
+
+/// [`LACKING`], for the line of what is missing.
+pub(crate) fn lacking() -> u64 {
+    LACKING.load(Ordering::Relaxed)
+}
+
+impl Lack {
+    /// The wait after the `n`th refusal (from 1), in ms: each compile that fails costs a
+    /// processor its time.
+    fn wait(n: u32) -> u64 {
+        const FIRST: u64 = 1_000;
+        const LONGEST: u64 = 30_000;
+        (FIRST << n.saturating_sub(1).min(8)).min(LONGEST)
+    }
+
+    /// Refused at `now`: how often so far.
+    fn refused(&self, now: u64) -> u32 {
+        let n = self.times.load(Ordering::Relaxed) + 1;
+        self.times.store(n, Ordering::Relaxed);
+        self.until.store((now + Self::wait(n)).max(1), Ordering::Relaxed);
+        n
+    }
+
+    /// Whether it is asked for again after this refusal: always while Windows is `short` of
+    /// memory. A driver says "no memory" of some programs it cannot compile too, with gigabytes
+    /// left: with memory there it is an answer like another after [`Lack::TRIES`].
+    fn worth(&self, short: bool) -> bool {
+        short || self.times.load(Ordering::Relaxed) + 1 < Self::TRIES
+    }
+
+    const TRIES: u32 = 3;
+
+    /// Whether it is not asked for at `now`.
+    fn holds(&self, now: impl FnOnce() -> u64) -> bool {
+        let until = self.until.load(Ordering::Relaxed);
+        until != 0 && now() < until
+    }
+
+    /// Something asks for it, or did, and goes without it.
+    fn missed(&self) {
+        if !self.counted.load(Ordering::Relaxed) && !self.counted.swap(true, Ordering::Relaxed) {
+            LACKING.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Answered, made or not: how often it was refused before.
+    fn over(&self) -> u32 {
+        self.until.store(0, Ordering::Relaxed);
+        if self.counted.swap(false, Ordering::Relaxed) {
+            LACKING.fetch_sub(1, Ordering::Relaxed);
+        }
+        self.times.swap(0, Ordering::Relaxed)
+    }
 }
 
 /// How a pipeline was made last: kept before it is answered, so whoever waited can say it.
@@ -159,10 +238,12 @@ impl Pending {
     pub(crate) fn keyed(shaders: Vec<Arc<Shader>>, graphics: Option<Box<GraphicsState>>, key: String) -> Pending {
         Pending {
             shaders,
-            graphics,
+            graphics: graphics.map(super::host::one_state),
             queue_state: AtomicU8::new(NOT_QUEUED),
             made: OnceLock::new(),
             key,
+            title_keys: OnceLock::new(),
+            bias_refused: AtomicBool::new(false),
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
@@ -181,6 +262,7 @@ impl Pending {
             needed: AtomicBool::new(false),
             passed: AtomicBool::new(false),
             making: Making::default(),
+            lack: Lack::default(),
         }
     }
 
@@ -194,6 +276,8 @@ impl Pending {
             queue_state: AtomicU8::new(NOT_QUEUED),
             made: OnceLock::new(),
             key: quad_key(&base.key),
+            title_keys: OnceLock::new(),
+            bias_refused: AtomicBool::new(false),
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
@@ -212,12 +296,50 @@ impl Pending {
             needed: AtomicBool::new(false),
             passed: AtomicBool::new(false),
             making: Making::default(),
+            lack: Lack::default(),
         }
     }
 
     /// What identifies it across runs ([`key_of`]).
     pub(crate) fn key(&self) -> &str {
         &self.key
+    }
+
+    /// Of a pipeline the sun's shadow cascades share (`super::dynbias`): the keys the title's
+    /// own have, with the bias in them, by which the lists name it. None for any other.
+    fn title_keys(&self) -> &[(DepthBias, String)] {
+        let state = self.base.as_ref().map_or(&self.graphics, |base| &base.graphics);
+        let Some(state) = state.as_deref().filter(|g| g.dynamic_bias()) else { return &[] };
+        self.title_keys.get_or_init(|| match &self.base {
+            Some(base) => base.title_keys().iter().map(|(bias, key)| (*bias, quad_key(key))).collect(),
+            None => {
+                let shaders = || self.shaders.iter().map(|s| (s.stage, s.hash.as_str()));
+                let texts = state.unfolded_texts(&super::dynbias::KNOWN);
+                super::dynbias::KNOWN.into_iter().zip(texts).map(|(bias, text)| (bias, key_of_text(shaders(), &text))).collect()
+            }
+        })
+    }
+
+    /// The keys a list may name it by: its own, and those it stands for.
+    fn keys(&self) -> impl Iterator<Item = &str> + Clone {
+        std::iter::once(self.key.as_str()).chain(self.title_keys().iter().map(|(_, key)| key.as_str()))
+    }
+
+    /// The key the lists on disk have it by: one of the title's own, so that they are good for a
+    /// host and a build that do not share.
+    fn listed_as(&self) -> &str {
+        self.title_keys().first().map_or(&self.key, |(_, key)| key)
+    }
+
+    /// Whether the host refused it with a depth bias set on the list: each of the title's it
+    /// stands for is made with its own then (`super::Folded`).
+    pub(crate) fn bias_refused(&self) -> bool {
+        self.bias_refused.load(Ordering::Relaxed)
+    }
+
+    /// The title's own pipeline with `bias` that this one stands for.
+    pub(crate) fn unfolded(&self, bias: DepthBias) -> Pending {
+        Pending::new(self.shaders.clone(), self.graphics.as_ref().map(|g| Box::new(g.unfolded(bias))))
     }
 
     /// Makes the host pipeline, and keeps it if it is a compute pipeline,
@@ -244,6 +366,7 @@ impl Pending {
             let (lock, done) = &DONE;
             let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
             let now = self.made.set(None).is_ok();
+            self.answered(false);
             done.notify_all();
             now
         };
@@ -293,10 +416,21 @@ impl Pending {
         // asked for already ([`drawn_before`]); on a small card the most
         // recently drawn of them, the others as those nothing asked for
         // ([`kept_from_the_start`]).
-        let drawn = !self.computes() && kept_from_the_start(&self.key);
+        let drawn = !self.computes() && self.keys().any(kept_from_the_start);
         let warming = !self.computes() && !drawn && self.asked.load(Ordering::Relaxed) == u64::MAX;
         // (while the driver has the code those blobs are for, `super::lost`)
-        let (mut made, passed) = super::blobs::unless_on_disk(warming && super::lost::passes_over(), host);
+        super::blobs::lacked();
+        super::dynbias::take_refused();
+        let passes = warming && super::lost::passes_over();
+        // (known by an earlier start's list, or by working out its blob's name)
+        let (mut made, passed) = if passes && super::madelist::passes(&self.key) {
+            (None, true)
+        } else {
+            super::madelist::watch();
+            let (made, passed) = super::blobs::unless_on_disk(passes, host);
+            super::madelist::note(&self.key, passed || made.is_some());
+            (made, passed)
+        };
         if passed {
             let released = {
                 let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
@@ -304,12 +438,14 @@ impl Pending {
                 if !asked {
                     self.warmed.store(true, Ordering::Relaxed);
                     self.passed.store(true, Ordering::Relaxed);
+                    leaves(self);
                     self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
                     PASSED.fetch_add(1, Ordering::Relaxed);
                 }
                 !asked
             };
             if released {
+                super::madelist::passed();
                 let (lock, done) = &DONE;
                 let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
                 done.notify_all();
@@ -318,6 +454,25 @@ impl Pending {
             made = host();
         }
         self.making.note(began.elapsed(), super::blobs::creation_here_us() - driver);
+        if made.is_none() && super::blobs::lacked() && self.lack.worth(crate::commitmem::tight()) {
+            self.put_off();
+            return;
+        }
+        if made.is_none() && super::dynbias::take_refused() {
+            // (before the answer: who finds none looks at this)
+            self.bias_refused.store(true, Ordering::Relaxed);
+            static REFUSED: AtomicU64 = AtomicU64::new(0);
+            let nth = REFUSED.fetch_add(1, Ordering::Relaxed) + 1;
+            if nth.is_power_of_two() {
+                tracing::warn!(
+                    nth,
+                    pipeline = %self.key,
+                    shaders = %self.named(),
+                    "pipeline: refused with a depth bias set on the list, each cascade's is made with its own (LARP_DYNAMIC_DEPTH_BIAS=0: all)"
+                );
+            }
+        }
+        self.answered(made.is_some());
         let compute = made.is_some() && self.computes();
         if drawn && made.is_some() {
             KEPT_DRAWN.fetch_add(1, Ordering::Relaxed);
@@ -327,6 +482,7 @@ impl Pending {
             let asked = self.asked.load(Ordering::Relaxed) != u64::MAX;
             if !asked {
                 self.warmed.store(true, Ordering::Relaxed);
+                leaves(self);
                 self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
             }
             asked
@@ -357,6 +513,54 @@ impl Pending {
         }
     }
 
+    /// The host had no memory for it: it stands as not queued, for the first ask after its wait
+    /// ([`Lack`]), and those who wait for it now go on without it.
+    #[cold]
+    fn put_off(&self) {
+        let n = {
+            // (An ask looks at both under this lock, [`start`].)
+            let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+            let n = self.lack.refused(crate::shortmem::now_ms());
+            leaves(self);
+            self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
+            n
+        };
+        if self.asked.load(Ordering::Relaxed) != u64::MAX {
+            self.lack.missed();
+        }
+        tracing::warn!(
+            pipeline = %self.key,
+            shaders = %self.named(),
+            times = n,
+            again_ms = Lack::wait(n),
+            commit_left_mb = crate::commitmem::left() >> 20,
+            "pipeline: no memory to make it: what it draws is missing until it is made; it is asked for again"
+        );
+        let (lock, done) = &DONE;
+        let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+        done.notify_all();
+    }
+
+    /// It is answered for: made, or cannot be for another cause than memory.
+    fn answered(&self, made: bool) {
+        let times = self.lack.over();
+        if times > 0 {
+            tracing::info!(pipeline = %self.key, shaders = %self.named(), times, made, "pipeline: had after there was no memory for it");
+        }
+    }
+
+    /// Whether it was refused for want of memory and nothing asked for it since: nobody makes it,
+    /// and a wait for it has no end. (By its state and not by its wait, which can be over before
+    /// the one that waits looks.)
+    fn put_back(&self) -> bool {
+        self.lack.times.load(Ordering::Relaxed) > 0 && self.queue_state.load(Ordering::Relaxed) == NOT_QUEUED
+    }
+
+    /// Whether it is not to be asked for now, for want of memory ([`Lack`]).
+    fn held_back(&self) -> bool {
+        self.lack.holds(crate::shortmem::now_ms)
+    }
+
     /// Whether it is a compute pipeline.
     fn computes(&self) -> bool {
         matches!(self.shaders.as_slice(), [only] if only.stage == "compute")
@@ -380,9 +584,9 @@ impl Pending {
             dispatched.is_empty() || dispatched.contains(&self.key)
         } else if let Some(base) = &self.base {
             // (one that may stand in holds up nothing: its place is in the base set)
-            drawn_before(&self.key) || (!self.may_stand_in() && shipped.quads.contains(&base.key))
+            self.keys().any(drawn_before) || (!self.may_stand_in() && base.keys().any(|key| shipped.quads.contains(key)))
         } else {
-            drawn_before(&self.key)
+            self.keys().any(drawn_before)
         }
     }
 
@@ -395,9 +599,9 @@ impl Pending {
         }
         let shipped = super::shipped::list();
         if let Some(base) = &self.base {
-            return shipped.quads.contains(&base.key).then(|| Part::Fades.place(ms));
+            return base.keys().any(|key| shipped.quads.contains(key)).then(|| Part::Fades.place(ms));
         }
-        if let Some(&place) = shipped.base.get(&self.key) {
+        if let Some(&place) = self.keys().filter_map(|key| shipped.base.get(key)).min() {
             return Some(place);
         }
         let part = if self.late {
@@ -433,9 +637,9 @@ impl Pending {
     /// before their draw so, 16 in the order created, 20 with all variants first.)
     fn next_place(&self) -> Option<u32> {
         let Some(base) = &self.base else {
-            return super::shipped::list().next.get(&self.key).map(|place| 1 + place);
+            return self.keys().filter_map(|key| super::shipped::list().next.get(key)).min().map(|place| 1 + place);
         };
-        let asked = asked_quads().is_some_and(|asked| asked.contains(&base.key));
+        let asked = asked_quads().is_some_and(|asked| base.keys().any(|key| asked.contains(key)));
         asked.then(|| if self.may_stand_in() { u32::MAX } else { 0 })
     }
 
@@ -444,7 +648,7 @@ impl Pending {
         if left_out(&self.shaders).is_some() {
             return 0;
         }
-        let keys = std::iter::once(self).chain(self.base.as_deref()).map(Pending::key);
+        let keys = std::iter::once(self).chain(self.base.as_deref()).flat_map(Pending::keys);
         let programs = self.shaders.iter().map(|s| (s.stage, s.container.bytes().len()));
         super::took::expected(keys, programs)
     }
@@ -684,12 +888,17 @@ const HEAVY_MS: u32 = 500;
 /// What identifies a title pipeline across runs: its shaders, by stage and
 /// container hash, and all its graphics state holds.
 pub(crate) fn key_of<'a>(shaders: impl Iterator<Item = (&'a str, &'a str)>, graphics: Option<&GraphicsState>) -> String {
+    key_of_text(shaders, &graphics.map(|g| g.describe()).unwrap_or_default())
+}
+
+/// [`key_of`] with the graphics state as its text (`GraphicsState::describe`).
+fn key_of_text<'a>(shaders: impl Iterator<Item = (&'a str, &'a str)>, state: &str) -> String {
     let mut key = blake3::Hasher::new();
     for (stage, hash) in shaders {
         key.update(stage.as_bytes());
         key.update(hash.as_bytes());
     }
-    key.update(graphics.map(|g| g.describe()).unwrap_or_default().as_bytes());
+    key.update(state.as_bytes());
     key.finalize().to_hex()[..32].to_owned()
 }
 
@@ -830,26 +1039,31 @@ fn drawn_list() -> &'static HashSet<String> {
     })
 }
 
-/// The most drawn pipelines kept from the start on a 6 GB card and on a 4 GB one. Each kept one
-/// holds its driver code in the card's memory for the run, some 70 KB (`super::created`), and
-/// players' 6 GB cards kept 3,200 to 5,900, median 3,800. A session draws some 1,300 to 1,700,
-/// most of them at the world's entry.
+/// With `LARP_DRAWN_CAP=auto`, the most drawn pipelines kept from the start on a 6 GB card and on a
+/// 4 GB one. Each kept one holds its driver code in the card's memory for the run, some 70 KB
+/// (`super::created`), and players' 6 GB cards kept 3,200 to 5,900, median 3,800. A session draws
+/// some 1,300 to 1,700, most of them at the world's entry.
+///
+/// Not the default: another project cut its list to the same number on such cards, and a player's
+/// RX 7600 stood for 0.3 to 2.7 s at a time in play and twice for some 80 s at the world's entry, as
+/// AMD's driver seems to compile some pipelines again when it loads them from their blobs. The 70 to
+/// 200 MB are not worth that until it is measured on such a card.
 const KEPT_6GB: usize = 2048;
 const KEPT_4GB: usize = 1536;
 
-/// How many drawn pipelines are kept from the start, for `LARP_DRAWN_CAP` `set` (a number; 0: all) and
-/// the card's `size`; none: all.
+/// How many drawn pipelines are kept from the start, for `LARP_DRAWN_CAP` `set` (a number, or `auto`
+/// for one by the card's `size`); none: all, the default.
 fn kept_cap(set: Option<&str>, size: crate::cardmem::CardSize) -> Option<usize> {
     use crate::cardmem::CardSize;
-    match set.and_then(|v| v.trim().parse::<usize>().ok()) {
-        Some(0) => None,
-        Some(n) => Some(n),
-        None => match size {
+    let set = set?.trim();
+    if set.eq_ignore_ascii_case("auto") {
+        return match size {
             CardSize::Gb4 => Some(KEPT_4GB),
             CardSize::Gb6 => Some(KEPT_6GB),
             CardSize::Gb8 | CardSize::Larger => None,
-        },
+        };
     }
+    set.parse().ok().filter(|&n| n != 0)
 }
 
 /// The `cap` pipelines to keep of this PC's `own` (the most recently drawn first) and the shipped
@@ -881,7 +1095,7 @@ fn kept_from_the_start(key: &str) -> bool {
             cap,
             drawn = all,
             "pipelines: only the most recently drawn are kept from the start on this card, the others made again at \
-             their first draw (LARP_DRAWN_CAP, 0 keeps all)"
+             their first draw (LARP_DRAWN_CAP)"
         );
         Some(kept_of(super::created::drawn_by_age(), super::shipped::list(), cap))
     });
@@ -1034,10 +1248,15 @@ static RAISED: AtomicU64 = AtomicU64::new(0);
 /// asked for is never taken at the lowest priority ([`workers`]); this is
 /// for what was taken before the ask. The worker may have gone on to its
 /// next pipeline meanwhile, which then has the raise; it sets its own
-/// priority again before the one after ([`WORKER_RAISED`]).
+/// priority again before the one after ([`WORKER_RAISED`]). One that waits for
+/// another that makes an equal pipeline raises that one ([`super::live`]).
 fn raise_maker(p: &Pending) {
-    let maker = p.maker.load(Ordering::Relaxed);
-    let Some(i) = maker.checked_sub(1) else { return };
+    raise_worker(p.maker.load(Ordering::Relaxed));
+}
+
+/// Raises the worker of this number, its index and one ([`raise_maker`]); 0: none.
+pub(super) fn raise_worker(number: usize) {
+    let Some(i) = number.checked_sub(1) else { return };
     let Some(handle) = WORKER_THREADS.get(i).map(|h| h.load(Ordering::Relaxed)).filter(|&h| h != 0) else {
         return;
     };
@@ -1180,7 +1399,7 @@ fn first_ask(p: &Pending, frame: u64) -> bool {
     if first {
         if let Some(base) = &p.base {
             // The next start makes the variant with its pipeline ([`listed`]).
-            super::created::note_quad(&base.key);
+            super::created::note_quad(base.listed_as());
         }
         // The next start keeps it once made ([`drawn_before`]); a `drawn`
         // hold makes it first ([`Pending::first_lane`]).
@@ -1188,7 +1407,7 @@ fn first_ask(p: &Pending, frame: u64) -> bool {
             if p.computes() {
                 super::created::note_dispatched(&p.key);
             } else {
-                super::created::note_drawn(&p.key);
+                super::created::note_drawn(p.listed_as());
             }
         }
     }
@@ -1201,6 +1420,10 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     let frame = crate::frame::current();
     let first = first_ask(p, frame);
     if p.made.get().is_none() {
+        if p.held_back() {
+            p.lack.missed();
+            return None;
+        }
         let asked = first.then(Instant::now);
         start(p, REQUESTED);
         raise_maker(p);
@@ -1412,6 +1635,12 @@ pub(super) fn in_play() -> bool {
     !holding_input() && (PHASES_DONE.load(Ordering::Relaxed) || HEARTBEAT.load(Ordering::Relaxed) == 0)
 }
 
+/// Diagnostics: whether the title's render phases are built and it has its input.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn world_up() -> bool {
+    !holding_input() && PHASES_DONE.load(Ordering::Relaxed)
+}
+
 /// Whether a draw or dispatch whose pipeline is being made waits for it,
 /// however long that takes: nothing is dropped for a pipeline that is
 /// being made. On where the title's watchdog can be fed
@@ -1541,7 +1770,7 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
         // (In play sooner: a run that ends inside the wait has no other word of it.)
         let mut said = Duration::from_secs(if holding_input() { 60 } else { 10 });
-        while p.made.get().is_none() {
+        while p.made.get().is_none() && !p.put_back() {
             held = done.wait_timeout(held, Duration::from_secs(1)).unwrap_or_else(|e| e.into_inner()).0;
             if started.elapsed() >= said {
                 said *= 2;
@@ -1959,11 +2188,11 @@ fn make_timed(p: &Pending, of_rest: bool) {
         // (its time of before this one)
         if from_blob
             && super::lost::makes_all()
-            && let Some(ms) = super::took::known(&p.key)
+            && let Some(ms) = super::took::known(p.listed_as())
         {
             super::lost::again(ms, Duration::from_micros(us));
         }
-        super::took::note(&p.key, us, from_blob);
+        super::took::note(p.listed_as(), us, from_blob);
     }
     if !HOLD.load(Ordering::Relaxed) && !AT_PHASES.load(Ordering::Relaxed) {
         return;
@@ -2082,7 +2311,7 @@ fn until_made(p: &Pending, left: Duration) {
     let started = Instant::now();
     let (lock, done) = &DONE;
     let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
-    while p.made.get().is_none() {
+    while p.made.get().is_none() && !p.put_back() {
         let rest = left.saturating_sub(started.elapsed());
         if rest.is_zero() {
             break;
@@ -2192,7 +2421,7 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
 
 fn queue_with_variant(p: &Arc<Pending>) {
     queue(p);
-    if !p.computes() && super::quad_variants() && asked_quads().is_some_and(|asked| asked.contains(&p.key)) {
+    if !p.computes() && super::quad_variants() && asked_quads().is_some_and(|asked| p.keys().any(|key| asked.contains(key))) {
         queue(&shared(Pending::quad_of(p)));
     }
 }
@@ -2205,11 +2434,16 @@ fn queue_with_variant(p: &Arc<Pending>) {
 /// their keys: the shipped list has what changes.
 pub(super) fn late_forms(p: &Pending, list: &super::shipped::Shipped) -> Vec<Pending> {
     let Some(graphics) = &p.graphics else { return Vec::new() };
-    let of = |changes: &Vec<(u8, u32)>| Pending {
-        late: true,
-        ..Pending::new(p.shaders.clone(), Some(Box::new(graphics.patched(changes))))
-    };
-    list.late.get(&p.key).into_iter().flatten().map(of).collect()
+    let of = |state: GraphicsState| Pending { late: true, ..Pending::new(p.shaders.clone(), Some(Box::new(state))) };
+    let own = list.late.get(&p.key).into_iter().flatten().map(|changes| of(graphics.patched(changes)));
+    // One the cascades share: what changes is told of the title's own, with their bias.
+    let theirs = p.title_keys().iter().filter_map(|(bias, key)| Some((bias, list.late.get(key)?)));
+    let theirs = theirs.flat_map(|(&bias, changes)| changes.iter().map(move |changes| (bias, changes))).map(|(bias, changes)| {
+        let mut state = graphics.unfolded(bias).patched(changes);
+        state.fold();
+        of(state)
+    });
+    own.chain(theirs).collect()
 }
 
 fn queue_late_forms(p: &Pending) {
@@ -2252,8 +2486,15 @@ fn listed() {
         // no others; another pipeline's is made at its first such draw ([`quad_preload_history`]).
         let asked_quads = asked_quads();
         probe_driver(&list, &mut stored);
-        let [mut queued, mut variants, mut without_shader] = [0u64; 3];
+        let [mut queued, mut variants, mut without_shader, mut shared_by_cascades] = [0u64; 4];
+        // The cascades' own, listed by a run that did not share them, are one pipeline now.
+        let mut cascades: HashSet<&str> = HashSet::new();
         for listed in &list {
+            let graphics = listed.made_as();
+            if graphics.as_ref().is_some_and(|g| g.dynamic_bias()) && !cascades.insert(listed.key()) {
+                shared_by_cascades += 1;
+                continue;
+            }
             let shaders: Option<Vec<Arc<Shader>>> = listed
                 .shaders
                 .iter()
@@ -2263,16 +2504,13 @@ fn listed() {
                 without_shader += 1;
                 continue;
             };
-            let graphics = listed.graphics();
-            let variant = super::quad_variants()
-                && match asked_quads {
-                    Some(asked) => graphics.is_some() && asked.contains(listed.key()),
-                    None => graphics.as_ref().is_some_and(|g| target_sets.contains(&g.target_set())),
-                };
+            let of_the_targets = graphics.as_ref().map(|g| target_sets.contains(&g.target_set()));
             let p = shared(Pending::keyed(shaders, graphics, listed.key().to_owned()));
             queue(&p);
             queue_late_forms(&p);
             queued += 1;
+            let variant = super::quad_variants()
+                && of_the_targets.is_some_and(|of| asked_quads.map_or(of, |asked| p.keys().any(|key| asked.contains(key))));
             if variant {
                 queue(&shared(Pending::quad_of(&p)));
                 variants += 1;
@@ -2281,6 +2519,7 @@ fn listed() {
         tracing::info!(
             listed = list.len(),
             queued,
+            shared_by_cascades,
             quad_mask_variants = variants,
             their_target_sets = target_sets.len(),
             without_a_stored_shader = without_shader,
@@ -2354,7 +2593,7 @@ fn probe_driver(list: &[super::created::Listed], stored: &mut super::created::Li
         if shaders.is_empty() || super::skipped_shader(&shaders).is_some() || left_out(&shaders).is_some() {
             continue;
         }
-        let p = shared(Pending::keyed(shaders, listed.graphics(), listed.key().to_owned()));
+        let p = shared(Pending::keyed(shaders, listed.made_as(), listed.key().to_owned()));
         // (one the title has created is made or about to be)
         if p.queue_state.load(Ordering::Relaxed) != NOT_QUEUED || p.made.get().is_some() {
             continue;
@@ -2436,6 +2675,10 @@ fn summary(at: &str) {
         "pipelines: listed and made, the host's creation calls, and the time of all threads in translations, \
          preparation and those calls"
     );
+    tracing::info!(at, "pipelines: host objects, one for equal ones: {}", super::live::text());
+    let (records, asked) = super::host::states();
+    tracing::info!(at, records, asked, "pipelines: state records kept, one for equal ones, and those asked for");
+    super::madelist::say(at, FINISHED.load(Ordering::Relaxed), MENU_HELD_MS.load(Ordering::Relaxed));
 }
 
 /// Whether the title is kept at its menu ([`holding_input`]).
@@ -2481,6 +2724,63 @@ fn hold_over(listed: u64, empty: Duration, quiet: Duration) -> bool {
     empty >= HOLD_EMPTY || (listed != 0 && empty >= HOLD_LISTED && quiet >= HOLD_LISTED)
 }
 
+/// The title is held no longer than this with nothing made, queued or created meanwhile. (Not in
+/// all: a first start compiles for ten minutes and more on some PCs, with something made every few
+/// seconds.) What is not made then is made beside the title, and a draw that needs it waits.
+const HELD_WITHOUT_PROGRESS: Duration = Duration::from_secs(180);
+
+/// Whether a hold goes on ([`HELD_WITHOUT_PROGRESS`]): asked again and again while it lasts.
+struct Progress {
+    seen: [u64; 4],
+    /// Without a change so far, a second at most for each look: a PC that slept made nothing.
+    still: Duration,
+    looked: Instant,
+}
+
+impl Progress {
+    fn new(now: Instant) -> Progress {
+        Progress { seen: [u64::MAX; 4], still: Duration::ZERO, looked: now }
+    }
+
+    /// The counts whose change is progress.
+    fn counts() -> [u64; 4] {
+        [
+            FINISHED.load(Ordering::Relaxed),
+            WAITING.load(Ordering::Relaxed),
+            CREATED.iter().map(|n| n.load(Ordering::Relaxed)).sum(),
+            LISTED_QUEUED.load(Ordering::Relaxed).into(),
+        ]
+    }
+
+    /// True once `counts` stood still for too long.
+    fn stopped(&mut self, now: Instant, counts: [u64; 4]) -> bool {
+        let since = now.saturating_duration_since(self.looked).min(Duration::from_secs(1));
+        self.looked = now;
+        if self.seen != counts {
+            (self.seen, self.still) = (counts, Duration::ZERO);
+        } else {
+            self.still += since;
+        }
+        self.still >= HELD_WITHOUT_PROGRESS
+    }
+
+    /// [`Progress::stopped`] for a hold at `place`, which is said.
+    fn gave_up(&mut self, place: &str) -> bool {
+        if !self.stopped(Instant::now(), Progress::counts()) {
+            return false;
+        }
+        tracing::warn!(
+            place,
+            without_progress_s = self.still.as_secs(),
+            waiting = WAITING.load(Ordering::Relaxed),
+            held_for = waited_for(),
+            workers_busy = BUSY.load(Ordering::Relaxed),
+            "pipelines: the hold is given up, nothing was made for too long; what is left is made beside the game, which may stop for it"
+        );
+        true
+    }
+}
+
 /// Whether the title stands in [`wait_until_all_made`] (its watchdog is
 /// fed meanwhile, [`feeder`]).
 static AT_PHASES: AtomicBool = AtomicBool::new(false);
@@ -2521,26 +2821,35 @@ pub fn wait_until_all_made() {
     AT_PHASES_SINCE.store(held_ms(), Ordering::Relaxed);
     AT_PHASES.store(true, Ordering::Relaxed);
     look_again();
-    while counted.load(Ordering::Relaxed) > 0 {
+    let mut progress = Progress::new(began);
+    let mut given_up = false;
+    // (Whatever is waited for is among all that wait, so with none of those there is none.)
+    while !given_up && counted.load(Ordering::Relaxed).min(WAITING.load(Ordering::Relaxed)) > 0 {
         std::thread::sleep(Duration::from_millis(50));
+        given_up = progress.gave_up("the title's render phases");
     }
     let first_ms = began.elapsed().as_millis() as u64;
     let menu_ms = MENU_HELD_MS.load(Ordering::Relaxed);
-    while drawn && base_counts(menu_ms + began.elapsed().as_millis() as u64) {
+    while !given_up
+        && drawn
+        && WAITING.load(Ordering::Relaxed) != 0
+        && base_counts(menu_ms + began.elapsed().as_millis() as u64)
+    {
         std::thread::sleep(Duration::from_millis(50));
+        given_up = progress.gave_up("the title's render phases");
     }
     let [base_left, seldom_left] = [&BASE_WAITING, &SELDOM_WAITING].map(|n| n.load(Ordering::Relaxed));
     if drawn && base_left != 0 && !PHASES_DONE.load(Ordering::Relaxed) {
         tracing::warn!(
             left = base_left,
-            after_s = BASE_UNTIL.as_secs(),
+            after_s = began.elapsed().as_secs(),
             "pipelines: the hold was given up with some of its set not made; they are made next, play may stop for them"
         );
     }
     if drawn && !PHASES_DONE.load(Ordering::Relaxed) {
         let made = FINISHED.load(Ordering::Relaxed);
         let from = Instant::now();
-        let more = held_longer(menu_ms, began.elapsed());
+        let more = if given_up { Duration::ZERO } else { held_longer(menu_ms, began.elapsed()) };
         while from.elapsed() < more && ahead_of_the_rest() > 0 {
             MORE_MS[0].store((more - from.elapsed()).as_millis() as u64, Ordering::Relaxed);
             MORE_MS[1].store(more.as_millis() as u64, Ordering::Relaxed);
@@ -2683,6 +2992,41 @@ fn held_counts(of_base: u8) -> (&'static AtomicU64, &'static AtomicU64) {
     }
 }
 
+/// How a pipeline that waits was counted, and is counted off: [`held_counts`]' number and the
+/// milliseconds expected.
+type Counted = (u8, u64);
+
+thread_local! {
+    /// What the pipeline this thread made last was counted as when it stood as not queued again
+    /// ([`leaves`]), until [`finished`].
+    static LEFT: std::cell::Cell<Option<(usize, Counted)>> = const { std::cell::Cell::new(None) };
+}
+
+/// Takes off `p` what it is counted as, if it is.
+fn take_counted(p: &Pending) -> Option<Counted> {
+    let first = p.first.swap(false, Ordering::Relaxed);
+    let of_base = if first { 0 } else { p.of_base.swap(0, Ordering::Relaxed) };
+    (first || of_base != 0).then(|| (of_base, p.first_ms.load(Ordering::Relaxed).into()))
+}
+
+/// `p`, made on this thread, stands as not queued from here on (under the queue's lock, before
+/// it does). It can be queued again before this thread counts it off: that is a count of its own,
+/// and this one's is kept for [`finished`]. With one mark for both, both were counted, one was
+/// taken off, and the hold that waits for the count had no end.
+fn leaves(p: &Pending) {
+    LEFT.set(take_counted(p).map(|counted| (std::ptr::from_ref(p) as usize, counted)));
+}
+
+/// What `p`, made on this thread, is to be counted off as.
+fn counted_as(p: &Pending) -> Option<Counted> {
+    match LEFT.take() {
+        Some((of, counted)) if of == std::ptr::from_ref(p) as usize => Some(counted),
+        // (Let go with no count of its own: what it has now is the next one's.)
+        _ if p.queue_state.load(Ordering::Relaxed) != MAKING => None,
+        _ => take_counted(p),
+    }
+}
+
 /// `p` left the queue made.
 fn finished(p: &Pending) {
     note_made(p);
@@ -2690,12 +3034,9 @@ fn finished(p: &Pending) {
     if !PHASES_DONE.load(Ordering::Relaxed) {
         p.behind.store(true, Ordering::Relaxed);
     }
-    let first = p.first.swap(false, Ordering::Relaxed);
-    let of_base = if first { 0 } else { p.of_base.swap(0, Ordering::Relaxed) };
-    if first || of_base != 0 {
+    if let Some((of_base, ms)) = counted_as(p) {
         let held = HOLD.load(Ordering::Relaxed) || AT_PHASES.load(Ordering::Relaxed);
-        FIRST_FINISHED.fetch_add(u64::from(first || held), Ordering::Relaxed);
-        let ms = p.first_ms.load(Ordering::Relaxed).into();
+        FIRST_FINISHED.fetch_add(u64::from(of_base == 0 || held), Ordering::Relaxed);
         let (left, waiting) = held_counts(of_base);
         left.fetch_sub(ms, Ordering::Relaxed);
         HELD_MS[2].fetch_add(ms, Ordering::Relaxed);
@@ -2747,15 +3088,21 @@ fn progress() {
         let mut idle_since: Option<Instant> = None;
         // The title's creations so far, and since when there were no more ([`hold_over`]).
         let mut creations = (0, Instant::now());
+        let mut progress = Progress::new(Instant::now());
         loop {
             std::thread::sleep(Duration::from_millis(250));
             let playing = in_play() && !AT_PHASES.load(Ordering::Relaxed);
-            super::notice::look(playing, WAITING.load(Ordering::Relaxed));
+            // (its front menu, before a world: the only time to close a program for the load)
+            let menu = !holding_input() && !playing && !AT_PHASES.load(Ordering::Relaxed);
+            super::notice::look(playing, menu, WAITING.load(Ordering::Relaxed));
             if drawn && PHASES_DONE.load(Ordering::Relaxed) {
                 let menu = WAITING.load(Ordering::Relaxed) != 0 && crate::pager::in_menu();
                 if IN_MENU.swap(menu, Ordering::Relaxed) != menu {
                     look_again();
                 }
+            }
+            if super::madelist::voided() {
+                make_passed_over();
             }
             // Before the hold can end: with an `all` hold what the driver lost is waited for too.
             let settled = WAITING.load(Ordering::Relaxed) == 0 && LISTED_QUEUED.load(Ordering::Relaxed);
@@ -2792,18 +3139,21 @@ fn progress() {
             }
             // (before the count: all the list had is in it then)
             let listed_queued = LISTED_QUEUED.load(Ordering::Relaxed);
-            let waiting = counted();
+            // (Whatever is waited for is among all that wait.)
+            let waiting = counted().min(WAITING.load(Ordering::Relaxed));
             let made = done.load(Ordering::Relaxed).saturating_sub(batch_from);
             let of = made + waiting;
             let hold = HOLD.load(Ordering::Relaxed);
-            if waiting == 0 {
+            let given_up = hold && progress.gave_up("the title's menu");
+            if waiting == 0 || given_up {
                 if !listed_queued {
                     empty_since = None;
                 }
                 let since = *empty_since.get_or_insert_with(Instant::now);
                 if hold
-                    && listed_queued
-                    && hold_over(LISTED.load(Ordering::Relaxed), since.elapsed(), creations.1.elapsed())
+                    && (given_up
+                        || listed_queued
+                            && hold_over(LISTED.load(Ordering::Relaxed), since.elapsed(), creations.1.elapsed()))
                 {
                     MENU_HELD_MS.store(held_ms(), Ordering::Relaxed);
                     HOLD.store(false, Ordering::Relaxed);
@@ -3231,6 +3581,14 @@ impl Queue {
         }
     }
 
+    /// [`Queue::push`] for an ask, or `None` for one put off since the asker looked: its worker
+    /// says so under this lock and gives its count back a moment later ([`finished`]). Queued in
+    /// between it was counted twice and given back once, and the hold at the menu that waits for
+    /// the count had no end.
+    fn ask(&mut self, p: &Arc<Pending>, priority: u8, lane: Lane) -> Option<bool> {
+        if p.held_back() { None } else { self.push(p, priority, lane) }
+    }
+
     /// Queues a pipeline in `lane` (the first counts it, [`Pending::first`]), or
     /// puts a queued one among those asked for. Returns whether it is new to the
     /// queue, or `None` if nothing changed.
@@ -3306,6 +3664,9 @@ fn start(p: &Arc<Pending>, priority: u8) {
     if priority != REQUESTED && p.queue_state.load(Ordering::Relaxed) >= priority {
         return;
     }
+    if p.held_back() {
+        return;
+    }
     if !workers() {
         if p.queue_state.swap(MAKING, Ordering::Relaxed) == NOT_QUEUED {
             p.make();
@@ -3314,7 +3675,7 @@ fn start(p: &Arc<Pending>, priority: u8) {
     }
     let lane = if priority == QUEUED { p.lane() } else { Lane::Rest };
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(new) = queue.push(p, priority, lane) {
+    if let Some(new) = queue.ask(p, priority, lane) {
         if new {
             PEAK.fetch_max(WAITING.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
             let ms = p.first_ms.load(Ordering::Relaxed).into();
@@ -3571,6 +3932,7 @@ fn workers() -> bool {
                         if low {
                             p.maker.store(i + 1, Ordering::Relaxed);
                         }
+                        super::live::at_lowest(if low { i + 1 } else { 0 });
                         while HOLD_BACK.load(Ordering::Relaxed) {
                             std::thread::sleep(Duration::from_millis(1));
                         }
@@ -3643,9 +4005,35 @@ fn say_drained() {
 }
 
 /// Breakable-glass alpha prepass pixel shader that crashes AMD's `amdxc64`
-/// shader compiler on RX 9060 XT / 9070 XT (RDNA 3/4). Skipped automatically
-/// on AMD GPUs unless `LARP_AMD_GLASS_PREPASS=1`.
+/// shader compiler on RX 9060 XT / 9070 XT. Without it car glass is black,
+/// flickers or is missing. `LARP_AMD_GLASS_PREPASS`: [`glass_left_out_on`].
 const AMD_GLASS_PREPASS: &str = "cad3ecfdcdcf2a7d";
+
+/// Whether [`AMD_GLASS_PREPASS`] is left out on an AMD card of `generation`, for
+/// `LARP_AMD_GLASS_PREPASS` `asked` (`1`: made, `0`: left out, on any card). It is
+/// made on an RX 7000: vodka-rdna saw an RX 7900 XTX compile and run it without a
+/// fault, and every project that goes by the card makes it there. On an RX 6000
+/// one saw the start hang on it, the others not: left out. Only with the `guard`
+/// around the driver's compiler (`super::blobs`): should it fault there after
+/// all, this pipeline alone is lost, as before. (A compile that never ends is
+/// not caught; none was reported of an RX 7000.)
+fn glass_left_out_on(generation: Option<crate::amdgen::AmdGen>, guard: bool, asked: Option<&str>) -> bool {
+    match asked.map(str::trim) {
+        Some("1") => false,
+        Some("0") => true,
+        _ => !(guard && generation == Some(crate::amdgen::AmdGen::Rdna3)),
+    }
+}
+
+/// [`glass_left_out_on`] for this host: `false` on a card that is not AMD's.
+fn glass_left_out() -> bool {
+    static OUT: OnceLock<bool> = OnceLock::new();
+    *OUT.get_or_init(|| {
+        let Some(host) = crate::host::host().filter(|h| h.is_amd()) else { return false };
+        let asked = std::env::var("LARP_AMD_GLASS_PREPASS").ok();
+        glass_left_out_on(host.caps.amd_generation, super::blobs::guard_on(), asked.as_deref())
+    })
+}
 
 /// Shader hashes whose pipelines are skipped via `LARP_LEAVE_OUT=<hash>[,...]`.
 fn leave_out() -> &'static [String] {
@@ -3661,13 +4049,7 @@ fn leave_out() -> &'static [String] {
 }
 
 fn amd_glass_left_out(shaders: &[Arc<Shader>]) -> bool {
-    static KEEP: OnceLock<bool> = OnceLock::new();
-    if *KEEP.get_or_init(|| std::env::var_os("LARP_AMD_GLASS_PREPASS").is_some_and(|v| v == "1")) {
-        return false;
-    }
-    static IS_AMD: OnceLock<bool> = OnceLock::new();
-    let is_amd = *IS_AMD.get_or_init(|| crate::host::host().is_some_and(|h| h.is_amd()));
-    is_amd && shaders.iter().any(|s| s.hash.eq_ignore_ascii_case(AMD_GLASS_PREPASS))
+    glass_left_out() && shaders.iter().any(|s| s.hash.eq_ignore_ascii_case(AMD_GLASS_PREPASS))
 }
 
 /// Mesh program at whose `DispatchMesh` AMD's RX 9000 driver loses the device
@@ -3755,28 +4137,6 @@ fn fog_local_lights_left_out(shaders: &[Arc<Shader>]) -> bool {
     static KEEP: OnceLock<bool> = OnceLock::new();
     !*KEEP.get_or_init(|| std::env::var("LARP_FOG_LOCAL_LIGHTS").is_ok_and(|v| v.trim() == "1"))
         && shaders.iter().any(|s| s.stage == "compute" && s.name().is_some_and(|n| n.contains(NAME)))
-}
-
-/// The screen probes' ray work on a card without ray queries. Every probe ray misses there and
-/// brings back sky light, which also leaks into rooms. The temporal resolve is replaced by clears
-/// (`crate::ambient::probe_rays_off`). `LARP_SCREEN_PROBE_RAYS=1` keeps them.
-fn probe_rays_left_out(shaders: &[Arc<Shader>]) -> bool {
-    const RAYS: [&str; 10] = [
-        "CS_ScreenProbes_ActivateRays",
-        "CS_ScreenProbes_EvaluateRayRequests",
-        "CS_ScreenProbes_TraceRays",
-        "CS_ScreenProbes_GenerateShaderBins",
-        "CS_ScreenProbe_RayMiss",
-        "CS_ScreenProbes_Inject",
-        "CS_ScreenProbes_RadianceSpatialFilter",
-        "CS_ScreenProbes_ResponsivenessSpatialFilter",
-        "CS_ScreenProbes_PrefilterRadianceMips",
-        "CS_FinalGather_0_",
-    ];
-    crate::ambient::probe_rays_off()
-        && shaders.iter().any(|s| {
-            s.stage == "compute" && s.name().is_some_and(|n| RAYS.iter().any(|p| n.starts_with(p)))
-        })
 }
 
 /// The screen probes' ray programs when our pass writes what the probes' filters wrote
@@ -3890,6 +4250,14 @@ fn parse_skinned(v: Option<&std::ffi::OsStr>) -> Skinned {
         Some(v) if v.eq_ignore_ascii_case("ps") => Skinned::OwnPixel,
         _ => Skinned::Kept,
     }
+}
+
+/// The switches read here that change what a host pipeline is made of (`super::madelist`); `None`
+/// with a test switch that wants each program translated or takes one from a file.
+pub(super) fn name_settings() -> Option<String> {
+    let mode = skinned_mode();
+    let test = mode == Skinned::OwnPixel || std::env::var_os("LARP_SHADER_SAVE").is_some();
+    (!test).then(|| format!("skinned {mode:?}"))
 }
 
 fn skinned_mode() -> Skinned {
@@ -4083,8 +4451,7 @@ fn say_left_out() {
                  LARP_SKINNED_PS (LARP_SKINNED_RECORDS=ps)"
             );
         }
-        let glass_kept = std::env::var_os("LARP_AMD_GLASS_PREPASS").is_some_and(|v| v == "1");
-        if crate::host::host().is_some_and(|h| h.is_amd()) && !glass_kept {
+        if glass_left_out() {
             out.push(format!(
                 "{AMD_GLASS_PREPASS} (AMD amdxc64 breakable-glass prepass crash workaround, LARP_AMD_GLASS_PREPASS=1 keeps it)"
             ));
@@ -4117,9 +4484,6 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
     }
     if mirror_prepass_left_out(shaders) {
         return Some("mirror stencil prepass on a host without mesh shaders: its records' page fault (LARP_MIRROR_PREPASS=1 keeps it)");
-    }
-    if probe_rays_left_out(shaders) {
-        return Some("screen probe rays on a card without ray tracing: they all miss (LARP_SCREEN_PROBE_RAYS=1 keeps them)");
     }
     if screen_probe_rays_left_out(shaders) {
         return Some("screen probe rays on a card without ray tracing: our pass writes their filters' outputs (LARP_SCREEN_PROBES=title keeps them)");
@@ -4267,6 +4631,43 @@ mod tests {
 
     /// A variant is not asked for by a draw while the ordinary pipeline is missing too: that one
     /// is waited for first, by the draw's own look at it.
+    /// The lists on disk and the shipped one have the title's own keys: the pipeline the cascades
+    /// share is found by each of them, as are its variant, its place and its other forms, and it is
+    /// written down by one of them.
+    #[test]
+    fn what_the_cascades_share_answers_to_the_titles_own_keys() {
+        use super::super::{dynbias::KNOWN, shipped};
+        let shader = super::super::shader("vertex", b"a shadow caster");
+        let of = |bias: Option<DepthBias>| {
+            let mut state = GraphicsState::of_a_cascade(bias);
+            let own = Pending::new(vec![shader.clone()], Some(Box::new(state.patched(&[]))));
+            let folded = state.fold();
+            assert_eq!(folded, bias);
+            (own, Arc::new(Pending::new(vec![shader.clone()], Some(Box::new(state)))))
+        };
+        let all: Vec<_> = KNOWN.into_iter().map(|bias| of(Some(bias))).collect();
+        let shared = &all[0].1;
+        assert_eq!(shared.keys().count(), 17);
+        assert_eq!(shared.listed_as(), all[0].0.key());
+        let variant = Pending::quad_of(shared);
+        for ((own, again), bias) in all.iter().zip(KNOWN) {
+            assert_eq!(again.key(), shared.key());
+            assert_ne!(own.key(), shared.key(), "one with its bias made in is another pipeline");
+            assert!(shared.keys().any(|key| key == own.key()));
+            assert!(variant.keys().any(|key| key == quad_key(own.key())));
+            assert_eq!(shared.unfolded(bias).key(), own.key());
+            // What the shipped list says of the title's own holds for the shared one.
+            let list = shipped::parse(&format!("l {} 74=1", own.key()));
+            let [late] = &late_forms(shared, &list)[..] else { panic!("one form") };
+            let [plain] = &late_forms(own, &list)[..] else { panic!("one form") };
+            assert!(late.late && late.keys().any(|key| key == plain.key()));
+        }
+        // One with no bias stands for itself.
+        let (own, same) = of(None);
+        assert_eq!((own.key(), same.keys().count(), same.listed_as()), (same.key(), 1, same.key()));
+        assert!(!shared.keys().any(|key| key == own.key()));
+    }
+
     #[test]
     fn a_first_ask_is_told_once() {
         let p = pending("compute", "asked once");
@@ -4388,6 +4789,138 @@ mod tests {
         assert!(worker.join().expect("the worker survives"));
         assert!(waiter.join().unwrap(), "the waiter was not told");
         assert!(matches!(p.made.get(), Some(None)));
+    }
+
+    /// Let go under the queue's lock and queued again before its worker counts it off: each count
+    /// is taken off once, whichever comes first.
+    #[test]
+    fn one_queued_again_before_it_is_counted_off_is_counted_off_twice() {
+        let p = pending("compute", "let go and queued again");
+        let queue = |ms| assert_eq!(Queue::new().ask(&p, QUEUED, Lane::First(ms)), Some(true));
+        let put_off = |p: &Pending| {
+            p.queue_state.store(MAKING, Ordering::Relaxed);
+            p.put_off();
+            p.lack.until.store(1, Ordering::Relaxed);
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        queue(5);
+        put_off(&p);
+        queue(9);
+        assert_eq!(counted_as(&p), Some((0, 5)), "the first one's");
+        p.queue_state.store(MAKING, Ordering::Relaxed);
+        assert_eq!(counted_as(&p), Some((0, 9)));
+        assert_eq!(counted_as(&p), None);
+        // One that was counted nowhere takes nothing off the next one's count.
+        p.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
+        put_off(&p);
+        queue(7);
+        assert_eq!(counted_as(&p), None);
+        p.queue_state.store(MAKING, Ordering::Relaxed);
+        assert_eq!(counted_as(&p), Some((0, 7)));
+    }
+
+    #[test]
+    fn a_hold_ends_only_after_three_minutes_without_progress() {
+        let start = Instant::now();
+        let at = |s: u64| start + Duration::from_secs(s);
+        let mut p = Progress::new(start);
+        // Twenty minutes with one made every 100 s.
+        assert!((1..1200).all(|s| !p.stopped(at(s), [s / 100, 9, 50, 1])));
+        // From 1,200 s on nothing.
+        let end = (1200..2000).find(|&s| p.stopped(at(s), [12, 9, 50, 1]));
+        assert_eq!(end, Some(1380));
+        // A PC that slept for an hour made nothing in it.
+        let mut p = Progress::new(start);
+        assert!(!p.stopped(at(1), [0; 4]));
+        assert!(!p.stopped(at(3600), [0; 4]) && !p.stopped(at(3601), [0; 4]));
+    }
+
+    #[test]
+    fn a_pipeline_there_was_no_memory_for_is_asked_for_again() {
+        let p = pending("compute", "no memory for it");
+        p.asked.store(1, Ordering::Relaxed);
+        p.queue_state.store(MAKING, Ordering::Relaxed);
+        let before = lacking();
+        p.put_off();
+        // No answer is kept, nobody waits for it, and nobody makes it at once.
+        assert!(p.made.get().is_none() && p.held_back());
+        assert_eq!(p.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
+        let began = Instant::now();
+        until_made(&p, Duration::from_secs(20));
+        assert!(began.elapsed() < Duration::from_secs(5), "waited for what nobody makes");
+        assert!(ready(&p).is_none());
+        assert!(lacking() > before);
+        // After its wait it is one like any other that is not queued.
+        p.lack.until.store(1, Ordering::Relaxed);
+        std::thread::sleep(Duration::from_millis(5));
+        assert!(!p.held_back());
+        assert!(p.put_back(), "one that waits still leaves");
+        assert_eq!(p.lack.times.load(Ordering::Relaxed), 1);
+        p.answered(true);
+        assert_eq!(p.lack.times.load(Ordering::Relaxed), 0);
+        assert!(!p.lack.counted.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn an_ask_that_looked_before_it_was_put_off_does_not_queue_it() {
+        // The ask looks, the worker puts it off, the ask gets the lock.
+        let p = pending("compute", "put off under an ask");
+        p.queue_state.store(MAKING, Ordering::Relaxed);
+        assert!(!p.held_back());
+        p.put_off();
+        for (priority, lane) in [(REQUESTED, Lane::Rest), (QUEUED, Lane::First(5))] {
+            assert_eq!(Queue::new().ask(&p, priority, lane), None);
+        }
+        assert_eq!(p.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
+        assert!(!p.first.load(Ordering::Relaxed), "not counted again");
+        // Its wait over, it is queued and counted once.
+        p.lack.until.store(1, Ordering::Relaxed);
+        std::thread::sleep(Duration::from_millis(5));
+        assert_eq!(Queue::new().ask(&p, QUEUED, Lane::First(5)), Some(true));
+        assert!(p.first.load(Ordering::Relaxed));
+
+        // The same with both at once.
+        for round in 0..50 {
+            let p = pending("compute", &format!("put off, round {round}"));
+            p.queue_state.store(MAKING, Ordering::Relaxed);
+            let (ready, off) = (std::sync::Barrier::new(2), AtomicBool::new(false));
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    ready.wait();
+                    p.put_off();
+                    off.store(true, Ordering::Release);
+                });
+                ready.wait();
+                while !off.load(Ordering::Acquire) {
+                    if !p.held_back() {
+                        let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+                        assert_eq!(queue.ask(&p, REQUESTED, Lane::Rest), None, "round {round}");
+                    }
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn a_pipeline_refused_again_and_again_costs_a_compile_in_half_a_minute() {
+        let lack = Lack::default();
+        let mut now = 5_000;
+        let mut asks = Vec::new();
+        for _ in 0..8 {
+            assert!(!lack.holds(|| now));
+            asks.push(now);
+            lack.refused(now);
+            while lack.holds(|| now) {
+                now += 100;
+            }
+        }
+        let waits: Vec<u64> = asks.windows(2).map(|w| w[1] - w[0]).collect();
+        assert_eq!(waits, [1_000, 2_000, 4_000, 8_000, 16_000, 30_000, 30_000]);
+        // One the driver refuses with memory there is given up; not while memory is short.
+        assert!(lack.worth(true) && !lack.worth(false));
+        let lack = Lack::default();
+        let asks = (0..10).take_while(|_| lack.worth(false)).map(|_| lack.refused(0)).count();
+        assert_eq!(asks, 2, "and the third is the answer");
     }
 
     #[test]
@@ -4818,19 +5351,42 @@ mod tests {
 }
 
 #[cfg(test)]
+mod glass_tests {
+    use super::glass_left_out_on;
+    use crate::amdgen::generation;
+
+    #[test]
+    fn car_glass_is_made_on_an_rx_7000_behind_the_guard() {
+        // RX 7900 XTX, 7800 XT, 7600.
+        for id in [0x744c, 0x747e, 0x7480] {
+            assert!(!glass_left_out_on(generation(id), true, None), "{id:#x}");
+            assert!(glass_left_out_on(generation(id), false, None), "{id:#x} with no guard");
+        }
+        // RX 5700 XT, 6800, 6600, 9070 XT, 9060 XT, and one the table does not know.
+        for id in [0x731f, 0x73bf, 0x73ff, 0x7550, 0x7590, 0x15bf] {
+            assert!(glass_left_out_on(generation(id), true, None), "{id:#x}");
+            assert!(!glass_left_out_on(generation(id), true, Some("1")));
+        }
+        assert!(glass_left_out_on(generation(0x744c), true, Some(" 0 ")));
+    }
+}
+
+#[cfg(test)]
 mod kept_cap_tests {
     use super::{KEPT_4GB, KEPT_6GB, kept_cap, kept_of};
     use crate::cardmem::CardSize::{Gb4, Gb6, Gb8, Larger};
     use std::collections::HashSet;
 
     #[test]
-    fn small_cards_keep_fewer_unless_asked() {
-        assert_eq!([Gb4, Gb6, Gb8, Larger].map(|s| kept_cap(None, s)), [Some(KEPT_4GB), Some(KEPT_6GB), None, None]);
+    fn every_card_keeps_all_unless_asked() {
         for size in [Gb4, Gb6, Gb8, Larger] {
-            assert_eq!(kept_cap(Some("0"), size), None);
+            for all in [None, Some(""), Some("0"), Some("many")] {
+                assert_eq!(kept_cap(all, size), None, "{all:?}");
+            }
             assert_eq!(kept_cap(Some(" 900 "), size), Some(900));
-            assert_eq!(kept_cap(Some("many"), size), kept_cap(None, size));
         }
+        let by_size = [Gb4, Gb6, Gb8, Larger].map(|s| kept_cap(Some(" Auto "), s));
+        assert_eq!(by_size, [Some(KEPT_4GB), Some(KEPT_6GB), None, None]);
     }
 
     #[test]

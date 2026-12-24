@@ -341,6 +341,11 @@ pub struct Capacities {
     /// draws on it; `xmem_allocator_alloc_or_break` breaks when no free
     /// range fits.
     pub wc_heap: [(usize, u64); 2],
+    /// The size of the title's heap of arena 4 in the same two rows: committed whole at the start,
+    /// with no code found that allocates from it. A size of 0 gives the arena the object the title
+    /// makes for its arenas of no size (1, 3, 6 to 8), which hands out nothing; the sizes are read
+    /// by nothing else (`LARP_SPARE_HEAP`).
+    pub spare_heap: [(usize, u64); 2],
     /// `g_mem_wc_heap_allocator`, that heap's allocator object: +48 the
     /// heap's size, +88 the bytes handed out (what its entry +0x60
     /// returns), +128 the largest allocation made.
@@ -368,6 +373,12 @@ pub struct Capacities {
     /// bytes (three in the placer, one in the page allocation). No other
     /// code names the table.
     pub alias_page_table_uses: [(usize, [u8; 3]); 4],
+    /// `xmem_aliaspool_place_resources_q(group, entries, n) -> bytes`: gives
+    /// one group's resources their addresses and pages. An entry is three
+    /// words: a record (at +0 the resource, at +16 and +20 the first and the
+    /// last render step that uses it, u32), the bytes (u32), and the address,
+    /// which it writes.
+    pub alias_place: Function,
 }
 
 /// The title's range allocator with 16-bit node indices (its node array
@@ -445,13 +456,68 @@ pub struct Watchdog {
     pub for_render: usize,
 }
 
-/// The title's two pools of job workers, one after the other (0x40 bytes each), and the function
+/// Where the title waits for a job graph of its own (`larp`'s `stuck` reads the graph there): the
+/// return addresses of the wait in its join (`0x145098940`) and in its start (`0x14509B3E0`), which
+/// waits for the run before. The graph is in `rsi` at both.
+#[derive(Debug, Clone, Copy)]
+pub struct JobJoin {
+    pub waits: [usize; 2],
+}
+
+/// The title's pools of job workers, one after the other (0x40 bytes each; four, made by
+/// `job_pools_init`, title+0x221EDC0, and ended at title+0x221C480), and the function
 /// that wakes a pool's workers until so many are busy (`job_wake(pool, busy)`). Its workers mark
 /// themselves asleep, look at their queues once more and wait for an event each.
 #[derive(Debug, Clone, Copy)]
 pub struct JobPools {
     pub pools: usize,
+    pub count: u32,
     pub wake: Function,
+}
+
+/// The title's two pools with a 64-bit mask of what is free (`apps/larp` `wait_pools.rs`): the events
+/// batches of jobs wait on, and the locks of its shared hash tables. Set up together at
+/// title+0x1CD7940, a bit set for each that is free.
+#[derive(Debug, Clone, Copy)]
+pub struct WaitPools {
+    pub events: WaitPool,
+    pub locks: WaitPool,
+}
+
+/// One of them. All are offsets in the image.
+#[derive(Debug, Clone, Copy)]
+pub struct WaitPool {
+    /// `take() -> address` and `give(address)`, each with all its bytes, which are compared before
+    /// it is replaced. The first instruction is seven bytes long. No other code touches the mask but
+    /// what sets it up.
+    pub take: (usize, &'static [u8]),
+    pub give: (usize, &'static [u8]),
+    pub mask: usize,
+    /// The first event or lock, the bytes from one to the next and how many there are.
+    pub first: usize,
+    pub stride: usize,
+    pub count: usize,
+}
+
+/// The title's sets of records and their growth (`apps/larp` `record_sets.rs`). A set has its
+/// buffer at +8, the count of its records at +0x24, their bytes at +0x26 and the buffer's bytes at
+/// +0x28, u16 each; the records lie at the buffer's end, the newest first, each with its bytes at
+/// +0xE and its kind at +0xF (0: taken out). Each function with bytes that are compared before
+/// anything is written.
+#[derive(Debug, Clone, Copy)]
+pub struct RecordSets {
+    /// `grow(set, bytes)`, whole: room for `bytes` more, which are then counted as used.
+    pub grow: (usize, &'static [u8]),
+    /// `compact(set)`: takes duplicates out where the set asks for it, then moves what is left to a
+    /// buffer of its size. And its call in `grow`, for a set of 65 records or more with too little
+    /// room, with `grow`'s own arguments still in place.
+    pub compact: (usize, &'static [u8]),
+    pub compact_call: usize,
+    /// `size(size now, bytes needed) -> size`, and its call in `grow`, which stores 16 bits of it.
+    pub size: (usize, &'static [u8]),
+    pub size_call: usize,
+    /// `kill(record)`, whole: takes a record out, with what it holds.
+    pub kill: (usize, &'static [u8]),
 }
 
 /// The title's lookup of an object's tint (title+0x50EB750) in a table of 16-slot groups. It
@@ -803,8 +869,8 @@ pub struct MipCounts {
 /// it (`larp_hle::settings` `lod_scale_once`): the scale is a f32 at
 /// +0xa15e200, reset to 1.0 by the LOD start-up (+0x1df5040, `vmovups
 /// [0xa15e200], xmm0` at +0x1df504d) and to 0.0 by a subsystem init
-/// (+0x5c7c855), while the layer's `lod_scale` option wanted another value
-/// for the whole session. The hold puts that value back where the title's
+/// (+0x5c7c855), while the layer's `lod_scale` option (or `draw_scale`)
+/// wanted another value for the whole session. The hold puts that value back where the title's
 /// per-frame consumer divides by it. The metres global at +0x6b520b0 is
 /// written only by the title's settings apply and never clobbered, so the
 /// hold never writes it.
@@ -942,6 +1008,17 @@ pub struct StreamPager {
     /// in (`larp_gpu::pager` `STREAMING_PAUSE`). `xmem_stream_pressure_frame_update_q`
     /// breaks into the debugger over a starved pool while the byte is over 1.
     pub pause: usize,
+    /// The title's flag of a blocking load, a byte: 1 from the start of a load it does with its
+    /// game held to its end (one function writes it, +0x1C82B20), with no pause request held.
+    /// `xmem_stream_pressure_frame_update_q` breaks over a starved pool while bit 0 is up too.
+    pub blocking: usize,
+    /// That break.
+    pub starved_break: StarvedBreak,
+    /// The table of the title's nine heaps by arena number (pointers), and the classes of those
+    /// that keep their size, use, free bytes and the least ever free at +0x1230: the main heap's
+    /// and the general one's. (An arena of no size is an object of a third class.)
+    pub arenas: usize,
+    pub heap_classes: [usize; 2],
     /// `g_mem_pager_window_A_prereserved` and
     /// `g_mem_pager_window_size_prereserved`: the windows the boot reserved
     /// (`xmem_init_memtype_heaps`), whose size overrides the init's argument.
@@ -951,6 +1028,17 @@ pub struct StreamPager {
     pub window_a: usize,
     pub window_size: usize,
     pub window_b: usize,
+}
+
+/// The break of `xmem_stream_pressure_frame_update_q` over a starved pool: `int3`, the jump to the
+/// function's plain exit that follows it, and two bytes of the padding after the function. The
+/// `int3` is entered by a jump or from before, nothing enters past it.
+#[derive(Debug, Clone, Copy)]
+pub struct StarvedBreak {
+    pub rva: usize,
+    pub bytes: [u8; 5],
+    /// The exit: it reads the stack alone.
+    pub exit: usize,
 }
 
 /// Title functions `xmem_readback_item_alloc_dest_q` calls, by offset.
@@ -1019,6 +1107,18 @@ pub struct DescriptorTables {
     pub made: usize,
     pub layout_at: usize,
     pub table_at: usize,
+}
+
+/// The records of the lamps the card lights with.
+#[derive(Debug, Clone, Copy)]
+pub struct LightRecords {
+    /// Offset in the image of the pointer to their ring (two buffers of 384 records of 512 bytes,
+    /// one a frame; made by `light_create_resources`): its first words point to the buffers, each
+    /// with its memory at +0x18.
+    pub ring: usize,
+    /// Offset in the image of how many records the last pass wrote (u32). `light_pass_deferred`
+    /// writes records 0 to that number in order, closes its lock, and then stores the number.
+    pub count: usize,
 }
 
 /// The render phases of a frame: the stretches the title's render thread
@@ -1564,7 +1664,10 @@ pub struct Hooks {
     pub render_phases_create: Option<Function>,
     pub watchdog: Option<Watchdog>,
     pub job_pools: Option<JobPools>,
+    pub job_join: Option<JobJoin>,
     pub tint_lookup: Option<TintLookup>,
+    pub wait_pools: Option<WaitPools>,
+    pub record_sets: Option<RecordSets>,
     /// `frame_game_state_ingame_tick_q(state)`: one frame of the game in
     /// play, on the title's update thread, called by its state machine
     /// with the state object alone. It runs the tick's job graph (the pads
@@ -1582,6 +1685,7 @@ pub struct Hooks {
     pub fence_wait: Option<FenceWait>,
     pub global_tables: Option<GlobalTables>,
     pub descriptor_tables: Option<DescriptorTables>,
+    pub light_records: Option<LightRecords>,
     pub wcheap: Option<WcHeapWrites>,
     pub upscaler_mode: Option<UpscalerMode>,
     pub capacities: Option<Capacities>,
@@ -1589,6 +1693,8 @@ pub struct Hooks {
     pub constant_heap: Option<ConstantHeap>,
     /// More recording threads than the build's five (`crate::subrender`).
     pub subrender: Option<&'static crate::subrender::Subrender>,
+    /// The sun's shadow cascades (`crate::cascades`).
+    pub cascades: Option<&'static crate::cascades::Cascades>,
     pub viewports: Option<Viewports>,
     /// `xmem_alloc_wc_256_or_break(size) -> address`: a block of ray-tracing structure memory
     /// from the write-combined heap (it calls `xmem_alloc_bvh_q(size, 1)` and breaks on a null
@@ -1865,6 +1971,10 @@ const HOOKS: &[Hooks] = &[Hooks {
         // `sys_pause_update_q` at title+0x22264D0 (`or`/`and` of the byte at
         // +0x2226990/+0x22269A0); the kind 2 request at +0x23D5232.
         pause: 0x744_6278,
+        blocking: 0xAB7_31E0,
+        starved_break: StarvedBreak { rva: 0x227_9DAA, bytes: [0xCC, 0xEB, 0x94, 0xCC, 0xCC], exit: 0x227_9D41 },
+        arenas: 0xAAD_45B8,
+        heap_classes: [0x62F_C060, 0x618_7FE0],
         prereserved: 0x71B_F970,
         prereserved_size: 0x71B_F980,
         window_a: 0x9E1_DAC0,
@@ -1877,10 +1987,52 @@ const HOOKS: &[Hooks] = &[Hooks {
     watchdog: Some(Watchdog { fed: 0x71B_6338, told: 0x71B_6348, for_render: 0x23C_F620 }),
     job_pools: Some(JobPools {
         pools: 0x71B_FD00,
+        count: 4,
         // push r14, rsi, rdi, rbp, rbx; sub rsp, 20h; mov esi, [rcx+14h].
         wake: Function { rva: 0x4DA_4240, entry: &[0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x8B, 0x71, 0x14], rip_relative: &[] },
     }),
+    job_join: Some(JobJoin { waits: [0x509_898D, 0x509_B6FB] }),
     tint_lookup: Some(TintLookup { step: 0x50E_B9D1, head: 0x50E_B80F, exit: 0x50E_B910, room: 0x55E_824D }),
+    #[rustfmt::skip]
+    record_sets: Some(RecordSets {
+        grow: (0x4DA_2E30, &[
+            0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x0F, 0xB7, 0x69, 0x26, 0x0F, 0xB7, 0x41, 0x28, 0x89, 0xEE,
+            0x01, 0xD6, 0x39, 0xC6, 0x76, 0x07, 0x66, 0x83, 0x79, 0x24, 0x41, 0x73, 0x66, 0x39, 0xC6, 0x77, 0x0F, 0x66, 0x89, 0x71,
+            0x26, 0x48, 0x83, 0xC4, 0x20, 0x5B, 0x5D, 0x5F, 0x5E, 0x41, 0x5E, 0xC3, 0x49, 0x89, 0xCE, 0x89, 0xC1, 0x89, 0xF2, 0xE8,
+            0x30, 0x01, 0x00, 0x00, 0x89, 0xC7, 0x48, 0x89, 0xF9, 0xE8, 0x76, 0x4B, 0x39, 0xFB, 0x48, 0x89, 0xC3, 0x66, 0x85, 0xED,
+            0x74, 0x1E, 0x41, 0x0F, 0xB7, 0x56, 0x28, 0x49, 0x03, 0x56, 0x08, 0x48, 0x89, 0xD9, 0x44, 0x0F, 0xB7, 0xC5, 0x48, 0x01,
+            0xF9, 0x4C, 0x29, 0xC1, 0x4C, 0x29, 0xC2, 0xE8, 0xC0, 0xD6, 0x19, 0x01, 0x49, 0x8B, 0x4E, 0x08, 0xE8, 0x37, 0x5E, 0x27,
+            0xFB, 0x4C, 0x89, 0xF1, 0x49, 0x89, 0x5E, 0x08, 0x66, 0x41, 0x89, 0x7E, 0x28, 0xEB, 0x9E, 0x48, 0x89, 0xCE, 0x89, 0xD7,
+            0xE8, 0x3F, 0x37, 0x4F, 0x00, 0x0F, 0xB7, 0x6E, 0x26, 0x0F, 0xB7, 0x46, 0x28, 0x48, 0x89, 0xF1, 0x01, 0xEF, 0x89, 0xFE,
+            0xE9, 0x7C, 0xFF, 0xFF, 0xFF,
+        ]),
+        compact: (0x529_6600, &[0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x18]),
+        compact_call: 0x4DA2_EBC,
+        size: (0x4DA_2FA0, &[0x56, 0x48, 0x83, 0xEC, 0x20, 0x89, 0xD6, 0xE8, 0x14, 0x00, 0x00, 0x00, 0x39, 0xF0, 0x0F, 0x47, 0xF0, 0x89, 0xF1, 0x48, 0x83, 0xC4, 0x20, 0x5E, 0xE9, 0x23, 0x00, 0x00, 0x00]),
+        size_call: 0x4DA2_E6B,
+        kill: (0x4E4_E790, &[
+            0x56, 0x48, 0x83, 0xEC, 0x20, 0x0F, 0xB7, 0x41, 0x0C, 0xA9, 0x00, 0x10, 0x00, 0x00, 0x75, 0x1A, 0x25, 0xFF, 0xEF, 0x00,
+            0x00, 0xC7, 0x41, 0x08, 0x00, 0x00, 0x00, 0x00, 0xC6, 0x41, 0x0F, 0x00, 0x66, 0x89, 0x41, 0x0C, 0x48, 0x83, 0xC4, 0x20,
+            0x5E, 0xC3, 0x48, 0x89, 0xCE, 0xE8, 0xDE, 0x34, 0xF8, 0xFF, 0x0F, 0xB7, 0x46, 0x0C, 0x48, 0x89, 0xF1, 0xEB, 0xD5,
+        ]),
+    }),
+    // take: mov rax, [mask]; tzcnt rcx, rax; mov edx, -2; rol edx, cl; movsxd rdx, edx; and rdx, rax;
+    // lock cmpxchg [mask], rdx; jne; the address of place rcx. give: the place from the address,
+    // shlx, lock or [mask], rax. (The events' `give` is the second half of title+0x5030CB0, which
+    // jumps to it with the batch's event.)
+    #[rustfmt::skip]
+    wait_pools: Some(WaitPools {
+        events: WaitPool {
+            take: (0x55D_43A0, &[0x48, 0x8B, 0x05, 0x59, 0x1B, 0xA1, 0x04, 0xF3, 0x48, 0x0F, 0xBC, 0xC8, 0xBA, 0xFE, 0xFF, 0xFF, 0xFF, 0xD3, 0xC2, 0x48, 0x63, 0xD2, 0x48, 0x21, 0xC2, 0xF0, 0x48, 0x0F, 0xB1, 0x15, 0x3E, 0x1B, 0xA1, 0x04, 0x75, 0xE3, 0x48, 0x8D, 0x05, 0xF5, 0x17, 0xA1, 0x04, 0x48, 0x8D, 0x04, 0xC8, 0xC3]),
+            give: (0x503_0CD0, &[0x48, 0x8D, 0x05, 0xE9, 0x4E, 0xFB, 0x04, 0x29, 0xC1, 0xB8, 0x01, 0x00, 0x00, 0x00, 0xC1, 0xE9, 0x03, 0xC4, 0xE2, 0xF1, 0xF7, 0xC0, 0xF0, 0x48, 0x09, 0x05, 0x12, 0x52, 0xFB, 0x04, 0xC3]),
+            mask: 0x9FE_5F00, first: 0x9FE_5BC0, stride: 8, count: 40,
+        },
+        locks: WaitPool {
+            take: (0xAD_5DB0, &[0x48, 0x8B, 0x05, 0x51, 0x01, 0x51, 0x09, 0xF3, 0x48, 0x0F, 0xBC, 0xC8, 0xBA, 0xFE, 0xFF, 0xFF, 0xFF, 0xD3, 0xC2, 0x48, 0x63, 0xD2, 0x48, 0x21, 0xC2, 0xF0, 0x48, 0x0F, 0xB1, 0x15, 0x36, 0x01, 0x51, 0x09, 0x75, 0xE3, 0xC1, 0xE1, 0x05, 0x48, 0x8D, 0x05, 0xE2, 0xFD, 0x50, 0x09, 0x48, 0x8D, 0x84, 0x01, 0x40, 0x01, 0x00, 0x00, 0xC3]),
+            give: (0x44_8320, &[0x48, 0x8D, 0x05, 0x99, 0xD8, 0xB9, 0x09, 0x29, 0xC1, 0xB8, 0x01, 0x00, 0x00, 0x00, 0x81, 0xC1, 0xC0, 0xFE, 0xFF, 0xFF, 0xC1, 0xE9, 0x05, 0xC4, 0xE2, 0xF1, 0xF7, 0xC0, 0xF0, 0x48, 0x09, 0x05, 0xC4, 0xDB, 0xB9, 0x09, 0xC3]),
+            mask: 0x9FE_5F08, first: 0x9FE_5D00, stride: 32, count: 16,
+        },
+    }),
     // `push rsi`, `sub rsp, 30h`; `mov rsi, rcx` and a call follow.
     ingame_tick: Some(Function { rva: 0x81_2620, entry: &[0x56, 0x48, 0x83, 0xEC, 0x30], rip_relative: &[] }),
     // `sub rsp, 58h`, `mov rax, cs:g_frame_index`.
@@ -1952,6 +2104,7 @@ const HOOKS: &[Hooks] = &[Hooks {
         written: 0x765_1190,
         blocks: 62,
     }),
+    light_records: Some(LightRecords { ring: 0x8FD_C530, count: 0x876_9D2C }),
     descriptor_tables: Some(DescriptorTables {
         // Each begins with eight pushes and the frame's allocation; the
         // first four pushes (r15, r14, r13, r12) are displaced.
@@ -2058,8 +2211,10 @@ const HOOKS: &[Hooks] = &[Hooks {
         perspective: 0x6D0,
     }),
     subrender: Some(&crate::subrender::SUBRENDER),
+    cascades: Some(&crate::cascades::CASCADES),
     capacities: Some(Capacities {
         wc_heap: [(0x618_6268, 0x4FD0_0000), (0x618_62B8, 0x8970_0000)],
+        spare_heap: [(0x618_6278, 0x0C20_0000), (0x618_62C8, 0x2330_0000)],
         wc_heap_allocator: 0x71C_2808,
         // Four pushes and the frame's allocation.
         wc_heap_alloc: Function {
@@ -2077,6 +2232,12 @@ const HOOKS: &[Hooks] = &[Hooks {
             (0x247_40EC, [0x4C, 0x8D, 0x1D]),
             (0x5EB_278D, [0x4C, 0x8D, 0x05]),
         ],
+        // push rbp, r15, r14, r13, r12, rsi, rdi, rbx.
+        alias_place: Function {
+            rva: 0x247_3E20,
+            entry: &[0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x53],
+            rip_relative: &[],
+        },
     }),
     range_allocator: Some(RangeAllocator {
         // push rsi; push rdi; push rbp; push rbx; sub rsp, 28h.
@@ -2663,6 +2824,34 @@ mod tests {
         // A call elsewhere, or other bytes, is refused.
         let moved = RtScenePass { calls: [p.calls[0] + 1, p.calls[1]], ..p };
         assert!(!moved.calls_hold(|at, len| image_bytes(&image, at, len)));
+    }
+
+    /// The break over a starved pool is followed by the jump to the exit named, and is in the
+    /// executable `LARP_TITLE_EXE` names (not compared when it names none).
+    #[test]
+    fn the_starved_pools_break_is_followed_by_the_exit() {
+        let b = HOOKS[0].stream_pager.expect("the build's pager").starved_break;
+        assert_eq!(b.bytes[..2], [0xCC, 0xEB]);
+        assert_eq!((b.rva + 3).wrapping_add_signed(b.bytes[2] as i8 as isize), b.exit);
+        if let Ok(image) = std::env::var("LARP_TITLE_EXE").map_err(drop).and_then(|p| std::fs::read(p).map_err(drop)) {
+            assert_eq!(image_bytes(&image, b.rva, 5).as_deref(), Some(&b.bytes[..]));
+        }
+    }
+
+    /// The heaps' sizes lie in the two rows of the table, sixteen bytes apart, and are those of the
+    /// executable `LARP_TITLE_EXE` names (not compared when it names none).
+    #[test]
+    fn the_heaps_sizes_are_in_the_consoles_rows() {
+        let c = HOOKS[0].capacities.as_ref().expect("the build's capacities");
+        for (wc, spare) in c.wc_heap.iter().zip(&c.spare_heap) {
+            assert_eq!(wc.0 + 16, spare.0, "arena 2, then arena 4");
+        }
+        assert_eq!(c.spare_heap[0].0 + 0x50, c.spare_heap[1].0);
+        if let Ok(image) = std::env::var("LARP_TITLE_EXE").map_err(drop).and_then(|p| std::fs::read(p).map_err(drop)) {
+            for (rva, size) in c.wc_heap.into_iter().chain(c.spare_heap) {
+                assert_eq!(image_bytes(&image, rva, 8).as_deref(), Some(&size.to_le_bytes()[..]));
+            }
+        }
     }
 
     /// The three calls name the one layout initializer, and hold in the

@@ -32,7 +32,7 @@ use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 
 use larp_game::hooks::SettingsManager;
-use larp_game::settings::{BLOCK_SIZE, Kind, SETTINGS, Setting, Target, When, size, size_of};
+use larp_game::settings::{BLOCK_SIZE, Kind, SETTINGS, Setting, Target, WITHDRAWN, When, Withdrawn, hidden, size, size_of};
 
 pub use menu::{
     BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RESET, RESET_ALL, RIGHT, TOGGLE, UP, from_pad,
@@ -172,10 +172,15 @@ impl State {
 /// does; `None`, the title's or the layer's, for every other option.
 fn defaults(text: &str) -> Vec<Pick> {
     let mut picks = vec![None; SETTINGS.len()];
-    for (key, value) in text.split(';').filter_map(|p| p.split_once('=')) {
+    for (key, value) in text.split(';').filter_map(|p| p.split_once('=')).filter(|(k, _)| !hidden(k.trim())) {
         let at = SETTINGS.iter().position(|s| s.key == key.trim());
         match at.and_then(|i| Some((i, parse(&SETTINGS[i], value.trim())?))) {
-            Some((i, pick)) => picks[i] = pick,
+            Some((i, pick)) => {
+                if let Some(said) = withdrawn_said(&SETTINGS[i], value.trim()) {
+                    tracing::warn!("settings: LARP_SETTING_DEFAULTS: {said}");
+                }
+                picks[i] = pick;
+            }
             None => tracing::warn!("settings: LARP_SETTING_DEFAULTS: {key}={value} is no value of an option, not used"),
         }
     }
@@ -219,11 +224,14 @@ static QUEUED: AtomicBool = AtomicBool::new(false);
 /// made while the title runs takes effect at once, and [`asking`] runs
 /// every frame (the LOD scale's hold rides on it).
 static LIVE: AtomicBool = AtomicBool::new(false);
-/// The world LOD scale the `lod_scale` option asked for, as f32 bits (`0` =
-/// nothing asked): the title's LOD start-up stores 1.0 over it and a
+/// The world LOD scale the `lod_scale` option asked for, or else the one
+/// `draw_scale` works out ([`lod_ask`]), as f32 bits (`0` = nothing asked):
+/// the title's LOD start-up stores 1.0 over it and a
 /// subsystem init 0.0, and its per-frame consumer divides by it, so
 /// [`lod_scale_once`] puts the asked value back.
 static LOD_WANT: AtomicU32 = AtomicU32::new(0);
+/// Whether `draw_scale` asked for it, for the log.
+static LOD_BY_DRAW: AtomicBool = AtomicBool::new(false);
 /// Where the title keeps that scale in the image (the table's global; `0`
 /// until `apps/larp` `hooks.rs` `lod_scale` installed it).
 static LOD_SCALE_AT: AtomicUsize = AtomicUsize::new(0);
@@ -330,12 +338,25 @@ fn output_size_alias(text: &str) -> &str {
     }
 }
 
+/// The value of an earlier build that `value` is, if `s` no longer offers it.
+fn withdrawn(s: &Setting, value: &str) -> Option<&'static Withdrawn> {
+    let n = value.parse::<f64>().ok()?;
+    WITHDRAWN.iter().find(|w| w.key == s.key && (w.value - n).abs() < 1e-4)
+}
+
+/// What the log says where [`parse`] took another choice for such a value.
+fn withdrawn_said(s: &Setting, value: &str) -> Option<String> {
+    withdrawn(s, value).map(|w| format!("{} {value} is no longer offered ({}), taken as {}", s.key, w.why, w.now))
+}
+
 /// The choice of `s` whose text is `value` (any case) or whose number it
-/// is; `Some(None)` for `default`, `None` if it is neither.
+/// is, or the one that took the place of a withdrawn value; `Some(None)`
+/// for `default`, `None` if it is none of these.
 fn parse(s: &Setting, value: &str) -> Option<Pick> {
     if value.eq_ignore_ascii_case("default") {
         return Some(None);
     }
+    let value = withdrawn(s, value).map_or(value, |w| w.now);
     let lookup = if matches!(s.target, Target::OutputSize { .. }) {
         output_size_alias(value)
     } else {
@@ -363,6 +384,29 @@ fn parse_scale_env(text: &str, min: f64, max: f64) -> Option<f64> {
         t.parse::<f64>().ok()?
     };
     (v.is_finite() && (min..=max).contains(&v)).then_some(v)
+}
+
+/// Takes the file's value `value` on `line` for its option `o`; what the log
+/// is to say of it. One of an option that is not offered ([`hidden`]) is not
+/// used: nobody could see it or take it back in the menu.
+fn take(o: &mut Opt, value: &str, line: usize) -> Option<String> {
+    match parse(o.def, value) {
+        Some(pick) if hidden(o.def.key) => {
+            let chosen = pick.is_some_and(|i| Some(o.def.choices[i].text) != o.def.target.layer_default());
+            chosen.then(|| {
+                format!(
+                    "line {line}: {} = {value} is not used: LumeGX does not offer this option for now{}. It stays in the file",
+                    o.def.key,
+                    o.def.env.map_or_else(String::new, |v| format!(" ({v} still works)"))
+                )
+            })
+        }
+        Some(pick) => {
+            o.wanted = pick;
+            withdrawn_said(o.def, value).map(|said| format!("line {line}: {said}"))
+        }
+        None => Some(format!("line {line}: `{value}` is not a value of {} ({}), ignored", o.def.key, file::values(o.def))),
+    }
 }
 
 /// The environment's value for `s`, if a variable fixes it.
@@ -402,12 +446,14 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             // The numbers the layer itself uses: XeSS 4, MVFG 3.
             "4" if s.target == Target::Upscaler => Some(4.0),
             "3" if s.target == Target::FrameGenerator => Some(3.0),
+            // HelixSR's own frame generation.
+            "4" if s.target == Target::FrameGenerator => Some(4.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
-        // A strength from 0 to 1, or off.
+        // A strength from 0 to 2, or off.
         Target::Sharpening => match text.trim() {
             t if t.eq_ignore_ascii_case("off") => Some(0.0),
-            t => t.parse::<f64>().ok().filter(|v| (0.0..=1.0).contains(v)),
+            t => t.parse::<f64>().ok().filter(|v| (0.0..=larp_gpu::sharpen::MOST).contains(v)),
         },
         Target::Borderless => match text.trim() {
             "0" => Some(0.0),
@@ -461,6 +507,9 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
         Target::DrawScale => parse_scale_env(&text, 0.20, 1.50),
+        // `off`: not even the hook (`crate::fov::install`).
+        Target::FieldOfView if crate::fov::is_off(&text) => Some(1.0),
+        Target::FieldOfView => parse_scale_env(&text, 0.90, 1.30),
         Target::CrowdDensity | Target::TrafficDensity => parse_scale_env(&text, 0.0, 1.50),
         Target::Language => {
             let trimmed = text.trim();
@@ -505,6 +554,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
         Target::TextureMemory => larp_gpu::pager::limit::ask(value.unwrap_or(0.0)),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
+        Target::FieldOfView => crate::fov::set(value.map(|v| v as f32)),
         Target::DarnerMouse => crate::modules::gameinput::mnk::set_enabled(value == Some(1.0)),
         Target::CrowdDensity => crate::population::set_crowd(value.map(|v| v as f32)),
         Target::TrafficDensity => crate::population::set_traffic(value.map(|v| v as f32)),
@@ -536,6 +586,11 @@ fn ours(target: Target, value: Option<f64>) {
     }
 }
 
+/// Whether the menus offer a choice: HelixSR's frame generation only where its DLL is.
+fn offered(def: &Setting, i: usize) -> bool {
+    (def.target, def.choices[i].text) != (Target::FrameGenerator, "helixsr") || larp_gpu::dlssfg::helix_found()
+}
+
 fn display_choice(target: Target, text: &str) -> String {
     if target == Target::Language {
         return larp_core::i18n::language_name(text).unwrap_or(text).to_owned();
@@ -561,6 +616,7 @@ fn display_choice(target: Target, text: &str) -> String {
         "always" => Some("menu.choice.always"),
         "normal" => Some("menu.choice.normal"),
         "simple" => Some("menu.choice.simple"),
+        "helixsr" => Some("menu.choice.helixsr_fg"),
         _ => None,
     };
     key.map_or_else(|| text.to_owned(), |k| larp_core::i18n::text(k).to_owned())
@@ -589,6 +645,7 @@ fn ours_status(target: Target) -> String {
         Target::Lighting => larp_gpu::lighting::status(),
         Target::Language
         | Target::FirstPerson
+        | Target::FieldOfView
         | Target::DarnerMouse
         | Target::DrawScale
         | Target::Vignette
@@ -811,7 +868,7 @@ fn unknown_key_warnings(path: &Path, unknown: &[(usize, String)]) -> Vec<String>
             None => distinct.push((key, vec![*line])),
         }
     }
-    let known = || SETTINGS.iter().map(|s| (s.key, s.label));
+    let known = || SETTINGS.iter().filter(|s| !hidden(s.key)).map(|s| (s.key, s.label));
     let named: Vec<String> = distinct
         .iter()
         .map(|(key, lines)| {
@@ -909,16 +966,8 @@ pub fn load(path: PathBuf) {
             }
             continue;
         };
-        match parse(o.def, e.value) {
-            Some(pick) => o.wanted = pick,
-            None => tracing::warn!(
-                "settings: {} line {}: `{}` is not a value of {} ({}), ignored",
-                path.display(),
-                e.line,
-                e.value,
-                e.key,
-                file::values(o.def)
-            ),
+        if let Some(said) = take(o, e.value, e.line) {
+            tracing::warn!("settings: {} {said}", path.display());
         }
     }
     for line in unknown_key_warnings(&path, &unknown) {
@@ -1157,10 +1206,25 @@ pub fn lod_scale_at(at: usize) {
     LOD_SCALE_AT.store(at, Ordering::Relaxed);
 }
 
-/// The value the `lod_scale` option asks this run for, `None` for the
-/// title's own: as much of it as the hold needs (`0` = nothing asked).
-fn lod_want(want: Option<f64>) {
-    LOD_WANT.store(want.map_or(0, |v| (v as f32).to_bits()), Ordering::Relaxed);
+/// The world LOD scale the options ask this run for and the one that asks:
+/// `lod_scale` where it is set, else what `draw_scale` makes of the title's
+/// own. `None` for the title's own, which is then left to the title whatever
+/// it stores; so it is at a `draw_scale` of 100%, which asks for no other.
+fn lod_ask(opts: &[Opt]) -> Option<(f64, &'static str)> {
+    let lod = opts.iter().find(|o| o.def.key == "lod_scale")?;
+    if let Some(v) = lod.written() {
+        return Some((v, "lod_scale"));
+    }
+    let scale = draw_scale_value(opts).filter(|s| (s - 1.0).abs() > 1e-6)?;
+    let base = lod.title.filter(|&b| b > 0.0)?;
+    Some((drawn_lod(base, scale), "draw_scale"))
+}
+
+/// The hold goes by `opts` from now on.
+fn lod_follow(opts: &[Opt]) {
+    let ask = lod_ask(opts);
+    LOD_BY_DRAW.store(ask.is_some_and(|(_, by)| by == "draw_scale"), Ordering::Relaxed);
+    LOD_WANT.store(ask.map_or(0, |(v, _)| (v as f32).to_bits()), Ordering::Relaxed);
 }
 
 /// One look at the title's world LOD scale and its correction: the value
@@ -1192,8 +1256,8 @@ fn lod_say(said: &AtomicU8) -> bool {
     true
 }
 
-/// One hold of the title's world LOD scale: what the `lod_scale` option
-/// asked for is put back whenever the title has replaced it (its LOD
+/// One hold of the title's world LOD scale: what the `lod_scale` option (or
+/// `draw_scale`, where that is not set) asked for is put back whenever the title has replaced it (its LOD
 /// start-up stores 1.0 at +0x1df504d, a subsystem init 0.0 at +0x5c7c855,
 /// and the per-frame consumer divides by it, so 0.0 is worse than 1.0).
 ///
@@ -1208,8 +1272,9 @@ pub fn lod_scale_once() {
     };
     if lod_say(&LOD_SAID) {
         tracing::info!(
-            "settings: object detail distance put back to {} (the title's LOD start-up stored {})",
+            "settings: object detail distance put back to {}, as {} asks (the title had stored {})",
             f32::from_bits(want),
+            if LOD_BY_DRAW.load(Ordering::Relaxed) { "draw_scale" } else { "lod_scale" },
             f32::from_bits(was)
         );
     }
@@ -1358,6 +1423,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::TextureDetail
             | Target::TextureMemory
             | Target::FirstPerson
+            | Target::FieldOfView
             | Target::DarnerMouse
             | Target::Language
             | Target::DrawScale
@@ -1407,6 +1473,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::TextureDetail
             | Target::TextureMemory
             | Target::FirstPerson
+            | Target::FieldOfView
             | Target::DarnerMouse
             | Target::Language
             | Target::DrawScale
@@ -1431,6 +1498,11 @@ fn draw_scale_value(opts: &[Opt]) -> Option<f64> {
         .and_then(Opt::written)
 }
 
+/// The object detail distance `draw_scale` makes of the title's `base`.
+fn drawn_lod(base: f64, scale: f64) -> f64 {
+    (base * scale).clamp(0.15, 4.0)
+}
+
 /// Scales un-overridden draw-distance fields (`lod_scale`, `grass_lod`,
 /// and inverse `small_cull_threshold` for `< 1.0`) from their captured base `o.title`,
 /// or restores `o.title` when `scale` is `None`.
@@ -1450,7 +1522,7 @@ unsafe fn apply_draw_scale(block: *mut u8, opts: &[Opt], scale: Option<f64>) {
             Some(s) => match o.def.key {
                 "lod_scale" => {
                     if base > 0.0 {
-                        (base * s).clamp(0.15, 4.0)
+                        drawn_lod(base, s)
                     } else {
                         base
                     }
@@ -1555,9 +1627,6 @@ pub unsafe fn applying(block: *mut u8) {
     let draw_scale = draw_scale_value(&s.opts);
     let mut ours = Vec::new();
     for o in &mut s.opts {
-        if o.def.key == "lod_scale" {
-            lod_want(o.written());
-        }
         // SAFETY: the caller's block.
         let Some(was) = (unsafe { get(block, o.def.target) }) else {
             continue;
@@ -1595,6 +1664,8 @@ pub unsafe fn applying(block: *mut u8) {
             }
         }
     }
+    // (after the loop: the title's own value may just have been read)
+    lod_follow(&s.opts);
     if let Some(scale) = draw_scale {
         // SAFETY: `block` is writable (`BLOCK_SIZE` bytes) per caller contract.
         unsafe { apply_draw_scale(block, &s.opts, Some(scale)) };
@@ -1751,6 +1822,8 @@ pub unsafe fn asking(manager: usize) {
         // SAFETY: our copy, BLOCK_SIZE bytes.
         unsafe { apply_draw_scale(block, &s.opts, scale) };
     }
+    // Here too, not only at the apply: where the title takes the block as no change it applies none.
+    lod_follow(&s.opts);
     QUEUED.store(false, Ordering::Release);
     drop(guard);
     if given.is_empty() {
@@ -1922,6 +1995,30 @@ mod tests {
         }
     }
 
+    /// The bias at which the title makes every detail distance of a car 0: a file or the
+    /// launcher's defaults that still have it get the nearest one offered, and the log says so.
+    #[test]
+    fn a_withdrawn_vehicle_bias_becomes_the_nearest_one() {
+        let at = SETTINGS.iter().position(|s| s.key == "vehicle_lod_bias").expect("the option");
+        let s = &SETTINGS[at];
+        let lowest = s.choices.iter().position(|c| c.text == "-0.5");
+        assert!(lowest.is_some());
+        let file = file::File::parse("[untested]\nvehicle_lod_bias = -1 ; mine\n");
+        let saved = file.entries().next().expect("the line").value;
+        for value in [saved, "-1.0", "-0.5"] {
+            assert_eq!(parse(s, value), Some(lowest), "{value}");
+        }
+        assert_eq!(defaults("vehicle_lod_bias=-1")[at], lowest);
+        assert!(withdrawn_said(s, saved).is_some_and(|t| t.ends_with("taken as -0.5")));
+        assert_eq!((withdrawn_said(s, "-0.5"), withdrawn_said(s, "default")), (None, None));
+        for value in ["-2", "-0.9", "NaN", "-inf", "low"] {
+            assert_eq!(parse(s, value), None, "{value}");
+        }
+        // Only that option's: the same number is a good one elsewhere.
+        let mip = SETTINGS.iter().find(|s| s.key == "manual_mip_bias").expect("the option");
+        assert_eq!(parse(mip, "-1").flatten().map(|i| mip.choices[i].value), Some(-1.0));
+    }
+
     /// The limit of texture memory, by its name from the file, any number of MB by the variable,
     /// and none of ours fixes the row.
     #[test]
@@ -1939,6 +2036,30 @@ mod tests {
         assert_eq!(parse(s, "default"), Some(None));
         let opt = test_state().opts.into_iter().find(|o| o.def.key == s.key).expect("a row");
         assert!(opt.env.is_none() && opt.wanted.is_none());
+    }
+
+    /// A saved value of an option that is not offered is passed over and said, stays in the file
+    /// through a reset, and the variable works.
+    #[test]
+    fn a_saved_value_of_a_hidden_option_is_not_used_and_stays_in_the_file() {
+        for value in ["auto", "400 MB", "1500 MB", "off", "default"] {
+            let mut s = test_state();
+            let at = s.opts.iter().position(|o| o.def.key == "texture_memory").expect("the option");
+            let said = take(&mut s.opts[at], value, 7);
+            assert_eq!(said.is_some(), !matches!(value, "off" | "default"), "{value}");
+            assert!(said.is_none_or(|t| t.contains(value) && t.contains("LARP_TEXTURE_LIMIT") && t.contains("stays")));
+            assert_eq!((s.opts[at].wanted, s.opts[at].written()), (None, None), "{value}");
+            s.opts[at].env = Some(("800".to_owned(), 800.0));
+            assert_eq!(s.opts[at].written(), Some(800.0), "by the variable");
+        }
+        // Another option's is taken as ever.
+        let mut s = test_state();
+        let o = s.opts.iter_mut().find(|o| o.def.key == "texture_detail").expect("the option");
+        assert_eq!(take(o, "1 level down", 3), None);
+        assert_eq!(o.wanted, Some(1));
+        assert!(take(o, "mush", 3).is_some_and(|t| t.contains("mush")));
+        // An older launcher's defaults do not bring it back either.
+        assert!(defaults("texture_memory=auto").iter().all(Option::is_none));
     }
 
     /// The notice's choice, by its name or its number, is the same again from the file it is
@@ -2104,6 +2225,51 @@ mod tests {
         );
         assert!(all.contains("`other_33` (line 35)"), "{all}");
         assert!(unknown_key_warnings(Path::new("settings.ini"), &[]).is_empty());
+    }
+
+    /// The title's own stores over its LOD scale are corrected for `draw_scale` as for `lod_scale`,
+    /// and left alone while neither asks for another than the title's.
+    #[test]
+    fn the_object_detail_draw_scale_works_out_is_held_too() {
+        let opt = |key: &str, text: Option<&str>, title| {
+            let def = SETTINGS.iter().find(|s| s.key == key).expect(key);
+            let running = text.map(|t| def.choices.iter().position(|c| c.text == t).expect(t));
+            Opt { def, wanted: running, running, queued: None, title, env: None }
+        };
+        let ask = |draw, lod, title| lod_ask(&[opt("draw_scale", draw, None), opt("lod_scale", lod, title)]);
+        // Neither set, or 100%: the title's.
+        assert_eq!(ask(None, None, Some(1.0)), None);
+        assert_eq!(ask(Some("100%"), None, Some(0.5)), None);
+        // What the hold puts back is what the block is given.
+        assert_eq!(ask(Some("50%"), None, Some(1.0)), Some((0.5, "draw_scale")));
+        assert_eq!(ask(Some("20%"), None, Some(0.5)), Some((0.15, "draw_scale")));
+        assert_eq!(ask(Some("150%"), None, Some(1.0)), Some((1.5, "draw_scale")));
+        // Before the title's own is known, and where it is 0, nothing is.
+        assert_eq!(ask(Some("50%"), None, None), None);
+        assert_eq!(ask(Some("50%"), None, Some(0.0)), None);
+        // The option of its own wins, 1 as well; cleared, `draw_scale` has it again.
+        assert_eq!(ask(Some("50%"), Some("2"), Some(1.0)), Some((2.0, "lod_scale")));
+        assert_eq!(ask(Some("50%"), Some("1"), Some(1.0)), Some((1.0, "lod_scale")));
+        assert_eq!(ask(None, Some("0.5"), Some(1.0)), Some((0.5, "lod_scale")));
+
+        // The title stores 1.0, then 0.0; and after the option is cleared, 1.0 again.
+        let mut title = 0.5f32.to_bits();
+        let at = &raw mut title;
+        let once = |draw, store: f32| {
+            let opts = [opt("draw_scale", draw, None), opt("lod_scale", None, Some(1.0))];
+            let want = lod_ask(&opts).map_or(0, |(v, _)| (v as f32).to_bits());
+            // SAFETY: the local above.
+            unsafe { at.write_volatile(store.to_bits()) };
+            let was = lod_hold(want, at as usize).map(f32::from_bits);
+            // SAFETY: as above.
+            (was, f32::from_bits(unsafe { at.read_volatile() }))
+        };
+        assert_eq!(once(Some("50%"), 1.0), (Some(1.0), 0.5));
+        assert_eq!(once(Some("50%"), 0.0), (Some(0.0), 0.5));
+        assert_eq!(once(Some("50%"), 0.5), (None, 0.5));
+        assert_eq!(once(Some("80%"), 0.5), (Some(0.5), 0.8));
+        assert_eq!(once(None, 1.0), (None, 1.0));
+        assert_eq!(once(None, 0.0), (None, 0.0));
     }
 
     #[test]

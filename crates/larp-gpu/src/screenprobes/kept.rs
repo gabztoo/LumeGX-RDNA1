@@ -80,7 +80,9 @@ pub(super) fn made(device: &ID3D12Device, root: &ID3D12RootSignature, root_bytes
     if !on() {
         return None;
     }
-    let codes = crate::ours::codes(source(), &ENTRIES, windows::core::s!("cs_5_1"));
+    // (The simple light's own text, which holds what glows and may hold its mends.)
+    let own = simple::on().then(simple::source);
+    let codes = crate::ours::codes(own.as_deref().unwrap_or(source()), &ENTRIES, windows::core::s!("cs_5_1"));
     codes
         .and_then(|c| {
             let make = |i: usize| crate::pipeline::ours_compute(device, root, root_bytes, &c[i]);
@@ -124,7 +126,7 @@ pub(super) mod tests {
     fn its_words_are_its_own() {
         let at: u64 = SOURCE.split("static const uint KEPT_STATE = ").nth(1).and_then(|t| t.split(';').next()).and_then(|t| t.trim().parse().ok()).expect("KEPT_STATE");
         assert!(at >= worldcache::EMITTED_AT + 512, "the words over the emitters' light: {at}");
-        assert!(at + 84 <= 256 + 64 * 64 * 16, "the words past the lamps' level: {at}");
+        assert!(at + 124 <= 256 + 64 * 64 * 16, "the words past the lamps' level: {at}");
         assert!(SOURCE.contains("static const uint KEPT_AT = LAMP_AT + 96;"));
     }
 }

@@ -422,7 +422,12 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, reset: bo
             let mut context = runtime.context.lock().unwrap_or_else(|e| e.into_inner());
             // SAFETY: the runtime's context, an open host list and live
             // host resources.
-            result = Some(unsafe { (api.dispatch)(&mut *context, &d.header) });
+            let done = unsafe { (api.dispatch)(&mut *context, &d.header) };
+            result = Some(done);
+            if let (ffx::OK, Some(output)) = (done, host[OUTPUT]) {
+                // A strength above 1: the rest of it, by a pass of ours.
+                crate::sharpen::record_more(list, state, output.as_raw(), ctx_flags & crate::dlss::FFX_HDR != 0);
+            }
         } else {
             SKIPPED.fetch_add(1, Relaxed);
             static SAID: AtomicBool = AtomicBool::new(false);

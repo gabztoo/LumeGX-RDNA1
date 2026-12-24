@@ -526,6 +526,15 @@ fn seqlock_concurrent_land_and_upload_never_produce_false_different() {
         if step % 16 == 0 {
             rb.finish_upload(hash);
         }
+        // A pause in which a compare is judged, whatever the machine's load: nothing moves
+        // `seq` until one is (a landing right behind the last leaves too short a gap to rely on).
+        if step % 1_000 == 0 {
+            let judged = || equal_count.load(Relaxed) + false_diff_count.load(Relaxed);
+            let before = judged();
+            while judged() == before {
+                std::thread::yield_now();
+            }
+        }
     }
 
     done.store(true, Ordering::Release);

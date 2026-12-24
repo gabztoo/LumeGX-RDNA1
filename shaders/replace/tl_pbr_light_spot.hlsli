@@ -10,6 +10,7 @@
     float dLp = mad(D.z, Lp.z, mad(D.x, Lp.x, D.y * Lp.y));
     float ratio = r2l * rcp(r2l + l2);
     float cosL = saturate(mad(-D.z, Ln.z, mad(D.x, -Ln.x, -(D.y * Ln.y))));
+    float cone = saturate(mad(cosL, h_lo(r10.w), h_hi(r10.w)));
     float h44l = U(h_lo(r40.y)), h44h = U(h_hi(r40.y));
 #ifdef TL_SHEEN
     float2 lut2 = tex2(ta, 0xc80).SampleLevel(s_clamp_lin, float2(u, lut_v(ratio)), 0).xy;
@@ -29,7 +30,6 @@
     float win = f0c * d2;
     win = saturate(mad(-win, win, 1.0f));
     float pc2 = mad(Pc.z, Pc.z, mad(Pc.x, Pc.x, Pc.y * Pc.y));
-    float cone = saturate(mad(cosL, h_lo(r10.w), h_hi(r10.w)));
     float e1s = (h44l - h44h) * (e1c * e1c);
     win = win * win;
     float nearf = (nearok ? 1.0f : 0.0f) * vis2;

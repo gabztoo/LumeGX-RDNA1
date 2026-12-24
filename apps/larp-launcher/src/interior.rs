@@ -307,14 +307,23 @@ impl App {
                     .max_height(275.)
                     .show(ui, |ui| {
                         for (v, n) in vs.iter().zip(names.iter()) {
+                            // (Its name says where to get it.)
+                            let there = !(key == "frame_generation" && v == play::HELIX_FG)
+                                || play::has_helix_fg(self.root.layer.as_ref());
                             if ui
-                                .selectable_label(
-                                    v == self.s.get(key),
-                                    RichText::new(n).font(body()),
-                                )
+                                .add_enabled_ui(there, |ui| {
+                                    ui.selectable_label(
+                                        v == self.s.get(key),
+                                        RichText::new(n).font(body()),
+                                    )
+                                })
+                                .inner
                                 .clicked()
                             {
                                 self.s.set(key, v.clone());
+                                if v == play::HELIX_FG {
+                                    play::helix_fg_anew(&self.s, self.root.layer.as_ref());
+                                }
                                 ui.close();
                                 ui.ctx().request_repaint();
                             }
@@ -820,6 +829,10 @@ impl App {
                 None,
             )),
         }
+        // Not Windows: said near the top, as what fails there is another matter.
+        if let Some(wine) = larp_core::wine::mark() {
+            rows.push(("st_wine", Dot::Good, wine.to_owned(), wine.to_owned(), None));
+        }
         if play::has_agility(l) {
             rows.push(there(
                 "st_agility",
@@ -878,6 +891,14 @@ impl App {
         } else {
             // DLSS on another card: HelixSR's, built on this PC when asked.
             match play::helixsr_dll(l) {
+                // It works; only its frame generation is not there yet.
+                Some(dll) if play::helix_fg_missing(l) => rows.push((
+                    "st_helixsr",
+                    Dot::Offer,
+                    self.t("helixsr_fg_missing").to_owned(),
+                    dll.display().to_string(),
+                    Some(deps::Set::Helixsr),
+                )),
                 Some(dll) => rows.push((
                     "st_helixsr",
                     Dot::Good,
@@ -1044,6 +1065,7 @@ impl App {
                         format!(
                             "{value}\n{}\n{url}",
                             self.t(match source {
+                                deps::Set::Helixsr if play::helix_fg_missing(l) => "get_it_tip",
                                 deps::Set::Helixsr => "helixsr_tip",
                                 deps::Set::PresetK => "presetk_tip",
                                 _ => "get_it_tip",
@@ -1088,7 +1110,10 @@ impl App {
             banner(ui, &format!("… {p}"), false);
         }
         if let Some(set) = get {
-            if set == deps::Set::Helixsr || set == deps::Set::PresetK {
+            if set == deps::Set::Helixsr && play::helix_fg_missing(self.root.layer.as_ref()) {
+                // Nothing is built: a file of a program the player has agreed to already.
+                self.start_task(Work::Deps(vec![set]));
+            } else if set == deps::Set::Helixsr || set == deps::Set::PresetK {
                 // Someone else's program, NVIDIA's DLL under NVIDIA's license, a long build: asked first.
                 let key = if set == deps::Set::PresetK { "m_presetk" } else { "m_helixsr" };
                 self.ask(self.t(key), Kind::Question, Then::Deps(vec![set]));
@@ -1370,6 +1395,9 @@ impl App {
             "\u{e9d9}",
             uses_fsr,
         );
+        if play::helix_fg_refused(&self.s, self.root.layer.as_ref()) {
+            banner(ui, self.t("helixsr_fg_refused"), true);
+        }
         // Only where it does something: the layer's own frame generation, as it runs here.
         let runs = play::fg_actual(
             self.s.get("frame_generation"),
@@ -1377,6 +1405,7 @@ impl App {
             self.hw.as_ref().map(Hardware::is_intel),
             play::has_xess(self.root.layer.as_ref()),
             uses_fsr,
+            play::has_helix_fg(self.root.layer.as_ref()),
         );
         if play::fg_queue_applies(&runs.0) {
             let row = slot(ui, 64.);
@@ -1448,8 +1477,10 @@ impl App {
             "\u{e950}",
             true,
         );
-        let row = slot(ui, 64.);
-        self.choose(ui, cell(row, 0, 2), "texture_memory", ("texture_memory", "texture_memory_note"), "\u{e950}", true);
+        if !play::hidden("texture_memory") {
+            let row = slot(ui, 64.);
+            self.choose(ui, cell(row, 0, 2), "texture_memory", ("texture_memory", "texture_memory_note"), "\u{e950}", true);
+        }
         let r = slot(ui, 56.);
         if self.action(
             ui,
@@ -1820,6 +1851,39 @@ mod paste_tests {
         input.events.push(egui::Event::Paste(data.to_owned()));
         ctx.run_ui(input, |ui| app.extra_field(ui, row)).textures_delta.clear();
         assert_eq!(app.s.get("extra"), data);
+    }
+}
+
+#[cfg(test)]
+mod hidden_tests {
+    use super::*;
+
+    /// The quality page, drawn whole, does not show a hidden option in any language; its neighbour is there.
+    #[test]
+    fn a_hidden_option_is_not_on_the_page_in_any_language() {
+        let dir = std::env::temp_dir().join(format!("vista-test-hidden-{}", std::process::id()));
+        let mut app = App::new(Root::at(&dir), Some("en".into()), Some(3));
+        app.highlights = Highlights::default();
+        app.s.set("texture_memory", "800 MB");
+        let ctx = egui::Context::default();
+        fonts(&ctx);
+        style(&ctx);
+        for lang in [Lang::Es, Lang::En, Lang::Pt, Lang::Fr, Lang::Pl, Lang::Ru, Lang::De, Lang::Tr, Lang::ZhCn, Lang::ZhTw] {
+            app.lang = lang;
+            let mut texts = Vec::new();
+            for _ in 0..3 {
+                let input = egui::RawInput { screen_rect: Some(area(0., 0., 1200., 4000.)), ..Default::default() };
+                let mut out = ctx.run_ui(input, |ui| app.page_quality(ui));
+                out.textures_delta.clear();
+                texts = out
+                    .shapes
+                    .into_iter()
+                    .filter_map(|s| if let egui::Shape::Text(t) = s.shape { Some(t.galley.text().to_owned()) } else { None })
+                    .collect();
+            }
+            assert!(texts.iter().any(|t| t == app.t("budget")), "{lang:?}: {texts:?}");
+            assert!(!texts.iter().any(|t| t == app.t("texture_memory") || t == "800 MB"), "{lang:?}");
+        }
     }
 }
 

@@ -43,7 +43,7 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 use crate::host::host;
 
 /// Bytes of an upload arena.
-const ARENA: u64 = 16 << 20;
+pub(crate) const ARENA: u64 = 16 << 20;
 /// The frames a free arena is kept with no cut from it ([`Staging::trim`]).
 const IDLE_FRAMES: u64 = 600;
 /// The same with the card past its target.

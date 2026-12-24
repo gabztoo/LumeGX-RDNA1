@@ -737,6 +737,7 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
             Err(e) => tracing::warn!("recording threads: {e}; the title keeps its {BUILT}"),
         }
     }
+    crate::phaseorder::install(s.phase_queue, base, threads);
     let chosen = if asked.auto { format!(", chosen automatically for {logical} processors") } else { ", as asked".to_owned() };
     tracing::info!("recording threads: {threads}{chosen}{added}; async compute {}", if async_on { "on" } else { "off" });
 }

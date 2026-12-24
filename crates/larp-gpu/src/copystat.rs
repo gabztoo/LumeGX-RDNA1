@@ -97,7 +97,8 @@ pub(crate) enum C {
     HostListsNotRun,
     HostListsOver,
     /// Parts of held submissions that ran while the part behind them could
-    /// have run with them (its waits were met already).
+    /// have run with them (nothing between them but fence waits that were
+    /// met; never across a wait for a memory value).
     PartsTogether,
     /// Microseconds of the copies counted in `WholeBytes`.
     WholeUs,
@@ -458,7 +459,7 @@ unsafe impl<A: std::alloc::GlobalAlloc> std::alloc::GlobalAlloc for Counting<A> 
 
 /// The process's memory in bytes: in physical memory, and committed
 /// (private bytes).
-fn process_memory() -> (u64, u64) {
+pub(crate) fn process_memory() -> (u64, u64) {
     use windows_sys::Win32::System::ProcessStatus::{
         K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
     };
@@ -522,8 +523,7 @@ fn in_memory(asked: &mut Vec<[usize; 2]>, stands: &mut Vec<(usize, u64)>, presen
 /// sixth memory line only.
 fn log_memory_map() {
     use windows_sys::Win32::System::Memory::{
-        MEM_COMMIT, MEM_FREE, MEM_IMAGE, MEM_MAPPED, MEMORY_BASIC_INFORMATION, PAGE_WRITECOMBINE,
-        VirtualQuery,
+        MEM_IMAGE, MEM_MAPPED, PAGE_WRITECOMBINE,
     };
     const KINDS: [&str; 10] = [
         "the title's heaps (private, console addresses)",
@@ -542,39 +542,13 @@ fn log_memory_map() {
     /// One page asked about stands for this much.
     const STEP: usize = 64 << 10;
     let started = std::time::Instant::now();
-    // Allocation, start, bytes, committed, type, protection.
-    type Region = (usize, usize, usize, bool, u32, u32);
-    let mut regions: Vec<Region> = Vec::new();
-    let mut at = 0usize;
-    loop {
-        // SAFETY: plain data filled in by the query.
-        let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-        // SAFETY: a valid out pointer of the right size.
-        if unsafe { VirtualQuery(at as *const _, &mut m, size_of_val(&m)) } == 0 {
-            break;
-        }
-        if m.State != MEM_FREE {
-            regions.push((
-                m.AllocationBase as usize,
-                m.BaseAddress as usize,
-                m.RegionSize,
-                m.State == MEM_COMMIT,
-                m.Type,
-                m.Protect,
-            ));
-        }
-        let next = (m.BaseAddress as usize).saturating_add(m.RegionSize);
-        if next <= at {
-            break;
-        }
-        at = next;
-    }
+    let regions = crate::bigblocks::walk();
     // Each allocation's whole size, reserved parts included.
     let mut whole: HashMap<usize, usize> = HashMap::new();
     for r in &regions {
         *whole.entry(r.0).or_default() += r.2;
     }
-    let kind = |r: &Region| -> usize {
+    let kind = |r: &crate::bigblocks::Region| -> usize {
         let size = whole.get(&r.0).copied().unwrap_or(0);
         let console = r.0 < HOST;
         if r.4 == MEM_IMAGE {
@@ -667,6 +641,7 @@ fn log_memory_map() {
         groups.len(),
         biggest.join("; ")
     );
+    crate::bigblocks::log(&regions);
 }
 
 /// Logs where the memory is: the process and the PC, then what this crate
@@ -818,7 +793,7 @@ fn log_memory() {
         "memory, more: views named whole in their records since the start: {} constant buffer \
          views, {} views of placed memory; of the view table's entries {} are constant buffer \
          views and {} views of placed memory; shapes of placed views kept: {}; host lists: {} \
-         made by the host, {} preludes made for them, private bytes grew {:.0} MB while \
+         made by the host, {} list objects made for them, private bytes grew {:.0} MB while \
          lists were made; twins of depth textures: {:.0} MB; host copies of \
          placed textures whose title memory is not mapped any more (estimate): {:.0} MB, of \
          them still shown by a descriptor slot {:.0} MB; our own blocks of 32 MB and more, in MB: {}",

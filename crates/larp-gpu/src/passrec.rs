@@ -594,13 +594,14 @@ fn texture_of(view: &View) -> Option<(usize, bool)> {
 
 /// The host texture a use of title texture `resource` reaches: the colour
 /// twin for unordered access to a depth texture.
-fn host_texture(resource: usize, uav: bool) -> Option<Arc<crate::resource::HostTexture>> {
+fn host_texture(list: &HostList, resource: usize, uav: bool) -> Option<Arc<crate::resource::HostTexture>> {
     const DEPTH_STENCIL: u32 = 0x2;
     let copy = crate::resource::host_copy_made(resource as This)?;
     if uav
         && copy.flags() & DEPTH_STENCIL != 0
         && let Some((_, Some(twin))) = crate::resource::host_side(resource as This)
     {
+        list.holds_twin(&twin);
         return Some(twin.colour.clone());
     }
     Some(copy)
@@ -680,7 +681,7 @@ pub(crate) fn before(
             };
             for n in &named {
                 let Some((resource, uav)) = texture_of(&n.view) else { continue };
-                let Some(tex) = host_texture(resource, uav) else { continue };
+                let Some(tex) = host_texture(list, resource, uav) else { continue };
                 let place = format!("{} t{}+{} {}", n.stage, n.slot, n.entry, if uav { "uav" } else { "srv" });
                 if !named_twice(&inputs, &tex) {
                     inputs.push((tex.clone(), place.clone(), resource));

@@ -24,6 +24,11 @@
 //! `mesh_prims`), and a component's plane is its rank among the declared components in
 //! `row * 4 + col` order, a function of that set alone.
 //!
+//! Two outputs the console exports as the halves of one dword share a plane ([`Half`]): the
+//! record keeps the sixteen bits of each as the program exported them, and the vertex shader
+//! makes the 32-bit float of them that the compute program made before (the same operation on
+//! the same bits, so the same value). `LARP_MESH_RECORDS_HALVES=0` gives each its own plane.
+//!
 //! The host then draws `DrawInstanced(max_primitives * 3, groups, 0, 0)` with a vertex shader
 //! of ours ([`mesh_records_vs`]) that reads the records through the same root UAV
 //! `u<`[`SLOT_MESH_RECORDS`]`>` (the buffer stays in one state: a UAV barrier between the two
@@ -41,7 +46,7 @@ use super::container::SigElement;
 use super::shader::Shader;
 use crate::ShaderError;
 use crate::dxbc::{Container, FourCC};
-use crate::native::{HwStage, StageIo};
+use crate::native::{HwStage, MeshIo, StageIo};
 
 /// The records' root UAV of the compute program and of the vertex shader: `u` of this number
 /// in [`super::ROOT_CBV_SPACE`] (the title's root parameters are 0 to 63, and
@@ -78,6 +83,26 @@ const INDEX_BITS: u32 = 10;
 /// A quiet NaN: the position of a corner whose triangle is dropped.
 const QNAN: u32 = 0x7FC0_0000;
 
+/// Which half of its plane's dwords a component is, where two share a plane; `None` for one
+/// with a plane of its own, a 32-bit value.
+pub(crate) type Half = Option<bool>;
+
+/// Whether 16-bit outputs share planes. On unless `LARP_MESH_RECORDS_HALVES=0`.
+fn halves_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_HALVES.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("LARP_MESH_RECORDS_HALVES").is_ok_and(|v| v.trim() == "0"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: [`halves_on`] on this thread, in place of the switch.
+    pub(crate) static TEST_HALVES: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// Where a mesh program's group writes what it outputs ([`super::mesh_records`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MeshRecordLayout {
@@ -88,6 +113,8 @@ pub struct MeshRecordLayout {
     /// a program with no outputs still has the record its counts and indices need.
     vertex_components: Vec<u32>,
     prim_components: Vec<u32>,
+    /// Per component of `vertex_components`: its plane, and which half of it.
+    vertex_places: Vec<(u32, Half)>,
     /// The dwords in the record where the primitives' indices, their per-primitive outputs
     /// and the vertices start.
     indices_at: u32,
@@ -102,12 +129,31 @@ pub struct MeshRecordLayout {
 
 impl MeshRecordLayout {
     /// The layout for these output signatures (rows as the console's container has them) and
-    /// declared maxima.
+    /// declared maxima, a plane for each component.
+    #[cfg(test)]
     pub(crate) fn new(
         outputs: &[SigElement],
         prims: &[SigElement],
         max_vertices: u32,
         max_primitives: u32,
+    ) -> Result<Self, &'static str> {
+        Self::with_halves(outputs, prims, max_vertices, max_primitives, &[])
+    }
+
+    /// The layout for a mesh program's own outputs, its 16-bit ones two to a plane.
+    pub(crate) fn of(ms: &MeshIo, io: &StageIo, outputs: &[SigElement], prims: &[SigElement]) -> Result<Self, &'static str> {
+        let pairs = if halves_on() { super::lower::half_pairs(io, outputs) } else { Vec::new() };
+        Self::with_halves(outputs, prims, ms.max_vertices, ms.max_primitives, &pairs)
+    }
+
+    /// The layout for these output signatures (rows as the console's container has them) and
+    /// declared maxima, each pair of per-vertex components (low half, high half) in one plane.
+    fn with_halves(
+        outputs: &[SigElement],
+        prims: &[SigElement],
+        max_vertices: u32,
+        max_primitives: u32,
+        pairs: &[(u32, u32)],
     ) -> Result<Self, &'static str> {
         if outputs.iter().chain(prims).any(|e| e.row.is_none()) {
             return Err("mesh records: an output without a register");
@@ -136,17 +182,36 @@ impl MeshRecordLayout {
         if vertex_components.is_empty() {
             vertex_components.push(0);
         }
+        let mut vertex_places: Vec<(u32, Half)> = Vec::with_capacity(vertex_components.len());
+        let mut planes = 0;
+        for (n, &c) in vertex_components.iter().enumerate() {
+            let pair = pairs.iter().find_map(|&(low, high)| match c {
+                c if c == low => Some((high, false)),
+                c if c == high => Some((low, true)),
+                _ => None,
+            });
+            let place = match pair {
+                Some((other, high)) => match vertex_components[..n].iter().position(|&o| o == other) {
+                    Some(o) => (vertex_places[o].0, Some(high)),
+                    None => (planes, Some(high)),
+                },
+                None => (planes, None),
+            };
+            planes = planes.max(place.0 + 1);
+            vertex_places.push(place);
+        }
         let prim_components = components(prims);
         let indices_at = HEADER_DWORDS;
         let prims_at = indices_at + max_primitives;
         let vertices_at = prims_at + max_primitives * prim_components.len() as u32;
         let record_dwords =
-            (vertices_at + max_vertices * vertex_components.len() as u32).next_multiple_of(4);
+            (vertices_at + max_vertices * planes).next_multiple_of(4);
         Ok(Self {
             max_vertices,
             max_primitives,
             vertex_components,
             prim_components,
+            vertex_places,
             indices_at,
             prims_at,
             vertices_at,
@@ -177,15 +242,16 @@ impl MeshRecordLayout {
     }
 
     /// The plane of a declared component (`row * 4 + col`) of a per-vertex (`primitive`
-    /// false) or per-primitive output: its rank among the declared components. The columns of
-    /// one element are consecutive components and all declared, so their planes are
-    /// consecutive too. `None` for a component the signature does not declare.
-    pub(crate) fn plane_of(&self, primitive: bool, component: u32) -> Option<u32> {
+    /// false) or per-primitive output, and which half of it: its rank among the declared
+    /// components, less the planes shared before it. `None` for a component the signature does
+    /// not declare.
+    pub(crate) fn place_of(&self, primitive: bool, component: u32) -> Option<(u32, Half)> {
         let cs = if primitive { &self.prim_components } else { &self.vertex_components };
-        cs.binary_search(&component).ok().map(|at| at as u32)
+        let at = cs.binary_search(&component).ok()?;
+        Some(if primitive { (at as u32, None) } else { self.vertex_places[at] })
     }
 
-    /// Components with a plane, per vertex and per primitive, and the record's dwords before
+    /// Components, per vertex and per primitive, and the record's dwords before
     /// the dense packing (four a row): what a pipeline's log line weighs the packing by.
     pub fn components(&self) -> (u32, u32) {
         (self.vertex_components.len() as u32, self.prim_components.len() as u32)
@@ -234,14 +300,14 @@ pub fn mesh_record_layout_of(c: &Container) -> Result<MeshRecordLayout, ShaderEr
     };
     let outputs = sig(FourCC::OSG1)?;
     let prims = super::mesh_prims(sig(FourCC::PSG1)?);
-    MeshRecordLayout::new(&outputs, &prims, ms.max_vertices, ms.max_primitives)
+    MeshRecordLayout::of(ms, &native.io, &outputs, &prims)
         .map_err(|what| ShaderError::Unsupported { offset: 0, what })
 }
 
 /// Where an output of the vertex shader takes its value from.
 #[derive(Clone, Copy)]
 enum Source {
-    /// A per-vertex output of the mesh program: its first component's plane, its components.
+    /// A per-vertex output of the mesh program: its first component, and how many.
     Vertex(u32, u8),
     /// A per-primitive output: likewise in a primitive.
     Prim(u32, u8),
@@ -273,7 +339,7 @@ fn outputs(layout: &MeshRecordLayout, ps_inputs: &[SigElement]) -> Result<Vec<(S
         let place = |els: &[SigElement], e: &SigElement, primitive: bool| {
             els.iter().find(|h| same(e, h)).and_then(|h| {
                 let component = MeshRecordLayout::component(h.row.expect("rows checked"), h.col);
-                layout.plane_of(primitive, component).map(|plane| (plane, h.cols))
+                layout.place_of(primitive, component).map(|_| (component, h.cols))
             })
         };
         if let Some((at, cols)) = place(&layout.outputs, e, false) {
@@ -311,8 +377,7 @@ fn outputs(layout: &MeshRecordLayout, ps_inputs: &[SigElement]) -> Result<Vec<(S
         o.usage = (1u8 << o.cols) - 1;
         o.half = false;
         let component = MeshRecordLayout::component(h.row.expect("rows checked"), h.col);
-        let plane = layout.plane_of(false, component).expect("a declared output has a plane");
-        out.push((o, Source::Vertex(plane, h.cols)));
+        out.push((o, Source::Vertex(component, h.cols)));
     }
     if !out.iter().any(|(e, _)| e.kind == 3) {
         return Err(ShaderError::Unsupported { offset: 0, what: "mesh records: a mesh program without a position" });
@@ -370,6 +435,30 @@ pub fn records_corner_weights(ps: &[u8]) -> bool {
         })
 }
 
+/// The component at `place` as the pixel program takes it, a 32-bit float's bits as a float:
+/// `load` reads its plane's dword, once for the two halves of one (`read`: planes read so far).
+fn component_of(s: &mut Shader, b: usize, place: (u32, Half), read: &mut Vec<(u32, V)>, load: impl FnOnce(&mut Shader, u32) -> V) -> V {
+    let (plane, half) = place;
+    let Some(high) = half else { return load(s, plane) };
+    let (i32t, f32t) = (s.t.i32, s.t.f32);
+    let dword = match read.iter().find(|r| r.0 == plane) {
+        Some(r) => r.1,
+        None => {
+            let f = load(s, plane);
+            let i = s.m.cast(b, Cast::Bitcast, f, i32t);
+            read.push((plane, i));
+            i
+        }
+    };
+    let bits = if high {
+        let k16 = s.m.i32(16);
+        s.m.bin(b, Bin::LShr, dword, k16)
+    } else {
+        dword
+    };
+    s.op(b, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[bits])
+}
+
 /// The vertex shader (`vs_6_6`) that draws the records of a mesh program with this layout,
 /// linked to the translated pixel shader `ps` (its DXIL container), or to none.
 pub fn mesh_records_vs(layout: &MeshRecordLayout, ps: Option<&[u8]>) -> Result<HostShader, ShaderError> {
@@ -383,7 +472,6 @@ pub fn mesh_records_vs(layout: &MeshRecordLayout, ps: Option<&[u8]>) -> Result<H
         }
         None => Vec::new(),
     };
-    let outputs = outputs(layout, &ps_inputs)?;
     let weights = ps.is_some_and(records_corner_weights);
     // An attribute component the pixel program never reads is written as zero, not loaded.
     let read = match ps {
@@ -393,6 +481,14 @@ pub fn mesh_records_vs(layout: &MeshRecordLayout, ps: Option<&[u8]>) -> Result<H
         },
         _ => Vec::new(),
     };
+    records_vs(layout, &ps_inputs, &read, weights)
+}
+
+/// [`mesh_records_vs`] for a pixel program with these inputs, which reads what `read` says of
+/// them ([`read_masks`]; all of one it does not name), and with the corner's own weights where
+/// `weights` ([`records_corner_weights`]).
+pub(crate) fn records_vs(layout: &MeshRecordLayout, ps_inputs: &[SigElement], read: &[(String, u32, u8)], weights: bool) -> Result<HostShader, ShaderError> {
+    let outputs = outputs(layout, ps_inputs)?;
     let read_of = |e: &SigElement| {
         read.iter()
             .find(|(n, i, _)| e.kind == 0 && n.eq_ignore_ascii_case(&e.name) && *i == e.index)
@@ -507,6 +603,7 @@ pub fn mesh_records_vs(layout: &MeshRecordLayout, ps: Option<&[u8]>) -> Result<H
         let args = [s.m.i32(id as u32), s.m.i32(0), s.m.i8(col), value];
         s.op(b, name, Attr::NoUnwind, void, 5, &args);
     };
+    let mut halves = Vec::new();
     for (id, (e, src)) in outputs.iter().enumerate() {
         if weights && e.name == super::bary::BARY_NAME {
             let fone = s.m.f32(1.0f32.to_bits());
@@ -532,11 +629,15 @@ pub fn mesh_records_vs(layout: &MeshRecordLayout, ps: Option<&[u8]>) -> Result<H
                         if wanted & (1 << k) == 0 {
                             return None;
                         }
-                        let off = s.m.i32((first + k) * count);
-                        let dword = s.m.bin(live, Bin::Add, item, off);
-                        let at = at_dword(&mut s, live, dword);
-                        let l = load(&mut s, live, at, 0b1);
-                        Some(s.m.extract(live, l, 0))
+                        let primitive = matches!(src, Source::Prim(..));
+                        let place = layout.place_of(primitive, first + k).expect("a declared output has a plane");
+                        Some(component_of(&mut s, live, place, &mut halves, |s, plane| {
+                            let off = s.m.i32(plane * count);
+                            let dword = s.m.bin(live, Bin::Add, item, off);
+                            let at = at_dword(s, live, dword);
+                            let l = load(s, live, at, 0b1);
+                            s.m.extract(live, l, 0)
+                        }))
                     })
                     .collect(),
             ),
@@ -679,6 +780,7 @@ pub fn mesh_records_vs_indexed(layout: &MeshRecordLayout, ps: Option<&[u8]>) -> 
         let args = [s.m.i32(id as u32), s.m.i32(0), s.m.i8(col), value];
         s.op(b, name, Attr::NoUnwind, void, 5, &args);
     };
+    let mut halves = Vec::new();
     for (id, (e, src)) in outputs.iter().enumerate() {
         let (first, cols) = match *src {
             Source::Vertex(first, cols) => (Some(first), cols),
@@ -689,12 +791,15 @@ pub fn mesh_records_vs_indexed(layout: &MeshRecordLayout, ps: Option<&[u8]>) -> 
             Some(first) if n > 0 => Some(
                 (0..u32::from(n))
                     .map(|k| {
-                        let plane = s.m.i32((first + k) * count);
-                        let dword = s.m.bin(live, Bin::Add, vertex_dword, plane);
-                        let off = s.m.bin(live, Bin::Mul, dword, four);
-                        let at = s.m.bin(live, Bin::Add, record, off);
-                        let l = load(&mut s, live, at, 0b1);
-                        s.m.extract(live, l, 0)
+                        let place = layout.place_of(false, first + k).expect("a declared output has a plane");
+                        component_of(&mut s, live, place, &mut halves, |s, plane| {
+                            let plane = s.m.i32(plane * count);
+                            let dword = s.m.bin(live, Bin::Add, vertex_dword, plane);
+                            let off = s.m.bin(live, Bin::Mul, dword, four);
+                            let at = s.m.bin(live, Bin::Add, record, off);
+                            let l = load(s, live, at, 0b1);
+                            s.m.extract(live, l, 0)
+                        })
                     })
                     .collect(),
             ),
@@ -778,8 +883,8 @@ mod tests {
         assert_eq!(l.components(), (6, 1));
         assert_eq!(l.plane(true), (4 + 32, 32));
         assert_eq!(l.plane(false), (4 + 32 + 32, 64));
-        assert_eq!(l.plane_of(false, 5), Some(5));
-        assert_eq!(l.plane_of(false, 6), None);
+        assert_eq!(l.place_of(false, 5), Some((5, None)));
+        assert_eq!(l.place_of(false, 6), None);
         assert_eq!(l.record_bytes() % 16, 0);
         assert_eq!(l.record_bytes(), (4 + 32 + 32 * 1 + 64 * 6) * 4);
         assert_eq!(l.corners(), 96);
@@ -796,16 +901,39 @@ mod tests {
         ];
         let l = MeshRecordLayout::new(&out, &[], 128, 128).unwrap();
         assert_eq!(l.components(), (6, 0));
-        assert_eq!(l.plane_of(false, 0), Some(0));
-        assert_eq!(l.plane_of(false, 9), Some(4));
-        assert_eq!(l.plane_of(false, 10), Some(5));
-        assert_eq!(l.plane_of(false, 4), None);
+        assert_eq!(l.place_of(false, 0), Some((0, None)));
+        assert_eq!(l.place_of(false, 9), Some((4, None)));
+        assert_eq!(l.place_of(false, 10), Some((5, None)));
+        assert_eq!(l.place_of(false, 4), None);
         // Header, indices, six vertex planes; four a row would have been twelve planes.
         assert_eq!(l.record_bytes(), (4 + 128 + 128 * 6) * 4);
         // No outputs at all still leaves one vertex plane, as four a row left four dwords.
         let bare = MeshRecordLayout::new(&[], &[], 64, 64).unwrap();
         assert_eq!(bare.components(), (1, 0));
         assert_eq!(bare.record_bytes(), (4 + 64 + 64) * 4);
+    }
+
+    #[test]
+    fn halves_of_one_dword_share_a_plane() {
+        // A position, a row of three halves (two in one dword, one alone), and one of two
+        // whose partner stands before it.
+        let half = |e: SigElement| SigElement { half: true, ..e };
+        let out = vec![
+            el("SV_Position", 0, 3, 9, 0, 0, 4),
+            half(el("TEXCOORD", 0, 0, 9, 1, 0, 3)),
+            half(el("TEXCOORD", 1, 0, 9, 2, 0, 2)),
+        ];
+        let l = MeshRecordLayout::with_halves(&out, &[], 64, 64, &[(4, 5), (9, 8)]).unwrap();
+        assert_eq!(l.place_of(false, 3), Some((3, None)));
+        assert_eq!(l.place_of(false, 4), Some((4, Some(false))));
+        assert_eq!(l.place_of(false, 5), Some((4, Some(true))));
+        assert_eq!(l.place_of(false, 6), Some((5, None)));
+        assert_eq!(l.place_of(false, 8), Some((6, Some(true))));
+        assert_eq!(l.place_of(false, 9), Some((6, Some(false))));
+        assert_eq!(l.components(), (9, 0));
+        assert_eq!(l.record_bytes(), (4 + 64 + 64 * 7) * 4);
+        let vs = mesh_records_vs(&l, None).unwrap();
+        assert!(!vs.dxil.is_empty());
     }
 
     #[test]

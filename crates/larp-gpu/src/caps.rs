@@ -31,6 +31,8 @@ pub(crate) struct Caps {
     /// Card memory the CPU maps (`D3D12_OPTIONS16.GPUUploadHeapSupported`:
     /// Resizable BAR on, a recent driver).
     pub(crate) gpu_upload_heaps: bool,
+    /// A pipeline's depth bias set by a command (`D3D12_OPTIONS16.DynamicDepthBiasSupported`).
+    pub(crate) dynamic_depth_bias: bool,
     /// One memory for the CPU and the card (`D3D12_FEATURE_ARCHITECTURE1`).
     pub(crate) uma: bool,
     pub(crate) cache_coherent_uma: bool,
@@ -73,6 +75,17 @@ pub fn card_vendor() -> Option<u32> {
     Some(VENDOR.load(std::sync::atomic::Ordering::Acquire)).filter(|&v| v != 0)
 }
 
+/// The vendor DXGI names for that card, 0 until it is asked: another than [`VENDOR`] where a
+/// program beside the game changes it.
+static TOLD_VENDOR: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Whether the card is NVIDIA's or a program beside the game says so, for what goes to NVIDIA's
+/// own libraries, which such a program takes over. None before the device is made.
+pub fn card_goes_as_nvidia() -> Option<bool> {
+    const NVIDIA: u32 = 0x10de;
+    card_vendor().map(|v| v == NVIDIA || TOLD_VENDOR.load(std::sync::atomic::Ordering::Acquire) == NVIDIA)
+}
+
 /// The own memory of the card the title draws with, in MB; 0 before the device is made or where
 /// it is not known.
 pub fn card_memory_mb() -> u64 {
@@ -86,6 +99,11 @@ static ON_CARD: std::sync::OnceLock<fn(&str)> = std::sync::OnceLock::new();
 /// when the host device is made (the runtime's crash records).
 pub fn on_card(tell: fn(&str)) {
     let _ = ON_CARD.set(tell);
+}
+
+/// The card's name for a crash record: said to be another's where the ids `told` are not its own.
+fn name_of(name: &str, told: Option<(u32, u32)>, ids: Option<(u32, u32)>) -> String {
+    if told == ids { name.to_owned() } else { format!("card shown as {name}") }
 }
 
 /// The card as a crash record names it.
@@ -110,7 +128,20 @@ impl Caps {
     pub(crate) fn read(device: &ID3D12Device, adapter: Option<&IDXGIAdapter3>) -> Caps {
         // SAFETY: plain queries of live objects into our own structures.
         let desc = adapter.and_then(|a| unsafe { a.GetDesc1() }.ok());
-        let ids = desc.as_ref().map(|d| (d.VendorId, d.DeviceId));
+        let ids = desc.as_ref().map(|d| {
+            let told = (d.VendorId, d.DeviceId);
+            let ids = crate::amdgen::card_ids(d);
+            TOLD_VENDOR.store(told.0, std::sync::atomic::Ordering::Release);
+            if ids != told {
+                tracing::warn!(
+                    told = format_args!("{:04x}:{:04x}", told.0, told.1),
+                    taken = format_args!("{:04x}:{:04x}", ids.0, ids.1),
+                    "host device: the card is not the one the game is told of (a mod or a DLL beside the game, such as \
+                     OptiScaler, changes what Windows says): taken for the card it is, with the workarounds it needs"
+                );
+            }
+            ids
+        });
         let amd_generation =
             ids.filter(|&(vendor, _)| vendor == 0x1002).and_then(|(_, id)| crate::amdgen::generation(id));
         // SAFETY: as above.
@@ -120,7 +151,8 @@ impl Caps {
                 let end = d.Description.iter().position(|&c| c == 0).unwrap_or(d.Description.len());
                 String::from_utf16_lossy(&d.Description[..end]).trim().to_owned()
             });
-            tell(&card_words(&name, ids, driver));
+            let told = desc.as_ref().map(|d| (d.VendorId, d.DeviceId));
+            tell(&card_words(&name_of(&name, told, ids), ids, driver));
         }
         let local_budget = adapter
             .and_then(|a| {
@@ -131,6 +163,7 @@ impl Caps {
             .unwrap_or(0);
         let o1 = ask::<D3D12_FEATURE_DATA_D3D12_OPTIONS1>(device, D3D12_FEATURE_D3D12_OPTIONS1);
         let o = ask::<D3D12_FEATURE_DATA_D3D12_OPTIONS>(device, D3D12_FEATURE_D3D12_OPTIONS);
+        let o16 = ask::<D3D12_FEATURE_DATA_D3D12_OPTIONS16>(device, D3D12_FEATURE_D3D12_OPTIONS16);
         let architecture = ask::<D3D12_FEATURE_DATA_ARCHITECTURE1>(device, D3D12_FEATURE_ARCHITECTURE1);
         let mut model = D3D12_FEATURE_DATA_SHADER_MODEL { HighestShaderModel: D3D_SHADER_MODEL_6_6 };
         // SAFETY: as in `ask`; the query reads the highest model asked for.
@@ -160,8 +193,8 @@ impl Caps {
             driver,
             dedicated_memory: desc.map_or(0, |d| d.DedicatedVideoMemory as u64),
             local_budget,
-            gpu_upload_heaps: ask::<D3D12_FEATURE_DATA_D3D12_OPTIONS16>(device, D3D12_FEATURE_D3D12_OPTIONS16)
-                .is_some_and(|o| o.GPUUploadHeapSupported.as_bool()),
+            gpu_upload_heaps: o16.is_some_and(|o| o.GPUUploadHeapSupported.as_bool()),
+            dynamic_depth_bias: o16.is_some_and(|o| o.DynamicDepthBiasSupported.as_bool()),
             uma: architecture.is_some_and(|a| a.UMA.as_bool()),
             cache_coherent_uma: architecture.is_some_and(|a| a.CacheCoherentUMA.as_bool()),
             wave_lanes: o1.map(|o| (o.WaveLaneCountMin, o.WaveLaneCountMax)),
@@ -216,6 +249,7 @@ impl Caps {
             ("dedicated memory", mb(self.dedicated_memory)),
             ("local budget", mb(self.local_budget)),
             ("GPU upload heaps", self.gpu_upload_heaps.to_string()),
+            ("dynamic depth bias", self.dynamic_depth_bias.to_string()),
             ("unified memory", format!("{} (cache coherent {})", self.uma, self.cache_coherent_uma)),
             ("wave lanes", self.wave_lanes.map_or_else(|| "unknown".to_owned(), |(min, max)| format!("{min} to {max}"))),
             ("native 16-bit shader operations", self.native_half.to_string()),
@@ -308,26 +342,43 @@ pub(crate) struct Features {
     /// Its switch: where it is not `0` the fed heap asks for such memory,
     /// and a host without it says so (`host buffers:`).
     pub(crate) fed_mapped_asked: bool,
+    /// The sun's shadow cascades share their pipelines, the depth bias set at the bind
+    /// (`LARP_DYNAMIC_DEPTH_BIAS`, `crate::pipeline::dynbias`).
+    pub(crate) dynamic_depth_bias: Resolved,
 }
 
 impl Features {
     pub(crate) fn choose(caps: &Caps) -> Features {
         // By the host unless switched (`0` or `1`): taken where it has such heaps, the copies through the copy
         // queue elsewhere.
-        Self::choose_with(caps, Switch::from_env_or("LARP_GPU_UPLOAD_HEAPS", Switch::Auto), crate::perf_flags::fed_mapped())
+        let bias = Switch::from_env_or("LARP_DYNAMIC_DEPTH_BIAS", Switch::Auto);
+        Self::choose_with(caps, Switch::from_env_or("LARP_GPU_UPLOAD_HEAPS", Switch::Auto), crate::perf_flags::fed_mapped(), bias)
     }
 
     /// [`Features::choose`] with the switches given.
-    fn choose_with(caps: &Caps, upload: Switch, fed: Switch) -> Features {
+    fn choose_with(caps: &Caps, upload: Switch, fed: Switch, bias: Switch) -> Features {
         let gpu_upload = resolve("LARP_GPU_UPLOAD_HEAPS", upload, caps.gpu_upload_heaps, "GPU upload heaps");
         let fed_mapped = resolve("LARP_FED_MAPPED", fed, gpu_upload.on, "GPU upload heaps in use (LARP_GPU_UPLOAD_HEAPS)");
-        Features { gpu_upload, fed_mapped, fed_mapped_asked: fed != Switch::Off }
+        let dynamic_depth_bias = resolve("LARP_DYNAMIC_DEPTH_BIAS", bias, caps.dynamic_depth_bias, "dynamic depth bias");
+        Features { gpu_upload, fed_mapped, fed_mapped_asked: fed != Switch::Off, dynamic_depth_bias }
+    }
+
+    /// Tries on `device` what it says it can and players' systems may refuse: refused, it is off.
+    pub(crate) fn tried(mut self, device: &ID3D12Device) -> Features {
+        let bias = &mut self.dynamic_depth_bias;
+        if bias.on
+            && let Err(e) = crate::pipeline::dynbias::probe(device)
+        {
+            *bias = Resolved { on: false, why: format!("off: the host says it can, but refused a pipeline with it ({e})") };
+        }
+        self
     }
 
     /// Says each feature, one `host feature:` line each.
     pub(crate) fn say(&self) {
         said_resolved("buffers in card memory the CPU maps (LARP_GPU_UPLOAD_HEAPS)", &self.gpu_upload);
         said_resolved("the fed graphics heap in card memory the CPU maps (LARP_FED_MAPPED)", &self.fed_mapped);
+        said_resolved("the sun's shadow cascades share their pipelines (LARP_DYNAMIC_DEPTH_BIAS)", &self.dynamic_depth_bias);
         // The line the fed heap's switch said before it was chosen here.
         tracing::info!(on = self.fed_mapped.on, "perf: the fed graphics heap in card memory the CPU maps (LARP_FED_MAPPED)");
     }
@@ -384,18 +435,23 @@ mod tests {
     fn mapped_memory_follows_the_host_with_the_switches_unset() {
         use Switch::{Auto, Off, On};
         let rebar = Caps { gpu_upload_heaps: true, ..Caps::default() };
-        let f = Features::choose_with(&rebar, Auto, Auto);
+        let f = Features::choose_with(&rebar, Auto, Auto, Auto);
         assert!(f.gpu_upload.on && f.fed_mapped.on && f.fed_mapped_asked);
         // Without the heaps the fed heap still asks, and is told no (as before).
-        let f = Features::choose_with(&Caps::default(), Auto, Auto);
+        let f = Features::choose_with(&Caps::default(), Auto, Auto, Auto);
         assert!(!f.gpu_upload.on && !f.fed_mapped.on && f.fed_mapped_asked);
         // The fed heap's own switch turns only it off; the paths' switch turns both.
-        let f = Features::choose_with(&rebar, Auto, Off);
+        let f = Features::choose_with(&rebar, Auto, Off, Auto);
         assert!(f.gpu_upload.on && !f.fed_mapped.on && !f.fed_mapped_asked);
-        let f = Features::choose_with(&rebar, Off, On);
+        let f = Features::choose_with(&rebar, Off, On, Auto);
         assert!(!f.gpu_upload.on && !f.fed_mapped.on);
+        // The shadows' pipelines by a capability of their own.
+        let can = Caps { dynamic_depth_bias: true, ..Caps::default() };
+        let bias = |caps: &Caps, switch| Features::choose_with(caps, Auto, Auto, switch).dynamic_depth_bias.on;
+        assert!(bias(&can, Auto) && bias(&can, On) && !bias(&can, Off));
+        assert!(!bias(&rebar, Auto) && !bias(&rebar, On));
         // Asked for on a host without them: off.
-        let f = Features::choose_with(&Caps::default(), On, On);
+        let f = Features::choose_with(&Caps::default(), On, On, Auto);
         assert!(!f.gpu_upload.on && !f.fed_mapped.on);
     }
 
@@ -424,4 +480,7 @@ fn a_card_is_named_with_its_driver() {
         "AMD Radeon RX 5700 XT (1002:731f), driver 32.0.21045.29003"
     );
     assert_eq!(card_words("", None, None), "unknown card, driver unknown");
+    let (own, told) = (Some((0x1002, 0x731f)), Some((0x10de, 0x2684)));
+    assert_eq!(name_of("NVIDIA GeForce RTX 4090", told, own), "card shown as NVIDIA GeForce RTX 4090");
+    assert_eq!(name_of("AMD Radeon RX 5700 XT", own, own), "AMD Radeon RX 5700 XT");
 }

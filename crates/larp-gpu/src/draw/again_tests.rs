@@ -125,6 +125,8 @@ fn drawn(batches: &[&[u32]], again: bool, views: bool) -> Vec<u32> {
                 state.deferred.push(DeferredMesh {
                     cs: (compute.clone(), root.clone()),
                     draw: Some((graphics.clone(), root.clone())),
+                    bias: None,
+                    first: Default::default(),
                     compute_args: had(),
                     graphics_args: had(),
                     records_cs: 1,
@@ -140,6 +142,7 @@ fn drawn(batches: &[&[u32]], again: bool, views: bool) -> Vec<u32> {
                     rb: MIB,
                     stencil: None,
                     note: None,
+                    zones: None,
                 });
                 k += 1;
             }

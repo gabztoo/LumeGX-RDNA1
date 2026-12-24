@@ -101,6 +101,9 @@ ByteAddressBuffer view_shifts : register(t253, space1);
 static const uint NULL_SLOT = 999999u;
 static const uint HEAP_VIEW_SLOT = 606783u;
 static const uint MAX_BYTE = 2147483584u;
+// A count past any the title writes (memory not filled yet) must not keep the card in the loop: the
+// translation stops a compute loop at the same number of passes.
+static const uint MAX_RECORDS = 4096u;
 static const uint MAX_ELEMENT = 134217727u;
 static const uint RECORD_BYTES = 44u;
 
@@ -222,7 +225,7 @@ void main(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
         }
         else
         {
-            uint count = records.Load(rs);                      // 0xa58
+            uint count = min(records.Load(rs), MAX_RECORDS);                      // 0xa58
             uint in00 = 0u, in10 = 0u, in01 = 0u, in11 = 0u;    // each held twice on the console (0xce0-0xcfc)
             if (count != 0u)
             {
@@ -293,7 +296,7 @@ void main(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
         if (c == 2u || bm != bn)                                // 0x408-0x41c
         {
             precise float dz = maxz - minz;                     // 0x30c
-            uint count = records.Load(rs);                      // 0x420
+            uint count = min(records.Load(rs), MAX_RECORDS);                      // 0x420
             uint inside[8] = { 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u };
             if (count != 0u)
             {

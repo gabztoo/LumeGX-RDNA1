@@ -8521,7 +8521,9 @@ void comp_main()
                                     }
                                     // 0x6128-0x612c: left when the word is the highest (s65 == v66 in a lane of EXEC, which is never empty
                                     // here and holds the highest word in every lane).
-                                    if (_11157 != (_10871 >> 5u))
+                                    // (or the last the cell's mask of words has a bit for: with cells not written yet the bounds are
+                                    // anything, and one below the first would never be met)
+                                    if (_11157 < min(_10871 >> 5u, 31u))
                                     {
                                         uint _11158 = _11157 + 1u;
                                         _11137 = _11138;

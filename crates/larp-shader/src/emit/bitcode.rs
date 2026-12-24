@@ -11,6 +11,8 @@ use std::hash::{BuildHasherDefault, Hasher};
 mod joins;
 pub mod opt;
 mod pairs;
+#[cfg(test)]
+pub(crate) mod trace;
 
 /// Fast, deterministic non-cryptographic hasher (FxHash) for internal lookup
 /// tables that are never iterated (so output ordering never depends on hashes).
@@ -300,6 +302,8 @@ pub(crate) struct Module {
     blocks: Vec<Block>,
     mds: Vec<MdDef>,
     named: Vec<(String, Vec<Md>)>,
+    /// Results whose members are read as zeros unless a condition holds ([`Module::zero_unless`]).
+    zeroed: FxHashMap<V, V>,
 }
 
 impl Module {
@@ -607,7 +611,18 @@ impl Module {
             TypeDef::Array(_, t) => *t,
             t => panic!("extractvalue from {t:?}"),
         };
-        self.push(block, ty, Op::Extract(agg, index))
+        let x = self.push(block, ty, Op::Extract(agg, index));
+        match self.zeroed.get(&agg) {
+            Some(&ok) => {
+                let zero = if self.ty_f32 == Some(ty) { self.f32(0) } else { self.int_const(ty, 0) };
+                self.select(block, ok, x, zero)
+            }
+            None => x,
+        }
+    }
+    /// From here on a member taken of `agg` is 0 where `ok` does not hold.
+    pub fn zero_unless(&mut self, agg: V, ok: V) {
+        self.zeroed.insert(agg, ok);
     }
     pub fn call(&mut self, block: usize, f: V, args: Vec<V>) -> V {
         let V::Func(i) = f else {

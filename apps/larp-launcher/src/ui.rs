@@ -428,6 +428,12 @@ impl App {
             s.set("share_logs", "off");
         }
         play::sync_from_game(&mut s, root.layer.as_ref());
+        // The one step in it that is made once is kept at once: made again after F10 chose the
+        // automatic texture limit, it would undo that.
+        let mut saved = s.clone();
+        if !first_open {
+            saved.set("texture_step", loaded.get("texture_step"));
+        }
         let lang = Self::lang_of(&lang_arg.unwrap_or_else(|| Self::saved_lang(&root)));
         let page = if page_arg == Some(8) { 7 } else { page_arg.filter(|&p| p <= 7 || p == TROPHIES).unwrap_or(6) };
         let layer = root.layer.clone();
@@ -454,7 +460,7 @@ impl App {
             zoom_anim: None,
             zoom_base: None,
             reco_offer: None,
-            saved: s.clone(),
+            saved,
             on_disk: loaded,
             focused: true,
             game_was_running: false,
@@ -914,7 +920,7 @@ impl App {
         if let Some(layer) = &self.root.layer {
             play::import_keys(&folder.join("controls.ini"), layer);
         }
-        play::take_from_game(&mut self.s, self.root.layer.as_ref());
+        play::take_from_game(&mut self.s, self.root.layer.as_ref(), false);
         self.say(self.t("m_saves_copied"), Kind::Info);
     }
 
@@ -1226,7 +1232,35 @@ impl App {
     fn label_of(&self, key: &str, value: &str) -> String {
         let choices = self.choices(key);
         let (values, labels) = &*choices;
-        values.iter().position(|v| v == value).map_or_else(|| value.to_owned(), |i| labels[i].clone())
+        values.iter().position(|v| v == value).map_or_else(|| self.name_of(key, value), |i| labels[i].clone())
+    }
+
+    /// The name of a choice by itself, also of one that is kept but not offered here (its files gone, another card).
+    fn name_of(&self, key: &str, value: &str) -> String {
+        let named = match (key, value.split_once(' ')) {
+            ("upscaler", Some((up @ ("dlss" | "fsr" | "xess"), mode))) if profiles::MODES.contains(&mode) => {
+                let mode = mode.replace(' ', "_");
+                Some(match up {
+                    "dlss" if self.has_rtx => self.t(&format!("v_dlss_{mode}")).to_owned(),
+                    "dlss" => format!("{} (HelixSR)", self.t(&format!("v_dlss_{mode}"))),
+                    "xess" => self.t(&format!("v_fsr_{mode}")).replace("FSR", "XeSS"),
+                    _ => self.t(&format!("v_fsr_{mode}")).to_owned(),
+                })
+            }
+            ("fsr_version", _) if value == "helix" => Some("FSR 4 (HelixSR)".to_owned()),
+            ("sharpening", _) => value.parse::<f64>().ok().map(|v| format!("{:.0}%", v * 100.)),
+            ("world_lod", _) => value.parse::<f64>().ok().map(|v| format!("{:.0}%", v * 100.)),
+            ("recording_threads", _) if value.parse::<u8>().is_ok() => Some(fmt(self.t("v_threads"), &[value])),
+            ("mouse_sens", _) if value.parse::<f64>().is_ok() => Some(format!("{}×", self.num(value))),
+            ("frame_generation", _) if value == "off" => Some(self.t("v_off_f").to_owned()),
+            ("frame_generation", Some(("helixsr", _))) => {
+                let name = play::fg_label(value);
+                Some(fmt(self.t("v_experimental"), &[&name]))
+            }
+            ("frame_generation", _) => Some(play::fg_label(value)),
+            _ => None,
+        };
+        named.unwrap_or_else(|| value.to_owned())
     }
 
     /// A picker's values and labels, cached (see `choices_cache`): drawing
@@ -1255,6 +1289,10 @@ impl App {
     /// A picker's values and labels, made fresh (filesystem probes and all).
     fn make_choices(&self, key: &str) -> (Vec<String>, Vec<String>) {
         let t = |k| self.t(k).to_owned();
+        let named = |v: String| {
+            let name = self.name_of(key, &v);
+            (v, name)
+        };
         let pairs: Vec<(String, String)> = match key {
             "console" => vec![("series-s".into(), t("v_series_s")), ("series-x".into(), t("v_series_x")), (profiles::PS5_PRO.into(), t("prof_ps5pro"))],
             "language" => [
@@ -1287,28 +1325,18 @@ impl App {
                 // HelixSR's DLSS on cards without NVIDIA's: the same modes, marked as its.
                 let helixsr = !self.has_rtx && play::helixsr_dll(self.root.layer.as_ref()).is_some();
                 if self.has_rtx || helixsr {
-                    for m in profiles::MODES {
-                        let key = format!("v_dlss_{}", m.replace(' ', "_"));
-                        let text = self.t(&key).to_owned();
-                        v.push((format!("dlss {m}"), if helixsr { format!("{text} (HelixSR)") } else { text }));
-                    }
+                    v.extend(profiles::MODES.map(|m| named(format!("dlss {m}"))));
                 }
-                for m in profiles::MODES {
-                    let key = format!("v_fsr_{}", m.replace(' ', "_"));
-                    v.push((format!("fsr {m}"), self.t(&key).to_owned()));
-                }
+                v.extend(profiles::MODES.map(|m| named(format!("fsr {m}"))));
                 if play::has_xess_sr(self.root.layer.as_ref()) {
-                    for m in profiles::MODES {
-                        let key = format!("v_fsr_{}", m.replace(' ', "_"));
-                        v.push((format!("xess {m}"), self.t(&key).replace("FSR", "XeSS")));
-                    }
+                    v.extend(profiles::MODES.map(|m| named(format!("xess {m}"))));
                 }
                 v
             }
             "fsr_version" => {
                 let mut v = vec![("newest".into(), t("v_newest")), ("3.1".into(), "FSR 3.1".into())];
                 if play::helix_fsr_dir(self.root.layer.as_ref()).is_some() {
-                    v.push(("helix".into(), "FSR 4 (HelixSR)".into()));
+                    v.push(named("helix".into()));
                 }
                 v
             }
@@ -1325,45 +1353,48 @@ impl App {
             "dlss_model" => vec![("e".into(), t("v_model_e")), ("k".into(), "Preset K".into())],
             "sharpening" => {
                 let mut v = vec![("default".to_owned(), t("v_sharp_default")), ("off".to_owned(), t("v_off_f"))];
-                for x in ["0.2", "0.4", "0.6", "0.8"] {
-                    v.push((x.to_owned(), self.num(x)));
+                // In percent, as in F10.
+                v.extend(["0.2", "0.4", "0.6", "0.8", "1", "1.25", "1.5", "1.75", "2"].map(|x| named(x.to_owned())));
+                if let Some(last) = v.last_mut() {
+                    last.1 = format!("{} ({})", last.1, t("v_max"));
                 }
-                v.push(("1".to_owned(), format!("1 ({})", t("v_max"))));
                 v
             }
             "frame_generation" => {
-                let mut v = vec![
-                    ("off".to_owned(), t("v_off_f")),
-                    ("fsr 2x".to_owned(), "FSR 2×".to_owned()),
-                    ("mvfg 2x".to_owned(), "MVFG 2×".to_owned()),
-                    ("mvfg 3x".to_owned(), "MVFG 3×".to_owned()),
-                    ("mvfg 4x".to_owned(), "MVFG 4×".to_owned()),
-                ];
+                let layer = self.root.layer.as_ref();
+                let mut v: Vec<_> = ["off", "fsr 2x", "mvfg 2x", "mvfg 3x", "mvfg 4x"].map(|c| named(c.to_owned())).into();
                 if self.has_rtx {
                     // What the card does not reach, the layer lowers and says.
-                    for n in ["2", "3", "4"] {
-                        v.push((format!("dlss {n}x"), format!("DLSS {n}×")));
-                    }
+                    v.extend(["dlss 2x", "dlss 3x", "dlss 4x"].map(|c| named(c.to_owned())));
                 }
                 if play::has_xess(self.root.layer.as_ref()) {
                     // Past 2× on Intel's cards only: the layer lowers it to 2× on any other.
                     let most: &[&str] = if self.hw.as_ref().is_none_or(Hardware::is_intel) { &["2", "3", "4"] } else { &["2"] };
                     for n in most {
-                        v.push((format!("xess {n}x"), format!("Intel XeSS {n}×")));
+                        v.push(named(format!("xess {n}x")));
                     }
+                }
+                let helix = play::has_helix_fg(layer);
+                // (Where HelixSR is there without it, greyed: the row under Status gets it, on cards that have that row.)
+                let helix_got = !self.has_rtx && play::helix_fg_missing(layer);
+                if helix || helix_got {
+                    v.push(named(play::HELIX_FG.to_owned()));
                 }
                 // The choice kept is in the list also where it does not run as picked here, with
                 // what runs in its place; it stays until the player changes it.
                 let current = self.s.get("frame_generation").to_owned();
                 let upscaler = self.root.layer.as_ref().is_some_and(|layer| play::upscales(&self.s, layer));
-                let (actual, reason) = play::fg_actual(&current, self.has_rtx, self.hw.as_ref().map(Hardware::is_intel), play::has_xess(self.root.layer.as_ref()), upscaler);
+                let (actual, reason) = play::fg_actual(&current, self.has_rtx, self.hw.as_ref().map(Hardware::is_intel), play::has_xess(layer), upscaler, helix);
                 if reason.is_some() {
-                    let runs = if actual == "off" { t("v_off_f") } else { play::fg_label(&actual) };
-                    let label = fmt(self.t("v_runs_here_as"), &[&play::fg_label(&current), &runs]);
+                    let runs = self.name_of(key, &actual);
+                    let label = fmt(self.t("v_runs_here_as"), &[&self.name_of(key, &current), &runs]);
                     match v.iter_mut().find(|(value, _)| *value == current) {
                         Some(entry) => entry.1 = label,
                         None => v.push((current, label)),
                     }
+                }
+                if helix_got && let Some(entry) = v.iter_mut().find(|(value, _)| value == play::HELIX_FG) {
+                    entry.1 = fmt(self.t("v_get_under_status"), &[&self.name_of(key, play::HELIX_FG)]);
                 }
                 v
             }
@@ -1386,10 +1417,14 @@ impl App {
             ],
             "mouse_sens" => play::MOUSE_SENS
                 .iter()
-                .map(|v| ((*v).to_owned(), if *v == "1.0" { format!("{} ({})", self.num(v), t("v_sens_default")) } else { self.num(v) }))
+                .map(|v| {
+                    let (v, name) = named((*v).to_owned());
+                    let name = if v == "1.0" { format!("{name} ({})", t("v_sens_default")) } else { name };
+                    (v, name)
+                })
                 .collect(),
             "audio_lock" => vec![("auto".into(), t("v_auto")), ("on".into(), t("v_on")), ("off".into(), t("v_off"))],
-            "world_lod" => vec![("keep".into(), t("beta_keep")), ("default".into(), t("v_default")), ("0.5".into(), "0.5".into())],
+            "world_lod" => vec![("keep".into(), t("beta_keep")), ("default".into(), t("v_default")), named("0.5".into())],
             "draw_scale" | "crowd_density" | "traffic_density" => {
                 let steps = if key == "draw_scale" { crate::settings::DRAW_STEPS } else { crate::settings::DENSITY_STEPS };
                 std::iter::once(("keep".to_owned(), t("beta_keep"))).chain(steps.iter().map(|s| ((*s).to_owned(), (*s).to_owned()))).collect()
@@ -1398,7 +1433,7 @@ impl App {
                 // What the layer comes to by itself here.
                 let here = larp_core::recording::auto_threads(std::thread::available_parallelism().map_or(1, |n| n.get()));
                 std::iter::once(("auto".to_owned(), fmt(self.t("v_auto_threads"), &[&here.to_string()])))
-                    .chain(["5", "6", "7", "8"].map(|n| (n.to_owned(), n.to_owned())))
+                    .chain(["5", "6", "7", "8"].map(|n| named(n.to_owned())))
                     .collect()
             }
             // (Automatic is the layer's own choice, for now to wait for every pipeline)
@@ -1492,7 +1527,8 @@ impl App {
         }
         // Said once for as long as it stays so; Yes comes back here and goes on.
         if from <= 1 {
-            let missing = play::mfg_missing(&self.s, &layer);
+            // (Not loaded on another maker's card, so its DLL is not missed there.)
+            let missing = play::mfg_missing(&self.s, &layer).filter(|_| self.has_nvidia);
             let told = self.s.on("mfg_seen");
             self.s.set("mfg_seen", if missing.is_some() { "on" } else { "off" });
             if let Some(folder) = missing.filter(|_| !told) {
@@ -1501,7 +1537,7 @@ impl App {
             }
         }
         if from <= 1
-            && let Some(w) = system::memory_warning(self.lang)
+            && let Some(w) = system::memory_warning(self.lang).or_else(|| system::left_warning(self.lang))
         {
             self.ask(w, Kind::Warning, Then::Play(2));
             return;
@@ -1776,12 +1812,14 @@ impl App {
         let wake = ctx.clone();
         let logs = self.root.layer.as_ref().map(|l| l.home.join("logs"));
         let title = paths::title_id(self.s.get("game_dir"));
+        crate::waiter::watching(game.id());
         std::thread::spawn(move || {
             let code = game.wait().ok().and_then(|e| e.code());
             // One that F10 started again still writes the log.
             if let Some(logs) = logs.filter(|_| !paths::game_running()) {
                 larp_core::runlog::process_ended(&logs, game.id(), code);
                 services::record_from_windows(&logs, title.as_deref(), game.id(), code);
+                crate::waiter::ended();
             }
             let _ = tx.send(code);
             wake.request_repaint();
@@ -1853,6 +1891,12 @@ impl App {
         }
     }
 
+    /// What F10 changed is taken back; first what another window, which may have started the game, saved.
+    fn after_game(&mut self) {
+        play::take_in_others(&mut self.s, &mut self.on_disk, &self.root.ini());
+        play::sync_from_game(&mut self.s, self.root.layer.as_ref());
+    }
+
     /// What [`App::poll`] and a minimized window look at alike.
     fn look_at_game(&mut self, ctx: &egui::Context) {
         // The game ended since the last look? Then its F10 menu's changes are taken back. A game
@@ -1861,7 +1905,7 @@ impl App {
             let ended = rx.try_recv();
             if !matches!(ended, Err(std::sync::mpsc::TryRecvError::Empty)) {
                 self.game_rx = None;
-                play::sync_from_game(&mut self.s, self.root.layer.as_ref());
+                self.after_game();
                 // Another copy, started from elsewhere, may still run.
                 self.game_was_running = paths::game_running();
                 self.music_after_game(ctx);
@@ -1882,7 +1926,7 @@ impl App {
             self.game_checked = Some(std::time::Instant::now());
             let running = paths::game_running();
             if self.game_was_running && !running {
-                play::sync_from_game(&mut self.s, self.root.layer.as_ref());
+                self.after_game();
                 self.send_logs();
             }
             // A game started from elsewhere: the music makes way for it too.
@@ -1997,7 +2041,7 @@ impl App {
                 }
                 Some((_, Ok(note))) => {
                     // What the files now hold becomes the launcher's, so that PLAY keeps it.
-                    play::take_from_game(&mut self.s, self.root.layer.as_ref());
+                    play::take_from_game(&mut self.s, self.root.layer.as_ref(), true);
                     self.say(fmt(self.t("m_imported"), &[&note]), Kind::Info);
                 }
                 Some((_, Err(None))) => self.say(self.t("m_share_no_game"), Kind::Warning),
@@ -2438,5 +2482,93 @@ include!("lab_ui.rs");
 include!("center.rs");
 include!("trophies.rs");
 
+#[cfg(test)]
+mod choice_names {
+    use super::*;
 
+    const LISTS: [&str; 26] = [
+        "console", "language", "prompts", "window_mode", "resolution", "frame_rate", "upscaler", "fsr_version", "perf_panel", "shader_notice", "dlss_model",
+        "sharpening", "frame_generation", "texture_memory", "texture_detail", "stream_budget", "input", "keyboard", "mouse_sens", "audio_lock", "world_lod",
+        "draw_scale", "crowd_density", "traffic_density", "recording_threads", "pipeline_wait",
+    ];
 
+    fn app(name: &str) -> (App, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("larp-names-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("bin")).unwrap();
+        let mut app = App::new(Root::at(&dir), Some("en".into()), None);
+        app.root.layer = Some(paths::Layer { exe: dir.join("bin").join("larp.exe"), bin: dir.join("bin"), replace: None, home: dir.clone() });
+        (app, dir)
+    }
+
+    fn put(dir: &std::path::Path, files: &[&str]) {
+        for file in files {
+            let file = dir.join("bin").join(file);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            crate::play::write_test_dll(&file);
+        }
+    }
+
+    /// Only a number with its unit (`50%`, `400 MB`) is its own name; a word, a key or a bare number never is.
+    fn is_name(value: &str, label: &str) -> bool {
+        let number = |s: &str| s.trim().replace(',', ".").parse::<f64>().is_ok();
+        let unit = ["%", " MB"].iter().any(|u| value.strip_suffix(u).is_some_and(number));
+        !label.is_empty() && !label.starts_with("v_") && !label.starts_with("prof_") && !number(label) && (label != value || unit)
+    }
+
+    /// No list shows a choice by the value it is saved as, in any language, on either kind of card, with everything
+    /// there and with nothing there.
+    #[test]
+    fn every_choice_of_every_list_has_a_name() {
+        let (mut app, dir) = app("all");
+        for full in [false, true] {
+            if full {
+                put(&dir, &[
+                    "helixsr/helixsr.dll", "helixsr/fg/nvngx_dlssg.dll", "helixsr/fg/helixsr.ini", "xess/libxess.dll", "xess/libxess_fg.dll", "xess/libxell.dll",
+                    "helixsr-fsr/amd_fidelityfx_loader_dx12.dll", "helixsr-fsr/amd_fidelityfx_upscaler_dx12.dll", "helixsr-fsr/amd_fidelityfx_upscaler_dx12.amd.dll",
+                ]);
+            }
+            for rtx in [false, true] {
+                app.has_rtx = rtx;
+                for lang in Lang::ALL {
+                    app.lang = lang;
+                    for key in LISTS {
+                        let (values, labels) = app.make_choices(key);
+                        assert!(!values.is_empty(), "{key}");
+                        for (value, label) in values.iter().zip(&labels) {
+                            assert!(is_name(value, label), "{lang:?} {key}: {value} is shown as {label}");
+                        }
+                    }
+                    // Kept from another card or with its files gone: by name too.
+                    let kept = profiles::MODES.iter().flat_map(|m| ["dlss", "fsr", "xess"].map(|up| ("upscaler", format!("{up} {m}"))));
+                    let more = ["fsr 3x", "dlss 4x", "xess 3x", play::HELIX_FG].map(|v| ("frame_generation", v.to_owned()));
+                    for (key, value) in kept.chain(more).chain([("fsr_version", "helix".to_owned()), ("sharpening", "1.25".to_owned()), ("world_lod", "0.5".to_owned()), ("recording_threads", "7".to_owned())]) {
+                        assert!(is_name(&value, &app.name_of(key, &value)), "{lang:?} {key}: {value}");
+                    }
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn helixsrs_frame_generation_is_offered_with_its_dll_and_pointed_at_without() {
+        let (mut app, dir) = app("helix");
+        app.has_rtx = false;
+        app.s.set("upscaler", "fsr quality");
+        let shown = |app: &App| {
+            let (values, labels) = app.make_choices("frame_generation");
+            values.iter().position(|v| v == play::HELIX_FG).map(|i| labels[i].clone())
+        };
+        put(&dir, &["fsr/amd_fidelityfx_loader_dx12.dll", "fsr/amd_fidelityfx_upscaler_dx12.dll"]);
+        assert_eq!(shown(&app), None, "no HelixSR");
+        app.s.set("frame_generation", play::HELIX_FG);
+        assert_eq!(shown(&app).as_deref(), Some("HelixSR 2\u{d7} (experimental) (here: Off)"), "a kept one says so");
+        app.s.set("frame_generation", "off");
+        put(&dir, &["helixsr/helixsr.dll"]);
+        assert_eq!(shown(&app).as_deref(), Some("HelixSR 2\u{d7} (experimental): Get it under Game, Status"));
+        put(&dir, &["helixsr/fg/nvngx_dlssg.dll", "helixsr/fg/helixsr.ini"]);
+        assert_eq!(shown(&app).as_deref(), Some("HelixSR 2\u{d7} (experimental)"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

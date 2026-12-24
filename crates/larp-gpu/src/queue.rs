@@ -329,6 +329,18 @@ fn hold(this: This, what: impl FnOnce() -> Held) -> bool {
     true
 }
 
+/// Whether the submission at the front of `held` could go in one with the
+/// one just taken off it: it is next, or behind waits for fences that are
+/// met, which stay met. Never across a wait for a memory value, met or not:
+/// the submission before it may still change that value, so it is looked at
+/// once that one has gone.
+#[cfg(any(test, feature = "diagnostics"))]
+fn next_could_join(held: &[Held]) -> bool {
+    held.iter()
+        .find(|h| !matches!(h, Held::Wait(wait) if wait.met()))
+        .is_some_and(|h| matches!(h, Held::Run(..)))
+}
+
 fn drain_held(all: bool) {
     // Whether a queue is left standing at a memory value: the last pass
     // over the queues says (it moves nothing).
@@ -393,19 +405,12 @@ fn drain_held(all: bool) {
                                 order.len()
                             )
                         });
-                        // Diagnostics: the part behind this one stands at
-                        // waits that are met already, so the two could have
-                        // been one host submission (one wait for the card,
-                        // each range shaders write compared once).
+                        // Diagnostics: the two could have been one host
+                        // submission (one wait for the card, each range
+                        // shaders write compared once).
                         #[cfg(feature = "diagnostics")]
-                        {
-                            let waits = held.iter().take_while(|h| matches!(h, Held::Value(_))).count();
-                            if waits > 0
-                                && matches!(held.get(waits), Some(Held::Run(..)))
-                                && held[..waits].iter().all(|h| matches!(h, Held::Value(w) if w.met()))
-                            {
-                                crate::copystat::add(crate::copystat::C::PartsTogether, 1);
-                            }
+                        if next_could_join(&held) {
+                            crate::copystat::add(crate::copystat::C::PartsTogether, 1);
                         }
                         if crate::host::late()
                             && let Some(host) = crate::host::host()
@@ -1013,6 +1018,13 @@ pub(crate) fn presented() -> u64 {
     FRAMES.load(Ordering::Relaxed)
 }
 
+/// A frame passes in a test, which presents none: what waits for the next one (a thread's command
+/// allocators) goes on. Without it one allocator takes the lists of the whole run.
+#[cfg(test)]
+pub(crate) fn a_frame_for_test() {
+    FRAMES.fetch_add(1, Ordering::Relaxed);
+}
+
 /// Shows the planes' first resources in our window, the later planes laid
 /// over the first (`crate::planes`).
 ///
@@ -1257,6 +1269,25 @@ mod tests {
         assert_eq!(crate::fence::value(behind), 1);
         assert!(lock(&queue(q).held).is_empty());
         assert_eq!(release(q), 0);
+    }
+
+    /// Two submissions could be one across fence waits that are met, not
+    /// across a wait for a memory value, though memory holds it now.
+    #[test]
+    fn submissions_do_not_join_across_a_value_wait() {
+        let fence = made();
+        let run = || Held::Run(Vec::new(), Vec::new(), [0; 2]);
+        let wait = |value| Held::Wait(crate::fence::FenceWait::new(fence, value, true).expect("a wait"));
+        let value = crate::list::ValueWait::met_for_test();
+        assert!(value.met());
+        crate::fence::set(fence, 5);
+        assert!(!next_could_join(&[]));
+        assert!(next_could_join(&[run()]));
+        assert!(next_could_join(&[wait(4), wait(5), run()]));
+        assert!(!next_could_join(&[wait(4), wait(6), run()]));
+        assert!(!next_could_join(&[Held::Value(value), run()]));
+        assert!(!next_could_join(&[wait(4), Held::Value(value), run()]));
+        assert!(!next_could_join(&[Held::Signal(crate::fence::FenceRef::new(fence), 1), run()]));
     }
 
     /// The title may release a fence a queue still holds a wait or a signal

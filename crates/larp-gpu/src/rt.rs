@@ -1304,6 +1304,14 @@ fn keep_span(list: &HostList, span: &Option<Arc<Span>>) {
     }
 }
 
+/// What top level `s` held, as one thing for the list that writes over it: its span, its bottom levels and the copies
+/// of their positions. A list that traces it may have been recorded before `s` was, and so holds only what the top level
+/// before it held; it runs ahead of the next write there, so that write's list keeps `s`'s until then. (The submissions
+/// under way as the next build is recorded need not be the last to read it.) None for a bottom level.
+fn written_over(s: &Structure) -> Option<Box<dyn std::any::Any + Send>> {
+    s.top.then(|| -> Box<dyn std::any::Any + Send> { Box::new((s.span.clone(), s.holds.clone().map(Held), s.ranges.clone())) })
+}
+
 /// The record at `at` ends, as the title gives the memory there back (counted: a structure
 /// was there, or none was).
 fn end_at(at: u64) {
@@ -1363,8 +1371,9 @@ pub(crate) fn released(at: usize, len: usize) {
 
 /// The host GPU address of the top level a structure view names, for a translated query
 /// (`draw.rs`): the host structure mapped at `title`, else our empty one; kept alive with
-/// what it holds until `list` is reset. `None` before [`Ready`] is made: the dispatch is
-/// dropped. Counted for the program `hash` (as logs name it), whose structure view `view`
+/// what it holds until `list` is reset. `None` before [`Ready`] is made, and on an AMD card for
+/// a top level of the title's that nothing has built yet ([`drops_unbuilt`]): the dispatch is
+/// dropped, its outputs stay as they were. Counted for the program `hash` (as logs name it), whose structure view `view`
 /// (its slot: `sites::view_slot` for a program of the table, the `k` a replacement's
 /// declaration gives otherwise) this is.
 ///
@@ -1412,10 +1421,54 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
         count(hash, P_BOUND_HOST);
         return Some((s.gpu, array));
     }
+    if let Some(title) = title
+        && drops_unbuilt()
+        && in_a_block(blocks().by_gpu.iter().map(|(&at, b)| (at, b.width)), title)
+    {
+        count(hash, P_DROPPED);
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            tracing::warn!(
+                hash,
+                title = format_args!("{title:#x}"),
+                "host ray tracing: a program traces a top level that nothing has built yet: such dispatches are \
+                 left out until it is built (LARP_RT_DROP_UNBUILT=0 runs them on the stand-in; said once)"
+            );
+        });
+        return None;
+    }
     list.keep(&ready.empty);
     count(hash, P_BOUND_EMPTY);
     // SAFETY: a live buffer.
     Some((unsafe { ready.empty.GetGPUVirtualAddress() }, pool))
+}
+
+/// Whether a dispatch that traces a top level in the title's structure memory that nothing has
+/// built yet is left out rather than run on the stand-in: on AMD cards. With the driver's shader
+/// cache empty the title's first builds are recorded after the first dispatches that trace them,
+/// and on AMD's driver a program was seen not to end on an empty top level there (reported by
+/// other projects: the device lost in the first frames of the world, at every cold start). What
+/// it would trace is not there, so nothing is lost. `LARP_RT_DROP_UNBUILT=1` or `0` says it for
+/// every card.
+fn drops_unbuilt() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let asked = std::env::var("LARP_RT_DROP_UNBUILT").ok();
+        drops_unbuilt_on(host().is_some_and(|h| h.is_amd()), asked.as_deref())
+    })
+}
+
+fn drops_unbuilt_on(amd: bool, asked: Option<&str>) -> bool {
+    match asked.map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => amd,
+    }
+}
+
+/// Whether `at` lies in one of `blocks` (card address, bytes): the title's structure memory.
+fn in_a_block(mut blocks: impl Iterator<Item = (u64, u64)>, at: u64) -> bool {
+    blocks.any(|(base, width)| at.checked_sub(base).is_some_and(|d| d < width))
 }
 
 // ---- the prebuilt structures' buffers ----
@@ -1951,16 +2004,20 @@ fn shown_built(
             && s.built.get(&dest).is_some_and(|b| b.gpu == gpu)
         {
             // Built in place: the slots show this buffer already, and keep what it holds now
-            // (the bottom levels of before go once the submissions running now have finished;
-            // a list that binds the slots keeps them too, `heap_structures`).
+            // (the bottom levels of before go once this list has run, [`written_over`], and the
+            // submissions running now have finished; a list that binds the slots keeps them
+            // too, `heap_structures`).
             let shown = s.built.get_mut(&dest).into_iter().chain(
                 s.by_handle.values_mut().filter(|(t, _)| *t == dest).filter_map(|(_, now)| now.as_mut()),
             );
             for now in shown.filter(|n| n.gpu == gpu) {
                 if let Some(old) = std::mem::replace(&mut now.holds, holds.clone()) {
+                    keep_holds(l, &old);
                     crate::host::retire(old);
                 }
-                if let Some(old) = std::mem::replace(&mut now.span, span.clone()) {
+                let old = std::mem::replace(&mut now.span, span.clone());
+                keep_span(l, &old);
+                if let Some(old) = old {
                     crate::host::retire(old);
                 }
             }
@@ -2516,6 +2573,9 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         l.keep(&resource);
         keep_span(l, &from_span);
         keep_span(l, &span);
+        if let Some(before) = m.get(&dest).and_then(written_over) {
+            l.hold(before);
+        }
         put(
             m,
             dest,
@@ -3339,6 +3399,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             };
             let mut m = map();
             let m = m.get_or_insert_with(BTreeMap::new);
+            if let Some(before) = m.get(&job.dest).and_then(written_over) {
+                l.hold(before);
+            }
             let Some((resource, gpu, lease)) = placed else {
                 gone(m, job.dest);
                 continue;
@@ -5172,7 +5235,7 @@ pub(crate) fn report(frames: f64) {
         let per = |i: usize| n[i] as f64 / frames;
         programs.push(format!(
             "{hash:016x}: structure views bound to a host top level {:.2}, to the empty one {:.2}, dispatches \
-             dropped before the host side was ready {:.2}, bound with its walks {:.2}; sites with a candidate \
+             dropped (host side not ready, or nothing built there) {:.2}, bound with its walks {:.2}; sites with a candidate \
              body (lanes over these frames): {}",
             per(P_BOUND_HOST),
             per(P_BOUND_EMPTY),
@@ -5185,7 +5248,7 @@ pub(crate) fn report(frames: f64) {
         let per = |i: usize| n[i] as f64 / frames;
         programs.push(format!(
             "{hash}: (a replacement with declared structure views) structure views bound to a host top level \
-             {:.2}, to the empty one {:.2}, dispatches dropped before the host side was ready {:.2}",
+             {:.2}, to the empty one {:.2}, dispatches dropped (host side not ready, or nothing built there) {:.2}",
             per(P_BOUND_HOST),
             per(P_BOUND_EMPTY),
             per(P_DROPPED),
@@ -5197,6 +5260,28 @@ pub(crate) fn report(frames: f64) {
     );
     if !examples.is_empty() {
         tracing::debug!("  host ray tracing, committed hits' samples (lanes since the last report):\n{}", examples.join("\n"));
+    }
+}
+
+#[cfg(test)]
+mod unbuilt_tests {
+    use super::{drops_unbuilt_on, in_a_block};
+
+    #[test]
+    fn dispatches_over_unbuilt_top_levels_are_dropped_on_amd_only() {
+        assert!(drops_unbuilt_on(true, None));
+        assert!(!drops_unbuilt_on(false, None));
+        assert!(!drops_unbuilt_on(true, Some(" 0")));
+        assert!(drops_unbuilt_on(false, Some("1")));
+        assert!(drops_unbuilt_on(true, Some("auto")));
+    }
+
+    #[test]
+    fn only_addresses_in_structure_memory_count_as_unbuilt() {
+        let blocks = [(0x1_0000u64, 0x1000u64), (0x9_0000, 0x100)];
+        let within = |at| in_a_block(blocks.iter().copied(), at);
+        assert!(within(0x1_0000) && within(0x1_0fff) && within(0x9_00ff));
+        assert!(!within(0) && !within(0xffff) && !within(0x1_1000) && !within(0x9_0100));
     }
 }
 
@@ -5250,6 +5335,60 @@ mod live_parts_tests {
         assert_eq!(leases, [10]);
         assert_eq!(spans, [20]);
         assert_eq!(ranges, [30, 40]);
+    }
+}
+
+#[cfg(test)]
+mod written_over_tests {
+    use super::*;
+
+    /// A top level's bottom levels outlive its record while the list that writes over it holds them; a bottom level has
+    /// none to hold. On the system's software device.
+    #[test]
+    fn the_next_build_keeps_the_bottom_levels_of_the_one_before() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON, D3D12CreateDevice, ID3D12Device,
+        };
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter, IDXGIFactory4};
+        // SAFETY: plain creations.
+        let resource = unsafe {
+            let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).expect("a factory");
+            let adapter: IDXGIAdapter = factory.EnumWarpAdapter().expect("the software adapter");
+            let mut device: Option<ID3D12Device> = None;
+            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device).expect("a device");
+            let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+            let mut made: Option<ID3D12Resource> = None;
+            device
+                .expect("a device")
+                .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &crate::poolheap::buffer_desc(256), D3D12_RESOURCE_STATE_COMMON, None, &mut made)
+                .expect("a buffer");
+            made.expect("a buffer")
+        };
+        let structure = |top: bool, holds: &Arc<Holds>| Structure {
+            resource: resource.clone(),
+            gpu: 0,
+            size: 256,
+            lease: None,
+            span: None,
+            top,
+            updatable: false,
+            holds: Some(holds.clone()),
+            range: None,
+            ranges: None,
+            compactable: false,
+            compacted: None,
+            updated: None,
+        };
+        let holds = Arc::new(Holds { buffers: Vec::new(), leases: Vec::new(), spans: Vec::new() });
+        let mut m = BTreeMap::new();
+        m.insert(1, structure(true, &holds));
+        let kept = m.get(&1).and_then(written_over).expect("a top level's");
+        m.insert(1, structure(true, &Arc::new(Holds { buffers: Vec::new(), leases: Vec::new(), spans: Vec::new() })));
+        assert_eq!(Arc::strong_count(&holds), 2, "held by the next build's list");
+        drop(kept);
+        assert_eq!(Arc::strong_count(&holds), 1);
+        assert!(written_over(&structure(false, &holds)).is_none());
     }
 }
 

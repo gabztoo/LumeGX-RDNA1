@@ -75,6 +75,14 @@ const STAY_FRAMES: u64 = 600;
 /// and at most (doubled each time).
 const REFUSED_FRAMES: u64 = 120;
 const REFUSED_MOST: u64 = 1920;
+/// Where the heaps are lean (`crate::texheap::lean`), in milliseconds: how long a pool made no heap for
+/// its streaming to count as calm, and how long an emptied heap stays in its pool, at the least.
+const REST_MS: u64 = 10_000;
+/// A pool that makes a heap this soon after giving one back gave it back too early: both times double,
+/// [`LONGER_MOST`] times at most, until it was calm for [`FORGET_MS`].
+const AGAIN_MS: u64 = 30_000;
+const LONGER_MOST: u32 = 4;
+const FORGET_MS: u64 = 600_000;
 /// Heaps emptied by one plan.
 const MOST_HEAPS: usize = 8;
 /// A batch: textures, bytes, slots to make again. One texture past a bound
@@ -123,15 +131,85 @@ fn slack(heaps: &[HeapFill]) -> u64 {
     2 * size + heaps.iter().map(|h| h.size).sum::<u64>() / 16
 }
 
+/// What a pool's heaps did lately, where they are lean: the highest number of its heaps (they count
+/// up) and when it was first seen, when a heap was last given back, and how often in a row one was
+/// wanted again soon after.
+#[derive(Default)]
+struct Room {
+    newest: u64,
+    made: u64,
+    gave: Option<u64>,
+    longer: u32,
+    /// The empty heaps: the count of pieces placed when first seen empty, and when that was.
+    empty: HashMap<u64, (u64, u64)>,
+}
+
+impl Room {
+    /// Looks at the pool's `heaps` at `now` (ms).
+    fn note(&mut self, heaps: &[HeapFill], now: u64) {
+        let newest = heaps.iter().map(|h| h.id).max().unwrap_or(0);
+        if newest > self.newest {
+            if self.gave.take_if(|gave| now < *gave + AGAIN_MS).is_some() {
+                self.longer = (self.longer + 1).min(LONGER_MOST);
+            }
+            (self.newest, self.made) = (newest, now);
+        } else if self.made + FORGET_MS <= now {
+            self.longer = 0;
+        }
+        let empty = std::mem::take(&mut self.empty);
+        self.empty = heaps
+            .iter()
+            .filter(|h| h.pieces == 0)
+            .map(|h| (h.id, empty.get(&h.id).copied().filter(|e| e.0 == h.placed).unwrap_or((h.placed, now))))
+            .collect();
+    }
+
+    fn rest(&self) -> u64 {
+        REST_MS << self.longer
+    }
+
+    /// Whether the pool made no heap for its time of rest.
+    fn calm(&self, now: u64) -> bool {
+        self.made + self.rest() <= now
+    }
+
+    /// The empty heap that goes back now: the one empty longest, once it rested, while more than
+    /// `reserve` are empty. One a look, so that what streaming left goes in steps.
+    fn goes(&self, reserve: usize, now: u64) -> Option<(u64, u64)> {
+        let (&id, &(placed, since)) = self.empty.iter().min_by_key(|&(id, e)| (e.1, *id))?;
+        (self.empty.len() > reserve && since + self.rest() <= now).then_some((id, placed))
+    }
+}
+
+/// `heaps` without the empty ones past the `reserve`, which are on their way back: their bytes are no
+/// free space to plan with.
+fn staying(heaps: &[HeapFill], reserve: usize) -> Vec<HeapFill> {
+    let mut left = reserve;
+    heaps
+        .iter()
+        .filter(|h| {
+            let stays = h.pieces > 0 || left > 0;
+            left -= usize::from(h.pieces == 0 && left > 0);
+            stays
+        })
+        .copied()
+        .collect()
+}
+
 /// The heaps to empty, by number, emptiest first: at most half taken,
 /// `may` be, while the pool keeps its [`slack`] and what they hold fits
 /// three quarters of the free space of the fuller heaps left (that space
 /// is in pieces). None unless two heaps can go.
-fn choose(heaps: &[HeapFill], may: impl Fn(u64) -> bool) -> Vec<u64> {
-    let slack = slack(heaps);
+///
+/// `tight`: the heaps are lean, the card is past its budget and the pool made no heap lately. It
+/// keeps one heap's bytes then, and one that can go is enough: with the slack
+/// alone two pools held up to 320 MB free on a card of 6 GB, for textures that
+/// did not come, and the system had other memory of the layer's in the PC's.
+fn choose(heaps: &[HeapFill], tight: bool, may: impl Fn(u64) -> bool) -> Vec<u64> {
     let mut left: u64 = heaps.iter().map(|h| h.free).sum();
     let size = heaps.iter().map(|h| h.size).max().unwrap_or(0);
-    if left < slack + 2 * size {
+    let (slack, least) = if tight { (size, 1) } else { (slack(heaps), 2) };
+    if left < slack + least * size {
         return Vec::new();
     }
     let mut order: Vec<&HeapFill> = heaps.iter().filter(|h| h.pieces > 0).collect();
@@ -261,7 +339,7 @@ fn movable(r: &Record, hosted: &Hosted, frame: u64) -> bool {
         && hosted.copied_before_any_reader()
         && hosted.moved().is_none_or(|at| at + STAY_FRAMES <= frame)
         && plain(hosted.desc())
-        && r.loaded.as_ref().is_none_or(|l| l.sent && l.unsent.is_none() && !l.had_object)
+        && r.loaded.as_ref().is_none_or(|l| l.sent && l.unsent.is_none() && !l.had_object && !l.owed)
 }
 
 /// The shown and the kept textures in the heaps `keys`. Goes through every
@@ -434,7 +512,8 @@ pub(super) fn submission() {
         STEPS[2].fetch_max(us, Ordering::Relaxed);
     }
     if !BUSY.load(Ordering::Acquire) && NEXT.load(Ordering::Relaxed) <= frame {
-        if short() {
+        // (Emptied heaps kept for a while go back on a card that has room again too.)
+        if short() || crate::texheap::lean() {
             BUSY.store(true, Ordering::Release);
             worker.unpark();
         } else {
@@ -487,11 +566,20 @@ fn short() -> bool {
     crate::cardmem::short()
 }
 #[cfg(not(test))]
+fn now_ms() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+#[cfg(not(test))]
+fn over() -> bool {
+    crate::cardmem::over()
+}
+#[cfg(not(test))]
 fn on(host: &crate::host::Host) -> bool {
     crate::cardmem::compacts(host)
 }
 #[cfg(test)]
-use tests::{clock, on, short};
+use tests::{clock, now_ms, on, over, short};
 
 /// The thread that looks and places; none with `LARP_TEXHEAP_COMPACT` off.
 fn worker() -> Option<&'static std::thread::Thread> {
@@ -535,6 +623,8 @@ fn worker() -> Option<&'static std::thread::Thread> {
 #[derive(Default)]
 struct Compactor {
     quiet: Quiet,
+    /// By pool, where the heaps are lean.
+    rooms: HashMap<u32, Room>,
     refused: Refused,
     /// Heaps emptied that may not have gone yet, and their size.
     leaving: BTreeMap<u64, u64>,
@@ -578,16 +668,30 @@ impl Compactor {
         let _zone = larp_tracy::zone!("mips: a look at the textures' heaps");
         let began = Instant::now();
         let frame = clock();
+        let lean = crate::texheap::lean();
         let mut keys = HashSet::new();
         let mut order = Vec::new();
         let mut heaps_now = Vec::new();
         for pool in crate::texheap::MOVABLE {
             let heaps = crate::texheap::heaps(pool);
             self.quiet.note(pool, &heaps, frame);
-            let chosen = choose(&heaps, |id| {
+            let may = |id| {
                 let key = heap_key(pool, id);
                 self.quiet.quiet(key, frame) && self.refused.may(key, frame)
-            });
+            };
+            let chosen = if lean {
+                let (now, reserve) = (now_ms(), crate::texheap::RESERVE[pool as usize]);
+                let room = self.rooms.entry(pool).or_default();
+                room.note(&heaps, now);
+                if let Some((id, placed)) = room.goes(reserve, now)
+                    && crate::texheap::let_go(pool, id, placed)
+                {
+                    room.gave = Some(now);
+                }
+                if short() { choose(&staying(&heaps, reserve), room.calm(now) && over(), may) } else { Vec::new() }
+            } else {
+                choose(&heaps, false, may)
+            };
             if !chosen.is_empty() {
                 crate::texheap::sort(pool);
             }
@@ -725,6 +829,14 @@ impl Compactor {
         let Some(before) = self.since.before.take() else { return };
         self.said = Some(Instant::now());
         tracing::info!("{}", self.said_as(before, pools()));
+        if crate::texheap::lean() {
+            let [ahead, not, gone] = crate::texheap::ahead();
+            let rest: Vec<u64> = crate::texheap::MOVABLE.iter().filter_map(|p| self.rooms.get(p)).map(|r| r.rest() / 1000).collect();
+            tracing::info!(
+                "streamed textures' heaps (LARP_TEXHEAP_LEAN): since the start {ahead} made ahead of need, {not} could not be; \
+                 {gone} given back after they rested; an emptied one rests {rest:?} s now"
+            );
+        }
     }
 
     fn said_as(&self, before: [u64; 3], now: [u64; 3]) -> String {

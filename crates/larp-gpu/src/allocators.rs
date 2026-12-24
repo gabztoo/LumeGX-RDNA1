@@ -143,6 +143,7 @@ impl Drop for Pooled {
         COUNTS[ALIVE].fetch_sub(1, Relaxed);
         COPIES.fetch_sub(u64::from(self.kind == COPY), Relaxed);
         crate::listguard::gone(&self.allocator);
+        crate::lastchanges::note(crate::lastchanges::Kind::AllocatorGone, 0);
     }
 }
 
@@ -158,8 +159,14 @@ impl Lease {
     /// The list was closed: the allocator may take another list.
     pub(crate) fn closed(&self) {
         if self.recording.swap(false, Relaxed) {
+            RECORDING.fetch_sub(1, Relaxed);
             lock(&self.pooled).recording = false;
         }
+    }
+
+    /// Whether its list was not closed yet.
+    pub(crate) fn recording(&self) -> bool {
+        self.recording.load(Relaxed)
     }
 
     /// The list did not close for want of memory: the allocator takes no
@@ -175,6 +182,7 @@ impl Drop for Lease {
         let mut state = lock(&self.pooled);
         if *self.recording.get_mut() {
             // (Not closed: its list may have had no memory.)
+            RECORDING.fetch_sub(1, Relaxed);
             state.recording = false;
             state.spoiled = true;
         }
@@ -333,21 +341,8 @@ thread_local! {
     };
 }
 
-/// Opens a list on an allocator of `kind` of this thread's (`with` resets a
-/// list onto it, or makes one on it): the lease it holds, and what `with`
-/// gave.
-fn open_with<T>(
-    kind: usize,
-    mut with: impl FnMut(&ID3D12CommandAllocator) -> windows::core::Result<T>,
-) -> windows::core::Result<(Lease, T)> {
-    // (No list, no frame: asked again where there was no memory for it.)
-    crate::shortmem::repeated("a command list to record into", || open_once(kind, &mut with))
-}
-
-fn open_once<T>(
-    kind: usize,
-    with: &mut impl FnMut(&ID3D12CommandAllocator) -> windows::core::Result<T>,
-) -> windows::core::Result<(Lease, T)> {
+/// Opens the closed list `list` on an allocator of `kind` of this thread's: the lease it holds.
+fn open_once(kind: usize, list: &ID3D12GraphicsCommandList) -> windows::core::Result<Lease> {
     let frame = crate::queue::presented();
     let pooled = TAKEN
         .try_with(|taken| -> windows::core::Result<Arc<Pooled>> {
@@ -380,9 +375,13 @@ fn open_once<T>(
             Ok(p)
         })?;
     let lease = Lease { pooled, recording: AtomicBool::new(true) };
+    RECORDING.fetch_add(1, Relaxed);
     COUNTS[LISTS].fetch_add(1, Relaxed);
-    let made = with(&lease.pooled.allocator)?;
-    Ok((lease, made))
+    crate::listguard::opened(list, &lease.pooled.allocator);
+    // SAFETY: a closed list of ours, onto an allocator of its type no other
+    // list is recording on.
+    unsafe { list.Reset(&lease.pooled.allocator, None) }?;
+    Ok(lease)
 }
 
 /// Claims `pooled` for a list to record on, if none is recording on it.
@@ -411,8 +410,10 @@ fn take(kind: usize, taken: bool, home: Option<&Arc<Home<Arc<Pooled>>>>) -> wind
                 return Err(windows::core::Error::empty());
             };
             crate::made::at(if kind == COPY { "copy command allocator" } else { "command allocator" }, 0);
+            let part = crate::firsttargets::timed(crate::firsttargets::Part::Allocators);
             // SAFETY: plain object creation.
             let allocator: ID3D12CommandAllocator = unsafe { host.device.CreateCommandAllocator(KINDS[kind]) }?;
+            drop(part);
             COUNTS[ALIVE].fetch_add(1, Relaxed);
             COPIES.fetch_add(u64::from(kind == COPY), Relaxed);
             Arc::new(Pooled {
@@ -431,25 +432,8 @@ fn take(kind: usize, taken: bool, home: Option<&Arc<Home<Arc<Pooled>>>>) -> wind
 /// thread's allocators: the lease it holds until its recording is done
 /// with. The list's earlier submission need not have finished.
 pub(crate) fn open(kind: usize, list: &ID3D12GraphicsCommandList) -> windows::core::Result<Lease> {
-    // SAFETY: a closed list of ours, onto an allocator of its type no other
-    // list is recording on.
-    open_with(kind, |allocator| {
-        crate::listguard::opened(list, allocator);
-        unsafe { list.Reset(allocator, None) }
-    })
-    .map(|(lease, ())| lease)
-}
-
-/// A new list of `kind`, open for recording on one of this thread's
-/// allocators, and its lease.
-pub(crate) fn create(kind: usize, device: &ID3D12Device) -> windows::core::Result<(Lease, ID3D12GraphicsCommandList)> {
-    // SAFETY: plain object creation, on an allocator of its type no other
-    // list is recording on.
-    open_with(kind, |allocator| {
-        let list: ID3D12GraphicsCommandList = unsafe { device.CreateCommandList(0, KINDS[kind], allocator, None) }?;
-        crate::listguard::opened(&list, allocator);
-        Ok(list)
-    })
+    // (No list, no frame: asked again where there was no memory for it.)
+    crate::shortmem::repeated("a command list to record into", || open_once(kind, list))
 }
 
 /// A new list of `kind`, closed, on no allocator ([`open`] opens it).
@@ -472,6 +456,14 @@ const ALIVE: usize = 4;
 /// host lists a submission did not send as they held nothing
 /// ([`skipped`]); and allocators alive.
 static COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// Lists open now, of every kind.
+static RECORDING: AtomicU64 = AtomicU64::new(0);
+
+/// Lists open now, of every kind: for `crate::listpool`'s line.
+pub(crate) fn recording() -> u64 {
+    RECORDING.load(Relaxed)
+}
 
 /// Of [`ALIVE`], the copy queue's.
 static COPIES: AtomicU64 = AtomicU64::new(0);

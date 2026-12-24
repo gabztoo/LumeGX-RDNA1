@@ -3,6 +3,7 @@
 //! [`dump_stacks_on_schedule`], to find what a title waits on.
 
 use std::ffi::c_void;
+use std::fmt::Write as _;
 
 use windows_sys::Wdk::System::Threading::{
     NtQueryInformationThread, ThreadBasicInformation, ThreadQuerySetWin32StartAddress,
@@ -70,6 +71,39 @@ struct Aligned(CONTEXT);
 /// only while its context is read and unwound into a buffer allocated
 /// beforehand (it may hold the heap lock).
 pub fn dump_stacks() {
+    let ids = other_threads();
+    eprintln!("larp: stacks of {} threads", ids.len());
+    for id in ids {
+        // SAFETY: opens a thread of our own process.
+        let thread = unsafe {
+            OpenThread(
+                THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION,
+                0,
+                id,
+            )
+        };
+        if thread.is_null() {
+            continue;
+        }
+        let (frames, (priority, base)) = frames_of(thread);
+        // (One write a thread: the log is a pipe or a file without a buffer, and every piece of a
+        // line would be a write of its own, with the title's threads waiting for the same lock.)
+        let mut text = format!(
+            "  thread {id} \"{}\" start {} priority {priority} (base {base})\n",
+            name_of(thread),
+            locate(start_of(thread))
+        );
+        for (i, pc) in frames.into_iter().enumerate() {
+            let _ = writeln!(text, "    #{i:<2} {}", locate(pc as usize));
+        }
+        eprint!("{text}");
+        // SAFETY: we opened it.
+        unsafe { CloseHandle(thread) };
+    }
+}
+
+/// This process's threads but the calling one.
+fn other_threads() -> Vec<u32> {
     // SAFETY: plain queries and a snapshot of this process's threads.
     let (me, process, snapshot) = unsafe {
         (
@@ -79,7 +113,7 @@ pub fn dump_stacks() {
         )
     };
     if snapshot == INVALID_HANDLE_VALUE {
-        return;
+        return Vec::new();
     }
     let mut ids = Vec::new();
     // SAFETY: zeroed is a valid THREADENTRY32; its size is set before use.
@@ -96,31 +130,75 @@ pub fn dump_stacks() {
     }
     // SAFETY: we opened it.
     unsafe { CloseHandle(snapshot) };
-    eprintln!("larp: stacks of {} threads", ids.len());
-    for id in ids {
+    ids
+}
+
+/// A thread that waits below one of the places asked for ([`waiting_in`]).
+pub struct Waiting {
+    pub thread: u32,
+    pub name: String,
+    /// The return address found.
+    pub at: usize,
+    /// What the caller's registers may have held as it called: the registers a call keeps, and
+    /// what lies on the stack below the return address, where the called functions saved them.
+    pub held: Vec<u64>,
+}
+
+/// How much of a thread's stack [`waiting_in`] looks at: a wait is a few calls deep.
+const NEAR: usize = 16 << 10;
+
+/// The threads with one of the return addresses `at` in the last 16 KB of their stacks. Each is
+/// suspended only while its registers and those bytes are read; nothing is written.
+pub fn waiting_in(at: &[usize]) -> Vec<Waiting> {
+    let mut found = Vec::new();
+    let mut near = [0u64; NEAR / 8];
+    for id in other_threads() {
         // SAFETY: opens a thread of our own process.
-        let thread = unsafe {
-            OpenThread(
-                THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION,
-                0,
-                id,
-            )
-        };
+        let thread = unsafe { OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, 0, id) };
         if thread.is_null() {
             continue;
         }
-        let (frames, (priority, base)) = frames_of(thread);
-        eprintln!(
-            "  thread {id} \"{}\" start {} priority {priority} (base {base})",
-            name_of(thread),
-            locate(start_of(thread))
-        );
-        for (i, pc) in frames.into_iter().enumerate() {
-            eprintln!("    #{i:<2} {}", locate(pc as usize));
+        // SAFETY: zeroed is a valid CONTEXT.
+        let mut context = Aligned(unsafe { std::mem::zeroed() });
+        context.0.ContextFlags = CONTEXT_FULL_AMD64;
+        let mut read = 0;
+        // SAFETY: as in `frames_of`: nothing between suspend and resume allocates or takes a lock;
+        // the kernel reads no further than there is memory.
+        unsafe {
+            if SuspendThread(thread) != u32::MAX {
+                if GetThreadContext(thread, &mut context.0) != 0 {
+                    // (What is left of the stack may be less: at the least up to the page's end.)
+                    let rsp = context.0.Rsp as usize;
+                    for size in [NEAR, NEAR / 2, 4096, 4096 - rsp % 4096] {
+                        let ok = ReadProcessMemory(GetCurrentProcess(), rsp as _, near.as_mut_ptr().cast(), size, &mut read);
+                        if ok != 0 {
+                            break;
+                        }
+                        read = 0;
+                    }
+                }
+                ResumeThread(thread);
+            }
+        }
+        if let Some(n) = near[..read / 8].iter().position(|&word| at.contains(&(word as usize))) {
+            let c = &context.0;
+            let mut held = vec![c.Rsi, c.Rdi, c.Rbx, c.Rbp, c.R12, c.R13, c.R14, c.R15];
+            held.extend(near[..n].iter().rev());
+            found.push(Waiting { thread: id, name: name_of(thread), at: near[n] as usize, held });
         }
         // SAFETY: we opened it.
         unsafe { CloseHandle(thread) };
     }
+    found
+}
+
+/// This process's memory at `at` into `to`, read by the system: `false` where there is none, and no
+/// fault.
+pub fn read_memory(at: usize, to: &mut [u8]) -> bool {
+    let mut read = 0;
+    // SAFETY: the kernel checks the address; the output is ours.
+    let ok = unsafe { ReadProcessMemory(GetCurrentProcess(), at as *const c_void, to.as_mut_ptr().cast(), to.len(), &mut read) };
+    ok != 0 && read == to.len()
 }
 
 /// The thread's frames and its current and base scheduling priority (0-31).

@@ -29,20 +29,25 @@ pub fn on() -> bool {
 }
 
 /// The cap the layer sets instead of the title's (`LARP_LOCAL_SHADOW_CAP`, 1 to
-/// 20), if any. The slots are 20 and their maps are made for 20 lights, so a
-/// cap up to 20 needs no memory.
+/// [`MOST_LIGHTS`]), if any.
 pub fn cap() -> Option<u8> {
     static CAP: std::sync::OnceLock<Option<u8>> = std::sync::OnceLock::new();
     *CAP.get_or_init(|| {
         let value = std::env::var("LARP_LOCAL_SHADOW_CAP").ok()?;
-        match value.trim().parse::<u8>() {
-            Ok(n @ 1..=20) => Some(n),
-            _ => {
-                tracing::warn!("LARP_LOCAL_SHADOW_CAP={value}: not 1 to 20, the title's cap stays");
-                None
-            }
+        let cap = cap_of(&value);
+        if cap.is_none() {
+            tracing::warn!("LARP_LOCAL_SHADOW_CAP={value}: not 1 to {MOST_LIGHTS}, the title's cap stays");
         }
+        cap
     })
+}
+
+/// The most lights a cap may let in. The title keeps 20 slots, but its list of the slots in use has room for 16: with
+/// a cap of 20 the light on the ground jumped from frame to frame under a still camera.
+const MOST_LIGHTS: u8 = 16;
+
+fn cap_of(value: &str) -> Option<u8> {
+    value.trim().parse().ok().filter(|n| (1..=MOST_LIGHTS).contains(n))
 }
 
 /// The hold when `LARP_SHADOW_HOLD` is unset, in milliseconds.
@@ -241,6 +246,12 @@ mod tests {
         // without a live slot 3, 4 then 1; fading 1; any slot: gained 3 then 1 (5), lost
         // none; in use 3 + 4; off 1 + 1.
         assert_eq!(c, [2, 4, 1, 5, 8, 3, 1, 4, 7, 2]);
+    }
+
+    #[test]
+    fn a_cap_lets_in_no_more_lights_than_the_title_lists() {
+        assert_eq!(["1", " 12 ", "16"].map(cap_of), [Some(1), Some(12), Some(16)]);
+        assert_eq!(["0", "17", "20", "many", ""].map(cap_of), [None; 5]);
     }
 
     #[test]

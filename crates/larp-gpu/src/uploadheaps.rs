@@ -68,15 +68,21 @@ fn should_ask(build: u32, wine: bool, switch: Option<&str>) -> Result<(), OptIn>
     Ok(())
 }
 
+/// The names besides `dxgi.dll` and `d3d12.dll` under which OptiScaler is put beside a game. Other
+/// mods that never touch Direct3D use them too, so they count only with its files there.
+const OPTISCALER_AS: [&str; 6] = ["winmm.dll", "version.dll", "dbghelp.dll", "wininet.dll", "winhttp.dll", "optiscaler.dll"];
+
 /// The `dxgi.dll` or `d3d12.dll` among the loaded `modules` (full paths) that
-/// lies in `folder` itself, whatever the case of either. Windows' own lies in
-/// its system folder.
-fn proxy_beside<'a>(folder: &str, modules: &'a [String]) -> Option<&'a str> {
+/// lies in `folder` itself, whatever the case of either; with `optiscaler`'s files in it, one of
+/// [`OPTISCALER_AS`] as well. Windows' own lies in its system folder.
+fn proxy_beside<'a>(folder: &str, modules: &'a [String], optiscaler: bool) -> Option<&'a str> {
     let plain = |path: &str| path.trim_start_matches(r"\\?\").replace('/', r"\").to_lowercase();
     let folder = plain(folder);
     let folder = folder.trim_end_matches('\\');
     modules.iter().map(String::as_str).find(|module| {
-        plain(module).rsplit_once('\\').is_some_and(|(dir, name)| dir == folder && matches!(name, "dxgi.dll" | "d3d12.dll"))
+        plain(module).rsplit_once('\\').is_some_and(|(dir, name)| {
+            dir == folder && (matches!(name, "dxgi.dll" | "d3d12.dll") || optiscaler && OPTISCALER_AS.contains(&name))
+        })
     })
 }
 
@@ -110,18 +116,35 @@ pub(crate) fn own_folder() -> Option<std::path::PathBuf> {
 }
 
 /// The `dxgi.dll` or `d3d12.dll` of another program that runs from our own
-/// folder (OptiScaler, say), by its name. Read once: such a file is loaded with
+/// folder (OptiScaler, say, that one under its other names too), by its name. Read once: such a file is loaded with
 /// the process, before the first device.
 pub fn proxy() -> Option<&'static str> {
     static PROXY: OnceLock<Option<String>> = OnceLock::new();
     PROXY
         .get_or_init(|| {
-            let folder = own_folder()?.to_string_lossy().into_owned();
+            let folder = own_folder()?;
+            let optiscaler = folder.join("OptiScaler.ini").exists() || folder.join("OptiScaler").is_dir();
             let modules = loaded_modules();
-            let path = proxy_beside(&folder, &modules)?;
+            let path = proxy_beside(&folder.to_string_lossy(), &modules, optiscaler)?;
             Some(path.rsplit('\\').next().unwrap_or(path).to_owned())
         })
         .as_deref()
+}
+
+/// Whether a way of showing pictures that other programs' hooks have not been tried
+/// with (`what`, for the log, by its switch `switch`) is taken: `asked`, and no
+/// [`proxy`]. OptiScaler and the like stand between us and every present and every
+/// change of the swap chain's buffers.
+pub(crate) fn without_proxy(asked: bool, what: &str, switch: &str) -> bool {
+    alone(asked, proxy(), what, switch)
+}
+
+fn alone(asked: bool, proxy: Option<&str>, what: &str, switch: &str) -> bool {
+    let Some(proxy) = proxy.filter(|_| asked) else { return asked };
+    tracing::info!(
+        "{what}: off, as in 1.0.13, as a {proxy} beside LumeGX is loaded (another program's, such as OptiScaler); {switch} does not change that"
+    );
+    false
 }
 
 /// Windows' build number (`RtlGetVersion`, which no compatibility shim
@@ -198,19 +221,19 @@ pub(crate) fn opt_in() -> OptIn {
 
 #[cfg(test)]
 mod tests {
-    use super::{NATIVE_FROM_BUILD, OptIn, loaded_modules, own_folder, proxy_beside, should_ask};
+    use super::{alone, NATIVE_FROM_BUILD, OptIn, loaded_modules, own_folder, proxy_beside, should_ask};
 
     #[test]
     fn a_proxy_is_a_dxgi_or_d3d12_in_our_own_folder_only() {
         let list = |paths: &[&str]| paths.iter().map(|p| (*p).to_owned()).collect::<Vec<_>>();
         let bin = r"D:\Games\LumeGX\bin";
         let windows = [r"D:\Games\LumeGX\bin\larp.exe", r"C:\WINDOWS\System32\dxgi.dll", r"C:\Windows\SYSTEM32\d3d12.dll"];
-        assert_eq!(proxy_beside(bin, &list(&windows)), None, "Windows' own");
+        assert_eq!(proxy_beside(bin, &list(&windows), false), None, "Windows' own");
         for proxy in [r"D:\Games\LumeGX\bin\dxgi.dll", r"d:\games\lumegx\BIN\DXGI.DLL", r"\\?\D:\Games\LumeGX\bin\D3D12.dll"] {
             let mut with = list(&windows);
             with.push(proxy.to_owned());
-            assert_eq!(proxy_beside(bin, &with), Some(proxy));
-            assert_eq!(proxy_beside(&format!(r"\\?\{bin}\"), &with), Some(proxy));
+            assert_eq!(proxy_beside(bin, &with, false), Some(proxy));
+            assert_eq!(proxy_beside(&format!(r"\\?\{bin}\"), &with, false), Some(proxy));
         }
         // The Agility SDK's files, a folder below or beside, another name.
         let others = [
@@ -220,8 +243,21 @@ mod tests {
             r"D:\Games\LumeGX\bin\nvngx.dll",
             r"dxgi.dll",
         ];
-        assert_eq!(proxy_beside(bin, &list(&others)), None);
-        assert_eq!(proxy_beside("", &list(&windows)), None);
+        assert_eq!(proxy_beside(bin, &list(&others), false), None);
+        assert_eq!(proxy_beside("", &list(&windows), false), None);
+        // OptiScaler under another name: known by its files, as other mods take such names too.
+        let named = list(&[r"C:\Windows\System32\version.dll", r"D:\Games\LumeGX\bin\Version.dll"]);
+        assert_eq!(proxy_beside(bin, &named, false), None);
+        assert_eq!(proxy_beside(bin, &named, true), Some(r"D:\Games\LumeGX\bin\Version.dll"));
+        assert_eq!(proxy_beside(bin, &list(&windows), true), None);
+    }
+
+    #[test]
+    fn beside_a_proxy_what_was_not_tried_with_one_is_off() {
+        assert!(alone(true, None, "a thing", "LARP_X") && !alone(false, None, "a thing", "LARP_X"));
+        for proxy in ["dxgi.dll", "D3D12.dll"] {
+            assert!(!alone(true, Some(proxy), "a thing", "LARP_X") && !alone(false, Some(proxy), "a thing", "LARP_X"));
+        }
     }
 
     #[test]
@@ -229,7 +265,7 @@ mod tests {
         let exe = std::env::current_exe().unwrap().to_string_lossy().to_lowercase();
         let modules = loaded_modules();
         assert!(modules.iter().any(|m| m.to_lowercase() == exe), "{exe} in {modules:?}");
-        assert_eq!(proxy_beside(&own_folder().unwrap().to_string_lossy(), &modules), None);
+        assert_eq!(proxy_beside(&own_folder().unwrap().to_string_lossy(), &modules, false), None);
         assert_eq!(super::proxy(), None);
     }
 

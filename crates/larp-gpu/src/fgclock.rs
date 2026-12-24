@@ -12,6 +12,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 
 use crate::fgdrain;
+use crate::fgplace::{Pairs, Places, Sent, Way};
 
 /// Lists noted at once at most; one more is not timed.
 const SLOTS: u32 = 64;
@@ -25,12 +26,24 @@ pub(crate) enum What {
 }
 
 struct Noted {
+    /// The frame it is of, and how it was sent if a picture that waited.
+    frame: u64,
+    place: Option<Sent>,
+    /// How it was sent, if a picture.
+    way: Option<Way>,
     fence: ID3D12Fence,
     value: u64,
     slot: u32,
     what: What,
     /// The card's clock as the list was sent.
     sent: Option<u64>,
+}
+
+/// What of a clock a test keeps ([`Clock::leak`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum ClockPart {
+    Readback,
+    Queries,
 }
 
 pub(crate) struct Clock {
@@ -41,6 +54,8 @@ pub(crate) struct Clock {
     next: u32,
     noted: VecDeque<Noted>,
     counts: Counts,
+    places: Places,
+    pairs: Pairs,
 }
 
 // SAFETY: free-threaded objects, and a mapping used by whoever holds it.
@@ -53,6 +68,8 @@ pub(crate) struct Counts {
     /// The end of the last generation whose first picture is still to come.
     made: Option<u64>,
     shown: Option<u64>,
+    /// The last frame with its first picture on the screen, and when it was.
+    first: Option<(u64, u64)>,
     /// Between two pictures, milliseconds.
     pub(crate) steps: Vec<f64>,
     /// Generating, and the wait of its first picture: summed, the longest, how many.
@@ -70,6 +87,19 @@ fn add(to: &mut (f64, f64, u32), ms: f64) {
 }
 
 impl Counts {
+    /// A picture of `frame` was in its buffer at `at`, in the order they were sent:
+    /// what it says of the title's lists before it.
+    fn place(&mut self, frame: u64, first: bool, place: Option<Sent>, at: u64, places: &mut Places) {
+        let ms = |since: u64| at.saturating_sub(since) as f64 / self.ticks_a_ms;
+        if first {
+            if let Some((_, before)) = self.first.replace((frame, at)) {
+                places.interval(ms(before));
+            }
+        } else if let (Some(sent), Some((_, since))) = (place, self.first.filter(|f| f.0 == frame)) {
+            places.landed(sent, ms(since));
+        }
+    }
+
     /// A list of ours ran from `from` to `to`, in ticks; in the order they were sent.
     fn note(&mut self, what: What, sent: Option<u64>, from: u64, to: u64) {
         let ms = |a: u64, b: u64| b.saturating_sub(a) as f64 / self.ticks_a_ms;
@@ -98,7 +128,7 @@ impl Counts {
     }
 
     pub(crate) fn take(&mut self) -> Counts {
-        let next = Counts { ticks_a_ms: self.ticks_a_ms, made: self.made, shown: self.shown, shortest: self.shortest, ..Counts::default() };
+        let next = Counts { ticks_a_ms: self.ticks_a_ms, made: self.made, shown: self.shown, first: self.first, shortest: self.shortest, ..Counts::default() };
         std::mem::replace(self, next)
     }
 }
@@ -124,6 +154,7 @@ impl Clock {
             };
             let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
             device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut back).ok()?;
+            crate::host::name_kind(back.as_ref()?, || "frame generation's clock readback".to_owned());
             back.as_ref()?.Map(0, None, Some(&mut read)).ok()?;
             let ticks = queue.GetTimestampFrequency().ok()?;
             Some(Clock {
@@ -133,9 +164,26 @@ impl Clock {
                 read: read.cast(),
                 next: 0,
                 noted: VecDeque::new(),
+                places: Places::default(),
+                pairs: Pairs::default(),
                 counts: Counts { ticks_a_ms: ticks as f64 / 1e3, ..Counts::default() },
             })
         }
+    }
+
+    /// For a test: `part` is never let go.
+    pub(crate) fn leak(&self, part: ClockPart) {
+        match part {
+            ClockPart::Readback => std::mem::forget(self.back.clone()),
+            ClockPart::Queries => std::mem::forget(self.stamps.clone()),
+        }
+    }
+
+    /// Every list has run and nothing is told of them: as new, with the same heap and buffer.
+    pub(crate) fn anew(&mut self) {
+        self.noted.clear();
+        self.places = Places::default();
+        self.counts = Counts { ticks_a_ms: self.counts.ticks_a_ms, ..Counts::default() };
     }
 
     /// At the start of an open list: the place of its two stamps, if one is free.
@@ -162,6 +210,20 @@ impl Clock {
 
     /// The list was sent, with `value` signalled on `fence` behind it.
     pub(crate) fn sent(&mut self, slot: Option<u32>, what: What, fence: &ID3D12Fence, value: u64) {
+        self.sent_of(slot, what, fence, value, 0, None, None);
+    }
+
+    /// [`Clock::sent`] for a picture of `frame`, and how one that waited was sent.
+    pub(crate) fn sent_of(
+        &mut self,
+        slot: Option<u32>,
+        what: What,
+        fence: &ID3D12Fence,
+        value: u64,
+        frame: u64,
+        place: Option<Sent>,
+        way: Option<Way>,
+    ) {
         let Some(slot) = slot else { return };
         let sent = (what == What::Shown { first: false })
             .then(|| {
@@ -170,7 +232,7 @@ impl Clock {
                 unsafe { self.queue.GetClockCalibration(&mut card, &mut ours) }.ok().map(|()| card)
             })
             .flatten();
-        self.noted.push_back(Noted { fence: fence.clone(), value, slot, what, sent });
+        self.noted.push_back(Noted { frame, place, way, fence: fence.clone(), value, slot, what, sent });
     }
 
     /// What the lists run by now say.
@@ -182,11 +244,33 @@ impl Clock {
                     break;
                 }
                 let at = self.read.add(n.slot as usize * 2);
-                self.counts.note(n.what, n.sent, at.read_volatile(), at.add(1).read_volatile());
+                let (from, to) = (at.read_volatile(), at.add(1).read_volatile());
+                let steps = self.counts.steps.len();
+                self.counts.note(n.what, n.sent, from, to);
+                if let Some(way) = n.way {
+                    self.pairs.shown(way, self.counts.steps.get(steps).copied());
+                }
+                if let What::Shown { first } = n.what {
+                    self.counts.place(n.frame, first, n.place, to, &mut self.places);
+                }
             }
             self.noted.pop_front();
         }
         &mut self.counts
+    }
+}
+
+impl Clock {
+    /// How the pictures in close pairs were sent, since the last call.
+    pub(crate) fn pairs(&mut self) -> Pairs {
+        self.counts();
+        self.pairs.take()
+    }
+
+    /// Where the pictures that wait go among the title's lists, by the lists run by now.
+    pub(crate) fn places(&mut self) -> &Places {
+        self.counts();
+        &self.places
     }
 }
 

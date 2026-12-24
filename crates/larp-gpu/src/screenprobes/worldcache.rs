@@ -302,7 +302,7 @@ pub(crate) fn emitters(list: &HostList, views: &Views) -> bool {
     }
     constants[20] = u32::from(log_on());
     constants[21] = WC_READ;
-    let (cpu, t) = pass.table(&host.device);
+    let (cpu, t) = pass.table_for(list, &host.device);
     crate::list::uses(list, exposure, 0x40);
     // SAFETY: a slot of our heap (t5); a live texture.
     unsafe {
@@ -378,7 +378,6 @@ pub(super) fn fill(list: &HostList, pass: &Pass, list7: &ID3D12GraphicsCommandLi
         }
         return;
     };
-    let cells = STORE_SLOTS as u32;
     let spare = [u32::from(log_on())];
     crate::cardzones::own(list, "layer: screen probes, light store fill");
     barrier(list7, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING);
@@ -391,19 +390,24 @@ pub(super) fn fill(list: &HostList, pass: &Pass, list7: &ID3D12GraphicsCommandLi
         // whether it is bound (`trace_bits`), and the trace bound the same store at u7.
         l.SetComputeRootUnorderedAccessView(P_WORDS, store.GetGPUVirtualAddress());
         l.SetComputeRootShaderResourceView(P_COLOURS, c.consts.gpu());
+        // The fill's dispatch, in the trace's buffer of them, which the trace is done with.
+        histfill::use_list(list7, &pass.trace.args, false);
+        l.SetComputeRootUnorderedAccessView(P_TARGET, pass.trace.args.GetGPUVirtualAddress());
         l.SetPipelineState(&cache[0]);
         l.Dispatch(1, 1, 1);
+        histfill::use_list(list7, &pass.trace.args, true);
+        l.SetComputeRootUnorderedAccessView(P_TARGET, store.GetGPUVirtualAddress());
     }
     barrier(list7, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING);
     // SAFETY: as above.
     unsafe {
         l.SetPipelineState(&cache[1]);
-        l.Dispatch(cells.div_ceil(64), 1, 1);
+        l.ExecuteIndirect(&pass.trace.dispatch, 1, &pass.trace.args, 0, None, 0);
     }
     list.keep(store);
     list.hold_copy(&c.consts.shadow);
     static SAID: std::sync::Once = std::sync::Once::new();
-    SAID.call_once(|| tracing::info!(cells, "screen probes: the light store written from our probes (LARP_PROBE_WORLD_CACHE)"));
+    SAID.call_once(|| tracing::info!("screen probes: the light store written from our probes (LARP_PROBE_WORLD_CACHE)"));
     if log_on() {
         barrier(list7, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING);
         counts(list, pass, list7, &cache[2]);
@@ -505,7 +509,7 @@ fn readback(device: &ID3D12Device) -> Option<ID3D12Resource> {
         )
     };
     result.map_err(|e| tracing::warn!(error = %e, "screen probes: the light store log's readback could not be made")).ok()?;
-    made
+    made.inspect(|b| crate::host::name_kind(b, || "screen probes: the light store log's readback".to_owned()))
 }
 
 /// The pipelines of the room's mean, the fill, the log's zeroing and the emitters, from the pass's text with the
@@ -595,6 +599,17 @@ pub(super) mod tests {
             let b = crate::host::compile(&on, entry, s!("cs_5_1")).expect("compiles");
             assert_eq!(a, b, "the store's part changed a program of the pass");
         }
+    }
+
+    /// The window's numbers reach an address of a root view: they are read in one place, which holds them.
+    #[test]
+    fn the_windows_numbers_are_held_where_they_are_read() {
+        let part = include_str!("../screenprobes_cache.hlsli");
+        assert_eq!(part.matches("wc_consts.Load(0x730)").count(), 1);
+        assert_eq!(part.matches("wc_consts.Load2(0x58c)").count(), 1);
+        assert_eq!(part.matches("= wc_window(n);").count(), 2);
+        // The last level's words lie inside what a buffer must have to be taken.
+        assert!(0x594 + 16 * 7 + 16 <= CONSTS_BYTES as usize && 0x5e4 + 16 * 7 + 16 <= CONSTS_BYTES as usize);
     }
 
     /// The title's curve on the CPU against the checks by hand of the title's code with the luminance forced to 50:
@@ -706,7 +721,11 @@ pub(super) mod tests {
     }
 
     impl Card {
+        /// `LARP_BENCH_WARP=1`: on Windows' software device ([`Card::software`]).
         pub(in crate::screenprobes) fn new() -> Card {
+            if std::env::var("LARP_BENCH_WARP").is_ok_and(|v| v == "1") {
+                return Card::software();
+            }
             Card::of(Card::fast())
         }
 
@@ -742,16 +761,19 @@ pub(super) mod tests {
                 let adapter: IDXGIAdapter = factory.EnumWarpAdapter().expect("the software adapter");
                 let mut device: Option<ID3D12Device> = None;
                 D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device).expect("a device");
-                Card::of(device.expect("a device"))
+                Card::with(device.expect("a device"), D3D12_COMMAND_QUEUE_FLAG_DISABLE_GPU_TIMEOUT)
             }
         }
 
         fn of(device: ID3D12Device) -> Card {
+            Card::with(device, D3D12_COMMAND_QUEUE_FLAG_NONE)
+        }
+        fn with(device: ID3D12Device, flags: D3D12_COMMAND_QUEUE_FLAGS) -> Card {
             // SAFETY: plain creations.
             unsafe {
                 let pass = Pass::new(&device).expect("the pass");
                 let queue: ID3D12CommandQueue =
-                    device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() }).expect("a queue");
+                    device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, Flags: flags, ..Default::default() }).expect("a queue");
                 let alloc: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).expect("an allocator");
                 let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).expect("a list");
                 let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("a fence");
@@ -908,6 +930,7 @@ pub(super) mod tests {
                     }
                     std::thread::yield_now();
                 }
+                self.device.GetDeviceRemovedReason().expect("the device stays");
                 self.alloc.Reset().expect("reset");
                 self.list.Reset(&self.alloc, None).expect("reset");
             }
@@ -1385,7 +1408,7 @@ pub(super) mod tests {
     fn the_store_loop_converges() {
         let text = super::super::source_with(false, false, &["WORLD_CACHE"]);
         let card = Card::new();
-        let [trace_p, room, fill] = [s!("trace"), s!("cache_room"), s!("cache_fill")].map(|e| card.pso(&text, e));
+        let [frame_p, lists_p, trace_p, room, fill] = [s!("trace_frame"), s!("trace_lists"), s!("trace"), s!("cache_room"), s!("cache_fill")].map(|e| card.pso(&text, e));
         // Probes 1.5 m ahead, normal +y (away from the camera, toward the wall).
         let (records, tiles, probes) = base_records(1.5, 127 | (255 << 8) | (127 << 16), (32, 4));
         let (k, eighth) = (2.0f32, 0.125f32);
@@ -1486,6 +1509,8 @@ pub(super) mod tests {
         };
         let frames = |n: u32| {
             for _ in 0..n {
+                card.go(table, &traced, &c, &frame_p, 1);
+                card.go(table, &traced, &c, &lists_p, probes.div_ceil(64));
                 card.go(table, &traced, &c, &trace_p, probes);
                 card.go(table, &filled, &c, &room, 1);
                 card.go(table, &filled, &c, &fill, CELLS.div_ceil(64));
@@ -1583,6 +1608,127 @@ pub(super) mod tests {
         // The buffers leave their unordered-access use with the run, before they are copied from.
         card.run();
         (card.read(&worked, 0, bytes as u64), card.read(&after, 0, bytes as u64))
+    }
+
+    /// The fill as it is recorded in a frame ([`super::super::histfill::rounds`]) over the images, `lean`: over the
+    /// listed tiles. What the images hold after it (light, count), how many tiles were listed, and the card's
+    /// milliseconds (the median of several runs over the same images).
+    fn history_rounds(card: &Card, w: u32, h: u32, images: [&[u8]; 3], reach: u32, rooms: Option<&[u8]>, lean: bool) -> (Vec<u8>, u32, f32) {
+        use super::super::histfill::{Fill, SOURCE, list_bytes, rounds};
+        let fill = Fill::new(&card.device, &card.pass).expect("the fill's pipelines");
+        let inspect = card.pso(
+            &format!("{SOURCE}\n[numthreads(8, 8, 1)] void inspect(uint3 id : SV_DispatchThreadID) {{ if (id.x < width && id.y < height) words.Store2((id.y * width + id.x) * 8, uint2(light[id.xy], counts[id.xy])); }}"),
+            s!("inspect"),
+        );
+        let none = vec![0u8; (w * h * 8) as usize];
+        let rooms_t = card.texture(w, h, DXGI_FORMAT_R32G32_UINT, 8, rooms.unwrap_or(&none), false);
+        let depth = card.texture(w, h, DXGI_FORMAT_R16_FLOAT, 2, images[2], true);
+        let bytes = u64::from(w * h * 8);
+        let (scratch, after) = (card.buffer(&vec![0xff; bytes as usize]), card.buffer(&vec![0; bytes as usize]));
+        let tiles = card.buffer(&vec![0xff; list_bytes(w, h) as usize]);
+        let list7: ID3D12GraphicsCommandList7 = card.list.cast().expect("enhanced barriers");
+        let mut heap: Option<ID3D12QueryHeap> = None;
+        // SAFETY: a plain creation.
+        unsafe { card.device.CreateQueryHeap(&D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: 2, NodeMask: 0 }, &mut heap).expect("queries") };
+        let heap = heap.expect("queries");
+        let stamps = card.made(D3D12_HEAP_TYPE_READBACK, 16, false, D3D12_RESOURCE_STATE_COPY_DEST);
+        let mut took = Vec::new();
+        for _ in 0..9 {
+            let light = card.texture(w, h, DXGI_FORMAT_R32_UINT, 4, images[0], true);
+            let counts = card.texture(w, h, DXGI_FORMAT_R8_UINT, 1, images[1], true);
+            let (cpu, table) = card.pass.table(&card.device);
+            let at = |k: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu + (k * card.pass.step) as usize };
+            // SAFETY: slots of the test's heap; textures and buffers live through the run; an open list.
+            unsafe {
+                card.device.CreateUnorderedAccessView(&light, None::<&ID3D12Resource>, Some(&uav(DXGI_FORMAT_R32_UINT)), at(3));
+                card.device.CreateUnorderedAccessView(&counts, None::<&ID3D12Resource>, Some(&uav(DXGI_FORMAT_R8_UINT)), at(4));
+                card.device.CreateUnorderedAccessView(&depth, None::<&ID3D12Resource>, Some(&uav(DXGI_FORMAT_R16_FLOAT)), at(8));
+                card.device.CreateShaderResourceView(&rooms_t, Some(&srv(DXGI_FORMAT_R32G32_UINT, 0)), at(1));
+                let list = tiles.GetGPUVirtualAddress();
+                bind(&card.list, &card.pass, table, &[(P_WORDS, scratch.GetGPUVirtualAddress()), (P_RECORDS, list), (P_LAMPS, list)]);
+                card.list.EndQuery(&heap, D3D12_QUERY_TYPE_TIMESTAMP, 0);
+                rounds(&card.list, &list7, &fill, (w, h), reach, 0, lean.then_some(&tiles));
+                barrier(&list7, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_ALL_SHADING);
+                card.list.EndQuery(&heap, D3D12_QUERY_TYPE_TIMESTAMP, 1);
+                card.list.ResolveQueryData(&heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, &stamps, 0);
+                card.list.SetComputeRootUnorderedAccessView(P_WORDS, after.GetGPUVirtualAddress());
+                card.list.SetPipelineState(&inspect);
+                card.list.Dispatch(w.div_ceil(8), h.div_ceil(8), 1);
+            }
+            card.run();
+            // SAFETY: a readback buffer of two timestamps, written by the run just waited for.
+            unsafe {
+                let mut p = std::ptr::null_mut();
+                stamps.Map(0, None, Some(&mut p)).expect("mapped");
+                let t = std::slice::from_raw_parts(p.cast::<u64>(), 2);
+                took.push((t[1] - t[0]) as f32 / card.queue.GetTimestampFrequency().expect("a rate") as f32 * 1e3);
+                stamps.Unmap(0, None);
+            }
+        }
+        took.sort_by(f32::total_cmp);
+        let n = card.read(&tiles, 24, 4);
+        (card.read(&after, 0, bytes), u32::from_le_bytes(n.try_into().unwrap()), took[took.len() / 2])
+    }
+
+    /// Over the listed tiles the fill leaves the images as it does over the whole picture, to the bit: on ground with no
+    /// pixel open to it (an empty list), with one in every tile, with uncovered strips, on noise, on a picture that
+    /// is no whole number of tiles, near and far and with rooms marked; and on recorded images
+    /// (`LARP_TEST_HISTORY_FILL`, as [`history_fill_on_recorded_images`]).
+    #[test]
+    #[ignore = "needs a D3D12 device with R8_UINT and R16_FLOAT typed UAV loads"]
+    fn the_listed_fill_leaves_what_the_whole_one_does() {
+        let card = Card::new();
+        let e5 = |v: u32| (v & 511) | (((v * 7) & 511) << 9) | (((v * 13) & 511) << 18) | ((18 + v % 7) << 27);
+        let mut seed = 12345u32;
+        let mut noise = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        type Image = (Vec<u8>, Vec<u8>, Vec<u8>);
+        let mut image = |w: u32, h: u32, kind: &dyn Fn(u32, u32, u32) -> (u8, f32)| -> Image {
+            let (mut light, mut counts, mut depth) = (Vec::new(), Vec::new(), Vec::new());
+            for (x, y) in (0..h).flat_map(|y| (0..w).map(move |x| (x, y))) {
+                let r = noise();
+                let (c, z) = kind(x, y, r);
+                light.extend_from_slice(&e5(r >> 8).to_le_bytes());
+                counts.push(c);
+                depth.extend_from_slice(&half_bits(z).to_le_bytes());
+            }
+            (light, counts, depth)
+        };
+        // Ground seen at a slant: 1/depth is linear down the picture.
+        let ground = |y: u32, h: u32| 1.0 / (0.05 + 0.2 * y as f32 / h as f32);
+        let (w, h) = (1920u32, 1072u32);
+        let whole = w.div_ceil(8) * h.div_ceil(8);
+        let mut cases: Vec<(&str, u32, u32, Image, Option<u32>)> = vec![
+            ("settled", w, h, image(w, h, &|_, y, _| (15, ground(y, h))), Some(0)),
+            ("all fresh", w, h, image(w, h, &|x, y, _| (if (x / 8 + y / 8) % 9 == 0 && x % 8 > 0 { 15 } else { 1 }, ground(y, h))), Some(whole)),
+            ("strips", w, h, image(w, h, &|x, y, r| (if (600..900).contains(&x) && (300..700).contains(&y) || x > 1890 { (r % 4) as u8 } else { 15 }, ground(y, h))), None),
+            ("noise", w, h, image(w, h, &|x, y, r| ((r >> 24) as u8 & if x < 960 { 0x7f } else { 0x3f }, if r % 11 == 0 { 0.0 } else if r % 5 == 0 { -ground(y, h) } else { ground(y / 3, h) })), None),
+            ("sparse, odd size", 1003, 517, image(1003, 517, &|x, y, r| (if (x + 37 * y) % 4001 == 0 || x == 1002 || y == 516 { 2 } else { 12 + (r % 4) as u8 }, ground(y, 517))), None),
+        ];
+        if let Ok(folder) = std::env::var("LARP_TEST_HISTORY_FILL") {
+            let read = |name: &str| std::fs::read(std::path::Path::new(&folder).join(name)).expect("an image");
+            cases.push(("recorded", w, h, (read("light.bin"), read("counts.bin"), read("depth.bin")), None));
+        }
+        for (name, w, h, (light, counts, depth), listed) in &cases {
+            let (w, h) = (*w, *h);
+            // The left half lies in a room, where the marks are read.
+            let marks: Vec<u8> = (0..w * h).flat_map(|i| [0u32, if i % w < w / 2 { INTERIOR_BITS } else { 0 }]).flat_map(u32::to_le_bytes).collect();
+            for reach in 0..3u32 {
+                let run = |lean: bool| history_rounds(&card, w, h, [light, counts, depth], reach, (reach == 2).then_some(&marks), lean);
+                let ((old, _, old_ms), (new, tiles, new_ms)) = (run(false), run(true));
+                let changed = old.chunks_exact(8).zip(light.chunks_exact(4).zip(counts)).filter(|(o, (l, c))| o[..4] != **l || o[4] != **c).count();
+                println!("{name}, reach {reach}: {tiles} of {} tiles listed, {changed} pixels filled, whole {old_ms:.3} ms, listed {new_ms:.3} ms", w.div_ceil(8) * h.div_ceil(8));
+                assert!(old == new, "{name}, reach {reach}: the listed fill leaves other images");
+                if let Some(n) = listed {
+                    assert_eq!(tiles, *n, "{name}");
+                }
+                assert_eq!(changed > 0, *name != "settled", "{name}, reach {reach}: what the fill is given to do");
+            }
+        }
     }
 
     /// Ground a body uncovered (a short history beside a long one at the same depth) takes the long one's light

@@ -360,6 +360,8 @@ struct Change {
     hosted: Option<Arc<Hosted>>,
     /// Its buffers not yet landed and detiled.
     open: u32,
+    /// Of those, the ones landed that wait for upload memory ([`owed`]).
+    waits: u32,
     issued: bool,
     /// The new levels' pieces detiled from its buffers, (level, slice).
     done: BTreeSet<(u32, u32)>,
@@ -372,6 +374,13 @@ struct Change {
     found_hashes: Option<Arc<Hashes>>,
     /// With [`kept_check`]: the hashes of the pieces its reads brought.
     hashes: Hashes,
+}
+
+impl Change {
+    /// Whether a read of it is still to land.
+    fn reads(&self) -> bool {
+        self.open > self.waits
+    }
 }
 
 /// A handle's record.
@@ -505,6 +514,8 @@ struct Mips {
     /// By the address of their bytes.
     buffers: BTreeMap<usize, Buffer>,
     store: Store,
+    /// Reads landed with no upload memory for them, oldest first ([`owed`]).
+    owed: VecDeque<Read>,
 }
 
 static MIPS: Mutex<Option<Mips>> = Mutex::new(None);
@@ -543,6 +554,8 @@ fn queue(ops: impl IntoIterator<Item = Op>) {
 
 mod held;
 pub(crate) use held::take;
+mod owed;
+pub(crate) use owed::owed;
 
 /// The record of `handle`, or the premise its use breaks: not of a
 /// handle's shape or never handed out ([`UNKNOWN`]), released ([`STALE`]).
@@ -596,6 +609,7 @@ fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
         shape,
         hosted,
         open: 0,
+        waits: 0,
         issued: false,
         done: BTreeSet::new(),
         name,
@@ -677,6 +691,7 @@ fn free(m: &mut Mips, handle: u64) {
     slot.record = None;
     slot.generation = slot.generation.wrapping_add(1).max(1);
     m.free.push_back(index);
+    owed::released(m, handle);
     crate::texevents::handle_released(handle);
 }
 
@@ -811,10 +826,12 @@ pub fn issued(handle: u64) {
 
 /// Whether a read into the handle is still to land (the title's question
 /// before it releases or drops: `tex_mip_release_ready_q`,
-/// `tex_mip_drop_ready_q` are true when this is false).
+/// `tex_mip_drop_ready_q` are true when this is false). Not one that has
+/// landed and waits for upload memory: nothing writes the title's memory then,
+/// and the title is not to wait for ours.
 pub fn reads_pending(handle: u64) -> bool {
     with_mips(|m| match mip_record(m, handle) {
-        Ok(r) => r.changes.iter().any(|c| c.open > 0),
+        Ok(r) => r.changes.iter().any(Change::reads),
         Err(kind) => {
             premise(kind, || format!("reads_pending({handle:#x})"));
             false
@@ -827,7 +844,7 @@ pub fn reads_pending(handle: u64) -> bool {
 pub fn release(handle: u64) {
     with_mips(|m| {
         let pending = match mip_record(m, handle) {
-            Ok(r) => r.changes.iter().any(|c| c.open > 0),
+            Ok(r) => r.changes.iter().any(Change::reads),
             Err(kind) => return premise(kind, || format!("release({handle:#x})")),
         };
         if pending {
@@ -898,7 +915,7 @@ pub(crate) fn view_of(resource: &[u32; 14], desc: &[u32; 16], slot: u64, via_dev
             // brings: the title swapped them in before their reads landed.
             if let Some((shown, ..)) = r.shown
                 && first < shown
-                && r.changes.iter().any(|c| c.first <= first)
+                && r.changes.iter().any(|c| c.first <= first && c.reads())
             {
                 premise(UNLANDED, || {
                     format!("a view of handle {handle:#x} from level {first}, whose reads have not all landed (shown from {shown})")
@@ -1007,7 +1024,7 @@ pub fn landed(into: Destination, ok: bool) {
     // The buffer, once all its bytes have landed, with what its change
     // needs for the detiling (or, a read for the check, the found texture).
     enum Work {
-        Change { id: u64, shape: Arc<Shape>, hosted: Arc<Hosted>, new: (u32, u32), cpu: bool, image: Image, origin: (Kind, bool) },
+        Change(Box<Read>, Image),
         Check(Box<Check>, Image),
     }
     type Image = Option<(Option<larp_formats::texture::Layout>, u32)>;
@@ -1070,7 +1087,11 @@ pub fn landed(into: Destination, ok: bool) {
         let c = r.changes.iter_mut().find(|c| c.id == id)?;
         if let (Some(shape), Some(hosted), false) = (c.shape.clone(), c.hosted.clone(), b.failed) {
             let image = (r.range.shifted && c.first > 0).then(|| (shifted_layout(&r.key, c.first), c.first));
-            return Some((b, Work::Change { id, shape, hosted, new: c.new, cpu, image, origin }));
+            let memory = b.memory.clone();
+            let read = Read {
+                handle, change: Some(id), shape, hosted, new: c.new, offset: b.offset, memory, cpu, image: None, origin, late: false,
+            };
+            return Some((b, Work::Change(Box::new(read), image)));
         }
         // (Nothing to detile: the change goes on without it.)
         c.open -= 1;
@@ -1092,25 +1113,72 @@ pub fn landed(into: Destination, ok: bool) {
         }
         None => None,
     };
-    // SAFETY: every byte of it has landed.
-    let bytes = unsafe { b.memory.bytes() };
-    let (id, d, shape, new, origin) = match work {
+    let mut read = match work {
         Work::Check(check, image) => {
             let image = shifted_image(image);
+            // SAFETY: every byte of it has landed.
+            let bytes = unsafe { b.memory.bytes() };
             let d = detile(&check.shape, &check.hosted, check.new, b.offset, bytes, false, image.as_ref(), DETILED_BYTES, true);
             // (Its upload is not queued: the found texture stays as it is.)
             compare(&check, handle, &d.hashes);
             return;
         }
-        Work::Change { id, shape, hosted, new, cpu, image, origin } => {
-            let image = shifted_image(image);
-            let d = detile(&shape, &hosted, new, b.offset, bytes, cpu, image.as_ref(), DETILED_BYTES, kept_check());
-            make_here(&hosted, d.upload.is_some());
-            (id, d, shape, new, origin)
-        }
+        Work::Change(read, image) => Read { image: shifted_image(image), ..*read },
+    };
+    // The map's reference to its memory goes here; the read's own as soon as
+    // its bytes are in upload memory, or once they are given up.
+    drop(b);
+    if bring(&mut read) == Brought::Refused {
+        owed::owe(read);
+    }
+}
+
+/// A read that has landed whole, and what its detiling needs: of a change of a
+/// mip handle, or a loaded handle's bytes.
+struct Read {
+    handle: u64,
+    /// The change it is of; none for a loaded handle's.
+    change: Option<u64>,
+    shape: Arc<Shape>,
+    hosted: Arc<Hosted>,
+    /// The levels it brings, and its place in the range's image.
+    new: (u32, u32),
+    offset: u64,
+    memory: Arc<Memory>,
+    cpu: bool,
+    image: Option<(larp_formats::texture::Layout, u32)>,
+    origin: (Kind, bool),
+    /// It was refused upload memory before ([`owed`]).
+    late: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Brought {
+    /// Its levels are queued, or it has none to give, or its handle is gone.
+    Done,
+    /// There was no upload memory: nothing of it is queued or counted.
+    Refused,
+}
+
+/// Detiles `read` into upload memory and queues it, and completes the changes
+/// this completes. With no lock held.
+fn bring(read: &mut Read) -> Brought {
+    let Read { handle, new, offset, .. } = *read;
+    // SAFETY: every byte of it has landed.
+    let bytes = unsafe { read.memory.bytes() };
+    let count = if read.change.is_some() { DETILED_BYTES } else { LOADED_BYTES };
+    let check = read.change.is_some() && kept_check();
+    let d = detile(&read.shape, &read.hosted, new, offset, bytes, read.cpu, read.image.as_ref(), count, check);
+    if d.refused {
+        return Brought::Refused;
+    }
+    make_here(&read.hosted, d.upload.is_some());
+    let Some(id) = read.change else {
+        with_mips(|m| owed::loaded_up(m, handle, d));
+        return Brought::Done;
     };
     if d.misplaced {
-        let (offset, size) = (b.offset, b.memory.len);
+        let (size, layout) = (read.memory.len, read.shape.layout());
         premise(PLACE, || {
             format!(
                 "a read {offset:#x}+{size:#x} of handle {handle:#x} does not hold whole the levels {}..{} it brings where \
@@ -1118,19 +1186,15 @@ pub fn landed(into: Destination, ok: bool) {
                  does not hold whole is not uploaded",
                 new.0,
                 new.1,
-                shape.layout().size,
-                shape.layout().slice_size,
-                shape.layout().slices,
-                shape.layout().desc.dimension,
-                shape.layout().thick,
-                shape.layout().desc.samples,
+                layout.size,
+                layout.slice_size,
+                layout.slices,
+                layout.desc.dimension,
+                layout.thick,
+                layout.desc.samples,
             )
         });
     }
-    // The buffer goes here, its bytes in upload memory: the map's reference
-    // to its memory with it, which the memory outlives while a request still
-    // holds it.
-    drop(b);
     with_mips(|m| {
         let Ok(r) = record_in(&mut m.slots, handle) else { return };
         // Queued under the handles' lock, before a completion it allows.
@@ -1141,14 +1205,16 @@ pub fn landed(into: Destination, ok: bool) {
             r.cpu_slices.insert(slice, image);
         }
         if r.range.cpu_read && r.cpu_image.is_none() {
-            r.cpu_image = cpu_image_of(r, &shape);
+            r.cpu_image = cpu_image_of(r, &read.shape);
         }
         let Some(c) = r.changes.iter_mut().find(|c| c.id == id) else { return };
         c.done.extend(d.done);
-        c.hashes.extend(d.hashes.into_iter().map(|(piece, hash)| (piece, (hash, origin.0, origin.1))));
+        c.hashes.extend(d.hashes.into_iter().map(|(piece, hash)| (piece, (hash, read.origin.0, read.origin.1))));
         c.open -= 1;
+        c.waits -= u32::from(read.late);
         advance(&mut m.store, handle, r);
     });
+    Brought::Done
 }
 
 /// `D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT`.
@@ -1164,6 +1230,8 @@ struct Detiled {
     done: Vec<(u32, u32)>,
     /// A level the change brings lies partly in the buffer, or none whole.
     misplaced: bool,
+    /// There was no upload memory for it: nothing was made.
+    refused: bool,
     /// Level 0's slices as plain images, for [`cpu_image`].
     cpu: Vec<(u32, Vec<u8>)>,
     /// Asked for ([`kept_check`]): a hash of each piece detiled, (level,
@@ -1303,6 +1371,7 @@ fn detile(
         base: std::ptr::null(),
         done: Vec::new(),
         misplaced: false,
+        refused: false,
         cpu: Vec::new(),
         hashes: Vec::new(),
     };
@@ -1360,6 +1429,7 @@ fn detile(
     }
     let Some((buffer, at, data)) = crate::texevents::upload_memory(total) else {
         add(NO_UPLOAD, 1);
+        d.refused = true;
         return d;
     };
     let mut copies = Vec::with_capacity(parts.len());
@@ -1384,6 +1454,7 @@ fn detile(
             .collect();
         if !crate::texture::detile_into(r, bytes, data, total, &detile_parts) {
             add(NOT_DETILED, 1);
+            crate::texwrong::note(crate::texwrong::OLD);
             continue;
         }
         for &&(level, slice, sub, f, rows, row_bytes) in &these {
@@ -1448,9 +1519,26 @@ fn keeps_shown(shown: Option<u32>, first: u32, whole: bool) -> bool {
     !whole && shown.is_some_and(|coarser| first < coarser)
 }
 
+/// How many of the oldest changes a later drop leaves nothing to do for: they
+/// wait for upload memory only, and the whole texture shown holds every level
+/// the drop keeps. The drop would wait behind them for memory it does not need.
+fn passed_by(r: &Record) -> usize {
+    let Some(shown) = r.shown.as_ref().filter(|_| r.shown_whole).map(|(first, ..)| *first) else { return 0 };
+    if !r.changes.front().is_some_and(|c| c.waits > 0) {
+        return 0;
+    }
+    let landed = r.changes.iter().take_while(|c| c.issued && !c.reads()).enumerate();
+    landed.filter(|(i, c)| *i > 0 && c.new.0 == c.new.1 && c.waits == 0 && shown <= c.first).last().map_or(0, |(i, _)| i)
+}
+
 /// Completes `r`'s changes that are complete, oldest first: each only once
-/// the one before it is.
+/// the one before it is, or is passed by ([`passed_by`]).
 fn advance(store: &mut Store, handle: u64, r: &mut Record) {
+    for c in r.changes.drain(..passed_by(r)) {
+        if let (true, Some(name), Some(hosted)) = (c.found, c.name, &c.hosted) {
+            store.release(name, hosted);
+        }
+    }
     while r.changes.front().is_some_and(|c| c.issued && c.open == 0) {
         let Some(c) = r.changes.pop_front() else { break };
         complete(store, handle, r, c);
@@ -1906,6 +1994,7 @@ pub(crate) fn let_go_kept() -> [u64; 2] {
 /// (`Host::mips_send`).
 pub(crate) fn submission() {
     with_mips(|m| m.store.trim());
+    owed::submission();
     compact::submission();
 }
 
@@ -1994,6 +2083,8 @@ struct Loading {
     /// texture itself is in the title's hands, and stays at its place
     /// ([`compact`]).
     had_object: bool,
+    /// Its bytes wait for upload memory ([`owed`]): its texture holds nothing.
+    owed: bool,
 }
 
 /// A loaded handle's upload memory, kept until its upload is on the queue.
@@ -2053,9 +2144,10 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
         next_change: 0,
         cpu_slices: BTreeMap::new(),
         cpu_image: None,
-        loaded: Some(Box::new(Loading { field: false, told: false, objects: 0, unsent: None, sent: false, had_object: false })),
+        loaded: Some(Box::new(Loading { field: false, told: false, objects: 0, unsent: None, sent: false, had_object: false, owed: false })),
     };
     let mut ops = Vec::new();
+    let mut refused = false;
     match (&shape, &hosted) {
         (Some(shape), Some(hosted)) if l.memory != 0 && l.size != 0 => {
             // SAFETY: the texture's bytes, which the title's own constructor
@@ -2068,7 +2160,8 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
             let layout = shape.layout();
             let slices = if layout.desc.dimension == larp_formats::texture::Dimension::Tex3d { 1 } else { layout.slices };
             let missing = (mips * slices) as usize - d.done.len().min((mips * slices) as usize);
-            if d.misplaced || missing > 0 {
+            refused = d.refused;
+            if (d.misplaced || missing > 0) && !refused {
                 premise(PLACE, || {
                     format!(
                         "loaded texture {texture:#x}: {missing} of its (level, slice) pieces are not in its {:#x} bytes \
@@ -2110,6 +2203,15 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
         }
         handle
     });
+    // (The pages of `l.memory` go at the place's end: the bytes are taken now.)
+    if refused
+        && handle != HANDLE
+        && let (Some(shape), Some(hosted)) = (shape, hosted)
+    {
+        // SAFETY: as above.
+        let bytes = unsafe { std::slice::from_raw_parts(l.memory as *const u8, l.size as usize) };
+        owed::owe_loaded(handle, shape, hosted, bytes);
+    }
     if handle != HANDLE {
         NOTES.with(|n| n.borrow_mut().push((handle, l.memory, l.size as usize)));
     }
@@ -2381,6 +2483,10 @@ pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
             premise(READ_OBJECT, || {
                 format!("level {level} of loaded texture {texinfo:#x} (handle {handle:#x}) asked for: it has a resource object")
             });
+            return None;
+        }
+        if l.owed {
+            premise(NOT_READ, || format!("level {level} of loaded handle {handle:#x} asked for: its bytes wait for upload memory"));
             return None;
         }
         let Some((_, shape, hosted)) = r.shown.clone() else {

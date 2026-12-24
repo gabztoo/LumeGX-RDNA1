@@ -99,6 +99,8 @@ pub(super) const STARTS: &[Start] = &[
     },
     Start { key: "advisor", store: Store::Menu, values: ON_OFF, first: Some("LARP_NO_ADVISOR") },
     Start { key: "stretch", store: Store::Menu, values: OFF_ON, first: Some("LARP_STRETCH") },
+    // Off: tear lines where there were none are for the player to choose (`larp_gpu`'s `tearing`).
+    Start { key: "tearing", store: Store::Menu, values: OFF_ON, first: Some("LARP_TEARING") },
     Start {
         key: "stream_budget",
         store: Store::Menu,
@@ -501,6 +503,7 @@ mod tests {
                 ("perf_overlay", "0"),
                 ("advisor", "1"),
                 ("stretch", "0"),
+                ("tearing", "0"),
                 ("stream_budget", ""),
                 ("card_budget", ""),
             ]

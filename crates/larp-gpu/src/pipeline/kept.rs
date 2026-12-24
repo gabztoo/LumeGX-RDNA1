@@ -367,9 +367,10 @@ pub(super) fn let_go(shaders: &[([u8; 32], Arc<super::Shader>)]) -> [u64; 4] {
         gone[1] += len as u64;
     }
     let [mut found, mut missing] = [0u64; 2];
-    if LOOSE_BYTES.load(Relaxed) > 0 {
-        // What was translated in this run. An entry still with the cache's writer proves nothing.
-        crate::shader_cache::drain("shader code is let go", Duration::from_secs(30));
+    // What was translated in this run. An entry still with the cache's writer proves nothing, and one
+    // that is not there is translated again to find that out: while entries are being written, at
+    // their pace in play, this waits for a later time.
+    if LOOSE_BYTES.load(Relaxed) > 0 && crate::shader_cache::drain("shader code is let go", Duration::from_secs(30), false) {
         for (shader, code) in codes() {
             match code.prove(|form| shader.read_back(form)) {
                 Some(true) => {

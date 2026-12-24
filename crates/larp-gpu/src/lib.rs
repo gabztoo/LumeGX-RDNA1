@@ -34,6 +34,8 @@ mod tablesteps;
 mod entrysteps;
 mod meshsteps;
 pub mod framewaits;
+pub mod lightalarm;
+pub mod keptatlas;
 pub mod storageworkers;
 pub mod threadpol;
 pub mod timeline;
@@ -46,20 +48,32 @@ mod texheap;
 mod barriers;
 mod byteviews;
 mod caps;
-pub use caps::{card_memory_mb, card_vendor, on_card};
+mod tdr;
+pub use caps::{card_goes_as_nvidia, card_memory_mb, card_vendor, on_card};
 mod pix;
+mod lastchanges;
 mod made;
 mod heaps;
 mod sparse;
 pub mod cardmem;
 mod commitmem;
 mod shortmem;
+#[cfg(test)]
+mod bounds;
+#[cfg(test)]
+mod nulltiles;
+#[cfg(test)]
+mod evictcard;
+#[cfg(test)]
+mod slotcard;
 mod budgets;
 mod hostmem;
 mod poolheap;
 mod seat;
+mod twinaway;
 mod ownedslab;
 mod uppack;
+mod truebytes;
 mod upscalerinput;
 pub mod awake;
 pub mod heapfeed;
@@ -85,17 +99,21 @@ mod shows;
 pub mod tableslots;
 pub mod bvh;
 pub mod scenepass;
+mod spared;
 pub mod dlss;
 pub mod dlssfg;
 pub mod ffx;
 mod thrown;
 pub mod fsr;
 mod fsrfg;
+mod helixfg;
 mod fgcar;
+mod fgaside;
 mod fgclock;
 mod fgcommit;
 mod fgdrain;
 mod fgpace;
+mod fgplace;
 mod hairtables;
 #[cfg(test)]
 #[path = "../build/patch.rs"]
@@ -115,6 +133,9 @@ pub mod portals;
 mod copyorder;
 #[cfg(feature = "diagnostics")]
 mod copystat;
+/// The diagnostics build's lines on who holds the large parts of the commit.
+#[cfg(feature = "diagnostics")]
+pub mod bigblocks;
 /// The diagnostics build's counting allocator, for the binary to wrap its
 /// own in.
 #[cfg(feature = "diagnostics")]
@@ -124,6 +145,8 @@ pub mod ownheap;
 pub use heaptally::{Tallied, tally};
 mod insist;
 mod madeonce;
+mod missing;
+mod texwrong;
 mod aheadlist;
 mod lostlist;
 pub use insist::Insisting;
@@ -136,12 +159,15 @@ pub mod dxgi;
 pub mod fence;
 pub mod frame;
 mod finals;
+mod cardmarks;
 pub mod cardzones;
 pub mod phases;
 mod fillclose;
 mod fillorder;
 mod formatviews;
 mod freedtex;
+mod smallmem;
+mod smallpool;
 mod halves;
 pub mod hdr;
 pub(crate) mod hudless;
@@ -150,11 +176,15 @@ mod indirect;
 mod meshrecords;
 pub mod lighting;
 pub mod list;
+mod cardtrail;
+mod lastword;
 mod listguard;
+mod listpool;
 #[cfg(feature = "diagnostics")]
 mod loopreport;
 pub mod object;
 pub mod overlay;
+mod packbc;
 pub mod pipeline;
 mod presentqueue;
 mod primitive;
@@ -202,6 +232,10 @@ mod texlevels;
 mod texture;
 mod titleviews;
 pub mod planes;
+mod picturesize;
+mod firstchain;
+pub mod firsttargets;
+mod tearing;
 mod stall;
 mod stressmap;
 mod stutter;
@@ -215,11 +249,12 @@ mod vmcalls;
 mod watch;
 pub mod wcheap;
 pub mod wcdemand;
+pub mod heapdemand;
 #[cfg(feature = "diagnostics")]
 mod writers;
 
 pub use host::{
-    HostAdapter, host_adapter,
+    HostAdapter, host_adapter, nvidia_card,
     WindowMessageHandler, alt_enter, ask_borderless, borderless_status, dispatch_presenter_message, dred_after_crash, name_window,
     on_every_report, on_failure, on_frame_thread, on_presenter_message, on_report, window_name,
 };

@@ -12,7 +12,8 @@
 //! recorded into the title's host list where the dispatch stands; on an
 //! FSR context both are AMD's runtime's. The title picks the FidelityFX path
 //! only on a Series S; `apps/larp` detours its pick, after [`prepare`]
-//! or [`crate::fsr::prepare`] said one of the two is ready.
+//! or [`crate::fsr::prepare`] said one of the two is ready. With the title's
+//! own asked for the pick is its own on both consoles ([`mode_for`]).
 //!
 //! Which upscaler answers (the title's own, DLSS or FSR), and at what part
 //! of the output size the title renders for DLSS or FSR, is asked for at any
@@ -54,6 +55,9 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 use windows::core::Interface;
 
 use crate::object::This;
+
+mod ahead;
+mod standin;
 
 /// The title's upscaler is answered by DLSS or FSR where the host has one
 /// (checked when the title loads; with neither, the title keeps its own).
@@ -135,25 +139,50 @@ fn upscaler_of(taken: u64) -> u32 {
     (taken >> UPSCALER_SHIFT) as u32
 }
 
-/// The upscaler asked for, as it can answer: the default is DLSS where it
-/// is ready, else FSR where it is, else the title's own; one asked that is
-/// not ready leaves the title's own ([`status`] says why). XeSS's shaders
+/// The upscaler asked for, as it can answer ([`chosen`]). XeSS's shaders
 /// are begun here ([`crate::xess::warm`]).
 fn asked_upscaler() -> u32 {
-    match ASKED_UPSCALER.load(Relaxed) {
-        DEFAULT => [DLSS, FSR].into_iter().find(|&u| ready(u)).unwrap_or(OWN),
-        XESS if ready(XESS) => {
-            crate::xess::warm();
-            XESS
-        }
-        u if ready(u) => u,
-        _ => OWN,
+    let upscaler = chosen(ASKED_UPSCALER.load(Relaxed), ready);
+    if upscaler == XESS {
+        crate::xess::warm();
+    }
+    upscaler
+}
+
+/// What answers for `asked` with those that are `ready`: the title's own
+/// where it is asked for; the one asked for where it is ready; else, and for
+/// the default, DLSS, else FSR, else the title's own ([`status`] says which
+/// is missing and which answers).
+fn chosen(asked: u32, ready: impl Fn(u32) -> bool) -> u32 {
+    match asked {
+        OWN => OWN,
+        DLSS | FSR | XESS if ready(asked) => asked,
+        _ => [DLSS, FSR].into_iter().find(|&u| ready(u)).unwrap_or(OWN),
     }
 }
 
 /// How long after the last change in the layer's menu that needs the title's
 /// frame reset the reset is asked for.
 const RESET_AFTER: std::time::Duration = std::time::Duration::from_millis(700);
+
+/// The least from one frame reset to the next that a change in the layer's
+/// menu asks for. At a reset the targets and the upscaler are made anew while
+/// lists still running hold the old ones; with resets close together three and
+/// four sets lay on the card, and what Windows then moved to the PC's memory
+/// stayed there. Counted from the first frame after the reset, so that a slow
+/// one is not followed at once. The title's own resets are not held back.
+const RESET_APART: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// When the title's last frame reset was ([`resetting`]), or the first frame
+/// after it began ([`render_frame_begins`]).
+static LAST_RESET: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+
+/// A reset was made and no frame has begun since.
+static RESET_MADE: AtomicBool = AtomicBool::new(false);
+
+fn reset_was_now() {
+    *LAST_RESET.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
+}
 
 /// When such a change was last made.
 static MENU_CHANGED: Mutex<Option<std::time::Instant>> = Mutex::new(None);
@@ -165,9 +194,22 @@ pub fn reset_change_made() {
     *MENU_CHANGED.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
 }
 
-/// More changes may be on their way ([`reset_change_made`]): no reset yet.
+/// More changes may be on their way ([`reset_change_made`]), or the last
+/// reset is less than [`RESET_APART`] ago: no reset yet. What is asked for by
+/// then is what the next one takes.
 pub fn reset_waits() -> bool {
-    waits(&mut MENU_CHANGED.lock().unwrap_or_else(|e| e.into_inner()), std::time::Instant::now())
+    let last = *LAST_RESET.lock().unwrap_or_else(|e| e.into_inner());
+    let now = std::time::Instant::now();
+    changes_come(now) || too_soon(last, now)
+}
+
+/// The first half of [`reset_waits`].
+fn changes_come(now: std::time::Instant) -> bool {
+    waits(&mut MENU_CHANGED.lock().unwrap_or_else(|e| e.into_inner()), now)
+}
+
+fn too_soon(last: Option<std::time::Instant>, now: std::time::Instant) -> bool {
+    last.is_some_and(|at| now.saturating_duration_since(at) < RESET_APART)
 }
 
 fn waits(changed: &mut Option<std::time::Instant>, now: std::time::Instant) -> bool {
@@ -175,18 +217,32 @@ fn waits(changed: &mut Option<std::time::Instant>, now: std::time::Instant) -> b
     changed.is_some()
 }
 
-/// What the title is to be answered with. XeSS picked in play waits for its
-/// shaders: until they are made the answer stays what the title was last
-/// given, and the frame reset comes once they are.
-fn asked_for() -> u64 {
-    let asked = u64::from(ASKED_SCALE.load(Relaxed)) | u64::from(asked_upscaler()) << UPSCALER_SHIFT;
-    held_back(asked, TAKEN.load(Relaxed), crate::xess::warming())
+/// What is asked for, whether or not it can be taken yet.
+fn asked_now() -> u64 {
+    u64::from(ASKED_SCALE.load(Relaxed)) | u64::from(asked_upscaler()) << UPSCALER_SHIFT
 }
 
-/// `asked`, or `taken` while it asks for XeSS anew and XeSS is `warming`.
-fn held_back(asked: u64, taken: u64, warming: bool) -> u64 {
-    let anew = taken != NOT_TAKEN && upscaler_of(asked) == XESS && upscaler_of(taken) != XESS;
-    if anew && warming { taken } else { asked }
+/// What the title is to be answered with. XeSS or HelixSR picked in play
+/// waits for its shaders: until they are made the answer stays what the
+/// title was last given, and the frame reset comes once they are.
+fn asked_for() -> u64 {
+    let asked = asked_now();
+    held_back(asked, TAKEN.load(Relaxed), warming)
+}
+
+/// The shaders of what is `asked` are still to be made.
+fn warming(asked: u64) -> bool {
+    match upscaler_of(asked) {
+        XESS => crate::xess::warming(),
+        DLSS => ahead::owed(asked),
+        _ => false,
+    }
+}
+
+/// `asked`, or `taken` while it asks for another upscaler that is `warming`.
+fn held_back(asked: u64, taken: u64, warming: impl Fn(u64) -> bool) -> u64 {
+    let anew = taken != NOT_TAKEN && upscaler_of(asked) != upscaler_of(taken);
+    if anew && warming(asked) { taken } else { asked }
 }
 
 /// Asks for an upscaler: [`OWN`], [`DLSS`] or [`FSR`]; `None` (or any other
@@ -258,6 +314,16 @@ pub fn reset_asked() {
     RESET_ASKED.store(true, Release);
 }
 
+/// [`reset_asked`] for a need of the layer's own (`crate::poolheap`): `false`,
+/// with nothing asked, where the title's request is not known.
+pub(crate) fn reset_wanted() -> bool {
+    let known = RESET_BYTE.load(Relaxed) != 0 && RENDER_THREAD.load(Relaxed);
+    if known {
+        reset_asked();
+    }
+    known
+}
+
 /// Whether the title still makes its render phases ([`title_starts`]).
 static STARTING: AtomicBool = AtomicBool::new(false);
 
@@ -308,6 +374,10 @@ pub fn status() -> String {
         said.push(larp_core::i18n::text("status.xess_readied").to_owned());
         return said.join(" ");
     }
+    if asked_now() != asked_for() {
+        said.push(larp_core::i18n::text("status.helixsr_readied").to_owned());
+        return said.join(" ");
+    }
     match TAKEN.load(Relaxed) {
         taken if taken != NOT_TAKEN && taken != asked_for() => {
             let key = if live() { "status.waits_frame_reset" } else { "status.taken_next_start" };
@@ -320,6 +390,8 @@ pub fn status() -> String {
                 None => larp_core::i18n::text("status.fsr_answers").to_owned(),
             }),
             XESS => said.push(larp_core::i18n::format("status.xess_answers", &[&crate::xess::version().unwrap_or_default()])),
+            // (Behind one that is missing; asked for itself, it is what the row says.)
+            _ if !said.is_empty() => said.push(larp_core::i18n::text("status.own_answers").to_owned()),
             _ => {}
         },
     }
@@ -344,6 +416,9 @@ fn taken() -> u64 {
 /// begin ([`reset_asked`]) is raised here too. None in the title's start
 /// ([`title_starts`]).
 pub fn render_frame_begins() {
+    if RESET_MADE.load(Relaxed) && RESET_MADE.swap(false, Relaxed) {
+        reset_was_now();
+    }
     if STARTING.load(Relaxed) {
         return;
     }
@@ -354,6 +429,10 @@ pub fn render_frame_begins() {
     }
     let request = RESET_REQUEST.load(Relaxed);
     let taken = TAKEN.load(Relaxed);
+    let asked = asked_now();
+    if taken != NOT_TAKEN && upscaler_of(asked) == DLSS && upscaler_of(taken) != DLSS && ahead::owed(asked) && !changes_come(std::time::Instant::now()) {
+        ahead::picked(asked);
+    }
     if request != 0 && taken != NOT_TAKEN && taken != asked_for() && !reset_waits() {
         // SAFETY: the title's global in its mapped image, a byte its own
         // code sets to 1 (`frame_reset_request`) and reads on its update
@@ -393,6 +472,8 @@ pub fn external_active() -> bool {
 /// The title's frame reset is about to set its output and render size, the
 /// first thing it makes again: what is asked is taken from here on.
 pub fn resetting() {
+    reset_was_now();
+    RESET_MADE.store(true, Relaxed);
     crate::slotfree::frame_reset();
     crate::dlssfg::frame_reset();
     let asked = asked_for();
@@ -416,7 +497,26 @@ pub fn answers() -> bool {
 /// `height`: each side the scale taken of the output's, to the nearest
 /// line of the title's grid ([`GRID`]) that is not past the output's.
 pub fn render_size(width: i32, height: i32) -> (i32, i32) {
-    let scale = f64::from(f32::from_bits(taken() as u32));
+    ahead::output_is(width, height);
+    render_size_at(f32::from_bits(taken() as u32), width, height)
+}
+
+/// The size the title renders at, by the output it last asked a render size for: its own
+/// upscaler takes two thirds. `None` before it asked.
+pub(crate) fn rendered() -> Option<[u32; 2]> {
+    let taken = match TAKEN.load(Relaxed) {
+        NOT_TAKEN => asked_for(),
+        taken => taken,
+    };
+    let scale = if upscaler_of(taken) == OWN { 2.0 / 3.0 } else { f32::from_bits(taken as u32) };
+    ahead::output().map(|[w, h]| {
+        let (w, h) = render_size_at(scale, w as i32, h as i32);
+        [w as u32, h as u32]
+    })
+}
+
+fn render_size_at(scale: f32, width: i32, height: i32) -> (i32, i32) {
+    let scale = f64::from(scale);
     let side = |output: i32| {
         let lines = (f64::from(output) * scale / f64::from(GRID) + 0.5).floor() as i32;
         lines.min(output / GRID).max(1) * GRID
@@ -435,7 +535,7 @@ const QUERY_PHASE_COUNT: u64 = 0x0001_0004;
 const QUERY_JITTER_OFFSET: u64 = 0x0001_0005;
 const QUERY_GPU_MEMORY: u64 = 0x0001_0008;
 /// `FFX_UPSCALE_ENABLE_*` create flags.
-const FFX_HDR: u32 = 1 << 0;
+pub(crate) const FFX_HDR: u32 = 1 << 0;
 const FFX_DISPLAY_RESOLUTION_MV: u32 = 1 << 1;
 const FFX_MV_JITTERED: u32 = 1 << 2;
 const FFX_DEPTH_INVERTED: u32 = 1 << 3;
@@ -632,6 +732,10 @@ pub(crate) struct Ngx {
 const NGX_FAILED: u32 = 0xBAD0_0002;
 
 impl Ngx {
+    pub(crate) fn layout_name(&self) -> &'static str {
+        self.layout.name
+    }
+
     /// [`Ngx::create`] through [`crate::thrown::guarded`].
     ///
     /// # Safety
@@ -687,7 +791,7 @@ pub(crate) fn lock() -> std::sync::MutexGuard<'static, ()> {
 }
 
 /// A UTF-16 string, terminated.
-fn wide(s: &str) -> Vec<u16> {
+pub(crate) fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
 }
 
@@ -753,7 +857,7 @@ fn load_core() -> Result<(usize, String), String> {
     Err(format!("no NGX core ({})", tried.join(", ")))
 }
 
-fn export(module: usize, name: &std::ffi::CStr) -> Result<usize, String> {
+pub(crate) fn export(module: usize, name: &std::ffi::CStr) -> Result<usize, String> {
     use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
     // SAFETY: a loaded module and a terminated name.
     match unsafe { GetProcAddress(module as _, name.as_ptr().cast()) } {
@@ -819,14 +923,21 @@ fn preset_name(preset: u32) -> String {
     }
 }
 
-/// Makes NGX ready on the host device, before the title runs: loads the
-/// core, initialises it with a project identifier, asks whether DLSS is
-/// there and checks the parameter maps' layout. Ok: the line to print;
-/// Err: why DLSS is not used.
-pub fn prepare() -> Result<String, String> {
-    let _zone = larp_tracy::zone!("upscaler: prepare");
+/// The exports an NGX has to have ([`start`]).
+pub(crate) const EXPORTS: [&std::ffi::CStr; 7] = [
+    c"NVSDK_NGX_D3D12_Init_ProjectID",
+    c"NVSDK_NGX_D3D12_GetCapabilityParameters",
+    c"NVSDK_NGX_D3D12_AllocateParameters",
+    c"NVSDK_NGX_D3D12_DestroyParameters",
+    c"NVSDK_NGX_D3D12_CreateFeature",
+    c"NVSDK_NGX_D3D12_EvaluateFeature",
+    c"NVSDK_NGX_D3D12_ReleaseFeature",
+];
+
+/// Initialises the NGX in `module` (`core`: its path) on the host device with a project identifier and the folder
+/// of its `model`s, and finds its parameter maps' layout. The upscaler's preset is left for [`prepare`] to set.
+pub(crate) fn start(module: usize, core: &str, model: Option<&str>) -> Result<Ngx, String> {
     let host = crate::host::host().ok_or("no host D3D12 device")?;
-    let (module, core) = load_core()?;
     let init = export(module, c"NVSDK_NGX_D3D12_Init_ProjectID")?;
     let get_capability = export(module, c"NVSDK_NGX_D3D12_GetCapabilityParameters")?;
     let allocate = export(module, c"NVSDK_NGX_D3D12_AllocateParameters")?;
@@ -854,11 +965,9 @@ pub fn prepare() -> Result<String, String> {
             std::mem::transmute::<usize, ReleaseFeature>(release),
         )
     };
-    // The model's folder, searched after the program's own.
-    let model = std::env::var("LARP_DLSS_PATH").ok().filter(|p| !p.trim().is_empty());
     // Kept for the run: NGX may look in the folder after init returns.
     let paths: &'static [*const u16] = Box::leak(
-        model.as_deref().map(|p| Box::leak(wide(p).into_boxed_slice()).as_ptr()).into_iter().collect(),
+        model.map(|p| Box::leak(wide(p).into_boxed_slice()).as_ptr()).into_iter().collect(),
     );
     let log = std::env::var_os("LARP_DLSS_LOG").is_some_and(|v| v == "1");
     let info: &'static CommonInfo = Box::leak(Box::new(CommonInfo {
@@ -890,6 +999,21 @@ pub fn prepare() -> Result<String, String> {
         return Err(format!("NGX init refused ({result:#x}; core {core})"));
     }
     let layout = probe(allocate, destroy).ok_or("NGX's parameter maps have neither known layout")?;
+    Ok(Ngx { capability: get_capability, allocate, destroy, create, evaluate, release, layout, preset: 0, negate_jitter: false })
+}
+
+/// Makes NGX ready on the host device, before the title runs: loads the
+/// core, initialises it with a project identifier, asks whether DLSS is
+/// there and checks the parameter maps' layout. Ok: the line to print;
+/// Err: why DLSS is not used.
+pub fn prepare() -> Result<String, String> {
+    let _zone = larp_tracy::zone!("upscaler: prepare");
+    crate::host::host().ok_or("no host D3D12 device")?;
+    let (module, core) = load_core()?;
+    // The model's folder, searched after the program's own.
+    let model = std::env::var("LARP_DLSS_PATH").ok().filter(|p| !p.trim().is_empty());
+    let ngx = start(module, &core, model.as_deref())?;
+    let Ngx { capability: get_capability, destroy, layout, .. } = ngx;
     let mut caps = std::ptr::null_mut();
     // SAFETY: the export; it writes the map's pointer.
     let result = unsafe { get_capability(&mut caps) };
@@ -915,17 +1039,7 @@ pub fn prepare() -> Result<String, String> {
     HELIX_CORE.store(helix_named(&core), Relaxed);
     let preset = preset();
     let negate_jitter = std::env::var("LARP_DLSS_JITTER").as_deref() == Ok("negate");
-    let _ = NGX.set(Ngx {
-        capability: get_capability,
-        allocate,
-        destroy,
-        create,
-        evaluate,
-        release,
-        layout,
-        preset,
-        negate_jitter,
-    });
+    let _ = NGX.set(Ngx { preset, negate_jitter, ..ngx });
     Ok(format!(
         "NGX core {core}, model folder {}, preset {}, parameter maps with {}{}",
         model.as_deref().unwrap_or("none (the program's own)"),
@@ -935,14 +1049,34 @@ pub fn prepare() -> Result<String, String> {
     ))
 }
 
+/// The title's upscalers as its pick names them: its own (TAA2), and FidelityFX.
+const PICK_OWN: u32 = 6;
+const PICK_FIDELITYFX: u32 = 7;
+
+/// What the title is told for its pick: FidelityFX, where the title can take that path
+/// (`capable`), while one of the layer's upscalers `answers` it; else the title's own, on a
+/// Series S too, whose own pick is FidelityFX.
+pub fn mode_for(picked: u32, capable: bool, answers: bool) -> u32 {
+    match picked {
+        PICK_OWN if capable && answers => PICK_FIDELITYFX,
+        PICK_FIDELITYFX if !answers => PICK_OWN,
+        other => other,
+    }
+}
+
 /// The title's mode pick went through the detour: `picked` is what the
 /// title's function gave, `answered` what the title is told.
 pub fn mode_picked(picked: u32, answered: u32) {
-    static SAID: AtomicBool = AtomicBool::new(false);
-    if picked != answered && !SAID.swap(true, Relaxed) {
-        tracing::debug!(picked, answered, "upscaler: the title's mode pick answered with FidelityFX in place of its own, run by DLSS or FSR");
+    static SAID: AtomicU32 = AtomicU32::new(0);
+    // (Asked many times a frame: said where the answer changes.)
+    if SAID.load(Relaxed) != answered && SAID.swap(answered, Relaxed) != answered {
+        if answered == PICK_OWN {
+            tracing::info!(picked, "upscaler: the title's own (TAA2) runs, at the title's own render size; not sharpened, no frame generation");
+        } else {
+            tracing::info!(picked, answered, upscaler = name(upscaler()), "upscaler: the title's FidelityFX path is taken, answered by the layer's upscaler");
+        }
     }
-    FORCED.fetch_add(u64::from(picked != answered), Relaxed);
+    FORCED.fetch_add(u64::from(picked != answered && answered == PICK_FIDELITYFX), Relaxed);
 }
 
 /// A DLSS feature and the parameter map it is evaluated with. Released
@@ -961,10 +1095,23 @@ struct Feature {
 
 impl Drop for Feature {
     fn drop(&mut self) {
+        let held = lock();
+        self.release(&held);
+    }
+}
+
+impl Feature {
+    /// Released with NGX's lock held already, so that nobody makes another
+    /// before this one is gone.
+    fn let_go(self, held: &std::sync::MutexGuard<'static, ()>) {
+        std::mem::ManuallyDrop::new(self).release(held);
+    }
+
+    fn release(&self, _held: &std::sync::MutexGuard<'static, ()>) {
         let Some(ngx) = NGX.get() else { return };
-        let _held = lock();
         // SAFETY: a handle and a map from the core, used by nothing that is
-        // still to run (every list that evaluated it held a share).
+        // still to run (every list that evaluated it held a share), and
+        // released once: by the drop, or by `let_go`, which leaves none.
         unsafe {
             let result = (ngx.release)(self.handle as *mut c_void);
             if !succeeded(result) {
@@ -976,12 +1123,40 @@ impl Drop for Feature {
     }
 }
 
+/// The features made for the title's contexts that somebody may still hold.
+static FEATURES: Mutex<Vec<std::sync::Weak<Feature>>> = Mutex::new(Vec::new());
+
+/// Whether a feature made before is still alive: held by a list that has not
+/// run or was not reset yet.
+fn one_is_left() -> bool {
+    let mut made = FEATURES.lock().unwrap_or_else(|e| e.into_inner());
+    made.retain(|f| f.strong_count() > 0);
+    !made.is_empty()
+}
+
+/// The longest a new feature waits for the old one to go. The lists that hold
+/// it are of the last few frames; one that keeps it longer must not leave the
+/// picture without its upscaler.
+const OLD_GOES_WITHIN: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Whether a new feature is made at `now`, with one made before still alive
+/// (`left`): `since` is when the wait for it began.
+fn makes_now(left: bool, since: &mut Option<std::time::Instant>, now: std::time::Instant) -> bool {
+    if left && now.saturating_duration_since(*since.get_or_insert(now)) < OLD_GOES_WITHIN {
+        return false;
+    }
+    *since = None;
+    true
+}
+
 /// A context the title made.
 struct Context {
     flags: u32,
     max_render: [u32; 2],
     max_upscale: [u32; 2],
     feature: Mutex<Option<Arc<Feature>>>,
+    /// Since when a new feature waits for the old one to go ([`makes_now`]).
+    waits: Mutex<Option<std::time::Instant>>,
     /// What the last feature that could not be made was asked for (render
     /// and output size, auto exposure): not tried again as long as the
     /// title asks the same.
@@ -1012,6 +1187,14 @@ fn taken_out(live: &mut Vec<usize>, id: usize) -> bool {
 /// were not the title's.
 static CREATED: AtomicU64 = AtomicU64::new(0);
 static RELEASED: AtomicU64 = AtomicU64::new(0);
+
+/// Features made and not released yet.
+fn features_alive() -> u64 {
+    let released = RELEASED.load(Relaxed);
+    CREATED.load(Relaxed).saturating_sub(released)
+}
+/// Frames answered by [`standin`] since the last feature was made.
+static STOOD_IN: AtomicU64 = AtomicU64::new(0);
 static FORCED: AtomicU64 = AtomicU64::new(0);
 /// Since the last report: evaluations, failed evaluations or creations,
 /// resets asked, dispatches with nothing recorded (no host list or
@@ -1151,7 +1334,7 @@ fn read<T: Copy>(desc: *const u8, offset: usize) -> T {
 
 /// `ffxCreateContext(context, description, allocator)`: a context for the
 /// upscaler taken ([`upscaler_of`]), fixed for its life; with the title's
-/// own taken (the title took the FidelityFX path itself), for the default.
+/// own taken, which [`mode_for`] keeps from this path, for the default.
 /// A context is written whatever the runtime answered: the title does not
 /// test the result (`gctx_ffx_fsr_create_context_q`).
 pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8, _alloc: *const c_void) -> u32 {
@@ -1188,6 +1371,7 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         max_render: [read(desc, 0x14), read(desc, 0x18)],
         max_upscale: [read(desc, 0x1C), read(desc, 0x20)],
         feature: Mutex::new(None),
+        waits: Mutex::new(None),
         refused: Mutex::new(None),
         fsr,
         xess,
@@ -1202,6 +1386,9 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         max_upscale = format_args!("{}x{}", ctx.max_upscale[0], ctx.max_upscale[1]),
         "upscaler: the title made its FidelityFX context"
     );
+    if upscaler == DLSS {
+        ahead::context_made(ctx.flags, ctx.max_render, ctx.max_upscale);
+    }
     let made = Box::into_raw(Box::new(ctx));
     LIVE.lock().unwrap_or_else(|e| e.into_inner()).push(made as usize);
     // SAFETY: the title's slot for the context.
@@ -1358,16 +1545,17 @@ fn perf_quality(ratio: f32) -> i32 {
 }
 
 /// Makes a feature on `list` for a render size up to `render` and an output
-/// of `output`.
+/// of `output`, for a context of the title's `ffx_flags`.
 fn make_feature(
     ngx: &Ngx,
-    ctx: &Context,
+    ffx_flags: u32,
     list: *mut c_void,
     render: [u32; 2],
     output: [u32; 2],
     auto_exposure: bool,
 ) -> Option<Feature> {
     let _zone = larp_tracy::zone!("upscaler: make the feature");
+    let _part = crate::firsttargets::timed(crate::firsttargets::Part::Upscaler);
     let mut params = std::ptr::null_mut();
     // SAFETY: the export; it writes the map's pointer.
     let result = unsafe { (ngx.allocate)(&mut params) };
@@ -1378,16 +1566,16 @@ fn make_feature(
     let map = Map { params, layout: ngx.layout };
     let quality = perf_quality(render[0] as f32 / output[0].max(1) as f32);
     let mut flags = 0;
-    if ctx.flags & FFX_HDR != 0 {
+    if ffx_flags & FFX_HDR != 0 {
         flags |= DLSS_IS_HDR;
     }
-    if ctx.flags & FFX_DISPLAY_RESOLUTION_MV == 0 {
+    if ffx_flags & FFX_DISPLAY_RESOLUTION_MV == 0 {
         flags |= DLSS_MV_LOW_RES;
     }
-    if ctx.flags & FFX_MV_JITTERED != 0 {
+    if ffx_flags & FFX_MV_JITTERED != 0 {
         flags |= DLSS_MV_JITTERED;
     }
-    if ctx.flags & FFX_DEPTH_INVERTED != 0 {
+    if ffx_flags & FFX_DEPTH_INVERTED != 0 {
         flags |= DLSS_DEPTH_INVERTED;
     }
     if auto_exposure {
@@ -1441,6 +1629,21 @@ fn make_feature(
         "DLSS: feature made"
     );
     Some(Feature { handle: handle as usize, params: params as usize, render, output, auto_exposure })
+}
+
+/// What an evaluation is told besides its textures.
+fn set_dispatch(map: &Map, jitter: [f32; 2], scale: [f32; 2], reset: bool, render: [u32; 2], pre_exposure: f32, frame_ms: f32) {
+    map.set_f32(c"Jitter.Offset.X", jitter[0]);
+    map.set_f32(c"Jitter.Offset.Y", jitter[1]);
+    map.set_f32(c"MV.Scale.X", if scale[0] == 0.0 { 1.0 } else { scale[0] });
+    map.set_f32(c"MV.Scale.Y", if scale[1] == 0.0 { 1.0 } else { scale[1] });
+    map.set_i32(c"Reset", i32::from(reset));
+    map.set_f32(c"Sharpness", 0.0);
+    map.set_u32(c"DLSS.Render.Subrect.Dimensions.Width", render[0]);
+    map.set_u32(c"DLSS.Render.Subrect.Dimensions.Height", render[1]);
+    map.set_f32(c"DLSS.Pre.Exposure", pre_exposure);
+    map.set_f32(c"DLSS.Exposure.Scale", 1.0);
+    map.set_f32(c"FrameTimeDeltaInMsec", frame_ms);
 }
 
 /// A title resource's host copy, made readable as a draw's shader view is
@@ -1511,6 +1714,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let (color, depth, vectors, exposure, out) =
         (resource(0x18), resource(0x48), resource(0x78), resource(0xA8), resource(0x138));
     let mut jitter: [f32; 2] = [read(desc, 0x168), read(desc, 0x16C)];
+    let title_jitter = jitter;
     let ngx_context = ctx.fsr.is_none() && ctx.xess.is_none();
     if ngx_context && NGX.get().is_some_and(|ngx| ngx.negate_jitter) {
         jitter = [-jitter[0], -jitter[1]];
@@ -1688,7 +1892,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         // NGX's creation records into the list (`make_feature`), failed or
         // not: the list's state is NGX's from then on.
         let mut made_here = false;
-        let (feature, old) = {
+        // HelixSR's shaders for these sizes are still being made: this frame goes on without them.
+        let mut awaited = false;
+        let feature = {
             let mut slot = ctx.feature.lock().unwrap_or_else(|e| e.into_inner());
             // With no exposure texture the feature finds the exposure.
             let auto_exposure = ctx.flags & FFX_AUTO_EXPOSURE != 0 || exposure.is_none();
@@ -1700,24 +1906,51 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             });
             let asked = (wanted_render, upscale, auto_exposure);
             let mut refused = ctx.refused.lock().unwrap_or_else(|e| e.into_inner());
+            // One that does not fit goes first: its memory is the new one's.
+            // (Released here if no list holds it; under this context's lock,
+            // as a making is.)
+            if !fits {
+                drop(slot.take());
+            }
             if fits {
-                (slot.clone(), None)
+                slot.clone()
             } else if *refused == Some(asked) {
-                (None, slot.take())
+                None
+            } else if ahead::awaited(ctx.flags, wanted_render, upscale)
+                && standin::record(list, color, out, render, upscale, title_jitter)
+            {
+                // (Before the wait for an old feature: this frame has a picture of its own.)
+                awaited = true;
+                None
+            } else if !makes_now(
+                one_is_left(),
+                &mut ctx.waits.lock().unwrap_or_else(|e| e.into_inner()),
+                std::time::Instant::now(),
+            ) {
+                // The output keeps what it had for these few frames.
+                SKIPPED.fetch_add(1, Relaxed);
+                None
             } else {
                 made_here = true;
                 let made = {
                     let _held = lock();
-                    make_feature(ngx, ctx, raw, wanted_render, upscale, auto_exposure)
+                    make_feature(ngx, ctx.flags, raw, wanted_render, upscale, auto_exposure)
                 };
                 *refused = made.is_none().then_some(asked);
                 let feature = made.map(Arc::new);
-                let old = std::mem::replace(&mut *slot, feature.clone());
-                (feature, old)
+                if let Some(f) = &feature {
+                    FEATURES.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(f));
+                }
+                slot.clone_from(&feature);
+                feature
             }
         };
-        // The context's share of a feature replaced goes outside the lock.
-        drop(old);
+        if awaited {
+            state.after_foreign(list);
+            STOOD_IN.fetch_add(1, Relaxed);
+            code = FFX_OK;
+            return;
+        }
         let Some(feature) = feature else {
             if made_here {
                 // A failed creation may have set heaps, a root signature or
@@ -1739,17 +1972,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             map.set_resource(c"Depth", depth);
             map.set_resource(c"MotionVectors", vectors);
             map.set_resource(c"ExposureTexture", exposure.unwrap_or(std::ptr::null_mut()));
-            map.set_f32(c"Jitter.Offset.X", jitter[0]);
-            map.set_f32(c"Jitter.Offset.Y", jitter[1]);
-            map.set_f32(c"MV.Scale.X", if scale[0] == 0.0 { 1.0 } else { scale[0] });
-            map.set_f32(c"MV.Scale.Y", if scale[1] == 0.0 { 1.0 } else { scale[1] });
-            map.set_i32(c"Reset", i32::from(reset));
-            map.set_f32(c"Sharpness", 0.0);
-            map.set_u32(c"DLSS.Render.Subrect.Dimensions.Width", render[0]);
-            map.set_u32(c"DLSS.Render.Subrect.Dimensions.Height", render[1]);
-            map.set_f32(c"DLSS.Pre.Exposure", pre_exposure_passed(pre_exposure));
-            map.set_f32(c"DLSS.Exposure.Scale", 1.0);
-            map.set_f32(c"FrameTimeDeltaInMsec", frame_ms);
+            set_dispatch(&map, jitter, scale, reset, render, pre_exposure_passed(pre_exposure), frame_ms);
             // SAFETY: an open host list, a live feature and its map.
             unsafe { ngx.evaluate(raw, feature.handle as *const c_void, map.params) }
         };
@@ -1759,6 +1982,13 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         list.hold(Box::new(feature));
         if succeeded(result) {
             EVALUATED.fetch_add(1, Relaxed);
+            if made_here {
+                ahead::seen(wanted_render, upscale);
+                let frames = STOOD_IN.swap(0, Relaxed);
+                if frames != 0 {
+                    tracing::info!(frames, "HelixSR: the picture was the title's own, scaled, while the shaders were made");
+                }
+            }
             RESETS.fetch_add(u64::from(reset), Relaxed);
             code = FFX_OK;
             crate::sharpen::record(list, state, out, ctx.flags & FFX_HDR != 0);
@@ -1886,6 +2116,52 @@ mod reset_ask_tests {
         assert!(changed.is_none());
     }
 
+    /// A slider moved for ten seconds, a step every 100 ms, with a stop of a
+    /// second in it: the resets are 3 s apart and the last takes the last value.
+    #[test]
+    fn a_slider_moved_quickly_ends_at_its_last_value_with_resets_apart() {
+        let start = Instant::now();
+        let (mut changed, mut last) = (None, None);
+        let (mut asked, mut taken, mut resets) = (0u32, 0u32, Vec::new());
+        for step in 0..200u32 {
+            let ms = u64::from(step) * 100;
+            let now = start + Duration::from_millis(ms);
+            if step < 100 && !(40..50).contains(&step) || step == 105 || step == 116 {
+                asked = step + 1;
+                changed = Some(now);
+            }
+            let held = waits(&mut changed, now) || too_soon(last, now);
+            if asked != taken && !held {
+                taken = asked;
+                last = Some(now);
+                resets.push(ms);
+            }
+        }
+        assert_eq!(taken, 117);
+        // In the stop, once it stood still, and 3 s after that at the soonest.
+        assert_eq!(resets, [4600, 11200, 14200]);
+        assert!(resets.windows(2).all(|r| r[1] - r[0] >= 3000));
+    }
+
+    #[test]
+    fn a_new_feature_waits_for_the_old_one_but_not_for_ever() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut since = None;
+        // None alive: at once.
+        assert!(makes_now(false, &mut since, at(0)));
+        // One in lists still running: once they are done.
+        assert!(!makes_now(true, &mut since, at(0)));
+        assert!(!makes_now(true, &mut since, at(50)));
+        assert!(makes_now(false, &mut since, at(66)));
+        assert!(since.is_none());
+        // One that never goes: after a second, and the next wait is a new one.
+        assert!(!makes_now(true, &mut since, at(5000)));
+        assert!(!makes_now(true, &mut since, at(5999)));
+        assert!(makes_now(true, &mut since, at(6000)));
+        assert!(!makes_now(true, &mut since, at(9000)));
+    }
+
     /// The title's request is not there until the render thread begins a frame, and once only.
     #[test]
     fn a_reset_asked_for_waits_for_the_render_threads_next_frame() {
@@ -1908,7 +2184,15 @@ mod reset_ask_tests {
         title_started();
         render_frame_begins();
         assert!(BYTE.swap(false, Relaxed));
+        // One the layer needs itself, only where the title's request is known.
+        render_thread_hooked();
+        assert!(reset_wanted());
+        render_frame_begins();
+        assert!(BYTE.swap(false, Relaxed));
         reset_asks_hooked(0);
+        assert!(!reset_wanted());
+        render_frame_begins();
+        assert!(!BYTE.load(Relaxed));
     }
 }
 
@@ -1916,16 +2200,67 @@ mod reset_ask_tests {
 mod held_back_tests {
     use super::*;
 
-    /// XeSS picked in play is answered with once its shaders are made, and
+    /// "Off" is the title's own upscaler on both consoles, and one of the layer's is FidelityFX
+    /// to the title on both, where the title can take that path.
+    #[test]
+    fn off_is_the_titles_own_upscaler_on_both_consoles() {
+        for picked in [PICK_OWN, PICK_FIDELITYFX] {
+            assert_eq!(mode_for(picked, true, false), PICK_OWN);
+            assert_eq!(mode_for(picked, true, true), PICK_FIDELITYFX);
+        }
+        assert_eq!(mode_for(PICK_OWN, false, true), PICK_OWN);
+        assert_eq!(mode_for(3, true, false), 3, "none of the two");
+    }
+
+    /// Every choice with every set of those that are there, on both consoles: only "off" is the
+    /// title's own while DLSS or FSR is there; one that is missing is answered as the default is.
+    #[test]
+    fn one_that_is_missing_is_answered_as_the_default_is() {
+        for there in 0..8u32 {
+            let ready = |u: u32| match u {
+                DLSS => there & 1 != 0,
+                FSR => there & 2 != 0,
+                XESS => there & 4 != 0,
+                _ => true,
+            };
+            let default = if ready(DLSS) {
+                DLSS
+            } else if ready(FSR) {
+                FSR
+            } else {
+                OWN
+            };
+            for asked in [DEFAULT, OWN, DLSS, FSR, XESS] {
+                let expected = match asked {
+                    OWN => OWN,
+                    DLSS | FSR | XESS if ready(asked) => asked,
+                    _ => default,
+                };
+                let answers = chosen(asked, ready);
+                assert_eq!(answers, expected, "asked {asked}, there {there:03b}");
+                for picked in [PICK_OWN, PICK_FIDELITYFX] {
+                    let told = mode_for(picked, true, answers != OWN);
+                    assert_eq!(told == PICK_OWN, expected == OWN, "asked {asked}, there {there:03b}, picked {picked}");
+                }
+            }
+        }
+    }
+
+    /// XeSS or HelixSR picked in play is answered with once its shaders are made, and
     /// nothing else waits for them.
     #[test]
-    fn xess_picked_in_play_waits_for_its_shaders() {
+    fn one_picked_in_play_waits_for_its_shaders() {
         let of = |upscaler: u32, scale: f32| u64::from(scale.to_bits()) | u64::from(upscaler) << UPSCALER_SHIFT;
-        let (fsr, xess) = (of(FSR, 0.5), of(XESS, 0.66));
-        assert_eq!(held_back(xess, fsr, true), fsr);
-        assert_eq!(held_back(xess, fsr, false), xess);
-        assert_eq!(held_back(xess, NOT_TAKEN, true), xess, "asked for from the start");
-        assert_eq!(held_back(xess, of(XESS, 0.5), true), xess, "another size");
-        assert_eq!(held_back(fsr, of(DLSS, 0.5), true), fsr);
+        let fsr = of(FSR, 0.5);
+        for picked in [XESS, DLSS] {
+            let asked = of(picked, 0.66);
+            let warm = |on: bool| move |what: u64| on && upscaler_of(what) == picked;
+            assert_eq!(held_back(asked, fsr, warm(true)), fsr);
+            assert_eq!(held_back(asked, of(OWN, 0.5), warm(true)), of(OWN, 0.5));
+            assert_eq!(held_back(asked, fsr, warm(false)), asked);
+            assert_eq!(held_back(asked, NOT_TAKEN, warm(true)), asked, "asked for from the start");
+            assert_eq!(held_back(asked, of(picked, 0.5), warm(true)), asked, "another size");
+            assert_eq!(held_back(fsr, of(picked, 0.5), warm(true)), fsr);
+        }
     }
 }

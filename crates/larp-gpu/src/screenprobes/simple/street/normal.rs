@@ -6,7 +6,7 @@ use super::rooms::WINDOW;
 use super::*;
 
 /// The house, a curtain drawn before the window that the sun shines through.
-fn curtained() -> Scene {
+pub(super) fn curtained() -> Scene {
     let mut s = house();
     s.glow.push((s.solids.len(), 800.0));
     s.solids.push(Solid([2.1, 4.9, 0.85], [4.6, 4.95, 2.45], 0.6));
@@ -40,7 +40,7 @@ const SHOP: [(&str, V3, f32); 4] =
     [("at the front from the back", [2.6, 8.4, 1.6], -90.0), ("at the front from the middle", [2.6, 4.4, 1.6], -90.0), ("along the shelves", [3.2, 1.2, 1.6], 125.0), ("away from the front", [2.6, 0.9, 1.6], 90.0)];
 
 /// Round the room from its middle, and from its far end: at the window, along the walls, away from the window.
-const VIEWS: [(&str, V3, f32); 5] = [
+pub(super) const VIEWS: [(&str, V3, f32); 5] = [
     ("at the window", [4.0, -3.4, 1.6], 90.0),
     ("at the wall by the window", [5.2, 0.5, 1.6], 78.0),
     ("at the side wall", [1.2, 1.8, 1.6], 0.0),

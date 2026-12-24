@@ -26,7 +26,7 @@
 use std::sync::OnceLock;
 
 /// Raised for a change to what the translation makes on every host.
-pub const EPOCH: u32 = 2;
+pub const EPOCH: u32 = 4;
 
 /// The code paths only some hosts take, each with its revision ([`active`]
 /// says which a host takes). Raised for a change to what that path makes.
@@ -54,7 +54,7 @@ pub const REVISIONS: &[(&str, u32)] = &[
     // kept compute program and a vertex shader made now must not disagree on it. Taken
     // everywhere here: which hosts run records is the host device's fact, not this crate's,
     // and the host signature already tells those hosts' profiles apart.
-    ("mesh_records_layout", 1),
+    ("mesh_records_layout", 2),
     // Pixel programs' non-uniform heap indices read as one value for the wave
     // (`shader::ps_nonuniform_first_lane`, AMD RDNA 1 by default).
     ("nonuniform_first_lane", 1),
@@ -73,6 +73,8 @@ pub const REVISIONS: &[(&str, u32)] = &[
     ("hidden_user_rows", 1),
     // Reciprocals a rounding reads soon, rounded to nearest (`lower::nearest_reciprocals`).
     ("nearest_reciprocals", 1),
+    // Stores and atomics through a picked slot made only where a buffer is (`lower::guards_heap_loads`, AMD).
+    ("heap_store_guard", 1),
 ];
 
 /// Whether this host takes the path of the revision named `name`; one not
@@ -97,6 +99,7 @@ fn takes(name: &str) -> bool {
         "amd_branches" => super::amd_branches(),
         "hidden_user_rows" => lower::hidden_user_rows(),
         "nearest_reciprocals" => lower::nearest_reciprocals(),
+        "heap_store_guard" => lower::guards_heap_loads(),
         _ => true,
     }
 }

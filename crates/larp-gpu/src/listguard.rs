@@ -205,8 +205,9 @@ pub(crate) fn recent() -> String {
     if !crate::host::dred_on() {
         return String::new();
     }
-    let guard = guard();
-    let guard = guard.as_ref().expect("made above");
+    // (A report must not wait for a thread that stands with the lock.)
+    let guard = crate::lastword::try_for(&GUARD);
+    let Some(guard) = guard.as_ref().and_then(|g| g.as_ref()) else { return String::new() };
     let now = Instant::now();
     let ms = |at: Instant| now.duration_since(at).as_secs_f64() * 1000.0;
     let mut made: Vec<_> = guard.allocators.values().filter(|u| ms(u.made) < 1000.0).collect();

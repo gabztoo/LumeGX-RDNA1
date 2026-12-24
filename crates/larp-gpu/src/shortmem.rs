@@ -40,15 +40,33 @@
 //! the one refused. So an ask the layer can do without for a while is not made
 //! when it would leave under [`FLOOR`]: it counts as refused.
 //!
+//! The streaming arena's pages are what the title waits for, not something to
+//! do without: with that floor a PC that rests at 200 MB left got no model and
+//! no menu any more. They go lower: to [`STREAM_FLOOR`], and those of a load
+//! the player waits for ([`Of::ArenaWaited`]) to [`DRIVER`], with the reserve
+//! let go for them. So the driver's part is there through all of it. (An ask
+//! for more than is left is not made of Windows by the thread that needs it,
+//! but by the page file's: it can wait for the file to grow, a second, and
+//! every thread that maps or first touches a page waits with it.)
+//!
 //! **The page file grown ahead** ([`page_file`]). One Windows manages grows
-//! only when a commit does not fit. While the commit left is critical a thread
+//! only when a commit does not fit. While the commit left is low a thread
 //! commits a block that does not fit and frees it at once, untouched: Windows
 //! grows the file for it, and the next ask finds the room. A refusal of the
 //! block costs nothing (it is granted whole or not at all).
 //!
+//! From tight on ([`page_file_ahead`]), as a load takes the last 2 GB in a few
+//! seconds and the file takes up to two to grow: once enough is left again for
+//! the caches' cuts to end, no more is asked for. A file that did not grow is
+//! left alone for [`AHEAD_AGAIN`] unless the commit left turns critical, when
+//! a smaller block is asked for. Never where the drive of the page file would
+//! be left with too little room ([`ROOM_LEFT`]). `LARP_PAGE_FILE_AHEAD=0`:
+//! only at critical.
+//!
 //! **Memory held back for a refusal** ([`RESERVE`]): committed at the start,
-//! let go at the first refusal of something the run cannot do without, taken
-//! again once there is plenty.
+//! let go at the first refusal of something the run cannot do without, or for a
+//! load the player waits for, taken again once the commit left is no longer
+//! critical.
 //!
 //! **What the run cannot do without** ([`repeated`]): asked again for
 //! [`INSIST`], after the reserve and the caches are let go.
@@ -161,6 +179,15 @@ pub(crate) fn give_back(most: Duration) -> Option<Given> {
 /// The commit the layer's own asks leave to the driver, which records lists
 /// with it, and to the title: several times what a frame's lists take.
 const FLOOR: u64 = 256 << 20;
+/// What the streaming arena's pages leave.
+const STREAM_FLOOR: u64 = 128 << 20;
+/// What the driver needs at once, which nothing the layer asks for by itself
+/// goes under. An allocator with its list takes some 1.1 MB at once on an
+/// RDNA 4 card's driver, all of the 26 alive in play 29 MB, and kept ones are
+/// reused (`commitmem`'s test `what_recording_commits`): so this is twice a
+/// whole new set, and
+/// what is refused past it costs one list and not the run (`crate::lostlist`).
+const DRIVER: u64 = 64 << 20;
 /// Asks from this size on read the commit left each time; smaller ones only
 /// while it is low.
 const LARGE: u64 = 16 << 20;
@@ -168,7 +195,27 @@ const LARGE: u64 = 16 << 20;
 /// Whether `size` bytes more leave the driver its part ([`FLOOR`]) with
 /// `left` bytes of commit left (0: not known).
 fn room_for(size: u64, left: u64) -> bool {
-    left == 0 || left >= size.saturating_add(FLOOR)
+    room_over(size, left, FLOOR)
+}
+
+fn room_over(size: u64, left: u64, floor: u64) -> bool {
+    left == 0 || left >= size.saturating_add(floor)
+}
+
+/// Whether `size` bytes of `of` may be taken with `left` bytes of commit left,
+/// `reserve` bytes being held back; and whether only with those let go.
+fn fits(of: Of, size: u64, left: u64, reserve: u64) -> (bool, bool) {
+    let room = room_over(size, left, of.floor());
+    let with = !room && of == Of::ArenaWaited && room_over(size, left.saturating_add(reserve), of.floor());
+    (room || with, with)
+}
+
+/// [`fits`] as things are now.
+fn fits_now(of: Of, size: u64) -> (bool, bool) {
+    if size == 0 || !crate::commitmem::watched() || (size < LARGE && !crate::commitmem::tight()) {
+        return (true, false);
+    }
+    fits(of, size, crate::commitmem::left(), reserve_held())
 }
 
 /// Whether `size` bytes may be taken without leaving the driver short
@@ -212,6 +259,11 @@ pub(crate) fn commit(bytes: usize) -> Option<usize> {
     (!section.is_null()).then_some(section as usize)
 }
 
+/// The bytes of the reserve, 0 where it was let go.
+fn reserve_held() -> u64 {
+    if *RESERVE.lock().unwrap_or_else(|e| e.into_inner()) != 0 { RESERVE_BYTES as u64 } else { 0 }
+}
+
 /// Frees what [`commit`] gave.
 fn free(section: usize) {
     use windows_sys::Win32::Foundation::CloseHandle;
@@ -238,16 +290,100 @@ fn use_reserve() -> bool {
 }
 
 /// What the page file's thread is asked for: whether, and the most bytes an
-/// ask that did not fit was for.
-static WANTED: Mutex<Option<u64>> = Mutex::new(None);
+/// ask that did not fit was for ([`Want`]).
+static WANTED: Mutex<Option<Want>> = Mutex::new(None);
 static WANTS: Condvar = Condvar::new();
 
 /// Has the page file grown for `size` bytes that did not fit, by the thread
 /// for it (module notes). Returns at once.
 pub(crate) fn page_file(size: u64) {
+    want(Want::Now(size));
+}
+
+/// Has the page file grown while there is still commit left, on a look that
+/// finds it tight (module notes). Returns at once.
+pub(crate) fn page_file_ahead() {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if crate::perf_flags::env_bool(&ON, "LARP_PAGE_FILE_AHEAD", "the page file grown from 2 GB of commit left on") {
+        want(Want::Ahead);
+    }
+}
+
+/// Why the page file is to grow: for so many bytes that did not fit (0: the
+/// commit left is critical), or ahead of that.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Want {
+    Ahead,
+    Now(u64),
+}
+
+fn want(what: Want) {
     let mut wanted = WANTED.lock().unwrap_or_else(|e| e.into_inner());
-    *wanted = Some(wanted.unwrap_or(0).max(size));
+    *wanted = with(*wanted, what, crate::commitmem::page_file_is_fixed());
     WANTS.notify_one();
+}
+
+/// What is asked for with `what` too: the larger need; nothing for a page file
+/// that is to be of a `fixed` size.
+fn with(wanted: Option<Want>, what: Want, fixed: bool) -> Option<Want> {
+    if fixed { None } else { wanted.max(Some(what)) }
+}
+
+/// How long a page file that did not grow ahead of need is not asked again.
+const AHEAD_AGAIN: Duration = Duration::from_secs(300);
+/// More than the end of tight, by what the driver takes meanwhile.
+const AHEAD_OVER: u64 = 256 << 20;
+
+/// [`block_for`] ahead of need: enough for tight to end.
+fn block_ahead(left: u64) -> Option<u64> {
+    use crate::commitmem::{TIGHT_LEFT, TIGHT_UNDER};
+    (left < TIGHT_UNDER).then_some(TIGHT_LEFT + AHEAD_OVER)
+}
+
+/// What the page file's drive keeps free whatever the need, and ahead of it.
+const ROOM_LEFT: [u64; 2] = [2 << 30, 10 << 30];
+
+/// Whether the page file may grow so that `block` fits with `left` of commit
+/// left, on a drive with `free` bytes (`None`: not known, then for need only).
+fn drive_has_room(ahead: bool, block: u64, left: u64, free: Option<u64>) -> bool {
+    match free {
+        None => !ahead,
+        Some(free) => free >= block.saturating_sub(left).saturating_add(ROOM_LEFT[usize::from(ahead)]),
+    }
+}
+
+/// The bytes free on the drive of the page file, of several the most: what
+/// this process may use there.
+fn page_file_drive() -> Option<u64> {
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    use windows_sys::Win32::System::ProcessStatus::{ENUM_PAGE_FILE_INFORMATION, K32EnumPageFilesW};
+    unsafe extern "system" fn each(
+        most: *mut core::ffi::c_void,
+        _: *mut ENUM_PAGE_FILE_INFORMATION,
+        name: windows_sys::core::PCWSTR,
+    ) -> i32 {
+        // SAFETY: a terminated path (`C:\pagefile.sys`), of which the first three
+        // characters are read up to its end; `most` is the caller's own.
+        unsafe {
+            let mut root = [0u16; 4];
+            for (i, to) in root[..3].iter_mut().enumerate() {
+                match *name.add(i) {
+                    0 => return 1,
+                    c => *to = c,
+                }
+            }
+            let mut free = 0u64;
+            if GetDiskFreeSpaceExW(root.as_ptr(), &mut free, std::ptr::null_mut(), std::ptr::null_mut()) != 0 {
+                let most = &mut *most.cast::<Option<u64>>();
+                *most = (*most).max(Some(free));
+            }
+        }
+        1
+    }
+    let mut most: Option<u64> = None;
+    // SAFETY: the function above, and a variable that outlives the call.
+    unsafe { K32EnumPageFilesW(Some(each), (&raw mut most).cast()) };
+    most
 }
 
 /// How much more than is left the block asks for.
@@ -261,24 +397,50 @@ fn block_for(size: u64, left: u64) -> Option<u64> {
     (left < needed).then(|| needed.max(left) + GROW)
 }
 
+/// Whether an ask of `size` bytes that was refused with `left` bytes of commit left was refused
+/// for that, and not for the card's memory.
+pub(crate) fn lacks_commit(size: u64, left: u64) -> bool {
+    block_for(size, left).is_some()
+}
+
 fn page_file_thread() {
     larp_core::stack::commit();
     // How long a refused block is not asked for again: a file that cannot
     // grow (a fixed one, a full disk) stays as it is.
     let mut wait = Duration::from_secs(1);
-    let (mut grown, mut said) = (0u64, false);
+    let (mut grown, mut said, mut said_room) = (0u64, false, false);
+    let mut not_ahead: Option<Instant> = None;
     loop {
-        let size = {
+        let what = {
             let mut wanted = WANTED.lock().unwrap_or_else(|e| e.into_inner());
             loop {
                 match wanted.take() {
-                    Some(size) => break size,
+                    Some(what) => break what,
                     None => wanted = WANTS.wait(wanted).unwrap_or_else(|e| e.into_inner()),
                 }
             }
         };
         let [left, limit] = crate::commitmem::left_of();
-        let Some(block) = block_for(size, left) else { continue };
+        let ahead = what == Want::Ahead;
+        let block = match what {
+            Want::Ahead if not_ahead.is_some_and(|at| at.elapsed() < AHEAD_AGAIN) => None,
+            Want::Ahead => block_ahead(left),
+            Want::Now(size) => block_for(size, left),
+        };
+        let Some(block) = block else { continue };
+        let room = page_file_drive();
+        if !drive_has_room(ahead, block, left, room) {
+            if ahead {
+                not_ahead = Some(Instant::now());
+            }
+            if !said_room {
+                said_room = true;
+                let room = room.map_or_else(|| "an unknown number of".to_owned(), |b| (b >> 20).to_string());
+                tracing::warn!("page file: not grown{}, its drive has {room} MB free: a commit limit of {} MB, {} MB left",
+                    if ahead { " ahead of need" } else { "" }, limit >> 20, left >> 20);
+            }
+            continue;
+        }
         let start = Instant::now();
         let got = commit(block as usize);
         if let Some(at) = got {
@@ -289,14 +451,22 @@ fn page_file_thread() {
             wait = Duration::from_secs(1);
             grown += now - limit;
             tracing::info!(
-                "page file: grown by {} MB ahead of need in {} ms ({} MB since the start): a commit limit of {} MB, {} MB left",
+                "page file: grown by {} MB ahead of need in {} ms ({} MB since the start): a commit limit of {} MB, {} MB left; \
+                 asked for with {} MB left",
                 (now - limit) >> 20,
                 start.elapsed().as_millis(),
                 grown >> 20,
                 now >> 20,
-                crate::commitmem::left() >> 20
+                crate::commitmem::left() >> 20,
+                left >> 20
             );
         } else if got.is_none() {
+            if ahead {
+                // At critical a smaller block may still be had.
+                not_ahead = Some(Instant::now());
+                tracing::info!("page file: it did not grow ahead of need: a commit limit of {} MB, {} MB left", limit >> 20, left >> 20);
+                continue;
+            }
             if !said {
                 said = true;
                 tracing::warn!(
@@ -347,6 +517,7 @@ fn unless_removed<T>(
 fn insist<T>(what: &str, make: impl FnMut() -> windows::core::Result<T>) -> windows::core::Result<T> {
     let start = Instant::now();
     let left = crate::commitmem::left();
+    crate::commitmem::note_short(0);
     let reserve = use_reserve();
     page_file(0);
     // (Bounded: the caller may hold what the cuts wait for.)
@@ -363,6 +534,16 @@ fn insist<T>(what: &str, make: impl FnMut() -> windows::core::Result<T>) -> wind
         crate::commitmem::left() >> 20
     );
     made
+}
+
+/// Lets go what can be let go at once for something nothing can go on without, and has the page file
+/// grown: for one that asks again itself.
+pub(crate) fn make_room() {
+    use_reserve();
+    if crate::commitmem::watched() {
+        page_file(0);
+    }
+    give_back(Duration::from_millis(200));
 }
 
 /// [`repeated`] for a maker that says only that it has none: asked again only
@@ -403,6 +584,7 @@ pub(crate) fn pressed<H>(of: Of, size: u64, mut ask: impl FnMut() -> windows::co
 
 /// The title was refused `size` bytes of commit ([`crate::commit_refused`]).
 pub(crate) fn title_refused(size: u64) {
+    crate::commitmem::note_short(size);
     use_reserve();
     if crate::commitmem::refused() && crate::commitmem::watched() {
         page_file(size);
@@ -412,11 +594,17 @@ pub(crate) fn title_refused(size: u64) {
 /// Times work was lost ([`lost`]).
 static LOST: AtomicU64 = AtomicU64::new(0);
 
+/// How often work was lost ([`lost`]).
+pub(crate) fn times_lost() -> u64 {
+    LOST.load(Relaxed)
+}
+
 /// `what` was lost for want of memory and the run goes on without it: said,
 /// the first times and then every hundredth.
 #[cold]
 pub(crate) fn lost(what: &str) {
     let n = LOST.fetch_add(1, Relaxed) + 1;
+    crate::commitmem::note_short(0);
     use_reserve();
     if crate::commitmem::watched() {
         page_file(0);
@@ -449,11 +637,16 @@ pub(crate) enum Point {
     Side = 4,
 }
 
-const POINTS: [&str; 5] = ["close", "ahead", "copies", "texture", "side"];
+const POINTS: [&str; 7] = ["close", "ahead", "copies", "texture", "side", "resident", "twins"];
+/// Not a [`Point`] of every so many times: evicted heaps are refused for so many seconds each time
+/// they are to come back ([`resident_refused_for`]).
+const RESIDENT: usize = 5;
+/// As that, for the depth twins the first submission brings in ([`twins_refused_for`]).
+const TWINS: usize = 6;
 
 /// `LARP_TEST_REFUSE` read: every how many times each point fails, 0 never.
-fn points(text: &str) -> [u64; 5] {
-    let mut every = [0; 5];
+fn points(text: &str) -> [u64; 7] {
+    let mut every = [0; 7];
     for (name, n) in text.split(',').filter_map(|p| p.split_once('=')) {
         if let (Some(i), Ok(n)) = (POINTS.iter().position(|p| *p == name.trim()), n.trim().parse()) {
             every[i] = n;
@@ -462,12 +655,26 @@ fn points(text: &str) -> [u64; 5] {
     every
 }
 
+static EVERY: LazyLock<Option<[u64; 7]>> =
+    LazyLock::new(|| std::env::var("LARP_TEST_REFUSE").ok().map(|t| points(&t)).filter(|e| *e != [0; 7]));
+
+/// How long evicted heaps are refused each time, by `LARP_TEST_REFUSE` (`resident=15`: seconds).
+pub(crate) fn resident_refused_for() -> Duration {
+    Duration::from_secs(EVERY.map_or(0, |e| e[RESIDENT]))
+}
+
+/// How long depth twins (`crate::twinaway`) are refused, the first time any is to come, by
+/// `LARP_TEST_REFUSE` (`twins=15`: seconds).
+pub(crate) fn twins_refused_for() -> Duration {
+    static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let seconds = EVERY.map_or(0, |e| e[TWINS]);
+    Duration::from_secs(if seconds != 0 && !ONCE.swap(true, Relaxed) { seconds } else { 0 })
+}
+
 /// For tests on a PC with memory enough: a made-up refusal at every so many
 /// passes of `point`, by `LARP_TEST_REFUSE` (`close=500,ahead=200`); else
 /// `Ok`.
 pub(crate) fn injected(point: Point) -> windows::core::Result<()> {
-    static EVERY: LazyLock<Option<[u64; 5]>> =
-        LazyLock::new(|| std::env::var("LARP_TEST_REFUSE").ok().map(|t| points(&t)).filter(|e| *e != [0; 5]));
     static PASSED: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
     let Some(every) = &*EVERY else { return Ok(()) };
     let (n, i) = (every[point as usize], point as usize);
@@ -482,10 +689,12 @@ pub(crate) fn block_refused(size: usize, tries: u32) -> bool {
     if u128::from(tries * PAUSE_MS) >= INSIST.as_millis() {
         return false;
     }
+    crate::commitmem::note_short(size as u64);
     use_reserve();
     // Here and not by the thread: it may be the one that asks. The block is
     // freed at once, see the module notes.
     if tries % 10 == 0
+        && !crate::commitmem::page_file_is_fixed()
         && let Some(at) = commit(size.saturating_add(GROW as usize))
     {
         free(at);
@@ -545,13 +754,35 @@ pub(crate) enum Of {
     Pc = 1,
     /// The streaming arena's pages (`crate::pager`).
     Arena = 2,
+    /// The same for a load the player waits for (`crate::pager::needed`).
+    /// Apart, as what is refused to the others is no reason to refuse these.
+    ArenaWaited = 3,
 }
 
-const NAMES: [&str; 3] = ["the card's memory", "the PC's memory for the card", "the streaming arena's pages"];
+impl Of {
+    /// The commit an ask leaves.
+    fn floor(self) -> u64 {
+        match self {
+            Of::Card | Of::Pc => FLOOR,
+            Of::Arena => STREAM_FLOOR,
+            Of::ArenaWaited => DRIVER,
+        }
+    }
+}
+
+const KINDS: usize = 4;
+const NAMES: [&str; KINDS] = [
+    "the card's memory",
+    "the PC's memory for the card",
+    "the streaming arena's pages",
+    "the streaming arena's pages for loads the player waits for",
+];
 
 /// The first wait after a refusal, in ms, and the longest.
 const WAIT: u64 = 100;
 const LONGEST_WAIT: u64 = 2_000;
+/// How often the beginning of refusals is said at the most, in ms.
+const SAY: u64 = 10_000;
 /// How often the commit left is read while asks are held back, in ms.
 const LOOK: u64 = 10;
 
@@ -566,6 +797,11 @@ struct Rule {
     /// The commit left at the refusal, and when it was last read.
     left: u64,
     looked: u64,
+    /// The commit left as last read.
+    seen: u64,
+    /// The last refusal was ours, for the floor, and not the host's: it ends
+    /// as soon as there is room.
+    ours: bool,
     /// Since the first refusal: when that was, refusals, asks held back.
     since: u64,
     refusals: u64,
@@ -582,7 +818,7 @@ enum Said {
 
 impl Rule {
     const fn new() -> Rule {
-        Rule { least: 0, until: 0, wait: 0, left: 0, looked: 0, since: 0, refusals: 0, held: 0 }
+        Rule { least: 0, until: 0, wait: 0, left: 0, looked: 0, seen: 0, ours: false, since: 0, refusals: 0, held: 0 }
     }
 
     fn end(&mut self, now: u64) -> Option<Said> {
@@ -591,24 +827,36 @@ impl Rule {
     }
 
     /// Whether `size` bytes may be asked for at `now`, `left` giving the
-    /// commit left.
-    fn may(&mut self, size: u64, now: u64, left: impl FnOnce() -> u64) -> (bool, Option<Said>) {
+    /// commit left and `fits` whether that is room for them. (What was read
+    /// counts for all who ask until the next reading: else the first of a
+    /// row of loads would take every reading, and those behind it had none.)
+    fn may(
+        &mut self,
+        size: u64,
+        now: u64,
+        left: impl FnOnce() -> u64,
+        fits: impl FnOnce(u64) -> bool,
+    ) -> (bool, Option<Said>) {
         if self.least == 0 || size < self.least || now >= self.until {
             return (true, None);
         }
         if now >= self.looked + LOOK {
-            self.looked = now;
-            if left() >= self.left.saturating_add(size) {
-                return (true, self.end(now));
-            }
+            (self.looked, self.seen) = (now, left());
+        }
+        if self.seen >= self.left.saturating_add(size) {
+            return (true, self.end(now));
+        }
+        if self.ours && fits(self.seen) {
+            return (true, None);
         }
         self.held += 1;
         (false, None)
     }
 
-    /// `size` bytes were refused at `now`, with `left` of commit left. The
+    /// `size` bytes were refused at `now`, with `left` of commit left, by us
+    /// (`ours`) or by the host. The
     /// wait grows by refusals after it was over, not by those of one moment.
-    fn refused(&mut self, size: u64, now: u64, left: u64) -> Option<Said> {
+    fn refused(&mut self, size: u64, now: u64, left: u64, ours: bool) -> Option<Said> {
         let begins = self.least == 0;
         if begins {
             self.since = now;
@@ -616,7 +864,7 @@ impl Rule {
         }
         self.least = self.least.min(size);
         self.refusals += 1;
-        self.left = left;
+        (self.left, self.seen, self.ours) = (left, left, ours);
         self.looked = now;
         if begins || now >= self.until {
             self.wait = if begins { WAIT } else { (self.wait * 2).min(LONGEST_WAIT) };
@@ -631,10 +879,10 @@ impl Rule {
     }
 }
 
-static RULES: [Mutex<Rule>; 3] = [const { Mutex::new(Rule::new()) }; 3];
+static RULES: [Mutex<Rule>; KINDS] = [const { Mutex::new(Rule::new()) }; KINDS];
 /// Whether each rule holds anything back: the one load of an ask in good
 /// times.
-static HOLDS: [AtomicBool; 3] = [const { AtomicBool::new(false) }; 3];
+static HOLDS: [AtomicBool; KINDS] = [const { AtomicBool::new(false) }; KINDS];
 
 pub(crate) fn now_ms() -> u64 {
     static START: LazyLock<Instant> = LazyLock::new(Instant::now);
@@ -649,6 +897,23 @@ fn with_rule<R>(of: Of, size: u64, f: impl FnOnce(&mut Rule, u64) -> (R, Option<
         (out, said, rule.left)
     };
     let name = NAMES[of as usize];
+    // Begins and ends come and go with the commit left: said at most every
+    // [`SAY`], an end where its beginning was.
+    static SAID: [AtomicU64; KINDS] = [const { AtomicU64::new(0) }; KINDS];
+    static OPEN: [AtomicBool; KINDS] = [const { AtomicBool::new(false) }; KINDS];
+    let (at, open) = (&SAID[of as usize], &OPEN[of as usize]);
+    let said = said.filter(|s| match s {
+        Said::Begins => {
+            let (now, last) = (now_ms().max(1), at.load(Relaxed));
+            let say = last == 0 || now >= last + SAY;
+            if say {
+                at.store(now, Relaxed);
+                open.store(true, Relaxed);
+            }
+            say
+        }
+        Said::Ends { .. } => open.swap(false, Relaxed),
+    });
     match said {
         Some(Said::Begins) => tracing::warn!(
             "refused memory: {} KB of {name}, {} MB of commit left: what asks at each use asks for as much or more again \
@@ -664,17 +929,52 @@ fn with_rule<R>(of: Of, size: u64, f: impl FnOnce(&mut Rule, u64) -> (R, Option<
     out
 }
 
+/// No streamed page was refused, for the next test.
+#[cfg(test)]
+pub(crate) fn forget_streamed() {
+    for of in [Of::Arena, Of::ArenaWaited] {
+        with_rule(of, 0, |r, _| {
+            *r = Rule::new();
+            ((), None)
+        });
+    }
+}
+
 /// Whether `size` bytes may be asked for now by one that asks again at its
 /// next use (module notes, "When to ask again").
 pub(crate) fn may_ask(of: Of, size: u64) -> bool {
-    if HOLDS[of as usize].load(Relaxed) && !with_rule(of, size, |r, now| r.may(size, now, crate::commitmem::left)) {
+    if !not_held(of, size) {
         return false;
     }
-    let room = leaves_room(size);
+    let (room, with_reserve) = fits_now(of, size);
     if !room {
-        refused(of, size, &no_room());
+        page_file(size);
+        note_refused(of, size, true);
+    } else if with_reserve && use_reserve() {
+        tracing::info!(
+            "refused memory: the reserve of {} MB is let go for {} KB of {}, {} MB of commit left",
+            RESERVE_BYTES >> 20,
+            size >> 10,
+            NAMES[of as usize],
+            crate::commitmem::left() >> 20
+        );
     }
     room
+}
+
+/// Whether nothing holds an ask of `size` bytes back ([`Rule`]).
+fn not_held(of: Of, size: u64) -> bool {
+    !HOLDS[of as usize].load(Relaxed)
+        || with_rule(of, size, |r, now| {
+            r.may(size, now, crate::commitmem::left, |left| fits(of, size, left, reserve_held()).0)
+        })
+}
+
+/// Whether [`may_ask`] would say yes for `size` bytes now, for one that was
+/// refused and has all its work to do again for the next try: nothing is
+/// noted and nothing let go.
+pub(crate) fn worth_asking(of: Of, size: u64) -> bool {
+    not_held(of, size) && fits_now(of, size).0
 }
 
 /// The host refused `size` bytes with `error`: noted if for want of memory.
@@ -683,9 +983,14 @@ pub(crate) fn refused(of: Of, size: u64, error: &windows::core::Error) {
         if crate::commitmem::watched() {
             page_file(size);
         }
-        let left = crate::commitmem::left();
-        with_rule(of, size, |r, now| ((), r.refused(size, now, left)));
+        note_refused(of, size, false);
     }
+}
+
+fn note_refused(of: Of, size: u64, ours: bool) {
+    crate::commitmem::note_short(size);
+    let left = crate::commitmem::left();
+    with_rule(of, size, |r, now| ((), r.refused(size, now, left, ours)));
 }
 
 /// The host granted `size` bytes.
@@ -706,7 +1011,7 @@ mod tests {
     fn uses(rule: &mut Rule, size: u64, ms: std::ops::Range<u64>, from: u64, left: impl Fn(u64) -> u64) -> Vec<u64> {
         let mut asked = Vec::new();
         for now in ms {
-            if !rule.may(size, now, || left(now)).0 {
+            if !rule.may(size, now, || left(now), |_| false).0 {
                 continue;
             }
             asked.push(now);
@@ -714,9 +1019,21 @@ mod tests {
                 rule.granted(size, now);
                 break;
             }
-            rule.refused(size, now, left(now));
+            rule.refused(size, now, left(now), false);
         }
         asked
+    }
+
+    /// The notice in play goes by `commitmem::note_short`: every load left out is one it is told of.
+    #[test]
+    fn a_streamed_load_left_out_counts_as_memory_run_short() {
+        for of in [Of::Arena, Of::ArenaWaited] {
+            for size in [64 << 10, 4 << 20, 200 << 20, 2 << 30] {
+                for left in (1..4096u64).map(|mb| mb << 20) {
+                    assert!(fits(of, size, left, 0).0 || lacks_commit(size, left), "{of:?} {size} {left}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -726,6 +1043,14 @@ mod tests {
         assert_eq!(asked, [0, 100, 300, 700, 1_500, 3_100, 5_100, 7_100]);
         assert_eq!(rule.refusals, 8);
         assert_eq!(rule.held, 8_000 - 8);
+    }
+
+    /// A refusal with commit enough left is the card's, and Windows' memory is not blamed for it.
+    #[test]
+    fn a_refusal_is_for_want_of_commit_only_where_little_is_left() {
+        const MB: u64 = 1 << 20;
+        assert!(lacks_commit(MB, 0) && lacks_commit(MB, 250 * MB) && lacks_commit(2048 * MB, 2200 * MB));
+        assert!(!lacks_commit(MB, 6000 * MB) && !lacks_commit(64 * MB, 1100 * MB));
     }
 
     #[test]
@@ -758,6 +1083,42 @@ mod tests {
     }
 
     #[test]
+    fn ahead_of_need_the_block_ends_tight_and_a_need_goes_first() {
+        assert_eq!(block_ahead(2048 * MB), None);
+        for left in [1024, 2047] {
+            let block = block_ahead(left * MB).unwrap();
+            assert!(block > crate::commitmem::TIGHT_LEFT && block > left * MB);
+            // What is left once it is freed is no longer tight.
+            assert_eq!(crate::commitmem::step(crate::commitmem::Pressure::Tight, block), crate::commitmem::Pressure::None);
+        }
+        let asked = |fixed| [Want::Now(0), Want::Ahead, Want::Now(MB), Want::Now(0)].iter().fold(None, |was, &w| with(was, w, fixed));
+        assert_eq!(asked(false), Some(Want::Now(MB)));
+        assert_eq!(with(with(None, Want::Ahead, false), Want::Now(0), false), Some(Want::Now(0)));
+        // A test's page file of a fixed size is never asked to grow.
+        assert_eq!(asked(true), None);
+    }
+
+    #[test]
+    fn the_page_file_stays_where_its_drive_has_too_little_room() {
+        const GB: u64 = 1024 * MB;
+        // Ahead of need 10 GB stay free after it, for a need 2.
+        assert!(drive_has_room(true, 3 * GB, 2 * GB, Some(11 * GB)));
+        assert!(!drive_has_room(true, 3 * GB, 2 * GB, Some(11 * GB - 1)));
+        assert!(drive_has_room(false, 3 * GB, 2 * GB, Some(3 * GB)));
+        assert!(!drive_has_room(false, 3 * GB, 2 * GB, Some(3 * GB - 1)));
+        // Not known: only for a need, as Windows then says no by itself.
+        assert!(!drive_has_room(true, 3 * GB, 2 * GB, None) && drive_has_room(false, 3 * GB, 2 * GB, None));
+    }
+
+    #[test]
+    fn the_page_files_drive_is_found() {
+        // (a PC may have none; one that has says a figure that a drive can have)
+        if let Some(free) = page_file_drive() {
+            assert!(free < 1 << 50, "{free}");
+        }
+    }
+
+    #[test]
     fn what_the_run_needs_is_made_again_from_the_start_until_there_is_memory() {
         let mut tries = 0;
         let made = repeated("a list", || {
@@ -777,13 +1138,71 @@ mod tests {
 
     #[test]
     fn the_test_variable_names_points_and_how_often() {
-        assert_eq!(points("close=500, ahead=20"), [500, 20, 0, 0, 0]);
-        assert_eq!(points("nothing=3,copies=x,texture=7"), [0, 0, 0, 7, 0]);
-        assert_eq!(points(""), [0; 5]);
+        assert_eq!(points("close=500, ahead=20"), [500, 20, 0, 0, 0, 0, 0]);
+        assert_eq!(points("nothing=3,copies=x,texture=7,resident=15,twins=12"), [0, 0, 0, 7, 0, 15, 12]);
+        assert_eq!(points(""), [0; 7]);
+    }
+
+    /// The reserve, and the commit left as a test has it, are the process's.
+    static ONE: Mutex<()> = Mutex::new(());
+
+    /// A PC that rests at 200 MB left: the title's loads get their memory, where what the layer can
+    /// do without still leaves the driver its 256 MB.
+    #[test]
+    fn a_pc_with_200_mb_left_gets_its_streamed_loads() {
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        crate::commitmem::left_for_test(Some(200 * MB));
+        assert!(may_ask(Of::Arena, MB) && may_ask(Of::ArenaWaited, MB));
+        assert!(!leaves_room(MB));
+        crate::commitmem::left_for_test(None);
+    }
+
+    /// Streamed pages taken one after another until none is granted, with the reserve or without: the
+    /// driver's part is there at the end, and what the player waits for gets more.
+    #[test]
+    fn streamed_loads_leave_the_driver_its_part() {
+        for reserve in [128 * MB, 0] {
+            let mut ends = Vec::new();
+            for of in [Of::Arena, Of::ArenaWaited] {
+                let (mut left, mut held, mut made) = (454 * MB, reserve, 0);
+                while let (true, with) = fits(of, MB, left, held) {
+                    if with {
+                        left += std::mem::take(&mut held);
+                    }
+                    left -= MB;
+                    made += 1;
+                    assert!(left >= DRIVER);
+                }
+                ends.push((made, left / MB, held / MB));
+            }
+            let r = reserve / MB;
+            assert_eq!(ends, [(454 - 128, 128, r), (454 - 64 + r, 64, 0)]);
+        }
+        // With none left Windows is still asked for a waited load, out of the reserve.
+        assert_eq!(fits(Of::ArenaWaited, MB, 1, 128 * MB), (true, true));
+        assert_eq!(fits(Of::ArenaWaited, 65 * MB, 1, 128 * MB), (false, false));
+    }
+
+    /// What was refused for the floor alone is let through as there is room for it, whoever read the
+    /// commit left; the host's refusals keep their time.
+    #[test]
+    fn a_refusal_for_the_floor_ends_as_there_is_room() {
+        let room = |size: u64| move |left: u64| room_over(size, left, DRIVER);
+        let mut rule = Rule::default();
+        rule.refused(MB, 0, 64 * MB, true);
+        // A larger load ahead of it takes the reading.
+        assert!(!rule.may(40 * MB, LOOK, || 65 * MB - 1, room(40 * MB)).0);
+        assert!(!rule.may(MB, LOOK, || unreachable!(), room(MB)).0);
+        rule.refused(8 * MB, 11, 70 * MB, true);
+        assert!(!rule.may(40 * MB, 21, || 73 * MB, room(40 * MB)).0);
+        assert!(rule.may(8 * MB, 21, || unreachable!(), room(8 * MB)).0, "3 MB more than at the refusal, and room");
+        rule.refused(8 * MB, 22, 72 * MB, false);
+        assert!(!rule.may(8 * MB, 32, || 75 * MB, room(8 * MB)).0, "the host said no");
     }
 
     #[test]
     fn the_reserve_is_let_go_once_and_taken_again() {
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
         take_reserve();
         take_reserve();
         assert!(use_reserve());
@@ -795,16 +1214,16 @@ mod tests {
     #[test]
     fn only_as_much_or_more_is_held_back() {
         let mut rule = Rule::default();
-        assert_eq!(rule.refused(52 * MB, 0, 0), Some(Said::Begins));
-        assert!(!rule.may(52 * MB, 1, || 0).0);
-        assert!(!rule.may(128 * MB, 1, || 0).0);
-        assert!(rule.may(51 * MB, 1, || 0).0);
+        assert_eq!(rule.refused(52 * MB, 0, 0, false), Some(Said::Begins));
+        assert!(!rule.may(52 * MB, 1, || 0, |_| false).0);
+        assert!(!rule.may(128 * MB, 1, || 0, |_| false).0);
+        assert!(rule.may(51 * MB, 1, || 0, |_| false).0);
         // A smaller one refused too: from there on.
-        assert_eq!(rule.refused(MB, 2, 0), None);
-        assert!(!rule.may(51 * MB, 3, || 0).0);
+        assert_eq!(rule.refused(MB, 2, 0, false), None);
+        assert!(!rule.may(51 * MB, 3, || 0, |_| false).0);
         // Refusals of one moment do not lengthen the wait.
-        (3..50).for_each(|now| drop(rule.refused(MB, now, 0)));
-        assert!(rule.may(MB, 100, || 0).0);
+        (3..50).for_each(|now| _ = rule.refused(MB, now, 0, false));
+        assert!(rule.may(MB, 100, || 0, |_| false).0);
     }
 
     #[test]
@@ -817,10 +1236,10 @@ mod tests {
         let asked = uses(&mut rule, 52 * MB, 0..150, 40, |now| if now < 40 { 10 * MB } else { 61 * MB });
         assert_eq!(asked, [0, 100]);
         // A grant of less ends nothing; of as much, to one that did not wait, does.
-        rule.refused(52 * MB, 200, 0);
+        rule.refused(52 * MB, 200, 0, false);
         assert_eq!(rule.granted(MB, 210), None);
         assert_eq!(rule.granted(60 * MB, 220), Some(Said::Ends { ms: 20, refusals: 1, held: 0 }));
-        assert!(rule.may(52 * MB, 221, || 0).0);
+        assert!(rule.may(52 * MB, 221, || 0, |_| false).0);
     }
     use std::cell::Cell;
     use windows::Win32::Foundation::{E_INVALIDARG, E_OUTOFMEMORY};

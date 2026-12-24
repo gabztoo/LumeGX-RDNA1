@@ -84,6 +84,9 @@ ByteAddressBuffer view_shifts : register(t253, space1);
 static const uint NULL_SLOT = 999999u;
 static const uint HEAP_VIEW_SLOT = 606783u;
 static const uint MAX_BYTE = 2147483584u;
+// A count past any the title writes (memory not filled yet) must not keep the card in the loop: the
+// translation stops a compute loop at the same number of passes.
+static const uint MAX_VOLUMES = 4096u;
 static const uint MAX_ELEMENT = 134217727u;
 
 groupshared uint words[32];
@@ -137,7 +140,7 @@ void main(uint3 group : SV_GroupID, uint3 tid : SV_GroupThreadID)
         uint ve = table_entry(0x0u);            // 0x100
         ByteAddressBuffer vols = ResourceDescriptorHeap[min(ve, NULL_SLOT)];
         uint vs = view_shifts.Load(min(ve, 2097151u) << 2u);
-        uint n = vols.Load(vs);                 // 0x10c
+        uint n = min(vols.Load(vs), MAX_VOLUMES); // 0x10c
 
         uint t;
         if (n == 0u)                            // 0x118

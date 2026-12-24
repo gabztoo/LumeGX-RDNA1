@@ -52,6 +52,11 @@ const XESS_FILES: [(&str, &str); 3] = [
 /// HelixSR 3.4.1's release (its `SHA256SUMS.txt`).
 const HELIXSR_URL: &str = "https://github.com/lonewolf0622/HelixSR/releases/download/v3.4.1/HelixSR-3.4.1.zip";
 const HELIXSR_SHA: &str = "31AB3FCEE0AA385712C123C6717DC579C60AEAEFF40F705DBE91753F96AC46DA";
+/// HelixSR's own frame generation in that release: its folder, its DLL's SHA-256 (not signed), and the release's license.
+const HELIXSR_FG: &str = "HelixSR-3.4.1/helixsr-scaler/OptiScaler/custom/HelixSR-FG/dlssg";
+const HELIXSR_FG_SHA: &str = "81FBB36D5D318F2B2FDA254E87F69E641D67A2A2CC026F23031912B609B9EC8A";
+const HELIXSR_FG_DLL: &str = "nvngx_dlssg.dll";
+const HELIXSR_LICENSE: &str = "HelixSR-3.4.1/LICENSE";
 /// What HelixSR's own setup (`helixsr-setup.ps1` of 3.4.1) fetches into its data folder
 /// (`%LOCALAPPDATA%\HelixSR`) before it builds, from the same places, checked by the same SHA-256
 /// and put where it puts them, so that HelixSR's setup run later takes them as its own.
@@ -385,17 +390,83 @@ fn install_helix_fsr(bin: &Path, say: &dyn Fn(String)) -> Result<Vec<String>> {
 /// games that have HelixSR; this changes no game. Its output is kept in `bin\helixsr-setup.log`.
 fn install_helixsr(bin: &Path, say: &dyn Fn(String)) -> Result<Vec<String>> {
     let dir = bin.join("helixsr");
-    if dir.join("helixsr.dll").is_file() {
+    let needs = helixsr_needs(&dir, HELIXSR_FG_SHA);
+    if needs == Needs::Nothing {
         return Ok(vec![format!("HelixSR: already in {}", dir.display())]);
     }
     let _lock = build_lock(bin)?;
     let work = bin.join("helixsr-build");
     let _ = std::fs::remove_dir_all(&work);
     std::fs::create_dir_all(&work)?;
+    if needs == Needs::Generation {
+        // Installed before its frame generation was taken along: that alone, the network stays as it is.
+        let result = fetch_helix_fg(&work, &dir, say);
+        let _ = std::fs::remove_dir_all(&work);
+        return result.map(|line| vec![line]);
+    }
     let data = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).context("LOCALAPPDATA is not set")?.join("HelixSR");
     let result = build_helixsr(bin, &work, &data, say);
     let _ = std::fs::remove_dir_all(&work);
     result
+}
+
+/// What installing HelixSR into its folder still has to do.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Needs {
+    Nothing,
+    /// Its frame generation alone (`fg`, where the game looks for it): missing or not the release's (`sha`).
+    Generation,
+    All,
+}
+
+fn helixsr_needs(dir: &Path, sha: &str) -> Needs {
+    let fg = dir.join("fg");
+    if !dir.join("helixsr.dll").is_file() {
+        Needs::All
+    } else if fg.join("helixsr.ini").is_file() && has_sha(&fg.join(HELIXSR_FG_DLL), sha) {
+        Needs::Nothing
+    } else {
+        Needs::Generation
+    }
+}
+
+/// It alone out of the release, into HelixSR's folder `dir`.
+fn fetch_helix_fg(work: &Path, dir: &Path, say: &dyn Fn(String)) -> Result<String> {
+    let zip = work.join("HelixSR-3.4.1.zip");
+    save_checked(HELIXSR_URL, &zip, HELIXSR_SHA, say)?;
+    say("HelixSR: unpacking".to_owned());
+    larp_net::unzip(&zip, work, &[format!("{HELIXSR_FG}/{HELIXSR_FG_DLL}"), format!("{HELIXSR_FG}/helixsr.ini"), HELIXSR_LICENSE.to_owned()])?;
+    place_helix_fg(&work.join(HELIXSR_FG), &work.join(HELIXSR_LICENSE), dir, HELIXSR_FG_SHA)
+}
+
+/// `from`'s DLL, checked, and its settings into `dir\fg`, whole or not at all. In the settings its own pacing is off
+/// (LumeGX times the pictures); settings already there stay but for that.
+fn place_helix_fg(from: &Path, license: &Path, dir: &Path, sha: &str) -> Result<String> {
+    if !has_sha(&from.join(HELIXSR_FG_DLL), sha) {
+        bail!("HelixSR's frame generation is not the release's (SHA-256); not installed");
+    }
+    let (fg, new) = (dir.join("fg"), dir.join("fg.new"));
+    let _ = std::fs::remove_dir_all(&new);
+    std::fs::create_dir_all(&new)?;
+    std::fs::copy(from.join(HELIXSR_FG_DLL), new.join(HELIXSR_FG_DLL))?;
+    std::fs::copy(license, new.join("HelixSR-LICENSE.txt"))?;
+    let ini = std::fs::read_to_string(fg.join("helixsr.ini")).or_else(|_| std::fs::read_to_string(from.join("helixsr.ini")))?;
+    std::fs::write(new.join("helixsr.ini"), pacing_off(&ini))?;
+    let _ = std::fs::remove_dir_all(&fg);
+    std::fs::rename(&new, &fg)?;
+    Ok(format!("HelixSR's frame generation: in {} (its SHA-256 checked)", fg.display()))
+}
+
+/// HelixSR's frame generation settings with `LatencyPacing = off`.
+fn pacing_off(ini: &str) -> String {
+    let mut lines: Vec<&str> =
+        ini.lines().filter(|l| !l.split_once('=').is_some_and(|(key, _)| key.trim().eq_ignore_ascii_case("LatencyPacing"))).collect();
+    let section = lines.iter().position(|l| l.trim().eq_ignore_ascii_case("[DlssFrameGeneration]")).unwrap_or_else(|| {
+        lines.push("[DlssFrameGeneration]");
+        lines.len() - 1
+    });
+    lines.insert(section + 1, "LatencyPacing = off");
+    lines.join("\r\n") + "\r\n"
 }
 
 /// The unpacked HelixSR release with what its setup needs on this PC: Python with numpy and DXC in
@@ -487,7 +558,11 @@ fn build_helixsr(bin: &Path, work: &Path, data: &Path, say: &dyn Fn(String)) -> 
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::rename(&new, &dir)?;
     let _ = std::fs::rename(&log, dir.join("setup.log"));
-    Ok(vec![format!("HelixSR 3.4.1: DLSS's network built on this PC and put in {} (its release's SHA-256 checked)", dir.display())])
+    let mut done = vec![format!("HelixSR 3.4.1: DLSS's network built on this PC and put in {} (its release's SHA-256 checked)", dir.display())];
+    // (An extra: the network is in place whether or not it is there. The folder's own names lie below the release's.)
+    let at = |path: &str| release.join(path.split_once('/').map_or(path, |(_, below)| below));
+    done.push(place_helix_fg(&at(HELIXSR_FG), &at(HELIXSR_LICENSE), &dir, HELIXSR_FG_SHA).unwrap_or_else(|e| format!("{e:#}")));
+    Ok(done)
 }
 
 /// HelixSR's Preset K into `bin\helixsr\k`, beside the network already there: the release fetched
@@ -767,18 +842,6 @@ mod tests {
     }
 
     #[test]
-    fn helixsr_in_place_is_kept_and_nothing_is_fetched() {
-        let d = scratch("kept");
-        let dir = d.join("helixsr");
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("helixsr.dll"), b"x").unwrap();
-        let lines = install_helixsr(&d, &|_| {}).unwrap();
-        assert!(lines[0].starts_with("HelixSR: already in"));
-        assert!(!d.join("helixsr-build").exists());
-        let _ = std::fs::remove_dir_all(&d);
-    }
-
-    #[test]
     fn a_dll_that_is_not_the_one_fetched_is_named_and_a_missing_one_is_not() {
         let d = scratch("swapped");
         // Nothing there: nothing swapped (the Status row says missing).
@@ -815,6 +878,37 @@ mod tests {
         std::fs::write(d.join("helixsr").join("helixsr.dll"), b"x").unwrap();
         assert_eq!(swapped(&d, Set::Helixsr), None);
         assert_eq!(swapped(&d, Set::PresetK), None);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn helixsr_frame_generation_goes_into_its_folder_with_its_pacing_off() {
+        let d = scratch("helixfg");
+        let (from, dir, license) = (d.join("from"), d.join("helixsr"), d.join("LICENSE"));
+        std::fs::create_dir_all(&from).unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(from.join(HELIXSR_FG_DLL), b"the dll").unwrap();
+        std::fs::write(from.join("helixsr.ini"), "[DlssFrameGeneration]\r\nSceneChange = on\r\nLatencyPacing = on\r\n").unwrap();
+        std::fs::write(&license, b"terms").unwrap();
+        std::fs::write(dir.join("helixsr.dll"), b"the network").unwrap();
+        // Not the release's: nothing changes.
+        assert!(place_helix_fg(&from, &license, &dir, HELIXSR_FG_SHA).is_err());
+        assert!(!dir.join("fg").exists());
+        // An install from before: the generation alone is fetched. (Not through `install`, which would fetch it.)
+        assert_eq!(helixsr_needs(&dir, HELIXSR_FG_SHA), Needs::Generation);
+        assert_eq!(helixsr_needs(&d, HELIXSR_FG_SHA), Needs::All);
+        let sha = larp_net::sha256_file(&from.join(HELIXSR_FG_DLL)).unwrap();
+        place_helix_fg(&from, &license, &dir, &sha).unwrap();
+        assert_eq!(helixsr_needs(&dir, &sha), Needs::Nothing);
+        let ini = || std::fs::read_to_string(dir.join("fg").join("helixsr.ini")).unwrap();
+        assert_eq!(ini(), "[DlssFrameGeneration]\r\nLatencyPacing = off\r\nSceneChange = on\r\n");
+        assert!(dir.join("fg").join("HelixSR-LICENSE.txt").is_file() && !dir.join("fg.new").exists());
+        // Again: the player's settings stay, and the network was not touched.
+        std::fs::write(dir.join("fg").join("helixsr.ini"), "[DlssFrameGeneration]\nSceneChange = off\n").unwrap();
+        place_helix_fg(&from, &license, &dir, &sha).unwrap();
+        assert!(ini().contains("SceneChange = off") && ini().contains("LatencyPacing = off"));
+        assert_eq!(std::fs::read(dir.join("helixsr.dll")).unwrap(), b"the network");
+        assert_eq!(pacing_off(""), "[DlssFrameGeneration]\r\nLatencyPacing = off\r\n");
         let _ = std::fs::remove_dir_all(&d);
     }
 

@@ -57,6 +57,28 @@
 //! tier 2, where "writes to NULL mappings are discarded" and reads of them give zeros (a read
 //! rounded up past a piece's end may reach a chunk with no memory).
 //!
+//! **Tiles of zeros** ([`zero_heap`], `LARP_ZERO_TILE`). From tier 2 on D3D12 promises zeros for a read of a tile
+//! mapped to NULL. An RX 9000 card (R9700, driver 32.0.32029.2010) keeps that for vector loads, but one scalar load
+//! of such a tile (a raw view read at one address by the whole wave) lost it after 12.6 s, with 0x887A0006 and no
+//! address. Mesa names the fault for GFX10 to GFX12 (`has_smem_with_null_prt_bug`). So on AMD cards from the RX 6000
+//! on, a tile without memory of its own shows one tile of zeros, from the buffer's making on and again from the very
+//! call that takes a chunk's memory out: no moment of NULL lies between. An RX 5700 XT gave zeros for scalar loads
+//! too, and stays with NULL, as other makers' cards do.
+//!
+//! D3D12 has no mapping that only reads, so what writes is kept off that tile:
+//! - copies of the pieces' bytes: one whose chunk has no memory when it is sent is left out ([`has_memory`]); written
+//!   to NULL it was dropped as well;
+//! - what programs and the title's own copies write: declared at the recording ([`Sparse::wrote`]). A list sent long
+//!   after the piece was released may still write. So a chunk ever declared written shows a second tile, whose bytes
+//!   may be such a write's. A read there gives those in place of zeros; it does not lose the card;
+//! - the passes that write positions write inside a span they hold; that pool has a tile of its own all the same.
+//!
+//! A write nobody told of would show in every such place: the tiles are read back once a minute ([`watch`]).
+//!
+//! The structures' buffers keep NULL. "If a tile is ever mapped into an ASB and a non-ASB simultaneously this is an
+//! error", and "mapping a tile into or out of an acceleration structure invalidates that tile's contents": there
+//! would be no zeros to rely on. No program reads them but by a ray query, and what names one holds its span.
+//!
 //! Lock order: [`SPARSE`] is taken under any of `crate::rt`'s locks (a span dropped with a
 //! structure's record, a range of the positions' pool, what a top level holds or what a heap
 //! slot shows, under the lock of what held it) and under `crate::pieces`' state (a piece's
@@ -136,6 +158,26 @@ pub(crate) struct Sparse {
     /// A chunk's bytes: whole tiles.
     chunk: u64,
     class: Class,
+    /// The chunks ever declared written ([`Sparse::wrote`]); none where its tiles without memory are NULL.
+    marks: Arc<Marks>,
+}
+
+/// A bit a chunk, set once and for good.
+struct Marks(Box<[AtomicU64]>);
+
+impl Marks {
+    fn new(chunks: u64) -> Marks {
+        Marks((0..chunks.div_ceil(64)).map(|_| AtomicU64::new(0)).collect())
+    }
+
+    fn has(&self, c: u32) -> bool {
+        self.0.get(c as usize / 64).is_some_and(|w| w.load(Ordering::Relaxed) >> (c % 64) & 1 != 0)
+    }
+
+    /// Sets `c`'s: whether it was not set.
+    fn set(&self, c: u32) -> bool {
+        self.0.get(c as usize / 64).is_some_and(|w| w.fetch_or(1 << (c % 64), Ordering::Relaxed) >> (c % 64) & 1 == 0)
+    }
 }
 
 // SAFETY: D3D12 objects are free-threaded.
@@ -169,6 +211,33 @@ struct Entry {
     class: Class,
     chunks: BTreeMap<u32, Chunk>,
     dead: bool,
+    /// Its first address on the card.
+    gpu: u64,
+    marks: Arc<Marks>,
+    /// The heap whose tiles its tiles without memory show; none: NULL.
+    zeros: Option<ID3D12Heap>,
+}
+
+impl Entry {
+    /// The mapping of all its tiles as it is made. (A chunk written already goes to its own tile in the same [`send`].)
+    fn without_all(&self) -> Op {
+        let to = self.zeros.clone().map_or(To::Null, |heap| To::Zeros(heap, zero_tile(self.class, false)));
+        Op { resource: self.resource.clone(), tile: 0, tiles: (self.width / TILE) as u32, to }
+    }
+
+    /// The mapping of chunk `c` without memory.
+    fn without(&self, c: u32) -> Op {
+        let tiles = (self.chunk / TILE) as u32;
+        Op {
+            resource: self.resource.clone(),
+            tile: c * tiles,
+            tiles,
+            to: match &self.zeros {
+                Some(heap) => To::Zeros(heap.clone(), zero_tile(self.class, self.marks.has(c))),
+                None => To::Null,
+            },
+        }
+    }
 }
 
 /// The buffers alive and the work for the next [`send`]: chunks taken (to be mapped), chunks
@@ -180,13 +249,24 @@ struct Registry {
     to_map: BTreeSet<(u64, u32)>,
     idle: VecDeque<(u64, u64, u32)>,
     dead: Vec<u64>,
+    /// Buffers just made whose tiles are to show zeros.
+    fresh: Vec<u64>,
+    /// Chunks without memory first declared written, for the other tile.
+    marked: Vec<(u64, u32)>,
 }
 
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Registry {}
 
-static SPARSE: Mutex<Registry> =
-    Mutex::new(Registry { buffers: BTreeMap::new(), next: 0, to_map: BTreeSet::new(), idle: VecDeque::new(), dead: Vec::new() });
+static SPARSE: Mutex<Registry> = Mutex::new(Registry {
+    buffers: BTreeMap::new(),
+    next: 0,
+    to_map: BTreeSet::new(),
+    idle: VecDeque::new(),
+    dead: Vec::new(),
+    fresh: Vec::new(),
+    marked: Vec::new(),
+});
 
 fn registry() -> std::sync::MutexGuard<'static, Registry> {
     SPARSE.lock().unwrap_or_else(|e| e.into_inner())
@@ -209,6 +289,120 @@ static WHOLE: [AtomicU64; CLASSES] = [const { AtomicU64::new(0) }; CLASSES];
 static REFUSED: [AtomicU64; CLASSES] = [const { AtomicU64::new(0) }; CLASSES];
 static MAPS: [AtomicU64; CLASSES] = [const { AtomicU64::new(0) }; CLASSES];
 static UNMAPS: [AtomicU64; CLASSES] = [const { AtomicU64::new(0) }; CLASSES];
+
+/// The tiles of [`zero_heap`]: the pieces' chunks, theirs ever declared written, the positions' pool.
+const ZERO_TILES: u64 = 3;
+
+/// Which of them a tile without memory shows.
+fn zero_tile(class: Class, written: bool) -> u32 {
+    match class {
+        Class::Positions => 2,
+        _ => u32::from(written),
+    }
+}
+
+/// Whether tiles without memory show zeros (module comment): `LARP_ZERO_TILE` 1 or 0, else AMD cards but the RX 5000.
+fn zeros_wanted(set: Option<&str>, amd: bool, generation: Option<crate::amdgen::AmdGen>) -> bool {
+    match set.map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => amd && generation != Some(crate::amdgen::AmdGen::Rdna1),
+    }
+}
+
+struct Zeros(Option<ID3D12Heap>);
+// SAFETY: D3D12 heaps are free-threaded.
+unsafe impl Send for Zeros {}
+// SAFETY: as above.
+unsafe impl Sync for Zeros {}
+
+static ZERO_HEAP: std::sync::OnceLock<Zeros> = std::sync::OnceLock::new();
+
+/// The heap with the tiles of zeros, made once and kept for good; none where they are not wanted or could not be had.
+fn zero_heap(host: &crate::host::Host) -> Option<&'static ID3D12Heap> {
+    ZERO_HEAP.get_or_init(|| {
+        let set = std::env::var("LARP_ZERO_TILE").ok();
+        let on = zeros_wanted(set.as_deref(), host.caps.amd(), host.caps.amd_generation);
+        let made = on.then(|| make_zero_heap(&host.device));
+        let says = match &made {
+            None => "read nothing, as Direct3D has it".to_owned(),
+            Some(Ok(_)) => "show a tile of zeros".to_owned(),
+            Some(Err(e)) => format!("read nothing: no memory for a tile of zeros ({e})"),
+        };
+        tracing::info!("reserved buffers: places without memory {says} (LARP_ZERO_TILE=auto, 1, 0)");
+        let heap = made.and_then(Result::ok);
+        if let Some(heap) = &heap {
+            crate::hostmem::heap(crate::hostmem::Pool::Geometry, heap);
+        }
+        Zeros(heap)
+    })
+    .0
+    .as_ref()
+}
+
+/// A heap of [`ZERO_TILES`] tiles. (Not `D3D12_HEAP_FLAG_CREATE_NOT_ZEROED`: it starts zeroed.)
+fn make_zero_heap(device: &ID3D12Device) -> windows::core::Result<ID3D12Heap> {
+    let desc = D3D12_HEAP_DESC {
+        SizeInBytes: ZERO_TILES * TILE,
+        Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+        Alignment: 0,
+        Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+    };
+    let mut made: Option<ID3D12Heap> = None;
+    // SAFETY: plain creation of a heap.
+    unsafe { device.CreateHeap(&desc, &mut made)? };
+    made.ok_or_else(windows::core::Error::empty)
+}
+
+/// Whether the bytes `[at, at + len)` of `buffer` have memory on the queue: always, but in a reserved buffer here with
+/// a chunk of them not mapped. Under the submission lock, behind [`send`].
+pub(crate) fn has_memory(buffer: &ID3D12Resource, at: u64, len: u64) -> bool {
+    let r = registry();
+    let Some(e) = r.buffers.values().find(|e| e.resource.as_raw() == buffer.as_raw()) else { return true };
+    let last = (at + len.max(1) - 1) / e.chunk;
+    (at / e.chunk..=last).all(|c| e.chunks.get(&(c as u32)).is_some_and(|k| k.mapped))
+}
+
+/// How many tiles of the reserved buffers have no memory, for the card's memory line.
+pub(crate) fn line() -> String {
+    let Ok(r) = SPARSE.try_lock() else { return String::new() };
+    let (mut zeros, mut null, mut marked) = (0u64, 0u64, 0u64);
+    for e in r.buffers.values() {
+        let mapped = e.chunks.values().filter(|k| k.mapped).count() as u64;
+        let tiles = (e.width / e.chunk - mapped) * (e.chunk / TILE);
+        *(if e.zeros.is_some() { &mut zeros } else { &mut null }) += tiles;
+        marked += e.marks.0.iter().map(|w| u64::from(w.load(Ordering::Relaxed).count_ones())).sum::<u64>();
+    }
+    if zeros + null == 0 {
+        return String::new();
+    }
+    format!("; reserved buffers' tiles without memory: {zeros} on zeros, {null} on nothing, chunks ever written by the card {marked}")
+}
+
+/// For the report of a lost card: [`line`], and what lies at `fault` (0: the card named no address) if that is in a
+/// reserved buffer. No wait for a lock, which the thread that lost the card may hold.
+pub(crate) fn at_loss(fault: u64) -> String {
+    let mut text = line();
+    if let Ok(r) = SPARSE.try_lock()
+        && let Some(e) = r.buffers.values().find(|e| fault >= e.gpu && fault - e.gpu < e.width)
+    {
+        let c = ((fault - e.gpu) / e.chunk) as u32;
+        let memory = match (e.chunks.get(&c), &e.zeros) {
+            (Some(k), _) if k.mapped => "with memory",
+            (_, Some(_)) => "on zeros",
+            _ => "without memory",
+        };
+        let of = ["ray tracing's positions", "ray tracing's structures", "streamed geometry"][e.class as usize];
+        text.push_str(&format!("; the address lies in a reserved buffer of {of}, byte {:#x}, {memory}", fault - e.gpu));
+    }
+    text
+}
+
+/// How often ray tracing found no memory in its reserved buffers: a structure
+/// not built, or its positions not kept, until the title builds it again.
+pub(crate) fn structures_refused() -> u64 {
+    [Class::Positions, Class::Structures].iter().map(|&c| REFUSED[c as usize].load(Ordering::Relaxed)).sum()
+}
 
 /// The device's tiled resources tier (0 where it is not known).
 fn tier(host: &crate::host::Host) -> i32 {
@@ -288,24 +482,61 @@ impl Sparse {
             });
             return None;
         };
+        crate::host::name_kind(&resource, || format!("reserved buffer, {size} bytes"));
+        // (Not under the registry's lock: the first asks for a heap.)
+        let zeros = (class != Class::Structures).then(|| zero_heap(host)).flatten().cloned();
+        let marks = Arc::new(Marks::new(if zeros.is_some() { width / chunk } else { 0 }));
+        // SAFETY: a plain query of a live buffer.
+        let gpu = unsafe { resource.GetGPUVirtualAddress() };
         let id = {
             let mut r = registry();
             let id = r.next;
             r.next += 1;
+            if zeros.is_some() {
+                r.fresh.push(id);
+                PENDING.store(true, Ordering::Release);
+            }
             r.buffers.insert(
                 id,
-                Entry { resource: resource.clone(), chunk, width, class, chunks: BTreeMap::new(), dead: false },
+                Entry {
+                    resource: resource.clone(),
+                    chunk,
+                    width,
+                    class,
+                    chunks: BTreeMap::new(),
+                    dead: false,
+                    gpu,
+                    marks: marks.clone(),
+                    zeros,
+                },
             );
             id
         };
         BUFFERS[class as usize].fetch_add(1, Ordering::Relaxed);
         RESERVED[class as usize].fetch_add(width, Ordering::Relaxed);
-        Some(Arc::new(Sparse { id, resource, width, chunk, class }))
+        Some(Arc::new(Sparse { id, resource, width, chunk, class, marks }))
     }
 
     /// The buffer (its width the size asked for, on its chunk).
     pub(crate) fn resource(&self) -> &ID3D12Resource {
         &self.resource
+    }
+
+    /// Programs or a copy of the title's were declared to write the `len` bytes at `at`: from the next [`send`] on, ahead
+    /// of the list that does it, their chunks without memory show the tile kept for such writes (module comment).
+    pub(crate) fn wrote(&self, at: u64, len: u64) {
+        if self.marks.0.is_empty() || at >= self.width {
+            return;
+        }
+        let last = (at.saturating_add(len.max(1)).min(self.width) - 1) / self.chunk;
+        let new: Vec<u32> = ((at / self.chunk) as u32..=last as u32).filter(|&c| !self.marks.has(c)).collect();
+        if new.is_empty() {
+            return;
+        }
+        let mut r = registry();
+        let marked = new.into_iter().filter(|&c| self.marks.set(c)).map(|c| (self.id, c));
+        r.marked.extend(marked);
+        PENDING.store(true, Ordering::Release);
     }
 
     /// A span of the `len` bytes at `at` (from its start): every chunk they touch counts a user
@@ -343,6 +574,7 @@ impl Sparse {
                     SAID.call_once(|| {
                         tracing::warn!(
                             bytes = self.chunk,
+                            of = ["ray tracing's positions", "ray tracing's structures", "streamed geometry"][self.class as usize],
                             "no heap memory for a chunk of a reserved buffer: what would use it is refused (said once, \
                              counted)"
                         );
@@ -426,89 +658,138 @@ fn release(r: &mut Registry, id: u64, first: u32, last: u32) {
     }
 }
 
-/// A mapping to send: tiles of `resource` from `tile`, `tiles` of them, to a heap's tiles from
-/// the second of `heap`, or to NULL.
+/// A mapping to send: tiles of `resource` from `tile`, `tiles` of them.
 struct Op {
     resource: ID3D12Resource,
     tile: u32,
     tiles: u32,
-    heap: Option<(ID3D12Heap, u32)>,
+    to: To,
+}
+
+/// What an [`Op`]'s tiles are mapped to.
+enum To {
+    /// The heap's tiles from that one on.
+    Memory(ID3D12Heap, u32),
+    /// That one tile of the heap, all of them ([`zero_heap`]).
+    Zeros(ID3D12Heap, u32),
+    Null,
+}
+
+impl To {
+    fn heap(&self) -> Option<&ID3D12Heap> {
+        match self {
+            To::Memory(heap, _) | To::Zeros(heap, _) => Some(heap),
+            To::Null => None,
+        }
+    }
+
+    /// The flag of its tiles' range and the first tile in the heap.
+    fn range(&self) -> (D3D12_TILE_RANGE_FLAGS, u32) {
+        match *self {
+            To::Memory(_, at) => (D3D12_TILE_RANGE_FLAG_NONE, at),
+            To::Zeros(_, at) => (D3D12_TILE_RANGE_FLAG_REUSE_SINGLE_TILE, at),
+            To::Null => (D3D12_TILE_RANGE_FLAG_NULL, 0),
+        }
+    }
+}
+
+/// What one [`send`] does: the tiles of buffers just made, the chunks mapped and the ones without memory from here on,
+/// whether any of the first two and whether any at all is of the pieces' buffers, which the copy queue writes, and what
+/// goes once the submission has finished.
+#[derive(Default)]
+struct Plan {
+    fresh: Vec<Op>,
+    maps: Vec<Op>,
+    unmaps: Vec<Op>,
+    geometry: bool,
+    geometry_any: bool,
+    back: Vec<crate::heaps::Tiles>,
+    ended: Vec<ID3D12Resource>,
+}
+
+/// Takes from `r` what is due at `now` (a chunk without a user goes after `stands` microseconds).
+fn plan(r: &mut Registry, now: u64, stands: u64) -> Plan {
+    let mut plan = Plan::default();
+    let Plan { fresh, maps, unmaps, geometry, geometry_any, back, ended } = &mut plan;
+    let Registry { buffers, to_map, idle, dead, fresh: made, marked, .. } = r;
+    for id in std::mem::take(made) {
+        let Some(e) = buffers.get(&id) else { continue };
+        fresh.push(e.without_all());
+        *geometry |= e.class == Class::Geometry;
+    }
+    for (id, c) in std::mem::take(to_map) {
+        let Some(e) = buffers.get_mut(&id) else { continue };
+        let Some(k) = e.chunks.get_mut(&c) else { continue };
+        if k.mapped {
+            continue;
+        }
+        k.mapped = true;
+        *geometry |= e.class == Class::Geometry;
+        *geometry_any |= e.class == Class::Geometry;
+        let tiles = (e.chunk / TILE) as u32;
+        maps.push(Op {
+            resource: e.resource.clone(),
+            tile: c * tiles,
+            tiles,
+            to: To::Memory(k.tiles.heap().clone(), (k.tiles.at() / TILE) as u32),
+        });
+        MAPPED[e.class as usize].fetch_add(1, Ordering::Relaxed);
+        MAPS[e.class as usize].fetch_add(1, Ordering::Relaxed);
+    }
+    // (One given memory since shows the tile once that goes.)
+    for (id, c) in std::mem::take(marked) {
+        if let Some(e) = buffers.get(&id).filter(|e| !e.chunks.get(&c).is_some_and(|k| k.mapped)) {
+            *geometry_any |= e.class == Class::Geometry;
+            unmaps.push(e.without(c));
+        }
+    }
+    while let Some(&(at, id, c)) = idle.front() {
+        if at + stands > now {
+            break;
+        }
+        idle.pop_front();
+        let Some(e) = buffers.get_mut(&id).filter(|e| !e.dead) else { continue };
+        if !e.chunks.get(&c).is_some_and(|k| k.mapped && k.users == 0 && k.idle_at == Some(at)) {
+            continue;
+        }
+        let Some(k) = e.chunks.remove(&c) else { continue };
+        *geometry_any |= e.class == Class::Geometry;
+        unmaps.push(e.without(c));
+        back.push(k.tiles);
+        let class = e.class as usize;
+        MAPPED[class].fetch_sub(1, Ordering::Relaxed);
+        UNMAPS[class].fetch_add(1, Ordering::Relaxed);
+        HELD[class].fetch_sub(e.chunk, Ordering::Relaxed);
+    }
+    for id in std::mem::take(dead) {
+        let Some(mut e) = buffers.remove(&id) else { continue };
+        *geometry_any |= e.class == Class::Geometry;
+        let class = e.class as usize;
+        for (c, k) in std::mem::take(&mut e.chunks) {
+            unmaps.push(e.without(c));
+            back.push(k.tiles);
+            MAPPED[class].fetch_sub(1, Ordering::Relaxed);
+            UNMAPS[class].fetch_add(1, Ordering::Relaxed);
+            HELD[class].fetch_sub(e.chunk, Ordering::Relaxed);
+        }
+        RESERVED[class].fetch_sub(e.width, Ordering::Relaxed);
+        BUFFERS[class].fetch_sub(1, Ordering::Relaxed);
+        ended.push(e.resource);
+    }
+    PENDING.store(!to_map.is_empty() || !idle.is_empty() || !dead.is_empty(), Ordering::Release);
+    plan
 }
 
 /// The buffers' queue operations, ahead of the lists of the submission being prepared
 /// (`Host::submit`, under the submission lock): every taken chunk mapped; every chunk idle for
-/// [`IDLE_US`], and every mapped chunk of a buffer that ended, mapped to NULL, its piece going
+/// [`IDLE_US`], and every mapped chunk of a buffer that ended, mapped to NULL or to zeros, its piece going
 /// back once this submission has finished (and an ended buffer with it).
 pub(crate) fn send(host: &crate::host::Host) {
     if !PENDING.load(Ordering::Acquire) {
         return;
     }
-    let now = crate::host::now_us();
-    let (mut maps, mut unmaps) = (Vec::new(), Vec::new());
-    // Whether a chunk of the pieces' buffers is among those mapped (module comment).
-    let mut geometry = false;
-    // Whether any mapping or unmapping is of the pieces' buffers, which the copy queue writes.
-    let mut geometry_any = false;
-    let mut back: Vec<crate::heaps::Tiles> = Vec::new();
-    let mut ended: Vec<ID3D12Resource> = Vec::new();
-    {
-        let mut r = registry();
-        let Registry { buffers, to_map, idle, dead, .. } = &mut *r;
-        for (id, c) in std::mem::take(to_map) {
-            let Some(e) = buffers.get_mut(&id) else { continue };
-            let Some(k) = e.chunks.get_mut(&c) else { continue };
-            if k.mapped {
-                continue;
-            }
-            k.mapped = true;
-            geometry |= e.class == Class::Geometry;
-            geometry_any |= e.class == Class::Geometry;
-            let tiles = (e.chunk / TILE) as u32;
-            maps.push(Op {
-                resource: e.resource.clone(),
-                tile: c * tiles,
-                tiles,
-                heap: Some((k.tiles.heap().clone(), (k.tiles.at() / TILE) as u32)),
-            });
-            MAPPED[e.class as usize].fetch_add(1, Ordering::Relaxed);
-            MAPS[e.class as usize].fetch_add(1, Ordering::Relaxed);
-        }
-        while let Some(&(at, id, c)) = idle.front() {
-            if at + idle_us() > now {
-                break;
-            }
-            idle.pop_front();
-            let Some(e) = buffers.get_mut(&id).filter(|e| !e.dead) else { continue };
-            if !e.chunks.get(&c).is_some_and(|k| k.mapped && k.users == 0 && k.idle_at == Some(at)) {
-                continue;
-            }
-            let Some(k) = e.chunks.remove(&c) else { continue };
-            geometry_any |= e.class == Class::Geometry;
-            let tiles = (e.chunk / TILE) as u32;
-            unmaps.push(Op { resource: e.resource.clone(), tile: c * tiles, tiles, heap: None });
-            back.push(k.tiles);
-            let class = e.class as usize;
-            MAPPED[class].fetch_sub(1, Ordering::Relaxed);
-            UNMAPS[class].fetch_add(1, Ordering::Relaxed);
-            HELD[class].fetch_sub(e.chunk, Ordering::Relaxed);
-        }
-        for id in std::mem::take(dead) {
-            let Some(e) = buffers.remove(&id) else { continue };
-            geometry_any |= e.class == Class::Geometry;
-            let (tiles, class) = ((e.chunk / TILE) as u32, e.class as usize);
-            for (c, k) in e.chunks {
-                unmaps.push(Op { resource: e.resource.clone(), tile: c * tiles, tiles, heap: None });
-                back.push(k.tiles);
-                MAPPED[class].fetch_sub(1, Ordering::Relaxed);
-                UNMAPS[class].fetch_add(1, Ordering::Relaxed);
-                HELD[class].fetch_sub(e.chunk, Ordering::Relaxed);
-            }
-            RESERVED[class].fetch_sub(e.width, Ordering::Relaxed);
-            BUFFERS[class].fetch_sub(1, Ordering::Relaxed);
-            ended.push(e.resource);
-        }
-        PENDING.store(!to_map.is_empty() || !idle.is_empty() || !dead.is_empty(), Ordering::Release);
-    }
+    let Plan { mut fresh, mut maps, mut unmaps, geometry, geometry_any, back, ended } =
+        plan(&mut registry(), crate::host::now_us(), idle_us());
     // The copy queue writes other chunks of the pieces' buffers while the graphics queue maps
     // or unmaps theirs. D3D12's debug layer calls a mapping of a resource while another queue
     // has writes to it in the air a race (message 1047; issue 698 saw 41 of them before a
@@ -518,10 +799,17 @@ pub(crate) fn send(host: &crate::host::Host) {
     if geometry_any && (!unmaps.is_empty() || !maps.is_empty()) && tiles_after_copies() {
         host.tiles_behind_copies();
     }
+    // (Ahead of the chunks' own mappings; nothing sent before names the buffer.)
+    if !fresh.is_empty() {
+        crate::lastchanges::note(crate::lastchanges::Kind::TilesNew, fresh.len() as u64);
+        host.tiles_send(false, |queue| update(queue, &mut fresh));
+    }
     if !unmaps.is_empty() {
+        crate::lastchanges::note(crate::lastchanges::Kind::TilesTaken, unmaps.len() as u64);
         host.tiles_send(true, |queue| update(queue, &mut unmaps));
     }
     if !maps.is_empty() {
+        crate::lastchanges::note(crate::lastchanges::Kind::TilesMapped, maps.len() as u64);
         host.tiles_send(false, |queue| update(queue, &mut maps));
     }
     if geometry {
@@ -542,18 +830,14 @@ fn tiles_after_copies() -> bool {
 
 /// `ops` on `queue`: one `UpdateTileMappings` a buffer and heap (to NULL: a buffer).
 fn update(queue: &ID3D12CommandQueue, ops: &mut [Op]) {
-    let key = |o: &Op| (o.resource.as_raw() as usize, o.heap.as_ref().map_or(0, |h| h.0.as_raw() as usize));
+    let key = |o: &Op| (o.resource.as_raw() as usize, o.to.heap().map_or(0, |h| h.as_raw() as usize));
     ops.sort_by_key(key);
     for group in ops.chunk_by(|a, b| key(a) == key(b)) {
         let coords: Vec<D3D12_TILED_RESOURCE_COORDINATE> =
             group.iter().map(|o| D3D12_TILED_RESOURCE_COORDINATE { X: o.tile, Y: 0, Z: 0, Subresource: 0 }).collect();
         let sizes: Vec<D3D12_TILE_REGION_SIZE> =
             group.iter().map(|o| D3D12_TILE_REGION_SIZE { NumTiles: o.tiles, UseBox: false.into(), ..Default::default() }).collect();
-        let flags: Vec<D3D12_TILE_RANGE_FLAGS> = group
-            .iter()
-            .map(|o| if o.heap.is_some() { D3D12_TILE_RANGE_FLAG_NONE } else { D3D12_TILE_RANGE_FLAG_NULL })
-            .collect();
-        let offsets: Vec<u32> = group.iter().map(|o| o.heap.as_ref().map_or(0, |h| h.1)).collect();
+        let (flags, offsets): (Vec<D3D12_TILE_RANGE_FLAGS>, Vec<u32>) = group.iter().map(|o| o.to.range()).unzip();
         let counts: Vec<u32> = group.iter().map(|o| o.tiles).collect();
         let n = group.len() as u32;
         // SAFETY: our queue, a live reserved buffer and heap; arrays of `n` each; the regions lie
@@ -564,7 +848,7 @@ fn update(queue: &ID3D12CommandQueue, ops: &mut [Op]) {
                 n,
                 Some(coords.as_ptr()),
                 Some(sizes.as_ptr()),
-                group[0].heap.as_ref().map(|h| &h.0),
+                group[0].to.heap(),
                 n,
                 Some(flags.as_ptr()),
                 Some(offsets.as_ptr()),
@@ -612,3 +896,9 @@ pub(crate) fn counts(class: Class) -> Counts {
         unmaps: UNMAPS[i].swap(0, Ordering::Relaxed),
     }
 }
+
+mod watch;
+pub(crate) use watch::second;
+
+#[cfg(test)]
+mod tests;

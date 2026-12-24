@@ -24,7 +24,21 @@ static MADE: Mutex<Option<HashMap<Site, (u64, u64)>>> = Mutex::new(None);
 /// the function this is called in (which is `#[track_caller]`).
 #[track_caller]
 pub(crate) fn at(what: &'static str, bytes: u64) {
-    let site = (what, Location::caller());
+    at_place(what, Location::caller(), bytes);
+}
+
+/// [`at`] for the caller at `place`, where a closure lies between.
+pub(crate) fn at_place(what: &'static str, place: &'static Location<'static>, bytes: u64) {
+    use crate::lastchanges::{Kind, note};
+    // (Not the lists, nor the textures placed in heaps that stand: thousands a second.)
+    match what {
+        "texture placed in a heap" | "list" | "copy list" | "host list" => {}
+        "command allocator" | "copy command allocator" | "allocator and list" => note(Kind::AllocatorMade, 0),
+        "heap of uploaded copies" => note(Kind::CopyHeapMade, bytes >> 10),
+        "heap of placed buffers" | "heap of indirect budgets" => note(Kind::HeapMade, bytes >> 10),
+        _ => note(Kind::BufferMade, bytes >> 10),
+    }
+    let site = (what, place);
     let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
     let entry = made.get_or_insert_with(HashMap::new).entry(site).or_default();
     entry.0 += 1;

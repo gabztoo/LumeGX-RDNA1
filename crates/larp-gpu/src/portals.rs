@@ -1,10 +1,10 @@
 //! The room's openings, for the screen probes' openings term (part of the lighting set). Inside a room the title marks the room in bit 3 of the
-//! scene's stencil with a full-screen triangle (`crate::ambient::room_marked`), then clears it again over the room's
+//! scene's stencil with a full-screen triangle, then clears it again over the room's
 //! windows and doors with one draw of `VS_BlitInteriorStencilQuads` ([`PROGRAM`]). That draw's vertices are the
 //! openings themselves: one float4 `POSITION` each, a world position relative to the camera (`.w` above 0: the
 //! program puts the vertex on the near plane), drawn through the 4x4 matrix at byte 0x160 of its first constant view;
-//! byte 0xc0 of that view holds minus the camera's world position. The set is the room's, not the view's (it is drawn
-//! whole in every frame inside one room).
+//! byte 0xc0 of that view holds minus the camera's world position. The set is what the title draws for the view (it culls),
+//! so it changes as the camera turns in a room; the world list below keeps those drawn before.
 //!
 //! With the term on:
 //! - each draw's vertices are read when its list is submitted (as rectangle expansion reads them), turned into world

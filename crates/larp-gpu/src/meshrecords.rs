@@ -80,12 +80,16 @@ pub(crate) fn halves_on() -> bool {
 /// frame, the whole card's 70 to 59). A part of a dispatch
 /// takes as many groups as fit.
 const HALF: u64 = 128 << 20;
-/// The same on a 4 GB card, which is a third over its budget with the full size. The extra parts
-/// above do not come back with it: a dispatch in parts has both halves ([`Records::bytes`]), as
-/// much as the 128 MiB that left them out. What is left is a barrier more often, as the batches
-/// are smaller ([`batch_for`]). Not on a 6 GB card: whether that costs time was not separated from
-/// the drift of the runs that had it.
-const HALF_4GB: u64 = 64 << 20;
+/// The same on cards of 6 GB and less, which are at their budget: 128 MB back. The extra parts above
+/// do not come back with it: a dispatch in parts has both halves ([`Records::bytes`]), as much as the
+/// 128 MiB that left them out. Batches are of 32 records here, not 128 ([`batch_for`]): on an
+/// RX 5700 XT one asked for 33 MB at the most on the boat, where a full one asks for up to 111, and
+/// 44 in the city, and none was left out; in halves of 32 MiB 35 were. What it costs is a barrier more
+/// often, up to about a millisecond a frame in the city (not separated from the drift of the runs).
+const HALF_6GB: u64 = 64 << 20;
+/// The same on an 8 GB card, which has more room than that: 64 MB back, for batches of 64. Of 128
+/// they asked for 37 MB in the middle of 279 runs, 97 in one of a hundred, 111 at the most.
+const HALF_8GB: u64 = 96 << 20;
 
 /// Bytes of one half (or the whole buffer): `LARP_MESH_RECORDS_MB` (16 to 1024), else by the
 /// card's size ([`half_for`]).
@@ -99,10 +103,12 @@ fn half_bytes() -> u64 {
 
 /// [`half_bytes`] for `set` MB asked for and the card's `size`.
 fn half_for(set: Option<u64>, size: crate::cardmem::CardSize) -> u64 {
-    match set {
-        Some(mb) => mb.clamp(16, 1024) << 20,
-        None if size == crate::cardmem::CardSize::Gb4 => HALF_4GB,
-        None => HALF,
+    use crate::cardmem::CardSize;
+    match (set, size) {
+        (Some(mb), _) => mb.clamp(16, 1024) << 20,
+        (None, CardSize::Gb4 | CardSize::Gb6) => HALF_6GB,
+        (None, CardSize::Gb8) => HALF_8GB,
+        (None, CardSize::Larger) => HALF,
     }
 }
 
@@ -280,13 +286,17 @@ pub(crate) fn transition(
 
 /// A UAV barrier on `r`'s buffer.
 pub(crate) fn uav(r: &Records) -> D3D12_RESOURCE_BARRIER {
+    uav_of(&r.buffer)
+}
+
+fn uav_of(buffer: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
     D3D12_RESOURCE_BARRIER {
         Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
         Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
         Anonymous: D3D12_RESOURCE_BARRIER_0 {
             UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
                 // SAFETY: a borrowed pointer the barrier never releases.
-                pResource: unsafe { std::mem::transmute_copy(&r.buffer) },
+                pResource: unsafe { std::mem::transmute_copy(buffer) },
             }),
         },
     }
@@ -380,6 +390,34 @@ pub(crate) fn before_compute(list: &crate::host::HostList, r: &Records, wait: bo
     }
 }
 
+/// Before a batch's clamps, with nothing between the two: the uses the batches before it make of the
+/// records' buffer `r` and of the place words are finished.
+pub(crate) fn before_batch(list: &crate::host::HostList, r: &Records) {
+    let Some((places, _)) = crate::indirect::place_words() else {
+        return before_compute(list, r, true, None);
+    };
+    if !precise_on() {
+        return barriers(list.list(), &[Some(uav(r)), Some(uav_of(places))]);
+    }
+    let both = [&r.buffer, places].map(|buffer| D3D12_BUFFER_BARRIER {
+        SyncBefore: D3D12_BARRIER_SYNC_VERTEX_SHADING | D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+        SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+        AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+        AccessAfter: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+        // SAFETY: a borrowed pointer the barrier never releases.
+        pResource: unsafe { std::mem::transmute_copy(buffer) },
+        Offset: 0,
+        Size: u64::MAX,
+    });
+    let group = D3D12_BARRIER_GROUP {
+        Type: D3D12_BARRIER_TYPE_BUFFER,
+        NumBarriers: both.len() as u32,
+        Anonymous: D3D12_BARRIER_GROUP_0 { pBufferBarriers: both.as_ptr() },
+    };
+    // SAFETY: an open list; the buffers live as long as the process.
+    unsafe { list.list7().Barrier(&[group]) };
+}
+
 /// After a part's compute pass: its records written before its draw reads them, and `other` (a
 /// transition of the index list) is recorded.
 pub(crate) fn after_compute(list: &crate::host::HostList, r: &Records, other: Option<D3D12_RESOURCE_BARRIER>) {
@@ -417,13 +455,14 @@ pub(crate) fn batch_size() -> usize {
 }
 
 /// [`batch_size`] for `set` asked for and halves of `half` bytes: 128, and in halves smaller than
-/// [`HALF`] half of what their size would give, so that each record has twice the room it has in a
+/// [`HALF`] about half of what their size would give, so that each record has twice the room it has in a
 /// full half. The batches would shrink by themselves ([`Sizer`]), but only after one has asked for too
 /// much, and what does not fit until then is drawn late ([`again_now`]) or not at all.
 fn batch_for(set: Option<usize>, half: u64) -> usize {
     match set {
         Some(n) => n.min(1024),
         None if half >= HALF => 128,
+        None if half >= HALF_8GB => 64,
         None => ((half >> 21) as usize).clamp(BATCH_EASY, 128),
     }
 }
@@ -668,25 +707,6 @@ pub(crate) fn clamp_to_records(list: &crate::host::HostList) {
     unsafe { list.list7().Barrier(&[group]) };
 }
 
-/// A global barrier from compute shading to compute shading (unordered
-/// access both): the batch's start (`crate::indirect`
-/// `mesh_records_batch_start`) before its clamps.
-pub(crate) fn compute_to_compute(list: &crate::host::HostList) {
-    let b = D3D12_GLOBAL_BARRIER {
-        SyncBefore: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
-        SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
-        AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
-        AccessAfter: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
-    };
-    let group = D3D12_BARRIER_GROUP {
-        Type: D3D12_BARRIER_TYPE_GLOBAL,
-        NumBarriers: 1,
-        Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &b },
-    };
-    // SAFETY: an open list.
-    unsafe { list.list7().Barrier(&[group]) };
-}
-
 /// Batches run and the executions in them, and those whose clamp could not be
 /// recorded (dropped), for a line every 1,000 batches.
 static BATCHES: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
@@ -725,17 +745,14 @@ mod tests {
     const ROOM: u64 = 128 << 20;
 
     #[test]
-    fn only_a_4_gb_card_gets_smaller_halves_and_fewer_records_a_batch() {
+    fn cards_of_8_gb_and_less_get_smaller_halves_and_fewer_records_a_batch() {
         use crate::cardmem::CardSize::{Gb4, Gb6, Gb8, Larger};
-        for size in [Gb6, Gb8, Larger] {
-            assert_eq!(half_for(None, size), 128 << 20);
-        }
-        assert_eq!(half_for(None, Gb4), 64 << 20);
+        assert_eq!([Gb4, Gb6, Gb8, Larger].map(|size| half_for(None, size) >> 20), [64, 64, 96, 128]);
         // Asked for: on any card.
         assert_eq!(half_for(Some(128), Gb4), 128 << 20);
         assert_eq!(half_for(Some(64), Larger), 64 << 20);
         assert_eq!(half_for(Some(1), Gb4), 16 << 20);
-        assert_eq!([128 << 20, 64 << 20, 32 << 20, 16 << 20].map(|h| batch_for(None, h)), [128, 32, 16, 8]);
+        assert_eq!([128 << 20, 96 << 20, 64 << 20, 32 << 20, 16 << 20].map(|h| batch_for(None, h)), [128, 64, 32, 16, 8]);
         assert_eq!(batch_for(None, 1 << 30), 128);
         assert_eq!(batch_for(Some(128), 64 << 20), 128);
         assert_eq!(batch_for(Some(0), 64 << 20), 0);
@@ -818,21 +835,21 @@ mod tests {
     /// after.
     #[test]
     fn small_halves_keep_their_batches_and_shrink_as_far() {
-        let most = batch_for(None, HALF_4GB);
+        let most = batch_for(None, HALF_6GB);
         let mut sizer = Sizer { now: usize::MAX, changed: 0, busy: 0, again: 0 };
         // (62 MB in 128 records)
         for frame in 10..1000 {
-            sizer.asked((62 << 20) / 128 * sizer.now.min(most) as u64, HALF_4GB, frame, most);
+            sizer.asked((62 << 20) / 128 * sizer.now.min(most) as u64, HALF_6GB, frame, most);
         }
         assert_eq!((sizer.now, sizer.again), (32, 0));
         // (records of 23 MB: two fit)
         for frame in 1000..2000 {
-            sizer.asked((23 << 20) * sizer.now as u64, HALF_4GB, frame, most);
+            sizer.asked((23 << 20) * sizer.now as u64, HALF_6GB, frame, most);
         }
         assert_eq!(sizer.now, 2);
         assert!(sizer.again < 2000);
         for frame in 2000..4000 {
-            sizer.asked(1 << 20, HALF_4GB, frame, most);
+            sizer.asked(1 << 20, HALF_6GB, frame, most);
         }
         assert_eq!(sizer.now, most);
     }

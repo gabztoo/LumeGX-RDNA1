@@ -372,6 +372,7 @@ fn chunk() -> Option<Chunk> {
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
     let device = &crate::host::host()?.device;
+    let _part = crate::firsttargets::timed(crate::firsttargets::Part::Queries);
     let mut heap: Option<ID3D12QueryHeap> = None;
     let mut back: Option<ID3D12Resource> = None;
     let mut data = std::ptr::null_mut();

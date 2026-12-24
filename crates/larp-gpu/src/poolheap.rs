@@ -34,12 +34,26 @@
 //! **The layout** of a reservation is made at the first host copy asked
 //! for in it ([`texture`], [`buffer`]): each member's size and alignment
 //! from the device, the physical pages under it from `larp_hle`
-//! (`crate::regions::pool_pages`), the members packed largest first at the
-//! lowest offset where everything they would overlap shares a page with
-//! them, and a heap of what that comes to. A host whose heaps hold one kind
+//! (`crate::regions::pool_pages`), the members packed each at the lowest
+//! offset where everything it would overlap shares a page with it, in the
+//! best of several orders ([`packing::pack`]), and a heap of what that comes
+//! to. That is well above the pages: the title gives a member the next free
+//! pages after the last it gave, all round the pool, so most members whose
+//! passes are apart have no page in common and may not overlap here. A host whose heaps hold one kind
 //! of resource gets a heap for targets, one for other textures and one for
 //! buffers. A member made after the layout, or whose description is not
 //! the one laid out, gets memory of its own as before (counted).
+//!
+//! **One member shares with none**: the copy of the scene the title makes for
+//! what is seen through water and glass. Its water reads that of the frame
+//! before, past the end of the life the title gives it. On the console only
+//! those of its pages that another member takes meanwhile are other bytes by
+//! then, here the whole overlap, and its texels lie elsewhere in memory. Other
+//! projects saw it as coloured dots along waterlines and as blue water, on one
+//! card also where the title shares all of the pages (clancy-larp e5167c56 and
+//! adae0edb, vodka-rdna 56eaa08). They keep every R11G11B10 texture apart, 60 of
+//! them; this one is told by what it is ([`read_next_frame`]) and costs its own
+//! size. `LARP_ALIAS_OWN=0`: it overlaps as the others do.
 //!
 //! A placed resource holds its heap (private data), so a layout whose
 //! reservation the title freed is dropped here and its heap goes with the
@@ -120,6 +134,17 @@
 //! What gives memory back (the thread that lands submissions, the one that
 //! cuts the caches) waits for neither.
 //!
+//! Refused still, the members are not made one by one either: that asked for
+//! up to 1.65 GB more than the heap, of a PC that had less than the heap. They
+//! have no copy yet ([`Answer::Later`]), as any texture there is no memory for:
+//! what draws into them or reads them shows nothing, so the picture is black
+//! or lacks most of what is in it, and the notice of the memory tells why
+//! (`crate::pipeline::notice`). The heap is asked for again, once each
+//! [`EACH`], by who next wants a copy, without a wait. Once it is there the
+//! title is asked for one more frame reset ([`Remade`]). A texture the title's
+//! CPU reads by address is the exception ([`alone`]): the game cannot go on
+//! without it. `LARP_POOL_INSIST=0`: each member gets memory of its own.
+//!
 //! Sharing is for a card that has no room for a host copy each
 //! (`crate::cardmem::share_pool`); with room, nothing here is used.
 //!
@@ -186,6 +211,9 @@ struct Layout {
 struct State {
     /// By address.
     members: BTreeMap<usize, Member>,
+    /// How often `members` changed.
+    changes: u64,
+    remade: Remade,
     /// Every member by object, also one a later member at its address took
     /// the place of in `members`: the placement it was made in
     /// (`crate::regions::pool_placements`), until it ends.
@@ -194,6 +222,8 @@ struct State {
     /// Reservations (with their placement) no heap could be made for: not
     /// tried again.
     refused: Vec<(usize, usize, u64)>,
+    /// Reservations (as `refused`) the host has no memory for now.
+    later: Vec<((usize, usize, u64), Later)>,
     /// Reservations (as `refused`) a thread asks the host again for a heap
     /// of, with the lock let go.
     asking: Vec<(usize, usize, u64)>,
@@ -241,6 +271,7 @@ pub(crate) fn member(object: usize, address: usize, end: usize, desc: D3D12_RESO
     let s = g.get_or_insert_with(State::default);
     s.objects.insert(object, crate::regions::pool_placements());
     s.members.insert(address, Member { object, end, desc, casts });
+    s.changes += 1;
 }
 
 /// `object` at `address` ended.
@@ -250,6 +281,7 @@ pub(crate) fn gone(object: usize, address: usize) {
     s.objects.remove(&object);
     if s.members.get(&address).is_some_and(|m| m.object == object) {
         s.members.remove(&address);
+        s.changes += 1;
     }
 }
 
@@ -268,11 +300,187 @@ pub(crate) struct Spot {
     pub(crate) placement: u64,
 }
 
+/// Where a host copy goes.
+pub(crate) enum Answer {
+    Placed(Spot),
+    /// It is made with memory of its own.
+    Own,
+    /// It is not made now: the host has no memory for the pool's heap, which
+    /// is asked for again (module notes).
+    Later,
+}
+
+impl Answer {
+    fn of(spot: Option<Spot>) -> Answer {
+        spot.map_or(Answer::Own, Answer::Placed)
+    }
+}
+
+/// A heap the host has no memory for, asked for again.
+struct Later {
+    since: Instant,
+    /// Not before.
+    next: Instant,
+    asks: u32,
+    /// The layout it is for, while the pool's members are as they were.
+    kept: Option<Making>,
+}
+
+/// How often a refused heap is asked for again: more often than a texture
+/// asks (`crate::resource`, once a second), so that it finds the heap there.
+const EACH: Duration = Duration::from_millis(500);
+
+impl Later {
+    fn new(now: Instant) -> Later {
+        Later { since: now, next: now + EACH, asks: 0, kept: None }
+    }
+
+    /// Whether it is asked for at `now`; if so not again for [`EACH`].
+    fn due(&mut self, now: Instant) -> bool {
+        let due = now >= self.next;
+        if due {
+            (self.next, self.asks) = (now + EACH, self.asks + 1);
+        }
+        due
+    }
+}
+
+/// How many frame resets in a row are asked of the title for a heap that came
+/// late ([`Remade`]).
+const REMADE_MOST: u32 = 3;
+
+/// A heap that came late finds the title run on without the pool: what it
+/// wrote there once, as it made its targets, went nowhere, and it does not
+/// write it again. So it is asked for one more frame reset, which makes all of
+/// it anew in the heap that is there now. Not without end: a heap refused at
+/// each of [`REMADE_MOST`] resets in a row is asked for one no more until there
+/// is commit again ([`Owing`]).
+#[derive(Default)]
+struct Remade {
+    in_a_row: u32,
+}
+
+impl Remade {
+    /// The heap was had, `late` or as the title placed the pool: whether the
+    /// title is asked for a frame reset.
+    fn had(&mut self, late: bool) -> bool {
+        self.in_a_row = if late { self.in_a_row + 1 } else { 0 };
+        late && self.in_a_row <= REMADE_MOST
+    }
+}
+
+/// A frame reset still owed to the title: what it wrote once into targets that
+/// had no memory is lost, and was not asked for right away. Asked for once
+/// commit is there again, [`Owing::FIRST`] after it came to be owed, twice that
+/// after each one that ended in the same place; after [`Owing::MOST`] of them no
+/// more until the pool has its heap in time again.
+#[derive(Default)]
+struct Owing {
+    /// When it came to be owed.
+    since: Option<Instant>,
+    asked: u32,
+}
+
+impl Owing {
+    const FIRST: Duration = Duration::from_secs(60);
+    const MOST: u32 = 5;
+
+    /// False if as many as may be were asked for: it is not owed.
+    fn owe(&mut self, now: Instant) -> bool {
+        let more = self.asked < Self::MOST;
+        if more {
+            self.since.get_or_insert(now);
+        }
+        more
+    }
+
+    /// The pool had its heap as the title placed it: nothing is lost.
+    fn none(&mut self) {
+        *self = Owing::default();
+    }
+
+    /// Whether the reset is asked for at `now`; `room`: commit is not short,
+    /// and the pool does not wait for its heap (which asks for one itself, or
+    /// comes to owe one, once it is there).
+    fn due(&mut self, now: Instant, room: bool) -> bool {
+        let due = room && self.since.is_some_and(|s| now.saturating_duration_since(s) >= Self::FIRST * (1 << self.asked));
+        if due {
+            (self.since, self.asked) = (None, self.asked + 1);
+        }
+        due
+    }
+}
+
+static OWING: Mutex<Owing> = Mutex::new(Owing { since: None, asked: 0 });
+
+fn owing() -> std::sync::MutexGuard<'static, Owing> {
+    OWING.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Once a second (`crate::hostmem::second`): the frame reset still owed
+/// ([`Owing`]), once there is memory for it.
+pub(crate) fn owed_reset() {
+    if owing().since.is_none() {
+        return;
+    }
+    // (Asked before [`OWING`] is held: `spot` takes that under the state's lock.)
+    let room = !crate::commitmem::tight() && waits_for().is_none();
+    if owing().due(Instant::now(), room) {
+        let asked = crate::dlss::reset_wanted();
+        tracing::warn!(
+            "alias pool: there is memory again ({} MB of commit left), and what the game wrote into its targets without \
+             is still lost: {}",
+            crate::commitmem::left() >> 20,
+            if asked { "it is asked for a frame reset" } else { "no frame reset can be asked for" }
+        );
+    }
+}
+
+thread_local! {
+    /// Whether this thread's copies are made on their own where the heap is
+    /// refused ([`alone`]).
+    static ALONE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `make` with its host copies on their own where the pool's heap is refused:
+/// for one the title cannot go on without.
+pub(crate) fn alone<R>(make: impl FnOnce() -> R) -> R {
+    let was = ALONE.replace(true);
+    let made = make();
+    ALONE.set(was);
+    made
+}
+
+/// `LARP_POOL_INSIST` (module notes).
+fn insists() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::perf_flags::env_bool(&ON, "LARP_POOL_INSIST", "a refused heap of the alias pool asked for until it is there, its members not made one by one")
+}
+
+/// For tests: `LARP_TEST_POOL_REFUSED` seconds from the first ask of each
+/// placement but the first, its heap is refused.
+fn made_up(placement: u64) -> bool {
+    static SECONDS: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| {
+        std::env::var("LARP_TEST_POOL_REFUSED").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0)
+    });
+    static FIRST: Mutex<Option<(u64, Instant, bool)>> = Mutex::new(None);
+    if *SECONDS == 0 {
+        return false;
+    }
+    let mut first = FIRST.lock().unwrap_or_else(|e| e.into_inner());
+    let (of, since, is_first) = *first.get_or_insert((placement, Instant::now(), true));
+    if of != placement {
+        *first = Some((placement, Instant::now(), false));
+        return true;
+    }
+    !is_first && since.elapsed().as_secs() < *SECONDS
+}
+
 /// Where the host copy of the texture at `address`, of host description
-/// `desc`, is placed. `None`: it is made with memory of its own.
-pub(crate) fn texture(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<Spot> {
+/// `desc`, is placed.
+pub(crate) fn texture(address: usize, desc: &D3D12_RESOURCE_DESC) -> Answer {
     let found = place(address, desc);
-    if found.is_some() {
+    if matches!(found, Answer::Placed(_)) {
         COUNT[PLACED_TEXTURES].fetch_add(1, Relaxed);
     }
     found
@@ -280,9 +488,9 @@ pub(crate) fn texture(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<Spot
 
 /// As [`texture`], for the host copy of the buffer at `address` of `size`
 /// bytes (on 64 KiB).
-pub(crate) fn buffer(address: usize, size: u64) -> Option<Spot> {
+pub(crate) fn buffer(address: usize, size: u64) -> Answer {
     let found = place(address, &buffer_desc(size));
-    if found.is_some() {
+    if matches!(found, Answer::Placed(_)) {
         COUNT[PLACED_BUFFERS].fetch_add(1, Relaxed);
     }
     found
@@ -386,6 +594,109 @@ mod reset_tests {
     }
 
     #[test]
+    fn a_heap_refused_still_is_asked_for_twice_a_second_whoever_asks() {
+        let start = std::time::Instant::now();
+        let at = |ms: u64| start + std::time::Duration::from_millis(ms);
+        let mut later = super::Later::new(start);
+        // Hundreds of copies wanted a frame, 60 frames a second, for 10 s.
+        let asked = (0..10_000).filter(|&ms| (0..10).any(|_| later.due(at(ms)))).count();
+        assert_eq!((asked, later.asks), (19, 19));
+        assert_eq!(later.since, start);
+    }
+
+    #[test]
+    fn what_was_written_while_the_heap_was_refused_is_written_again_once_it_is_there() {
+        // The title writes once as it places the pool; what it writes with no heap goes nowhere.
+        let start = Instant::now();
+        let (mut remade, mut later) = (super::Remade::default(), None);
+        let (mut heap, mut written, mut placements, mut reset) = (false, false, 0, true);
+        for ms in 0..20_000u64 {
+            let now = start + Duration::from_millis(ms);
+            if std::mem::take(&mut reset) {
+                placements += 1;
+                written = heap;
+                if heap {
+                    assert!(!remade.had(false), "had as the pool was placed: no more resets");
+                } else {
+                    later = Some(super::Later::new(now));
+                }
+            }
+            // Granted after 17 s; the earlier placement's heap serves the next.
+            if later.as_mut().is_some_and(|l: &mut super::Later| l.due(now)) && ms >= 17_000 {
+                (heap, later) = (true, None);
+                reset = remade.had(true);
+            }
+        }
+        assert_eq!((heap, written, placements), (true, true, 2));
+    }
+
+    #[test]
+    fn a_heap_late_at_every_reset_does_not_reset_for_ever() {
+        let mut remade = super::Remade::default();
+        assert_eq!((0..10).filter(|_| remade.had(true)).count(), 3);
+        assert!(!remade.had(false));
+        assert!(remade.had(true), "one had at once in between: asked again");
+    }
+
+    #[test]
+    fn past_the_third_reset_the_next_waits_for_memory_and_ever_longer() {
+        let start = Instant::now();
+        let at = |s: u64| start + Duration::from_secs(s);
+        let mut owing = super::Owing::default();
+        assert!(!owing.due(at(1000), true), "nothing is owed");
+        owing.owe(at(0));
+        assert!((0..600).all(|s| !owing.due(at(s), false)), "no memory yet");
+        assert!(owing.due(at(600), true));
+        // Late again each time: owed again at once.
+        let mut asks = Vec::new();
+        owing.owe(at(600));
+        for s in 600..6000 {
+            if owing.due(at(s), true) {
+                asks.push(s - 600);
+                owing.owe(at(s));
+            }
+        }
+        // Five in all, then no more.
+        assert_eq!(asks, [120, 360, 840, 1800]);
+        assert!(!owing.owe(at(6000)));
+        // Had as the pool was placed.
+        owing.none();
+        assert!(!owing.due(at(100_000), true));
+        owing.owe(at(100_000));
+        assert!(owing.due(at(100_060), true));
+    }
+
+    #[test]
+    fn a_layout_is_kept_between_asks_while_members_and_pages_are_the_same() {
+        let pages = vec![(0x10000, [1, 2]), (0x20000, [1, 3])];
+        let making = || super::Making {
+            layout: super::Layout { range: (0, 1), placement: 2, heaps: Vec::new(), places: Default::default() },
+            asked: Vec::new(),
+            free: Vec::new(),
+            members: 2,
+            own: 0,
+            listed: 2,
+            changes: 7,
+            pages: pages.clone(),
+        };
+        let kept = making().kept().expect("no heap of it was had");
+        assert!(kept.stands(7, &pages));
+        assert!(!kept.stands(8, &pages), "a member came or went");
+        assert!(!kept.stands(7, &pages[..1]), "the title moved its pages");
+    }
+
+    #[test]
+    fn what_the_game_cannot_do_without_is_made_on_its_own() {
+        assert!(!super::ALONE.get());
+        super::alone(|| {
+            assert!(super::ALONE.get());
+            super::alone(|| ());
+            assert!(super::ALONE.get(), "the outer one goes on");
+        });
+        assert!(!super::ALONE.get());
+    }
+
+    #[test]
     fn a_refused_heap_takes_any_earlier_one_large_enough() {
         let of = |mb: u64| D3D12_HEAP_DESC { SizeInBytes: mb << 20, Alignment: 64 << 10, ..Default::default() };
         let there = [of(1600), of(613), of(1200)];
@@ -480,6 +791,46 @@ mod card_tests {
         assert!(stale_copies(next).is_empty() && earlier_heaps(next).is_empty());
         assert_eq!(crate::host::references(&heap), alone, "only the test holds the heap");
         drop(list);
+    }
+}
+
+#[cfg(test)]
+mod copy_tests {
+    use super::*;
+    use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_DIMENSION_TEXTURE3D, D3D12_RESOURCE_FLAGS};
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+
+    /// Members as a 1080p layout has them, by size, levels, format and flags.
+    fn of(size: [u32; 2], levels: u16, format: i32, flags: i32) -> D3D12_RESOURCE_DESC {
+        D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: size[0].into(),
+            Height: size[1],
+            DepthOrArraySize: 1,
+            MipLevels: levels,
+            Format: DXGI_FORMAT(format),
+            Flags: D3D12_RESOURCE_FLAGS(flags),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn the_scenes_copy_is_told_from_the_others_of_its_format() {
+        let members = [
+            of([1920, 1072], 1, 26, 0x5),
+            of([1920, 1072], 1, 26, 0x4),
+            of([3840, 2160], 1, 26, 0x1),
+            of([480, 270], 8, 26, 0x5),
+            of([128, 128], 5, 26, 0x4),
+            of([960, 536], 5, 26, 0x4),
+            of([1920, 1072], 6, 26, 0x4),
+            of([1920, 1072], 6, 10, 0x4),
+            D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE3D, DepthOrArraySize: 68, ..of([4000, 4000], 2, 26, 0x4) },
+            buffer_desc(1 << 30),
+        ];
+        let alone = read_next_frame(&members);
+        assert_eq!((0..members.len()).filter(|&i| alone[i]).collect::<Vec<_>>(), [6]);
+        assert_eq!(read_next_frame(&members[..3]), [false; 3], "none there: nothing kept apart");
     }
 }
 
@@ -735,6 +1086,7 @@ pub(crate) fn pool_reserved() {
         crate::ownheap::reset_begins();
         crate::seat::pool_goes();
     }
+    crate::keptatlas::KEPT.gone();
     pool_let_go(placement, held);
     if placement > 1 {
         crate::ownheap::reset_let_go();
@@ -868,7 +1220,22 @@ fn same(a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC) -> bool {
         == (b.Dimension, b.Width, b.Height, b.DepthOrArraySize, b.MipLevels, b.Format, b.SampleDesc.Count, b.SampleDesc.Quality, b.Flags)
 }
 
-fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<Spot> {
+fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Answer {
+    let mut later = false;
+    let spot = spot(address, desc, &mut later);
+    if later && !ALONE.get() { Answer::Later } else { Answer::of(spot) }
+}
+
+/// For how many seconds a heap of the pool has been asked for in vain, if one
+/// is (`crate::missing`).
+pub(crate) fn waits_for() -> Option<u64> {
+    let placement = crate::regions::pool_placements();
+    let g = state();
+    g.as_ref()?.later.iter().filter(|(r, _)| r.2 == placement).map(|(_, l)| l.since.elapsed().as_secs()).max()
+}
+
+/// [`place`]: `later` set where there is no place yet and there will be.
+fn spot(address: usize, desc: &D3D12_RESOURCE_DESC, later: &mut bool) -> Option<Spot> {
     let range = crate::regions::pool_range_of(address)?;
     if !crate::cardmem::share_pool() {
         return None;
@@ -881,6 +1248,7 @@ fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<Spot> {
         let left = until.get_or_insert_with(|| Instant::now() + ASKED_FOR).saturating_duration_since(Instant::now());
         if left.is_zero() {
             COUNT[BUSY].fetch_add(1, Relaxed);
+            *later = insists();
             return None;
         }
         g = ASKED.wait_timeout(g, left).unwrap_or_else(|e| e.into_inner()).0;
@@ -912,16 +1280,28 @@ fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<Spot> {
         if s.refused.contains(&this) {
             return None;
         }
+        s.later.retain(|(r, _)| r.2 == placement && live.contains(&(r.0, r.1)));
+        let refused = s.later.iter_mut().find(|(r, _)| *r == this).map(|(_, l)| l);
+        let again = refused.is_some();
+        if refused.is_some_and(|l| !l.due(Instant::now())) {
+            *later = true;
+            return None;
+        }
         let host = crate::host::host()?;
-        let mut making = match lay_out(host, &s.members, range, placement, free) {
-            Ok(making) => making,
-            Err(Busy) => {
-                COUNT[BUSY].fetch_add(1, Relaxed);
-                return None;
-            }
+        let Some(pages) = crate::regions::pool_pages(range.0, range.1) else {
+            COUNT[BUSY].fetch_add(1, Relaxed);
+            // (Not made on its own while the rest waits for the heap.)
+            *later = again;
+            return None;
         };
-        let mut made = making.fill(host);
+        let kept = s.later.iter_mut().find(|(r, _)| *r == this).and_then(|(_, l)| l.kept.take());
+        let mut making = match kept.filter(|kept| kept.stands(s.changes, &pages)) {
+            Some(kept) => Making { free, ..kept },
+            None => lay_out(host, &s.members, range, placement, free, pages, s.changes),
+        };
+        let mut made = if again { making.fill_once(host) } else { making.fill(host) };
         if let Err(e) = &made
+            && !again
             && crate::shortmem::for_want_of_memory(e)
         {
             // (Module notes, "A heap the host refuses".)
@@ -937,8 +1317,71 @@ fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<Spot> {
             }
         }
         let s = g.as_mut()?;
+        let waited = s.later.iter().position(|(r, _)| *r == this);
         match made {
-            Ok(()) => s.layouts.push(making.done()),
+            Ok(()) => {
+                if let Some(l) = waited.map(|i| s.later.swap_remove(i).1) {
+                    tracing::warn!(
+                        "alias pool: its heap is there after {:.1} s and {} more asks: the game's targets are made now",
+                        l.since.elapsed().as_secs_f64(),
+                        l.asks
+                    );
+                }
+                let late = waited.is_some();
+                let remade = s.remade.had(late);
+                if !late {
+                    owing().none();
+                } else if !remade {
+                    let more = owing().owe(Instant::now());
+                    tracing::warn!(
+                        "alias pool: late at {REMADE_MOST} frame resets in a row and more: {}. Until then what the game wrote \
+                         once into its targets is missing from the picture",
+                        if more {
+                            "the next is asked for once there is memory again"
+                        } else {
+                            "no more are asked for, a change of a graphics setting makes them anew"
+                        }
+                    );
+                }
+                if remade {
+                    let asked = crate::dlss::reset_wanted();
+                    tracing::warn!(
+                        "alias pool: what the game wrote into its targets while they had no memory is lost: {}",
+                        if asked { "it is asked for a frame reset, which makes them anew" } else { "no frame reset can be asked for" }
+                    );
+                }
+                s.layouts.push(making.done());
+            }
+            Err(e) if crate::shortmem::for_want_of_memory(&e) && insists() => {
+                *later = true;
+                let size = making.asked.iter().map(|d| d.SizeInBytes).sum();
+                // (The notice in play goes by it.)
+                crate::commitmem::note_short(size);
+                let asks = waited.map(|i| s.later[i].1.asks);
+                if waited.is_none() {
+                    COUNT[NO_HEAP].fetch_add(1, Relaxed);
+                    s.later.push((this, Later::new(Instant::now())));
+                }
+                let own = making.own;
+                if let Some((_, l)) = s.later.iter_mut().find(|(r, _)| *r == this) {
+                    // (No earlier heap is held for it between two asks.)
+                    l.kept = making.kept();
+                }
+                if asks.is_none_or(|n| n.is_multiple_of(20)) {
+                    tracing::error!(
+                        "alias pool: no memory for its heap of {} MB, which is asked for every {} ms until it is there ({} \
+                         more asks so far); {} MB of commit left. Until then the game's targets have no copy on the card and \
+                         the picture is black or incomplete. Closing other programs or a larger page file ends it \
+                         (LARP_POOL_INSIST=0 makes each target on its own, {} MB in all)",
+                        size >> 20,
+                        EACH.as_millis(),
+                        asks.unwrap_or(0),
+                        crate::commitmem::left() >> 20,
+                        own >> 20
+                    );
+                }
+                return None;
+            }
             Err(e) => {
                 tracing::warn!(error = %e, "alias pool: no heap for its host copies: each gets memory of its own");
                 COUNT[NO_HEAP].fetch_add(1, Relaxed);
@@ -968,9 +1411,6 @@ const ASKED_FOR: Duration = Duration::from_secs(5);
 /// the heap takes more memory than it.
 const PATIENCE: Duration = Duration::from_secs(3);
 
-/// The pages' table was busy: the layout is put off.
-struct Busy;
-
 /// A layout whose heaps are being had, in order.
 struct Making {
     layout: Layout,
@@ -984,6 +1424,10 @@ struct Making {
     members: usize,
     own: u64,
     listed: usize,
+    /// What it was made from: the count of changes of the members, and the
+    /// pages under them.
+    changes: u64,
+    pages: Vec<(usize, [usize; 2])>,
 }
 
 /// The heaps' descriptions.
@@ -996,6 +1440,19 @@ fn descs(heaps: &[ID3D12Heap]) -> Vec<D3D12_HEAP_DESC> {
 }
 
 impl Making {
+    /// Whether the members (their count of changes) and the pages under them
+    /// are those it was made from.
+    fn stands(&self, changes: u64, pages: &[(usize, [usize; 2])]) -> bool {
+        self.changes == changes && self.pages == pages
+    }
+
+    /// It for the next ask, if no heap of it was had: one had is let go with
+    /// it, as it may be what the PC lacks.
+    fn kept(mut self) -> Option<Making> {
+        self.free.clear();
+        self.layout.heaps.is_empty().then_some(self)
+    }
+
     /// Takes the heaps still lacking: each an earlier one that [`fits`], or
     /// one made. The host's error at the first it refuses.
     fn fill(&mut self, host: &crate::host::Host) -> windows::core::Result<()> {
@@ -1011,6 +1468,19 @@ impl Making {
                     self.let_go_unfit();
                     self.make(host, &asked)?
                 }
+            };
+            self.layout.heaps.push(heap);
+        }
+        Ok(())
+    }
+
+    /// [`Making::fill`] at a later ask for heaps the host refused: any earlier
+    /// one large enough is taken, and nothing is waited for.
+    fn fill_once(&mut self, host: &crate::host::Host) -> windows::core::Result<()> {
+        while let Some(asked) = self.asked.get(self.layout.heaps.len()).copied() {
+            let heap = match large_enough(&descs(&self.free), &asked) {
+                Some(at) => self.earlier(at, &asked),
+                None => self.make(host, &asked)?,
             };
             self.layout.heaps.push(heap);
         }
@@ -1115,7 +1585,7 @@ impl Making {
         // (Without it each member gets memory of its own, more in all: with
         // the heap leaving the driver short, the caches go and the page file
         // is grown first.)
-        if !crate::shortmem::leaves_room(desc.SizeInBytes) {
+        if made_up(self.layout.placement) || !crate::shortmem::leaves_room(desc.SizeInBytes) {
             return Err(crate::shortmem::no_room());
         }
         // larpcity #3789 / #4650 (also in VODKA 0.5.3): the pool's members are the title's
@@ -1198,6 +1668,36 @@ fn kind(desc: &D3D12_RESOURCE_DESC) -> usize {
     }
 }
 
+/// Which of the members `descs` is the copy of the scene the next frame's water
+/// reads (module comment). Nothing says so when the pool is laid out: no frame
+/// was drawn yet, and the life the title notes for it ends with its own frame's
+/// use. But the title has one such texture: R11G11B10, as large as the picture
+/// it renders, with a chain of smaller levels that compute programs write
+/// (`CS_AlphTransmissionPrefilterMip`). Its others of that format and size have
+/// one level, and those with a chain (bloom, the half size copy, sky) are
+/// smaller, or drawn to.
+fn read_next_frame(descs: &[D3D12_RESOURCE_DESC]) -> Vec<bool> {
+    use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R11G11B10_FLOAT;
+    let texels = |d: &D3D12_RESOURCE_DESC| d.Width * u64::from(d.Height);
+    let chain = |d: &D3D12_RESOURCE_DESC| {
+        d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+            && d.Format == DXGI_FORMAT_R11G11B10_FLOAT
+            && d.DepthOrArraySize == 1
+            && d.MipLevels > 1
+            && (d.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS).0 != 0
+            && (d.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET).0 == 0
+    };
+    let largest = descs.iter().filter(|d| chain(d)).map(texels).max();
+    descs.iter().map(|d| chain(d) && Some(texels(d)) == largest).collect()
+}
+
+/// `LARP_ALIAS_OWN` (module comment).
+fn copy_apart() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::perf_flags::env_bool(&ON, "LARP_ALIAS_OWN", "the scene's copy for water and glass shares no memory in the alias pool")
+}
+
 /// The layout of reservation `range`, the pool's `placement`th, for
 /// `members` (module comment).
 /// `free`: heaps of earlier placements that nothing of the title's lies in
@@ -1209,8 +1709,9 @@ fn lay_out(
     range: (usize, usize),
     placement: u64,
     free: Vec<ID3D12Heap>,
-) -> Result<Making, Busy> {
-    let pages = crate::regions::pool_pages(range.0, range.1).ok_or(Busy)?;
+    pages: Vec<(usize, [usize; 2])>,
+    changes: u64,
+) -> Making {
     // (The pages come in address order.)
     let under = |from: usize, to: usize| {
         let first = pages.partition_point(|p| p.0 < from & !(PAGE - 1));
@@ -1222,19 +1723,20 @@ fn lay_out(
         size: u64,
         alignment: u64,
         heap: usize,
+        title: usize,
+        pages: Vec<[usize; 2]>,
     }
     let one_heap = host.caps.resource_heap_tier >= D3D12_RESOURCE_HEAP_TIER_2.0;
     let mut ones: Vec<One> = Vec::new();
     let mut by_page: HashMap<[usize; 2], Vec<usize>> = HashMap::new();
     for (&address, m) in members.range(range.0..range.1) {
         // One the title gave no pages has no memory of the pool's.
-        let mut any = false;
-        for page in under(address, m.end) {
-            by_page.entry(page).or_default().push(ones.len());
-            any = true;
-        }
-        if !any {
+        let mine: Vec<[usize; 2]> = under(address, m.end).collect();
+        if mine.is_empty() {
             continue;
+        }
+        for &page in &mine {
+            by_page.entry(page).or_default().push(ones.len());
         }
         let (size, alignment) = if m.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
             (m.desc.Width.next_multiple_of(PAGE as u64), PAGE as u64)
@@ -1253,7 +1755,8 @@ fn lay_out(
                 info.Alignment.max(castable.map_or(0, |c| c.1)).max(PAGE as u64),
             )
         };
-        ones.push(One { address, desc: m.desc, size, alignment, heap: if one_heap { 0 } else { kind(&m.desc) } });
+        let heap = if one_heap { 0 } else { kind(&m.desc) };
+        ones.push(One { address, desc: m.desc, size, alignment, heap, title: m.end - address, pages: mine });
     }
     let mut shares: Vec<Vec<bool>> = vec![vec![false; ones.len()]; ones.len()];
     for there in by_page.values() {
@@ -1263,30 +1766,112 @@ fn lay_out(
             }
         }
     }
-    // Largest first, each at the lowest offset (0, or the end of one
-    // placed) where everything placed that it would overlap shares a page
-    // with it.
-    let mut order: Vec<usize> = (0..ones.len()).collect();
-    order.sort_by_key(|&i| (std::cmp::Reverse(ones[i].size), ones[i].address));
+    if crate::keptatlas::on() {
+        // The sun cascades' depth texture is still there in the next frame (`crate::keptatlas`).
+        let alone: Vec<bool> = ones
+            .iter()
+            .map(|o| {
+                let d = &o.desc;
+                let depth = (d.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL).0 != 0;
+                crate::keptatlas::is_atlas(d.Format.0 as u32, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels, depth)
+            })
+            .collect();
+        packing::keep_apart(&mut shares, &alone);
+        for one in ones.iter().zip(&alone).filter(|(_, alone)| **alone).map(|(one, _)| one) {
+            tracing::info!(
+                "alias pool: the sun cascades' depth texture, {}x{}, shares its {} MB with nothing (LARP_CASCADE_TURNS)",
+                one.desc.Width,
+                one.desc.Height,
+                one.size >> 20
+            );
+        }
+    }
+    if copy_apart() {
+        let alone = read_next_frame(&ones.iter().map(|o| o.desc).collect::<Vec<_>>());
+        packing::keep_apart(&mut shares, &alone);
+        for one in ones.iter().zip(&alone).filter(|(_, alone)| **alone).map(|(one, _)| one) {
+            tracing::info!(
+                "alias pool: the scene's copy for water and glass, {}x{} with {} levels, shares its {} MB with nothing (LARP_ALIAS_OWN)",
+                one.desc.Width,
+                one.desc.Height,
+                one.desc.MipLevels,
+                one.size >> 20
+            );
+        }
+    }
+    // In each heap the best of several orders, each member at the lowest
+    // offset (0, or the end of one placed) where everything placed that it
+    // would overlap shares a page with it.
+    let start = Instant::now();
     let heaps_n = if one_heap { 1 } else { 3 };
-    let mut placed: Vec<Vec<(u64, u64, usize)>> = vec![Vec::new(); heaps_n];
-    let mut offsets = vec![0u64; ones.len()];
-    for &i in &order {
-        let one = &ones[i];
-        // (None: sizes no heap has, which is refused when it is asked for.)
-        offsets[i] = packing::place(&mut placed[one.heap], &shares[i], i, one.size, one.alignment).unwrap_or(0);
+    let mut tops = vec![0u64; heaps_n];
+    let mut largest_first = 0u64;
+    // (None: sizes no heap has; those members get memory of their own.)
+    let mut offsets: Vec<Option<u64>> = vec![None; ones.len()];
+    for (heap, top) in tops.iter_mut().enumerate() {
+        let here: Vec<usize> = (0..ones.len()).filter(|&i| ones[i].heap == heap).collect();
+        let items: Vec<packing::Item> =
+            here.iter().map(|&i| packing::Item { size: ones[i].size, alignment: ones[i].alignment }).collect();
+        let shares: Vec<Vec<bool>> = here.iter().map(|&i| here.iter().map(|&j| shares[i][j]).collect()).collect();
+        if let Some(packed) = packing::pack(&items, &shares) {
+            *top = packed.top;
+            largest_first += packed.largest_first;
+            for (&i, &at) in here.iter().zip(&packed.offsets) {
+                offsets[i] = Some(at);
+            }
+        }
+    }
+    let sum = |of: &dyn Fn(&One) -> u64| ones.iter().map(of).sum::<u64>() >> 20;
+    tracing::info!(
+        "alias pool: {} members packed in {} ms: {} MB of heap ({} MB placed largest first alone) over {} MB of the title's \
+         pages; with memory of its own each {} MB, of the title's {} MB",
+        ones.len(),
+        start.elapsed().as_millis(),
+        tops.iter().sum::<u64>() >> 20,
+        largest_first >> 20,
+        (by_page.len() * PAGE) >> 20,
+        sum(&|o| o.size),
+        sum(&|o| o.title as u64),
+    );
+    if *DUMP {
+        let mut names: Vec<[usize; 2]> = by_page.keys().copied().collect();
+        names.sort_unstable();
+        for (one, at) in ones.iter().zip(&offsets) {
+            let pages = one.pages.iter().map(|page| names.binary_search(page).unwrap_or(usize::MAX));
+            let (d, at) = (&one.desc, at.map_or(-1, |at| at as i64));
+            tracing::info!(
+                "{MEMBER_LINE}{}x{}x{} dim {} mips {} f{} flags {:#x} samples {} host {} on {} title {} heap {} at {at} pages {} address {:#x}",
+                d.Width,
+                d.Height,
+                d.DepthOrArraySize,
+                d.Dimension.0,
+                d.MipLevels,
+                d.Format.0,
+                d.Flags.0,
+                d.SampleDesc.Count,
+                one.size,
+                one.alignment,
+                one.title,
+                one.heap,
+                runs(pages),
+                one.address,
+            );
+            if one.size >= 4 * one.title as u64 && one.size >= 1 << 20 {
+                tracing::info!("alias pool: that member made otherwise would take: {}", otherwise(host, d));
+            }
+        }
     }
     let flags: [D3D12_HEAP_FLAGS; 3] = if one_heap {
         [D3D12_HEAP_FLAG_NONE; 3]
     } else {
         [D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES, D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS]
     };
-    let asked = placed
+    let asked = tops
         .iter()
         .enumerate()
-        .map(|(n, there)| {
-            let top = there.iter().map(|p| p.1).max().unwrap_or(0).max(PAGE as u64).next_multiple_of(PAGE as u64);
-            let alignment = there.iter().map(|p| ones[p.2].alignment).max().unwrap_or(PAGE as u64);
+        .map(|(n, &top)| {
+            let top = top.max(PAGE as u64).next_multiple_of(PAGE as u64);
+            let alignment = ones.iter().filter(|o| o.heap == n).map(|o| o.alignment).max().unwrap_or(PAGE as u64);
             D3D12_HEAP_DESC {
                 SizeInBytes: top.next_multiple_of(alignment),
                 Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
@@ -1297,17 +1882,60 @@ fn lay_out(
         .collect();
     let places = ones
         .iter()
-        .enumerate()
-        .map(|(i, o)| (o.address, Place { heap: o.heap, offset: offsets[i], desc: o.desc }))
+        .zip(&offsets)
+        .filter_map(|(o, at)| Some((o.address, Place { heap: o.heap, offset: (*at)?, desc: o.desc })))
         .collect();
-    Ok(Making {
+    Making {
         layout: Layout { range, placement, heaps: Vec::new(), places },
         asked,
         free,
         members: ones.len(),
         own: ones.iter().map(|o| o.size).sum(),
         listed: members.range(range.0..range.1).count(),
-    })
+        changes,
+        pages,
+    }
+}
+
+/// `LARP_ALIAS_POOL_DUMP=1`: with it, a line for each member as the pool is
+/// laid out ([`lay_out`]), in every build: what is needed to pack them again
+/// offline (`tests::a_dumped_pool_packed_again`).
+static DUMP: std::sync::LazyLock<bool> =
+    std::sync::LazyLock::new(|| std::env::var("LARP_ALIAS_POOL_DUMP").is_ok_and(|v| v.trim() == "1"));
+const MEMBER_LINE: &str = "alias pool member: ";
+
+/// Numbers as runs, `a-b` or `a`, with commas.
+fn runs(numbers: impl Iterator<Item = usize>) -> String {
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    for n in numbers {
+        match out.last_mut() {
+            Some(run) if run.1.checked_add(1) == Some(n) => run.1 = n,
+            _ => out.push((n, n)),
+        }
+    }
+    let one = |&(a, b): &(usize, usize)| if a == b { a.to_string() } else { format!("{a}-{b}") };
+    out.iter().map(one).collect::<Vec<_>>().join(",")
+}
+
+/// What a texture of `desc` takes on this card with other flags or another
+/// layout, for the dump: an RDNA 1 card gives a small volume that shaders
+/// write 64 KiB for each of its slices, an RDNA 4 card a sixteenth of that.
+fn otherwise(host: &crate::host::Host, desc: &D3D12_RESOURCE_DESC) -> String {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        D3D12_TEXTURE_LAYOUT_64KB_STANDARD_SWIZZLE,
+    };
+    let kinds = [
+        ("without unordered access", D3D12_RESOURCE_DESC { Flags: desc.Flags & !D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, ..*desc }),
+        ("with simultaneous access", D3D12_RESOURCE_DESC { Flags: desc.Flags | D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS, ..*desc }),
+        ("with the standard swizzle", D3D12_RESOURCE_DESC { Layout: D3D12_TEXTURE_LAYOUT_64KB_STANDARD_SWIZZLE, ..*desc }),
+    ];
+    let one = |(name, desc): &(&str, D3D12_RESOURCE_DESC)| {
+        // SAFETY: a plain query on a live device.
+        let bytes = unsafe { host.device.GetResourceAllocationInfo(0, &[*desc]) }.SizeInBytes;
+        if bytes == u64::MAX { format!("{name} refused") } else { format!("{name} {} KB", bytes >> 10) }
+    };
+    kinds.iter().map(one).collect::<Vec<_>>().join(", ")
 }
 
 /// Whether the alias pool's heaps are kept at the highest residency priority, so the

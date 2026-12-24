@@ -2,6 +2,7 @@
 //! identities, and the hooks we place in its code (located by per-build
 //! offsets or byte-pattern signatures).
 
+pub mod cascades;
 #[cfg(windows)]
 pub mod faults;
 pub mod hooks;

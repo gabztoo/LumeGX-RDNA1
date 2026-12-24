@@ -710,6 +710,16 @@ pub(crate) struct Read {
     pub(crate) kept: Vec<Global>,
     /// Entries dropped: SyncBefore NONE; SyncAfter NONE (SyncBefore not).
     pub(crate) dropped: [u32; 2],
+    /// The stages the dropped entries with SyncAfter NONE wait for, and those
+    /// with SyncBefore NONE let go on ([`Read::hand_over`]).
+    ended: u32,
+    begun: u32,
+    /// Whether one of those ended a buffer the card wrote.
+    ended_written: bool,
+    /// The texture entries [`Read::hand_over`] gave a wait: SyncBefore was NONE.
+    handed: Vec<usize>,
+    /// The call is recorded as two ([`Read::hand_over`]).
+    parted: bool,
     /// Whether a kept entry orders execute-indirect after it
     /// ([`Global::orders_indirect`]).
     pub(crate) orders_indirect: bool,
@@ -734,6 +744,10 @@ pub(crate) struct Read {
     /// other layout is UNDEFINED: nothing is held). Last, the host layout
     /// the entry leaves the depth texture in.
     twins: Vec<(bool, usize, std::sync::Arc<crate::resource::Twin>, [u32; 6], u32)>,
+    /// The entries that take a depth texture with a twin into UNORDERED_ACCESS (true) or out of it,
+    /// from or to any layout: its place in `copies`, its twin and the range
+    /// (`crate::host::HostList::twin_open`).
+    opens: Vec<(bool, usize, std::sync::Arc<crate::resource::Twin>, [u32; 6])>,
     /// Depth textures with twins (places in `copies`) an entry discards or
     /// takes from or to UNDEFINED: their twins are no longer known to hold
     /// what they do (`crate::host::HostList::twin_forget`).
@@ -765,6 +779,11 @@ pub(crate) struct Read {
 pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
     read.kept.clear();
     read.dropped = [0; 2];
+    read.ended = 0;
+    read.begun = 0;
+    read.ended_written = false;
+    read.handed.clear();
+    read.parted = false;
     read.orders_indirect = false;
     read.widened = 0;
     read.any_access = 0;
@@ -772,6 +791,7 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
     read.copies.clear();
     read.says.clear();
     read.twins.clear();
+    read.opens.clear();
     read.forget.clear();
     read.refused = 0;
     read.zeroed.clear();
@@ -887,6 +907,72 @@ impl Read {
         }
     }
 
+    /// A call that ends the use of some of the alias pool's memory and begins
+    /// the use of some more: what begins waits for what ended.
+    ///
+    /// The title says it in one call: the entry that ends a resource has the
+    /// stages to wait for and SyncAfter NONE, the one that begins another in its
+    /// memory SyncBefore NONE. A buffer's entries name no resource on the host
+    /// and are dropped with a NONE ([`Read::take`]), the wait with them: a
+    /// texture that begins where a buffer ends then had no wait at all, and
+    /// D3D12 orders two textures' entries only where their stages meet. As its
+    /// specification has an aliasing barrier (`D3D12EnhancedBarriers.md`,
+    /// "Resource Aliasing"), the beginning entry gets the ended ones' stages
+    /// before it, and the buffers' wait is kept as a global barrier. The
+    /// textures' ending entries stay as they are: `crate::scopes` reads them.
+    ///
+    /// With `part` (`LARP_POOL_HANDOVER=2`) the call is recorded as two where
+    /// something the card wrote ends and a texture begins. "Barriers on different
+    /// subresources have no guaranteed order", and a discard must not stand with a
+    /// barrier that flushes writes to the same memory (same section): the late
+    /// writes could land on the compression data the discard has just set up. The
+    /// first call has all but the textures that begin, with a wait and flush of
+    /// what ended ahead of everything; the second the textures that begin, which
+    /// wait for the same stages and so for the first ("Barrier Ordering").
+    fn hand_over(&mut self, part: bool) {
+        let one = |sync: u32| if sync & SYNC_ALL != 0 { SYNC_ALL } else { sync };
+        let begins = |t: &Texture| t.sync[0] == SYNC_NONE && t.sync[1] != SYNC_NONE && t.layout[0] == LAYOUT_UNDEFINED;
+        let ends = |t: &Texture| t.sync[1] == SYNC_NONE && t.layout[1] == LAYOUT_UNDEFINED;
+        let after = one(self.textures.iter().filter(|t| begins(t)).fold(self.begun, |all, t| all | t.sync[1]));
+        let before = one(self.textures.iter().filter(|t| ends(t)).fold(self.ended, |all, t| all | t.sync[0]));
+        if after == SYNC_NONE || before == SYNC_NONE {
+            return;
+        }
+        let written = self.ended_written || self.textures.iter().any(|t| ends(t) && writes(t.access[0]));
+        for (i, t) in self.textures.iter_mut().enumerate().filter(|(_, t)| begins(t)) {
+            t.sync[0] = before;
+            self.handed.push(i);
+        }
+        if part && written && !self.handed.is_empty() {
+            self.parted = true;
+            self.keep(Global { sync: [before, SYNC_ALL], access: [ACCESS_COMMON, ACCESS_COMMON] });
+            return;
+        }
+        // (Textures alone wait by their own entries.)
+        if self.ended != 0 || self.begun != 0 {
+            self.keep(Global { sync: [before, after], access: [ACCESS_COMMON, ACCESS_COMMON] });
+        }
+    }
+
+    /// Whether texture entry `i` of a parted call goes in the second one: it
+    /// begins, or follows the beginning of its own texture.
+    fn in_second(&self, i: usize) -> bool {
+        self.handed.iter().any(|&h| h == i || h < i && self.textures[h].resource == self.textures[i].resource)
+    }
+
+    /// Records the call into `list7` with its texture entries as `textures` (its
+    /// own, or as [`zero_textures`] changed them, in the same places).
+    fn record(&self, list7: &ID3D12GraphicsCommandList7, textures: &[Texture]) {
+        if !self.parted {
+            return record(list7, &self.kept, textures);
+        }
+        let part = |second: bool| -> Vec<Texture> {
+            textures.iter().enumerate().filter(|&(i, _)| self.in_second(i) == second).map(|(_, t)| *t).collect()
+        };
+        record(list7, &self.kept, &part(false));
+        record(list7, &[], &part(true));
+    }
+
     /// The kept entries whose access pair D3D12 refuses in a global barrier
     /// ([`Global::global_takes`]: the title states them of one buffer)
     /// keep their syncs, which order, and name any access before and
@@ -957,10 +1043,20 @@ impl Read {
         }
         let depth_unordered = crate::resource::depth_and_unordered(resource);
         let depth = crate::resource::depth_texture(resource);
-        let [before, after] = [0, 1].map(|i| {
+        let [mut before, mut after] = [0, 1].map(|i| {
             let (layout, access, sync) = defined_side(side(r.layout[i], r.access[i], r.sync[i], depth_unordered));
             (depth_read(layout, depth), access, sync)
         });
+        // The cascades' depth texture keeps its contents over the frame (`crate::keptatlas`).
+        if depth && crate::keptatlas::on() && r.sub == WHOLE && crate::resource::cascade_atlas(resource) {
+            let none = r.layout.map(|l| l == LAYOUT_UNDEFINED);
+            let rest = (depth_read(LAYOUT_GENERIC_READ, true), ACCESS_COMMON, SYNC_ALL);
+            match crate::keptatlas::KEPT.barrier(copy.texture.as_raw() as usize, none[0], none[1]) {
+                crate::keptatlas::Entry::AsIs => {}
+                crate::keptatlas::Entry::FromRest => before = rest,
+                crate::keptatlas::Entry::ToRest => after = rest,
+            }
+        }
         let at = match self.copies.iter().position(|c| std::sync::Arc::ptr_eq(c, &copy)) {
             Some(at) => at,
             None => {
@@ -977,6 +1073,11 @@ impl Read {
             let [from, to] = r.layout;
             if from == LAYOUT_UNDEFINED || to == LAYOUT_UNDEFINED || r.flags != 0 {
                 self.forget.push(at);
+            }
+            // (The layouts of one kind of queue too: a shader may write there as well.)
+            let open = |l| matches!(l, LAYOUT_UNORDERED_ACCESS | LAYOUT_DIRECT_UNORDERED_ACCESS | LAYOUT_COMPUTE_UNORDERED_ACCESS);
+            if open(from) || open(to) {
+                self.opens.push((open(to), at, twin.clone(), r.sub));
             }
             if to == LAYOUT_UNORDERED_ACCESS && !matches!(from, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED) {
                 self.twins.push((true, at, twin, r.sub, after.0));
@@ -1011,8 +1112,11 @@ impl Read {
             self.keep(FULL);
         } else if g.sync[0] == SYNC_NONE {
             self.dropped[0] += 1;
+            self.begun |= g.sync[1];
         } else if g.sync[1] == SYNC_NONE {
             self.dropped[1] += 1;
+            self.ended |= g.sync[0];
+            self.ended_written |= writes(g.access[0]);
         } else {
             self.keep(g);
         }
@@ -1245,8 +1349,34 @@ fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Te
     unsafe { list7.Barrier(&groups[..count]) };
 }
 
+/// `LARP_POOL_HANDOVER`: [`Read::hand_over`], in two calls where something written ends
+/// (true) unless set: `1` in one call (false), `0` not at all (`None`).
+fn hand_over_waits() -> Option<bool> {
+    static MODE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = match std::env::var("LARP_POOL_HANDOVER").as_deref().map(str::trim) {
+            Ok("0" | "off") => None,
+            Ok("1") => Some(false),
+            _ => Some(true),
+        };
+        tracing::info!(
+            on = mode.is_some(),
+            two_calls = mode == Some(true),
+            "perf: alias pool: what begins in memory another resource left waits for it (LARP_POOL_HANDOVER)"
+        );
+        mode
+    })
+}
+
+/// Whether `access` may write (COMMON: any access).
+fn writes(access: u32) -> bool {
+    // Target, unordered, depth, stream output, copy and resolve destination, acceleration structure.
+    const WRITES: u32 = 0x8 | 0x10 | 0x20 | 0x100 | 0x400 | 0x1000 | 0x8000;
+    access == ACCESS_COMMON || access != ACCESS_NO_ACCESS && access & WRITES != 0
+}
+
 /// A title call `(count, groups)` on `list`: read, and recorded as one
-/// `Barrier` call of its buffer entries as global barriers (those
+/// `Barrier` call (two for some, [`Read::hand_over`]) of its buffer entries as global barriers (those
 /// ordering execute-indirect widened for the clamp's read,
 /// [`Read::widen`]) and its texture entries as texture barriers (nothing
 /// when no entry is left), with the copies of depth textures' twins ahead
@@ -1258,11 +1388,12 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         static READ: std::cell::RefCell<Read> = Default::default();
     }
     READ.with_borrow_mut(|read| {
-        // SAFETY: a plain query on a live list.
-        let list_type = unsafe { list.object7().GetType() };
-        read.direct = list_type == windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_DIRECT;
-        read.compute = list_type == windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_COMPUTE;
+        // (Every host list is of the direct type, `crate::queues::COMPUTE_TYPE`.)
+        (read.direct, read.compute) = (true, false);
         self::read(count, groups, read);
+        if let Some(part) = hand_over_waits() {
+            read.hand_over(part);
+        }
         read.widen();
         read.host_access();
         read.coalesce_globals();
@@ -1272,7 +1403,8 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
                 "nothing recorded".to_owned()
             } else {
                 format!(
-                    "one Barrier call of {} global and {} texture barriers ({} twins given their depth textures, {} depth textures their twins)",
+                    "{} of {} global and {} texture barriers ({} twins given their depth textures, {} depth textures their twins)",
+                    if read.parted { "two Barrier calls" } else { "one Barrier call" },
                     read.kept.len(),
                     read.textures.len(),
                     read.twins.iter().filter(|t| t.0).count(),
@@ -1283,10 +1415,15 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         });
         #[cfg(feature = "diagnostics")]
         stated(list, read);
-        for (texture, &(at, says)) in read.textures.iter().zip(&read.says) {
+        for (i, (texture, &(at, says))) in read.textures.iter().zip(&read.says).enumerate() {
             let discard = ends_contents(texture.sub, texture.layout, texture.flags);
-            let none = texture.sync.map(|sync| sync == SYNC_NONE);
+            // (As the title said it: the wait it was handed is for what ended, not for its
+            // own uses earlier in the submission, and `crate::scopes` parts those.)
+            let none = [texture.sync[0] == SYNC_NONE || read.handed.contains(&i), texture.sync[1] == SYNC_NONE];
             list.stated(&read.copies[at], texture.sub, texture.layout, none, says, discard);
+        }
+        for (into, at, twin, sub) in &read.opens {
+            list.twin_open(&read.copies[*at], twin, *into, *sub);
         }
         for at in &read.forget {
             list.twin_forget(Some(&read.copies[*at]));
@@ -1301,7 +1438,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             #[cfg(feature = "diagnostics")]
             crate::passes::by(stats::SITE_TITLE);
             if read.zeroed.is_empty() {
-                record(&list.list7(), &read.kept, &read.textures);
+                read.record(&list.list7(), &read.textures);
             } else {
                 zero_textures(list, read);
             }
@@ -1315,6 +1452,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         read.textures.clear();
         read.copies.clear();
         read.twins.clear();
+        read.opens.clear();
         read.forget.clear();
         read.orders_indirect
     })
@@ -1822,7 +1960,7 @@ fn zero_textures(list: &HostList, read: &Read) {
             }
         }
     }
-    record(&list.list7(), &read.kept, &first);
+    read.record(&list.list7(), &first);
     let gpu_uav_heap = if has_uav_clear {
         clear_uav_gpu_heap().inspect(|gpu| {
             list.keep(&gpu.heap);
@@ -2694,6 +2832,222 @@ pub(crate) mod stats {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A texture entry of the host's, of no texture.
+    fn on_host(sync: [u32; 2], access: [u32; 2], layout: [u32; 2], flags: u32) -> Texture {
+        Texture { sync, access, layout, resource: std::ptr::null_mut(), sub: WHOLE, flags }
+    }
+
+    /// Whether anything in what the host is given waits for `stage` before a
+    /// texture that begins.
+    fn waits(read: &Read, stage: u32) -> bool {
+        read.kept.iter().any(|g| g.sync[0] & (stage | SYNC_ALL) != 0) || read.textures.iter().any(|t| t.sync[0] & (stage | SYNC_ALL) != 0)
+    }
+
+    /// A buffer of the pool ends and targets begin in its memory, one call, as
+    /// the title does ahead of its lens passes: the buffer's entry is dropped
+    /// and the host was given no wait; with the hand-over it is.
+    #[test]
+    fn a_target_that_begins_where_a_buffer_ends_waits_for_it() {
+        let ended = BufferRecord {
+            sync: [SYNC_ALL_SHADING, SYNC_NONE],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_NO_ACCESS],
+            // SAFETY: plain numbers.
+            ..unsafe { std::mem::zeroed() }
+        };
+        let group = Group { kind: GROUP_BUFFER, count: 1, records: std::ptr::from_ref(&ended).cast() };
+        let mut read = Read::default();
+        super::read(1, std::ptr::from_ref(&group).cast(), &mut read);
+        let begins = on_host([SYNC_NONE, SYNC_RENDER_TARGET], [ACCESS_NO_ACCESS, ACCESS_RENDER_TARGET], [LAYOUT_UNDEFINED, LAYOUT_RENDER_TARGET], 1);
+        read.textures = vec![begins, begins];
+        assert!(!waits(&read, SYNC_ALL_SHADING));
+        read.hand_over(false);
+        assert_eq!(read.kept, [Global { sync: [SYNC_ALL_SHADING, SYNC_RENDER_TARGET], access: [ACCESS_COMMON; 2] }]);
+        for t in &read.textures {
+            assert_eq!((t.sync, t.access, t.layout, t.flags), ([SYNC_ALL_SHADING, SYNC_RENDER_TARGET], begins.access, begins.layout, 1));
+        }
+    }
+
+    /// Between two buffers of the pool; between two textures, whose own entries
+    /// hold the wait; and nothing for a call that only ends or only begins.
+    #[test]
+    fn a_hand_over_needs_an_end_and_a_begin() {
+        let end = Global { sync: [SYNC_ALL_SHADING, SYNC_NONE], access: [ACCESS_UNORDERED_ACCESS, ACCESS_NO_ACCESS] };
+        let begin = Global { sync: [SYNC_NONE, SYNC_COPY], access: [ACCESS_NO_ACCESS, ACCESS_COPY_DEST] };
+        for only in [end, begin] {
+            let mut read = Read::default();
+            read.take(only);
+            read.hand_over(false);
+            assert!(read.kept.is_empty());
+        }
+        let mut read = Read::default();
+        read.take(end);
+        read.take(begin);
+        read.hand_over(false);
+        assert_eq!(read.kept, [Global { sync: [SYNC_ALL_SHADING, SYNC_COPY], access: [ACCESS_COMMON; 2] }]);
+
+        let ends = on_host([SYNC_RENDER_TARGET, SYNC_NONE], [ACCESS_RENDER_TARGET, ACCESS_NO_ACCESS], [LAYOUT_RENDER_TARGET, LAYOUT_UNDEFINED], 0);
+        let begins = on_host([SYNC_NONE, SYNC_ALL_SHADING], [ACCESS_NO_ACCESS, ACCESS_UNORDERED_ACCESS], [LAYOUT_UNDEFINED, LAYOUT_UNORDERED_ACCESS], 1);
+        let mut read = Read { textures: vec![ends, begins], ..Default::default() };
+        read.hand_over(false);
+        assert!(read.kept.is_empty());
+        assert_eq!(read.textures.iter().map(|t| t.sync).collect::<Vec<_>>(), [ends.sync, [SYNC_RENDER_TARGET, SYNC_ALL_SHADING]]);
+    }
+
+    /// In two calls: what the card wrote ends in the first, with a wait and flush
+    /// ahead of everything, and what begins is in the second, after it. Where only
+    /// reads end, one call with the waits.
+    #[test]
+    fn a_hand_over_of_something_written_is_two_calls() {
+        let texture = |n: usize, mut t: Texture| {
+            t.resource = n as *mut _;
+            t
+        };
+        let ends = |access| on_host([SYNC_RENDER_TARGET, SYNC_NONE], [access, ACCESS_NO_ACCESS], [LAYOUT_RENDER_TARGET, LAYOUT_UNDEFINED], 0);
+        let begins = on_host([SYNC_NONE, SYNC_ALL_SHADING], [ACCESS_NO_ACCESS, ACCESS_UNORDERED_ACCESS], [LAYOUT_UNDEFINED, LAYOUT_UNORDERED_ACCESS], 1);
+        let plain = on_host([SYNC_ALL_SHADING; 2], [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE], [LAYOUT_UNORDERED_ACCESS, LAYOUT_GENERIC_READ], 0);
+        let entries = |access| vec![texture(1, begins), texture(2, ends(access)), texture(3, plain), texture(1, plain), texture(4, begins)];
+        let second = |read: &Read| (0..read.textures.len()).filter(|&i| read.in_second(i)).collect::<Vec<_>>();
+
+        let mut read = Read { textures: entries(ACCESS_RENDER_TARGET), ..Default::default() };
+        read.hand_over(true);
+        assert!(read.parted);
+        assert_eq!(read.kept, [Global { sync: [SYNC_RENDER_TARGET, SYNC_ALL], access: [ACCESS_COMMON; 2] }]);
+        // The begun, and what the title says of one of them after.
+        assert_eq!(second(&read), [0, 3, 4]);
+        assert_eq!(read.handed, [0, 4]);
+        for i in [0, 4] {
+            assert_eq!(read.textures[i].sync, [SYNC_RENDER_TARGET, SYNC_ALL_SHADING]);
+        }
+
+        let mut read = Read { textures: entries(ACCESS_SHADER_RESOURCE), ..Default::default() };
+        read.hand_over(true);
+        assert!(!read.parted && read.kept.is_empty());
+        assert_eq!(read.handed, [0, 4]);
+
+        // A buffer the card wrote; and one with no texture that begins.
+        let end = Global { sync: [SYNC_ALL_SHADING, SYNC_NONE], access: [ACCESS_UNORDERED_ACCESS, ACCESS_NO_ACCESS] };
+        for (textures, parted) in [(vec![begins], true), (vec![], false)] {
+            let mut read = Read { textures, begun: SYNC_COPY, ..Default::default() };
+            read.take(end);
+            read.hand_over(true);
+            assert_eq!(read.parted, parted);
+            assert_eq!(read.kept.len(), 1);
+        }
+    }
+
+    /// Both calls of a parted hand-over are ones the runtime closes a list with, and the
+    /// software device runs it: a buffer written and a target begun in one placed heap.
+    #[test]
+    fn the_two_calls_of_a_hand_over_close_and_run() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter, IDXGIFactory4};
+        use windows::core::Interface;
+        // SAFETY: plain creations on the software adapter; everything lives until the fence is reached.
+        unsafe {
+            let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).expect("a factory");
+            let adapter: IDXGIAdapter = factory.EnumWarpAdapter().expect("the software adapter");
+            let mut device: Option<ID3D12Device> = None;
+            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).expect("a device");
+            let device = device.expect("a device");
+            let device10: ID3D12Device10 = device.cast().expect("enhanced barriers");
+            let heap: ID3D12Heap = {
+                let mut heap = None;
+                let desc = D3D12_HEAP_DESC {
+                    SizeInBytes: 1 << 20,
+                    Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                    Flags: D3D12_HEAP_FLAG_ALLOW_ALL_BUFFERS_AND_TEXTURES,
+                    ..Default::default()
+                };
+                device.CreateHeap(&desc, &mut heap).expect("a heap of both kinds");
+                heap.expect("a heap")
+            };
+            let placed = |desc: D3D12_RESOURCE_DESC1, layout| {
+                let mut made: Option<ID3D12Resource> = None;
+                device10.CreatePlacedResource2(&heap, 0, &desc, layout, None, None, &mut made).expect("placed");
+                made.expect("placed")
+            };
+            let samples = DXGI_SAMPLE_DESC { Count: 1, Quality: 0 };
+            let buffer = placed(
+                D3D12_RESOURCE_DESC1 {
+                    Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                    Width: 1 << 16,
+                    Height: 1,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    SampleDesc: samples,
+                    Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                    ..Default::default()
+                },
+                D3D12_BARRIER_LAYOUT_UNDEFINED,
+            );
+            let target = placed(
+                D3D12_RESOURCE_DESC1 {
+                    Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                    Width: 64,
+                    Height: 64,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                    SampleDesc: samples,
+                    Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                    ..Default::default()
+                },
+                D3D12_BARRIER_LAYOUT_UNDEFINED,
+            );
+            let source = {
+                let mut made: Option<ID3D12Resource> = None;
+                let desc = D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                    Width: 1 << 16,
+                    Height: 1,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    SampleDesc: samples,
+                    Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                    ..Default::default()
+                };
+                let kind = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() };
+                device
+                    .CreateCommittedResource(&kind, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_GENERIC_READ, None, &mut made)
+                    .expect("a buffer");
+                made.expect("a buffer")
+            };
+            let mut read = Read::default();
+            read.take(Global { sync: [SYNC_COPY, SYNC_NONE], access: [ACCESS_COPY_DEST, ACCESS_NO_ACCESS] });
+            read.textures = vec![Texture {
+                resource: target.as_raw(),
+                ..on_host([SYNC_NONE, SYNC_RENDER_TARGET], [ACCESS_NO_ACCESS, ACCESS_RENDER_TARGET], [LAYOUT_UNDEFINED, LAYOUT_RENDER_TARGET], 1)
+            }];
+            read.hand_over(true);
+            read.widen();
+            read.host_access();
+            read.coalesce_globals();
+            assert!(read.parted);
+
+            let alloc: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).expect("an allocator");
+            let list: ID3D12GraphicsCommandList7 =
+                device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).expect("a list");
+            list.CopyBufferRegion(&buffer, 0, &source, 0, 1 << 16);
+            read.record(&list, &read.textures);
+            let views: ID3D12DescriptorHeap = device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV, NumDescriptors: 1, ..Default::default() })
+                .expect("a heap of views");
+            let view = views.GetCPUDescriptorHandleForHeapStart();
+            device.CreateRenderTargetView(&target, None, view);
+            list.ClearRenderTargetView(view, &[0.0; 4], None);
+            list.Close().expect("the list closes");
+            let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default()).expect("a queue");
+            queue.ExecuteCommandLists(&[Some(list.cast().expect("a list"))]);
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("a fence");
+            queue.Signal(&fence, 1).expect("a signal");
+            // (No event: the call waits.)
+            fence.SetEventOnCompletion(1, windows::Win32::Foundation::HANDLE::default()).expect("the wait");
+            device.GetDeviceRemovedReason().expect("the device is there");
+        }
+    }
 
     /// The clears of a barrier's range: each named subresource once (each
     /// takes its own view slot in [`clear_range`], in this order), for all, one

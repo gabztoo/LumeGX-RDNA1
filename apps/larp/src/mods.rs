@@ -2,7 +2,7 @@
 //!
 //! - `LARP_MFG_UNLOCKER=1` or `LARP_MFG_UNLOCKER_DLL=<path>`: loads MFG Unlocker (`winmm.dll`)
 //!   before the D3D12 device or Streamline initializes, unlocking DLSS Frame Generation / MFG
-//!   on RTX 30-series GPUs.
+//!   on RTX 30-series GPUs. On NVIDIA cards only: on others it does nothing and has ended the game.
 //! - Built-in `mods\` loader: loads every `.dll` / `.asi` in `<larp-root>\mods`, `<exe-dir>\mods`,
 //!   and `%LOCALAPPDATA%\larp\mods` (deduplicated by filename). Set `LARP_NO_MODS=1` to disable.
 
@@ -62,6 +62,12 @@ pub fn load_mfg() {
         }
         return;
     };
+    if !larp_gpu::nvidia_card() {
+        larp_core::mfg::NOT_FOR_CARD.store(true, Ordering::Relaxed);
+        tracing::warn!(path = %dll.display(), "MFG Unlocker not loaded: it is for NVIDIA cards, and the game runs on another");
+        eprintln!("MFG Unlocker not loaded: it is for NVIDIA cards only.");
+        return;
+    }
     match load_library(&dll) {
         Ok(()) => {
             MFG_LOADED.store(true, Ordering::Relaxed);
