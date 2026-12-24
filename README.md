@@ -46,7 +46,7 @@ card's own caps); the switches force the same on other cards, for testing.
 |---|---|---|
 | **Mesh shaders** (tier 0) | Every mesh program is translated a second way, as a compute program that writes what it outputs into a buffer of ours (**mesh records**); a vertex shader of ours draws those records with the game's pixel shader. Indirect mesh executions are run in batches, and the barriers between a part's compute pass and its draw name their stages. | `LARP_MESH_RECORDS=1`, `LARP_MESH_RECORDS_MB` (128), `LARP_MESH_RECORDS_BATCH` (32), `LARP_MESH_RECORDS_SYNC` |
 | **Barycentrics** | Pixel programs that read `SV_Barycentrics` or `GetAttributeAtVertex` read inputs a geometry stage of ours writes. | `LARP_BARYCENTRICS=0` |
-| **Ray tracing 1.1** | Ray queries miss, and structure walks over title memory answer as an empty structure: the passes run and find nothing. In place of the bounce light, an **ambient fill**: a share of the mean light of the surfaces in view (worked out on the card each frame), times the title's own screen-space ambient occlusion, into the shadows only. The ray-traced reflections' hit shading is left out and their misses (the sky) are scaled down. | `LARP_RAY_QUERIES=0`, `LARP_EMPTY_WALKS`, `LARP_AMBIENT_FILL` (0.15), `LARP_RT_MISS_SCALE` (0.25) |
+| **Ray tracing 1.1** | Ray queries miss, and structure walks over title memory answer as an empty structure: the passes run and find nothing. In place of the bounce light, the [lighting set](docs/lighting-set.md) traces the screen probes' light against the picture. The ray-traced reflections' hit shading is left out and their misses (the sky) are scaled down. | `LARP_RAY_QUERIES=0`, `LARP_EMPTY_WALKS`, `LARP_LIGHT_SET`, `LARP_RT_MISS_SCALE` (0.25) |
 
 Also on RDNA 1: pixel programs read heap indices marked non-uniform as one value for the wave
 (`LARP_PS_NONUNIFORM_FIRST_LANE`, on by default by the card's PCI id). AMD's own waterfall loops
@@ -91,10 +91,6 @@ changed translates every shader again.
   the street and the **4-core CPU is the limit**: the title's threads spend some 140 to 160 ms of
   CPU a frame in the layer's commands, most of it in binds. Spreading that work over more threads
   made it slower on this CPU (`LARP_HEAP_PASS_THREADS`, 1 by default).
-- Rooms lit by a window no longer blow out white: the ambient fill follows the light in view and
-  the colour of the surfaces, 0.15 being right in both a green kitchen and a white bathroom. How
-  it looks outdoors at 0.15 is not checked yet; `LARP_AMBIENT_FILL_SWEEP=1` steps through fills
-  shown in the window's title, for choosing one by eye.
 
 ### Known issues
 
@@ -114,7 +110,7 @@ changed translates every shader again.
 | `LARP_CARD_TIMES=1` | The card's time per pass in the log |
 | `LARP_RECORD_TIMES=1` | The CPU time the title's threads spend in the layer's commands, by kind, with binds, tables and root views split into their parts |
 | `card memory:` lines | Every 10 s: the card's own memory and the PC's memory shared with it, the layer's five largest pools |
-| `LARP_D3D12_DRED` | Device-removed data; turns on by itself after a run that ended in a GPU failure, until a run has ended in order |
+| `LARP_D3D12_DRED` | Device-removed data. The faulting address is noted in every run; the commands each list stopped at only after a run that ended in a GPU failure, until a run has ended in order. `0`: neither |
 
 ---
 
@@ -168,7 +164,7 @@ Such a PC gets the message `LumeGX cannot use this PC's graphics` before the gam
 | **`exit -2005270523`** (`0x887A0005` after loading screen) | **GPU Device Removed.** On NVIDIA, run `& "C:\path\to\Larp\bin\larp.exe" nv-profile --mb 2048` (or `1024`) from **Admin PowerShell**. On 8–12 GB cards, use `series-s.cmd`, a lighter upscaler mode or a lower resolution, no frame generation, and leave `stream_budget = auto`. |
 | **`DXGI_ERROR_DEVICE_HUNG`** (`0x887A0006`) on an **RX 5000 (RDNA 1)** | Use a build of this branch with `LARP_PS_NONUNIFORM_FIRST_LANE` on (the default there). If a hang comes back, `LARP_SKINNED_RECORDS=0` leaves peds and vehicles out; the next run turns `LARP_D3D12_DRED` on by itself, so send that run's log. |
 | **No mesh shaders / missing geometry on an RX 5000** | Builds without mesh records drop every mesh dispatch there. Build this branch; the log says `mesh programs: run as compute programs`. |
-| **Rooms too dark or blown out on a card without ray tracing** | The ambient fill stands in for ray-traced bounce light: `LARP_AMBIENT_FILL=<share>` (0.15 by default, `0` off), or `LARP_AMBIENT_FILL_SWEEP=1` to pick one by eye. |
+| **Rooms too dark or blown out on a card without ray tracing** | The [lighting set](docs/lighting-set.md) stands in for ray-traced bounce light. Check that `LARP_LIGHT_SET` is not `0`; its page lists the switches. |
 | **`exit -1073741819`** (`0xC0000005` on **AMD RX 9060 XT / 9070 / 9070 XT**) | **AMD `amdxc64` shader compiler crash.** Replace `Larp\bin\larp.exe` with [**v2+**](https://github.com/gamingwithhomie/larp/releases/latest) AND **delete the entire `Larp\cache` folder** before launching so broken cached DXIL is rebuilt. |
 | **`exit -1073740791`** (`WaterTarget: no host copy`) | **Wrong GPU or out of VRAM.** Force `Larp\bin\larp.exe` to **High Performance** in Windows Graphics Settings (fixes laptops/iGPUs), launch `series-s.cmd`, use a lighter upscaler mode or a lower resolution, and leave `stream_budget = auto`. |
 | **`exit -2147483645`** (`+0x3e42541` in `crashes.log` after title screen) | **Missing texture DB file.** Verify `<game_dir>\data\ttdb\graphics\ttdb_graphics.ttpf` (`34,411,776` bytes) exists — some repacks omit the `graphics\` subfolder. |
@@ -200,7 +196,7 @@ Attach the generated `Larp\logs\larp-logs-*.zip` to your report, along with your
 ### For cards without mesh shaders, barycentrics or ray tracing (RDNA 1)
 
 - **Mesh records** in place of mesh shaders, kept in a ring, indirect executions batched 32 at a time, stage-precise barriers ([above](#amd-radeon-rx-5000-rdna-1)).
-- **Barycentrics** from a geometry stage of ours; **ray queries that miss**, empty structure walks, and an **ambient fill** that follows the mean light and colour of the surfaces in view.
+- **Barycentrics** from a geometry stage of ours; **ray queries that miss**, empty structure walks, and the **lighting set** in place of ray-traced bounce light.
 - **The RDNA 1 GPU hang fixed** (`LARP_PS_NONUNIFORM_FIRST_LANE`), with `CS_ProjDecalCut` left out where mesh programs run as records (it read unmapped memory).
 - **CPU time on a 4-core CPU:** table lists built from the best of a root slot's recent lists (`LARP_TABLE_SHELF`), descriptor stage tables swept outside the submit lock, DirectStorage archives read about 4x faster (a file handle per worker).
 - **Card memory:** the alias pool's heap let go after an F10 change that rebuilds the frame (some 620 MB were held; `LARP_POOL_LET_GO_STALE`).

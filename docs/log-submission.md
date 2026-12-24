@@ -95,7 +95,8 @@ stripping entirely. Always use **Report a problem** / `zip-logs`.
    code the launcher shows.
 2. Zip the logs **before launching the game again**.
 3. For a GPU failure (`host GPU failure` / device removed /
-   `DXGI_ERROR_DEVICE_REMOVED`): the next launches turn on device-removed
+   `DXGI_ERROR_DEVICE_REMOVED`): the first log already names the pass that did
+   not finish (`card marks:`). For its single commands the next launches turn on device-removed
    data by themselves, until a run has ended in order, three days at most. So after
    zipping, launch once more with the **same settings and route**. If it
    fails again, zip again and send **both** zips, labelled "run 1" and
