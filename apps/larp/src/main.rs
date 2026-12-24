@@ -5,6 +5,7 @@
 
 mod advisor;
 mod agility;
+mod cascadeturns;
 mod census;
 mod constant_heap;
 mod copyback;
