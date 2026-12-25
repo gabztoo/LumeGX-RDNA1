@@ -62,13 +62,6 @@ impl View {
         any
     }
 }
-/// A connected controller as it is held right now.
-#[derive(Default, Clone, Copy)]
-pub(super) struct Live {
-    pub down: [bool; 16],
-    pub sticks: [[f32; 2]; 2],
-}
-
 /// 0 on foot (and shared), 1 driving, 2 flying.
 pub(super) fn group(i: usize) -> usize {
     match CLASSIC[i].0 {
@@ -78,8 +71,7 @@ pub(super) fn group(i: usize) -> usize {
     }
 }
 fn bold(size: f32) -> FontId {
-    // The launcher's faces are installed by `ui::fonts`, which the tests do not run.
-    if cfg!(test) { FontId::proportional(size) } else { FontId::new(size, FontFamily::Name("semibold".into())) }
+    FontId::new(size, FontFamily::Name("semibold".into()))
 }
 fn actions(l: &Layout, d: usize, k: &str) -> Vec<usize> {
     if d != 2 {
@@ -100,9 +92,6 @@ fn in_layer(l: &Layout, k: &str, layer: usize) -> Vec<usize> {
         a.sort_by_key(|&i| group(i) != 1);
     }
     a
-}
-fn action_name(d: usize, i: usize) -> String {
-    if d == 2 { key_label(i) } else { say(LABELS[i]).into() }
 }
 /// The game's own actions of the mouse, which cannot be moved.
 fn fixed(d: usize, k: &str) -> Option<&'static str> {
@@ -353,8 +342,6 @@ pub(super) fn show(ui: &mut Ui, d: usize, l: &mut Layout, selected: &mut String,
             ui.data_mut(|m| m.insert_temp(id, now));
             ui.ctx().request_repaint();
         }
-        ui.add_space(8.);
-        ui.separator();
         ui.add_space(4.);
         inspector(ui, d, l, selected);
     });
@@ -363,16 +350,22 @@ pub(super) fn show(ui: &mut Ui, d: usize, l: &mut Layout, selected: &mut String,
 fn toolbar(ui: &mut Ui, l: &Layout, view: &mut View) {
     ui.horizontal_wrapped(|ui| {
         for (i, name) in LAYERS.iter().enumerate() {
-            let text = RichText::new(say(name));
-            let text = if i > 0 && view.layer != i { text.color(tone(i - 1)) } else { text };
-            ui.selectable_value(&mut view.layer, i, text);
+            if knobs::tab(ui, ("layer", i), say(name), view.layer == i, if i > 0 { tone(i - 1) } else { c::SUB() }).clicked() {
+                view.layer = i;
+            }
         }
         ui.separator();
-        ui.selectable_value(&mut view.numpad, false, say("Main keys"));
-        ui.selectable_value(&mut view.numpad, true, say(if view.size == 0 { "Numpad & more" } else { "Other keys" }))
-            .on_hover_text(say("The numpad, navigation and function keys, and the left and right modifiers. Outlined in yellow: bound, but not on your keyboard."));
+        if knobs::tab(ui, "main keys", say("Main keys"), !view.numpad, c::SUB()).clicked() {
+            view.numpad = false;
+        }
+        if knobs::tab(ui, "other keys", say(if view.size == 0 { "Numpad & more" } else { "Other keys" }), view.numpad, c::SUB())
+            .on_hover_text(say("The numpad, navigation and function keys, and the left and right modifiers. Outlined in yellow: bound, but not on your keyboard."))
+            .clicked()
+        {
+            view.numpad = true;
+        }
         ui.separator();
-        view.find = ui.button(say("Find by pressing")).on_hover_text(say("Press any key or mouse button to select it here")).clicked();
+        view.find = knobs::button(ui, "find", say("Find by pressing"), c::TEXT()).on_hover_text(say("Press any key or mouse button to select it here")).clicked();
     });
     let far: Vec<String> = (0..44).filter(|&i| view.out_of_reach(&l.keys[i])).map(key_label).collect();
     if !far.is_empty() {
@@ -380,12 +373,12 @@ fn toolbar(ui: &mut Ui, l: &Layout, view: &mut View) {
         let more = if far.len() > 4 { format!(" +{}", far.len() - 4) } else { String::new() };
         ui.horizontal_wrapped(|ui| {
             ui.colored_label(c::WARN(), say("Not on your keyboard or mouse without Fn: {0}").replace("{0}", &format!("{some}{more}")));
-            if !view.numpad && ui.small_button(say("Show")).clicked() {
+            if !view.numpad && knobs::button(ui, "far", say("Show"), c::TEXT()).clicked() {
                 view.numpad = true;
             }
         });
     }
-    ui.add_space(6.);
+    ui.add_space(3.);
 }
 
 fn pad(p: &egui::Painter, origin: Pos2, s: f32, hits: &mut Hits, live: &Live) {
@@ -646,7 +639,7 @@ fn inspector(ui: &mut Ui, d: usize, l: &mut Layout, selected: &str) {
         }
         for i in list {
             let color = if d == 2 { tone(group(i)) } else { c::TEXT() };
-            if ui.button(RichText::new(format!("{}   ×", action_name(d, i))).color(color)).on_hover_text(say("Remove this binding")).clicked() {
+            if knobs::button(ui, ("unbind", i), &format!("{}   ×", action_name(d, i)), color).on_hover_text(say("Remove this binding")).clicked() {
                 if d == 2 {
                     let rest: Vec<_> = l.keys[i].split(',').map(str::trim).filter(|v| !v.eq_ignore_ascii_case(selected)).collect();
                     l.keys[i] = if rest.is_empty() { "none".into() } else { rest.join(", ") };
@@ -655,13 +648,14 @@ fn inspector(ui: &mut Ui, d: usize, l: &mut Layout, selected: &str) {
                 }
             }
         }
-        egui::ComboBox::from_id_salt(("assign", d)).selected_text(say("Assign action")).width(150.).height(330.).show_ui(ui, |ui| {
+        let assign = knobs::picker(ui, ("assign", d), say("Assign action"));
+        knobs::list(&assign, 220., |ui| {
             for g in 0..if d == 2 { 3 } else { 1 } {
                 if d == 2 {
                     ui.colored_label(tone(g), say(LAYERS[g + 1]));
                 }
                 for i in (0..if d == 2 { 44 } else { 16 }).filter(|&i| d != 2 || group(i) == g) {
-                    if ui.button(action_name(d, i)).clicked() {
+                    if ui.selectable_label(false, action_name(d, i)).clicked() {
                         if d == 2 {
                             l.keys[i] = selected.into()
                         } else if let Some(src) = index {
@@ -679,6 +673,11 @@ fn inspector(ui: &mut Ui, d: usize, l: &mut Layout, selected: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn context() -> egui::Context {
+        let ctx = egui::Context::default();
+        crate::ui::fonts(&ctx);
+        ctx
+    }
     fn draw(ctx: &egui::Context, d: usize, l: &mut Layout, key: &mut String, view: &mut View) {
         let mut out = ctx.run_ui(Default::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| show(ui, d, l, key, view, &Live::default()));
@@ -717,7 +716,7 @@ mod tests {
     }
     #[test]
     fn render_every_device() {
-        let ctx = egui::Context::default();
+        let ctx = context();
         for d in 0..3 {
             for (numpad, size) in [false, true].into_iter().flat_map(|n| (0..gear::SIZES.len()).map(move |s| (n, s))) {
                 let mut layout = Layout::default();
@@ -733,7 +732,7 @@ mod tests {
         for width in [815., 1078.] {
             let mut found = std::collections::BTreeSet::new();
             for numpad in [false, true] {
-                let ctx = egui::Context::default();
+                let ctx = context();
                 ctx.enable_accesskit();
                 let mut l = Layout::default();
                 let mut view = View { numpad, size, ..Default::default() };

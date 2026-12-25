@@ -4112,7 +4112,7 @@ mod tests {
     /// The launcher's Controls page offers no key and no action that is not known here.
     #[test]
     fn the_launchers_keys_and_layout_are_the_games() {
-        let page = include_str!("../../../../../apps/larp-launcher/src/deck.rs");
+        let page = include_str!("../../../../../apps/larp-launcher/src/layout.rs");
         let keys = page.split("const KEYS: &str = \"").nth(1).unwrap().split('"').next().unwrap();
         for key in keys.split_whitespace().filter(|k| *k != "none") {
             assert!(parse_vk(key).is_some(), "{key}");

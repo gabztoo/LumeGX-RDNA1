@@ -578,49 +578,6 @@ impl App {
                 self.on_update();
             }
         }
-        self.group(ui, self.t("console"));
-        self.options(
-            ui,
-            "console",
-            &[
-                (
-                    "series-s",
-                    "Xbox Series S",
-                    self.tr(
-                        "Menor consumo de memoria",
-                        "Menor uso de memória",
-                        "Lower memory use",
-                    ),
-                ),
-                (
-                    "series-x",
-                    "Xbox Series X",
-                    self.tr(
-                        "Mayor detalle gráfico",
-                        "Mais detalhes gráficos",
-                        "Higher visual detail",
-                    ),
-                ),
-                (
-                    profiles::PS5_PRO,
-                    "PS5 Pro",
-                    self.tr("Sombras trazadas", "Sombras com ray tracing", "Ray-traced shadows"),
-                ),
-            ],
-            self.t("console_note"),
-        );
-        let row = slot(ui, 70.);
-        self.choose(
-            ui,
-            cell(row, 0, 2),
-            "language",
-            ("game_language",
-            "game_language_note"),
-            "\u{e774}",
-            true,
-        );
-        self.switch(ui, cell(row, 1, 2), "discord", "discord", "discord_note", "\u{e8bd}");
-        self.pad(ui);
         self.group(ui, self.t("game_folder"));
         let mut dir = self.s.get("game_dir").to_owned();
         let row = slot(ui, 48.);
@@ -660,22 +617,51 @@ impl App {
                 .font(body())
                 .desired_width(row.width() - 173.),
         );
-        if browse && self.folder_rx.is_none() {
-            let (tx, rx) = channel();
-            let (title, start) = (self.t("browse_desc"), dir.clone());
-            std::thread::spawn(move || {
-                let _ = tx.send(paths::pick_folder(title, &start));
-            });
-            self.folder_rx = Some(rx);
-        }
         if dir != self.s.get("game_dir") {
             // As typed: a `\` taken off its end could never be typed on from.
             self.s.set("game_dir", dir.replace(['\r', '\n', '\0'], ""));
+        }
+        if browse {
+            self.pick_game_folder();
         }
         self.pad(ui);
         self.group(ui, self.t("grp_status"));
         self.developer_hint(ui);
         self.status(ui);
+        self.pad(ui);
+        self.group(ui, self.t("console"));
+        self.options(
+            ui,
+            "console",
+            &[
+                (
+                    "series-s",
+                    "Xbox Series S",
+                    self.tr(
+                        "Menor consumo de memoria",
+                        "Menor uso de memória",
+                        "Lower memory use",
+                    ),
+                ),
+                (
+                    "series-x",
+                    "Xbox Series X",
+                    self.tr(
+                        "Mayor detalle gráfico",
+                        "Mais detalhes gráficos",
+                        "Higher visual detail",
+                    ),
+                ),
+                (
+                    profiles::PS5_PRO,
+                    "PS5 Pro",
+                    self.tr("Sombras trazadas", "Sombras com ray tracing", "Ray-traced shadows"),
+                ),
+            ],
+            self.t("console_note"),
+        );
+        let row = slot(ui, 70.);
+        self.choose(ui, row, "language", ("game_language", "game_language_note"), "\u{e774}", true);
     }
     /// A quiet line on Windows before 24H2 with Developer Mode off, and a button to Windows' own
     /// page for it (see `system::developer_mode_hint`). Takes no room elsewhere.
@@ -921,6 +907,29 @@ impl App {
         let busy = self.task.is_some();
         let mut get: Option<deps::Set> = None;
 
+        // Nothing here needs the player: one line, which opens to the rest.
+        if rows.iter().all(|(_, dot, ..)| matches!(dot, Dot::Good | Dot::Offer)) {
+            let offers = rows.iter().filter(|(_, dot, ..)| *dot == Dot::Offer).count();
+            let r = slot(ui, 48.);
+            let res = hit(ui, r, "status_line");
+            if res.clicked() {
+                self.status_open = !self.status_open;
+            }
+            let p = ui.painter();
+            panel(p, r, c::GOOD(), false, res.hovered());
+            let cy = r.center().y;
+            p.circle_filled(pos2(r.left() + 24., cy), 10., c::GOOD().gamma_multiply(0.13));
+            center(p, pos2(r.left() + 24., cy), "\u{e73e}", icon(9.), c::GOOD());
+            let mut text = self.tr("Todo listo", "Tudo pronto", "Everything the game needs is here").to_owned();
+            if offers > 0 {
+                text += &format!("   \u{b7}   {}", fmt(self.tr("Descargas opcionales: {0}", "Downloads opcionais: {0}", "Optional downloads: {0}"), &[&offers.to_string()]));
+            }
+            fit(p, Rect::from_min_max(pos2(r.left() + 46., r.top()), r.max - vec2(40., 0.)), Align2::LEFT_CENTER, &text, face("semibold", 14.), c::TEXT());
+            center(p, pos2(r.right() - 20., cy), if self.status_open { "\u{e70e}" } else { "\u{e70d}" }, icon(9.), c::SUB());
+            if !self.status_open {
+                rows.clear();
+            }
+        }
         let cols = if ui.available_width() >= 645. { 3 } else { 2 };
         for pair in rows.chunks(cols) {
             let row = slot(ui, if pair.len() == 1 { 38. } else { 53. });
@@ -1280,8 +1289,8 @@ impl App {
             "\u{e9d9}",
             uses_fsr,
         );
-        // With frame generation off too, so that it is found; another generator has its rate in its name.
-        if uses_fsr && (self.s.get("frame_generation") == "off" || self.s.get("frame_generation").starts_with("mvfg ")) {
+        // Each row only where it does something. Another generator has its rate in its name.
+        if uses_fsr && self.s.get("frame_generation").starts_with("mvfg ") {
             let row = slot(ui, 64.);
             self.rate_slider(ui, row);
             if let Some(fps) = self.s.get("frame_generation").strip_prefix("mvfg auto ").map(str::to_owned) {
@@ -1289,40 +1298,24 @@ impl App {
             }
         }
         if !self.has_rtx && play::helixsr_k_dll(self.root.layer.as_ref()).is_some() {
-            let r = slot(ui, 65.);
-            self.choose(
-                ui,
-                r,
-                "dlss_model",
-                ("dlss_model",
-                "dlss_model_note"),
-                "\u{e7f4}",
-                self.s.get("upscaler").starts_with("dlss "),
-            );
+            if self.s.get("upscaler").starts_with("dlss ") {
+                let r = slot(ui, 65.);
+                self.choose(ui, r, "dlss_model", ("dlss_model", "dlss_model_note"), "\u{e7f4}", true);
+            }
         } else if !self.has_rtx && play::helixsr_dll(self.root.layer.as_ref()).is_some() {
             // HelixSR is there, its Preset K is not: where it is got.
             banner(ui, self.t("presetk_hint"), false);
         }
-        let row = slot(ui, 64.);
-        self.choose(
-            ui,
-            cell(row, 0, 2),
-            "sharpening",
-            ("sharpening",
-            "sharpening_note"),
-            "\u{e71e}",
-            uses_fsr,
-        );
-        self.choose(
-            ui,
-            cell(row, 1, 2),
-            "fsr_version",
-            ("fsr_version",
-            "fsr_version_note"),
-            "\u{e8b1}",
-            // It is the upscaler's: DLSS and XeSS run without it.
-            fsr && self.s.get("upscaler").starts_with("fsr "),
-        );
+        if uses_fsr {
+            let row = slot(ui, 64.);
+            // The version is FSR's upscaler's: DLSS and XeSS run without it.
+            let versions = self.s.get("upscaler").starts_with("fsr ");
+            let n = if versions { 2 } else { 1 };
+            self.choose(ui, cell(row, 0, n), "sharpening", ("sharpening", "sharpening_note"), "\u{e71e}", true);
+            if versions {
+                self.choose(ui, cell(row, 1, n), "fsr_version", ("fsr_version", "fsr_version_note"), "\u{e8b1}", true);
+            }
+        }
         if play::helix_fg_refused(&self.s, self.root.layer.as_ref()) {
             banner(ui, self.t("helixsr_fg_refused"), true);
         }
@@ -1426,10 +1419,13 @@ impl App {
             );
         }
     }
+    /// Where the game reads the layouts from: beside the `controls.ini` it is started with.
+    fn controls_dir(&self) -> PathBuf {
+        self.root.layer.as_ref().and_then(|l| Some(play::controls_ini(l).parent()?.to_path_buf())).unwrap_or_else(|| self.root.dir.clone())
+    }
     fn page_controls(&mut self, ui: &mut egui::Ui) {
-        // Where the game reads the layouts from: beside the `controls.ini` it is started with.
-        let dir = self.root.layer.as_ref().and_then(|l| Some(play::controls_ini(l).parent()?.to_path_buf())).unwrap_or_else(|| self.root.dir.clone());
-        if !self.deck.show(ui, &dir, &mut self.s, self.lang) {
+        let dir = self.controls_dir();
+        if !self.deck.show(ui, &dir, &mut self.s, self.lang, self.game_was_running) {
             return;
         }
         self.group(ui, self.t("grp_input"));
@@ -1609,8 +1605,53 @@ impl App {
             self.show_feature(ui, row, feature);
         }
     }
+    /// What is set once about this window: its music, whether it hides, and Discord.
+    fn launcher_options(&mut self, ui: &mut egui::Ui) {
+        let row = slot(ui, 70.);
+        self.switch(ui, cell(row, 0, 2), "hide_on_play", "hide_on_play", "hide_on_play", "\u{e7f4}");
+        self.switch(ui, cell(row, 1, 2), "discord", "discord", "discord_note", "\u{e8bd}");
+        let row = slot(ui, 70.);
+        let was = self.s.on("music");
+        self.switch(ui, cell(row, 0, 2), "music", "music_toggle", "music_toggle", "\u{e767}");
+        if self.s.on("music") != was {
+            self.music_switched();
+        }
+        self.volume(ui, cell(row, 1, 2));
+    }
+    /// The music's level, remembered (launcher.ini).
+    fn volume(&mut self, ui: &egui::Ui, r: Rect) {
+        let p = ui.painter();
+        let track = Rect::from_min_max(pos2(r.left() + 50., r.center().y - 2.), pos2(r.right() - 74., r.center().y + 2.));
+        let grab = ui.interact(track.expand2(vec2(10., 16.)), ui.scope_id().with("music_volume"), Sense::click_and_drag());
+        let mut level = self.s.get("music_volume").parse::<f32>().unwrap_or(60.).clamp(0., 100.);
+        if (grab.dragged() || grab.clicked()) && let Some(at) = grab.interact_pointer_pos() {
+            level = (((at.x - track.left()) / track.width()) * 100.).clamp(0., 100.).round();
+            self.s.set("music_volume", &format!("{level:.0}"));
+            let gain = music_gain(&self.s);
+            let playing = self.s.on("music") && !self.game_was_running;
+            if let Some(audio) = self.audio.as_mut() {
+                audio.set_music_volume(gain, playing);
+                audio.set_intro_volume(intro_gain(&self.s));
+            }
+        }
+        panel(p, r, self.color(), false, grab.hovered());
+        let lit = if self.s.on("music") { c::CORAL() } else { c::OFF() };
+        center(p, pos2(r.left() + 25., r.center().y), "\u{e767}", icon(15.), if self.s.on("music") { c::CORAL() } else { c::SUB() });
+        p.rect_filled(track, 2., c::OFF());
+        let fill = area(track.left(), track.top(), track.width() * level / 100., track.height());
+        p.rect_filled(fill, 2., lit);
+        p.circle_filled(pos2(fill.right(), track.center().y), 6. + 1.5 * ease_hover(&grab), c::WHITE);
+        p.text(pos2(r.right() - 16., r.center().y), Align2::RIGHT_CENTER, format!("{level:.0} %"), face("semibold", 14.), c::TEXT());
+    }
+    /// The music's switch was turned.
+    fn music_switched(&mut self) {
+        let on = self.s.on("music");
+        if let Some(audio) = self.audio.as_mut() {
+            audio.set_music(on);
+            audio.set_intro_volume(intro_gain(&self.s));
+        }
+    }
     fn page_tools(&mut self, ui: &mut egui::Ui) {
-        self.update_center(ui);
         let layer = self.root.layer.clone();
         let mut act = "";
         let sharing = self.share_rx.is_some();
@@ -1634,11 +1675,20 @@ impl App {
         ];
         // Saves and logs, the zip and the cache, the settings' three (export, import, check), the page and the reset.
         for (i, pair) in [&items[0..2], &items[2..4], &items[4..7], &items[7..9]].into_iter().enumerate() {
+            // After the player's own files, which are looked for more often.
+            if i == 2 {
+                self.pad(ui);
+                self.update_center(ui);
+                self.pad(ui);
+            }
             if i != 1 {
                 self.group(
                     ui,
                     self.t(["grp_files", "", "grp_share", "grp_launcher"][i]),
                 );
+            }
+            if i == 3 {
+                self.launcher_options(ui);
             }
             let row = slot(ui, 74.);
             for (j, &(op, key, button, gl)) in pair.iter().enumerate() {

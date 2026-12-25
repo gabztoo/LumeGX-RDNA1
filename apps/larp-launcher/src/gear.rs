@@ -193,12 +193,39 @@ unsafe extern "system" {
 unsafe extern "system" {
     fn CreateFileW(name: *const u16, access: u32, share: u32, security: *const core::ffi::c_void, how: u32, flags: u32, template: isize) -> isize;
     fn CloseHandle(h: isize) -> i32;
+    fn ReadFile(h: isize, buffer: *mut u8, len: u32, got: *mut u32, overlapped: *mut core::ffi::c_void) -> i32;
 }
 #[link(name = "hid")]
 unsafe extern "system" {
     fn HidD_GetProductString(h: isize, buffer: *mut core::ffi::c_void, len: u32) -> u8;
+    fn HidD_GetPreparsedData(h: isize, data: *mut isize) -> u8;
+    fn HidD_FreePreparsedData(data: isize) -> u8;
+    fn HidP_GetCaps(data: isize, caps: *mut [u16; 32]) -> i32;
 }
-/// The keyboards and mice there are, by handle: cheap, to see that one came or went.
+/// The reports of the controller at `path`, each given to `each` with whether it came over
+/// Bluetooth, until that answers false or the controller is gone. Shared with whoever else reads.
+pub fn read_reports(path: &str, mut each: impl FnMut(&[u8], bool) -> bool) {
+    let wide: Vec<u16> = path.encode_utf16().chain([0]).collect();
+    // SAFETY: the handle and the description are let go of below; the buffers outlive their calls.
+    unsafe {
+        let h = CreateFileW(wide.as_ptr(), 0x8000_0000, 3, std::ptr::null(), 3, 0, 0);
+        if h == -1 {
+            return;
+        }
+        // HIDP_CAPS: its third number is how long a report is, and a read takes no less.
+        let (mut data, mut caps) = (0, [0u16; 32]);
+        if HidD_GetPreparsedData(h, &mut data) != 0 {
+            HidP_GetCaps(data, &mut caps);
+            HidD_FreePreparsedData(data);
+        }
+        let mut report = vec![0u8; caps[2].into()];
+        let bluetooth = path.to_ascii_lowercase().contains("{00001124-") || report.len() > 64;
+        let mut got = 0;
+        while !report.is_empty() && ReadFile(h, report.as_mut_ptr(), report.len() as u32, &mut got, std::ptr::null_mut()) != 0 && each(&report[..got as usize], bluetooth) {}
+        CloseHandle(h);
+    }
+}
+/// The input devices there are, by handle: cheap, to see that one came or went.
 fn handles() -> Vec<Raw> {
     let (mut n, size) = (0, size_of_raw());
     unsafe { GetRawInputDeviceList(std::ptr::null_mut(), &mut n, size) };
@@ -206,21 +233,24 @@ fn handles() -> Vec<Raw> {
     let mut n = list.len() as u32;
     let got = if n == 0 { 0 } else { unsafe { GetRawInputDeviceList(list.as_mut_ptr(), &mut n, size) } };
     list.truncate(if got == u32::MAX { 0 } else { got as usize });
-    list.retain(|r| r.kind < 2);
     list
 }
 fn size_of_raw() -> u32 {
     std::mem::size_of::<Raw>() as u32
 }
-/// Names and button counts only: no key or movement is read.
-fn part(r: Raw) -> Option<Part> {
+fn path_of(r: Raw) -> Option<String> {
     let mut name = [0u16; 1024];
     let mut len = 1024;
     let n = unsafe { GetRawInputDeviceInfoW(r.handle, 0x2000_0007, name.as_mut_ptr().cast(), &mut len) };
-    if n == 0 || n >= 1024 {
-        return None;
-    }
-    let path = String::from_utf16_lossy(&name[..n as usize]).trim_end_matches('\0').to_owned();
+    (n > 0 && n < 1024).then(|| String::from_utf16_lossy(&name[..n as usize]).trim_end_matches('\0').to_owned())
+}
+/// Whether a path is a DualSense's, or a DualSense Edge's: the ones larp reads as such.
+fn is_sense(path: &str) -> bool {
+    matches!(ids(path).0.as_str(), "054c:0ce6" | "054c:0df2")
+}
+/// Names and button counts only: no key or movement is read.
+fn part(r: Raw) -> Option<Part> {
+    let path = path_of(r)?;
     // RID_DEVICE_INFO: its size, the kind, then (mouse) id, buttons, rate, wheel.
     let mut info = [0u32; 8];
     info[0] = 32;
@@ -250,6 +280,8 @@ pub struct Watch {
     seen: Option<Vec<usize>>,
     rx: Option<Receiver<Vec<Device>>>,
     pub devices: Vec<Device>,
+    /// The DualSense controllers, by path.
+    pub senses: Vec<String>,
 }
 impl Watch {
     pub fn look(&mut self) {
@@ -266,10 +298,11 @@ impl Watch {
             return;
         }
         self.seen = Some(now);
+        self.senses = list.iter().filter(|r| r.kind == 2).filter_map(|r| path_of(*r)).filter(|p| is_sense(p)).collect();
         let (tx, rx) = channel();
         self.rx = Some(rx);
         std::thread::spawn(move || {
-            let _ = tx.send(gather(list.into_iter().filter_map(part).collect()));
+            let _ = tx.send(gather(list.into_iter().filter(|r| r.kind < 2).filter_map(part).collect()));
         });
     }
 }
@@ -304,6 +337,13 @@ mod tests {
         assert_eq!(d.iter().filter(|d| d.mouse).map(|d| d.buttons).collect::<Vec<_>>(), [16]);
         assert!(d.iter().any(|d| d.name == "Built-in keyboard" && !d.mouse));
         assert_eq!(ids(r"\\?\HID#{00001812-0000-1000-8000-00805f9b34fb}_Dev_VID&021532_PID&009c_REV&0001#9#").0, "1532:009c");
+    }
+    #[test]
+    fn a_dualsense_is_known_by_cable_and_by_bluetooth() {
+        assert!(is_sense(r"\\?\HID#VID_054C&PID_0CE6&MI_03#8&1&0&0000#{x}"));
+        assert!(is_sense(r"\\?\HID#{00001124-0000-1000-8000-00805f9b34fb}_VID&0002054c_PID&0df2#9&2&0&0000#{x}"));
+        // A DualShock 4 has other reports.
+        assert!(!is_sense(r"\\?\HID#VID_054C&PID_09CC&MI_03#8&1&0&0000#{x}"));
     }
     #[test]
     fn sizes_come_from_the_models_name() {

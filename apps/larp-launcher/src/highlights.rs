@@ -45,7 +45,7 @@ const FEATURES: &[Feature] = &[
         kind: ChangeKind::New,
     },
     Feature {
-        page: 0,
+        page: 5,
         key: "discord",
         revision: "3.1.1",
         kind: ChangeKind::New,

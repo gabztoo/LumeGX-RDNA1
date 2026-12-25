@@ -26,6 +26,7 @@ fn icon_ink(glyph: char) -> Option<&'static [Ink]> {
     Some(match glyph {
         // Chevrons, arrows, window buttons.
         '\u{e70d}' => &[InkLine(&[(6., 9.5), (12., 15.5), (18., 9.5)], false)],
+        '\u{e70e}' => &[InkLine(&[(6., 15.), (12., 9.), (18., 15.)], false)],
         '\u{e76c}' => &[InkLine(&[(9.5, 6.), (15.5, 12.), (9.5, 18.)], false)],
         '\u{e72a}' => &[InkLine(&[(4.5, 12.), (19., 12.)], false), InkLine(&[(13., 6.), (19., 12.), (13., 18.)], false)],
         '\u{e74a}' => &[

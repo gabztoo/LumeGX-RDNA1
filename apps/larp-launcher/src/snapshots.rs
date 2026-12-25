@@ -143,7 +143,7 @@ mod snapshots {
         let mut shots = Vec::new();
         for lang in langs.split(',') {
             for (name, size) in [("default", [1160, 736]), ("small", [900, 560])] {
-                for (page, called) in [(6, "home"), (6, "home-notices"), (6, "home-logs"), (6, "home-ready"), (6, "home-menu"), (2, "quality-focus"), (0, "game"), (1, "display"), (2, "quality"), (3, "controls-xbox"), (3, "controls-dualsense"), (3, "controls-keyboard"), (4, "advanced"), (5, "tools"), (7, "community"), (TROPHIES, "achievements")] {
+                for (page, called) in [(6, "home"), (6, "home-notices"), (6, "home-logs"), (6, "home-ready"), (6, "home-menu"), (2, "quality-focus"), (0, "game"), (0, "game-ready"), (1, "display"), (2, "quality"), (3, "controls-xbox"), (3, "controls-dualsense"), (3, "controls-keyboard"), (4, "advanced"), (5, "tools"), (7, "community"), (TROPHIES, "achievements")] {
                     if only.is_empty() || only.split(',').any(|o| o == called) {
                         shots.push((to.join(format!("{lang}-{name}-{called}.png")), called, lang, page, size));
                     }
@@ -167,28 +167,38 @@ mod snapshots {
                             ("quality-focus", 1..) => vec![tab.clone(), tab.clone(), tab.clone()],
                             _ => vec![],
                         };
-                        shoot(file, lang, *page, *size, &events, |app| match *called {
-                            "home-notices" => {
-                                app.notice = true;
-                                app.reco_offer = Some(("RX 5700 XT, 8 GB, 1920 × 1080".into(), "FSR Quality  ·  30 FPS  ·  Xbox Series S".into(), vec![]));
-                            }
-                            "home-logs" => app.notice = true,
-                            "controls-xbox" | "controls-dualsense" | "controls-keyboard" => {
-                                let device = ["controls-xbox", "controls-dualsense", "controls-keyboard"].iter().position(|n| n == called).unwrap();
-                                app.deck.open_on(&app.root.dir, &app.s, device);
-                            }
-                            "home-ready" => {
-                                let game = app.root.dir.join("game");
+                        shoot(file, lang, *page, *size, &events, |app| {
+                            // The game is there: on the two pages that show it, and on all but the two that show it
+                            // missing where LUMEGX_SHOTS_GAME names a folder to show (made here, and left).
+                            let shown = std::env::var_os("LUMEGX_SHOTS_GAME").filter(|_| !matches!(*called, "home" | "game"));
+                            if shown.is_some() || matches!(*called, "home-ready" | "game-ready") {
+                                let game = shown.map_or_else(|| app.root.dir.join("game"), PathBuf::from);
                                 std::fs::create_dir_all(&game).unwrap();
-                                std::fs::write(game.join("game_scarlett_master.exe"), vec![0u8; 1 << 20]).unwrap();
+                                let exe = game.join("game_scarlett_master.exe");
+                                if !exe.exists() {
+                                    std::fs::write(exe, vec![0u8; 1 << 20]).unwrap();
+                                }
                                 // The real D3D12Core.dll, or Home says that it is missing.
                                 if let Some(core) = std::env::var_os("LUMEGX_SHOTS_CORE") {
                                     std::fs::copy(core, app.root.dir.join("bin").join("D3D12").join("D3D12Core.dll")).unwrap();
                                 }
                                 app.s.set("game_dir", game.display().to_string());
-                                app.s.set("frame_generation", "mvfg auto 60");
+                                if *called == "home-ready" {
+                                    app.s.set("frame_generation", "mvfg auto 60");
+                                }
                             }
-                            _ => {}
+                            match *called {
+                                "home-notices" => {
+                                    app.notice = true;
+                                    app.reco_offer = Some(("RX 5700 XT, 8 GB, 1920 × 1080".into(), "FSR Quality  ·  30 FPS  ·  Xbox Series S".into(), vec![]));
+                                }
+                                "home-logs" => app.notice = true,
+                                "controls-xbox" | "controls-dualsense" | "controls-keyboard" => {
+                                    let device = ["controls-xbox", "controls-dualsense", "controls-keyboard"].iter().position(|n| n == called).unwrap();
+                                    app.deck.open_on(&app.root.dir, &app.s, device);
+                                }
+                                _ => {}
+                            }
                         });
                     }
                 });

@@ -1,10 +1,20 @@
-#[path = "visual.rs"]
-mod visual;
+//! The Controls page: the device drawn with what every button does, and what changes it. A change
+//! is saved as it is made, like every other of the launcher's.
 #[path = "deck_texts.rs"]
 mod deck_texts;
-use super::c;
+#[path = "knobs.rs"]
+mod knobs;
+#[path = "layout.rs"]
+mod layout;
+#[path = "pads.rs"]
+mod pads;
+#[path = "visual.rs"]
+mod visual;
+use super::{Align2, Rect, c, cell, fit, pos2, slot, vec2};
 use crate::{gear, paths, play, settings::Settings, texts::Lang};
-use eframe::egui::{self, RichText, Ui};
+use eframe::egui::{self, RichText, Stroke, Ui};
+use layout::*;
+use pads::Live;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -19,208 +29,9 @@ thread_local! {
 fn say(en: &str) -> &str {
     deck_texts::find(LANG.get(), en).unwrap_or(en)
 }
-const PAD: [&str; 2] = ["xbox", "dualsense"];
 const DEVICES: [&str; 3] = ["Xbox", "PS5 / DualSense", "Keyboard & mouse"];
-const X: [&str; 17] = [
-    "Menu", "View", "A", "B", "X", "Y", "↑", "↓", "←", "→", "LB", "RB", "LS", "RS", "LT", "RT",
-    "None",
-];
-const PS: [&str; 17] = [
-    "Options",
-    "Create",
-    "× Cross",
-    "○ Circle",
-    "□ Square",
-    "△ Triangle",
-    "↑",
-    "↓",
-    "←",
-    "→",
-    "L1",
-    "R1",
-    "L3",
-    "R3",
-    "L2",
-    "R2",
-    "None",
-];
-const LABELS: [&str; 16] = [
-    "Menu",
-    "View",
-    "Jump / confirm",
-    "Crouch / cancel",
-    "Melee",
-    "Enter / exit",
-    "D-pad up",
-    "D-pad down",
-    "D-pad left",
-    "D-pad right",
-    "Weapon wheel",
-    "Cover",
-    "Sprint",
-    "Look behind",
-    "Aim / brake",
-    "Fire / accelerate",
-];
+/// The controllers' actions as the list has them.
 const ORDER: [usize; 16] = [2, 3, 4, 5, 10, 11, 14, 15, 12, 13, 6, 7, 8, 9, 1, 0];
-const TUNE: [&str; 3] = ["Stick deadzone", "Trigger deadzone", "Sensitivity"];
-const KEYS: &str = "none MOUSE1 MOUSE2 MOUSE3 MOUSE4 MOUSE5 SPACE SHIFT CTRL ALT TAB ENTER ESC BACKSPACE UP DOWN LEFT RIGHT CAPSLOCK INSERT DELETE HOME END PAGEUP PAGEDOWN A B C D E F G H I J K L M N O P Q R S T U V W X Y Z 0 1 2 3 4 5 6 7 8 9 NUM0 NUM1 NUM2 NUM3 NUM4 NUM5 NUM6 NUM7 NUM8 NUM9 NUMADD NUMSUBTRACT NUMDIVIDE NUMMULTIPLY NUMDECIMAL MINUS EQUALS COMMA PERIOD SLASH SEMICOLON LBRACKET RBRACKET BACKSLASH GRAVE QUOTE F1 F2 F3 F4 F5 F6 F7 F8 F9 F10 F11 F12 LSHIFT RSHIFT LCTRL RCTRL LALT RALT";
-#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
-struct Layout {
-    pad: [u8; 16],
-    tune: [u8; 6],
-    keys: Vec<String>,
-    mouse: usize,
-    invert: bool,
-}
-impl Default for Layout {
-    fn default() -> Self {
-        Self {
-            pad: std::array::from_fn(|i| i as u8),
-            tune: [0, 0, 0, 0, 100, 100],
-            keys: CLASSIC.iter().map(|x| x.1.into()).collect(),
-            mouse: 2,
-            invert: false,
-        }
-    }
-}
-impl Layout {
-    fn valid(&self) -> bool {
-        self.pad.iter().all(|n| *n <= 16)
-            && self.keys.len() == CLASSIC.len()
-            && self.mouse < 6
-            && self.tune[..4].iter().all(|n| *n <= 90)
-            && self.tune[4..].iter().all(|n| (10..=200).contains(n))
-            && self.keys.iter().all(|v| !v.contains(['\n', '\r']))
-    }
-    fn load(root: &Path, d: usize, s: &Settings) -> Self {
-        let mut a = Self::default();
-        if d == 2 {
-            let vals = play::ini_values(&root.join("controls.ini"));
-            for (i, (k, _)) in CLASSIC.iter().enumerate() {
-                if let Some(v) = vals.get(*k) {
-                    a.keys[i] = v.clone()
-                }
-            }
-            a.mouse = play::MOUSE_SENS
-                .iter()
-                .position(|v| *v == s.get("mouse_sens"))
-                .unwrap_or(2);
-            a.invert = s.on("invert_y");
-        } else if let Some(v) = play::ini_values(&root.join("gamepads.ini")).get(PAD[d]) {
-            if let Ok(nums) = v
-                .split_whitespace()
-                .map(str::parse)
-                .collect::<Result<Vec<u8>, _>>()
-                && nums.len() == 22
-            {
-                a.pad.copy_from_slice(&nums[..16]);
-                a.tune.copy_from_slice(&nums[16..]);
-            }
-        }
-        if a.valid() { a } else { Self::default() }
-    }
-    fn apply(&self, root: &Path, d: usize, s: &mut Settings) -> io::Result<()> {
-        if !self.valid() {
-            return Err(io::Error::other("Invalid control profile"));
-        }
-        if d == 2 {
-            let mut values: play::Values = CLASSIC
-                .iter()
-                .zip(&self.keys)
-                .map(|((k, _), v)| (*k, v.clone()))
-                .collect();
-            // The game also accepts older names and prioritizes these aliases.
-            let existing = play::ini_values(&root.join("controls.ini"));
-            for (alias, canonical) in [
-                ("a", "sprint"),
-                ("b", "reload"),
-                ("x", "jump"),
-                ("y", "enter_vehicle"),
-                ("lb", "weapon_wheel"),
-                ("rb", "cover"),
-                ("lt", "aim_key"),
-                ("rt", "shoot_key"),
-                ("ls", "crouch"),
-                ("rs", "look_behind"),
-                ("moveup", "move_up"),
-                ("movedown", "move_down"),
-                ("moveleft", "move_left"),
-                ("moveright", "move_right"),
-                ("dpadup", "dpad_up"),
-                ("dpaddown", "dpad_down"),
-                ("dpadleft", "dpad_left"),
-                ("dpadright", "dpad_right"),
-                ("rightstickmouse", "right_stick_mouse"),
-            ] {
-                if existing.contains_key(alias)
-                    && let Some((_, v)) = values.iter().find(|(k, _)| *k == canonical)
-                {
-                    values.push((alias, v.clone()));
-                }
-            }
-            let sense = play::MOUSE_SENS[self.mouse];
-            values.extend([
-                ("profile", "custom".into()),
-                ("sensitivity", sense.into()),
-                ("invert_y", (self.invert as u8).to_string()),
-            ]);
-            play::set_ini_values(&root.join("controls.ini"), &values)?;
-            s.set("keyboard", "custom");
-            s.set("mouse_sens", sense);
-            s.set("invert_y", if self.invert { "on" } else { "off" });
-        } else {
-            let data = self
-                .pad
-                .iter()
-                .chain(&self.tune)
-                .map(u8::to_string)
-                .collect::<Vec<_>>()
-                .join(" ");
-            play::set_ini_values(&root.join("gamepads.ini"), &vec![(PAD[d], data)])?;
-        }
-        if (s.get("input") == "mnk" && d != 2) || (s.get("input") == "pad" && d == 2) {
-            s.set("input", "auto");
-        }
-        Ok(())
-    }
-    fn conflict(&self, d: usize, i: usize) -> Option<usize> {
-        if d < 2 {
-            return (0..16).find(|&j| i != j && self.pad[i] != 16 && self.pad[i] == self.pad[j]);
-        }
-        (0..self.keys.len()).find(|&j| {
-            i != j
-                && visual::group(i) == visual::group(j)
-                && self.keys[i].split(',').any(|v| {
-                    !v.trim().eq_ignore_ascii_case("none")
-                        && self.keys[j]
-                            .split(',')
-                            .any(|w| v.trim().eq_ignore_ascii_case(w.trim()))
-                })
-        })
-    }
-}
-/// Puts `k` in the first or second place of an action's keys.
-fn set_slot(l: &mut Layout, i: usize, slot: usize, k: &str) {
-    let mut ks: Vec<String> = l.keys[i].split(',').map(|v| v.trim().to_string()).collect();
-    ks.resize(ks.len().max(2), "none".into());
-    if one_key(i) {
-        ks.truncate(1);
-    }
-    let slot = slot.min(ks.len() - 1);
-    ks[slot] = k.into();
-    let mut kept: Vec<String> = vec![];
-    for v in ks {
-        if !v.eq_ignore_ascii_case("none") && !kept.contains(&v) {
-            kept.push(v);
-        }
-    }
-    l.keys[i] = if kept.is_empty() { "none".into() } else { kept.join(", ") };
-}
-/// Actions the game reads a single key for.
-fn one_key(i: usize) -> bool {
-    matches!(CLASSIC[i].0, "aim_key" | "shoot_key" | "handbrake" | "right_stick_mouse")
-}
 /// The player's word on a device, over what was found.
 #[derive(Default, Clone, Serialize, Deserialize, PartialEq, Debug)]
 struct Choice {
@@ -261,169 +72,61 @@ struct Listen {
     /// Everything was let go of once, the click that started this included.
     armed: bool,
 }
-/// The Windows code of an input of `KEYS`. The left and right modifiers answer as the plain ones.
-fn vk(k: &str) -> Option<i32> {
-    let b = k.as_bytes();
-    Some(match k {
-        "MOUSE1" => 1,
-        "MOUSE2" => 2,
-        "MOUSE3" => 4,
-        "MOUSE4" => 5,
-        "MOUSE5" => 6,
-        "BACKSPACE" => 8,
-        "TAB" => 9,
-        "ENTER" => 13,
-        "SHIFT" => 16,
-        "CTRL" => 17,
-        "ALT" => 18,
-        "CAPSLOCK" => 20,
-        "ESC" => 27,
-        "SPACE" => 32,
-        "PAGEUP" => 33,
-        "PAGEDOWN" => 34,
-        "END" => 35,
-        "HOME" => 36,
-        "LEFT" => 37,
-        "UP" => 38,
-        "RIGHT" => 39,
-        "DOWN" => 40,
-        "INSERT" => 45,
-        "DELETE" => 46,
-        "NUMMULTIPLY" => 106,
-        "NUMADD" => 107,
-        "NUMSUBTRACT" => 109,
-        "NUMDECIMAL" => 110,
-        "NUMDIVIDE" => 111,
-        "SEMICOLON" => 186,
-        "EQUALS" => 187,
-        "COMMA" => 188,
-        "MINUS" => 189,
-        "PERIOD" => 190,
-        "SLASH" => 191,
-        "GRAVE" => 192,
-        "LBRACKET" => 219,
-        "BACKSLASH" => 220,
-        "RBRACKET" => 221,
-        "QUOTE" => 222,
-        _ if b.len() == 1 => b[0] as i32,
-        _ if k.starts_with("NUM") && b.len() == 4 => 96 + (b[3] - b'0') as i32,
-        _ if b[0] == b'F' => 111 + k[1..].parse::<i32>().ok()?,
-        _ => return None,
-    })
-}
-/// The first input held down now. Only asked while the player was told to press one.
-fn held() -> Option<&'static str> {
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
-    KEYS.split_whitespace().skip(1).find(|k| vk(k).is_some_and(|v| unsafe { GetAsyncKeyState(v) } < 0))
-}
 type Shelf = BTreeMap<String, Layout>;
 #[derive(Default)]
 pub(super) struct Deck {
     selected: [String; 3],
     draft: [Layout; 3],
-    books: [Shelf; 3],
-    device: usize,
-    name: [String; 3],
-    note: String,
-    loaded: bool,
-    last: Option<Instant>,
-    online: [bool; 2],
-    general: bool,
-    filter: String,
-    broken: bool,
-    /// What the game's files hold: the draft differs from it until Apply.
+    /// What the game's files hold: a draft differs from it only until it is saved, a moment later.
     base: [Layout; 3],
+    /// The saved profiles of each device, and the name typed for one.
+    books: [Shelf; 3],
+    name: [String; 3],
+    /// `input-profiles.json` is there and cannot be read: nothing is written over it.
+    broken: bool,
+    device: usize,
+    general: bool,
+    loaded: bool,
+    /// What was just done to a whole layout, and the layout there was before it.
+    undo: Option<(String, Layout)>,
+    /// Why the last change is not saved, and when that was tried.
+    trouble: Option<(String, Instant)>,
+    last: Option<Instant>,
+    /// An Xbox controller there is, and a DualSense.
+    online: [bool; 2],
+    sense: Option<pads::Sense>,
+    filter: String,
+    /// The list of a controller's actions is open: the diagram has them all already.
+    unfolded: bool,
     view: visual::View,
     watch: gear::Watch,
     desk: Desk,
-    live: visual::Live,
+    live: Live,
     listen: Option<Listen>,
     /// The key just taken may still arrive as an event of the window.
     quiet: Option<Instant>,
 }
-fn key_label(i: usize) -> String {
-    say(match CLASSIC[i].0 {
-        "sprint" => "Jump / climb",
-        "jump" => "Melee",
-        "crouch" => "Sprint",
-        "reload" => "Crouch",
-        "interact" => "D-pad right shortcut",
-        "aim_key" => "Aim / brake",
-        "shoot_key" => "Fire / accelerate",
-        "enter_vehicle" => "Interact / vehicle",
-        k => {
-            let mut l = k.replace("dpad", "D-pad").replace('_', " ");
-            l[..1].make_ascii_uppercase();
-            return say(&l).into();
-        }
-    })
-    .into()
+/// What was chosen in the list of profiles.
+enum Pick {
+    Default,
+    Load(String),
+    Save(String),
+    Rename(String, String),
+    Delete(String),
 }
-#[link(name = "xinput")]
-unsafe extern "system" {
-    fn XInputGetState(id: u32, state: *mut [u32; 4]) -> u32;
-}
-/// The first controller of XInput, as `X` lists its buttons.
-fn read_pad() -> Option<visual::Live> {
-    let mut w = [0u32; 4];
-    (0..4).find(|&i| unsafe { XInputGetState(i, &mut w) } == 0)?;
-    Some(decode_pad(w))
-}
-fn decode_pad(w: [u32; 4]) -> visual::Live {
-    const BITS: [u32; 14] = [0x10, 0x20, 0x1000, 0x2000, 0x4000, 0x8000, 1, 2, 4, 8, 0x100, 0x200, 0x40, 0x80];
-    let mut down = [false; 16];
-    for (on, bit) in down.iter_mut().zip(BITS) {
-        *on = w[1] & bit != 0;
-    }
-    down[14] = (w[1] >> 16) & 255 > 40;
-    down[15] = w[1] >> 24 > 40;
-    let axis = |v: u32| v as u16 as i16 as f32 / 32768.;
-    visual::Live { down, sticks: [w[2], w[3]].map(|v| [axis(v), axis(v >> 16)]) }
-}
-fn probe() -> [bool; 2] {
-    #[repr(C)]
-    #[derive(Default, Clone, Copy)]
-    struct Raw {
-        handle: usize,
-        kind: u32,
-    }
-    #[link(name = "user32")]
-    unsafe extern "system" {
-        fn GetRawInputDeviceList(list: *mut Raw, n: *mut u32, sz: u32) -> u32;
-        fn GetRawInputDeviceInfoW(handle: usize, query: u32, data: *mut core::ffi::c_void, len: *mut u32) -> u32;
-    }
-    // Query only device identifiers. No keyboard or mouse event capture.
-    let mut n = 0;
-    let size = std::mem::size_of::<Raw>() as u32;
-    unsafe {
-        let xbox = (0..4).any(|i| XInputGetState(i, &mut [0; 4]) == 0);
-        GetRawInputDeviceList(std::ptr::null_mut(), &mut n, size);
-        let mut list = vec![Raw::default(); n.min(4096) as usize];
-        n = list.len() as u32;
-        if n > 0 && GetRawInputDeviceList(list.as_mut_ptr(), &mut n, size) != u32::MAX {
-            for r in list.iter().filter(|r| r.kind == 2) {
-                let mut buf = [0u16; 1024];
-                let mut count = 1024;
-                let k = GetRawInputDeviceInfoW(r.handle, 0x20000007, buf.as_mut_ptr().cast(), &mut count);
-                if k <= 1024 {
-                    let name = String::from_utf16_lossy(&buf[..k as usize]).to_ascii_lowercase();
-                    if name.contains("054c")
-                        && ["0ce6", "0df2", "0e5f"].iter().any(|p| name.contains(p))
-                    {
-                        return [xbox, true];
-                    }
-                }
-            }
-        }
-        [xbox, false]
-    }
+fn action_name(d: usize, i: usize) -> String {
+    if d == 2 { key_label(i) } else { say(LABELS[i]).into() }
 }
 fn box_frame() -> egui::Frame {
     egui::Frame::new()
         .fill(c::CARD())
-        .stroke(egui::Stroke::new(1., c::CARD_LINE()))
-        .corner_radius(10)
-        .inner_margin(14)
+        .stroke(Stroke::new(1., c::CARD_LINE()))
+        .corner_radius(11)
+        .inner_margin(12)
+}
+/// A small text, on as many lines as it takes.
+fn small(ui: &mut Ui, text: &str, color: egui::Color32) {
+    ui.label(RichText::new(text).size(13.).color(color));
 }
 impl Deck {
     /// Opens on a device, for the pictures of `snapshots`.
@@ -447,22 +150,175 @@ impl Deck {
         }
         self.loaded = true;
     }
-    fn save(&mut self, root: &Path) -> io::Result<()> {
-        let d = self.device;
-        let name = self.name[d].trim();
-        if self.broken || name.is_empty() {
-            return Err(io::Error::other(
-                say("Give the profile a name first."),
-            ));
-        }
-        let mut books = self.books.clone();
-        books[d].insert(name.to_string(), self.draft[d].clone());
-        paths::write_whole(
-            &root.join("input-profiles.json"),
-            serde_json::to_vec_pretty(&books)?,
-        )?;
+    fn write_books(&mut self, root: &Path, books: [Shelf; 3]) -> io::Result<()> {
+        paths::write_whole(&root.join("input-profiles.json"), serde_json::to_vec_pretty(&books)?)?;
         self.books = books;
         Ok(())
+    }
+    /// A whole layout in place of the one there is, which `undo` brings back.
+    fn put(&mut self, l: Layout, said: &str) {
+        let before = std::mem::replace(&mut self.draft[self.device], l);
+        self.undo = Some((said.into(), before));
+    }
+    fn profile(&mut self, root: &Path, pick: Pick) -> io::Result<()> {
+        let d = self.device;
+        let mut books = self.books.clone();
+        match pick {
+            Pick::Default => {
+                self.put(Layout::default(), say("The default layout is back."));
+                return Ok(());
+            }
+            Pick::Load(name) => {
+                self.put(self.books[d][&name].clone(), &say("Profile loaded: {0}").replace("{0}", &name));
+                self.name[d] = name;
+                return Ok(());
+            }
+            Pick::Save(name) => {
+                books[d].insert(name, self.draft[d].clone());
+            }
+            Pick::Rename(from, to) => {
+                if let Some(l) = books[d].remove(&from) {
+                    books[d].insert(to, l);
+                }
+            }
+            Pick::Delete(name) => {
+                books[d].remove(&name);
+                self.name[d].clear();
+            }
+        }
+        self.write_books(root, books)
+    }
+    /// The layout's name and, behind it, everything about profiles.
+    fn profiles(&mut self, ui: &mut Ui, r: Rect, root: &Path) {
+        let d = self.device;
+        let default = self.draft[d] == Layout::default();
+        let current = self.books[d].iter().find(|(_, l)| **l == self.draft[d]).map(|(name, _)| name.clone());
+        let label = current.clone().unwrap_or_else(|| say(if default { "Default layout" } else { "Custom layout" }).into());
+        let res = knobs::picker_at(ui, r, ("profiles", d), &format!("{}: {label}", say("Profile")));
+        let mut pick = None;
+        egui::Popup::menu(&res).align(egui::RectAlign::BOTTOM_END).width(300.).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+            ui.set_min_width(284.);
+            ui.spacing_mut().button_padding = vec2(10., 6.);
+            egui::ScrollArea::vertical().max_height(200.).show(ui, |ui| {
+                if ui.selectable_label(default, say("Default layout")).clicked() {
+                    pick = Some(Pick::Default);
+                    ui.close();
+                }
+                for name in self.books[d].keys() {
+                    if ui.selectable_label(!default && current.as_ref() == Some(name), name).clicked() {
+                        pick = Some(Pick::Load(name.clone()));
+                        ui.close();
+                    }
+                }
+            });
+            ui.separator();
+            if self.broken {
+                small(ui, say("The saved profiles cannot be read. Saving is off."), c::WARN());
+                return;
+            }
+            ui.add(egui::TextEdit::singleline(&mut self.name[d]).desired_width(f32::INFINITY).char_limit(30).hint_text(say("Profile name")));
+            let name = self.name[d].trim().to_owned();
+            let known = self.books[d].contains_key(&name);
+            ui.horizontal_wrapped(|ui| {
+                ui.add_enabled_ui(!name.is_empty(), |ui| {
+                    if knobs::button(ui, "save", say(if known { "Overwrite" } else { "Save profile" }), if name.is_empty() { c::DIM() } else { c::TEXT() }).clicked() {
+                        pick = Some(Pick::Save(name.clone()));
+                        ui.close();
+                    }
+                });
+                let Some(current) = current else { return };
+                if !known && !name.is_empty() && knobs::button(ui, "rename", say("Rename"), c::TEXT()).clicked() {
+                    pick = Some(Pick::Rename(current, name));
+                    ui.close();
+                } else if known && name == current && knobs::button(ui, "delete", say("Delete"), c::BAD()).clicked() {
+                    pick = Some(Pick::Delete(current));
+                    ui.close();
+                }
+            });
+        });
+        if let Some(pick) = pick
+            && let Err(e) = self.profile(root, pick)
+        {
+            self.trouble = Some((e.to_string(), Instant::now()));
+        }
+    }
+    /// The devices and, at the right, the profile in use.
+    fn header(&mut self, ui: &mut Ui, root: &Path) {
+        let names = [say(DEVICES[0]), say(DEVICES[1]), say(DEVICES[2]), say("Game options")];
+        let widths = names.map(|n| knobs::wide(ui, n) + 24.);
+        let mut row = slot(ui, knobs::TALL);
+        let k = ((row.width() - 18.) / widths.iter().sum::<f32>()).min(1.);
+        let mut x = row.left();
+        for (i, name) in names.into_iter().enumerate() {
+            let r = Rect::from_min_size(pos2(x, row.top()), vec2(widths[i] * k, row.height()));
+            x = r.right() + 6.;
+            let on = if i == 3 { self.general } else { !self.general && self.device == i };
+            if knobs::tab_at(ui, r, ("device", i), name, on, c::SUB()).clicked() && !on {
+                self.general = i == 3;
+                if i < 3 {
+                    self.device = i;
+                }
+                self.filter.clear();
+                self.undo = None;
+                // The options may have changed what the layout holds: read again before anything is.
+                self.last = None;
+            }
+        }
+        if self.general {
+            return;
+        }
+        if row.right() - x < 170. {
+            row = slot(ui, knobs::TALL);
+            x = row.left();
+        }
+        let wide = (row.right() - x - 10.).min(250.);
+        self.profiles(ui, Rect::from_min_max(pos2(row.right() - wide, row.top()), row.max), root);
+    }
+    /// What there is to know: the controller, when a change counts, and what went wrong.
+    fn notes(&mut self, ui: &mut Ui, running: bool) {
+        let d = self.device;
+        ui.horizontal_wrapped(|ui| {
+            if d < 2 {
+                let on = self.online.contains(&true);
+                small(
+                    ui,
+                    say(match self.online {
+                        [true, true] => "Xbox and DualSense connected",
+                        [true, false] => "Xbox / XInput connected",
+                        [false, true] => "DualSense connected",
+                        _ => "No controller detected",
+                    }),
+                    if on { c::GOOD() } else { c::DIM() },
+                );
+                small(ui, "\u{b7}", c::DIM());
+            }
+            if running {
+                small(ui, say("The game is running: restart it to use what you change here."), c::WARN());
+            } else {
+                small(ui, say("Changes are saved as you make them, and used from the next game start."), c::SUB());
+            }
+        });
+        if d == 1 && self.online[0] {
+            small(ui, say("If Steam Input or DS4Windows runs your DualSense, the game sees an Xbox controller: use the Xbox layout then."), c::WARN());
+        }
+        if let Some((why, _)) = &self.trouble {
+            small(ui, &say("Not saved: {0}").replace("{0}", why), c::BAD());
+        }
+        let mut back = false;
+        if let Some((said, _)) = &self.undo {
+            ui.horizontal(|ui| {
+                small(ui, said, c::TEXT());
+                back = knobs::button(ui, "undo", say("Undo"), c::CORAL()).clicked();
+            });
+        }
+        if back && let Some((_, before)) = self.undo.take() {
+            self.draft[d] = before;
+        }
+    }
+    /// The size and the buttons the diagram draws: the player's word, or what was found.
+    fn fit_view(&mut self) {
+        self.view.size = self.desk.size(self.desk.pick(&self.watch.devices, false)).unwrap_or(0);
+        self.view.thumb = self.desk.thumb(self.desk.pick(&self.watch.devices, true));
     }
     /// The keyboard and the mouse in use, and the player's corrections.
     fn gear_bar(&mut self, ui: &mut Ui, root: &Path) {
@@ -484,12 +340,14 @@ impl Deck {
                         ui.label(RichText::new(&d.name).strong());
                     }
                     Some(d) => {
-                        egui::ComboBox::from_id_salt(("device", mouse)).selected_text(&d.name).show_ui(ui, |ui| {
+                        let res = knobs::picker(ui, ("device", mouse), &d.name);
+                        knobs::list(&res, 260., |ui| {
                             for (n, o) in of.iter().enumerate() {
                                 ui.push_id(n, |ui| {
                                     let id = if mouse { &mut self.desk.mouse } else { &mut self.desk.keyboard };
                                     if ui.selectable_label(o.id == d.id, &o.name).clicked() {
                                         *id = o.id.clone();
+                                        ui.close();
                                     }
                                 });
                             }
@@ -499,43 +357,37 @@ impl Deck {
                 let id = now.map_or(String::new(), |d| d.id.clone());
                 if mouse {
                     let thumb = self.desk.thumb(now);
-                    egui::ComboBox::from_id_salt("thumb")
-                        .width(112.)
-                        .selected_text(say(if thumb { "5 buttons" } else { "3 buttons" }))
-                        .show_ui(ui, |ui| {
-                            for (v, name) in [(true, "5 buttons (thumb buttons)"), (false, "3 buttons")] {
-                                if ui.selectable_label(thumb == v, say(name)).clicked() {
-                                    self.desk.devices.entry(id.clone()).or_default().thumb = Some(v);
-                                }
-                            }
-                        })
-                        .response
+                    let res = knobs::picker(ui, "thumb", say(if thumb { "5 buttons" } else { "3 buttons" }))
                         .on_hover_text(say("Windows passes five mouse buttons to games. Set any further ones to a key in the mouse's own software, then bind that key here."));
+                    knobs::list(&res, 220., |ui| {
+                        for (v, name) in [(true, "5 buttons (thumb buttons)"), (false, "3 buttons")] {
+                            if ui.selectable_label(thumb == v, say(name)).clicked() {
+                                self.desk.devices.entry(id.clone()).or_default().thumb = Some(v);
+                                ui.close();
+                            }
+                        }
+                    });
                 } else {
                     let size = self.desk.size(now);
-                    egui::ComboBox::from_id_salt("size")
-                        .width(112.)
-                        .selected_text(say(size.map_or("Choose size", |s| gear::SIZES[s])))
-                        .show_ui(ui, |ui| {
-                            for (n, name) in gear::SIZES.iter().enumerate() {
-                                if ui.selectable_label(size == Some(n), say(name)).clicked() {
-                                    self.desk.devices.entry(id.clone()).or_default().size = Some(n);
-                                }
-                            }
-                        })
-                        .response
+                    let res = knobs::picker(ui, "size", say(size.map_or("Choose size", |s| gear::SIZES[s])))
                         .on_hover_text(say(if size.is_some() { "Recognized by its model. Change it here if it is wrong." } else { "This model is not known: choose its size once, and it is remembered." }));
+                    knobs::list(&res, 160., |ui| {
+                        for (n, name) in gear::SIZES.iter().enumerate() {
+                            if ui.selectable_label(size == Some(n), say(name)).clicked() {
+                                self.desk.devices.entry(id.clone()).or_default().size = Some(n);
+                                ui.close();
+                            }
+                        }
+                    });
                 }
             }
         });
         if self.desk != before {
             let kept = serde_json::to_vec_pretty(&self.desk).map_err(io::Error::from).and_then(|b| paths::write_whole(&root.join("input-devices.json"), b));
             if let Err(e) = kept {
-                self.note = e.to_string();
+                self.trouble = Some((e.to_string(), Instant::now()));
             }
         }
-        self.view.size = self.desk.size(self.desk.pick(&self.watch.devices, false)).unwrap_or(0);
-        self.view.thumb = self.desk.thumb(self.desk.pick(&self.watch.devices, true));
     }
     /// Whether keys pressed now are for a binding, and not for the window (Enter is PLAY).
     pub(super) fn listening(&self) -> bool {
@@ -558,7 +410,7 @@ impl Deck {
                     ui.label(RichText::new(title).size(18.).strong());
                     ui.colored_label(c::SUB(), say("Any key or mouse button, Esc included"));
                     ui.add_space(10.);
-                    ui.button(say("Cancel"))
+                    super::button(ui, say("Cancel"), false, 110., 34.)
                 })
                 .inner
             })
@@ -584,25 +436,212 @@ impl Deck {
         self.quiet = Some(Instant::now());
         ctx.request_repaint();
     }
-    pub(super) fn show(&mut self, ui: &mut Ui, root: &Path, s: &mut Settings, lang: Lang) -> bool {
-        LANG.set(lang);
-        if self
-            .last
-            .is_none_or(|t| t.elapsed() > Duration::from_millis(1000))
-        {
-            self.online = probe();
-            self.watch.look();
-            // What the game or the options beside this have written since; not over open changes.
-            if self.loaded {
-                for i in 0..3 {
-                    if self.draft[i] == self.base[i] {
-                        self.base[i] = Layout::load(root, i, s);
-                        self.draft[i] = self.base[i].clone();
+    /// Once a second: which devices there are, and what the game or the options beside this have
+    /// written since. (A keyboard or controller is asked its name only when one came or went.)
+    fn look(&mut self, root: &Path, s: &Settings) {
+        if self.last.is_some_and(|t| t.elapsed() < Duration::from_secs(1)) {
+            return;
+        }
+        self.last = Some(Instant::now());
+        self.watch.look();
+        self.online = [pads::xbox().is_some(), !self.watch.senses.is_empty()];
+        self.sense = match self.watch.senses.first().filter(|_| self.device == 1) {
+            None => None,
+            Some(path) => self.sense.take().filter(|s| s.is_of(path) && s.live().is_some()).or_else(|| Some(pads::Sense::open(path))),
+        };
+        if self.loaded {
+            for i in 0..3 {
+                if self.draft[i] == self.base[i] {
+                    self.base[i] = Layout::load(root, i, s);
+                    self.draft[i] = self.base[i].clone();
+                }
+            }
+        }
+    }
+    /// A held controller lights the diagram, and a press selects the button.
+    fn follow(&mut self, ui: &Ui) {
+        let d = self.device;
+        let now = if d == 2 || !ui.input(|i| i.focused) {
+            None
+        } else {
+            let own = self.sense.as_ref().filter(|_| d == 1).and_then(pads::Sense::live);
+            own.or_else(|| self.online[0].then(pads::xbox).flatten())
+        };
+        if let Some(now) = &now {
+            if let Some(i) = (0..16).find(|&i| now.down[i] && !self.live.down[i]) {
+                self.selected[d] = [X, PS][d][i].into();
+            }
+            ui.ctx().request_repaint_after(Duration::from_millis(16));
+        }
+        self.live = now.unwrap_or_default();
+    }
+    /// The sticks' and triggers' dead zones and speed, or the mouse's.
+    fn tuning(&mut self, ui: &mut Ui, root: &Path) {
+        let d = self.device;
+        box_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            if d == 2 {
+                self.gear_bar(ui, root);
+                let l = &mut self.draft[d];
+                ui.horizontal_wrapped(|ui| {
+                    ui.colored_label(c::DIM(), say("Mouse sensitivity"));
+                    for (i, v) in play::MOUSE_SENS.iter().enumerate() {
+                        if knobs::tab(ui, ("sense", i), v, l.mouse == i, c::SUB()).clicked() {
+                            l.mouse = i;
+                        }
+                    }
+                    ui.add_space(14.);
+                    knobs::switch(ui, "invert", say("Invert Y"), &mut l.invert);
+                });
+                return;
+            }
+            let l = &mut self.draft[d];
+            let count = if ui.available_width() >= 575. { 2 } else { 1 };
+            for sides in [0, 1].chunks(count) {
+                let row = slot(ui, 94.);
+                for &side in sides {
+                    let r = cell(row, side % count, count);
+                    stick(ui, Rect::from_min_size(r.min, vec2(92., r.height())), side, l.tune[side], self.live.sticks[side]);
+                    for (n, name) in TUNE.iter().enumerate() {
+                        let i = n * 2 + side;
+                        let line = Rect::from_min_max(pos2(r.left() + 106., r.top() + n as f32 * 31.), pos2(r.right(), r.top() + n as f32 * 31. + 30.));
+                        knobs::slider(ui, line, ("tune", i), say(name), &mut l.tune[i], range(i));
                     }
                 }
             }
-            self.last = Some(Instant::now());
+            small(ui, say("The game already ignores about the first quarter of a stick's way, at 0% too. Raise its dead zone only if it still drifts."), c::SUB());
+        });
+    }
+    /// Every action with what it is on. A controller's stand around its picture already: folded.
+    fn bindings(&mut self, ui: &mut Ui) {
+        let d = self.device;
+        let total = if d == 2 { CLASSIC.len() } else { 16 };
+        let warnings = (0..total).filter(|i| self.draft[d].conflict(d, *i).is_some()).count();
+        ui.horizontal_wrapped(|ui| {
+            if d == 2 {
+                ui.label(RichText::new(say("Bindings")).size(17.).strong());
+            } else {
+                let name = format!("{}  {}", if self.unfolded { "\u{2212}" } else { "+" }, say("All bindings as a list"));
+                if knobs::button(ui, "unfold", &name, c::TEXT()).clicked() {
+                    self.unfolded = !self.unfolded;
+                }
+            }
+            if d == 2 || self.unfolded {
+                ui.add(egui::TextEdit::singleline(&mut self.filter).desired_width(155.).hint_text(say("Filter actions")));
+            }
+            if warnings > 0 {
+                ui.colored_label(c::WARN(), say("Shared bindings: {0}").replace("{0}", &warnings.to_string()));
+            } else {
+                ui.colored_label(c::SUB(), say("No conflicts"));
+            }
+        });
+        if d < 2 && !self.unfolded {
+            return;
         }
+        let pattern = self.filter.trim().to_lowercase();
+        let ids: Vec<_> = (0..total).map(|k| if d == 2 { k } else { ORDER[k] }).filter(|&i| action_name(d, i).to_lowercase().contains(&pattern)).collect();
+        if ids.is_empty() {
+            ui.label(say("No matching actions"));
+        }
+        let n = if ui.available_width() > 760. { 2 } else { 1 };
+        for section in 0..if d == 2 { 3 } else { 1 } {
+            let ids: Vec<_> = ids.iter().copied().filter(|&i| d != 2 || visual::group(i) == section).collect();
+            if d == 2 && !ids.is_empty() {
+                ui.add_space(4.);
+                ui.label(RichText::new(say(visual::LAYERS[section + 1])).strong().color(c::SUB()));
+            }
+            for pair in ids.chunks(n) {
+                let warned: Vec<_> = pair.iter().map(|&i| self.warning(i)).collect();
+                let row = slot(ui, if warned.iter().any(Option::is_some) { 66. } else { 48. });
+                for (at, (&i, warned)) in pair.iter().zip(warned).enumerate() {
+                    self.binding(ui, cell(row, at, n), i, warned);
+                }
+            }
+        }
+    }
+    /// What is wrong with an action's keys, if anything.
+    fn warning(&self, i: usize) -> Option<String> {
+        let (d, l) = (self.device, &self.draft[self.device]);
+        if d == 2 && self.view.out_of_reach(&l.keys[i]) {
+            return Some(say("Not on your keyboard or mouse without Fn").into());
+        }
+        l.conflict(d, i).map(|j| say("Also bound to {0}").replace("{0}", &action_name(d, j)))
+    }
+    /// One action, and the buttons that change what it is on.
+    fn binding(&mut self, ui: &Ui, r: Rect, i: usize, warned: Option<String>) {
+        let d = self.device;
+        knobs::card(ui, r, false);
+        let line = Rect::from_min_size(r.min + vec2(0., 8.), vec2(r.width(), knobs::TALL));
+        if let Some(text) = &warned {
+            fit(ui.painter(), Rect::from_min_max(pos2(r.left() + 14., line.bottom() + 1.), r.max - vec2(8., 5.)), Align2::LEFT_CENTER, text, egui::FontId::proportional(12.5), c::WARN());
+        }
+        let l = &mut self.draft[d];
+        let mut right = line.right() - 8.;
+        let mut take = |width: f32| {
+            let at = Rect::from_min_max(pos2(right - width, line.top()), pos2(right, line.bottom()));
+            right = at.left() - 4.;
+            at
+        };
+        if d == 2 {
+            for slot in (0..if one_key(i) { 1 } else { 2 }).rev() {
+                let k = l.keys[i].split(',').nth(slot).map_or("none", str::trim).to_string();
+                let pick = knobs::picker_at(ui, take(28.), ("key list", i, slot), "");
+                knobs::list(&pick, 170., |ui| {
+                    for v in KEYS.split_whitespace() {
+                        if ui.selectable_label(k == v, visual::cap(v)).clicked() {
+                            set_slot(l, i, slot, v);
+                            ui.close();
+                        }
+                    }
+                });
+                let tone = if k.eq_ignore_ascii_case("none") { c::DIM() } else { c::TEXT() };
+                if knobs::button_at(ui, take(92.), ("key", i, slot), &visual::cap(&k), tone).on_hover_text(say("Click, then press the new key")).clicked() {
+                    self.listen = Some(Listen { target: Some((i, slot)), armed: false });
+                }
+            }
+        } else {
+            let names = [X, PS][d];
+            let pick = knobs::picker_at(ui, take(130.), ("button", d, i), say(names[usize::from(l.pad[i])]));
+            knobs::list(&pick, 170., |ui| {
+                for (k, v) in names.iter().enumerate() {
+                    if ui.selectable_label(usize::from(l.pad[i]) == k, say(v)).clicked() {
+                        l.pad[i] = k as u8;
+                        ui.close();
+                    }
+                }
+            });
+        }
+        let mut left = line.left() + 14.;
+        if d < 2 {
+            if l.pad[i] < 16 {
+                visual::glyph(ui.painter(), pos2(left + 14., line.center().y), d, l.pad[i].into(), 17., c::TEXT());
+            }
+            left += 40.;
+        }
+        fit(ui.painter(), Rect::from_min_max(pos2(left, line.top()), pos2(right - 4., line.bottom())), Align2::LEFT_CENTER, &action_name(d, i), egui::FontId::proportional(14.), c::TEXT());
+    }
+    /// Writes what was changed. PLAY asks for it too: the game reads the files as it starts.
+    pub(super) fn keep(&mut self, root: &Path, s: &mut Settings) -> io::Result<()> {
+        for d in 0..3 {
+            if self.draft[d] != self.base[d] {
+                self.draft[d].apply(root, d, s)?;
+                self.base[d] = self.draft[d].clone();
+            }
+        }
+        Ok(())
+    }
+    /// [`Self::keep`], once the mouse lets go of what it changes; a failure is tried again.
+    fn save(&mut self, ui: &Ui, root: &Path, s: &mut Settings) {
+        let wait = self.trouble.as_ref().is_some_and(|(_, at)| at.elapsed() < Duration::from_secs(2));
+        if self.draft == self.base || wait || ui.input(|i| i.pointer.any_down()) {
+            return;
+        }
+        self.trouble = self.keep(root, s).err().map(|e| (e.to_string(), Instant::now()));
+    }
+    /// The page. True on its options' tab, which the caller draws. `running`: the game is.
+    pub(super) fn show(&mut self, ui: &mut Ui, root: &Path, s: &mut Settings, lang: Lang, running: bool) -> bool {
+        LANG.set(lang);
+        self.look(root, s);
         ui.ctx().request_repaint_after(Duration::from_secs(1));
         if self.listening() {
             ui.ctx().input_mut(|i| i.events.retain(|e| !matches!(e, egui::Event::Key { .. } | egui::Event::Text(_))));
@@ -625,390 +664,46 @@ impl Deck {
                 }
             }
         }
-        ui.horizontal_wrapped(|ui| {
-            for (i, name) in DEVICES.iter().enumerate() {
-                if ui
-                    .selectable_label(
-                        !self.general && self.device == i,
-                        RichText::new(say(name)).strong(),
-                    )
-                    .clicked()
-                {
-                    self.device = i;
-                    self.general = false;
-                    self.filter.clear();
-                    self.note.clear();
-                }
-            }
-            if ui.selectable_label(self.general, say("Game options")).clicked() {
-                self.general = true
-            }
-            if !self.general && self.device < 2 {
-                let on = self.online.contains(&true);
-                let color = if on { c::GOOD() } else { c::DIM() };
-                ui.add_space(14.);
-                let (dot, _) = ui.allocate_exact_size(egui::vec2(9., 32.), egui::Sense::hover());
-                ui.painter().circle_filled(dot.center(), 4., color);
-                ui.colored_label(
-                    color,
-                    say(match self.online {
-                        [true, true] => "Xbox and DualSense connected",
-                        [true, false] => "Xbox / XInput connected",
-                        [false, true] => "DualSense connected",
-                        _ => "No controller detected",
-                    }),
-                );
-            }
-        });
-        ui.add_space(8.);
+        self.header(ui, root);
         if self.general {
+            ui.add_space(6.);
             return true;
         }
         let d = self.device;
-        let glyph = if d == 1 { PS } else { X };
-        if d == 1 && self.online[0] {
-            ui.colored_label(c::WARN(), say("If Steam Input or DS4Windows runs your DualSense, the game sees an Xbox controller: use the Xbox layout then."));
-            ui.add_space(6.);
-        }
-        if d == 2 {
-            self.gear_bar(ui, root);
-            ui.add_space(6.);
-        }
-        // A held controller lights the diagram, and a press selects the button.
-        if d < 2 && self.online[0] && ui.input(|i| i.focused) {
-            let now = read_pad().unwrap_or_default();
-            if let Some(i) = (0..16).find(|&i| now.down[i] && !self.live.down[i]) {
-                self.selected[d] = glyph[i].into();
-            }
-            self.live = now;
-            ui.ctx().request_repaint_after(Duration::from_millis(16));
-        } else {
-            self.live = Default::default();
-        }
-        let dirty = self.draft[d] != self.base[d];
-        box_frame().show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal_wrapped(|ui| {
-                let name = &mut self.name[d];
-                ui.add(
-                    egui::TextEdit::singleline(name)
-                        .desired_width(132.)
-                        .char_limit(30)
-                        .hint_text(say("Profile name")),
-                );
-                if ui
-                    .button(if self.books[d].contains_key(name.trim()) {
-                        say("Overwrite")
-                    } else {
-                        say("Save profile")
-                    })
-                    .clicked()
-                {
-                    self.note = match self.save(root) {
-                        Ok(()) => say("Saved. Select Apply to use it in the game.").into(),
-                        Err(e) => e.to_string(),
-                    }
-                }
-                egui::ComboBox::from_id_salt(("saved", d))
-                    .width(105.)
-                    .selected_text(say("Load profile"))
-                    .show_ui(ui, |ui| {
-                        if self.books[d].is_empty() {
-                            ui.label(say("No saved profiles"));
-                        }
-                        for (name, l) in &self.books[d] {
-                            if ui.button(name).clicked() {
-                                self.draft[d] = l.clone();
-                                self.name[d] = name.clone();
-                                self.note = say("Loaded. Select Apply to use it in the game.").into();
-                                ui.close();
-                            }
-                        }
-                    });
-                if ui.button(say("Reset defaults")).clicked() {
-                    self.draft[d] = Layout::default();
-                    self.note = say("Defaults are back. Select Apply to use them in the game.").into()
-                }
-                if ui.add_enabled(dirty, egui::Button::new(say("Discard changes"))).clicked() {
-                    self.draft[d] = self.base[d].clone();
-                    self.note.clear();
-                }
-                let apply = egui::Button::new(RichText::new(say(if dirty { "Apply changes" } else { "Apply" })).strong());
-                if ui.add(if dirty { apply.fill(c::ACCENT()) } else { apply }).on_hover_text(say("Used from the next game start")).clicked() {
-                    self.note = match self.draft[d].apply(root, d, s) {
-                        Ok(()) => {
-                            self.base[d] = self.draft[d].clone();
-                            say("Applied. Used from the next game start.").into()
-                        }
-                        Err(e) => e.to_string(),
-                    }
-                }
-                if dirty {
-                    ui.colored_label(c::WARN(), say("Unapplied changes"));
-                }
-            });
-            if !self.note.is_empty() {
-                ui.label(&self.note);
-            }
-            if self.broken {
-                ui.colored_label(c::WARN(), say("The saved profiles cannot be read. Saving is off."));
-            }
-        });
-        ui.add_space(8.);
-        let l = &mut self.draft[d];
-        visual::show(ui, d, l, &mut self.selected[d], &mut self.view, &self.live);
+        self.notes(ui, running);
+        self.fit_view();
+        self.follow(ui);
+        visual::show(ui, d, &mut self.draft[d], &mut self.selected[d], &mut self.view, &self.live);
         if std::mem::take(&mut self.view.find) {
             self.listen = Some(Listen { target: None, armed: false });
         }
-        ui.add_space(8.);
-        box_frame().show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            if d == 2 {
-                ui.horizontal_wrapped(|ui| {
-                    ui.strong(say("Mouse sensitivity"));
-                    for (i, v) in play::MOUSE_SENS.iter().enumerate() {
-                        ui.selectable_value(&mut l.mouse, i, *v);
-                    }
-                    ui.checkbox(&mut l.invert, say("Invert Y"));
-                });
-                ui.label(
-                    RichText::new(
-                        say("Apply selects Custom keyboard. Some actions support a second key."),
-                    )
-                    .color(c::SUB()),
-                );
-            } else {
-                let count = if ui.available_width() >= 575. { 2 } else { 1 };
-                ui.columns(count, |cols| {
-                    for side in 0..2 {
-                        let u = &mut cols[side % count];
-                        u.horizontal(|ui| {
-                            let (b, _) = ui.allocate_exact_size(egui::vec2(92., 116.), egui::Sense::hover());
-                            let p = ui.painter();
-                            let (at, r) = (b.center() - egui::vec2(0., 8.), 38.);
-                            p.circle(at, r, c::PAGE(), egui::Stroke::new(1.5, c::FIELD_LINE()));
-                            for v in [egui::vec2(r, 0.), egui::vec2(0., r)] {
-                                p.line_segment([at - v, at + v], egui::Stroke::new(1., c::LINE()));
-                            }
-                            let dead = r * l.tune[side] as f32 / 100.;
-                            p.circle(at, dead, c::ACCENT().gamma_multiply(0.35), egui::Stroke::new(1., c::FOCUS()));
-                            let v = self.live.sticks[side];
-                            p.circle_filled(at + egui::vec2(v[0], -v[1]) * r, 5., if v[0].hypot(v[1]) * 100. > l.tune[side] as f32 { c::GOOD() } else { c::SUB() });
-                            p.text(egui::pos2(b.center().x, b.bottom() - 7.), egui::Align2::CENTER_CENTER, say(["Left", "Right"][side]), egui::FontId::proportional(13.), c::SUB());
-                            ui.vertical(|ui| {
-                                for (row, name) in TUNE.iter().enumerate() {
-                                    let v = &mut l.tune[row * 2 + side];
-                                    let range = if row < 2 { 0..=90 } else { 10..=200 };
-                                    ui.horizontal(|ui| {
-                                        let (r, _) = ui.allocate_exact_size(egui::vec2(122., 32.), egui::Sense::hover());
-                                        ui.painter().text(r.left_center(), egui::Align2::LEFT_CENTER, say(name), egui::FontId::proportional(14.), c::TEXT());
-                                        ui.spacing_mut().slider_width = (ui.available_width() - 74.).clamp(60., 240.);
-                                        ui.add(egui::Slider::new(v, range).trailing_fill(true).suffix("%"));
-                                    });
-                                }
-                            });
-                        });
-                    }
-                });
-            }
-        });
-        ui.add_space(9.);
-        let total = if d == 2 { CLASSIC.len() } else { 16 };
-        let warnings = (0..total).filter(|i| l.conflict(d, *i).is_some()).count();
-        ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new(say("Bindings")).size(17.).strong());
-            ui.add(
-                egui::TextEdit::singleline(&mut self.filter)
-                    .desired_width(155.)
-                    .hint_text(say("Filter actions")),
-            );
-            if warnings > 0 {
-                ui.colored_label(c::WARN(), say("Shared bindings: {0}").replace("{0}", &warnings.to_string()));
-            } else {
-                ui.colored_label(c::SUB(), say("No conflicts"));
-            }
-        });
-        ui.add_space(4.);
-        let pattern = self.filter.trim().to_lowercase();
-        let ids: Vec<_> = (0..total)
-            .map(|k| if d == 2 { k } else { ORDER[k] })
-            .filter(|&i| {
-                if d == 2 {
-                    key_label(i)
-                } else {
-                    say(LABELS[i]).to_string()
-                }
-                .to_lowercase()
-                .contains(&pattern)
-            })
-            .collect();
-        let n = if ui.available_width() > if d == 2 { 900. } else { 610. } {
-            2
-        } else {
-            1
-        };
-        let mut ask = None;
-        let sections = if d == 2 { 3 } else { 1 };
-        for section in 0..sections {
-        let ids: Vec<_> = ids.iter().copied().filter(|&i| d != 2 || visual::group(i) == section).collect();
-        if d == 2 && !ids.is_empty() {
-            ui.add_space(4.);
-            ui.label(RichText::new(say(visual::LAYERS[section + 1])).strong().color(c::SUB()));
-        }
-        for chunk in ids.chunks(n) {
-            ui.columns(n, |cols| {
-                for (ui, &i) in cols.iter_mut().zip(chunk) {
-                    ui.push_id((d, i), |ui| {
-                        let conflict = l.conflict(d, i);
-                        egui::Frame::new()
-                            .fill(c::CARD())
-                            .corner_radius(8)
-                            .inner_margin(8)
-                            .show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                ui.horizontal_wrapped(|ui| {
-                                    if d == 2 {
-                                        let (r, _) = ui.allocate_exact_size(egui::vec2(172., 32.), egui::Sense::hover());
-                                        ui.painter().text(r.left_center() + egui::vec2(6., 0.), egui::Align2::LEFT_CENTER, key_label(i), egui::FontId::proportional(14.), c::TEXT());
-                                        for slot in 0..if one_key(i) { 1 } else { 2 } {
-                                            let k = l.keys[i].split(',').nth(slot).map_or("none", str::trim).to_string();
-                                            let name = RichText::new(visual::cap(&k));
-                                            let name = if k.eq_ignore_ascii_case("none") { name.color(c::DIM()) } else { name.strong() };
-                                            if ui.add_sized([100., 32.], egui::Button::new(name)).on_hover_text(say("Click, then press the new key")).clicked() {
-                                                ask = Some((i, slot));
-                                            }
-                                            ui.scope(|ui| {
-                                                ui.spacing_mut().item_spacing.x = 3.;
-                                                egui::ComboBox::from_id_salt((i, slot)).width(30.).selected_text("").show_ui(ui, |ui| {
-                                                    ui.set_min_width(120.);
-                                                    for v in KEYS.split_whitespace() {
-                                                        if ui.selectable_label(k == v, visual::cap(v)).clicked() {
-                                                            set_slot(l, i, slot, v);
-                                                            ui.close();
-                                                        }
-                                                    }
-                                                });
-                                            });
-                                        }
-                                    } else {
-                                        let (r, _) = ui.allocate_exact_size(egui::vec2(66., 32.), egui::Sense::hover());
-                                        let now = l.pad[i] as usize;
-                                        if now < 16 {
-                                            visual::glyph(ui.painter(), r.center(), d, now, 17., c::TEXT());
-                                        }
-                                        ui.label(say(LABELS[i]));
-                                        ui.with_layout(
-                                            egui::Layout::right_to_left(egui::Align::Center),
-                                            |ui| {
-                                                egui::ComboBox::from_id_salt(("button", d, i))
-                                                    .width(100.)
-                                                    .selected_text(say(glyph[l.pad[i] as usize]))
-                                                    .show_ui(ui, |ui| {
-                                                        for (k, v) in glyph.iter().enumerate() {
-                                                            ui.selectable_value(
-                                                                &mut l.pad[i],
-                                                                k as u8,
-                                                                say(v),
-                                                            );
-                                                        }
-                                                    });
-                                            },
-                                        );
-                                    }
-                                });
-                                if d == 2 && self.view.out_of_reach(&l.keys[i]) {
-                                    ui.colored_label(c::WARN(), say("Not on your keyboard or mouse without Fn"));
-                                }
-                                if let Some(j) = conflict {
-                                    ui.colored_label(
-                                        c::WARN(),
-                                        say("Also bound to {0}").replace("{0}", &if d == 2 {
-                                                key_label(j)
-                                            } else {
-                                                say(LABELS[j]).into()
-                                            }),
-                                    );
-                                }
-                            });
-                    });
-                }
-            });
-        }
-        }
-        if ask.is_some() {
-            self.listen = Some(Listen { target: ask, armed: false });
-        }
-        if ids.is_empty() {
-            ui.label(say("No matching actions"));
-        }
+        ui.add_space(3.);
+        self.tuning(ui, root);
+        ui.add_space(6.);
+        self.bindings(ui);
+        self.save(ui, root, s);
         false
     }
 }
-
-const CLASSIC: &[(&str, &str)] = &[
-    ("move_up", "W"),
-    ("move_down", "S"),
-    ("move_left", "A"),
-    ("move_right", "D"),
-    ("walk", "G"),
-    // Space -> A (jump / climb; handbrake in a vehicle): the ini's `sprint`.
-    ("sprint", "SPACE"),
-    // X is melee in the game's Default layout.
-    ("jump", "B"),
-    // Shift -> L3 (run). Not `sprint` (that is A).
-    ("crouch", "SHIFT"),
-    // Ctrl -> B (crouch / rest).
-    ("reload", "CTRL"),
-    // F / E -> Y (interact on foot, enter / exit vehicle).
-    ("enter_vehicle", "F, E"),
-    ("interact", "none"),
-    ("weapon_wheel", "TAB"),
-    // The middle button can press RB while the other hand holds Tab (LB).
-    ("cover", "Q, MOUSE3"),
-    ("look_behind", "C"),
-    ("focus", "CAPSLOCK"),
-    ("confirm", "ENTER"),
-    ("cancel", "BACKSPACE"),
-    ("view", "V, M"),
-    ("menu", "ESC"),
-    ("pause", "P"),
-    ("map", "none"),
-    ("dpad_up", "UP, T"),
-    ("dpad_down", "DOWN"),
-    ("dpad_left", "LEFT"),
-    ("dpad_right", "RIGHT"),
-    ("aim_key", "Z"),
-    ("shoot_key", "X"),
-    ("handbrake", "SPACE"),
-    ("right_stick_mouse", "ALT"),
-    ("horn", "G"),
-    // Q in a vehicle -> D-pad Left (radio on foot; indicator / vehicle menu at the wheel).
-    ("radio_wheel", "Q"),
-    ("headlights", "H"),
-    // Added after the profile shipped (see `PRESET_ADDITIONS`): puzzle drag
-    // on the mouse's side buttons, and classic PC flight keys (pilot seat only).
-    ("left_stick_drag", "MOUSE4"),
-    ("right_stick_drag", "R, MOUSE5"),
-    // W/S work the throttle, A/D the rudder. IJKL mirror the numpad pitch and roll
-    // so the throttle and stick can be held together on any keyboard.
-    ("flight_throttle_up", "W, NUMADD"),
-    ("flight_throttle_down", "S, NUMSUBTRACT"),
-    ("flight_yaw_left", "A, NUM7"),
-    ("flight_yaw_right", "D, NUM9"),
-    ("flight_pitch_down", "NUM8, I"),
-    ("flight_pitch_up", "NUM5, K"),
-    ("flight_roll_left", "NUM4, J"),
-    ("flight_roll_right", "NUM6, L"),
-    ("flight_fire", "SPACE, NUM0"),
-    ("flight_gear", "G"),
-];
+/// A stick where it is held, in its dead zone or out of it.
+fn stick(ui: &Ui, b: Rect, side: usize, dead: u8, v: [f32; 2]) {
+    let p = ui.painter();
+    let (at, r) = (b.center() - vec2(0., 8.), 38.);
+    p.circle(at, r, c::PAGE(), Stroke::new(1.5, c::FIELD_LINE()));
+    for v in [vec2(r, 0.), vec2(0., r)] {
+        p.line_segment([at - v, at + v], Stroke::new(1., c::LINE()));
+    }
+    p.circle(at, r * f32::from(dead) / 100., c::ACCENT().gamma_multiply(0.35), Stroke::new(1., c::FOCUS()));
+    p.circle_filled(at + vec2(v[0], -v[1]) * r, 5., if v[0].hypot(v[1]) * 100. > f32::from(dead) { c::GOOD() } else { c::SUB() });
+    p.text(pos2(b.center().x, b.bottom() - 7.), Align2::CENTER_CENTER, say(["Left", "Right"][side]), egui::FontId::proportional(13.), c::SUB());
+}
 #[cfg(test)]
 mod deck_tests {
     use super::*;
     /// Every text of the page is in the table of its translations, and none is in it for nothing.
     #[test]
     fn every_text_of_the_page_is_translated() {
-        let sources = [include_str!("deck.rs"), include_str!("visual.rs")].map(|s| s.replace("\\u{201c}", "\u{201c}").replace("\\u{201d}", "\u{201d}"));
+        let sources = [include_str!("deck.rs"), include_str!("layout.rs"), include_str!("visual.rs")].map(|s| s.replace("\\u{201c}", "\u{201c}").replace("\\u{201d}", "\u{201d}"));
         for (en, all) in deck_texts::TEXTS {
             assert_eq!(deck_texts::TEXTS.iter().filter(|t| t.0 == *en).count(), 1, "{en}");
             assert!(all.iter().all(|s| !s.is_empty() && s.contains("{0}") == en.contains("{0}")), "{en}");
@@ -1037,7 +732,6 @@ mod deck_tests {
         deck.init(&dir, &s);
         for d in 0..3 {
             deck.device = d;
-            deck.name[d] = "Test".to_string();
             let l = &mut deck.draft[d];
             if d == 2 {
                 std::fs::write(dir.join("controls.ini"), "custom_keep = untouched\n").unwrap();
@@ -1073,7 +767,7 @@ mod deck_tests {
                 l.tune = [10 + d as u8, 20, 30, 40, 130, 75];
                 l.apply(&dir, d, &mut s).unwrap();
             }
-            deck.save(&dir).unwrap();
+            deck.profile(&dir, Pick::Save("Test".into())).unwrap();
         }
         let mut fresh = Deck::default();
         fresh.init(&dir, &s);
@@ -1095,7 +789,38 @@ mod deck_tests {
         l.tune = [10, 20, 0, 5, 130, 75];
         l.apply(&dir, 1, &mut Settings::default()).unwrap();
         let text = std::fs::read_to_string(dir.join("gamepads.ini")).unwrap();
-        assert_eq!(text.trim(), "dualsense = 0 1 3 2 4 5 6 7 8 9 10 11 12 13 14 15 10 20 0 5 130 75");
+        assert_eq!(text.replace("\r\n", "\n"), include_str!("../../../crates/larp-hle/src/modules/gameinput/gamepads_test.ini").replace("\r\n", "\n"));
+        // A file with less in it, with more, or with a value that makes no sense: the rest is read.
+        std::fs::write(dir.join("gamepads.ini"), "dualsense.a = b\ndualsense.new_thing = 7\ndualsense.b = nonsense\ndualsense.left_stick_dead_zone = 95\ndualsense.right_stick_dead_zone = 12\n").unwrap();
+        let mut want = Layout::default();
+        (want.pad[2], want.tune[1]) = (3, 12);
+        assert_eq!(Layout::load(&dir, 1, &Settings::default()), want);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    /// There is no Apply: the page writes a change by itself, once the mouse button is up.
+    #[test]
+    fn a_change_is_saved_without_being_asked() {
+        let dir = std::env::temp_dir().join(format!("deck-saves-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ctx = egui::Context::default();
+        super::super::fonts(&ctx);
+        let (mut deck, mut s) = (Deck::default(), Settings::default());
+        deck.init(&dir, &s);
+        let mut frame = |deck: &mut Deck, events| {
+            let input = egui::RawInput { focused: true, events, ..Default::default() };
+            ctx.run_ui(input, |ui| deck.save(ui, &dir, &mut s)).textures_delta.clear();
+        };
+        let button = |pressed| egui::Event::PointerButton { pos: pos2(5., 5.), button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        let file = dir.join("gamepads.ini");
+        frame(&mut deck, vec![]);
+        assert!(!file.exists(), "nothing changed, nothing written");
+        frame(&mut deck, vec![egui::Event::PointerMoved(pos2(5., 5.)), button(true)]);
+        deck.draft[1].tune[0] = 25;
+        frame(&mut deck, vec![]);
+        assert!(!file.exists(), "a slider still held");
+        frame(&mut deck, vec![button(false)]);
+        assert_eq!(Layout::load(&dir, 1, &Settings::default()).tune[0], 25);
+        assert_eq!(deck.draft, deck.base);
         std::fs::remove_dir_all(dir).unwrap();
     }
     #[test]
@@ -1124,15 +849,9 @@ mod deck_tests {
         assert_eq!(l.keys[at("handbrake")], "B");
     }
     #[test]
-    fn a_controller_state_is_read_as_the_diagram_lists_it() {
-        let live = decode_pad([1, 0x1000 | 0x40 | 200 << 16, 0x8000_7fff, 0]);
-        let down: Vec<_> = (0..16).filter(|&i| live.down[i]).map(|i| X[i]).collect();
-        assert_eq!(down, ["A", "LS", "LT"]);
-        assert!(live.sticks[0][0] > 0.99 && live.sticks[0][1] == -1.);
-    }
-    #[test]
     fn a_pressed_key_is_bound_once_the_click_that_asked_is_over() {
         let ctx = egui::Context::default();
+        super::super::fonts(&ctx);
         let mut deck = Deck::default();
         let i = CLASSIC.iter().position(|v| v.0 == "horn").unwrap();
         let hear = |deck: &mut Deck, held: fn() -> Option<&'static str>| {

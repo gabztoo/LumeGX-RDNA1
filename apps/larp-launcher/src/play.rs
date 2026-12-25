@@ -1342,10 +1342,11 @@ pub fn write_title_options(s: &Settings, layer: &Layer, gone: &[String]) -> std:
 /// `values` set in the ini file at `path`, every other line kept: the last line of a key
 /// replaced (case ignored), a key with none appended. Written back as it was stored (see
 /// [`read_ini`]); a new file in UTF-8 with no byte-order mark.
-pub fn set_ini_values(path: &Path, values: &Values) -> std::io::Result<()> {
+pub fn set_ini_values<K: AsRef<str>>(path: &Path, values: &[(K, String)]) -> std::io::Result<()> {
     let (text, encoding) = read_ini(path)?;
     let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
     for (k, v) in values {
+        let k = k.as_ref();
         let line = format!("{k} = {v}");
         let at = lines.iter().rposition(|l| {
             let t = l.trim_start();

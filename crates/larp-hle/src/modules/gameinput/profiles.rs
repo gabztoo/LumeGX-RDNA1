@@ -7,27 +7,44 @@ struct Mapping {
     tuning: [u8; 6],
 }
 
+/// The buttons as `gamepads.ini` names them, in the order of `PadState`'s bits, then the triggers.
+/// `xbox.a = b`: what A does in the game is done with B. The launcher writes them (`layout.rs`).
+const BUTTONS: [&str; 17] = [
+    "menu", "view", "a", "b", "x", "y", "up", "down", "left", "right", "lb", "rb", "ls", "rs", "lt", "rt", "none",
+];
+/// The dead zones and sensitivities, in percent.
+const TUNING: [&str; 6] = [
+    "left_stick_dead_zone",
+    "right_stick_dead_zone",
+    "left_trigger_dead_zone",
+    "right_trigger_dead_zone",
+    "left_stick_sensitivity",
+    "right_stick_sensitivity",
+];
+
+/// The layout of `device`, none where the file has no line of it. Each line is read by its name:
+/// one that is missing, unknown or makes no sense leaves the others as they are.
 fn parse(text: &str, device: &str) -> Option<Mapping> {
-    let line = text.lines().find_map(|l| {
-        let (k, v) = l.split_once('=')?;
-        (k.trim() == device).then_some(v)
-    })?;
-    let values = line
-        .split_whitespace()
-        .map(str::parse::<u8>)
-        .collect::<Result<Vec<_>, _>>()
-        .ok()?;
-    if values.len() != 22
-        || values[..16].iter().any(|v| *v > 16)
-        || values[16..20].iter().any(|v| *v > 90)
-        || values[20..].iter().any(|v| !(10..=200).contains(v))
-    {
-        return None;
+    let mut map = Mapping { source: std::array::from_fn(|i| i), tuning: [0, 0, 0, 0, 100, 100] };
+    let mut any = false;
+    for (key, value) in text.trim_start_matches('\u{feff}').lines().filter_map(|l| l.split_once('=')) {
+        let Some((of, name)) = key.trim().split_once('.') else { continue };
+        if !of.eq_ignore_ascii_case(device) {
+            continue;
+        }
+        let value = value.trim();
+        let at = |list: &[&str], name: &str| list.iter().position(|n| n.eq_ignore_ascii_case(name));
+        if let (Some(i), Some(from)) = (at(&BUTTONS[..16], name), at(&BUTTONS, value)) {
+            map.source[i] = from;
+            any = true;
+        } else if let (Some(i), Ok(v)) = (at(&TUNING, name), value.parse::<u8>()) {
+            if if i < 4 { v <= 90 } else { (10..=200).contains(&v) } {
+                map.tuning[i] = v;
+                any = true;
+            }
+        }
     }
-    Some(Mapping {
-        source: std::array::from_fn(|i| values[i] as usize),
-        tuning: values[16..].try_into().ok()?,
-    })
+    any.then_some(map)
 }
 fn zone(x: f32, d: u8) -> f32 {
     let z = d as f32 / 100.;
@@ -87,10 +104,8 @@ mod tests {
         for id in ["xbox", "dualsense"] {
             for dest in 0..16 {
                 for src in 0..=16 {
-                    let mut line = vec!["16".to_string(); 16];
-                    line[dest] = src.to_string();
-                    let m =
-                        parse(&format!("{id} = {} 0 0 0 0 100 100", line.join(" ")), id).unwrap();
+                    let line = |i: usize| format!("{id}.{} = {}\n", BUTTONS[i], BUTTONS[if i == dest { src } else { 16 }]);
+                    let m = parse(&(0..16).map(line).collect::<String>(), id).unwrap();
                     let p = m.apply(PadState {
                         buttons: if src < 14 { 1 << src } else { 0 },
                         left_trigger: (src == 14) as u8 as f32,
@@ -105,15 +120,18 @@ mod tests {
             }
         }
     }
-    /// The line the launcher's Controls page is tested to save (`deck.rs`): Cross and Circle
+    /// The lines the launcher's Controls page is tested to save (`deck.rs`, by the same file): Cross and Circle
     /// swapped, and an Xbox controller left as it is.
     #[test]
     fn a_layout_saved_by_the_launcher_is_read() {
-        let text = "dualsense = 0 1 3 2 4 5 6 7 8 9 10 11 12 13 14 15 10 20 0 5 130 75\r\n";
+        let text = include_str!("gamepads_test.ini");
         let m = parse(text, "dualsense").unwrap();
         assert_eq!(m.tuning, [10, 20, 0, 5, 130, 75]);
         assert_eq!(m.apply(PadState { buttons: 1 << 2, ..Default::default() }).buttons, 1 << 3);
         assert!(parse(text, "xbox").is_none());
+        // Less, more, and nonsense: what is known is taken.
+        let m = parse("xbox.a = b\r\nxbox.new_thing = 7\r\nxbox.b = nonsense\r\nxbox.left_stick_dead_zone = 95\r\nXbox.right_stick_dead_zone = 12\r\n", "xbox").unwrap();
+        assert_eq!((m.source[2], m.source[3], m.tuning), (3, 3, [0, 12, 0, 0, 100, 100]));
     }
     #[test]
     fn calibration() {
@@ -134,6 +152,6 @@ mod tests {
             (-0.5, 0., 0.5)
         );
         assert_eq!(axis(0.1, -0.1, 20, 100), (0., -0.));
-        assert!(parse("xbox = 1", "xbox").is_none());
+        assert!(parse("xbox = 1\nxbox. = a\n.a = b", "xbox").is_none());
     }
 }

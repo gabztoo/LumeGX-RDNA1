@@ -268,6 +268,15 @@ struct Task {
     done: Receiver<Result<Vec<String>, String>>,
 }
 
+/// What keeps the game from starting (see [`App::lacking`]).
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Lack {
+    Layer,
+    /// The game's folder: none chosen, or no whole game in it.
+    Folder,
+    Agility,
+}
+
 /// What an answer leads to.
 enum Then {
     LabProgress(Box<lab::progress::Plan>),
@@ -384,6 +393,8 @@ pub struct App {
     /// Whether the shader cache holds anything (Status). Not its size: a cache of millions of
     /// files takes a minute to add up, and the window stood still for it.
     cache_filled: Option<bool>,
+    /// Status shown whole though nothing in it needs the player.
+    status_open: bool,
     /// Whether Status tells of Windows' Developer Mode, and the variables that was judged by;
     /// looked at again when the window comes back to the front.
     dev_hint: Option<(bool, String)>,
@@ -521,6 +532,7 @@ impl App {
             check,
             task: None,
             cache_filled: None,
+            status_open: false,
             dev_hint: None,
             swaps: Vec::new(),
             swaps_rx: Self::check_swaps(&root),
@@ -824,9 +836,57 @@ impl App {
         paths::game_exe(self.s.get("game_dir"))
     }
 
-    fn ok(&self) -> bool {
+    /// What keeps the game from starting: the first thing to put right.
+    fn lacking(&self) -> Option<Lack> {
         let layer = self.root.layer.as_ref();
-        layer.is_some() && play::has_agility(layer) && self.game_state() == GameExe::Ok
+        if layer.is_none() {
+            Some(Lack::Layer)
+        } else if self.game_state() != GameExe::Ok {
+            Some(Lack::Folder)
+        } else {
+            (!play::has_agility(layer)).then_some(Lack::Agility)
+        }
+    }
+    /// It by name, as what to do about it.
+    fn lack_says(&self, lack: Lack) -> String {
+        match lack {
+            Lack::Layer => self.tr("Falta larp.exe", "Falta o larp.exe", "larp.exe is missing").to_owned(),
+            Lack::Folder => match self.game_state() {
+                GameExe::Empty(n) => fmt(self.t("game_empty"), &[&paths::format_bytes(n)]),
+                GameExe::Cloud => self.t("game_cloud").to_owned(),
+                _ if self.s.get("game_dir").trim().is_empty() => self.tr("Elige la carpeta del juego", "Escolha a pasta do jogo", "Choose the game folder").to_owned(),
+                _ => self.tr("El juego no está en esta carpeta", "O jogo não está nesta pasta", "The game is not in this folder").to_owned(),
+            },
+            Lack::Agility => self.tr("Instala Direct3D 12 Agility SDK", "Baixe o Direct3D 12 Agility SDK", "Get the Direct3D 12 Agility SDK").to_owned(),
+        }
+    }
+    /// The button that puts it right, by its name.
+    fn lack_button(&self, lack: Lack) -> &'static str {
+        match lack {
+            Lack::Layer => self.tr("Centro de actualizaciones", "Central de atualizações", "Update center"),
+            Lack::Folder => self.t("browse").trim_end_matches(['.', '…']),
+            Lack::Agility => self.t("get_it"),
+        }
+    }
+    fn put_right(&mut self, lack: Lack) {
+        match lack {
+            // An update puts it back.
+            Lack::Layer => (self.page, self.hub.jump) = (5, true),
+            Lack::Folder => self.pick_game_folder(),
+            Lack::Agility => self.offer_deps(),
+        }
+    }
+    /// Asks for the game's folder, in Windows' own window: on a thread of its own, which `poll` hears.
+    fn pick_game_folder(&mut self) {
+        if self.folder_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = channel();
+        let (title, start) = (self.t("browse_desc"), self.s.get("game_dir").to_owned());
+        std::thread::spawn(move || {
+            let _ = tx.send(paths::pick_folder(title, &start));
+        });
+        self.folder_rx = Some(rx);
     }
 
     fn start_check(&mut self) {
@@ -1608,6 +1668,11 @@ impl App {
         }
         if from <= 4 && self.nv_heap(&layer) {
             return;
+        }
+        // The game reads the controls as it starts: a change of this very moment is written first.
+        let dir = self.controls_dir();
+        if let Err(e) = self.deck.keep(&dir, &mut self.s) {
+            self.say(e.to_string(), Kind::Warning);
         }
         let _ = self.keep();
         // Nothing is sent while the game runs: an upload under way ends here, and its session

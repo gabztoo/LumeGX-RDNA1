@@ -241,7 +241,7 @@ fn bands(p: &egui::Painter, r: Rect, stacked: bool, colors: [Color32; 3]) {
 }
 /// The tabs along the top, each with the pages behind it: the first is the one it opens.
 /// What is changed often has a tab of its own; what is opened now and then is under More.
-const TABS: [&[usize]; 5] = [&[6], &[2, 1], &[3], &[0], &[5, TROPHIES, 7, 4]];
+const TABS: [&[usize]; 5] = [&[6], &[2, 1], &[3], &[0], &[TROPHIES, 7, 5, 4]];
 
 /// The tab `page` is behind.
 fn tab_of(page: usize) -> usize {
@@ -616,36 +616,53 @@ impl App {
             }
         }
     }
+    /// PLAY; where something is missing, the button that puts it right: on Home by its name, along
+    /// the top still as PLAY, but dark and with a mark.
     fn play_cta(&mut self, ui: &egui::Ui, r: Rect) {
         let p = ui.painter();
-        let enabled = self.root.layer.is_some() && self.task.is_none() && self.share_rx.is_none();
-        let response = hit(ui, r, "play").on_hover_text(self.t("play_tip"));
+        let lack = self.lacking();
+        let big = r.height() > 40.;
+        let enabled = self.task.is_none() && self.share_rx.is_none() && self.folder_rx.is_none();
+        let response = hit(ui, r, "play").on_hover_text(lack.map_or_else(|| self.t("play_tip").to_owned(), |lack| self.lack_says(lack)));
         let f = if enabled { ease_hover(&response) } else { 0. };
-        let (a, b) = if !enabled {
-            (c::OFF(), c::OFF())
-        } else if response.is_pointer_button_down_on() {
-            (c::ACCENT_DOWN(), c::ACCENT())
+        let marked = lack.is_some() && !big;
+        if marked {
+            p.rect_filled(r, 9., c::FIELD().lerp_to_gamma(c::FIELD_HOVER(), f));
+            p.rect_stroke(r, 9., Stroke::new(1., c::GOLD().gamma_multiply(0.6)), StrokeKind::Inside);
         } else {
-            (
-                c::PINK().lerp_to_gamma(c::ACCENT_HOVER(), f),
-                c::PLAY_END().lerp_to_gamma(Color32::from_rgb(255, 148, 74), f),
-            )
-        };
-        gradient_btn(p, r, a, b);
-        let title = self.t("play").to_uppercase();
-        // As big as the button: Home's, or the small one along the top.
-        let k = (r.height() / 48.).clamp(0.7, 1.2);
-        let f = face("cond", 20. * k);
-        let x = r.center().x - (p.layout_no_wrap(title.clone(), f.clone(), c::WHITE).size().x + 25. * k) / 2.;
-        let y = r.center().y;
-        p.add(egui::Shape::convex_polygon(
-            vec![pos2(x, y - 8. * k), pos2(x + 13. * k, y), pos2(x, y + 8. * k)],
-            c::WHITE,
-            Stroke::NONE,
-        ));
-        txt(p, pos2(x + 25. * k, y - 1.), &title, f, c::WHITE);
+            let (a, b) = if !enabled {
+                (c::OFF(), c::OFF())
+            } else if response.is_pointer_button_down_on() {
+                (c::ACCENT_DOWN(), c::ACCENT())
+            } else {
+                (
+                    c::PINK().lerp_to_gamma(c::ACCENT_HOVER(), f),
+                    c::PLAY_END().lerp_to_gamma(Color32::from_rgb(255, 148, 74), f),
+                )
+            };
+            gradient_btn(p, r, a, b);
+        }
+        if let Some(lack) = lack.filter(|_| big) {
+            fit(p, r.shrink2(vec2(14., 0.)), Align2::CENTER_CENTER, &self.lack_button(lack).to_uppercase(), face("cond", 20.), c::WHITE);
+        } else {
+            let title = self.t("play").to_uppercase();
+            // As big as the button: Home's, or the small one along the top.
+            let k = (r.height() / 48.).clamp(0.7, 1.2);
+            let font = face("cond", 20. * k);
+            let x = r.center().x - (p.layout_no_wrap(title.clone(), font.clone(), c::WHITE).size().x + 25. * k) / 2.;
+            let y = r.center().y;
+            if marked {
+                center(p, pos2(x + 6. * k, y), "\u{e7ba}", icon(13.), c::GOLD());
+            } else {
+                p.add(egui::Shape::convex_polygon(vec![pos2(x, y - 8. * k), pos2(x + 13. * k, y), pos2(x, y + 8. * k)], c::WHITE, Stroke::NONE));
+            }
+            txt(p, pos2(x + 25. * k, y - 1.), &title, font, if marked { c::SUB() } else { c::WHITE });
+        }
         if enabled && response.clicked() {
-            self.play(ui.ctx(), 0);
+            match lack {
+                Some(lack) => self.put_right(lack),
+                None => self.play(ui.ctx(), 0),
+            }
         }
     }
     fn bottom(&mut self, ui: &mut egui::Ui) {
@@ -660,68 +677,37 @@ impl App {
             .unwrap_or_else(|| self.t("reco_wait").into());
         center(p, pos2(r.left() + 34., cy), "\u{e950}", icon(12.), c::SUB());
         let g = txt(p, pos2(r.left() + 52., cy), &gpu, strong(), c::SUB());
-        let label = self.t("hide_on_play");
-        let text = p.text(
-            pos2(r.right() - 30., cy),
-            Align2::RIGHT_CENTER,
-            label,
-            body(),
-            c::SUB(),
-        );
-        let sw = area(text.left() - 47., cy - 9., 36., 18.);
-        let hide = hit(
-            ui,
-            Rect::from_min_max(sw.left_top(), text.right_bottom()).expand(4.),
-            "hide_on_play",
-        );
-        let mut on = self.s.on("hide_on_play");
-        if hide.clicked() {
-            on = !on;
-            self.s.set("hide_on_play", if on { "on" } else { "off" });
-        }
-        p.rect_filled(sw, 9., if on { c::CORAL() } else { c::OFF() });
-        p.circle_filled(
-            pos2(if on { sw.right() - 9. } else { sw.left() + 9. }, cy),
-            6.,
-            c::WHITE,
-        );
-        // The music's level: a small slider, to the left; remembered (launcher.ini).
-        let track = area(sw.left() - 26. - 72., cy - 2., 72., 4.);
-        let grab = ui.interact(track.expand2(vec2(8., 9.)), ui.scope_id().with("music_volume"), Sense::click_and_drag());
-        let mut level = self.s.get("music_volume").parse::<f32>().unwrap_or(60.).clamp(0., 100.);
-        if (grab.dragged() || grab.clicked()) && let Some(at) = grab.interact_pointer_pos() {
-            level = (((at.x - track.left()) / track.width()) * 100.).clamp(0., 100.).round();
-            self.s.set("music_volume", &format!("{level:.0}"));
-            let gain = music_gain(&self.s);
-            let playing = self.s.on("music") && !self.game_was_running;
-            if let Some(audio) = self.audio.as_mut() {
-                audio.set_music_volume(gain, playing);
-                audio.set_intro_volume(intro_gain(&self.s));
-            }
-        }
-        let grab = grab.on_hover_text(format!("{level:.0} %"));
-        let lit = if self.s.on("music") { c::CORAL() } else { c::OFF() };
-        let f = ease_hover(&grab);
-        p.rect_filled(track, 2., c::OFF().gamma_multiply(0.7));
-        let fill = area(track.left(), track.top(), track.width() * level / 100., track.height());
-        p.rect_filled(fill, 2., lit);
-        p.circle_filled(pos2(fill.right(), track.center().y), 5. + 1.5 * f, c::WHITE);
-        // Music, on or off: the same switch, to the left.
-        let music_text = p.text(pos2(track.left() - 14., cy), Align2::RIGHT_CENTER, self.t("music_toggle"), body(), c::SUB());
-        let msw = area(music_text.left() - 47., cy - 9., 36., 18.);
-        let music = hit(ui, Rect::from_min_max(msw.left_top(), music_text.right_bottom()).expand(4.), "music_switch");
-        let mut playing = self.s.on("music");
+        // At the right the music, on or off (its level is under Tools), and the game's folder.
+        let note = area(r.right() - 48., cy - 15., 30., 30.);
+        let music = hit(ui, note, "music_switch").on_hover_text(self.t("music_toggle"));
         if music.clicked() {
-            playing = !playing;
-            self.s.set("music", if playing { "on" } else { "off" });
-            if let Some(audio) = self.audio.as_mut() {
-                audio.set_music(playing);
-                audio.set_intro_volume(intro_gain(&self.s));
-            }
+            self.s.set("music", if self.s.on("music") { "off" } else { "on" });
+            self.music_switched();
         }
-        p.rect_filled(msw, 9., if playing { c::CORAL() } else { c::OFF() });
-        p.circle_filled(pos2(if playing { msw.right() - 9. } else { msw.left() + 9. }, cy), 6., c::WHITE);
-        let sw = msw;
+        let on = self.s.on("music");
+        center(p, note.center(), "\u{e767}", icon(15.), if on { c::SUB().lerp_to_gamma(c::WHITE, ease_hover(&music)) } else { c::DIM() });
+        if !on {
+            p.line_segment([note.center() + vec2(-8., 8.), note.center() + vec2(8., -8.)], Stroke::new(1.6, c::DIM()));
+        }
+        let (says, tone) = if self.game_was_running {
+            (self.tr("El juego está abierto", "O jogo está aberto", "The game is running").to_owned(), c::GOOD())
+        } else if let Some(lack) = self.lacking() {
+            (self.lack_says(lack), c::GOLD())
+        } else {
+            // The end of the path tells one copy of the game from another.
+            let dir = std::path::Path::new(self.s.get("game_dir").trim());
+            let tail: Vec<_> = dir.iter().rev().take(2).map(|part| part.to_string_lossy()).collect();
+            (tail.into_iter().rev().collect::<Vec<_>>().join("\\"), c::GOOD())
+        };
+        let room = area(r.center().x + 30., cy - 14., note.left() - 12. - r.center().x - 30., 28.);
+        let wide = p.layout_no_wrap(says.clone(), strong(), c::SUB()).size().x.min(room.width() - 18.);
+        let state = Rect::from_min_max(pos2(room.right() - wide - 18., room.top()), room.max);
+        let whole = hit(ui, state.expand2(vec2(5., 0.)), "game_state").on_hover_text(self.s.get("game_dir"));
+        p.circle_filled(pos2(state.left() + 5., cy), 4., tone);
+        fit(p, Rect::from_min_max(pos2(state.left() + 18., state.top()), state.max), Align2::LEFT_CENTER, &says, strong(), c::SUB().lerp_to_gamma(c::WHITE, ease_hover(&whole)));
+        if whole.clicked() {
+            self.page = 0;
+        }
         let vista_update = self.hub.vista.candidate(false).filter(|r| r.newer(update::VISTA));
         let (info, col) = match (&self.check, vista_update) {
             (Check::New(rel), _) => (fmt(self.t("upd_banner"), &[&rel.version_text()]), c::CORAL()),
@@ -729,7 +715,7 @@ impl App {
             _ => (format!("LumeGX  v{}", self.root.version), c::SUB()),
         };
         let tw = p.layout_no_wrap(info.clone(), strong(), col).size().x;
-        if sw.left() - g.right() > tw + 52. {
+        if state.left() - g.right() > tw + 52. {
             p.vline(
                 g.right() + 17.,
                 cy - 8.0..=cy + 8.,
@@ -872,18 +858,21 @@ impl App {
 
         // Left: what there is to know, and PLAY.
         let wide = card.left() - r.left() - 48.;
-        let ok = self.ok();
+        let lack = self.lacking();
         // The game can start, but not with the upscaler chosen: said here, not only in Graphics.
-        let without = if ok { play::missing_upscaler(&self.s, self.root.layer.as_ref()) } else { None };
-        let says = match without {
-            Some(name) => fmt(self.t("ready_without"), &[name]),
-            None => self.t(if ok { "ready" } else { "missing" }).to_owned(),
+        let without = if lack.is_none() { play::missing_upscaler(&self.s, self.root.layer.as_ref()) } else { None };
+        let says = match (lack, without) {
+            (Some(lack), _) => self.lack_says(lack),
+            (None, Some(name)) => fmt(self.t("ready_without"), &[name]),
+            (None, None) => self.t("ready").to_owned(),
         };
-        let col = if ok && without.is_none() { c::GOOD() } else { c::GOLD() };
+        let col = if lack.is_none() && without.is_none() { c::GOOD() } else { c::GOLD() };
         let words = p.layout(says, face("head", 32.), c::WHITE, wide);
         let (l, mut y) = (r.left(), r.center().y - (28. + words.size().y + 26. + 58. + 20. + 18.) / 2.);
         p.circle_filled(pos2(l + 5., y + 8.), 4.5, col);
-        let version = format!("LumeGX  {}   \u{b7}   {}", self.root.version.replace("-beta.", " beta "), self.tr("EDICIÓN RDNA 1", "EDIÇÃO RDNA 1", "RDNA 1 EDITION"));
+        // What is being fetched, in place of the version, while it is.
+        let fetching = self.task.as_ref().filter(|t| matches!(t.work, Work::Deps(_))).and_then(|t| Some(format!("… {}", t.progress.lock().ok()?)));
+        let version = fetching.unwrap_or_else(|| format!("LumeGX  {}   \u{b7}   {}", self.root.version.replace("-beta.", " beta "), self.tr("EDICIÓN RDNA 1", "EDIÇÃO RDNA 1", "RDNA 1 EDITION")));
         fit(p, area(l + 19., y - 2., wide - 19., 20.), Align2::LEFT_CENTER, &version, face("semibold", 13.), c::SUB());
         y += 28.;
         let line = Rect::from_min_size(pos2(l, y), words.size());
@@ -1403,6 +1392,56 @@ mod tabs {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// With something missing, Home's button and the bar's PLAY both lead to what puts it right.
+    #[test]
+    fn play_leads_to_what_is_missing() {
+        let (mut app, ctx, dir) = app("lack");
+        let size = [900., 560.];
+        assert_eq!(app.lacking(), Some(Lack::Layer));
+        for (page, button, top, bottom) in [(6, "UPDATE CENTER", 64., 510.), (0, "PLAY", 0., 64.)] {
+            app.page = page;
+            press(&mut app, &ctx, size, button, top, bottom);
+            assert_eq!(app.page, 5, "{button}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// In the smallest window a key or a button is changed without scrolling.
+    #[test]
+    fn a_binding_is_changed_above_the_fold() {
+        let (mut app, ctx, dir) = app("fold");
+        app.page = 3;
+        for device in 0..3 {
+            app.deck.open_on(&dir, &app.s, device);
+            frame(&mut app, &ctx, [900., 560.], vec![]);
+            let there = frame(&mut app, &ctx, [900., 560.], vec![]);
+            let row = there.iter().find(|(t, _)| t == "Assign action").unwrap_or_else(|| panic!("{device}: {there:?}")).1;
+            assert!(row.bottom() < 510., "{device}: {row:?}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Graphics shows a setting only where it does something.
+    #[test]
+    fn quality_shows_what_applies() {
+        let (mut app, ctx, dir) = app("applies");
+        // FSR counts as there once its DLLs are whole.
+        for (file, folder) in [("larp.exe", ""), ("amd_fidelityfx_loader_dx12.dll", "fsr"), ("amd_fidelityfx_upscaler_dx12.dll", "fsr"), ("amd_fidelityfx_framegeneration_dx12.dll", "fsr")] {
+            std::fs::create_dir_all(dir.join("bin").join(folder)).unwrap();
+            std::fs::copy("C:/Windows/System32/version.dll", dir.join("bin").join(folder).join(file)).unwrap();
+        }
+        app.root = Root::at(&dir);
+        app.page = 2;
+        for (upscaler, sharpening, fsr) in [("game taa", false, false), ("dlss quality", true, false), ("fsr quality", true, true)] {
+            app.s.set("upscaler", upscaler);
+            frame(&mut app, &ctx, [1160., 1600.], vec![]);
+            let there = frame(&mut app, &ctx, [1160., 1600.], vec![]);
+            let has = |name: &str| there.iter().any(|(t, _)| t == name);
+            assert_eq!((has("Sharpening"), has("FSR version")), (sharpening, fsr), "{upscaler}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// The suggestion, then the question about logs, stands above Home's page, and PLAY stays in sight.
     #[test]
     fn homes_notices_cover_nothing() {
@@ -1416,8 +1455,9 @@ mod tabs {
                 let there = frame(&mut app, &ctx, size, vec![]);
                 let place = |name: &str| there.iter().find(|(t, r)| t == name && r.center().y > 64.).unwrap_or_else(|| panic!("{name}: {there:?}")).1;
                 assert!(place(notice).bottom() < place("QUICK SETTINGS").top(), "{size:?} {notice}");
-                assert!(place(notice).bottom() < place(app.t("missing")).top(), "{size:?} {notice}");
-                assert!(place("PLAY").bottom() < size[1] - 50., "{size:?} {notice}");
+                assert!(place(notice).bottom() < place(&app.lack_says(Lack::Layer)).top(), "{size:?} {notice}");
+                // PLAY's place: what is missing here is larp.exe, and the button says where it is got.
+                assert!(place("UPDATE CENTER").bottom() < size[1] - 50., "{size:?} {notice}");
                 assert!(!offer || !there.iter().any(|(t, _)| t == app.t("logs_notice")), "one at a time");
             }
         }
