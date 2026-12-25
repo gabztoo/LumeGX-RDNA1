@@ -9,11 +9,20 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 #### Added
 - **Frame generation in small steps, and to a frame rate.** With MVFG the *Frame generation* row of the F10 menu is a slider from 1.1x to 4x, and *Auto 30*, *Auto 40* and *Auto 60* add just the pictures it takes to reach that rate: a game at 22 to 28 frames a second is shown at an even 30. The launcher has the same under Quality. The frame-rate cap is best at the rate chosen or under it. DLSS, FSR and XeSS keep their whole steps.
+- **A capture of the last frames, for looking into MVFG's pictures.** With MVFG on, `F11` starts to keep the last 120 frames in memory with the depth, motion and camera it is given; `F11` again writes them to `captures` beside the `bin` folder (some 25 MB a frame at 1920x1080). A recording may go on for longer: of up to 5 minutes before those, half a second of every two is written as it goes, some 7 GB a minute, while 20 GB of the disk stay free (`captures` may be a link to a folder on another disk); below that the picture says so. It keeps fewer where less than 3 GB of memory would stay free. Nothing is sent anywhere, and until the first press nothing is kept.
+
+#### Changed
+- **MVFG frame generation breaks up less in motion.** What stands still is placed by the game's own camera and depth, what neither frame shows is filled from the background beside it, and what moves by itself follows the camera's arc. Fast camera turns tear and flash less, there is less ghosting around the car one drives and the player, shadows on the road drag along less, and passing cars, wires and subtitles smear less. Behind the blades of a helicopter its body has fewer holes (seen on recorded frames only, not in the game yet). Measured on an RX 5700 XT on recorded play, making again every second real frame from its neighbours, which doubles the usual gap: 7.7 % of the pixels clearly wrong in heavy traffic, 13.0 % before; 11.2 % in a lane, 18.4 % before; 11.9 % in traffic at sunset, 13.6 % before; 13.2 % on foot, 13.7 % before; 3.8 % in a long clip at night, 4.5 % before. On a made-up street at a turn of 14 degrees a frame 0.7 %, 7.9 % before. Some single pictures come out worse than before, and hard flicks, leaves, smoke, flashing lights and rotor blades still show faults. It takes some 1 ms more of the card's time a generated frame at 1920x1080, and up to about twice as much as before in the hardest turns. Where the camera does not say what the game's motion vectors say it is not used. Each rule can be turned off (`LARP_MVFG_OFF`).
 
 #### Fixed
 - **Frame generation turned on in F10 with the upscaler off now works.** It makes its pictures from the upscaler's, so with that off it was shown as on and did nothing. The upscaler there was before is turned on with it, and the menu says so.
 - **The frame-rate cap holds after a slow frame too.** The frame after a late one came sooner, to catch up: at a cap of 30 one of 45 ms was followed by one some 14 to 25 ms later, over the cap for that moment. A frame now comes one interval after the last or, if it is late, at once (`LARP_EVEN_PACING=0`: as before).
 - **DLSS, FSR and MVFG frame generation keep their even steps at a low frame rate.** At some 20 to 25 frames a second LumeGX took the ordinary waits for the graphics card for another program holding its presents, and let go of the even placing for a minute, the third time to the end of the run: about half of the pictures then came right behind another. What counts as long now goes by the time between the pictures, and where it does let go it tries again after 2 seconds, then twice as long each time, up to a minute.
+
+### Picture
+
+#### Fixed
+- **Hair no longer glows in the shade on cards without ray tracing.** With *Ray-traced sun shadows* above low the game leaves the sun's shadows on people and hair to rays, which an RX 5000 card does not trace: they were missing, and hair in the shade shone orange. On such a card the setting now stays at low, whatever is chosen. Not seen in the game yet.
 
 ### Launcher
 

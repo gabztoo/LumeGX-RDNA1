@@ -433,7 +433,7 @@
     "setting.reflex.label": "NVIDIA Reflex",
     "setting.resolution.about": "Tamanho de saída do jogo: janela, back buffers e alvos dimensionados a partir dela.",
     "setting.resolution.label": "Resolução",
-    "setting.rt_directional_shadows.about": "Sombras do sol por ray tracing.",
+    "setting.rt_directional_shadows.about": "Sombras do sol por ray tracing. Fica no baixo em uma placa sem ray tracing.",
     "setting.rt_directional_shadows.label": "Sombras do sol por ray tracing",
     "setting.rt_dynamic_shadows.about": "Sombras de objetos em movimento por ray tracing.",
     "setting.rt_dynamic_shadows.label": "Sombras móveis por RT",

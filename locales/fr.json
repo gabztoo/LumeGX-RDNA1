@@ -331,7 +331,7 @@
     "setting.reflex.label": "NVIDIA Reflex",
     "setting.resolution.about": "Taille de sortie du titre : fenêtre, tampons arrière et cibles associées.",
     "setting.resolution.label": "Résolution",
-    "setting.rt_directional_shadows.about": "Ombres solaires en ray tracing.",
+    "setting.rt_directional_shadows.about": "Ombres solaires en ray tracing. Reste sur bas avec une carte sans ray tracing.",
     "setting.rt_directional_shadows.label": "Ombres solaires RT",
     "setting.rt_dynamic_shadows.about": "Ombres en ray tracing des objets mobiles.",
     "setting.rt_dynamic_shadows.label": "Ombres dynamiques RT",

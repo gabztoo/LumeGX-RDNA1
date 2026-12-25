@@ -41,7 +41,14 @@ const SRVS: u32 = 7;
 const TABLES: u32 = 96;
 
 /// The constants' 32-bit values (`Constants` in the shader).
-const CONSTANTS: u32 = 20;
+const CONSTANTS: u32 = 60;
+/// What the keys' buffer holds behind the keys: whether the camera is told, B's and A's way to the time generated, and
+/// two words each for 8 x 8 blocks of A's texels, and 8 x 8 (twice) and 16 x 16 ones of the picture (`a_used` and on in
+/// the shader).
+fn keys_more(render: [u32; 2], size: [u32; 2]) -> u32 {
+    let blocks = |s: [u32; 2], of: u32| s[0].max(1).div_ceil(of) * s[1].max(1).div_ceil(of);
+    1 + 24 + 2 * (2 * blocks(render, 8) + 2 * blocks(size, 8) + blocks(size, 16)) + blocks(render, 2) + 1 + 4 * blocks(size, 8)
+}
 
 /// The passes, by the shader's PASS number.
 const CLEAR: usize = 0;
@@ -50,17 +57,27 @@ const KEYS: usize = 2;
 const SCATTER: usize = 3;
 const DOWN: usize = 4;
 const UP: usize = 5;
+/// Most pixels of the generated frame, those that need more work, and before them, once, where text may stand and does.
 const RESOLVE: usize = 6;
-const PASSES: usize = 7;
+const REST: usize = 7;
+const STANDING: usize = 8;
+const TEXT: usize = 9;
+/// And how bright the world is, coarsely.
+const LIGHT: usize = 10;
+/// And by how much what comes from either frame is brighter at the time generated.
+const GAIN: usize = 11;
+const PASSES: usize = 12;
 
 // The shader's flags.
 const F_DEPTH_INVERTED: u32 = 1;
-const F_HDR: u32 = 2;
 const F_SHOW_B: u32 = 4;
 const F_BARE: u32 = 512;
+const F_CAMERA: u32 = 1024;
+const F_OLDER: u32 = 16384;
+const F_CURVE: u32 = 65536;
 
 /// The rules turned off for comparing, as the shader's flag bits: `LARP_MVFG_OFF`, names separated by commas
-/// (nogap, noedge, noshade, nocore, noboth, nofringe), and `mvflip` for vectors that point the other way.
+/// (nogap, noedge, noshade, nocore, noboth, nofringe, nopath, nostill, nosharp, noexact, and nocamera, [`camera_on`]), and `mvflip` for vectors that point the other way.
 fn switches() -> u32 {
     static FLAGS: OnceLock<u32> = OnceLock::new();
     *FLAGS.get_or_init(|| {
@@ -74,6 +91,10 @@ fn switches() -> u32 {
                 "nocore" => 64,
                 "noboth" => 128,
                 "mvflip" => 256,
+                "nopath" => 2048,
+                "nostill" => 4096,
+                "nosharp" => 8192,
+                "noexact" => 32768,
                 "nofringe" => 0x8000_0000,
                 _ => 0,
             };
@@ -83,6 +104,12 @@ fn switches() -> u32 {
         }
         flags
     })
+}
+
+/// Whether the generation is given the title's camera (`LARP_MVFG_OFF=nocamera`: not).
+pub(crate) fn camera_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("LARP_MVFG_OFF").is_ok_and(|list| list.split(',').any(|name| name.trim() == "nocamera")))
 }
 
 /// `Constants` in the shader.
@@ -99,9 +126,137 @@ struct Constants {
     flags: u32,
     near: f32,
     far: f32,
-    pad: u32,
+    of_a: u32,
     vsz: [u32; 2],
     vsz_a: [u32; 2],
+    jitter: [f32; 2],
+    jitter_a: [f32; 2],
+    camera: Packed,
+    camera_at: Packed,
+    camera_older: Packed,
+}
+/// Of a matrix for row vectors the columns of x, y and w (z is not used; the root signature has room for just this).
+type Packed = [[f32; 4]; 3];
+fn packed(m: &[[f32; 4]; 4]) -> Packed {
+    [0, 1, 3].map(|c| [0, 1, 2, 3].map(|r| m[r][c]))
+}
+
+type M4 = [[f64; 4]; 4];
+const ONE: M4 = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+fn mul(a: &M4, b: &M4) -> M4 {
+    [0, 1, 2, 3].map(|r| [0, 1, 2, 3].map(|c| (0..4).map(|k| a[r][k] * b[k][c]).sum()))
+}
+fn inverse(m: &M4) -> Option<M4> {
+    let mut a = *m;
+    let mut out = ONE;
+    for i in 0..4 {
+        let pivot = (i..4).max_by(|&x, &y| a[x][i].abs().total_cmp(&a[y][i].abs()))?;
+        a.swap(i, pivot);
+        out.swap(i, pivot);
+        let d = a[i][i];
+        if !d.is_finite() || d.abs() < 1e-14 {
+            return None;
+        }
+        for c in 0..4 {
+            a[i][c] /= d;
+            out[i][c] /= d;
+        }
+        for r in (0..4).filter(|&r| r != i) {
+            let f = a[r][i];
+            for c in 0..4 {
+                a[r][c] -= f * a[i][c];
+                out[r][c] -= f * out[i][c];
+            }
+        }
+    }
+    Some(out)
+}
+/// The way from one frame's camera to another's: the matrix's logarithm, a power of the matrix being the camera on its way
+/// there, turning evenly about what it turns about. None: it has no such way.
+#[derive(Clone, Copy)]
+struct Way(M4);
+/// How often [`Way`] takes the root of a matrix before what is left is as good as straight.
+const ROOTS: i32 = 14;
+impl Way {
+    fn new(m: &[[f32; 4]; 4]) -> Option<Way> {
+        let mut whole = m.map(|r| r.map(f64::from));
+        for _ in 0..ROOTS {
+            // (Denman and Beavers' iteration.)
+            let (mut y, mut z) = (whole, ONE);
+            for _ in 0..12 {
+                let (iy, iz) = (inverse(&y)?, inverse(&z)?);
+                let mean = |a: &M4, b: &M4| [0, 1, 2, 3].map(|r| [0, 1, 2, 3].map(|c| (a[r][c] + b[r][c]) * 0.5));
+                (y, z) = (mean(&y, &iz), mean(&z, &iy));
+            }
+            let (back, most) = (mul(&y, &y), whole.as_flattened().iter().fold(0.0f64, |a, v| a.max(v.abs())));
+            let near = |(a, b): (&f64, &f64)| (a - b).abs() < 1e-4 * most;
+            if !back.as_flattened().iter().zip(whole.as_flattened()).all(near) {
+                return None;
+            }
+            whole = y;
+        }
+        let little = add(&whole, &ONE, -1.0);
+        Some(Way(add(&little, &mul(&little, &little), -0.5).map(|r| r.map(|v| v * 2f64.powi(ROOTS)))))
+    }
+    /// The camera at `t`, 0 to 1, of the way, `bend` ([`bend`]) added.
+    fn at(&self, t: f32, bend: &M4) -> M4 {
+        let t = f64::from(t).clamp(0.0, 1.0);
+        let part = 2f64.powi(-ROOTS);
+        let little = add(&[[0.0; 4]; 4], &self.0, t * part);
+        let little = add(&little, bend, t * (t - 1.0) * 0.5 * part);
+        let mut m = add(&add(&ONE, &little, 1.0), &mul(&little, &little), 0.5);
+        for _ in 0..ROOTS {
+            m = mul(&m, &m);
+        }
+        m
+    }
+    /// Where it moves some points of the picture, near and far, each at first.
+    fn moves(m: &M4, planes: [f32; 2], inverted: bool) -> [f64; 36] {
+        let near = f64::from(planes[0].min(planes[1]));
+        std::array::from_fn(|i| {
+            let (x, y) = ([-0.7, 0.0, 0.7][i / 2 % 3], [-0.7, 0.7][i / 6 % 2]);
+            let rz = [near / 6.0, near / 20.0, 0.0][i / 12];
+            let p = [x, y, if inverted { rz } else { 1.0 - rz }, 1.0];
+            let to = |c: usize| (0..4).map(|r| p[r] * m[r][c]).sum::<f64>();
+            // (Its w is 1 on the far side of the projection's matrix, whatever its distance.)
+            if i % 2 == 0 { to(0) - x * to(3) } else { to(1) - y * to(3) }
+        })
+    }
+}
+fn add(a: &M4, b: &M4, by: f64) -> M4 {
+    [0, 1, 2, 3].map(|r| [0, 1, 2, 3].map(|c| a[r][c] + b[r][c] * by))
+}
+/// The way before, and what [`bend`] found of it: how it bent, and how much faster it was than the one before that.
+#[derive(Clone, Copy)]
+struct Before {
+    way: Way,
+    bends: M4,
+    faster: f64,
+}
+/// How the camera's way bends: what this way has that the one before had not. A camera that shakes bends back at once: only
+/// as far as it went on bending as before. Likewise what it is faster or slower (the frames' times say little of that alone).
+/// And what the next is to know, and whether the way is a curve, and goes on as one.
+fn bend(way: &Way, before: &Before, planes: [f32; 2], inverted: bool) -> (M4, Before, bool) {
+    let dot = |a: &[f64; 36], b: &[f64; 36]| a.iter().zip(b).map(|(a, b)| a * b).sum::<f64>();
+    let seen = |m: &M4| Way::moves(m, planes, inverted);
+    let (now, then) = (seen(&way.0), seen(&before.way.0));
+    let faster = dot(&now, &then) / dot(&then, &then);
+    let nothing = [[0.0; 4]; 4];
+    if !(faster > 0.4 && faster < 2.5) {
+        return (nothing, Before { way: *way, bends: nothing, faster: 1.0 }, false);
+    }
+    let bends = add(&way.0, &before.way.0, -faster);
+    let (new, old) = (seen(&bends), seen(&before.bends));
+    let share = dot(&new, &old) / dot(&new, &new);
+    let share = if share.is_finite() { share.clamp(0.0, 1.0) } else { 0.0 };
+    // (Not of a flick: there one frame says nothing of the next.)
+    let (a, b) = (faster - 1.0, before.faster - 1.0);
+    let sure = ((0.5 - a.abs()) / 0.2).clamp(0.0, 1.0);
+    let bent = add(&nothing, &bends, share * sure);
+    let quicker = if a * b > 0.0 { sure * a.signum() * a.abs().min(b.abs()) } else { 0.0 };
+    // (Of the picture's half: a bend to be seen at all.)
+    let much = dot(&new, &new) > 36.0 * 0.002 * 0.002;
+    (add(&bent, &before.way.0, quicker), Before { way: *way, bends, faster }, much && share > 0.5)
 }
 const _: () = assert!(size_of::<Constants>() == CONSTANTS as usize * 4);
 
@@ -128,6 +283,11 @@ pub(crate) struct Frame<'a> {
     /// The two plane distances, in the title's order.
     pub planes: [f32; 2],
     pub depth_inverted: bool,
+    /// The jitter the depth and motion vectors were drawn with, as the upscaler is given it, in render pixels.
+    pub jitter: [f32; 2],
+    /// The title's camera: this frame's clip space without jitter to that of the frame before, and back (a row vector
+    /// times the matrix).
+    pub camera: Option<[[[f32; 4]; 4]; 2]>,
     pub reset: bool,
 }
 
@@ -135,6 +295,8 @@ pub(crate) struct Frame<'a> {
 struct Shared {
     root: ID3D12RootSignature,
     pipelines: Vec<ID3D12PipelineState>,
+    /// The passes from [`RESOLVE`] on for a linear HDR picture, made for the first context of one.
+    hdr: OnceLock<Result<Vec<ID3D12PipelineState>, String>>,
     views: ID3D12DescriptorHeap,
     cpu: usize,
     gpu: u64,
@@ -152,7 +314,43 @@ fn shared(device: &ID3D12Device) -> Result<&'static Shared, String> {
     SHARED.get_or_init(|| Shared::new(device)).as_ref().map_err(Clone::clone)
 }
 
+fn pipeline(device: &ID3D12Device, root: &ID3D12RootSignature, pass: usize, hdr: bool) -> Result<ID3D12PipelineState, String> {
+    let (number, rest) = match pass {
+        REST => (RESOLVE, "#define REST\n"),
+        STANDING => (7, ""),
+        TEXT => (8, ""),
+        LIGHT => (9, ""),
+        GAIN => (10, ""),
+        _ => (pass, ""),
+    };
+    let source = format!("#define PASS {number}\n#define HDR {hdr}\n{rest}{SOURCE}");
+    let code = crate::host::compile(&source, windows::core::s!("main"), windows::core::s!("cs_5_1"))
+        .map_err(|e| format!("its pass {pass} did not compile ({e})"))?;
+    // SAFETY: the description points at the live code and root signature through the call.
+    unsafe {
+        device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::transmute_copy(root),
+            CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+            ..Default::default()
+        })
+    }
+    .map_err(|e| format!("its pass {pass}'s pipeline ({e})"))
+}
+
+/// Whether a picture of `format` is a linear HDR one.
+fn is_hdr(format: DXGI_FORMAT) -> bool {
+    read_format(format) == DXGI_FORMAT_R16G16B16A16_FLOAT
+}
+
 impl Shared {
+    /// The pipeline of `pass` for a picture that is a linear HDR one or not.
+    fn pipeline(&self, pass: usize, hdr: bool) -> &ID3D12PipelineState {
+        match self.hdr.get() {
+            Some(Ok(own)) if hdr && pass >= RESOLVE => &own[pass - RESOLVE],
+            _ => &self.pipelines[pass],
+        }
+    }
+
     fn new(device: &ID3D12Device) -> Result<Shared, String> {
         let range = |kind, count, at| D3D12_DESCRIPTOR_RANGE {
             RangeType: kind,
@@ -221,19 +419,7 @@ impl Shared {
         let started = std::time::Instant::now();
         let mut pipelines = Vec::with_capacity(PASSES);
         for pass in 0..PASSES {
-            let source = format!("#define PASS {pass}\n{SOURCE}");
-            let code = crate::host::compile(&source, windows::core::s!("main"), windows::core::s!("cs_5_1"))
-                .map_err(|e| format!("its pass {pass} did not compile ({e})"))?;
-            // SAFETY: the description points at the live code and root signature through the call.
-            let pso = unsafe {
-                device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
-                    pRootSignature: std::mem::transmute_copy(&root),
-                    CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
-                    ..Default::default()
-                })
-            }
-            .map_err(|e| format!("its pass {pass}'s pipeline ({e})"))?;
-            pipelines.push(pso);
+            pipelines.push(pipeline(device, &root, pass, false)?);
         }
         tracing::info!(ms = started.elapsed().as_millis() as u64, "MVFG frame generation: {PASSES} passes compiled");
         // SAFETY: plain queries of a live heap and device.
@@ -245,6 +431,7 @@ impl Shared {
                 views,
                 root,
                 pipelines,
+                hdr: OnceLock::new(),
                 next: AtomicU32::new(0),
             })
         }
@@ -261,6 +448,11 @@ struct History {
     vectors_size: [u32; 2],
     depth_inverted: bool,
     vectors_scale: [f32; 2],
+    jitter: [f32; 2],
+    /// Its camera, as [`Frame::camera`]'s first: its clip space to that of the frame before it.
+    camera: Option<[[f32; 4]; 4]>,
+    /// The way there from the one before it.
+    way: Option<Before>,
     /// Its picture is the one without the interface.
     bare: bool,
     valid: bool,
@@ -362,14 +554,18 @@ impl Context {
     /// A context for pictures of `size` and `format`, from inputs of `render` at most.
     pub(crate) fn make(size: [u32; 2], format: DXGI_FORMAT, render: [u32; 2]) -> Result<Context, String> {
         let host = crate::host::host().ok_or("no host device")?;
-        shared(&host.device)?;
+        let shared = shared(&host.device)?;
+        if is_hdr(format) {
+            let make = || (RESOLVE..PASSES).map(|pass| pipeline(&host.device, &shared.root, pass, true)).collect();
+            shared.hdr.get_or_init(make).as_ref().map_err(Clone::clone)?;
+        }
         let uav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
         let state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         let dilated = make_resource(&texture_desc(render, DXGI_FORMAT_R16G16B16A16_FLOAT, uav), state, "the dilated motion")?;
         let elements = u64::from(render[0].max(1)) * u64::from(render[1].max(1));
         let keys_desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-            Width: elements * 4,
+            Width: (elements + u64::from(keys_more(render, size))) * 4,
             Height: 1,
             DepthOrArraySize: 1,
             MipLevels: 1,
@@ -408,6 +604,9 @@ impl Context {
                 vectors_size: [0, 0],
                 depth_inverted: false,
                 vectors_scale: [0.0, 0.0],
+                jitter: [0.0, 0.0],
+                camera: None,
+                way: None,
                 bare: false,
                 valid: false,
             }),
@@ -470,14 +669,28 @@ impl Context {
         if f.depth_inverted {
             flags |= F_DEPTH_INVERTED;
         }
-        if read_format(f.format) == DXGI_FORMAT_R16G16B16A16_FLOAT {
-            flags |= F_HDR;
-        }
         if show_b {
             flags |= F_SHOW_B;
         }
         if hudless.is_some() {
             flags |= F_BARE;
+        }
+        // Its way from each frame to the other.
+        let way = f.camera.and_then(|c| Way::new(&c[1]));
+        let camera = f.camera.filter(|_| way.is_some());
+        let (bent, before, curve) = way.as_ref().zip(history.way.as_ref())
+            .map_or(([[0.0; 4]; 4], way.map(|way| Before { way, bends: [[0.0; 4]; 4], faster: 1.0 }), false), |(way, before)| {
+                let (bent, next, curve) = bend(way, before, f.planes, f.depth_inverted);
+                (bent, Some(next), curve)
+            });
+        if camera.is_some() {
+            flags |= F_CAMERA;
+            if history.camera.is_some() {
+                flags |= F_OLDER;
+                if curve {
+                    flags |= F_CURVE;
+                }
+            }
         }
         let a_render = if show_b { f.render } else { history.render };
         let a_vectors_size = if show_b { f.vectors_size } else { history.vectors_size };
@@ -494,9 +707,14 @@ impl Context {
             flags,
             near: f.planes[0],
             far: f.planes[1],
-            pad: 0,
+            of_a: 0,
             vsz: f.vectors_size,
             vsz_a: a_vectors_size,
+            jitter: f.jitter,
+            jitter_a: if show_b { f.jitter } else { history.jitter },
+            camera: camera.map_or_else(Default::default, |c| packed(&c[1])),
+            camera_at: Default::default(),
+            camera_older: history.camera.map_or_else(Default::default, |c| packed(&c)),
         };
 
         // The tables: one per generated frame, alike but for the output.
@@ -544,7 +762,7 @@ impl Context {
                 Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
                     Buffer: D3D12_BUFFER_UAV {
                         FirstElement: 0,
-                        NumElements: self.render[0].max(1) * self.render[1].max(1),
+                        NumElements: self.render[0].max(1) * self.render[1].max(1) + keys_more(self.render, self.size),
                         ..Default::default()
                     },
                 },
@@ -558,6 +776,7 @@ impl Context {
             tables.push(D3D12_GPU_DESCRIPTOR_HANDLE { ptr: shared.gpu + u64::from(slot * shared.step) });
         }
 
+        let hdr = is_hdr(f.format);
         let groups = |s: [u32; 2]| (s[0].div_ceil(8), s[1].div_ceil(8));
         let all_uav = D3D12_RESOURCE_BARRIER {
             Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
@@ -571,7 +790,7 @@ impl Context {
         // run; the caller's inputs and pictures, likewise).
         unsafe {
             let dispatch = |pass: usize, table: D3D12_GPU_DESCRIPTOR_HANDLE, c: &Constants, size: [u32; 2]| {
-                list.SetPipelineState(&shared.pipelines[pass]);
+                list.SetPipelineState(shared.pipeline(pass, hdr));
                 list.SetComputeRoot32BitConstants(0, CONSTANTS, (c as *const Constants).cast(), 0);
                 list.SetComputeRootDescriptorTable(1, table);
                 let (x, y) = groups(size);
@@ -581,7 +800,12 @@ impl Context {
             list.SetDescriptorHeaps(&[Some(shared.views.clone())]);
             list.SetComputeRootSignature(&shared.root);
             if !show_b && let Some(&table) = tables.first() {
-                dispatch(PREP, table, &base, f.render);
+                let camera = camera.map_or_else(Default::default, |c| packed(&c[0]));
+                dispatch(PREP, table, &Constants { camera, ..base }, f.render);
+                // (Blocks of 16.)
+                dispatch(STANDING, table, &base, f.size.map(|s| s.div_ceil(2)));
+                dispatch(TEXT, table, &base, f.size);
+                dispatch(LIGHT, table, &base, f.size.map(|s| s.div_ceil(8)));
             }
             for (k, &table) in tables.iter().enumerate() {
                 let mut c = base;
@@ -589,10 +813,23 @@ impl Context {
                     Some(phases) => phases.get(k).copied().unwrap_or(1.0),
                     None => (k + 1) as f32 / (count + 1) as f32,
                 };
+                // The camera at the time generated: from A, from B, and back to each.
+                let told = |m: Option<M4>| m.map_or_else(Default::default, |m| packed(&m.map(|r| r.map(|v| v as f32))));
+                let from_a = way.as_ref().map(|w| w.at(c.t, &bent));
+                let from_b = f.camera.zip(from_a).map(|(c, m)| mul(&c[0].map(|r| r.map(f64::from)), &m));
                 if !show_b {
+                    c.camera_at = told(from_b);
+                    // (A's texels, where the camera can place them, beside B's.)
+                    let of_a = Constants { of_a: 1, camera_at: told(from_a), ..c };
+                    // (B's own moving texels need both ways.)
+                    c.camera = of_a.camera_at;
                     dispatch(CLEAR, table, &c, f.render);
-                    dispatch(KEYS, table, &c, f.render);
-                    dispatch(SCATTER, table, &c, f.render);
+                    for pass in [KEYS, SCATTER] {
+                        dispatch(pass, table, &c, f.render);
+                        if camera.is_some() {
+                            dispatch(pass, table, &of_a, a_render);
+                        }
+                    }
                     for l in 0..LEVELS {
                         c.level = l as u32;
                         dispatch(DOWN, table, &c, self.level_size[l + 1]);
@@ -603,7 +840,14 @@ impl Context {
                     }
                     c.level = 0;
                 }
+                (c.camera, c.camera_at) = (told(from_a.and_then(|m| inverse(&m))), told(from_b.and_then(|m| inverse(&m))));
+                if !show_b {
+                    dispatch(GAIN, table, &c, f.size.map(|s| s.div_ceil(8)));
+                }
                 dispatch(RESOLVE, table, &c, f.size);
+                if !show_b {
+                    dispatch(REST, table, &c, f.size);
+                }
             }
             // This frame becomes the frame before.
             let copy = |from: &ID3D12Resource, to: &ID3D12Resource| {
@@ -625,6 +869,9 @@ impl Context {
         history.vectors_size = f.vectors_size;
         history.depth_inverted = f.depth_inverted;
         history.vectors_scale = b_scale;
+        history.jitter = f.jitter;
+        history.camera = f.camera.filter(|_| !f.reset).map(|c| c[0]);
+        history.way = before.filter(|_| !f.reset);
         history.bare = hudless.is_some();
         history.valid = true;
         Ok(())
@@ -637,6 +884,56 @@ mod scatter {
     use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
     use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory4};
     use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
+
+    /// A turn about something in front of the camera, halfway: half the turn, on the arc. And what no camera makes is refused.
+    #[test]
+    fn the_way_between_two_cameras_is_an_arc() {
+        // (A row vector times it: a turn by `a` about the vertical axis through z = 4.)
+        let turn = |a: f32| {
+            let (s, c) = a.sin_cos();
+            [[c, 0.0, -s, 0.0], [0.0, 1.0, 0.0, 0.0], [s, 0.0, c, 0.0], [-4.0 * s, 0.0, 4.0 - 4.0 * c, 1.0]]
+        };
+        let way = Way::new(&turn(0.4)).expect("a way");
+        for t in [0.0f32, 0.25, 0.5, 0.8, 1.0] {
+            let (got, want) = (way.at(t, &[[0.0; 4]; 4]), turn(0.4 * t));
+            for (g, w) in got.as_flattened().iter().zip(want.as_flattened()) {
+                assert!((g - f64::from(*w)).abs() < 1e-3, "at {t}: {got:?}, not {want:?}");
+            }
+        }
+        assert!(Way::new(&[[f32::NAN; 4]; 4]).is_none());
+        assert!(Way::new(&[[0.0; 4]; 4]).is_none());
+    }
+
+    /// A camera that turns while it goes straight on, as beside a car: the way it bent before says where it is halfway. One that
+    /// shakes goes the even way.
+    #[test]
+    fn the_way_bends_on_as_before() {
+        // (From its space at the moment `a` to that at `b`: a turn of 0.2 a frame, 2 to the side and 1 on.)
+        let at = |k: f64| {
+            let (s, c) = (0.2 * k).sin_cos();
+            [[c, 0.0, -s, 0.0], [0.0, 1.0, 0.0, 0.0], [s, 0.0, c, 0.0], [2.0 * k, 0.0, k, 1.0]]
+        };
+        // (Clip space: as wide as deep, and depth 0.1 over the distance.)
+        let lens = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.1, 0.0]];
+        let between = |a: f64, b: f64| {
+            let to = |k: f64| mul(&inverse(&lens).expect("an inverse"), &at(k));
+            mul(&to(a), &inverse(&to(b)).expect("an inverse"))
+        };
+        let way = |a: f64| Way::new(&between(a, a + 1.0).map(|r| r.map(|v| v as f32))).expect("a way");
+        let nothing = [[0.0; 4]; 4];
+        let first = Before { way: way(0.0), bends: nothing, faster: 1.0 };
+        let (_, before, _) = bend(&way(1.0), &first, [0.1, 1000.0], true);
+        let (bent, _, curve) = bend(&way(2.0), &before, [0.1, 1000.0], true);
+        assert!(curve);
+        let off = |bend: &M4| {
+            let (got, want) = (way(2.0).at(0.5, bend), between(2.0, 2.5));
+            got.as_flattened().iter().zip(want.as_flattened()).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max)
+        };
+        assert!(off(&bent) < 0.3 * off(&nothing), "{} of {}", off(&bent), off(&nothing));
+        let shaken = Before { bends: add(&nothing, &before.bends, -1.0), faster: 2.0 - before.faster, ..before };
+        let (bent, _, curve) = bend(&way(2.0), &shaken, [0.1, 1000.0], true);
+        assert!(!curve && off(&bent) == off(&nothing));
+    }
 
     const W: usize = 512; // eight bytes a texel: rows aligned as copies need, and wider than the key's low bits of x
     const H: usize = 270;
@@ -719,9 +1016,14 @@ mod scatter {
             for x in 0..W {
                 let v = texel(x, y);
                 let key = key_of([x, y], v[2], v[0].hypot(v[1]));
-                let at = [(x as f32 + 0.5 * v[0]).floor() as i32, (y as f32 + 0.5 * v[1]).floor() as i32];
+                let to = [x as f32 + 0.5 * v[0], y as f32 + 0.5 * v[1]];
+                let at = to.map(|c| c.floor() as i32);
                 for j in 0..4 {
                     let (qx, qy) = (at[0] + (j & 1), at[1] + (j >> 1));
+                    // (The shader leaves out the places a texel barely touches.)
+                    if (to[0] - qx as f32).abs() > 0.75 || (to[1] - qy as f32).abs() > 0.75 {
+                        continue;
+                    }
                     if qx < 0 || qy < 0 || qx >= W as i32 || qy >= H as i32 {
                         continue;
                     }
@@ -734,7 +1036,7 @@ mod scatter {
                 }
             }
         }
-        assert!(ties > W * H, "{ties} ties");
+        assert!(ties > W * H * 3 / 4, "{ties} ties");
 
         let shared = Shared::new(device).expect("the passes");
         let pitch = W * 8;
@@ -897,7 +1199,12 @@ mod card {
         let mut device: Option<ID3D12Device> = None;
         // SAFETY: plain device creation on the default adapter.
         unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.expect("a device");
-        super::Shared::new(&device.expect("a device")).map(|_| ()).expect("the passes");
+        let device = device.expect("a device");
+        let shared = super::Shared::new(&device).expect("the passes");
+        // And those of a linear HDR picture.
+        for pass in super::RESOLVE..super::PASSES {
+            super::pipeline(&device, &shared.root, pass, true).expect("the pass");
+        }
     }
 
     /// A picture that moves 16 pixels between two frames, generated at 2x, 3x and 4x: each generated frame holds
@@ -1011,7 +1318,13 @@ mod card {
         // The multipliers' even steps, then moments of their own (`crate::fgrate`).
         let rates: [&[f32]; 4] = [&[0.2, 0.7], &[0.0625], &[0.9375], &[0.1, 0.35, 0.6, 0.85]];
         let all = (1..=MOST as usize).map(|n| (n, None)).chain(rates.map(|r| (r.len(), Some(r))));
-        for ((count, phases), given) in all.flat_map(|n| [Given::Plain, Given::Bare, Given::BareFromTheSecond].map(|g| (n, g))) {
+        // The title's camera: not known, the one that moves the picture so (the steps are the same), and one that has
+        // nothing to do with it (which must not be believed).
+        let sideways = |by: f32| [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [by, 0.0, 0.0, 1.0]];
+        let cameras = [None, Some([sideways(-0.125), sideways(0.125)]), Some([[[0.7, -3.0, 0.2, 0.9]; 4]; 2])];
+        let given = [Given::Plain, Given::Bare, Given::BareFromTheSecond];
+        let all = all.flat_map(|n| given.map(|g| (n, g))).flat_map(|n| cameras.map(|c| (n, c)));
+        for (((count, phases), given), camera) in all {
             let context = Context::make([W, H], color, [W, H]).unwrap();
             let outputs: Vec<_> = (0..count)
                 .map(|_| texture(color, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS))
@@ -1052,6 +1365,8 @@ mod card {
                         vectors_scale: [1.0, 1.0],
                         planes: [0.1, 1000.0],
                         depth_inverted: true,
+                        jitter: [0.0, 0.0],
+                        camera,
                         reset: false,
                     };
                     context.generate(list, &frame, &mut retired).unwrap();

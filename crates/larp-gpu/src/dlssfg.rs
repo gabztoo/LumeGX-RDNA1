@@ -2848,9 +2848,13 @@ pub(crate) fn present(
                             vectors_scale: inputs.vectors_scale,
                             planes: inputs.planes,
                             depth_inverted: inputs.depth_inverted,
+                            jitter: inputs.jitter,
+                            camera: crate::mvfg::camera_on()
+                                .then(|| [single(&view.clip_to_clip_of(&earlier)), single(&earlier.clip_to_clip_of(&view))]),
                             reset,
                         };
                         failure = context.generate(list, &frame, &mut mvfg_retired).err();
+                        crate::fgshots::frame(list, &frame);
                     }
                 }
                 let to_show: Vec<_> = pictures
@@ -2883,6 +2887,9 @@ pub(crate) fn present(
     }
     p.clock = clock;
     p.car = car;
+    if ran {
+        crate::fgshots::sent(&p.makes.fence, p.makes.sent);
+    }
     // What the list names, until it has run: the title's own textures too, as these lists are in no submission the
     // layer counts.
     p.makes.retire(Box::new(named_of(shown, over)));
