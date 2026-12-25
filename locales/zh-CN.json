@@ -331,7 +331,7 @@
     "setting.reflex.label": "NVIDIA Reflex",
     "setting.resolution.about": "游戏渲染输出尺寸：包含窗口、后台缓冲区及按输出缩放的渲染目标。",
     "setting.resolution.label": "分辨率",
-    "setting.rt_directional_shadows.about": "太阳光线追踪阴影。",
+    "setting.rt_directional_shadows.about": "太阳光线追踪阴影。显卡不支持光线追踪时保持为低。",
     "setting.rt_directional_shadows.label": "光追太阳阴影",
     "setting.rt_dynamic_shadows.about": "移动物体的光线追踪阴影。",
     "setting.rt_dynamic_shadows.label": "光追动态阴影",

@@ -331,7 +331,7 @@
     "setting.reflex.label": "NVIDIA Reflex",
     "setting.resolution.about": "遊戲算圖輸出尺寸：包含視窗、後台緩衝區及依輸出縮放的算圖目標。",
     "setting.resolution.label": "解析度",
-    "setting.rt_directional_shadows.about": "太陽光線追蹤陰影。",
+    "setting.rt_directional_shadows.about": "太陽光線追蹤陰影。顯示卡不支援光線追蹤時保持為低。",
     "setting.rt_directional_shadows.label": "光追太陽陰影",
     "setting.rt_dynamic_shadows.about": "移動物件的光線追蹤陰影。",
     "setting.rt_dynamic_shadows.label": "光追動態陰影",

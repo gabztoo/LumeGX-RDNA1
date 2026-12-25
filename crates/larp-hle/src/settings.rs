@@ -266,12 +266,19 @@ fn keep_game_taa() -> bool {
     })
 }
 
+/// The value this layer puts in the title's settings for `key`; None: the title's own stays.
 fn effective_block_value(
     key: &str,
     explicit: Option<f64>,
     external_upscaler_active: bool,
     keep_taa: bool,
+    rays: bool,
 ) -> Option<f64> {
+    // Above low the sun's shadows on people and hair are left to rays. Where none are traced those shadows are missing,
+    // and hair in the shade glows as if in the sun: low there, also over the player's choice.
+    if key == "rt_directional_shadows" && !rays {
+        return Some(0.0);
+    }
     if explicit.is_some() {
         return explicit;
     }
@@ -1638,6 +1645,7 @@ pub unsafe fn applying(block: *mut u8) {
     s.applied = true;
     let external_upscaler = larp_gpu::dlss::external_active();
     let keep_taa = keep_game_taa();
+    let rays = larp_gpu::rays_traced();
     let draw_scale = draw_scale_value(&s.opts);
     let mut ours = Vec::new();
     for o in &mut s.opts {
@@ -1645,7 +1653,7 @@ pub unsafe fn applying(block: *mut u8) {
         let Some(was) = (unsafe { get(block, o.def.target) }) else {
             continue;
         };
-        match effective_block_value(o.def.key, o.written(), external_upscaler, keep_taa) {
+        match effective_block_value(o.def.key, o.written(), external_upscaler, keep_taa, rays) {
             None => {
                 if learn_title(
                     o.def.key,
@@ -1801,6 +1809,7 @@ pub unsafe fn asking(manager: usize) {
     let mut given = Vec::new();
     let external_upscaler = larp_gpu::dlss::external_active();
     let keep_taa = keep_game_taa();
+    let rays = larp_gpu::rays_traced();
     let mut recalc_draw_scale = false;
     for o in &mut s.opts {
         let Some(pick) = o.queued.take() else {
@@ -1819,6 +1828,7 @@ pub unsafe fn asking(manager: usize) {
                 pick.map(|i| o.def.choices[i].value),
                 external_upscaler,
                 keep_taa,
+                rays,
             )
             .or(o.title)
             .or_else(|| taa_restored(o.def.key, external_upscaler))
@@ -1968,16 +1978,26 @@ mod tests {
     #[test]
     fn taa_bypass_follows_external_upscaler_and_explicit_overrides() {
         // Default TAA is bypassed to 0 when an external upscaler (DLSS/FSR/DittoSR) is active.
-        assert_eq!(effective_block_value("taa", None, true, false), Some(0.0));
+        assert_eq!(effective_block_value("taa", None, true, false, true), Some(0.0));
         // Title's own upscaler leaves TAA untouched so the title's default (1) applies.
-        assert_eq!(effective_block_value("taa", None, false, false), None);
+        assert_eq!(effective_block_value("taa", None, false, false, true), None);
         // Explicit user choice (menu or options.ini) always wins over automatic bypass.
-        assert_eq!(effective_block_value("taa", Some(1.0), true, false), Some(1.0));
-        assert_eq!(effective_block_value("taa", Some(2.0), true, false), Some(2.0));
+        assert_eq!(effective_block_value("taa", Some(1.0), true, false, true), Some(1.0));
+        assert_eq!(effective_block_value("taa", Some(2.0), true, false, true), Some(2.0));
         // LARP_KEEP_GAME_TAA=1 opt-out preserves the title's TAA pass even with external upscaling.
-        assert_eq!(effective_block_value("taa", None, true, true), None);
+        assert_eq!(effective_block_value("taa", None, true, true, true), None);
         // Other settings are unaffected.
-        assert_eq!(effective_block_value("sharpen", None, true, false), None);
+        assert_eq!(effective_block_value("sharpen", None, true, false, true), None);
+    }
+
+    #[test]
+    fn sun_shadows_stay_low_where_no_rays_are_traced() {
+        let sun = |explicit, rays| effective_block_value("rt_directional_shadows", explicit, false, false, rays);
+        assert_eq!(sun(Some(2.0), false), Some(0.0));
+        assert_eq!(sun(None, false), Some(0.0));
+        assert_eq!(sun(Some(2.0), true), Some(2.0));
+        assert_eq!(sun(None, true), None);
+        assert_eq!(effective_block_value("rt_local_shadows", Some(2.0), false, false, false), Some(2.0));
     }
 
     #[test]

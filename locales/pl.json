@@ -331,7 +331,7 @@
     "setting.reflex.label": "NVIDIA Reflex",
     "setting.resolution.about": "Rozmiar wyjściowy gry: okno, bufory tylne i cele renderowania.",
     "setting.resolution.label": "Rozdzielczość",
-    "setting.rt_directional_shadows.about": "Cienie słońca z ray tracingiem.",
+    "setting.rt_directional_shadows.about": "Cienie słońca z ray tracingiem. Na karcie bez ray tracingu pozostaje na niskim.",
     "setting.rt_directional_shadows.label": "Cienie słońca RT",
     "setting.rt_dynamic_shadows.about": "Cienie ruchomych obiektów z ray tracingiem.",
     "setting.rt_dynamic_shadows.label": "Cienie dynamiczne RT",

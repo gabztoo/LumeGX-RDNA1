@@ -115,6 +115,7 @@ mod fgdrain;
 mod fgpace;
 mod fgplace;
 mod fgrate;
+mod fgshots;
 mod hairtables;
 #[cfg(test)]
 #[path = "../build/patch.rs"]
@@ -267,6 +268,11 @@ pub use nodevice::no_device;
 /// ([`no_device`]).
 pub fn probes_lit_here() -> bool {
     screenprobes::lights()
+}
+/// Whether the title's rays are traced: not on a card without ray tracing 1.1, nor with `LARP_RAY_QUERIES=0`. Known once
+/// the host device is ([`no_device`]); true before.
+pub fn rays_traced() -> bool {
+    larp_shader::emit::host_ray_queries()
 }
 pub use titleviews::title_memory_view;
 /// For the runtime's changes of mapping (`larp-hle` xmem): `f`, a call

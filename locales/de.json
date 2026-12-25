@@ -331,7 +331,7 @@
     "setting.reflex.label": "NVIDIA Reflex",
     "setting.resolution.about": "Ausgabegröße des Titels: Fenster, Backbuffer und davon skalierte Ziele.",
     "setting.resolution.label": "Auflösung",
-    "setting.rt_directional_shadows.about": "Raytracing-Schatten der Sonne.",
+    "setting.rt_directional_shadows.about": "Raytracing-Schatten der Sonne. Bleibt auf einer Karte ohne Raytracing auf niedrig.",
     "setting.rt_directional_shadows.label": "RT-Sonnenschatten",
     "setting.rt_dynamic_shadows.about": "Raytracing-Schatten bewegter Objekte.",
     "setting.rt_dynamic_shadows.label": "RT-Dynamikschatten",

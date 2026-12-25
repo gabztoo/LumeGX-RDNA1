@@ -433,7 +433,7 @@
     "setting.reflex.label": "NVIDIA Reflex",
     "setting.resolution.about": "The size of the finished picture. With an upscaler on, the game draws smaller than this and is scaled up to it.",
     "setting.resolution.label": "Resolution",
-    "setting.rt_directional_shadows.about": "Ray-traced shadows of the sun.",
+    "setting.rt_directional_shadows.about": "Ray-traced shadows of the sun. Stays at low on a card without ray tracing.",
     "setting.rt_directional_shadows.label": "Ray-traced sun shadows",
     "setting.rt_dynamic_shadows.about": "Ray-traced shadows of moving objects.",
     "setting.rt_dynamic_shadows.label": "Ray-traced moving shadows",

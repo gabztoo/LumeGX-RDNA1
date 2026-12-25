@@ -331,7 +331,7 @@
     "setting.reflex.label": "NVIDIA Reflex",
     "setting.resolution.about": "Oyunun çıktı boyutu: pencere, arka tamponlar ve çıktıya göre ölçeklenen hedefler.",
     "setting.resolution.label": "Çözünürlük",
-    "setting.rt_directional_shadows.about": "Işın izlemeli güneş gölgeleri.",
+    "setting.rt_directional_shadows.about": "Işın izlemeli güneş gölgeleri. Işın izleme desteği olmayan kartta düşükte kalır.",
     "setting.rt_directional_shadows.label": "RT güneş gölgeleri",
     "setting.rt_dynamic_shadows.about": "Hareketli nesnelerin ışın izlemeli gölgeleri.",
     "setting.rt_dynamic_shadows.label": "RT dinamik gölgeler",
