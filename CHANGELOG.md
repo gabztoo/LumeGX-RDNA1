@@ -35,7 +35,22 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Launcher
 
+#### Changed
+- **Five tabs in place of nine: Home, Graphics, Controls, Game and More.** Quality and Display are under Graphics; Tools, Achievements, Community and Advanced are under More. PLAY stands along the top of every page. `Ctrl+1` to `Ctrl+5` open the tabs, `Ctrl+Page Up` and `Ctrl+Page Down` go through all pages.
+- **Home has the settings changed most in one list**, frame generation among them.
+- **Home names what is missing, and its button gets it.** Without a game folder or the Direct3D 12 Agility SDK the button says *Browse* or *Get it* in place of PLAY; the PLAY of the other pages carries a mark and does the same.
+- **Game is the folder, the status and the console.** The status is one line once everything is there, and opens to the rest. Discord, the music's volume and hiding the window are under More > Tools, which begins with the saves and the logs. More opens on Achievements.
+- **Quality shows a setting only where it does something**: sharpening with an upscaler, the FSR version with FSR, the rate with MVFG. *Keep F10* is now called *As set in the game*.
+- **The bottom bar says how things stand**: the graphics card, the version or a new one, and whether something is missing or the game is running.
+
+#### Added
+- **Controls shows the keyboard, the mouse, an Xbox controller and a DualSense, with every button to change.** Click a key or a button on the picture, or press it. Dead zones and stick sensitivity are set per controller, and layouts can be saved by name. A change is saved as it is made, with nothing to apply. An Xbox controller and a DualSense both light up on the picture as they are pressed. The keyboard's keys go to `controls.ini` as before, a controller's to `gamepads.ini` beside it, which larp reads when the game starts. The options that were on the page are under Game options.
+
+#### Removed
+- **The generated pictures** on Home, beside the settings, on Community and on the achievements in the launcher. Without a connection a game put in Steam has Steam's plain tile until the store's own pictures are fetched.
+
 #### Fixed
+- **A controller's layout counts with `SDL3.dll` too.** With that optional file in `bin`, larp read the controller through it and passed the changed buttons and dead zones by.
 - **Home's *Upscaling* list shows both of HelixSR's networks.** With Preset K installed beside Model E the list only said "(HelixSR)", and the choice between them stood on the Quality page alone. Each DLSS mode now has both next to it, and one click picks the mode and the network.
 
 ### F10 menu

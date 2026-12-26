@@ -2,7 +2,6 @@
 use crate::community::{self as feed, Item, Snapshot};
 #[derive(Default)]
 struct News {
-    art: Option<egui::TextureHandle>,
     data: Snapshot,
     busy: Option<Receiver<Option<Snapshot>>>,
     failed: bool,
@@ -85,7 +84,7 @@ fn label_cut(p: &egui::Painter, r: Rect, t: &str, f: FontId, color: Color32) {
 }
 fn tint(g: usize) -> Color32 {
     [
-        CORAL,
+        c::CORAL(),
         Color32::from_rgb(255, 131, 102),
         Color32::from_rgb(98, 201, 255),
         Color32::from_rgb(196, 145, 255),
@@ -106,14 +105,14 @@ fn source_button(ui: &egui::Ui, r: Rect, title: &str, url: &str, main: bool) {
             p,
             r,
             if resp.hovered() {
-                c::ACCENT_HOVER
+                c::ACCENT_HOVER()
             } else {
-                PINK
+                c::PINK()
             },
-            CORAL,
+            c::CORAL(),
         );
     } else {
-        panel(p, r, c::SUB, false, resp.hovered());
+        panel(p, r, c::SUB(), false, resp.hovered());
     }
     fit(
         p,
@@ -278,44 +277,12 @@ impl App {
         let short = r.height() < 540.;
         let w = r.width();
         let pad = if w < 1020. { 21. } else { 32. };
-        let hh = if short { 87. } else { 122. };
+        let hh = 52.;
         let banner = area(r.left(), r.top(), w, hh);
-        let texture = self
-            .news
-            .art
-            .get_or_insert_with(|| {
-                let pic = image::load_from_memory(include_bytes!("../assets/airwaves.jpg"))
-                    .unwrap()
-                    .into_rgba8();
-                ui.ctx().load_texture(
-                    "radio",
-                    egui::ColorImage::from_rgba_unmultiplied(
-                        [pic.width() as usize, pic.height() as usize],
-                        pic.as_raw(),
-                    ),
-                    egui::TextureOptions::LINEAR,
-                )
-            })
-            .id();
         let p = ui.painter();
         let left = r.left() + pad;
         let right = r.right() - pad;
         let cy = banner.center().y;
-        // The picture keeps its shape: the band of it the banner's shape takes, around the
-        // tower's dishes, cropped rather than squeezed.
-        let band = (1672. * hh / (941. * w)).min(1.);
-        let top = (0.40 - band / 2.).clamp(0., 1. - band);
-        p.image(texture, banner, area(0., top, 1., band), c::WHITE);
-        linear(p, banner, shade(255), shade(0), false);
-        linear(p, banner, shade(0), shade(132), true);
-        let title = self.tr("COMUNIDAD", "COMUNIDADE", "COMMUNITY");
-        txt(
-            p,
-            pos2(left, cy - 12.),
-            title,
-            face("poster", if short { 36. } else { 48. }),
-            c::WHITE,
-        );
         let last = &self.news.data.local;
         let when = if last.len() == 15 && last.is_ascii() {
             format!(
@@ -347,22 +314,22 @@ impl App {
             self.tr("Última consulta", "Última consulta", "Last checked")
         };
         let dot = if busy {
-            GOLD
+            c::GOLD()
         } else if self.news.failed || self.news.data.missed > 0 {
-            CORAL
+            c::CORAL()
         } else {
-            c::GOOD
+            c::GOOD()
         };
-        let y = cy + if short { 21. } else { 28. };
+        let y = cy;
         p.circle_filled(pos2(left + 4., y), 3.7, dot);
         txt(
             p,
             pos2(left + 17., y),
             &format!("GitHub   /   LumeGX-RDNA1      ·      {state}   {when}"),
             face("semibold", 12.5),
-            c::TEXT,
+            c::TEXT(),
         );
-        let refresh = area(right - 159., cy - 20., 159., 40.);
+        let refresh = area(right - 159., cy - 17., 159., 34.);
         let resp = hit(ui, refresh, "fetch");
         let remain = self
             .news
@@ -377,15 +344,15 @@ impl App {
         p.rect_filled(
             refresh,
             9.,
-            if resp.hovered() { c::FIELD } else { shade(226) },
+            if resp.hovered() { c::FIELD() } else { c::CARD() },
         );
-        p.rect_stroke(refresh, 9., Stroke::new(1., white(70)), StrokeKind::Inside);
+        p.rect_stroke(refresh, 9., Stroke::new(1., c::FIELD_LINE()), StrokeKind::Inside);
         center(
             p,
             refresh.left_center() + vec2(23., 0.),
             "\u{e72c}",
             icon(12.),
-            CORAL,
+            c::CORAL(),
         );
         let caption = if busy {
             self.tr("Cargando…", "Carregando…", "Loading…").to_string()
@@ -417,17 +384,17 @@ impl App {
             self.news.tab = 0;
         }
         if lab_left {
-            let lab_btn=area(refresh.left()-174.,refresh.top(),162.,40.);
+            let lab_btn=area(refresh.left()-174.,refresh.top(),162.,34.);
             let lr=hit(ui,lab_btn,"open-lab");
-            p.rect_filled(lab_btn,9.,if lr.hovered(){c::FIELD}else{c::CARD});
-            p.rect_stroke(lab_btn,9.,Stroke::new(1.,if self.news.tab==5{CORAL}else{c::FIELD_LINE}),StrokeKind::Inside);
-            center(p,lab_btn.left_center()+vec2(21.,0.),"\u{e74e}",icon(14.),CORAL);
+            p.rect_filled(lab_btn,9.,if lr.hovered(){c::FIELD()}else{c::CARD()});
+            p.rect_stroke(lab_btn,9.,Stroke::new(1.,if self.news.tab==5{c::CORAL()}else{c::FIELD_LINE()}),StrokeKind::Inside);
+            center(p,lab_btn.left_center()+vec2(21.,0.),"\u{e74e}",icon(14.),c::CORAL());
             center(p,lab_btn.center()+vec2(9.,0.),self.lab_title(),face("head",14.),c::WHITE);
             if lr.clicked(){
                 self.news.tab=5;self.news.reset();
             }
         }
-        let nav = area(left, banner.bottom() + 9., right - left, 42.);
+        let nav = area(left, banner.bottom(), right - left, 42.);
         let names = [
             self.tr("Resumen", "Resumo", "Overview"),
             self.tr("Versiones", "Versões", "Releases"),
@@ -458,7 +425,7 @@ impl App {
                     if active {
                         tint(i).gamma_multiply(0.18)
                     } else {
-                        c::FIELD
+                        c::FIELD()
                     },
                 );
             }
@@ -467,12 +434,12 @@ impl App {
                 tab.center(),
                 name,
                 font,
-                if active { tint(i) } else { c::TEXT },
+                if active { tint(i) } else { c::TEXT() },
             );
             x += width + 3.;
         }
         if self.news.tab==5 {
-            txt(p,pos2(x+10.,nav.center().y),self.lab_title(),strong(),CORAL);
+            txt(p,pos2(x+10.,nav.center().y),self.lab_title(),strong(),c::CORAL());
             self.lab_home(ui,Rect::from_min_max(pos2(left,nav.bottom()+7.),pos2(right,r.bottom()-12.)));
             return;
         }
@@ -488,17 +455,17 @@ impl App {
             gpu,
             8.,
             if only {
-                c::ACCENT
+                c::ACCENT()
             } else if h.hovered() {
-                c::FIELD
+                c::FIELD()
             } else {
-                c::CARD
+                c::CARD()
             },
         );
         p.rect_stroke(
             gpu,
             8.,
-            Stroke::new(1., if only { c::ACCENT } else { c::FIELD_LINE }),
+            Stroke::new(1., if only { c::ACCENT() } else { c::FIELD_LINE() }),
             StrokeKind::Inside,
         );
         center(
@@ -506,14 +473,14 @@ impl App {
             gpu.left_center() + vec2(16., 0.),
             if only { "\u{e73e}" } else { "\u{e71c}" },
             icon(10.),
-            c::TEXT,
+            c::TEXT(),
         );
         center(
             p,
             gpu.center() + vec2(11., 0.),
             if model.is_empty() { self.tr("Con GPU","Com GPU","GPU reports") } else { &model },
             face("semibold", 12.5),
-            c::TEXT,
+            c::TEXT(),
         );
         let sr = area(
             x.max(gpu.left() - 253.),
@@ -574,9 +541,9 @@ impl App {
                         b,
                         6.,
                         if chosen {
-                            c::GOOD.gamma_multiply(0.13)
+                            c::GOOD().gamma_multiply(0.13)
                         } else {
-                            c::FIELD
+                            c::FIELD()
                         },
                     );
                 }
@@ -585,7 +552,7 @@ impl App {
                     b.center(),
                     key,
                     strong(),
-                    if chosen { c::GOOD } else { c::SUB },
+                    if chosen { c::GOOD() } else { c::SUB() },
                 );
                 fx += w + 5.;
             }
@@ -685,7 +652,7 @@ impl App {
             },
             &heading,
             face("head", 12.),
-            if topic != 0 { CORAL } else { c::SUB },
+            if topic != 0 { c::CORAL() } else { c::SUB() },
         );
         if topic != 0 && hit(ui, label.expand(5.), "back").clicked() {
             self.news.reset();
@@ -712,7 +679,7 @@ impl App {
                 pos2(r.center().x, top + height / 2.),
                 msg,
                 face("head", 17.),
-                c::SUB,
+                c::SUB(),
             );
             return;
         }
@@ -738,11 +705,11 @@ impl App {
                             rr,
                             10.,
                             if active {
-                                c::FIELD
+                                c::FIELD()
                             } else if res.hovered() {
-                                c::FIELD_HOVER
+                                c::FIELD_HOVER()
                             } else {
-                                c::CARD
+                                c::CARD()
                             },
                         );
                         if active {
@@ -770,7 +737,7 @@ impl App {
                             Align2::RIGHT_CENTER,
                             date,
                             desc(),
-                            c::SUB,
+                            c::SUB(),
                         );
                         let author = if item.group == 3 {
                             format!(
@@ -791,14 +758,14 @@ impl App {
                             ),
                             &author,
                             desc(),
-                            c::SUB,
+                            c::SUB(),
                         );
                         label_cut(
                             p,
                             area(x, cy, rr.right() - x - 15., 25.),
                             &self.news_title(item),
                             face("semibold", 15.5),
-                            c::TEXT,
+                            c::TEXT(),
                         );
                         if res.clicked() {
                             self.news.selected = item.url.clone();
@@ -816,7 +783,7 @@ impl App {
         {
             let mut open_topic = None;
             let p = ui.painter();
-            panel(p, detail, c::SUB, false, false);
+            panel(p, detail, c::SUB(), false, false);
             let inside = detail.shrink2(vec2(21., 15.));
             let a = tint(item.group);
             let link = area(inside.left(), inside.bottom() - 36., inside.width(), 36.);
@@ -922,7 +889,7 @@ impl App {
                         ui.label(
                             RichText::new(format!("@{}{}", item.by, gpu))
                                 .font(face("semibold", 13.))
-                                .color(c::SUB),
+                                .color(c::SUB()),
                         );
                         ui.add_space(5.);
                         ui.separator();
@@ -936,7 +903,7 @@ impl App {
                                 egui::Label::new(
                                     RichText::new(note)
                                         .font(face("semibold", 15.))
-                                        .color(c::TEXT),
+                                        .color(c::TEXT()),
                                 )
                                 .wrap(),
                             );
@@ -947,7 +914,7 @@ impl App {
                                 if ui.link(RichText::new(link).color(a)).clicked(){paths::open("https://github.com/gabztoo/LumeGX-RDNA1/issues/28#issuecomment-7655574661");}
                                 ui.add_space(5.);
                             }
-                            if item.tag=="crash" {ui.add(egui::Label::new(RichText::new(&item.title).font(desc()).color(c::SUB)).wrap()); ui.add_space(6.);}
+                            if item.tag=="crash" {ui.add(egui::Label::new(RichText::new(&item.title).font(desc()).color(c::SUB())).wrap()); ui.add_space(6.);}
                         if !item.body.is_empty() {
                             let subtitle = match item.group {
                                 3 => self.tr(
@@ -971,7 +938,7 @@ impl App {
                                 egui::Label::new(
                                     RichText::new(&item.body)
                                         .font(body())
-                                        .color(if note.is_empty() { c::TEXT } else { c::SUB }),
+                                        .color(if note.is_empty() { c::TEXT() } else { c::SUB() }),
                                 )
                                 .wrap(),
                             );

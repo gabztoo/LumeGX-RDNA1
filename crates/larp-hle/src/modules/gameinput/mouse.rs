@@ -825,7 +825,7 @@ fn place_key(path: &std::path::Path) -> String {
     path.to_string_lossy().replace('/', "\\").to_lowercase()
 }
 
-fn default_controls_save_path() -> PathBuf {
+pub(super) fn default_controls_save_path() -> PathBuf {
     if let Ok(explicit) = std::env::var("LARP_CONTROLS_INI") {
         let trimmed = explicit.trim();
         if !trimmed.is_empty() {
@@ -4107,6 +4107,20 @@ mod tests {
         let bound = bound_keys_of(&cfg);
         assert_eq!(keys_of(&bound, C::Y), vec![b'F']);
         assert_eq!(keys_of(&bound, C::RightTrigger), vec![0x01]);
+    }
+
+    /// The launcher's Controls page offers no key and no action that is not known here.
+    #[test]
+    fn the_launchers_keys_and_layout_are_the_games() {
+        let page = include_str!("../../../../../apps/larp-launcher/src/layout.rs");
+        let keys = page.split("const KEYS: &str = \"").nth(1).unwrap().split('"').next().unwrap();
+        for key in keys.split_whitespace().filter(|k| *k != "none") {
+            assert!(parse_vk(key).is_some(), "{key}");
+        }
+        let layout = page.split("const CLASSIC: &[(&str, &str)] = &[").nth(1).unwrap().split("\n];").next().unwrap();
+        let theirs: Vec<Vec<&str>> = layout.lines().map(str::trim).filter(|l| l.starts_with("(\"")).map(|l| l.split('"').skip(1).step_by(2).collect()).collect();
+        let ours: Vec<Vec<&str>> = CLASSIC_PRESET.iter().map(|&(k, v)| vec![k, v]).collect();
+        assert_eq!(theirs, ours);
     }
 
     #[test]

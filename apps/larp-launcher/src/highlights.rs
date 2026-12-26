@@ -45,7 +45,7 @@ const FEATURES: &[Feature] = &[
         kind: ChangeKind::New,
     },
     Feature {
-        page: 0,
+        page: 5,
         key: "discord",
         revision: "3.1.1",
         kind: ChangeKind::New,
@@ -196,11 +196,11 @@ impl Feature {
             badge.center() - vec2(7., 0.),
             self.kind.label(lang),
             face("head", 10.),
-            c::BASE,
+            c::BASE(),
         );
         let cross = badge.right_center() - vec2(12., 0.);
         for d in [vec2(3., 3.), vec2(3., -3.)] {
-            p.line_segment([cross - d, cross + d], Stroke::new(1.5, c::BASE));
+            p.line_segment([cross - d, cross + d], Stroke::new(1.5, c::BASE()));
         }
         response.clicked()
     }
@@ -297,7 +297,7 @@ mod highlight_tests {
                     let text = f.kind.label(lang);
                     let size = ui
                         .painter()
-                        .layout_no_wrap(text.into(), face("head", 10.), c::BASE)
+                        .layout_no_wrap(text.into(), face("head", 10.), c::BASE())
                         .size();
                     assert!(size.x + 29. <= width, "{text}: {}", size.x);
                 }

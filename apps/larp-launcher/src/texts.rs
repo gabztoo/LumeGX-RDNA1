@@ -64,7 +64,7 @@ impl Lang {
     }
 }
 
-static ES: [(&str, &str); 351] = [
+static ES: [(&str, &str); 350] = [
     ("achievement_popup", "Aviso en el juego"),
     ("achievement_popup_note", "Muestra un aviso con sonido sobre el juego al desbloquear un logro. Se guardan igual con esto apagado."),
     ("agility_missing", "Falta este componente obligatorio"),
@@ -97,9 +97,9 @@ static ES: [(&str, &str); 351] = [
     ("beta_apply", "Aplicar"),
     ("beta_defer", "Diferir la preparación de mallas"),
     ("beta_defer_note", "Aplica las canalizaciones al ejecutar cada lote. Si desaparecen objetos, desactiva esta opción y reinicia el juego."),
-    ("beta_keep", "Conservar F10"),
+    ("beta_keep", "Como en el juego"),
     ("beta_lod", "Detalle del mundo (LOD)"),
-    ("beta_lod_note", "50% reduce el detalle lejano. Conservar F10 respeta tu selección en el juego."),
+    ("beta_lod_note", "50% reduce el detalle lejano. «Como en el juego» respeta tu selección en el juego."),
     ("beta_profile", "Perfil de 16 GB y 4 núcleos"),
     ("beta_profile_note", "Series S sin bordes, DLSS equilibrado si está disponible o FSR equilibrado, nitidez 20%, LOD 50%, texturas −1, presupuesto de streaming e hilos de grabación automáticos y 30 FPS sin generación. Mantiene tu resolución."),
     ("beta_reuse", "Reutilizar el estado de las mallas"),
@@ -241,7 +241,6 @@ static ES: [(&str, &str); 351] = [
     ("m_share_no_game", "Selecciona primero la carpeta en Juego. Los ajustes de F10 se guardan con los datos del juego."),
     ("m_update_bad", "No se instaló la actualización. {0}"),
     ("m_zip_copied", "El ZIP de los registros está copiado: pégalo con Ctrl+V en el formulario de GitHub o en Discord. También queda abierta la carpeta donde está."),
-    ("missing", "Revisar instalación"),
     ("music_toggle", "Música"),
     ("no_fsr", "Faltan las DLL de FSR en bin\\fsr. Se usará el suavizado del juego. Consulta Juego."),
     ("not_found", "Sin detectar"),
@@ -410,15 +409,15 @@ static ES: [(&str, &str); 351] = [
     ("window", "Modo de ventana"),
     ("window_note", "Alt + Intro cambia el modo durante la partida."),
     ("world_crowd", "Peatones"),
-    ("world_crowd_note", "Escala la densidad de peatones ambientales: menos que simular y dibujar en zonas concurridas. Conservar F10 respeta la elección del juego."),
+    ("world_crowd_note", "Escala la densidad de peatones ambientales: menos que simular y dibujar en zonas concurridas. «Como en el juego» respeta la elección del juego."),
     ("world_draw", "Distancia de dibujo"),
-    ("world_draw_note", "Escala la distancia del detalle de objetos y hierba; por debajo del 100% hay menos dibujos por fotograma. Conservar F10 respeta la elección del juego. Con esto, deja el detalle del mundo (LOD) en Predeterminado."),
+    ("world_draw_note", "Escala la distancia del detalle de objetos y hierba; por debajo del 100% hay menos dibujos por fotograma. «Como en el juego» respeta la elección del juego. Con esto, deja el detalle del mundo (LOD) en Predeterminado."),
     ("world_traffic", "Tráfico"),
-    ("world_traffic_note", "Escala la densidad de vehículos en la calzada y aparcados. Conservar F10 respeta la elección del juego."),
+    ("world_traffic_note", "Escala la densidad de vehículos en la calzada y aparcados. «Como en el juego» respeta la elección del juego."),
     ("xess_missing", "Sin instalar o incompleto. Descarga 73 MB para usar Intel XeSS (reescalado y generación de fotogramas)."),
 ];
 
-static EN: [(&str, &str); 351] = [
+static EN: [(&str, &str); 350] = [
     ("achievement_popup", "Popup in the game"),
     ("achievement_popup_note", "Shows a popup with a chime over the game when an achievement unlocks. They are kept all the same with this off."),
     ("agility_missing", "missing (required)"),
@@ -451,9 +450,9 @@ static EN: [(&str, &str); 351] = [
     ("beta_apply", "Apply"),
     ("beta_defer", "Defer mesh pipelines"),
     ("beta_defer_note", "Sets pipelines when the batch runs. If geometry disappears, turn this off and restart the game."),
-    ("beta_keep", "Keep F10"),
+    ("beta_keep", "As set in the game"),
     ("beta_lod", "World detail (LOD)"),
-    ("beta_lod_note", "50% reduces distant detail. Keep F10 preserves your choice."),
+    ("beta_lod_note", "50% reduces distant detail. “As set in the game” preserves your choice."),
     ("beta_profile", "16 GB profile · 4 cores"),
     ("beta_profile_note", "Borderless Series S, Balanced DLSS if available or Balanced FSR, 20% sharpening, 50% LOD, textures −1, automatic streaming budget and recording threads, and 30 FPS without frame generation. Keeps your resolution."),
     ("beta_reuse", "Reuse mesh state"),
@@ -595,7 +594,6 @@ static EN: [(&str, &str); 351] = [
     ("m_share_no_game", "Choose the game folder first (Game tab): F10's settings are kept with the game's data."),
     ("m_update_bad", "The update was not installed: {0}"),
     ("m_zip_copied", "The logs' zip is copied: paste it with Ctrl+V into the GitHub form or into Discord. The folder holding it is open too."),
-    ("missing", "Something is missing: see Game"),
     ("music_toggle", "Music"),
     ("no_fsr", "No FSR DLLs in bin\\fsr: the game's own anti-aliasing is used (see Game)."),
     ("not_found", "not found"),
@@ -764,15 +762,15 @@ static EN: [(&str, &str); 351] = [
     ("window", "Window mode"),
     ("window_note", "Alt+Enter switches while playing"),
     ("world_crowd", "Pedestrians"),
-    ("world_crowd_note", "Scales ambient pedestrian density: fewer to simulate and draw in busy areas. Keep F10 leaves the in-game choice alone."),
+    ("world_crowd_note", "Scales ambient pedestrian density: fewer to simulate and draw in busy areas. “As set in the game” leaves the in-game choice alone."),
     ("world_draw", "Draw distance"),
-    ("world_draw_note", "Scales the distance of object and grass detail; below 100% fewer draws a frame. Keep F10 leaves the in-game choice alone. With this, leave World detail (LOD) on Default."),
+    ("world_draw_note", "Scales the distance of object and grass detail; below 100% fewer draws a frame. “As set in the game” leaves the in-game choice alone. With this, leave World detail (LOD) on Default."),
     ("world_traffic", "Traffic"),
-    ("world_traffic_note", "Scales road and parked vehicle density. Keep F10 leaves the in-game choice alone."),
+    ("world_traffic_note", "Scales road and parked vehicle density. “As set in the game” leaves the in-game choice alone."),
     ("xess_missing", "not there or incomplete: Get it (73 MB) for the Intel XeSS upscaler and frame generation choices"),
 ];
 
-static PT: [(&str, &str); 351] = [
+static PT: [(&str, &str); 350] = [
     ("achievement_popup", "Aviso no jogo"),
     ("achievement_popup_note", "Mostra um aviso com som sobre o jogo quando uma conquista desbloqueia. Elas são guardadas mesmo com isto desligado."),
     ("agility_missing", "faltando (obrigatório)"),
@@ -805,9 +803,9 @@ static PT: [(&str, &str); 351] = [
     ("beta_apply", "Aplicar"),
     ("beta_defer", "Adiar pipelines de malhas"),
     ("beta_defer_note", "Aplica os pipelines ao executar o lote. Se objetos sumirem, desative a opção e reinicie o jogo."),
-    ("beta_keep", "Manter F10"),
+    ("beta_keep", "Como no jogo"),
     ("beta_lod", "Detalhe do cenário (LOD)"),
-    ("beta_lod_note", "50% reduz detalhes distantes. Manter F10 preserva sua escolha."),
+    ("beta_lod_note", "50% reduz detalhes distantes. “Como no jogo” preserva sua escolha."),
     ("beta_profile", "Perfil de 16 GB · 4 núcleos"),
     ("beta_profile_note", "Series S sem bordas, DLSS Balanceado se disponível ou FSR Balanceado, nitidez 20%, LOD 50%, texturas −1, orçamento de streaming e threads de gravação automáticos e 30 FPS sem geração de quadros. Mantém a resolução."),
     ("beta_reuse", "Reuso de estado das malhas"),
@@ -949,7 +947,6 @@ static PT: [(&str, &str); 351] = [
     ("m_share_no_game", "Escolha a pasta do jogo primeiro (aba Jogo): os ajustes do F10 ficam junto dos dados do jogo."),
     ("m_update_bad", "A atualização não foi instalada: {0}"),
     ("m_zip_copied", "O zip dos logs foi copiado: cole com Ctrl+V no formulário do GitHub ou no Discord. A pasta onde ele está também fica aberta."),
-    ("missing", "Falta algo: veja Jogo"),
     ("music_toggle", "Música"),
     ("no_fsr", "Sem as DLLs do FSR em bin\\fsr: usa o antialiasing do próprio jogo (veja Jogo)."),
     ("not_found", "não encontrado"),
@@ -1118,11 +1115,11 @@ static PT: [(&str, &str); 351] = [
     ("window", "Modo de janela"),
     ("window_note", "Alt+Enter alterna durante o jogo"),
     ("world_crowd", "Pedestres"),
-    ("world_crowd_note", "Escala a densidade de pedestres ambientes: menos para simular e desenhar em áreas movimentadas. Manter F10 preserva a escolha do jogo."),
+    ("world_crowd_note", "Escala a densidade de pedestres ambientes: menos para simular e desenhar em áreas movimentadas. “Como no jogo” preserva a escolha do jogo."),
     ("world_draw", "Distância de desenho"),
-    ("world_draw_note", "Escala a distância do detalhe de objetos e grama; abaixo de 100% há menos desenhos por quadro. Manter F10 preserva a escolha do jogo. Com isto, deixe o detalhe do cenário (LOD) em Padrão."),
+    ("world_draw_note", "Escala a distância do detalhe de objetos e grama; abaixo de 100% há menos desenhos por quadro. “Como no jogo” preserva a escolha do jogo. Com isto, deixe o detalhe do cenário (LOD) em Padrão."),
     ("world_traffic", "Trânsito"),
-    ("world_traffic_note", "Escala a densidade de veículos na pista e estacionados. Manter F10 preserva a escolha do jogo."),
+    ("world_traffic_note", "Escala a densidade de veículos na pista e estacionados. “Como no jogo” preserva a escolha do jogo."),
     ("xess_missing", "ausente ou incompleto: Baixar (73 MB) para o upscaler e a geração de quadros Intel XeSS"),
 ];
 

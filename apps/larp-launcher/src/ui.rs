@@ -17,32 +17,65 @@ use crate::texts::{Lang, fmt, text};
 use crate::update::{self, Progress, Release};
 use crate::{deps, lab, play, profiles, services, settings_check, support};
 
+/// The window's two looks: LumeGX (purple and pink) and Ember (black and burnt orange). Which one is
+/// each thread's own, as only the window's thread paints.
 mod ui_colors {
     use eframe::egui::Color32;
-    pub const BASE: Color32 = Color32::from_rgb(16,14,25);
+    use std::cell::Cell;
 
-    pub const PAGE: Color32 = Color32::from_rgb(16,14,25);
-    pub const CARD: Color32 = Color32::from_rgb(28,25,41);
-    pub const CARD_LINE: Color32 = Color32::from_rgb(49,42,62);
-    pub const FIELD: Color32 = Color32::from_rgb(43,37,58);
-    pub const FIELD_HOVER: Color32 = Color32::from_rgb(66,52,77);
-    pub const FIELD_DOWN: Color32 = Color32::from_rgb(56,38,58);
-    pub const FIELD_LINE: Color32 = Color32::from_rgb(74,64,91);
-    pub const FIELD_OFF: Color32 = Color32::from_rgb(28, 28, 42);
-    pub const TEXT: Color32 = Color32::from_rgb(249,247,254);
-    pub const SUB: Color32 = Color32::from_rgb(184,178,200);
-    pub const DIM: Color32 = Color32::from_rgb(140,134,157);
-    pub const WHITE: Color32 = Color32::from_rgb(255, 255, 255);
-    pub const LINE: Color32 = Color32::from_rgb(51,41,63);
-    pub const ACCENT: Color32 = Color32::from_rgb(252,57,103);
-    pub const ACCENT_HOVER: Color32 = Color32::from_rgb(255,99,127);
-    pub const ACCENT_DOWN: Color32 = Color32::from_rgb(222,42,92);
-    pub const OFF: Color32 = Color32::from_rgb(52, 52, 74);
-    pub const FOCUS: Color32 = Color32::from_rgb(255,132,102);
-    pub const GOOD: Color32 = Color32::from_rgb(86,224,176);
-    pub const WARN: Color32 = Color32::from_rgb(255, 190, 70);
-    pub const BAD: Color32 = Color32::from_rgb(255, 92, 122);
-    pub const BANNER_TEXT: Color32 = Color32::from_rgb(208, 206, 228);
+    thread_local! {
+        static EMBER: Cell<bool> = const { Cell::new(false) };
+    }
+
+    pub fn ember() -> bool {
+        EMBER.get()
+    }
+
+    /// Takes effect with [`super::style`].
+    pub fn set_ember(on: bool) {
+        EMBER.set(on);
+    }
+
+    pub const WHITE: Color32 = Color32::WHITE;
+
+    macro_rules! looks {
+        ($($name:ident: $lumegx:tt, $ember:tt;)*) => {$(
+            #[allow(non_snake_case)]
+            pub fn $name() -> Color32 {
+                let (r, g, b) = if ember() { $ember } else { $lumegx };
+                Color32::from_rgb(r, g, b)
+            }
+        )*};
+    }
+    looks! {
+        BASE: (16, 14, 25), (16, 16, 18);
+        PAGE: (16, 14, 25), (12, 12, 14);
+        CARD: (28, 25, 41), (27, 27, 30);
+        CARD_LINE: (49, 42, 62), (48, 48, 52);
+        FIELD: (43, 37, 58), (40, 40, 44);
+        FIELD_HOVER: (66, 52, 77), (57, 57, 62);
+        FIELD_DOWN: (56, 38, 58), (67, 43, 35);
+        FIELD_LINE: (74, 64, 91), (69, 69, 75);
+        FIELD_OFF: (28, 28, 42), (23, 23, 26);
+        TEXT: (249, 247, 254), (246, 245, 243);
+        SUB: (184, 178, 200), (194, 193, 196);
+        DIM: (140, 134, 157), (160, 159, 164);
+        LINE: (51, 41, 63), (48, 48, 52);
+        ACCENT: (252, 57, 103), (198, 57, 29);
+        ACCENT_HOVER: (255, 99, 127), (234, 74, 35);
+        ACCENT_DOWN: (222, 42, 92), (174, 48, 23);
+        OFF: (52, 52, 74), (71, 71, 76);
+        FOCUS: (255, 132, 102), (255, 137, 90);
+        GOOD: (86, 224, 176), (86, 224, 176);
+        WARN: (255, 190, 70), (255, 190, 70);
+        BAD: (255, 92, 122), (255, 115, 90);
+        BANNER_TEXT: (208, 206, 228), (214, 214, 216);
+        CORAL: (255, 111, 89), (255, 126, 80);
+        PINK: (252, 38, 103), (207, 51, 25);
+        GOLD: (255, 178, 98), (255, 178, 98);
+        PLAY_END: (255, 103, 54), (221, 71, 24);
+        GLOW: (255, 118, 146), (255, 99, 55);
+    }
 }
 use ui_colors as c;
 
@@ -95,7 +128,12 @@ pub fn fonts(ctx: &egui::Context) {
     let impact=load("impact",&["impact.ttf","seguibl.ttf"]);
     let italic=load("italic",&["seguibli.ttf","segoeuiz.ttf"]);
     let icons = load("icons", &["SegoeIcons.ttf", "segmdl2.ttf"]);
-    let fallback: Vec<String> = defs.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
+    // The arrows and the DualSense's signs on Controls.
+    let symbols = load("symbols", &["seguisym.ttf"]);
+    let mut fallback: Vec<String> = defs.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
+    if symbols {
+        fallback.push("symbols".into());
+    }
     let with = |first: &[&str]| -> Vec<String> { first.iter().map(|s| (*s).to_owned()).chain(fallback.iter().cloned()).collect() };
     if ui {
         defs.families.insert(FontFamily::Proportional, with(&["segoe"]));
@@ -135,27 +173,27 @@ pub fn style(ctx: &egui::Context) {
         v.dark_mode=true;
         v.widgets.open.fg_stroke=Stroke::new(1.0,c::WHITE);
 
-        v.panel_fill = c::PAGE;
-        v.window_fill = c::CARD;
-        v.extreme_bg_color = c::FIELD;
-        v.override_text_color = Some(c::TEXT);
-        v.selection.bg_fill = c::ACCENT;
+        v.panel_fill = c::PAGE();
+        v.window_fill = c::CARD();
+        v.extreme_bg_color = c::FIELD();
+        v.override_text_color = Some(c::TEXT());
+        v.selection.bg_fill = c::ACCENT();
         v.selection.stroke = Stroke::new(1.0, c::WHITE);
-        v.widgets.inactive.weak_bg_fill = c::FIELD;
-        v.widgets.inactive.bg_fill = c::FIELD;
-        v.widgets.inactive.bg_stroke = Stroke::new(1.0, c::FIELD_LINE);
+        v.widgets.inactive.weak_bg_fill = c::FIELD();
+        v.widgets.inactive.bg_fill = c::FIELD();
+        v.widgets.inactive.bg_stroke = Stroke::new(1.0, c::FIELD_LINE());
         v.widgets.inactive.corner_radius = CornerRadius::same(10);
-        v.widgets.hovered.weak_bg_fill = c::FIELD_HOVER;
-        v.widgets.hovered.bg_fill = c::FIELD_HOVER;
-        v.widgets.hovered.bg_stroke = Stroke::new(1.0, c::FIELD_LINE);
+        v.widgets.hovered.weak_bg_fill = c::FIELD_HOVER();
+        v.widgets.hovered.bg_fill = c::FIELD_HOVER();
+        v.widgets.hovered.bg_stroke = Stroke::new(1.0, c::FIELD_LINE());
         v.widgets.hovered.corner_radius = CornerRadius::same(10);
-        v.widgets.active.weak_bg_fill = c::FIELD_DOWN;
-        v.widgets.active.bg_fill = c::FIELD_DOWN;
-        v.widgets.active.bg_stroke = Stroke::new(1.0, c::FOCUS);
+        v.widgets.active.weak_bg_fill = c::FIELD_DOWN();
+        v.widgets.active.bg_fill = c::FIELD_DOWN();
+        v.widgets.active.bg_stroke = Stroke::new(1.0, c::FOCUS());
         v.widgets.active.corner_radius = CornerRadius::same(10);
-        v.widgets.open.weak_bg_fill = c::FIELD;
-        v.widgets.open.bg_stroke = Stroke::new(1.0, c::FOCUS);
-        v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, c::CARD_LINE);
+        v.widgets.open.weak_bg_fill = c::FIELD();
+        v.widgets.open.bg_stroke = Stroke::new(1.0, c::FOCUS());
+        v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, c::CARD_LINE());
         s.spacing.item_spacing = vec2(8.0, 5.0);
         s.spacing.button_padding = vec2(12.0, 6.0);
         s.spacing.interact_size = vec2(40.0, 32.0);
@@ -230,6 +268,15 @@ struct Task {
     done: Receiver<Result<Vec<String>, String>>,
 }
 
+/// What keeps the game from starting (see [`App::lacking`]).
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Lack {
+    Layer,
+    /// The game's folder: none chosen, or no whole game in it.
+    Folder,
+    Agility,
+}
+
 /// What an answer leads to.
 enum Then {
     LabProgress(Box<lab::progress::Plan>),
@@ -292,6 +339,7 @@ struct Dialog {
 
 type SharedSettingsResult = Option<(PathBuf, Result<String, Option<String>>)>;
 pub struct App {
+    deck: deck::Deck,
     highlights: Highlights,
     hub: Hub,
     news: News,
@@ -299,12 +347,7 @@ pub struct App {
     /// Started by Steam's shortcut, and something was in the way of the game: PLAY is pressed
     /// once the window is there, so that it says what.
     pub play_first: bool,
-    gallery: Option<egui::TextureHandle>,
     console_icons: Option<egui::TextureHandle>,
-    /// Home's coast art, alive (palms, clouds, water, birds): made at Home's first paint.
-    /// None with `hero_tried` set: its art did not load, and the still picture is shown.
-    hero: Option<lumegx_hero::HeroScene>,
-    hero_tried: bool,
     /// The opening: when it began (set at the first frame), and whether it is over.
     intro: Option<f64>,
     /// A Chinese font of Windows' has been added to the window's fonts (only when asked for:
@@ -350,6 +393,8 @@ pub struct App {
     /// Whether the shader cache holds anything (Status). Not its size: a cache of millions of
     /// files takes a minute to add up, and the window stood still for it.
     cache_filled: Option<bool>,
+    /// Status shown whole though nothing in it needs the player.
+    status_open: bool,
     /// Whether Status tells of Windows' Developer Mode, and the variables that was judged by;
     /// looked at again when the window comes back to the front.
     dev_hint: Option<(bool, String)>,
@@ -443,15 +488,13 @@ impl App {
         });
         let check = if !root.packaged { Check::Dev } else { Check::Idle };
         App {
+            deck: Default::default(),
             highlights: Highlights::load(&root.dir, first_open),
             hub: Hub::new(&root),
             news: News::default(),
             trophies: Trophies::default(),
             play_first: false,
-            gallery: None,
             console_icons: None,
-            hero: None,
-            hero_tried: false,
             intro: None,
             cjk: false,
             intro_done: false,
@@ -489,6 +532,7 @@ impl App {
             check,
             task: None,
             cache_filled: None,
+            status_open: false,
             dev_hint: None,
             swaps: Vec::new(),
             swaps_rx: Self::check_swaps(&root),
@@ -584,20 +628,20 @@ impl App {
         let mut selected = None;
         let mut skip = false;
         let (mark, color) = match d.kind {
-            Kind::Info => ("i", c::SUB),
-            Kind::Question => ("?", c::SUB),
+            Kind::Info => ("i", c::SUB()),
+            Kind::Question => ("?", c::SUB()),
             Kind::Warning => ("!", Color32::from_rgb(232, 170, 60)),
-            Kind::Error => ("!", c::ACCENT),
+            Kind::Error => ("!", c::ACCENT()),
         };
         let mut answer: Option<u8> = None;
         let three = d.three.as_ref().map(|(l, _)| l.clone());
-        let frame = egui::Frame::new().fill(c::CARD).stroke(Stroke::new(1.0, c::CARD_LINE)).corner_radius(CornerRadius::same(8)).inner_margin(egui::Margin::same(20));
+        let frame = egui::Frame::new().fill(c::CARD()).stroke(Stroke::new(1.0, c::CARD_LINE())).corner_radius(CornerRadius::same(8)).inner_margin(egui::Margin::same(20));
         let shown = egui::Modal::new(egui::Id::unique("dialog")).frame(frame).backdrop_color(Color32::from_black_alpha(150)).show(ctx, |ui| {
             let w = (ctx.content_rect().width() - 120.0).clamp(280.0, 560.0);
             ui.set_width(w);
             if notice {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("\u{e895}").font(icon(19.)).color(c::ACCENT));
+                    ui.label(RichText::new("\u{e895}").font(icon(19.)).color(c::ACCENT()));
                     ui.add_space(4.);
                     ui.label(RichText::new(&d.text).font(head_font(15.)).color(c::WHITE));
                 });
@@ -605,7 +649,7 @@ impl App {
                 ui.horizontal_top(|ui| {
                     ui.label(RichText::new(mark).font(head_font(22.0)).color(color));
                     ui.add_space(10.0);
-                    ui.add(egui::Label::new(RichText::new(&d.text).font(body()).color(c::TEXT)).wrap());
+                    ui.add(egui::Label::new(RichText::new(&d.text).font(body()).color(c::TEXT())).wrap());
                 });
             }
             ui.add_space(16.0);
@@ -615,7 +659,7 @@ impl App {
                     "La versión anterior queda en Vista-backups. El lanzador se vuelve a abrir solo.",
                     "A versão anterior fica em Vista-backups. O launcher abre de novo sozinho.",
                     "The previous version stays in Vista-backups. The launcher opens again by itself.",
-                )).font(desc()).color(c::SUB));
+                )).font(desc()).color(c::SUB()));
                 ui.add_space(12.);
             }
             // As tall as the buttons (a layout of its own would take the height left).
@@ -647,7 +691,7 @@ impl App {
                 }
                 if notice {
                     ui.add_space(8.0);
-                    skip = ui.link(RichText::new(self.tr("Omitir esta versión", "Pular esta versão", "Skip this version")).font(desc()).color(c::SUB)).clicked();
+                    skip = ui.link(RichText::new(self.tr("Omitir esta versión", "Pular esta versão", "Skip this version")).font(desc()).color(c::SUB())).clicked();
                 }
             });
         });
@@ -792,9 +836,57 @@ impl App {
         paths::game_exe(self.s.get("game_dir"))
     }
 
-    fn ok(&self) -> bool {
+    /// What keeps the game from starting: the first thing to put right.
+    fn lacking(&self) -> Option<Lack> {
         let layer = self.root.layer.as_ref();
-        layer.is_some() && play::has_agility(layer) && self.game_state() == GameExe::Ok
+        if layer.is_none() {
+            Some(Lack::Layer)
+        } else if self.game_state() != GameExe::Ok {
+            Some(Lack::Folder)
+        } else {
+            (!play::has_agility(layer)).then_some(Lack::Agility)
+        }
+    }
+    /// It by name, as what to do about it.
+    fn lack_says(&self, lack: Lack) -> String {
+        match lack {
+            Lack::Layer => self.tr("Falta larp.exe", "Falta o larp.exe", "larp.exe is missing").to_owned(),
+            Lack::Folder => match self.game_state() {
+                GameExe::Empty(n) => fmt(self.t("game_empty"), &[&paths::format_bytes(n)]),
+                GameExe::Cloud => self.t("game_cloud").to_owned(),
+                _ if self.s.get("game_dir").trim().is_empty() => self.tr("Elige la carpeta del juego", "Escolha a pasta do jogo", "Choose the game folder").to_owned(),
+                _ => self.tr("El juego no está en esta carpeta", "O jogo não está nesta pasta", "The game is not in this folder").to_owned(),
+            },
+            Lack::Agility => self.tr("Instala Direct3D 12 Agility SDK", "Baixe o Direct3D 12 Agility SDK", "Get the Direct3D 12 Agility SDK").to_owned(),
+        }
+    }
+    /// The button that puts it right, by its name.
+    fn lack_button(&self, lack: Lack) -> &'static str {
+        match lack {
+            Lack::Layer => self.tr("Centro de actualizaciones", "Central de atualizações", "Update center"),
+            Lack::Folder => self.t("browse").trim_end_matches(['.', '…']),
+            Lack::Agility => self.t("get_it"),
+        }
+    }
+    fn put_right(&mut self, lack: Lack) {
+        match lack {
+            // An update puts it back.
+            Lack::Layer => (self.page, self.hub.jump) = (5, true),
+            Lack::Folder => self.pick_game_folder(),
+            Lack::Agility => self.offer_deps(),
+        }
+    }
+    /// Asks for the game's folder, in Windows' own window: on a thread of its own, which `poll` hears.
+    fn pick_game_folder(&mut self) {
+        if self.folder_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = channel();
+        let (title, start) = (self.t("browse_desc"), self.s.get("game_dir").to_owned());
+        std::thread::spawn(move || {
+            let _ = tx.send(paths::pick_folder(title, &start));
+        });
+        self.folder_rx = Some(rx);
     }
 
     fn start_check(&mut self) {
@@ -1577,6 +1669,11 @@ impl App {
         if from <= 4 && self.nv_heap(&layer) {
             return;
         }
+        // The game reads the controls as it starts: a change of this very moment is written first.
+        let dir = self.controls_dir();
+        if let Err(e) = self.deck.keep(&dir, &mut self.s) {
+            self.say(e.to_string(), Kind::Warning);
+        }
         let _ = self.keep();
         // Nothing is sent while the game runs: an upload under way ends here, and its session
         // is sent after this one.
@@ -2119,20 +2216,17 @@ impl App {
         let mut play = false;
         ctx.input(|i| {
             if i.modifiers.ctrl && !i.modifiers.alt {
-                if i.key_pressed(egui::Key::Num7){self.page=7;}
-                if i.key_pressed(egui::Key::Num8) {self.page = TROPHIES;}
-                if i.key_pressed(egui::Key::Num0) {self.page=6;}
-                let keys = [egui::Key::Num1, egui::Key::Num2, egui::Key::Num3, egui::Key::Num4, egui::Key::Num5, egui::Key::Num6];
+                let keys = [egui::Key::Num1, egui::Key::Num2, egui::Key::Num3, egui::Key::Num4, egui::Key::Num5];
                 for (n, k) in keys.iter().enumerate() {
                     if i.key_pressed(*k) {
-                        self.page = n;
+                        self.open_tab(n);
                     }
                 }
                 if i.key_pressed(egui::Key::PageDown) {
-                    self.page = [1, 2, 3, 4, 5, 7, 0, TROPHIES, 6, 6][self.page];
+                    self.page = page_beside(self.page, 1);
                 }
                 if i.key_pressed(egui::Key::PageUp) {
-                    self.page = [6, 0, 1, 2, 3, 4, TROPHIES, 5, 6, 7][self.page];
+                    self.page = page_beside(self.page, -1);
                 }
             } else if i.events.iter().any(is_enter) {
                 play = true;
@@ -2167,9 +2261,9 @@ fn paint_text(ui: &egui::Ui, pos: egui::Pos2, anchor: Align2, s: &str, font: Fon
 fn button(ui: &mut egui::Ui, s: &str, primary: bool, min_width: f32, height: f32) -> egui::Response {
     let enabled = ui.is_enabled();
     let (fill, stroke, color) = if primary {
-        (if enabled { c::ACCENT } else { c::OFF }, Stroke::NONE, if enabled { c::WHITE } else { c::DIM })
+        (if enabled { c::ACCENT() } else { c::OFF() }, Stroke::NONE, if enabled { c::WHITE } else { c::DIM() })
     } else {
-        (if enabled { c::FIELD } else { c::FIELD_OFF }, Stroke::new(1.0, c::FIELD_LINE), if enabled { c::TEXT } else { c::DIM })
+        (if enabled { c::FIELD() } else { c::FIELD_OFF() }, Stroke::new(1.0, c::FIELD_LINE()), if enabled { c::TEXT() } else { c::DIM() })
     };
     let b = egui::Button::new(RichText::new(s).color(color).font(if primary { cond(11.5) } else { body() }))
         .fill(fill)
@@ -2185,14 +2279,14 @@ fn button(ui: &mut egui::Ui, s: &str, primary: bool, min_width: f32, height: f32
 
 /// An information bar (`warn`: the warning's colour and glyph).
 fn banner(ui: &mut egui::Ui, s: &str, warn: bool) {
-    egui::Frame::new().fill(c::CARD).corner_radius(CornerRadius::same(12)).inner_margin(egui::Margin { left: 44, right: 16, top: 11, bottom: 11 }).show(ui, |ui| {
+    egui::Frame::new().fill(c::CARD()).corner_radius(CornerRadius::same(12)).inner_margin(egui::Margin { left: 44, right: 16, top: 11, bottom: 11 }).show(ui, |ui| {
         ui.set_width(ui.available_width());
-        ui.add(egui::Label::new(RichText::new(s).font(desc()).color(c::BANNER_TEXT)).wrap());
+        ui.add(egui::Label::new(RichText::new(s).font(desc()).color(c::BANNER_TEXT())).wrap());
         let r = ui.min_rect();
         let outer = r.expand2(vec2(0.0, 11.0));
         let left = outer.left() - 44.0;
-        ui.painter().rect_filled(Rect::from_min_size(pos2(left, outer.top() + 6.0), vec2(3.0, outer.height() - 12.0)), 1.0, if warn { c::WARN } else { c::SUB });
-        paint_text(ui, pos2(left + 24.0, outer.center().y), Align2::CENTER_CENTER, if warn { "\u{E7BA}" } else { "\u{E946}" }, icon(11.0), if warn { c::WARN } else { c::SUB });
+        ui.painter().rect_filled(Rect::from_min_size(pos2(left, outer.top() + 6.0), vec2(3.0, outer.height() - 12.0)), 1.0, if warn { c::WARN() } else { c::SUB() });
+        paint_text(ui, pos2(left + 24.0, outer.center().y), Align2::CENTER_CENTER, if warn { "\u{E7BA}" } else { "\u{E946}" }, icon(11.0), if warn { c::WARN() } else { c::SUB() });
     });
     ui.add_space(4.0);
 }
@@ -2200,6 +2294,7 @@ fn banner(ui: &mut egui::Ui, s: &str, warn: bool) {
 
 include!("highlights.rs");
 include!("interior.rs");
+include!("snapshots.rs");
 impl eframe::App for App {
     /// Called before every drawing, and alone where Windows lost the one asked for: the page that
     /// looks at the achievements' file would then sleep until the mouse came by.
@@ -2233,7 +2328,8 @@ impl eframe::App for App {
         self.poll(&ctx);
         // The Enter that ends the opening is the opening's: it is not PLAY too.
         let opening = !self.intro_done;
-        let enter = self.keys(&ctx) && !opening;
+        // A key pressed for a binding on Controls is that binding's alone.
+        let enter = !self.deck.listening() && self.keys(&ctx) && !opening;
         self.shell(ui,&ctx);
         if let Some(audio) = self.audio.as_mut()
             && audio.tick()
@@ -2485,6 +2581,9 @@ include!("news.rs");
 include!("lab_ui.rs");
 include!("center.rs");
 include!("trophies.rs");
+
+#[path = "deck.rs"]
+mod deck;
 
 #[cfg(test)]
 mod choice_names {

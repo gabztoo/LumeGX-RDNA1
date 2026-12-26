@@ -101,6 +101,8 @@ Enhanced `larp.exe` includes **native HID support** over **both USB and Bluetoot
    - `$env:LARP_DS_TRIGGER_RUMBLE = 'wall'` (use rigid wall instead of 28–80 Hz vibration for scalar trigger rumble fallback)
    - `$env:LARP_PROMPTS = 'xbox'` (if you prefer Xbox ABXY icons on a PlayStation pad)
 
+6. **Buttons, dead zones and sensitivity** are changed in the launcher under **Controls**, which saves them to `Larp\gamepads.ini`; `larp` reads that file when the game starts. Each line names what it sets, for an `xbox` or a `dualsense` controller: `dualsense.a = b` makes Cross act as Circle, `xbox.left_stick_dead_zone = 10` is in percent. What the file does not name stays as it is by default. The game has a dead zone of its own on top, about a quarter of the stick's way.
+
 ---
 
 ## 3. Other Controllers via SDL3 (Switch Pro, 8BitDo, Generic Bluetooth/USB Pads)
