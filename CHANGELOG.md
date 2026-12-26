@@ -20,6 +20,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **DLSS, FSR and MVFG frame generation keep their even steps at a low frame rate.** At some 20 to 25 frames a second LumeGX took the ordinary waits for the graphics card for another program holding its presents, and let go of the even placing for a minute, the third time to the end of the run: about half of the pictures then came right behind another. What counts as long now goes by the time between the pictures, and where it does let go it tries again after 2 seconds, then twice as long each time, up to a minute.
 - **Fewer loose specks beside thin things in MVFG's pictures.** Beside a rod or a rail some pixels of the background had its colour. A thin thing the game itself draws dotted stays so (seen on recorded frames only).
 - **A target such as *Auto 30* no longer makes pictures that are nearly the one before again.** About one in fifty was.
+- **The view through a scope no longer wobbles as much in MVFG's pictures, and its cross stays whole.** The game shows it larger than its depth and motion have it, bends it as a lens does and lays the scope over the picture. All three are now taken into account: the cross is taken out of both frames and laid over what is made, at its own place, and outlines have fewer bright bits beside them. Costs some 1.2 ms a frame on an RX 5700 XT, only while one looks through a scope (one sniper's scope tested, on recorded frames; `LARP_MVFG_OFF=nolens`: as before).
 
 ### Picture
 
