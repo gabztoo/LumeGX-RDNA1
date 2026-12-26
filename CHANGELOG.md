@@ -3,6 +3,13 @@
 Changes of this fork (`iceboerg00/larp-amd`) on top of [gamingwithhomie/larp](https://github.com/gamingwithhomie/larp).
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Picture
+
+#### Fixed
+- **Open water reflects the sky again on cards without ray tracing.** It was dimmed and held under the light around it together with the reflections in rooms: far too dark by day, black at dusk (`LARP_WATER_REFLECTIONS=0`: as before).
+
 ## [1.0.15] - 2026-12-26
 
 ### Controls

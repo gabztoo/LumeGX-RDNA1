@@ -358,6 +358,67 @@ pub(crate) fn seen(copy: &std::sync::Arc<HostTexture>, unordered: bool) {
     );
 }
 
+/// The passes ahead of `CS_RayMiss` that say for each pixel what its reflection is to be, in a texture the miss
+/// reads: those of the water ([`WATER`]) and those of all else.
+const PREPASSES: [(&str, u8); 6] = [
+    ("11276d0c8bbe180a", WATER), // RayPrePass_Water_SSR
+    ("049459e0c78e0d50", WATER), // RayPrePass_Water
+    ("7168dd781ca7efb9", OTHERS), // RayPrePass_Opaque_SSR
+    ("fd8393c7f4e0e3da", OTHERS), // RayPrePass_Opaque
+    ("edb8e66237fc38e6", OTHERS), // RayPrePass_Alpha_SSR
+    ("d2b169b82f67ec5b", OTHERS), // RayPrePass_Alpha
+];
+const WATER: u8 = 1;
+const OTHERS: u8 = 2;
+
+/// The textures the [`PREPASSES`] wrote, each with whose (bits). The title keeps two or three of a kind and swaps
+/// them, so after the first frames each is known, whichever thread records first.
+static CLASSED: Mutex<Vec<(Weak<HostTexture>, u8)>> = Mutex::new(Vec::new());
+
+/// Whose texture `t` is, of `classed`; 0: none of theirs.
+fn whose<T>(classed: &[(Weak<T>, u8)], t: &std::sync::Arc<T>) -> u8 {
+    classed.iter().find(|(w, _)| w.as_ptr() == std::sync::Arc::as_ptr(t)).map_or(0, |c| c.1)
+}
+
+/// `t` was written by a prepass of `kind`.
+fn classed<T>(classed: &mut Vec<(Weak<T>, u8)>, t: &std::sync::Arc<T>, kind: u8) {
+    classed.retain(|(w, _)| w.strong_count() > 0);
+    match classed.iter_mut().find(|(w, _)| w.as_ptr() == std::sync::Arc::as_ptr(t)) {
+        Some(c) => c.1 |= kind,
+        None => classed.push((std::sync::Arc::downgrade(t), kind)),
+    }
+}
+
+/// Whether the ray miss just recorded is the water's alone. Open water reflects the sky, and that is no mistake of the
+/// missing rays: scaled and held under the light of the surfaces about it, it was black at dusk and dark by day.
+/// `LARP_WATER_REFLECTIONS=0` treats it as the rest.
+fn waters_own(state: &crate::draw::State, p: &HostPipeline) -> bool {
+    static OFF: OnceLock<bool> = OnceLock::new();
+    if *OFF.get_or_init(|| std::env::var("LARP_WATER_REFLECTIONS").is_ok_and(|v| v.trim() == "0")) {
+        return false;
+    }
+    let of = {
+        let views = state.table_views(p, true);
+        let known = CLASSED.lock().unwrap_or_else(|e| e.into_inner());
+        views
+            .iter()
+            .filter(|(_, _, _, v)| matches!(v, View::Shader(..) | View::Placed(false, ..)))
+            .filter_map(|(_, _, _, v)| crate::screenprobes::texture_of(v))
+            // (The word a pixel that says whose it is; not the colours the prepasses may write too.)
+            // SAFETY: a live resource.
+            .filter(|(_, t)| matches!(unsafe { t.texture.GetDesc() }.Format, DXGI_FORMAT_R32_UINT | DXGI_FORMAT_R32_TYPELESS | DXGI_FORMAT_R32G32_UINT | DXGI_FORMAT_R32G32_TYPELESS))
+            .fold(0, |of, (_, t)| of | whose(&known, &t))
+    };
+    // How often it was whose, said at 1, 2, 4, 8... of each.
+    static SEEN: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+    let seen = SEEN[usize::from(of & 3)].fetch_add(1, Relaxed) + 1;
+    if seen.is_power_of_two() {
+        let whose = ["not known", "the water's", "not the water's", "the water's and others'"][usize::from(of & 3)];
+        tracing::info!(whose, seen, "light holds: whose reflections a ray miss makes (the water's alone keep the sky whole)");
+    }
+    of == WATER
+}
+
 /// A dispatch of program `hash` was recorded into `list` (`crate::draw`): the
 /// means behind the one that writes the scene's colour, the scale, the fill
 /// and the holds behind those that write what the missed rays brought.
@@ -365,6 +426,14 @@ pub(crate) fn dispatched(list: &HostList, state: &mut crate::draw::State, p: &Ho
     let Some(stage) = p.stages.first() else { return };
     let hash = stage.shader.hash.as_str();
     if GIVEN_UP.get().is_some() {
+        return;
+    }
+    if let Some(&(_, kind)) = PREPASSES.iter().find(|(h, _)| *h == hash)
+        && reflections_cleared()
+    {
+        let wrote = written(&state.table_views(p, true), |v| crate::screenprobes::texture_of(v).map(|(_, t)| t));
+        let mut known = CLASSED.lock().unwrap_or_else(|e| e.into_inner());
+        wrote.iter().for_each(|t| classed(&mut known, t, kind));
         return;
     }
     match hash {
@@ -385,14 +454,16 @@ pub(crate) fn dispatched(list: &HostList, state: &mut crate::draw::State, p: &Ho
                     missed.push(std::sync::Arc::downgrade(&target));
                 }
             }
-            let scale = miss_scale();
-            if scale < 1.0 {
+            let water = waters_own(state, p);
+            let scale = if water { 1.0 } else { miss_scale() };
+            // (The water's: only what is no number taken out.)
+            if scale < 1.0 || water && finite_only() {
                 scale_reflections(list, state, &target, scale);
             }
             // The reflections' fill: the misses inside take the probes' light by daylight.
             crate::screenprobes::reflections_filled(list, state, &target);
             let factor = hold(Held::Reflections);
-            if factor > 0.0 && on() {
+            if factor > 0.0 && on() && !water {
                 hold_pass(list, state, &target, factor, true);
             }
         }
@@ -1212,6 +1283,24 @@ mod tests {
         assert!(holds(&of(deep, DXGI_FORMAT_R11G11B10_FLOAT), true) && holds(&of(flat, DXGI_FORMAT_R11G11B10_FLOAT), false));
         assert!(!holds(&of(flat, DXGI_FORMAT_R11G11B10_FLOAT), true) && !holds(&of(deep, DXGI_FORMAT_R32_UINT), true));
         assert!(!holds(&of(flat, DXGI_FORMAT_R32_FLOAT), false));
+    }
+
+    /// Only what the water's passes alone wrote is the water's, however the textures are swapped.
+    #[test]
+    fn the_waters_reflection_is_told_from_the_rest() {
+        use super::{OTHERS, WATER, classed, whose};
+        use std::sync::Arc;
+        let (a, b, both, other) = (Arc::new(1), Arc::new(2), Arc::new(3), Arc::new(4));
+        let mut known = Vec::new();
+        for _ in 0..3 {
+            for (t, kind) in [(&a, WATER), (&b, OTHERS), (&both, WATER), (&both, OTHERS)] {
+                classed(&mut known, t, kind);
+            }
+        }
+        assert_eq!([&a, &b, &both, &other].map(|t| whose(&known, t)), [WATER, OTHERS, WATER | OTHERS, 0]);
+        drop(a);
+        classed(&mut known, &b, OTHERS);
+        assert_eq!(known.len(), 2);
     }
 
     /// The filter clears the reflection it read, not another one a ray miss wrote (the water's), nor what no ray
