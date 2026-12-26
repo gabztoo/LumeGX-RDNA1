@@ -6520,20 +6520,13 @@ impl State {
         if let Some(stage) = p.stages.first()
             && crate::screenprobes::watched(&stage.shader.hash)
         {
-            crate::screenprobes::noted(&stage.shader.hash, &self.table_views(p, true));
+            crate::screenprobes::noted(&stage.shader.hash, &self.shared_too(p, stage));
         }
         // Written by our own pass (`crate::screenprobes`).
         if let Some(stage) = p.stages.first()
             && crate::screenprobes::replaced(&stage.shader.hash)
         {
-            let mut views = self.table_views(p, true);
-            for &(slot, entry) in crate::screenprobes::shared_views(&stage.shader.hash) {
-                if let Some(&Root::Table(table)) = self.roots_ref(true).get(usize::from(slot))
-                    && let Some(view) = crate::descriptor::view(table + u64::from(entry) * 32)
-                {
-                    views.push((stage.shader.stage, slot, entry, view));
-                }
-            }
+            let views = self.shared_too(p, stage);
             if crate::screenprobes::dispatched(list, self, &stage.shader.hash, &views) {
                 return;
             }
@@ -6705,6 +6698,20 @@ impl State {
         {
             crate::hairtables::noted(table);
         }
+    }
+
+    /// [`State::table_views`] of a compute dispatch, and what the screen probes ask of the title's shared table for its
+    /// program (`crate::screenprobes::shared_views`).
+    fn shared_too(&self, p: &HostPipeline, stage: &crate::pipeline::host::Stage) -> Vec<(&'static str, u8, u32, View)> {
+        let mut views = self.table_views(p, true);
+        for &(slot, entry) in crate::screenprobes::shared_views(&stage.shader.hash) {
+            if let Some(&Root::Table(table)) = self.roots_ref(true).get(usize::from(slot))
+                && let Some(view) = crate::descriptor::view(table + u64::from(entry) * 32)
+            {
+                views.push((stage.shader.stage, slot, entry, view));
+            }
+        }
+        views
     }
 
     /// [`Self::record_views`]' views as (stage, table slot, entry, view).
@@ -10891,7 +10898,7 @@ impl State {
             && let Some(stage) = p.stages.first()
             && crate::screenprobes::watched(&stage.shader.hash)
         {
-            crate::screenprobes::noted(&stage.shader.hash, &self.table_views(p, true));
+            crate::screenprobes::noted(&stage.shader.hash, &self.shared_too(p, stage));
         }
         laps.lap(crate::census::STEP_BIND);
         #[cfg(feature = "diagnostics")]

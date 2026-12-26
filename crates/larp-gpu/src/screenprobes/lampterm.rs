@@ -71,6 +71,11 @@ fn fresh(slot: &Mutex<Option<(Held, u64)>>) -> Option<Arc<crate::resource::HostT
     kept.as_ref().filter(|(_, at)| crate::frame::current().saturating_sub(*at) <= FRESH)?.0.copy.upgrade()
 }
 
+/// Whether the light list's memory is shared with other textures (for the log).
+pub(super) fn list_pooled() -> bool {
+    fresh(&LIST_SEEN).is_some_and(|l| crate::poolheap::pooled(&l.texture))
+}
+
 /// The level's inputs for a view of `width` x `height`, if its light list was seen.
 pub(super) fn inputs(width: u32, height: u32) -> Option<Inputs> {
     let list = fresh(&LIST_SEEN)?;

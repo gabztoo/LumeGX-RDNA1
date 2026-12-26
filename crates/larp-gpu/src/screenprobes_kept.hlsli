@@ -361,8 +361,8 @@ float4 kept_end(float3 from, float3 d, int3 origin, out uint what) {
     return 0;
 }
 
-// The room's openings (`portals`, the nearest first): the planes from a place through each one's edges, all facing in
-// or all out, and w: whether there is one.
+// The room's openings (`portals`, the nearest first): the planes from a place through each one's edges, all facing in,
+// and w: whether there is one.
 groupshared float4 air_edges[64][4];
 groupshared uint air_near;
 groupshared float4 air_ways[64];
@@ -419,6 +419,9 @@ void kept_air(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
             air_edges[gi][1] = float4(cross(b, v), 0);
             air_edges[gi][2] = float4(c0.w >= 4 ? cross(v, q) : cross(v, a), 0);
             air_edges[gi][3] = float4(c0.w >= 4 ? cross(q, a) : cross(v, a), 0);
+            // (Its corners go round either way. A way that leads straight away from it is outside all four too, not in it.)
+            if (dot(v, air_edges[gi][0].xyz) < 0)
+                [unroll] for (int i = 0; i < 4; i++) air_edges[gi][i].xyz = -air_edges[gi][i].xyz;
         }
     }
     GroupMemoryBarrierWithGroupSync();
@@ -427,7 +430,7 @@ void kept_air(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
         [loop] for (uint i = 0; i < count && out_of_it == 0; i++) {
             if (air_edges[i][0].w == 0) continue;
             float4 side = float4(dot(d, air_edges[i][0].xyz), dot(d, air_edges[i][1].xyz), dot(d, air_edges[i][2].xyz), dot(d, air_edges[i][3].xyz));
-            if (all(side > 0) || all(side < 0)) out_of_it = AIR_UNSEEN_OPENING;
+            if (all(side > 0)) out_of_it = AIR_UNSEEN_OPENING;
         }
     }
     // Out of a room, or up: what lies beyond.
