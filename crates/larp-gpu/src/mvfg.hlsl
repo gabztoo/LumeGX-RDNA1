@@ -14,6 +14,8 @@
 // those, and with REST defined it makes them, 7 and 8 where text stands still in the picture (once a frame of the title's),
 // 9 how bright the ground is by blocks (likewise), 10 by how much that differs at time t from where the ground comes from (before 6).
 // HDR: compiled for a linear HDR picture (6 and on).
+// LENS: compiled for a narrow view, where the title may look through a scope: 11, before all others, finds out. Before that
+// 12 finds the scope's cross in both frames and 13 takes it out of them; 6 lays it over what is made.
 
 cbuffer Constants : register(b0)
 {
@@ -57,6 +59,7 @@ cbuffer Constants : register(b0)
 #define F_NOSHARP 8192u
 #define F_NOEXACT 32768u
 #define F_NOFRINGE 0x80000000u
+#define F_CROSS 131072u // LENS: frames A and B are without the scope's cross; B's alpha is how much of the picture it lets through
 
 Texture2D<float4> frameA : register(t0);
 Texture2D<float4> frameB : register(t1);
@@ -92,6 +95,42 @@ uint turns_too() { return after() + 2u * blocks(rszA, 8u) + blocks(rszA, 2u); }
 uint bright(uint2 cell) { return turns_too() + 1u + 2u * (cell.y * ((osz.x + 7u) / 8u) + cell.x); }
 // And, last, how much brighter than there what comes from A, and from B, is at time t (PASS 10).
 uint brighter(uint2 cell) { return bright(cell) + 2u * blocks(osz, 8u); }
+// Through a scope the title draws what is seen larger than its depth and motion vectors have it, about the middle, and lays the
+// scope's tube and cross over that; neither is in them. It also bends it, as a lens does: 1.49 times in the middle, 1.34 near
+// the tube. How much larger in the middle (1: no scope), PASS 11 leaves behind all that.
+#define BENDS 0.44
+uint lens_at() { return bright(uint2(0u, 0u)) + 4u * blocks(osz, 8u); }
+// Behind that where the middle of the scope's cross is in A (0) and in B (1), and whether it was found in both (PASS 12).
+uint cross_at(uint of) { return lens_at() + 1u + 2u * of; }
+uint crossed() { return lens_at() + 5u; }
+#ifdef LENS
+static const float lens = asfloat(keys[lens_at()]);
+#define jit (lens * jit)
+#define jitA (lens * jitA)
+// Where in the title's own view a place `u` as seen through the scope is (from its middle, in heights of the picture), `by`
+// times as large in the middle, and back.
+float2 under(float2 u, float by) { return by > 1.0 ? u * (1.0 + BENDS * dot(u, u)) / by : u; }
+float2 above(float2 v, float by)
+{
+    const float far_ = length(v) * by;
+    float r = far_ / (1.0 + BENDS * min(far_ * far_, 0.5));
+    [unroll] for (int i = 0; i < 3; ++i)
+        r -= (r * (1.0 + BENDS * r * r) - far_) / (1.0 + 3.0 * BENDS * r * r);
+    return by > 1.0 ? v * (far_ > 1e-6 ? r * by / far_ : by) : v;
+}
+// The texel of the title's depth and motion for a texel as seen.
+int2 unseen(int2 q, uint2 size) { const float2 c = 0.5 * float2(size); return clamp(int2(floor(c + under((float2(q) + 0.5 - c) / float(size.y), lens) * float(size.y))), int2(0, 0), int2(size) - 1); }
+// The motion of what is seen at texel `q`, from that in the title's own view.
+float2 as_seen(float2 m, int2 q, uint2 size)
+{
+    const float2 u = (float2(q) + 0.5 - 0.5 * float2(size)) / float(size.y);
+    return (above(under(u, lens) + m / float(size.y), lens) - u) * float(size.y);
+}
+#else
+#define lens 1.0
+int2 unseen(int2 q, uint2 size) { return q; }
+float2 as_seen(float2 m, int2 q, uint2 size) { return m; }
+#endif
 
 float rz_of(float d) { return (flags & F_DEPTH_INVERTED) != 0u ? d : 1.0 - d; }
 float meters(float rz)
@@ -106,8 +145,8 @@ float2 mv_of(Texture2D<float4> tex, int2 q, float2 s)
     const float2 m = tex.Load(int3(q, 0)).xy * s;
     return (flags & F_MVFLIP) != 0u ? -m : m;
 }
-float rzB(int2 q) { return rz_of(depthB.Load(int3(clamp(q, int2(0, 0), int2(rsz) - 1), 0)).x); }
-float rzA(int2 q) { return rz_of(depthA.Load(int3(clamp(q, int2(0, 0), int2(rszA) - 1), 0)).x); }
+float rzB(int2 q) { return rz_of(depthB.Load(int3(unseen(clamp(q, int2(0, 0), int2(rsz) - 1), rsz), 0)).x); }
+float rzA(int2 q) { return rz_of(depthA.Load(int3(unseen(clamp(q, int2(0, 0), int2(rszA) - 1), rszA), 0)).x); }
 int2 motion_coord(int2 q, uint2 r, uint2 v)
 {
     const int2 p = clamp(q, int2(0, 0), int2(r) - 1);
@@ -118,19 +157,28 @@ int2 motion_coord(int2 q, uint2 r, uint2 v)
 // The texel of B's (A's) depth and motion that shows a place of the picture, in render pixels.
 int2 texB(float2 u) { return int2(floor(u + jit)); }
 int2 texA(float2 u) { return int2(floor(u + jitA)); }
-float2 mB(int2 q) { return mv_of(mvB, motion_coord(q, rsz, vsz), vscale); }
-float2 mA(int2 q) { return mv_of(mvA, motion_coord(q, rszA, vszA), vscaleA); }
+float2 mB(int2 q) { return as_seen(mv_of(mvB, motion_coord(unseen(q, rsz), rsz, vsz), vscale), q, rsz); }
+float2 mA(int2 q) { return as_seen(mv_of(mvA, motion_coord(unseen(q, rszA), rszA, vszA), vscaleA), q, rszA); }
 
 // By the title's camera alone: where a place `u` of one frame (render pixels of a frame of `from`), `rz` deep, is in the
 // other (of `to`), and how much farther from the camera it is there.
 float3 by_camera(float4 m[3], float2 u, float rz, uint2 from, uint2 to)
 {
+#ifdef LENS
+    const float2 at = 0.5 + under((u - 0.5 * float2(from)) / float(from.y), lens) * float(from.y) / float2(from);
+#else
     const float2 at = u / float2(from);
+#endif
     const float4 p = float4(at.x * 2.0 - 1.0, 1.0 - at.y * 2.0, rz_of(rz), 1.0);
     const float3 c = float3(dot(p, m[0]), dot(p, m[1]), dot(p, m[2]));
     if (c.z < 1e-4)
         return float3(-1e5, -1e5, 1.0);
-    return float3(float2(c.x / c.z * 0.5 + 0.5, 0.5 - c.y / c.z * 0.5) * float2(to), c.z);
+    const float2 is = float2(c.x / c.z * 0.5 + 0.5, 0.5 - c.y / c.z * 0.5) * float2(to);
+#ifdef LENS
+    return float3(0.5 * float2(to) + above((is - 0.5 * float2(to)) / float(to.y), lens) * float(to.y), c.z);
+#else
+    return float3(is, c.z);
+#endif
 }
 // A depth in B is kept as rz; 1 / z is that and a bit. `z` times `by` as far from the camera:
 float beyond() { const float n = min(nearp, farp); return n / max(max(nearp, farp) - n, 1e-9); }
@@ -195,7 +243,187 @@ void bent(float4 toT[3], float2 u, float d, float2 m, inout float4 to)
     to.xy = lerp(to.xy, u + (1.0 - t) * m + 0.5 * t * (t - 1.0) * more, share);
 }
 
-#if PASS == 1 // ---------------- prep: dilate B's motion by nearest depth ----------------
+#if PASS == 12 // ---------------- where is the scope's cross ----------------
+// A thin black line down and one across, near the middle, each in both frames; it sways with the scope, not with the scene.
+#define WIDE 64
+groupshared uint hits_[4][2 * WIDE];
+float lit(Texture2D<float4> s, float2 q) { const float3 c = s.Load(int3(clamp(int2(q), int2(0, 0), int2(osz) - 1), 0)).rgb; return max(c.r, max(c.g, c.b)); }
+[numthreads(2 * WIDE, 4, 1)] void main(uint3 id : SV_DispatchThreadID)
+{
+    const float px = float(osz.y) / 1080.0;
+    const float at = float(int(id.x) - WIDE), beside = max(round(7.0 * px), 3.0);
+    const bool across = id.y >= 2u;
+    uint n = 0u;
+    for (int i = -20; i < 20; ++i)
+    {
+        // (Not where the line has its gap, about the middle.)
+        const float along_ = (i < 0 ? -0.12 : 0.12) * float(osz.y) + float(i) * 0.011 * float(osz.y);
+        const float2 q = 0.5 * float2(osz) + (across ? float2(along_, at) : float2(at, along_));
+        const float2 d = across ? float2(0.0, beside) : float2(beside, 0.0);
+        float c, l, r;
+        if ((id.y & 1u) == 0u) { c = lit(frameA, q); l = lit(frameA, q - d); r = lit(frameA, q + d); }
+        else { c = lit(frameB, q); l = lit(frameB, q - d); r = lit(frameB, q + d); }
+        n += c < 0.1 && min(l, r) > c + 0.08 ? 1u : 0u;
+    }
+    hits_[id.y][id.x] = n;
+    GroupMemoryBarrierWithGroupSync();
+    if (id.x != 0u)
+        return;
+    uint most_ = 0u;
+    for (uint k = 0u; k < 2u * WIDE; ++k)
+        most_ = max(most_, hits_[id.y][k]);
+    // Its middle: of all its columns (rows).
+    float sum = 0.0, weight = 0.0;
+    for (uint j = 0u; j < 2u * WIDE; ++j)
+        if (hits_[id.y][j] * 2u > most_)
+        {
+            sum += float(j);
+            weight += 1.0;
+        }
+    const bool there = most_ >= 12u && weight <= 6.0 * max(px, 1.0);
+    keys[cross_at(id.y & 1u) + (id.y >> 1)] = asuint(there ? 0.5 * float(across ? osz.y : osz.x) - float(WIDE) + sum / weight + 0.5 : -1.0);
+}
+#elif PASS == 13 // ---------------- a frame (level: A, B) without the scope's cross ----------------
+static const float2 midA = float2(asfloat(keys[cross_at(0u)]), asfloat(keys[cross_at(0u) + 1u]));
+static const float2 midB = float2(asfloat(keys[cross_at(1u)]), asfloat(keys[cross_at(1u) + 1u]));
+static const int2 to_other = int2(round(level == 0u ? midB - midA : midA - midB));
+float4 mine(int2 q) { q = clamp(q, int2(0, 0), int2(osz) - 1); return level == 0u ? frameA.Load(int3(q, 0)) : frameB.Load(int3(q, 0)); }
+float lit(int2 q) { const float3 c = mine(q).rgb; return max(c.r, max(c.g, c.b)); }
+float lit_other(int2 q)
+{
+    q = clamp(q + to_other, int2(0, 0), int2(osz) - 1);
+    const float3 c = (level == 0u ? frameB.Load(int3(q, 0)) : frameA.Load(int3(q, 0))).rgb;
+    return max(c.r, max(c.g, c.b));
+}
+// Black in both frames at the same place of the cross, and thin: brighter to both sides.
+bool black(int2 q)
+{
+    bool is = false;
+    [branch] if (lit(q) <= 0.11)
+    {
+        // (Over dark ground too: the cross itself is as good as black.)
+        const float beyond_ = max(1.3 * lit(q) + 0.007, 0.05);
+        const int r = max(int(round(12.0 * float(osz.y) / 1080.0)), 4);
+        const int2 ways[4] = { int2(1, 0), int2(0, 1), int2(1, 1), int2(1, -1) };
+        bool4 thin;
+        [unroll] for (int w = 0; w < 4; ++w)
+            thin[w] = min(lit(q + ways[w] * r), lit(q - ways[w] * r)) > beyond_;
+        [branch] if (any(thin))
+        {
+            [unroll] for (int o = 0; o < 4; ++o)
+                is = is || thin[o] && min(lit_other(q + ways[o] * r), lit_other(q - ways[o] * r)) > beyond_;
+            // (It sways by parts of a pixel.)
+            is = is && min(lit_other(q), min(min(lit_other(q + int2(1, 0)), lit_other(q - int2(1, 0))), min(lit_other(q + int2(0, 1)), lit_other(q - int2(0, 1))))) <= 0.11;
+        }
+    }
+    return is;
+}
+// On the cross or its soft edge.
+bool beside(int2 q)
+{
+    bool is = black(q) || black(q + int2(2, 0)) || black(q - int2(2, 0)) || black(q + int2(0, 2)) || black(q - int2(0, 2));
+    return is;
+}
+[numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id.xy >= osz))
+        return;
+    const int2 p = int2(id.xy);
+    const bool found = min(min(midA.x, midA.y), min(midB.x, midB.y)) > 0.0;
+    if (level == 1u && all(p == 0))
+    {
+        // (2: only now.)
+        const uint before = nearp < 0.0 ? 0u : keys[crossed()];
+        keys[crossed()] = found ? before == 0u ? 2u : 1u : 0u;
+    }
+    float4 c = mine(p);
+    c.a = 1.0;
+    // Where a cross has its lines and marks: a strip down, wide below the middle, and one across.
+    const float2 from_mid = (float2(p) + 0.5 - (level == 0u ? midA : midB)) / float(osz.y);
+    [branch] if (found && min(abs(from_mid.x) - (from_mid.y > 0.09 ? 0.22 : 0.04), abs(from_mid.y) - 0.03) < 0.0 && length(float2(p) + 0.5 - 0.5 * float2(osz)) < 0.68 * float(osz.y))
+    {
+        // It and its soft edge, two pixels wide at most.
+        bool at = false;
+        // (Its lines are two pixels wide at least: every other one tells.)
+        [loop] for (int k = 0; k < 9 && !at; ++k)
+            at = black(p + 2 * int2(k % 3 - 1, k / 3 - 1));
+        [branch] if (at)
+        {
+            const int2 ways[4] = { int2(1, 0), int2(0, 1), int2(1, 1), int2(1, -1) };
+            bool filled = false;
+            [loop] for (int r = 4; r < 16 && !filled; r += r < 8 ? 2 : 4)
+                [loop] for (int w = 0; w < 4 && !filled; ++w)
+                {
+                    const int2 a = p + ways[w] * r, b = p - ways[w] * r;
+                    const bool clear = !beside(a) && !beside(b);
+                    if (clear)
+                    {
+                        filled = true;
+                        const float3 behind = 0.5 * (mine(a).rgb + mine(b).rgb);
+                        const float through = saturate(lit(p) / max(max(behind.r, max(behind.g, behind.b)), 1e-3));
+                        if (through < 0.96)
+                            c = float4(behind, through);
+                    }
+                }
+        }
+    }
+    outImg[p] = c;
+}
+#elif PASS == 11 // ---------------- is it seen through a scope, and how much larger ----------------
+// By which of these many times larger does B's middle come out of A along the motion vectors?
+#define SIZES 32
+groupshared float wrong_[SIZES];
+groupshared float moved_[SIZES];
+groupshared float seen_[SIZES];
+[numthreads(SIZES, 1, 1)] void main(uint3 id : SV_DispatchThreadID)
+{
+    const float by = id.x == 0u ? 1.0 : 1.1 + 0.05 * float(id.x);
+    const float2 sc = float2(osz) / float2(rsz), c = 0.5 * float2(rsz);
+    float wrong = 0.0, n = 0.0, moved = 0.0;
+    for (uint i = 0u; i < 384u; ++i)
+    {
+        const float2 u = c + ((float2(i % 24u, i / 24u) + 0.5) / float2(24.0, 16.0) - 0.5) * 0.6 * float(rsz.y);
+        const float3 b = frameB.SampleLevel(linearClamp, u / float2(rsz), 0.0).rgb;
+        const float2 own_at = under((u - c) / float(rsz.y), by);
+        const int2 q = motion_coord(int2(c + own_at * float(rsz.y)), rsz, vsz);
+        const float2 own = mvB.Load(int3(q, 0)).xy * vscale * ((flags & F_MVFLIP) != 0u ? -1.0 : 1.0), was = c + above(own_at + own / float(rsz.y), by) * float(rsz.y);
+        if (max(b.r, max(b.g, b.b)) < 0.1 || any(was < 0.0) || any(was >= float2(rsz)))
+            continue;
+        const float3 off = abs(frameA.SampleLevel(linearClamp, was / float2(rsz), 0.0).rgb - b);
+        wrong += min((off.r + off.g + off.b) / 3.0, 0.25);
+        moved += length(own);
+        n += 1.0;
+    }
+    wrong_[id.x] = n < 60.0 ? 1.0 : wrong / n;
+    seen_[id.x] = n;
+    moved_[id.x] = n < 60.0 ? 0.0 : moved / n;
+    GroupMemoryBarrierWithGroupSync();
+    if (id.x != 0u)
+        return;
+    uint best = 1u;
+    for (uint k = 2u; k < SIZES; ++k)
+        best = wrong_[k] < wrong_[best] ? k : best;
+    // (`level`: the view was not narrow before.)
+    float now = level != 0u ? 1.0 : asfloat(keys[lens_at()]);
+    now = now >= 1.0 && now < 4.0 ? now : 1.0;
+    // (With the scope's cross just come into view: as large as the title's scopes show it, until motion tells.)
+    if ((flags & F_CROSS) != 0u && keys[crossed()] == 2u && now == 1.0)
+        now = 1.49;
+    // It tells only while something moves; else it stays as it was.
+    // (Found anew only from most of the places seen without it: in a hard turn a size that loses many of them past
+    // the frame's edge looks better than it is.)
+    if (moved_[0] > 3.0 && wrong_[best] < 0.7 * wrong_[0] && (now > 1.0 || seen_[best] >= 0.75 * seen_[0]))
+    {
+        // (Near it: as its scopes have it, measured by the outlines, which tell more than motion.)
+        const float told = 1.1 + 0.05 * float(best), found = abs(told - 1.49) < 0.12 ? 1.49 : told;
+        now = now > 1.0 && abs(found - now) < 0.15 ? lerp(now, found, 0.2) : found;
+    }
+    // (In a flick nothing fits, and a scope found stays.)
+    else if (moved_[0] > 3.0 && moved_[0] < 0.06 * float(rsz.x) && wrong_[0] < 0.9 * wrong_[best])
+        now = 1.0;
+    keys[lens_at()] = asuint(now);
+}
+#elif PASS == 1 // ---------------- prep: dilate B's motion by nearest depth ----------------
 [numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID)
 {
     const int2 o = int2(id.xy);
@@ -904,6 +1132,20 @@ float4 out_of(float3 c, float a)
         return float4(pq_decode(c / 255.0), a);
     return float4(saturate(c / 255.0), a / 255.0);
 }
+// A pixel of the generated frame; through a scope its cross is laid over it, at its own place at time t.
+void put(int2 p, float4 c)
+{
+#ifdef LENS
+    [branch] if ((flags & F_CROSS) != 0u)
+    {
+        const float2 was = float2(asfloat(keys[cross_at(0u)]), asfloat(keys[cross_at(0u) + 1u])), is = float2(asfloat(keys[cross_at(1u)]), asfloat(keys[cross_at(1u) + 1u]));
+        c.a = shown.Load(int3(p, 0)).a;
+        if (keys[crossed()] != 0u)
+            c.rgb *= frameB.SampleLevel(linearClamp, (float2(p) + 0.5 + (1.0 - t) * (is - was)) / float2(osz), 0.0).a;
+    }
+#endif
+    outImg[p] = c;
+}
 // is a texel next to this one clearly nearer than zP? (a background sample taken right beside something nearer
 // carries its color: soft edges)
 float3 near_edge(bool inA_, int2 q, float zP, bool close)
@@ -1022,6 +1264,21 @@ bool made(int2 p)
     }
     const float2 sc = float2(osz) / float2(rsz);
     const float2 scA = float2(osz) / float2(rszA);
+#ifdef LENS
+    // What the scope itself is stays where it is: its tube and all around it, and its cross; in a flick everything does.
+    [branch] if (lens > 1.05)
+    {
+        const float4 a = frameA.Load(int3(p, 0)), b = frameB.Load(int3(p, 0)), own = shown.Load(int3(p, 0));
+        const bool flick = length(mB(int2(rsz / 2u))) > 0.15 * float(rsz.x);
+        const float3 ea = enc(a).rgb, eb = enc(b).rgb, off = abs(ea - eb), top = max(ea, eb);
+        if (flick || length(float2(p) + 0.5 - 0.5 * float2(osz)) > 0.63 * float(osz.y) || max(top.r, max(top.g, top.b)) < 32.0)
+        {
+            const float alike = flick ? 0.0 : 1.0 - smoothstep(24.0, 72.0, max(off.r, max(off.g, off.b)));
+            put(p, ((flags & F_CROSS) != 0u ? float4(b.rgb, own.a) : own) + float4((a - b).rgb, 0.0) * ((1.0 - t) * alike));
+            return true;
+        }
+    }
+#endif
     int2 r = clamp(int2((float2(p) + 0.5) / sc), int2(0, 0), int2(rsz) - 1);
     float4 v = lvl[0][r];
 #ifndef REST
@@ -1709,7 +1966,7 @@ bool made(int2 p)
         }
         o.rgb = lerp(o.rgb + adds, enc(own).rgb, there);
     }
-    outImg[p] = out_of(o.rgb, b0.a);
+    put(p, out_of(o.rgb, b0.a));
     return true;
 }
 #ifndef REST

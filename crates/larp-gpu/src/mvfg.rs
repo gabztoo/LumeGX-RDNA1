@@ -16,7 +16,7 @@
 //! their own; the shaders are compiled by `D3DCompile` when the first context is made (`crate::host::compile`,
 //! cs_5_1). A failure there makes no context, and [`crate::dlssfg`] says why.
 
-use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -47,7 +47,7 @@ const CONSTANTS: u32 = 60;
 /// the shader).
 fn keys_more(render: [u32; 2], size: [u32; 2]) -> u32 {
     let blocks = |s: [u32; 2], of: u32| s[0].max(1).div_ceil(of) * s[1].max(1).div_ceil(of);
-    1 + 24 + 2 * (2 * blocks(render, 8) + 2 * blocks(size, 8) + blocks(size, 16)) + blocks(render, 2) + 1 + 4 * blocks(size, 8)
+    1 + 24 + 2 * (2 * blocks(render, 8) + 2 * blocks(size, 8) + blocks(size, 16)) + blocks(render, 2) + 1 + 4 * blocks(size, 8) + 1 + 5
 }
 
 /// The passes, by the shader's PASS number.
@@ -67,6 +67,11 @@ const LIGHT: usize = 10;
 /// And by how much what comes from either frame is brighter at the time generated.
 const GAIN: usize = 11;
 const PASSES: usize = 12;
+/// Before all others where the view is narrow: whether it is one through a scope, and how much larger that shows it.
+const LENS: usize = 12;
+/// And before that: where the scope's cross is in both frames, and each without it.
+const CROSS: usize = 13;
+const CLEAN: usize = 14;
 
 // The shader's flags.
 const F_DEPTH_INVERTED: u32 = 1;
@@ -75,6 +80,7 @@ const F_BARE: u32 = 512;
 const F_CAMERA: u32 = 1024;
 const F_OLDER: u32 = 16384;
 const F_CURVE: u32 = 65536;
+const F_CROSS: u32 = 131_072;
 
 /// The rules turned off for comparing, as the shader's flag bits: `LARP_MVFG_OFF`, names separated by commas
 /// (nogap, noedge, noshade, nocore, noboth, nofringe, nopath, nostill, nosharp, noexact, and nocamera, [`camera_on`]), and `mvflip` for vectors that point the other way.
@@ -96,6 +102,8 @@ fn switches() -> u32 {
                 "nosharp" => 8192,
                 "noexact" => 32768,
                 "nofringe" => 0x8000_0000,
+                // ([`lens_on`])
+                "nolens" => 0,
                 _ => 0,
             };
         }
@@ -110,6 +118,19 @@ fn switches() -> u32 {
 pub(crate) fn camera_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| !std::env::var("LARP_MVFG_OFF").is_ok_and(|list| list.split(',').any(|name| name.trim() == "nocamera")))
+}
+
+/// Whether a view through a scope is looked for (`LARP_MVFG_OFF=nolens`: not).
+fn lens_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("LARP_MVFG_OFF").is_ok_and(|list| list.split(',').any(|name| name.trim() == "nolens")))
+}
+
+/// Whether a view of the vertical angle `fov` (radians) is as narrow as only scopes and close-ups have it: under 40
+/// degrees across (that through a sniper rifle's scope has 32, the narrowest seen elsewhere in play 51).
+pub(crate) fn narrow(fov: f32, size: [u32; 2]) -> bool {
+    let across = (fov / 2.0).tan() * size[0] as f32 / size[1].max(1) as f32;
+    fov > 0.0 && across > 0.0 && across < 20f32.to_radians().tan()
 }
 
 /// `Constants` in the shader.
@@ -288,6 +309,8 @@ pub(crate) struct Frame<'a> {
     /// The title's camera: this frame's clip space without jitter to that of the frame before, and back (a row vector
     /// times the matrix).
     pub camera: Option<[[[f32; 4]; 4]; 2]>,
+    /// The view is a narrow one ([`narrow`]): it may be one through a scope.
+    pub narrow: bool,
     pub reset: bool,
 }
 
@@ -297,6 +320,9 @@ struct Shared {
     pipelines: Vec<ID3D12PipelineState>,
     /// The passes from [`RESOLVE`] on for a linear HDR picture, made for the first context of one.
     hdr: OnceLock<Result<Vec<ID3D12PipelineState>, String>>,
+    /// All passes and [`LENS`] for a narrow view, for a picture that is a linear HDR one or not; made on a thread of their own.
+    lens: [OnceLock<Result<Vec<ID3D12PipelineState>, String>>; 2],
+    lens_asked: [AtomicBool; 2],
     views: ID3D12DescriptorHeap,
     cpu: usize,
     gpu: u64,
@@ -314,8 +340,11 @@ fn shared(device: &ID3D12Device) -> Result<&'static Shared, String> {
     SHARED.get_or_init(|| Shared::new(device)).as_ref().map_err(Clone::clone)
 }
 
-fn pipeline(device: &ID3D12Device, root: &ID3D12RootSignature, pass: usize, hdr: bool) -> Result<ID3D12PipelineState, String> {
+fn pipeline(device: &ID3D12Device, root: &ID3D12RootSignature, pass: usize, hdr: bool, lens: bool) -> Result<ID3D12PipelineState, String> {
     let (number, rest) = match pass {
+        LENS => (11, ""),
+        CROSS => (12, ""),
+        CLEAN => (13, ""),
         REST => (RESOLVE, "#define REST\n"),
         STANDING => (7, ""),
         TEXT => (8, ""),
@@ -323,7 +352,8 @@ fn pipeline(device: &ID3D12Device, root: &ID3D12RootSignature, pass: usize, hdr:
         GAIN => (10, ""),
         _ => (pass, ""),
     };
-    let source = format!("#define PASS {number}\n#define HDR {hdr}\n{rest}{SOURCE}");
+    let lens = if lens { "#define LENS\n" } else { "" };
+    let source = format!("#define PASS {number}\n#define HDR {hdr}\n{lens}{rest}{SOURCE}");
     let code = crate::host::compile(&source, windows::core::s!("main"), windows::core::s!("cs_5_1"))
         .map_err(|e| format!("its pass {pass} did not compile ({e})"))?;
     // SAFETY: the description points at the live code and root signature through the call.
@@ -349,6 +379,27 @@ impl Shared {
             Some(Ok(own)) if hdr && pass >= RESOLVE => &own[pass - RESOLVE],
             _ => &self.pipelines[pass],
         }
+    }
+
+    /// Those for a narrow view, once they are there; the first call has them made.
+    fn lens(&'static self, device: &ID3D12Device, hdr: bool) -> Option<&'static [ID3D12PipelineState]> {
+        let which = usize::from(hdr);
+        if !self.lens_asked[which].swap(true, Relaxed) {
+            let device = device.clone();
+            let made = std::thread::Builder::new().name("mvfg scope".to_owned()).spawn(move || {
+                let started = std::time::Instant::now();
+                let all = (0..=CLEAN).map(|pass| pipeline(&device, &self.root, pass, hdr, true)).collect::<Result<Vec<_>, _>>();
+                match &all {
+                    Ok(_) => tracing::info!(ms = started.elapsed().as_millis() as u64, "MVFG frame generation: the passes for a view through a scope compiled"),
+                    Err(e) => tracing::warn!("MVFG frame generation: a view through a scope is taken as any other: {e}"),
+                }
+                let _ = self.lens[which].set(all);
+            });
+            if let Err(e) = made {
+                tracing::warn!("MVFG frame generation: a view through a scope is taken as any other: no thread ({e})");
+            }
+        }
+        self.lens[which].get()?.as_ref().ok().map(Vec::as_slice)
     }
 
     fn new(device: &ID3D12Device) -> Result<Shared, String> {
@@ -419,7 +470,7 @@ impl Shared {
         let started = std::time::Instant::now();
         let mut pipelines = Vec::with_capacity(PASSES);
         for pass in 0..PASSES {
-            pipelines.push(pipeline(device, &root, pass, false)?);
+            pipelines.push(pipeline(device, &root, pass, false, false)?);
         }
         tracing::info!(ms = started.elapsed().as_millis() as u64, "MVFG frame generation: {PASSES} passes compiled");
         // SAFETY: plain queries of a live heap and device.
@@ -432,6 +483,8 @@ impl Shared {
                 root,
                 pipelines,
                 hdr: OnceLock::new(),
+                lens: Default::default(),
+                lens_asked: Default::default(),
                 next: AtomicU32::new(0),
             })
         }
@@ -455,6 +508,10 @@ struct History {
     way: Option<Before>,
     /// Its picture is the one without the interface.
     bare: bool,
+    /// It and the one after it without the scope's cross, made at the first look through one.
+    clean: Option<[ID3D12Resource; 2]>,
+    /// It was made with the passes for a narrow view.
+    lens: bool,
     valid: bool,
 }
 
@@ -556,7 +613,7 @@ impl Context {
         let host = crate::host::host().ok_or("no host device")?;
         let shared = shared(&host.device)?;
         if is_hdr(format) {
-            let make = || (RESOLVE..PASSES).map(|pass| pipeline(&host.device, &shared.root, pass, true)).collect();
+            let make = || (RESOLVE..PASSES).map(|pass| pipeline(&host.device, &shared.root, pass, true, false)).collect();
             shared.hdr.get_or_init(make).as_ref().map_err(Clone::clone)?;
         }
         let uav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
@@ -608,6 +665,8 @@ impl Context {
                 camera: None,
                 way: None,
                 bare: false,
+                clean: None,
+                lens: false,
                 valid: false,
             }),
             memory,
@@ -692,6 +751,21 @@ impl Context {
                 }
             }
         }
+        let hdr = is_hdr(f.format);
+        // (Asked for at the first frame: by the first look through a scope they are there.)
+        let lens = if lens_on() { shared.lens(device, hdr) } else { None }.filter(|_| f.narrow && !show_b);
+        // The scope's cross moves by itself: both frames are taken without it, and it is laid over what is made.
+        let clean = if lens.is_some() && hudless.is_none() && !hdr && count != 0 {
+            if history.clean.is_none() {
+                let desc = texture_desc(f.size, write_format(f.format), D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+                let one = || make_resource(&desc, HISTORY_REST, "a picture without the scope's cross");
+                history.clean = Some([one()?, one()?]);
+            }
+            flags |= F_CROSS;
+            history.clean.clone()
+        } else {
+            None
+        };
         let a_render = if show_b { f.render } else { history.render };
         let a_vectors_size = if show_b { f.vectors_size } else { history.vectors_size };
         let b_scale = render_motion_scale(f.vectors_scale, f.render, f.vectors_size);
@@ -718,7 +792,7 @@ impl Context {
         };
 
         // The tables: one per generated frame, alike but for the output.
-        let first = shared.next.fetch_add(count as u32, Relaxed);
+        let first = shared.next.fetch_add(count as u32 + if clean.is_some() { 2 } else { 0 }, Relaxed);
         let srv = |resource: &ID3D12Resource, format: DXGI_FORMAT, at: D3D12_CPU_DESCRIPTOR_HANDLE| {
             let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
                 Format: read_format(format),
@@ -744,12 +818,14 @@ impl Context {
             // SAFETY: a live resource.
             unsafe { r.GetDesc() }.Format
         };
-        let mut tables = Vec::with_capacity(count);
-        for k in 0..count {
+        // (Behind those, two that make the frames without the scope's cross.)
+        let mut tables = Vec::with_capacity(count + 2);
+        for k in 0..count + if clean.is_some() { 2 } else { 0 } {
             let slot = (first + k as u32) % TABLES * TABLE;
             let cpu = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: shared.cpu + ((slot + at) * shared.step) as usize };
-            srv(&history.picture, f.format, cpu(0));
-            srv(source, f.format, cpu(1));
+            let [a, b] = clean.as_ref().filter(|_| k < count).map_or([&history.picture, source], |[a, b]| [a, b]);
+            srv(a, f.format, cpu(0));
+            srv(b, f.format, cpu(1));
             srv(f.depth, format_of(f.depth), cpu(2));
             srv(f.vectors, format_of(f.vectors), cpu(3));
             srv(&depth_a, format_of(&depth_a), cpu(4));
@@ -772,11 +848,12 @@ impl Context {
             for (l, level) in self.levels.iter().enumerate() {
                 uav_tex(level, DXGI_FORMAT_R16G16B16A16_FLOAT, cpu(SRVS + 2 + l as u32));
             }
-            uav_tex(&f.outputs[k], write_format(f.format), cpu(TABLE - 1));
+            let to = clean.as_ref().filter(|_| k >= count).map_or_else(|| &f.outputs[k], |own| &own[k - count]);
+            uav_tex(to, write_format(f.format), cpu(TABLE - 1));
             tables.push(D3D12_GPU_DESCRIPTOR_HANDLE { ptr: shared.gpu + u64::from(slot * shared.step) });
         }
+        let cleans = tables.split_off(count);
 
-        let hdr = is_hdr(f.format);
         let groups = |s: [u32; 2]| (s[0].div_ceil(8), s[1].div_ceil(8));
         let all_uav = D3D12_RESOURCE_BARRIER {
             Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
@@ -790,7 +867,7 @@ impl Context {
         // run; the caller's inputs and pictures, likewise).
         unsafe {
             let dispatch = |pass: usize, table: D3D12_GPU_DESCRIPTOR_HANDLE, c: &Constants, size: [u32; 2]| {
-                list.SetPipelineState(shared.pipeline(pass, hdr));
+                list.SetPipelineState(lens.map_or_else(|| shared.pipeline(pass, hdr), |own| &own[pass]));
                 list.SetComputeRoot32BitConstants(0, CONSTANTS, (c as *const Constants).cast(), 0);
                 list.SetComputeRootDescriptorTable(1, table);
                 let (x, y) = groups(size);
@@ -801,6 +878,19 @@ impl Context {
             list.SetComputeRootSignature(&shared.root);
             if !show_b && let Some(&table) = tables.first() {
                 let camera = camera.map_or_else(Default::default, |c| packed(&c[0]));
+                if let (Some([a, b]), [to_a, to_b]) = (&clean, &cleans[..]) {
+                    let uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+                    list.ResourceBarrier(&[transition(a, HISTORY_REST, uav), transition(b, HISTORY_REST, uav)]);
+                    dispatch(CROSS, *to_a, &base, [8, 8]);
+                    // (`near` under 0: the view was not narrow before.)
+                    let near = if history.lens { base.near } else { -1.0 };
+                    dispatch(CLEAN, *to_a, &Constants { level: 0, near, ..base }, f.size);
+                    dispatch(CLEAN, *to_b, &Constants { level: 1, near, ..base }, f.size);
+                    list.ResourceBarrier(&[transition(a, uav, HISTORY_REST), transition(b, uav, HISTORY_REST)]);
+                }
+                if lens.is_some() {
+                    dispatch(LENS, table, &Constants { level: u32::from(!history.lens), ..base }, [8, 8]);
+                }
                 dispatch(PREP, table, &Constants { camera, ..base }, f.render);
                 // (Blocks of 16.)
                 dispatch(STANDING, table, &base, f.size.map(|s| s.div_ceil(2)));
@@ -873,6 +963,9 @@ impl Context {
         history.camera = f.camera.filter(|_| !f.reset).map(|c| c[0]);
         history.way = before.filter(|_| !f.reset);
         history.bare = hudless.is_some();
+        // (With no picture to make the pass that looks for a scope did not run: what an earlier scope left must
+        // not count as found in this view.)
+        history.lens = lens.is_some() && count != 0 || history.lens && f.narrow;
         history.valid = true;
         Ok(())
     }
@@ -1203,7 +1296,26 @@ mod card {
         let shared = super::Shared::new(&device).expect("the passes");
         // And those of a linear HDR picture.
         for pass in super::RESOLVE..super::PASSES {
-            super::pipeline(&device, &shared.root, pass, true).expect("the pass");
+            super::pipeline(&device, &shared.root, pass, true, false).expect("the pass");
+        }
+        // And those for a view through a scope.
+        for pass in 0..=super::CLEAN {
+            for hdr in [false, true] {
+                super::pipeline(&device, &shared.root, pass, hdr, true).expect("the pass");
+            }
+        }
+    }
+
+    #[test]
+    fn a_view_through_a_scope_is_a_narrow_one() {
+        // Across: 31.8 degrees (a sniper rifle's scope), 51.5 (aiming), 78.7 (on foot), in a picture of 16:9.
+        let up = |across: f32| 2.0 * ((across.to_radians() / 2.0).tan() * 9.0 / 16.0).atan();
+        assert!(super::narrow(up(31.8), [1920, 1080]));
+        for across in [51.5, 78.7, 94.0] {
+            assert!(!super::narrow(up(across), [1920, 1080]), "{across}");
+        }
+        for none in [0.0, -1.0, f32::NAN] {
+            assert!(!super::narrow(none, [1920, 1080]));
         }
     }
 
@@ -1367,6 +1479,7 @@ mod card {
                         depth_inverted: true,
                         jitter: [0.0, 0.0],
                         camera,
+                        narrow: false,
                         reset: false,
                     };
                     context.generate(list, &frame, &mut retired).unwrap();

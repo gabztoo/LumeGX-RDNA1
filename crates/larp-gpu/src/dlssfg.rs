@@ -2852,6 +2852,7 @@ pub(crate) fn present(
                             jitter: inputs.jitter,
                             camera: crate::mvfg::camera_on()
                                 .then(|| [single(&view.clip_to_clip_of(&earlier)), single(&earlier.clip_to_clip_of(&view))]),
+                            narrow: crate::mvfg::narrow(inputs.fov, inputs.render),
                             reset,
                         };
                         failure = context.generate(list, &frame, &mut mvfg_retired).err();
