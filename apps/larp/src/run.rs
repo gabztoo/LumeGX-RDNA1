@@ -258,6 +258,7 @@ pub fn run(
     crate::record_sets::install(&hash, image.base());
     crate::stuck::install(&hash, image.base());
     crate::hooks::reflex(&hash, image.base());
+    crate::hooks::frame_number(&hash, image.base());
     crate::hooks::frame_reset_ask(&hash, image.base());
     crate::hooks::global_tables(&hash, image.base());
     crate::hooks::descriptor_tables(&hash, image.base());
