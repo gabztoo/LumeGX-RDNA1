@@ -367,8 +367,10 @@ void sky_mean(uint3 tid : SV_GroupThreadID)
             uint2 h = uint2((i % 64) * hw / 64 + 2, (i / 64) * hh / 64 + 2);
             if (h.x < hw && h.y < hh) {
                 uint2 at = min(h * 2, uint2(width - 1, height - 1));
-                if (depth[at] == 0) {
-                    s += float4(sun_held(history[h].rgb, sky_most), 1);
+                // (The colour is last frame's: what was no sky then, by the depth kept with it, is none now either.)
+                float4 was = history[h];
+                if (depth[at] == 0 && ((hygiene & HY_REPROJECT) == 0 || was.a == 0)) {
+                    s += float4(sun_held(was.rgb, sky_most), 1);
                 }
             }
         }

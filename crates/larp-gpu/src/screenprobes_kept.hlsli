@@ -249,8 +249,8 @@ void kept_means(uint gi : SV_GroupIndex)
             t.x += 16;
             sky_was.y += 16;
             sky.Store(KEPT_CLOCK + 4, uint(t.x / 8));
-            sky.Store(KEPT_HELD + 12, 0);
-            sky.Store(KEPT_HELD + 28, 0);
+            sky.Store4(KEPT_HELD, uint4(0, 0, 0, 0));
+            sky.Store4(KEPT_HELD + 16, uint4(0, 0, 0, 0));
             sky.Store(KEPT_DROPPED, sky.Load(KEPT_DROPPED) + 1);
         }
         sky_was.x = sky_was.x > 0 && !skipped ? exp2(lerp(log2(sky_was.x), log2(sky_now), eased(0.1))) : sky_now;
@@ -479,7 +479,7 @@ void kept_air(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
         now /= n;
         uint2 clock = kept_clock();
         uint w = sky.Load(at + 24);
-        if ((w & 0xfff) == air_tag(k) && (w >> 12) != 0 && clock.x - (w >> 12) < KEPT_LIFE && !all_of_them) {
+        if ((w & 0xfff) == air_tag(k) && (w >> 12) != 0 && (w >> 12) >= clock.y && clock.x - (w >> 12) < KEPT_LIFE && !all_of_them) {
             float3 old = un_e5(sky.Load(at + gi * 4));
             float a = dot(now, LUMA), b = dot(old, LUMA);
             now = lerp(old, now, lerp(0.35, 1, saturate(1.5 * abs(a - b) / max(max(a, b), 1e-20) - 0.15)));
@@ -489,7 +489,8 @@ void kept_air(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
     }
     // (The places a wall or a door has come over hold nothing.)
     AllMemoryBarrierWithGroupSync();
-    if (gi == 0 && (done || !wanted)) sky.Store(at + 24, done ? air_tag(k) | kept_clock().x << 12 : 0);
+    // (And what no way found light for in all that time is no longer kept.)
+    if (gi == 0 && (done || !wanted || kept_clock().x - (sky.Load(at + 24) >> 12) > KEPT_LIFE)) sky.Store(at + 24, done ? air_tag(k) | kept_clock().x << 12 : 0);
 }
 
 groupshared float air_weight[64];
