@@ -3,7 +3,7 @@
 //! what a hook learns goes to the graphics side.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 static FENCE_WAIT_ORIG: AtomicUsize = AtomicUsize::new(0);
 static DEFAULT_COMPARE: AtomicUsize = AtomicUsize::new(0);
@@ -1626,8 +1626,43 @@ extern "system" fn frame_token_posting(token: u64) -> u64 {
     larp_gpu::threadpol::tag(larp_gpu::threadpol::Role::Render);
     larp_hle::reflex::frame_posted(token);
     larp_hle::dlss::render_frame_begins();
+    // (Whole rounds of the 9 and the 64 steps the title's shaders take of it.)
+    FRAME_NUMBER.store((FRAME_NUMBER.load(Ordering::Relaxed) + 1) % 576, Ordering::Relaxed);
     crate::stuck::test_endless();
     original(token)
+}
+
+/// The number of the frame the render thread is at, for [`frame_numbering`].
+static FRAME_NUMBER: AtomicU32 = AtomicU32::new(0);
+/// The title's function for it as it was, and where the title has whether its own anti-aliasing is on.
+static TITLES_FRAME_NUMBER: AtomicUsize = AtomicUsize::new(0);
+static TITLES_TAA: AtomicUsize = AtomicUsize::new(0);
+
+/// In place of the title's number of the frame for its shaders (`larp_game::hooks::Hooks::frame_number`). FSR and DLSS
+/// blend the frames in place of the title's anti-aliasing, which is off then, and the title gives 0 for every frame: what
+/// fades in or out (trees far off) stood on the screen as one unmoving grid of dots.
+extern "system" fn frame_numbering() -> u32 {
+    // SAFETY: the function as it was, and a byte of the title's mapped image.
+    let (original, taa): (extern "system" fn() -> u32, u8) = unsafe {
+        (std::mem::transmute(TITLES_FRAME_NUMBER.load(Ordering::Acquire)), (TITLES_TAA.load(Ordering::Acquire) as *const u8).read_volatile())
+    };
+    if taa != 1 && larp_gpu::dlss::external_active() { FRAME_NUMBER.load(Ordering::Relaxed) } else { original() }
+}
+
+/// Detours the title's number of the frame. Call before the title runs, after [`reflex`], whose hook counts the frames.
+/// `LARP_FRAME_NUMBER=0` leaves it out.
+pub fn frame_number(blake3_hex: &str, base: usize) {
+    if std::env::var("LARP_FRAME_NUMBER").is_ok_and(|v| v.trim() == "0") || POST_FRAME_TOKEN.load(Ordering::Acquire) == 0 {
+        tracing::info!("hook: the frame's number for the title's shaders is left as it is");
+        return;
+    }
+    let Some((f, taa)) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.frame_number) else { return };
+    TITLES_TAA.store(base + taa, Ordering::Release);
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`, and no title code runs yet.
+    match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, frame_numbering as *const () as usize, &TITLES_FRAME_NUMBER) } {
+        Ok(()) => tracing::info!("hook: the frame's number for the title's shaders at title+{:#x}: it counts under FSR and DLSS too", f.rva),
+        Err(e) => tracing::warn!("hook: the frame's number at title+{:#x} not placed: {e}; what fades stands as a grid of dots", f.rva),
+    }
 }
 
 /// Detours the title's in-game tick and its render thread's posting of a
