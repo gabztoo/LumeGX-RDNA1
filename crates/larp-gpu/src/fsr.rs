@@ -211,6 +211,29 @@ fn title_version(desc: *const u8) -> Option<u32> {
     None
 }
 
+/// `ffxConfigureDescUpscaleKeyValue`: one of the upscaler's own settings.
+#[repr(C)]
+struct UpscaleKey {
+    header: Header,
+    key: u64,
+    value: u64,
+    ptr: *const f32,
+}
+
+/// What a dark outline leaves on the sky it has just gone past: with FSR 3.1.6
+/// as it comes, a row of dark dots for a frame or two behind signs and lamp
+/// posts. Three times the weight on a change of shading clears them (2.0 left
+/// some); trees, fine wires and noise came out no worse at any quality mode.
+fn clear_sky(api: &ffx::Api, context: &mut ffx::Context) {
+    /// `FFX_API_CONFIGURE_UPSCALE_KEY_FSHADINGCHANGESCALE`; 1.0 unless set.
+    const SHADING_CHANGE_SCALE: u64 = 2;
+    let scale = 3.0_f32;
+    let setting = UpscaleKey { header: Header::new(0x0001_0007), key: SHADING_CHANGE_SCALE, value: 0, ptr: &scale };
+    // SAFETY: a context just made, and a description alive for the call.
+    let status = unsafe { (api.configure)(context, &setting.header) };
+    tracing::info!(status, scale, "FSR: the weight of a change of shading set, against dark dots left on the sky");
+}
+
 /// The title's `ffxCreateContextDescUpscale` made on the PC runtime: its
 /// flags and sizes, its version description, the host device's backend in
 /// place of its console's, and a message callback of ours (the title gives
@@ -282,6 +305,9 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
     }
     CREATED.fetch_add(1, Relaxed);
     let running = ffx::provider(&mut context);
+    if running.as_deref() == Some("3.1.6") {
+        clear_sky(api, &mut context);
+    }
     tracing::info!(
         flags = format_args!("{:#x}", title.flags),
         max_render = format_args!("{}x{}", title.max_render[0], title.max_render[1]),

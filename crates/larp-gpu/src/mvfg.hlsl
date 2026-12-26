@@ -890,12 +890,29 @@ float3 gain(uint of, float2 q)
     uint4 v;
     [unroll] for (int k = 0; k < 4; ++k)
         v[k] = keys[brighter(uint2(clamp(int2(floor(g)) + int2(k & 1, k >> 1), int2(0, 0), most_))) + of];
+    v = v >> 31 != 0u ? uint4(0u, 0u, 0u, 0u) : v; // (a pane's)
     if (all(v == 0u))
         return float3(1.0, 1.0, 1.0);
     float4 a = float4(0.0, 0.0, 0.0, 0.0);
     [unroll] for (int j = 0; j < 4; ++j)
         a += float4(float3(v[j] & 1023u, v[j] >> 10 & 1023u, v[j] >> 20 & 1023u), 1.0) * ((j & 1) != 0 ? f.x : 1.0 - f.x) * (j > 1 ? f.y : 1.0 - f.y) * (v[j] != 0u ? 1.0 : 0.0);
     return a.w < 0.02 ? float3(1.0, 1.0, 1.0) : exp2((a.rgb / a.w - 512.0) / 146.0);
+}
+// How deep the pane of glass is that one looks through there, by PASS 10; 0 where there is none, or nothing on it.
+static bool pane_here = false; // (asked once for a group's pixels: a load for each of them showed in the time)
+float pane(float2 q)
+{
+    const float2 g = q / 16.0, f = frac(g) - 0.5;
+    const int2 most_ = int2((osz + 7u) / 16u) - 1;
+    // (A pane is wide; a lone block or two is scenery that agreed by chance.)
+    const float2 ws[3] = { 0.5 * (0.5 - f) * (0.5 - f), 0.75 - f * f, 0.5 * (0.5 + f) * (0.5 + f) };
+    float2 a = float2(0.0, 0.0);
+    [unroll] for (int k = 0; k < 9; ++k)
+    {
+        const uint v = keys[brighter(uint2(clamp(int2(g) + int2(k % 3, k / 3) - 1, int2(0, 0), most_)) * 2u)];
+        a += float2(asfloat(v & 0x7FFFFFFFu), 1.0) * (ws[k % 3].x * ws[k / 3].y * float(v >> 31));
+    }
+    return a.y < 0.7 ? 0.0 : a.x / a.y;
 }
 #endif
 float4 out_of(float3 c, float a)
@@ -972,11 +989,79 @@ uint brighter_by(float4 there, float loose, float4 A0, float4 B0, float same)
     const uint3 v = uint3(clamp(log2(lerp(float3(1.0, 1.0, 1.0), by, k)), -3.5, 3.5) * 146.0 + 512.5);
     return v.r | v.g << 10 | v.b << 20;
 }
+// How badly A and B agree around a place, were it `rz` deep: whatever the light, 24 x 24 pixels.
+float apart(float2 u, float rz, float2 sc, float2 scA)
+{
+    const float2 a = by_camera(cam, u, rz, rsz, rszA).xy * scA, b = by_camera(camAt, u, rz, rsz, rsz).xy * sc;
+    if (any(min(a, b) < 12.0) || any(max(a, b) > float2(osz) - 12.0))
+        return 1e3;
+    float d[16], mean = 0.0;
+    [unroll] for (int k = 0; k < 16; ++k)
+    {
+        const float2 by = float2(k % 4, k / 4) * 6.0 - 9.0;
+        d[k] = dot(bilinear(frameA, a + by).rgb - bilinear(frameB, b + by).rgb, float3(0.3, 0.59, 0.11));
+        mean += d[k] / 16.0;
+    }
+    float off = 0.0;
+    [unroll] for (int i = 0; i < 16; ++i)
+        off += abs(d[i] - mean) / 16.0;
+    return off;
+}
+// Dirt on a window: the title's depth and motion are those of the room behind it, and the dirt slid about on the glass. The
+// pane is as deep as its frame, to the left and right or above and below, and even between (as 1 / z is over anything
+// flat). It is taken where the frames agree clearly better on that than on the room. 0: none.
+float pane_at(float2 u, float2 sc, float2 scA)
+{
+    const float4 v = lvl[0][clamp(int2(u), int2(0, 0), int2(rsz) - 1)];
+    if (v.w >= 0.0 || v.z <= 0.0 || meters(v.z) > 60.0)
+        return 0.0;
+    const float unit = max(float(rsz.x) / 240.0, 4.0);
+    const float2 room = by_camera(cam, u, v.z, rsz, rszA).xy - by_camera(camAt, u, v.z, rsz, rsz).xy;
+    float found = 0.0, least = 1e3;
+    [loop] for (int way = 0; way < 2; ++way)
+    {
+        float2 z = float2(0.0, 0.0), far_ = float2(1.0, 1.0);
+        [loop] for (int e = 1; e < 36; e += e < 5 ? 1 : 2)
+        {
+            const float2 by = float(e) * unit * (way == 0 ? float2(1.0, 0.0) : float2(0.0, 1.0));
+            const int2 n0 = int2(u - by), n1 = int2(u + by), last = int2(rsz) - 1;
+            const float4 v0 = lvl[0][max(n0, 0)], v1 = lvl[0][min(n1, last)];
+            const bool2 nearer = bool2(all(n0 >= 0) && v0.w < 0.0, all(n1 <= last) && v1.w < 0.0) && float2(v0.z, v1.z) > z * 1.02;
+            z = nearer ? float2(v0.z, v1.z) : z;
+            far_ = nearer ? float2(e, e) : far_;
+        }
+        const float zg = lerp(z.x, z.y, far_.x / (far_.x + far_.y));
+        if (min(z.x, z.y) < 0.6 * max(z.x, z.y) || min(z.x, z.y) <= v.z * 1.08)
+            continue;
+        // (No farther off than that it does not show.)
+        if (length(by_camera(cam, u, zg, rsz, rszA).xy - by_camera(camAt, u, zg, rsz, rsz).xy - room) < 1.0)
+            continue;
+        if (least == 1e3)
+            least = apart(u, v.z, sc, scA);
+        const float off = apart(u, zg, sc, scA);
+        if (found == 0.0 ? off < min(least * 0.8, least - 0.6) : off < least)
+        {
+            found = zg;
+            least = off;
+        }
+    }
+    return found;
+}
 [numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID)
 {
     if (any(id.xy * 8u >= osz))
         return;
     uint2 out_ = uint2(0u, 0u);
+    [branch] if (all((id.xy & 1u) == 0u) && camera_told()) // (of each four blocks for all)
+    {
+        const float zg = pane_at((float2(id.xy * 8u) + 8.0) * float2(rsz) / float2(osz), float2(osz) / float2(rsz), float2(osz) / float2(rszA));
+        [branch] if (zg > 0.0)
+        {
+            keys[brighter(id.xy)] = asuint(zg) | 0x80000000u;
+            keys[brighter(id.xy) + 1u] = 0u;
+            return;
+        }
+    }
     // (None that high up is asked for, nor is it for the one below it.)
     if (float(id.y) * 8.0 + 16.0 < 0.28 * float(osz.y))
     {
@@ -1242,6 +1327,10 @@ bool made(int2 p)
     float2 qA = c + s * v.xy * sc, qB = c - (1.0 - s) * v.xy * sc;
     // What stands still in the world has an exact place in both, by the camera and its depth.
     const bool exact = v.w < 0.0 && (knows || !hole);
+#ifndef REST
+    [branch] if (pane_here && exact && knows && pane(float2(p) + 0.5) > v.z * 1.04)
+        return false;
+#endif
     const float zP = meters(v.z), mid = (1.0 - t) * k_of(v) + t;
     float zinA = zP * k_of(v) / mid, zinB = zP / mid; // as far as it should be there
     if (exact)
@@ -1397,8 +1486,19 @@ bool made(int2 p)
     [branch] if (both || wA < 1.0)
         cB = sharp(frameB, qB - awayB);
     // (Where a shadow has gone on over what stands still, both mixed are two faint shadows: there the nearer frame alone.)
-    const float one_ = both && exact ? saturate(most(abs(cA.rgb - cB.rgb)) / 48.0 - 1.0) : 0.0;
-    const float wO = lerp(wA, saturate(wA * 8.0 - 3.5), one_);
+    // (Told for a piece of road, not for a pixel: a rough one came out as black specks. And where the shadow keeps its place
+    // on the screen, that of the car one drives, the frame that has it here as both have it here now.)
+    float wO = wA;
+    [branch] if (both && exact && most(abs(cA.rgb - cB.rgb)) > 16.0)
+    {
+        const float3 Aw = lp5(frameA, qA), Bw = lp5(frameB, qB), A0 = lp5(frameA, float2(p)), B0 = lp5(frameB, float2(p));
+        const float3 now = lerp(A0, B0, t);
+        const float apart = most(abs(Aw - Bw)), offA = most(abs(Aw - now)), offB = most(abs(Bw - now));
+        const float2 deep = float2(meters(dA0), meters(rzB(texB(here))));
+        const float stays = zP < 40.0 && here.y > 0.3 * float(rsz.y) && all(abs(deep - zP) < 0.25 * zP + 0.1) ? saturate((abs(offA - offB) - most(abs(A0 - B0)) - 8.0) / 16.0) : 0.0;
+        wO = lerp(wO, saturate(wA * 8.0 - 3.5), saturate(apart / 48.0 - 1.0));
+        wO = lerp(wO, offA < offB ? 1.0 : 0.0, stays);
+    }
     float4 o = cA * wO + cB * (1.0 - wO);
     // What moves behind text that stands still (subtitles) is not that text: bits of its letters stood around it in every
     // turn. Of two samples that differ the one that is not text; of none, the same place in both.
@@ -1496,7 +1596,8 @@ bool made(int2 p)
     // same place is, in the frames that show something about as far there.
     if (behind_text)
         o = a0 * (1.0 - t) + b0 * t;
-    else [branch] if ((flags & F_NOSTILL) == 0u && shA + shB <= 0.0 && (inA && inB || onward) && !filled)
+    // (Nor is it where A alone has the place, and the car before it: its dark edge was left on the road as a thin broken line.)
+    else [branch] if ((flags & F_NOSTILL) == 0u && shA + shB <= 0.0 && (inA && inB || onward || (told || exact && knows && !inB) && inA && zP < 40.0 && meters(rzA(texA(qA / scA))) < zinA * 0.95 - 0.05 && !stands(qA / scA, rzA(texA(qA / scA)))) && !filled)
     {
         const float least = zP * 0.8 - 0.1;
         // (Never what moves by itself: it has gone on from there, the car whose own place the gap is.)
@@ -1520,8 +1621,14 @@ bool made(int2 p)
     bool shaded = false;
     [branch] if (knows && exact && v.z > 0.0 && !filled && !behind_text && (visA || visB) && zP < 40.0 && here.y > 0.3 * float(rsz.y) && (zP < 10.0 || lies(visA ? qA / scA : here)))
     {
-        const float w_ = visA && visB ? wA : visA ? 1.0 : 0.0;
-        const float3 by = lerp(w_ < 1.0 ? gain(1u, c) : 1.0, w_ > 0.0 ? gain(0u, c) : 1.0, w_);
+        const float w_ = visA && visB ? wO : visA ? 1.0 : 0.0;
+        float3 by = lerp(w_ < 1.0 ? gain(1u, c) : 1.0, w_ > 0.0 ? gain(0u, c) : 1.0, w_);
+        // (What is as bright as here already, in a block that is not: a glow stood about painted lines.)
+        [branch] if (most(abs(by - 1.0)) > 0.15)
+        {
+            const float now = dot(lerp(lp5(frameA, float2(p)), lp5(frameB, float2(p)), t), 1.0) + 6.0, it = dot(o.rgb, 1.0) + 6.0;
+            by = lerp(1.0, by, dot(by, 1.0) > 3.0 ? saturate((0.95 - it / now) / 0.25) : saturate((0.95 - now / it) / 0.25));
+        }
         // (Little past what the frames show there: in smoke the ground's look says nothing, and it lit up in a ring. And by
         // a trace more than nothing, as it came out by rounding, is not shaded: that switched the rules below in a pattern.)
         o.rgb = clamp(o.rgb * by, min(o.rgb, min(a0.rgb, b0.rgb) - 16.0), max(o.rgb, max(a0.rgb, b0.rgb) + 16.0));
@@ -1535,14 +1642,25 @@ bool made(int2 p)
         const float2 deep = float2(meters(dA0), meters(rzB(texB(here))));
         const float unlike_ = min(most(abs(o.rgb - a0.rgb)), most(abs(o.rgb - b0.rgb)));
         // (Not in a hard turn, that has little in common from place to place.)
-        [branch] if (unlike_ > 8.0 && du < 2.0 * unlike_ && length(far_to - here) < 0.1 * (1.0 - t) * float(rsz.x) && all(abs(deep - zP) < 0.25 * zP + 0.1) && length(from - c) > 3.0)
+        [branch] if (unlike_ > 8.0 && (du < 2.0 * unlike_ || unlike_ > 40.0) && length(far_to - here) < 0.1 * (1.0 - t) * float(rsz.x) && all(abs(deep - zP) < 0.25 * zP + 0.1) && length(from - c) > 3.0)
         {
 #ifndef REST
             return false;
 #endif
             const float3 A0 = lp5(frameA, float2(p)), B0 = lp5(frameB, float2(p)), A1 = lp5(frameA, from), B1 = lp5(frameB, from);
             const float3 mine = visA ? A1 : B1;
-            const float off = min(most(abs(mine - A0)), most(abs(mine - B0))) - max(most(abs(A0 - B0)), most(abs(A1 - B1)));
+            float off = du < 2.0 * unlike_ ? min(most(abs(mine - A0)), most(abs(mine - B0))) - max(most(abs(A0 - B0)), most(abs(A1 - B1))) : 0.0;
+#if !HDR
+            // Beside a painted line the two differ by that: there by the sun, that is warm, and its shadows, that are not. (Where
+            // it came from there is shadow in both, too: that of a tree has gone on.)
+            const float3 low = min(A0, B0), high = max(A0, B0), a1 = fetch(frameA, int2(from)).rgb, b1 = fetch(frameB, int2(from)).rgb;
+            // (Or in that very pixel: near its edge the look about it has both.)
+            const float dark1 = min(max(A1.r, B1.r), max(a1.r, b1.r)), lit1 = max(min(A1.r, B1.r), min(a1.r, b1.r));
+            const float warm = o.r - o.b;
+            if (low.r > max(dark1 + 25.0, o.r + 50.0) && min(A0.r - A0.b, B0.r - B0.b) > 15.0 && warm < 20.0
+                || min(lit1 - 25.0, o.r - 50.0) > high.r && max(A0.r - A0.b, B0.r - B0.b) < 8.0 && warm > 20.0)
+                off = 1e3;
+#endif
             [branch] if (off > 10.0 && lies(visA ? qA / scA : here))
             {
                 o.rgb = lerp(o.rgb, a0.rgb * (1.0 - t) + b0.rgb * t, saturate((off - 10.0) / 12.0));
@@ -1695,6 +1813,38 @@ bool made(int2 p)
         if (du < 0.25 * dw && du < 24.0 && dw > 48.0)
             o = a0 * (1.0 - t) + b0 * t;
     }
+#ifdef REST
+    // What is on a pane of glass, not the room behind it.
+    [branch] if (pane_here && exact && knows && !none && !text_here && !behind_text)
+    {
+        const float zg = pane(float2(p) + 0.5);
+        [branch] if (zg > v.z * 1.04)
+        {
+            const float2 a = by_camera(cam, here, zg, rsz, rszA).xy, b = by_camera(camAt, here, zg, rsz, rsz).xy;
+            // (Seen there: nothing nearer than the pane is before it.)
+            const bool seenA = all(a >= 1.0) && all(a < float2(rszA) - 1.0) && rzA(texA(a)) < zg * 1.04;
+            const bool seenB = all(b >= 1.0) && all(b < float2(rsz) - 1.0) && rzB(texB(b)) < zg * 1.04;
+            if (seenA && seenB)
+            {
+                // (A lamp or a bright window in that room goes with the room: what agrees worse on the pane is not on it.)
+                float2 off = float2(0.0, both ? 0.0 : 100.0);
+                [unroll] for (int k = 0; k < 5; ++k)
+                {
+                    const float2 by = k == 0 ? float2(0.0, 0.0) : float2((k & 1) != 0 ? 3.0 : -3.0, k > 2 ? 3.0 : -3.0);
+                    off.x += most(abs(bilinear(frameA, a * scA + by).rgb - bilinear(frameB, b * sc + by).rgb)) / 5.0;
+                    if (both)
+                        off.y += most(abs(bilinear(frameA, qA + by).rgb - bilinear(frameB, qB + by).rgb)) / 5.0;
+                }
+                const float4 on = lerp(sharp(frameA, a * scA), sharp(frameB, b * sc), t);
+                // (Nor is a streak of light there that has gone by behind it, and that neither shows on it here.)
+                const float gone = saturate((40.0 + (both ? 2.0 * off.y : 0.0) - most(abs(o.rgb - on.rgb))) / 16.0);
+                o = lerp(o, on, gone * saturate((min(off.y, 28.0) + 2.0 - off.x) / 4.0));
+            }
+            else if (seenA || seenB)
+                o = seenA ? sharp(frameA, a * scA) : sharp(frameB, b * sc);
+        }
+    }
+#endif
     // The interface over it, unmoved: where the picture with it is clearly another than the one without, that picture;
     // where it is a trace (a letter's soft edge), what it adds here goes over the generated scene.
     if ((flags & F_BARE) != 0u)
@@ -1715,8 +1865,9 @@ bool made(int2 p)
 #ifndef REST
 groupshared uint left_[2];
 #endif
-[numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID, uint i : SV_GroupIndex)
+[numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint i : SV_GroupIndex)
 {
+    pane_here = keys[brighter(min(group.xy / 2u, (osz + 7u) / 16u - 1u) * 2u)] >> 31 != 0u;
     const uint at = left_over(id.xy - (id.xy & 7u));
     const bool inside = all(id.xy < osz);
 #ifdef REST
