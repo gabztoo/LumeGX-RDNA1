@@ -216,6 +216,7 @@ fn scene(host: &'static crate::host::Host) -> Scene {
         depth: std::ptr::null_mut(),
         depth_copy: depth.clone(),
         lamps: None,
+        frame: 0,
         globals: Some(w(6)),
     };
     let plan = Plan { fills: vec![(w(4), 0), (w(3), 0), (w(7), AGES)], clear: Some(image.clone()), probes: u64::from(PROBES), trace: Some(Ok(trace)) };

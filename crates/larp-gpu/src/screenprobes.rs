@@ -199,11 +199,14 @@ struct Held {
     copy: std::sync::Weak<crate::resource::HostTexture>,
     /// The frame it was bound in last.
     at: u64,
+    /// The address of the title's frame constants bound with it ([`GLOBALS_AT`]), which names the frame its list is
+    /// of; 0 where not known. (`at` is a clock that ticks on another thread while a frame's lists are recorded.)
+    of: u64,
 }
 
 impl Held {
     fn of(copy: &Arc<crate::resource::HostTexture>) -> Held {
-        Held { copy: Arc::downgrade(copy), at: crate::frame::current() }
+        Held { copy: Arc::downgrade(copy), at: crate::frame::current(), of: 0 }
     }
 }
 
@@ -211,6 +214,9 @@ impl Held {
 /// last ([`loop_share`]).
 static ALBEDO: Mutex<Option<Held>> = Mutex::new(None);
 static RESOLVED: Mutex<Option<Held>> = Mutex::new(None);
+/// What [`RESOLVED`] held when its frame ended: the title swaps the resolve's textures, and a frame's resolve can be
+/// recorded before its trace, which runs first on the card and wants this one ([`light_before`]).
+static RESOLVED_BEFORE: Mutex<Option<Held>> = Mutex::new(None);
 /// The title's sky cube of sky plus ground, as its ray misses bind it ([`sky_cube`]).
 static SKY_CUBE: Mutex<Option<Held>> = Mutex::new(None);
 
@@ -255,10 +261,16 @@ fn still_good(age: u64, pooled: bool, most: Option<u64>) -> bool {
 
 /// What `slot` holds, where it is [`still_good`].
 fn held_good(slot: &Mutex<Option<Held>>, most: Option<u64>) -> Option<Arc<crate::resource::HostTexture>> {
-    let (copy, at) = {
+    let kept = {
         let kept = slot.lock().unwrap_or_else(|e| e.into_inner());
-        kept.as_ref().and_then(|h| Some((h.copy.upgrade()?, h.at)))?
+        kept.as_ref().and_then(|h| Some((h.copy.upgrade()?, h.at)))
     };
+    good(kept, most)
+}
+
+/// A picture and the frame it was bound in last, where it is [`still_good`].
+fn good(kept: Option<(Arc<crate::resource::HostTexture>, u64)>, most: Option<u64>) -> Option<Arc<crate::resource::HostTexture>> {
+    let (copy, at) = kept?;
     let age = crate::frame::current().saturating_sub(at);
     let pooled = age != 0 && crate::poolheap::pooled(&copy.texture);
     if still_good(age, pooled, most) {
@@ -274,6 +286,47 @@ fn held_good(slot: &Mutex<Option<Held>>, most: Option<u64>) -> Option<Arc<crate:
 /// The resolved diffuse light of this frame or the last.
 fn resolved_light() -> Option<Arc<crate::resource::HostTexture>> {
     held_good(&RESOLVED, Some(RESOLVED_FRESH))
+}
+
+/// The address that names a frame ([`Held::of`]), of the frame constants' view; 0 without one.
+fn frame_of(globals: Option<&View>) -> u64 {
+    globals.and_then(words_of).map_or(0, |w| w.address)
+}
+
+/// Whether two dispatches, each by its frame constants' address and the clock, are of one frame: by the address where
+/// both have one.
+fn same_frame(a: (u64, u64), b: (u64, u64)) -> bool {
+    if a.0 != 0 && b.0 != 0 { a.0 == b.0 } else { a.1 == b.1 }
+}
+
+/// The resolved diffuse light of the frame before the trace's, whose frame constants are at `of`.
+fn light_before(of: u64) -> Option<Arc<crate::resource::HostTexture>> {
+    let now = crate::frame::current();
+    let taken = {
+        // (Both under the one lock, as [`noted_loop`] writes them: another thread can note this frame's at any moment.)
+        let last = RESOLVED.lock().unwrap_or_else(|e| e.into_inner());
+        let kept = |h: &Option<Held>| h.as_ref().and_then(|h| Some((h.copy.upgrade()?, h.at)));
+        let own = last.as_ref().is_some_and(|h| same_frame((h.of, h.at), (of, now)));
+        if let Some(h) = last.as_ref() {
+            count_loop_picks(own, own != (h.at == now), of != 0 && h.of != 0);
+        }
+        if own { kept(&RESOLVED_BEFORE.lock().unwrap_or_else(|e| e.into_inner())) } else { kept(&last) }
+    };
+    good(taken, Some(RESOLVED_FRESH))
+}
+
+/// How often the resolved light bound last was of the trace's own frame (`own`: its resolve was recorded first, and the
+/// card has not written it yet), and how often the clock alone would have said otherwise. Said at 1, 2, 4, 8... traces.
+fn count_loop_picks(own: bool, clock_wrong: bool, named: bool) {
+    static COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+    let [traces, own, clock_wrong, named] = [true, own, clock_wrong, named].map(u64::from);
+    let add = |k: usize, by: u64| COUNTS[k].fetch_add(by, Relaxed) + by;
+    let (traces, own, clock_wrong, named) = (add(0, traces), add(1, own), add(2, clock_wrong), add(3, named));
+    if traces.is_power_of_two() {
+        let (depth_changes, depth_pooled) = sky::depth_changes();
+        let list_pooled = lampterm::list_pooled();
+        tracing::info!(traces, own, clock_wrong, named, depth_changes, depth_pooled, list_pooled, "screen probes: the loop's break: `own`: how often the resolved light bound last was of the trace's own frame, and the one before was taken; `clock_wrong`: how often the frame clock would have told it wrong; `named`: told by the frame's constants");
+    }
 }
 
 /// The title's sky cube: of any age (the title draws it when it needs to), not where its memory is shared.
@@ -301,7 +354,11 @@ fn noted_loop(hash: &str, views: &Views) {
     let slot = if resolves(hash) { &RESOLVED } else { &ALBEDO };
     let mut kept = slot.lock().unwrap_or_else(|e| e.into_inner());
     let new = found.as_ref().is_some_and(|(_, t)| !kept.as_ref().is_some_and(|h| h.copy.upgrade().is_some_and(|k| Arc::ptr_eq(&k, t))));
-    *kept = found.map(|(_, t)| Held::of(&t));
+    let of = if resolves(hash) { frame_of(view(views, GLOBALS_AT.0, GLOBALS_AT.1)) } else { 0 };
+    let was = std::mem::replace(&mut *kept, found.map(|(_, t)| Held { of, ..Held::of(&t) }));
+    if resolves(hash) && was.as_ref().is_some_and(|w| !same_frame((w.of, w.at), (of, crate::frame::current()))) {
+        *RESOLVED_BEFORE.lock().unwrap_or_else(|e| e.into_inner()) = was;
+    }
     if new {
         static SAID: AtomicU64 = AtomicU64::new(0);
         if SAID.fetch_add(1, Relaxed) < 6 {
@@ -376,6 +433,8 @@ fn image(views: &Views, slot: u8, entry: u32) -> Option<Arc<crate::resource::Hos
 
 /// The scene's depth in the table the title shares between a frame's programs (slot 0).
 const DEPTH_AT: (u8, u32) = (0, 58);
+/// The title's frame constants in that table.
+const GLOBALS_AT: (u8, u32) = (0, 28);
 
 /// Views the pass for `hash` takes from the title's shared table that the title's program does not name.
 ///
@@ -383,7 +442,13 @@ const DEPTH_AT: (u8, u32) = (0, 58);
 /// is recorded first is not the order the card runs them in. So nothing of the filter's inputs is remembered from
 /// ActivateProbes' dispatch; both bind the same table for the frame, and the filter names the rest itself.
 pub(crate) fn shared_views(hash: &str) -> &'static [(u8, u32)] {
-    if hash == FILTER { &[DEPTH_AT] } else { &[] }
+    if hash == FILTER {
+        &[DEPTH_AT]
+    } else if resolves(hash) {
+        &[GLOBALS_AT]
+    } else {
+        &[]
+    }
 }
 
 /// The frame's views the trace reads, all of the filter's own dispatch ([`shared_views`]).
@@ -403,7 +468,7 @@ fn bound(views: &Views) -> Result<Bound<'_>, &'static str> {
         depth: view(views, DEPTH_AT.0, DEPTH_AT.1).ok_or("no depth at t0+58")?,
         camera: view(views, 1, 3).ok_or("no camera at t1+3")?,
         records: view(views, 0, 35).ok_or("no records at t0+35")?,
-        globals: view(views, 0, 28),
+        globals: view(views, GLOBALS_AT.0, GLOBALS_AT.1),
     })
 }
 
@@ -480,6 +545,8 @@ struct Trace {
     lamps: Option<(Words, Words, u32)>,
     /// The title's frame constants, for the camera's eye (reprojection, the occupancy grid).
     globals: Option<Words>,
+    /// Their address, which names the frame ([`Held::of`]).
+    frame: u64,
 }
 
 /// The plan for a dispatch of `hash` with `views`, or why there is none.
@@ -514,6 +581,7 @@ fn traced(views: &Views, probes: u64, flags: &Words, means: &Words) -> Result<Tr
     let (depth, depth_copy) = texture_of(bound.depth).ok_or("no host texture of the depth")?;
     let camera = words_of(bound.camera).filter(|w| w.len >= 96).ok_or("no host copy of the camera")?;
     let records = words_of(bound.records).filter(|w| w.len == probes * 12).ok_or("no records of these probes")?;
+    let frame = frame_of(bound.globals);
     let globals = bound.globals.and_then(words_of).filter(|w| w.len >= 956);
     let k_now = words(views, 0, 23, false).filter(|w| w.len >= 16).ok_or("no exposure at t0+23")?;
     let k_before = words(views, 0, 38, false).filter(|w| w.len >= 16).ok_or("no exposure at t0+38")?;
@@ -541,6 +609,7 @@ fn traced(views: &Views, probes: u64, flags: &Words, means: &Words) -> Result<Tr
         depth,
         depth_copy,
         lamps,
+        frame,
         globals: globals.filter(|_| reproject() || sky::occ_wanted() || worldcache::on() || simple::on()),
     })
 }
@@ -1584,7 +1653,7 @@ fn traced_pass(
         hygiene |= HY_REPROJECT | if t.globals.is_some() { HY_EYE } else { 0 };
     }
     // The loop's break: the G-buffer's colour and the resolved diffuse light, where both are bound and alive.
-    let own = if loop_share() > 0.0 { held(&ALBEDO).zip(resolved_light()) } else { None };
+    let own = if loop_share() > 0.0 { held(&ALBEDO).zip(light_before(t.frame)) } else { None };
     if own.is_some() {
         hygiene |= HY_LOOP;
     }
@@ -2187,6 +2256,9 @@ mod tests {
         assert!(still_good(0, false, Some(RESOLVED_FRESH)) && still_good(RESOLVED_FRESH, false, Some(RESOLVED_FRESH)));
         assert!(!still_good(RESOLVED_FRESH + 1, false, Some(RESOLVED_FRESH)));
         assert!(still_good(10_000, false, None));
+        // One frame by its constants' address, whatever the clock did meanwhile; by the clock where one has none.
+        assert!(same_frame((64, 7), (64, 8)) && !same_frame((64, 7), (128, 7)));
+        assert!(same_frame((0, 7), (64, 7)) && !same_frame((0, 7), (64, 8)));
         // In shared memory: in its own frame alone.
         assert!(still_good(0, true, None) && !still_good(1, true, None) && !still_good(1, true, Some(RESOLVED_FRESH)));
     }

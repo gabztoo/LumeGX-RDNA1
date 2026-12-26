@@ -458,7 +458,17 @@ fn plane_words(words: &[u32], records: &[[f32; 16]], frame: u32) -> String {
 
 /// The scene's depth a trace read, kept weakly for the reflections' fill and the history fill.
 pub(super) fn note_depth(copy: &Arc<crate::resource::HostTexture>) {
-    *DEPTH.lock().unwrap_or_else(|e| e.into_inner()) = Some(Held::of(copy));
+    let was = DEPTH.lock().unwrap_or_else(|e| e.into_inner()).replace(Held::of(copy));
+    if was.is_some_and(|w| !std::ptr::eq(w.copy.as_ptr(), Arc::as_ptr(copy))) {
+        DEPTH_CHANGES.fetch_add(1, Relaxed);
+    }
+}
+
+/// How often the depth noted was another texture than the one before, and whether its memory is shared: the log's
+/// answer to whether a depth of the frame before can be read as this one's.
+static DEPTH_CHANGES: AtomicU64 = AtomicU64::new(0);
+pub(super) fn depth_changes() -> (u64, bool) {
+    (DEPTH_CHANGES.load(Relaxed), held(&DEPTH).is_some_and(|d| crate::poolheap::pooled(&d.texture)))
 }
 
 /// The depth last noted, if it still lives.
