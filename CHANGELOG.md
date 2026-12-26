@@ -26,6 +26,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 #### Fixed
 - **The light of rays that find nothing is taken from the frame before for certain,** and not at times from the one being drawn; and a way that leads straight away from a window no longer counts as one through it.
 - **Hair no longer glows in the shade on cards without ray tracing.** With *Ray-traced sun shadows* above low the game leaves the sun's shadows on people and hair to rays, which an RX 5000 card does not trace: they were missing, and hair in the shade shone orange. On such a card the setting now stays at low, whatever is chosen. Not seen in the game yet.
+- **The clear before the reflections' filter takes the texture that filter reads.** It took the last one its thread had seen, on one run 1,414 times of 2,048 the wrong one, and water lost its reflections for a frame. Not proven in the game at the same place yet.
 
 ### Launcher
 
