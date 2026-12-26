@@ -445,10 +445,11 @@ void note(int2 o)
     if (abs(zA - z) > 0.04 * z + 0.02)
         return;
     // (A blade that has just left a cabin leads back into it, and took it along: the one goes, the other hardly.)
+    // (Its own way in this frame: where the camera of time t has it from A, and from B.)
     const float2 goes = float2(length(mA(texA(was))), length(mB(o)));
     [branch] if ((flags & F_OLDER) != 0u && max(goes.x, goes.y) > float(rsz.y) / 36.0 && min(goes.x, goes.y) < 0.25 * max(goes.x, goes.y))
     {
-        const float2 own = float2(length(own_way(was, rzA(texA(was)))), length(by_camera(cam, float2(o) + 0.5 - jit, d, rsz, rszA).xy - was));
+        const float2 own = float2(length(own_way(was, rzA(texA(was)))), length(by_camera(cam, was, rzA(texA(was)), rszA, rsz).xy - by_camera(camAt, float2(o) + 0.5 - jit, d, rsz, rsz).xy));
         if (min(own.x, own.y) < 0.25 * max(own.x, own.y))
             return;
     }
@@ -620,6 +621,8 @@ void carry_b(int2 o)
             note(o);
 #endif
     }
+    if (ofA == 0u)
+        return;
     // Hardly any of A's texels goes anywhere: pass 2 notes which, for pass 3.
     const uint noted = a_used(id.xy - (id.xy & 7u));
 #if PASS == 2
@@ -903,15 +906,15 @@ float4 out_of(float3 c, float a)
 }
 // is a texel next to this one clearly nearer than zP? (a background sample taken right beside something nearer
 // carries its color: soft edges)
-float2 near_edge(bool inA_, int2 q, float zP, bool close)
+float3 near_edge(bool inA_, int2 q, float zP, bool close)
 {
-    float2 at = float2(0.0, 0.0); // (which way that is)
+    float3 at = float3(0.0, 0.0, 0.0); // (which way that is; z: on how many sides, as two opposite ones are no way)
     for (int k = 0; k < 4; ++k)
     {
         const int2 d = k < 2 ? int2(k * 2 - 1, 0) : int2(0, k * 2 - 5);
         // (A bumper is hardly nearer than the road behind it. Far away the ground itself goes on by more from texel to texel.)
         if (meters(inA_ ? rzA(q + d) : rzB(q + d)) < (close && zP < 12.0 ? zP * 0.95 - 0.03 : zP * 0.8 - 0.1))
-            at += float2(d);
+            at += float3(float2(d), 1.0);
     }
     return at;
 }
@@ -974,6 +977,13 @@ uint brighter_by(float4 there, float loose, float4 A0, float4 B0, float same)
     if (any(id.xy * 8u >= osz))
         return;
     uint2 out_ = uint2(0u, 0u);
+    // (None that high up is asked for, nor is it for the one below it.)
+    if (float(id.y) * 8.0 + 16.0 < 0.28 * float(osz.y))
+    {
+        keys[brighter(id.xy)] = 0u;
+        keys[brighter(id.xy) + 1u] = 0u;
+        return;
+    }
     const float2 sc = float2(osz) / float2(rsz), scA = float2(osz) / float2(rszA);
     [loop] for (int k = 0; k < 5 && all(out_ == 0u) && camera_told(); ++k)
     {
@@ -1012,7 +1022,7 @@ bool made(int2 p)
     }
     const float2 sc = float2(osz) / float2(rsz);
     const float2 scA = float2(osz) / float2(rszA);
-    int2 r = clamp(int2(float2(p) / sc), int2(0, 0), int2(rsz) - 1);
+    int2 r = clamp(int2((float2(p) + 0.5) / sc), int2(0, 0), int2(rsz) - 1);
     float4 v = lvl[0][r];
 #ifndef REST
     if (keys[uint(r.y) * rsz.x + uint(r.x)] == 0u)
@@ -1068,39 +1078,46 @@ bool made(int2 p)
     const bool nowhere = v.w == 0.0;
     if (nowhere)
         v = float4(mB(texB(float2(r) + 0.5)), rzB(texB(float2(r) + 0.5)), 1.0);
-#ifdef REST
-    // The ground rushing at the camera comes apart too, a row at a time.
-    [branch] if (camera_told() && keys[uint(r.y) * rsz.x + uint(r.x)] == 0u)
+    // Leaves come apart as they pass, and what is far behind shone through as dots of sky: between two that stand still and
+    // are much nearer it is as they are. (By the keys first, whose upper bits are the depth. Empty gaps, that only the pass
+    // with REST makes, may be wider.)
+    const uint key_ = keys[uint(r.y) * rsz.x + uint(r.x)] >> 22;
+#ifndef REST
+    if (key_ == 0u)
+        return false;
+#endif
+    const uint i_k = uint(clamp(r.y, 1, int(rsz.y) - 2)) * rsz.x + uint(clamp(r.x, 1, int(rsz.x) - 2));
+    [branch] if (camera_told() && (key_ == 0u || max(max(keys[i_k - 1u], keys[i_k + 1u]), max(keys[i_k - rsz.x], keys[i_k + rsz.x])) >> 22 > key_ + 2u))
     {
         const int2 r0 = r;
+        const float zv = v.z <= 0.0 || key_ == 0u ? 1e30 : meters(v.z);
         bool found = false;
-        for (int e = 0; e < 4 && !found; ++e)
+        // (How far to each side.)
+#ifdef REST
+        const int LO[12] = { 1, 1, 2, 2, 1, 3, 2, 3, 3, 4, 5, 6 }, HI[12] = { 1, 2, 1, 2, 3, 1, 3, 2, 3, 4, 5, 6 };
+        [loop] for (int e = 0; e < (key_ == 0u ? 24 : 6) && !found; ++e)
+#else
+        const int LO[3] = { 1, 1, 2 }, HI[3] = { 1, 2, 1 };
+        for (int e = 0; e < 6 && !found; ++e)
+#endif
         {
-            const int2 d = (e & 1) == 0 ? int2(0, 1) : int2(1, 0);
-            const int2 a = clamp(r0 - d, int2(0, 0), int2(rsz) - 1), b = clamp(r0 + d * (e < 2 ? 1 : 2), int2(0, 0), int2(rsz) - 1);
-            const int2 a2 = e < 2 ? a : clamp(r0 - d * 2, int2(0, 0), int2(rsz) - 1), b2 = e < 2 ? b : clamp(r0 + d, int2(0, 0), int2(rsz) - 1);
-            const float4 va = lvl[0][a], vb = lvl[0][b], wa = lvl[0][a2], wb = lvl[0][b2];
-            const bool ka = keys[uint(a.y) * rsz.x + uint(a.x)] != 0u, kb = keys[uint(b.y) * rsz.x + uint(b.x)] != 0u;
-            const bool la = keys[uint(a2.y) * rsz.x + uint(a2.x)] != 0u, lb = keys[uint(b2.y) * rsz.x + uint(b2.x)] != 0u;
-            if (ka && kb && va.w < 0.0 && vb.w < 0.0 && va.z > 0.0 && vb.z > 0.0 && abs(meters(va.z) - meters(vb.z)) < 0.05 * meters(va.z))
+            const int2 d = (e & 1) == 0 ? int2(1, 0) : int2(0, 1);
+            const int2 a = clamp(r0 - d * LO[e >> 1], int2(0, 0), int2(rsz) - 1), b = clamp(r0 + d * HI[e >> 1], int2(0, 0), int2(rsz) - 1);
+            const float4 va = lvl[0][a], vb = lvl[0][b];
+            const float za = meters(va.z), zb = meters(vb.z);
+            if (va.w < 0.0 && vb.w < 0.0 && va.z > 0.0 && vb.z > 0.0 && max(za, zb) < zv * 0.97 && abs(za - zb) < 0.3 * za
+                && keys[uint(a.y) * rsz.x + uint(a.x)] != 0u && keys[uint(b.y) * rsz.x + uint(b.x)] != 0u)
             {
                 found = true;
                 r = a;
-                v = float4(vb.xy, (va.z + vb.z) * 0.5, va.w);
-            }
-            else if (e >= 2 && la && lb && wa.w < 0.0 && wb.w < 0.0 && wa.z > 0.0 && wb.z > 0.0 && abs(meters(wa.z) - meters(wb.z)) < 0.05 * meters(wa.z))
-            {
-                found = true;
-                r = b2;
-                v = float4(wb.xy, (wa.z + wb.z) * 0.5, wb.w);
+                v = va;
             }
         }
     }
-#endif
     const bool still = v.w < 0.0;
     const bool none = keys[uint(r.y) * rsz.x + uint(r.x)] == 0u;
 #ifndef REST
-    if (none)
+    if (none) // (never, but it keeps all that is for gaps out of this pass)
         return false;
 #endif
     // (told: only A may have it, and the camera says where.)
@@ -1192,13 +1209,17 @@ bool made(int2 p)
                 [branch] if (z[side] < 0.0)
                 {
                     const float way = float(e) * unit;
-                    const float2 to = here + float2(side == 0 ? -way : way, 0.0);
+                    float2 to = here + float2(side == 0 ? -way : way, 0.0);
                     float zt = bare_at(to, behind);
                     far_[side] = way;
                     at[side] = to;
                     [branch] if (zt >= 0.0)
                     {
                         // (a bit past the outline: beside it the color is mixed; a lone one is the soft edge of what hid the rest)
+                        // (Its very edge: found in steps, what is mirrored there jumped from pixel to pixel, dots in leaves.)
+                        const float2 back = float2(side == 0 ? 1.0 : -1.0, 0.0);
+                        [loop] for (int n = 1; n < int(unit) && bare_at(to + back, behind) >= 0.0; ++n)
+                            to += back;
                         const float2 past = to + float2(side == 0 ? -2.0 : 2.0, 0.0);
                         zt = bare_at(past, behind);
                         at[side] = past;
@@ -1262,6 +1283,10 @@ bool made(int2 p)
     }
     const float2 m = v.xy * sc;
     const float2 lim = float2(osz);
+    // (What came from B's last row may land a trace past it: that is its edge, not outside. A stood in for it, with the car
+    // before the road, a bright line behind it.)
+    if (!hole && all(abs(qB - 0.5 * lim) < 0.5 * lim + 1.5))
+        qB = clamp(qB, 0.5, lim - 0.5);
     const bool inA = all(qA >= float2(0.0, 0.0)) && all(qA < lim);
     const bool inB = all(qB >= float2(0.0, 0.0)) && all(qB < lim);
     bool visA = inA;
@@ -1279,6 +1304,9 @@ bool made(int2 p)
         const float far_k = (flags & F_NOCORE) == 0u ? length(m) / 150.0 : 0.0;
         visA = zA > zinA * (carry ? 0.985 : 0.95) - (carry ? 0.01 : 0.05) && zA < zinA * (exact ? 1.2 : carry && visB0 ? 1.03 : 1.3 + far_k) + (exact ? 0.5 : carry && visB0 ? 0.03 : 1.0);
         // a car's bumper and the road under it are almost equally far: compare A's own motion there too
+        // (Where nothing leads here only the ground does, and a car is no ground.)
+        if (visA && none && exact && !stands(qA / scA, rzA(ra)))
+            visA = false;
         if (visA && visB0 && exact)
             softA = stands(qA / scA, rzA(ra)) ? 1.0 : 0.0;
         else if (visA && visB0)
@@ -1289,16 +1317,23 @@ bool made(int2 p)
     }
     const float dA0 = rzA(texA((float2(p) + 0.5) / scA));
     bool visB = visB0;
+    // (What stands still and A shows is hidden in B where something clearly nearer has come before it: a rod's colour stood as
+    // specks beside it. Right behind it `near_edge` has it on both sides, and says nothing.)
+    if (exact && knows && !hole && visA && softA > 0.99 && zB < 0.8 * zinB - 0.1)
+        visB = false;
     // the character's outline as a hairline in the sky on both sides on camera turns: one sample lands right beside
     // the character in its frame and carries the soft edge; the other frame has a clean sample: use that one alone
     float2 awayA = float2(0.0, 0.0), awayB = awayA;
     if ((visA || visB) && (flags & F_NOFRINGE) == 0u)
     {
+        float3 byA = float3(0.0, 0.0, 0.0), byB = byA;
         if (visA)
-            awayA = near_edge(true, texA(qA / scA), zinA, told || !visB0);
+            byA = near_edge(true, texA(qA / scA), zinA, told || !visB0);
         if (visB)
-            awayB = near_edge(false, texB(qB / sc), zinB, false);
-        const bool eA = any(awayA != 0.0), eB = any(awayB != 0.0);
+            byB = near_edge(false, texB(qB / sc), zinB, false);
+        awayA = byA.xy;
+        awayB = byB.xy;
+        const bool eA = byA.z > 0.0, eB = byB.z > 0.0;
         if (visA && visB && eA && !eB)
             visA = false;
         else if (visA && visB && eB && !eA)
@@ -1392,7 +1427,9 @@ bool made(int2 p)
     const float z_same = meters(rzB(texB(here)));
     const float2 far_to = by_camera(camAt, here, 0.0, rsz, rsz).xy;
     const bool onward = none && knows && length(far_to - here) < min(0.1 * (1.0 - t) * float(rsz.x), length(by_camera(camAt, here, v.z, rsz, rsz).xy - far_to));
-    const bool same_ground = onward && !visA && !visB &&  ground >= 0.0 && abs(z_same - meters(ground)) < 0.1 * z_same && stands_in_b(here);
+    // (Whatever the guessed depth leads to: that is a guess for a block at a time, and stood there as patches.)
+    const bool same_ground = onward && stands_in_b(here)
+        && (ground >= 0.0 && abs(z_same - meters(ground)) < 0.1 * z_same || z_same < 40.0 && here.y > 0.3 * float(rsz.y) && lies(here));
 #ifdef REST
     // Behind the blades of a helicopter in both, its body: what goes on on both sides of a gap, and would be hidden here in
     // both by something nearer.
@@ -1485,8 +1522,33 @@ bool made(int2 p)
     {
         const float w_ = visA && visB ? wA : visA ? 1.0 : 0.0;
         const float3 by = lerp(w_ < 1.0 ? gain(1u, c) : 1.0, w_ > 0.0 ? gain(0u, c) : 1.0, w_);
-        o.rgb *= by;
-        shaded = any(by != 1.0);
+        // (Little past what the frames show there: in smoke the ground's look says nothing, and it lit up in a ring. And by
+        // a trace more than nothing, as it came out by rounding, is not shaded: that switched the rules below in a pattern.)
+        o.rgb = clamp(o.rgb * by, min(o.rgb, min(a0.rgb, b0.rgb) - 16.0), max(o.rgb, max(a0.rgb, b0.rgb) + 16.0));
+        shaded = any(abs(by - 1.0) > 0.02);
+    }
+    // Its outline, which 8 x 8 pixels do not follow: a second one trailed over the road behind the car. What is there at that
+    // place of the screen in both frames, and here in neither, is no paint on the road, which would have gone on.
+    [branch] if (knows && exact && v.z > 0.0 && !filled && !behind_text && visA != visB && zP < 40.0 && here.y > 0.3 * float(rsz.y))
+    {
+        const float2 from = visA ? qA : qB;
+        const float2 deep = float2(meters(dA0), meters(rzB(texB(here))));
+        const float unlike_ = min(most(abs(o.rgb - a0.rgb)), most(abs(o.rgb - b0.rgb)));
+        // (Not in a hard turn, that has little in common from place to place.)
+        [branch] if (unlike_ > 8.0 && du < 2.0 * unlike_ && length(far_to - here) < 0.1 * (1.0 - t) * float(rsz.x) && all(abs(deep - zP) < 0.25 * zP + 0.1) && length(from - c) > 3.0)
+        {
+#ifndef REST
+            return false;
+#endif
+            const float3 A0 = lp5(frameA, float2(p)), B0 = lp5(frameB, float2(p)), A1 = lp5(frameA, from), B1 = lp5(frameB, from);
+            const float3 mine = visA ? A1 : B1;
+            const float off = min(most(abs(mine - A0)), most(abs(mine - B0))) - max(most(abs(A0 - B0)), most(abs(A1 - B1)));
+            [branch] if (off > 10.0 && lies(visA ? qA / scA : here))
+            {
+                o.rgb = lerp(o.rgb, a0.rgb * (1.0 - t) + b0.rgb * t, saturate((off - 10.0) / 12.0));
+                shaded = true;
+            }
+        }
     }
     // Shading that stays in place on screen while the ground under it moves (the car's shadow, its contact strip): the
     // title's motion is the ground's, so the warp carries lit road into the shadow and the dark strip down the road.
@@ -1571,7 +1633,7 @@ bool made(int2 p)
 #ifdef REST
     // The shadow under a car goes with the car, whose way the title's vectors do not say of the road: what the road looks like
     // that far from the car in both, where that is alike.
-    [branch] if (!shaded && knows && hole && v.z > 0.0 && !behind_text && (exact || none) && zP < 40.0 && here.y > 0.3 * float(rsz.y) && (none || lies(visA ? qA / scA : here)))
+    [branch] if ((!shaded || none) && knows && hole && v.z > 0.0 && !behind_text && (exact || none) && zP < 40.0 && here.y > 0.3 * float(rsz.y) && (none || lies(visA ? qA / scA : here)))
     {
         const float step_ = max(float(rsz.y) / 90.0, 1.0);
         float2 ride = float2(0.0, 0.0);

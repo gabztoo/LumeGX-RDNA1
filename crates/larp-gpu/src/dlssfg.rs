@@ -2839,7 +2839,8 @@ pub(crate) fn present(
                             vectors: &inputs.copies.vectors,
                             picture: &pictures.kept,
                             hudless: bare,
-                            outputs: &pictures.generated[..makes as usize],
+                            // (Started anew nothing made is shown, below: the frame is only kept for the next.)
+                            outputs: if reset { &[] } else { &pictures.generated[..makes as usize] },
                             phases: phases.as_ref().map(Phases::generated),
                             size,
                             format,

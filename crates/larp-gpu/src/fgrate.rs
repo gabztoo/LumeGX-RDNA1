@@ -165,14 +165,16 @@ impl Steps {
             self.owed = (self.owed + 0.05).min(1.0);
         }
         let mut phases = Phases::default();
-        while self.owed <= times + 1e-6 && phases.n < MOST {
+        // (Also one due just after the title's own is that one: made in the next frame it would be the same picture again.)
+        let early = times * (1.0 - OWN);
+        while self.owed <= times + early + 1e-6 && phases.n < rate.most() as usize {
             let t = (self.owed / times).clamp(0.0, 1.0);
             phases.own = t >= OWN;
             phases.at[phases.n] = if phases.own { 1.0 } else { t as f32 };
             phases.n += 1;
             self.owed += 1.0;
         }
-        self.owed = (self.owed - times).clamp(0.0, 1.0);
+        self.owed = (self.owed - times).clamp(0.0, 1.0 + early);
         phases
     }
 }
@@ -229,7 +231,11 @@ mod tests {
                 let rate = low + (high - low) * (0.5 + 0.5 * (f64::from(n) / 23.0).sin());
                 // Uneven frames too.
                 let frame = 1e3 / rate * if n % 3 == 0 { 1.15 } else { 0.925 };
-                shown += steps.next(Rate::Target(30), ms(frame)).len();
+                let p = steps.next(Rate::Target(30), ms(frame));
+                assert!(p.len() <= Rate::Target(30).most());
+                // None is made that is the title's picture before it over again.
+                assert!(p.generated().iter().all(|&t| t > 0.015), "{low} to {high}: {p:?}");
+                shown += p.len();
                 time += frame / 1e3;
             }
             assert!((f64::from(shown) / time - 30.0).abs() < 0.2, "{low} to {high}: {}", f64::from(shown) / time);
