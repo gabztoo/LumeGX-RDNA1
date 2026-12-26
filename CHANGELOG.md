@@ -24,6 +24,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Picture
 
 #### Fixed
+- **Old light no longer stays in the bounce light on cards without ray tracing.** After a skip of the game's time by hours a dark room kept the day's light for a while in the simple lighting (a test room was up to 24 times too bright); light kept from before such a skip was blended in again; light that nothing had found for too long never ran out; and trees and buildings at the edge of the sky counted into its mean. Seen in test rooms only, not in the game yet.
 - **Trees far off no longer fade in and out as a grid of dots under FSR and DLSS.** The game's own anti-aliasing is off then, and with it the game gave its shaders the same frame number for every frame, so the dots stood still and could not be blended. The number now counts there too (`LARP_FRAME_NUMBER=0`: as before). It also moves the noise other shaders take from it.
 - **The light of rays that find nothing is taken from the frame before for certain,** and not at times from the one being drawn; and a way that leads straight away from a window no longer counts as one through it.
 - **Hair no longer glows in the shade on cards without ray tracing.** With *Ray-traced sun shadows* above low the game leaves the sun's shadows on people and hair to rays, which an RX 5000 card does not trace: they were missing, and hair in the shade shone orange. On such a card the setting now stays at low, whatever is chosen. Not seen in the game yet.
