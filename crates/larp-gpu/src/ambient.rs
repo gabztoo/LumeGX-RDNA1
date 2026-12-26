@@ -144,6 +144,52 @@ thread_local! {
 fn bound_reflections() -> Option<std::sync::Arc<HostTexture>> {
     BOUND_REFLECTIONS.with(|b| b.borrow().as_ref().and_then(Weak::upgrade))
 }
+/// The textures `CS_RayMiss` wrote, each once ([`cleared_behind`]).
+static MISSED: Mutex<Vec<Weak<HostTexture>>> = Mutex::new(Vec::new());
+
+/// Which of `missed`, what the ray miss passes wrote, a filter that reads `read` is done with: its own alone.
+/// The title records those passes and the filter on several threads, and what this thread's last ray miss wrote
+/// can be another reflection (the water's), still to be read: cleared, it is black for a frame.
+fn cleared_behind<T>(read: &[std::sync::Arc<T>], missed: &[Weak<T>]) -> Vec<std::sync::Arc<T>> {
+    let mut out: Vec<std::sync::Arc<T>> = Vec::new();
+    for r in read {
+        if missed.iter().any(|m| m.as_ptr() == std::sync::Arc::as_ptr(r)) && !out.iter().any(|o| std::sync::Arc::ptr_eq(o, r)) {
+            out.push(r.clone());
+        }
+    }
+    out
+}
+
+/// Behind the reflections' filter `p`: the colour it read cleared for the next frame.
+fn clear_filtered(list: &HostList, state: &mut crate::draw::State, p: &HostPipeline) {
+    let read: Vec<_> = state
+        .table_views(p, true)
+        .iter()
+        .filter(|(_, _, _, v)| matches!(v, View::Shader(..) | View::Placed(false, ..)))
+        .filter_map(|(_, _, _, v)| crate::screenprobes::texture_of(v).map(|(_, t)| t))
+        .collect();
+    let own = cleared_behind(&read, &MISSED.lock().unwrap_or_else(|e| e.into_inner()));
+    // How often this thread's last ray miss wrote another one, said at 1, 2, 4, 8...
+    static SEEN: AtomicU64 = AtomicU64::new(0);
+    static OTHER: AtomicU64 = AtomicU64::new(0);
+    let seen = SEEN.fetch_add(1, Relaxed) + 1;
+    let last = bound_reflections();
+    let other = last.as_ref().is_some_and(|l| !own.iter().any(|o| std::sync::Arc::ptr_eq(o, l)));
+    let others = OTHER.fetch_add(u64::from(other), Relaxed) + u64::from(other);
+    if (other && others.is_power_of_two()) || seen.is_power_of_two() {
+        tracing::info!(
+            filters = seen,
+            another = others,
+            own = own.len(),
+            read = read.len(),
+            "light holds: the reflections' filter clears what it read; `another`: how often this thread's last ray miss wrote another"
+        );
+    }
+    // Where its own is not known, this thread's last, as ever.
+    for target in if own.is_empty() { last.as_slice() } else { &own } {
+        scale_reflections(list, state, target, 0.0);
+    }
+}
 /// Passes recorded since the start.
 static PASSES: AtomicU64 = AtomicU64::new(0);
 static GIVEN_UP: OnceLock<String> = OnceLock::new();
@@ -323,7 +369,7 @@ pub(crate) fn dispatched(list: &HostList, state: &mut crate::draw::State, p: &Ho
         return;
     }
     match hash {
-        SPATIAL_FILTER if reflections_cleared() => scale_reflections(list, state, 0.0),
+        SPATIAL_FILTER if reflections_cleared() => clear_filtered(list, state, p),
         PARTICLE_LIGHT if on() && hold(Held::Particles) > 0.0 => {
             for v in &written_light(state, p, true) {
                 hold_pass(list, state, v, hold(Held::Particles), false);
@@ -332,11 +378,18 @@ pub(crate) fn dispatched(list: &HostList, state: &mut crate::draw::State, p: &Ho
         RAY_MISS if reflections_cleared() => {
             let target = written_light(state, p, false).pop();
             BOUND_REFLECTIONS.with(|b| *b.borrow_mut() = target.as_ref().map(std::sync::Arc::downgrade));
+            let Some(target) = target else { return };
+            {
+                let mut missed = MISSED.lock().unwrap_or_else(|e| e.into_inner());
+                missed.retain(|m| m.strong_count() > 0);
+                if !missed.iter().any(|m| m.as_ptr() == std::sync::Arc::as_ptr(&target)) {
+                    missed.push(std::sync::Arc::downgrade(&target));
+                }
+            }
             let scale = miss_scale();
             if scale < 1.0 {
-                scale_reflections(list, state, scale);
+                scale_reflections(list, state, &target, scale);
             }
-            let Some(target) = target else { return };
             // The reflections' fill: the misses inside take the probes' light by daylight.
             crate::screenprobes::reflections_filled(list, state, &target);
             let factor = hold(Held::Reflections);
@@ -540,8 +593,7 @@ const EXITS_READ: D3D12_SHADER_RESOURCE_VIEW_DESC = D3D12_SHADER_RESOURCE_VIEW_D
 /// pipeline), which writes a texel that is not a number as zero
 /// ([`finite_only`]) and leaves whole what the pixel's mirror ray sees through
 /// an opening ([`crate::screenprobes::exits`]).
-fn scale_reflections(list: &HostList, state: &mut crate::draw::State, scale: f32) {
-    let Some(target) = bound_reflections() else { return };
+fn scale_reflections(list: &HostList, state: &mut crate::draw::State, target: &std::sync::Arc<HostTexture>, scale: f32) {
     let Some(host) = crate::host::host() else { return };
     let Some(pass) = pass(&host.device) else { return };
     // SAFETY: a live resource.
@@ -1115,6 +1167,18 @@ mod tests {
         assert!(holds(&of(deep, DXGI_FORMAT_R11G11B10_FLOAT), true) && holds(&of(flat, DXGI_FORMAT_R11G11B10_FLOAT), false));
         assert!(!holds(&of(flat, DXGI_FORMAT_R11G11B10_FLOAT), true) && !holds(&of(deep, DXGI_FORMAT_R32_UINT), true));
         assert!(!holds(&of(flat, DXGI_FORMAT_R32_FLOAT), false));
+    }
+
+    /// The filter clears the reflection it read, not another one a ray miss wrote (the water's), nor what no ray
+    /// miss wrote.
+    #[test]
+    fn a_filter_clears_only_the_reflection_it_read() {
+        use super::*;
+        let t: Vec<_> = (0..4).map(std::sync::Arc::new).collect();
+        let missed: Vec<_> = t[..3].iter().map(std::sync::Arc::downgrade).collect();
+        let read = [t[3].clone(), t[1].clone(), t[1].clone()];
+        assert_eq!(cleared_behind(&read, &missed), [t[1].clone()]);
+        assert!(cleared_behind(&read[..1], &missed).is_empty());
     }
 
     /// The passes' programs compile for the profile they are made with (a
