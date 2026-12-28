@@ -65,8 +65,8 @@ Two possibilities:
 
 ---
 
-### 8. Is FitGirl's repack the same as the raw/CyberLeek files? Does `larp` work with both?
-Yes — once unpacked, both contain the same Xbox Series `game_scarlett_master.exe` (`b99f876b...`) and `.rpf` files. Just make sure `<game_dir>\data\ttdb\graphics\ttdb_graphics.ttpf` (`34,411,776` bytes) is present and intact (if you paused/resumed your torrent, run a **Force Recheck** in qBittorrent).
+### 8. How do I check that I selected the right game folder?
+Check that `Larp\game-dir.txt` points to the folder containing `game_scarlett_master.exe`, `appdata0.rpf` and the other `.rpf` archives. If the game crashes just after the title screen, check that `data\ttdb\graphics\ttdb_graphics.ttpf` exists under that folder and is `34,411,776` bytes.
 
 ---
 

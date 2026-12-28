@@ -78,8 +78,8 @@ Match the **`+0x...`** offset after `dll` to the table below:
 
 ### `+0x3e42541` — Crashes a Few Seconds After the Title Screen
 - **Registers:** `rcx = 0x1f31873945e`, `rsi = 0xf98c39ca2f0cd62a`, `rdi = 0x29db39a8e9fc1f17`
-- **Exact Cause:** Your game folder is missing **`data\ttdb\graphics\ttdb_graphics.ttpf`** (exact size **`34,411,776` bytes**). Certain repacks/downloads only have `ttdb_peds.ttpf`, `ttdb_props.ttpf`, and `textures_loose.ttpf` inside `data\ttdb\` with no `graphics\` subfolder. When the game looks up a graphics texture database key while entering the world, it hits this exact breakpoint.
-- **Fix:** Check `<game_dir>\data\ttdb\graphics\ttdb_graphics.ttpf`. Restore/recheck that file from a complete game package, and verify `Larp\game-dir.txt` points to the complete game directory.
+- **Exact Cause:** Your game folder is missing **`data\ttdb\graphics\ttdb_graphics.ttpf`** (exact size **`34,411,776` bytes**).
+- **Fix:** Check that `Larp\game-dir.txt` points to the correct game folder. If the file is missing, restore it from your own backup.
 
 ### `+0x247af2d` — Crashes Immediately at Startup (`System Init, Frame 0`) After Changing Resolution
 - **Exact Cause:** Changing `resolution` in `Larp\data\7952987A\settings.ini` or the `F10` menu away from the console preset's native output size (`3840x2160` on `series-x.cmd`, `1920x1080` on `series-s.cmd`) — such as forcing `2560x1440` or `1920x1080` on Series X, or forcing an ultrawide size — causes the engine's UI render-target pool check to assert at `+0x247af2d`.
@@ -98,8 +98,8 @@ Match the **`+0x...`** offset after `dll` to the table below:
 - **Fix:** Keep `game_scarlett_master.exe` in the exact same directory as `appdata0.rpf` and the other `.rpf` archives, and re-run `configure.cmd`.
 
 ### `+0x1ce6e13` or `+0x29defb1` — Crashes During Boot or 1–4 Minutes Into Loading Screen
-- **Exact Cause:** Truncated or zero-filled `.rpf` files (often `pack\story000_restofworld\story000_restofworld.rpf` or `levels.rpf` from a paused/resumed torrent download that still shows the right file size).
-- **Fix:** Run a **Force Recheck** in your torrent client on the game folder to repair corrupted blocks.
+- **Exact Cause:** A truncated or partially zero-filled `.rpf` archive, often `pack\story000_restofworld\story000_restofworld.rpf` or `levels.rpf`. A file with zero-filled blocks can still have the expected size.
+- **Fix:** Compare the affected archive with a known-good backup of the same game version. Restore the archive if the contents differ.
 
 ### `+0x4dcbc9d` — Crashes About 15 Seconds After Launch (`Frame: 82`)
 - **Registers:** `rax = 0x17fb0`, `rbx = 0x50`, `rsi = r8 = 0x6c0`
@@ -109,7 +109,7 @@ Match the **`+0x...`** offset after `dll` to the table below:
 ### `+0x4da6315` — Crashes Mid-Game While the World Streams In
 - **Registers:** `r11 = 0x50000000`, a small `rdx = rdi` (e.g. `0x5003`)
 - **Exact Cause:** A damaged block in one of the big game archives. Just before the crash `play.log` has a line like `dstorage: request failed: zlib ... offset=18222034960 source_size=174460 destination_size=262144 ... hr=0x8007000d`: the compressed bytes the game read there do not unpack. The game then builds a model from them and stops at its own check of the model's internal pointers (`+0x4da6315`; one pointed nowhere). Seen on an RX 5700 XT (LumeGX-RDNA1 #14) with a damaged **`levels.rpf`**; the same block of a good copy unpacks to exactly the size asked. Newer builds name the file on that line (`file=...`) and say the file is most likely damaged.
-- **Fix:** Run a **Force Recheck** in your torrent client on the game folder, or copy the named archive again from a complete game package. `levels.rpf` is `76,155,065,056` bytes. To check only the block from the example above (Data Version `930.048.020`), in PowerShell:
+- **Fix:** Restore the archive named in `play.log` from a known-good backup of the same game version. `levels.rpf` is `76,155,065,056` bytes. To check only the block from the example above (Data Version `930.048.020`), in PowerShell:
   ```powershell
   $p = 'C:\path\to\game\levels.rpf'
   $f = [IO.File]::OpenRead($p); $f.Position = 18222034960
@@ -125,7 +125,7 @@ Match the **`+0x...`** offset after `dll` to the table below:
 
 ### `+0x581528d` — Crashes at Every Load of a Save
 - **Exact Cause:** The game found its list of vehicles in an archive but could not load it: one of the `.rpf` archives is damaged or cut short.
-- **Fix:** Run a **Force Recheck** on the game folder. The launcher compares the archives' sizes when you press PLAY and names one that is too short.
+- **Fix:** Press PLAY to check archive sizes. If the launcher reports a short file, restore it from your backup of the same game version.
 
 ### `0x887E0003` — Crashes at the Start or When the Graphics Device Is Made
 - **Exact Cause:** Not a game address: Windows' answer when `bin\D3D12\D3D12Core.dll` is missing or is not the version LumeGX asks for (it is often lost when only `bin\larp.exe` is copied, or removed by an antivirus).
