@@ -30,6 +30,7 @@ pub mod fonts;
 #[cfg(feature = "wgpu")]
 pub mod gpu;
 pub mod hero;
+pub mod light;
 pub mod logo;
 pub mod motion;
 
@@ -37,5 +38,6 @@ pub use assets::{AssetError, HeroAssets};
 #[cfg(feature = "wgpu")]
 pub use gpu::GpuOptions;
 pub use hero::{Framing, HeroScene, Scrims};
+pub use light::Sunlight;
 pub use logo::{LgxLogo, LogoStyle, Trigger};
 pub use motion::MotionTuning;

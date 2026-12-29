@@ -186,6 +186,10 @@ impl Source for DirSource {
     }
 }
 
+/// The coast painting's own file, for what is drawn from it elsewhere.
+#[cfg(feature = "embed-assets")]
+pub static COAST: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/coast/coast_base.jpg"));
+
 #[cfg(feature = "embed-assets")]
 struct EmbeddedCoast;
 
@@ -195,6 +199,8 @@ impl Source for EmbeddedCoast {
         macro_rules! files {
             ($($f:literal),* $(,)?) => {
                 match name {
+                    // (One copy of the painting in the program, not two.)
+                    "coast_base.jpg" => Ok(COAST.to_vec()),
                     $($f => Ok(include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/coast/", $f)).to_vec()),)*
                     _ => Err(AssetError::Missing(name.to_owned())),
                 }
@@ -202,7 +208,6 @@ impl Source for EmbeddedCoast {
         }
         files!(
             "manifest.json",
-            "coast_base.jpg",
             "bird_1.png",
             "bird_2.png",
             "mask_palms.png",
