@@ -162,7 +162,7 @@
     "look.console.next": "Se aplica en el próximo inicio.",
     "look.foot.back": "Volver",
     "look.foot.reset_all": "Restablecer todo",
-    "look.foot.reset_default": "Restablecer al valor por defecto",
+    "look.foot.reset_default": "Valor por defecto",
     "look.foot.select": "Seleccionar",
     "look.foot.switch_tab": "Cambiar pestaña",
     "look.heap.about": "La memoria del controlador para shaders compilados. Con los 512 MiB por defecto el juego puede cerrarse por pérdida del dispositivo; 1024 o 2048 MiB lo evitan.",
