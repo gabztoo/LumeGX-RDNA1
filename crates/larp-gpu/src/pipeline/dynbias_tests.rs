@@ -305,6 +305,7 @@ fn vertex_source() -> &'static str {
 /// the layer makes pipelines in.
 #[test]
 fn a_bias_set_on_the_list_draws_as_one_made_in() {
+    let _one = crate::softdevice::one();
     let bench = Bench::new();
     probe(&bench.device).expect("the software device has dynamic depth bias");
     for form in [Form::Description, Form::Stream, Form::Mesh] {

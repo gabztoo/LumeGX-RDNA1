@@ -12,6 +12,9 @@ pub struct Cascades {
     pub place: usize,
     /// `(phase, cascade)`: draws one cascade, on a recording thread.
     pub draw: Function,
+    /// `(phase, ..)`: stands in for all cascades in a frame without sun shadows (render phase 28);
+    /// it empties their depth texture.
+    pub no_cascades: Function,
     /// In `draw`'s phase: a bit for each cascade that is drawn.
     pub drawn_bits: usize,
     /// Which of its two sets of render state the update writes (a byte, 0 or 1); a frame is drawn
@@ -39,6 +42,7 @@ pub(crate) const CASCADES: Cascades = Cascades {
     places: CallSite { rva: 0x97_E407, bytes: [0xE8, 0xA4, 0x28, 0x00, 0x00] },
     place: 0x98_0CB0,
     draw: Function { rva: 0x111_C550, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55], rip_relative: &[] },
+    no_cascades: Function { rva: 0xD2_9A00, entry: &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53], rip_relative: &[] },
     drawn_bits: 0x4A04,
     slot: 0x852_7A90,
     axes: 0x84D_DA10,

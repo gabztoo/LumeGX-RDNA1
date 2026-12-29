@@ -84,8 +84,28 @@ float4 reduced(float2 uv) {
     }
     return sum / max(weight, 1e-6);
 }
-float4 texel(Corner c) : SV_Target {
-    float4 col = max(texels_across, texels_down) > 1.001 ? reduced(c.uv) : plane.Sample(stretch, c.uv);
+// The same box by the sampler, up to 2.5 texels for each pixel ([`Filter::Four`]): it meets three
+// texels of an axis at most, the first two in one sample between them, the third in another.
+float4 four(float2 uv) {
+    uint2 size;
+    plane.GetDimensions(size.x, size.y);
+    float2 at = uv * float2(size);
+    float2 reach = 0.5 * max(float2(texels_across, texels_down) - 0.5, 1.0);
+    float2 from = at - reach, to = at + reach, first = floor(from);
+    float2 a = first + 1.0 - from, b = min(to - (first + 1.0), 1.0), third = max(to - (first + 2.0), 0.0);
+    float2 two = a + b, all = two + third;
+    float2 p = (first + 0.5 + b / two) / float2(size), q = (first + 2.5) / float2(size);
+    two /= all;
+    third /= all;
+    float4 sum = two.x * two.y * plane.SampleLevel(stretch, p, 0.0);
+    [branch] if (max(third.x, third.y) > 0.0) {
+        sum += third.x * two.y * plane.SampleLevel(stretch, float2(q.x, p.y), 0.0);
+        sum += two.x * third.y * plane.SampleLevel(stretch, float2(p.x, q.y), 0.0);
+        sum += third.x * third.y * plane.SampleLevel(stretch, q, 0.0);
+    }
+    return sum;
+}
+float4 shown(float4 col) {
     // flags & 2: SDR UI plane over HDR10 PQ back buffer
     if ((flags & 2u) != 0u) {
         float3 lin709 = pow(saturate(col.rgb), 2.2);
@@ -107,7 +127,55 @@ float4 texel(Corner c) : SV_Target {
     }
     return col;
 }
+float4 texel(Corner c) : SV_Target {
+    return shown(max(texels_across, texels_down) > 1.001 ? reduced(c.uv) : plane.Sample(stretch, c.uv));
+}
+float4 texel_four(Corner c) : SV_Target { return shown(four(c.uv)); }
+float4 texel_one(Corner c) : SV_Target { return shown(plane.SampleLevel(stretch, c.uv, 0.0)); }
 "#;
+
+/// How a plane's texels are read for a pixel: the shader's box one by one, or what gives the same by the sampler
+/// (within one step of 255, by its rounding).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Filter {
+    Box,
+    /// Up to four samples, up to 2.5 texels a pixel.
+    Four,
+    /// One sample is the box: up to 1.5 texels a pixel, where the box is one texel wide, and at 2 to 1 with the
+    /// pixels' middles on the texels' corners.
+    One,
+}
+
+impl Filter {
+    /// For `texels` of the plane a pixel, drawn from `corner` of the target on.
+    fn of(texels: [f32; 2], corner: [f32; 2]) -> Self {
+        let one = |i: usize| texels[i] <= 1.5 || (texels[i] == 2.0 && corner[i].fract() == 0.0);
+        match texels[0].max(texels[1]) {
+            _ if one(0) && one(1) => Self::One,
+            most if most <= 2.5 => Self::Four,
+            _ => Self::Box,
+        }
+    }
+
+    /// [`Self::of`] with `LARP_PLANE_SAMPLES=1`, else the box as before.
+    fn chosen(texels: [f32; 2], corner: [f32; 2]) -> Self {
+        static ON: OnceLock<bool> = OnceLock::new();
+        let on = *ON.get_or_init(|| {
+            let on = std::env::var("LARP_PLANE_SAMPLES").is_ok_and(|v| v.trim() == "1");
+            if on {
+                tracing::info!("present planes: scaled by the sampler where that gives the same (LARP_PLANE_SAMPLES)");
+            }
+            on
+        });
+        if on { Self::of(texels, corner) } else { Self::Box }
+    }
+
+    /// What `made` has for this filter, else for the box, which reads any size: a plane is not left out because the
+    /// host refused one of the others.
+    fn or_box<T>(self, mut made: impl FnMut(Self) -> Option<T>) -> Option<T> {
+        made(self).or_else(|| if self == Self::Box { None } else { made(Self::Box) })
+    }
+}
 
 /// Live exposure offset in EV (`LARP_EXPOSURE`, -2.0 to +2.0, 0.0 = off), stored as f32 bits.
 static EXPOSURE_EV: AtomicU32 = AtomicU32::new(0);
@@ -145,8 +213,8 @@ pub fn exposure_status() -> String {
 const VIEWS: u32 = 64;
 
 /// What the planes are drawn with: the heap of their views, the root
-/// signature, and a pipeline for each back buffer format, blending or not
-/// (`None`: the host refused).
+/// signature, and a pipeline for each back buffer format, blending or not,
+/// and each filter (`None`: the host refused).
 struct Pass {
     views: ID3D12DescriptorHeap,
     cpu: usize,
@@ -154,7 +222,7 @@ struct Pass {
     step: u32,
     next: AtomicU32,
     root: ID3D12RootSignature,
-    made: Mutex<Vec<(i32, bool, Option<ID3D12PipelineState>)>>,
+    made: Mutex<Vec<(i32, bool, Filter, Option<ID3D12PipelineState>)>>,
 }
 
 // SAFETY: D3D12 objects are free-threaded.
@@ -252,26 +320,34 @@ impl Pass {
 
     /// The pipeline that draws into a target of `format`, blending over it
     /// (`blend`) or not.
-    fn pipeline(&self, device: &ID3D12Device, format: DXGI_FORMAT, blend: bool) -> Option<ID3D12PipelineState> {
+    fn pipeline(&self, device: &ID3D12Device, format: DXGI_FORMAT, blend: bool, filter: Filter) -> Option<ID3D12PipelineState> {
+        // (On the thread that presents, at the first use of each: the title's watchdog waits for it.)
+        let _call = crate::stall::title_call(crate::stall::Making::Pipeline);
         let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((_, _, pipeline)) = made.iter().find(|m| (m.0, m.1) == (format.0, blend)) {
+        if let Some((_, _, _, pipeline)) = made.iter().find(|m| (m.0, m.1, m.2) == (format.0, blend, filter)) {
             return pipeline.clone();
         }
-        let pipeline = match self.make(device, format, blend) {
+        let pipeline = match self.make(device, format, blend, filter) {
             Ok(pipeline) => Some(pipeline),
             Err(e) => {
-                tracing::warn!(error = %e, format = format.0, blend, "present planes: no pipeline to draw one, it is not shown");
+                let then = if filter == Filter::Box { "it is not shown" } else { "it is drawn texel by texel" };
+                tracing::warn!(error = %e, format = format.0, blend, ?filter, "present planes: no pipeline to draw one, {then}");
                 None
             }
         };
-        made.push((format.0, blend, pipeline.clone()));
+        made.push((format.0, blend, filter, pipeline.clone()));
         pipeline
     }
 
-    fn make(&self, device: &ID3D12Device, format: DXGI_FORMAT, blend: bool) -> windows::core::Result<ID3D12PipelineState> {
+    fn make(&self, device: &ID3D12Device, format: DXGI_FORMAT, blend: bool, filter: Filter) -> windows::core::Result<ID3D12PipelineState> {
         use windows::core::s;
         let vs = crate::host::compile(SOURCE, s!("corner"), s!("vs_5_1"))?;
-        let ps = crate::host::compile(SOURCE, s!("texel"), s!("ps_5_1"))?;
+        let entry = match filter {
+            Filter::Box => s!("texel"),
+            Filter::Four => s!("texel_four"),
+            Filter::One => s!("texel_one"),
+        };
+        let ps = crate::host::compile(SOURCE, entry, s!("ps_5_1"))?;
         let code = |bytes: &[u8]| D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() };
         let mut blending = D3D12_BLEND_DESC::default();
         blending.RenderTarget[0] = D3D12_RENDER_TARGET_BLEND_DESC {
@@ -450,7 +526,19 @@ fn draw(
     Way { blend, exposure_mul, flags, vp, clear }: Way,
 ) -> bool {
     let Some(pass) = pass(&host.device) else { return false };
-    let Some(pipeline) = pass.pipeline(&host.device, format, blend) else { return false };
+    let vp = vp.unwrap_or(D3D12_VIEWPORT {
+        TopLeftX: 0.0,
+        TopLeftY: 0.0,
+        Width: size[0] as f32,
+        Height: size[1] as f32,
+        MinDepth: 0.0,
+        MaxDepth: 1.0,
+    });
+    // SAFETY: a live resource.
+    let of = unsafe { plane.GetDesc() };
+    let texels = [of.Width as f32 / vp.Width, of.Height as f32 / vp.Height];
+    let filter = Filter::chosen(texels, [vp.TopLeftX, vp.TopLeftY]);
+    let Some(pipeline) = filter.or_box(|filter| pass.pipeline(&host.device, format, blend, filter)) else { return false };
     let slot = pass.next.fetch_add(1, Ordering::Relaxed) % VIEWS;
     let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: viewed,
@@ -472,17 +560,7 @@ fn draw(
         list.SetPipelineState(&pipeline);
         list.SetGraphicsRootDescriptorTable(0, gpu);
         let paper_white = crate::hdr::paper_white();
-        let vp = vp.unwrap_or(D3D12_VIEWPORT {
-            TopLeftX: 0.0,
-            TopLeftY: 0.0,
-            Width: size[0] as f32,
-            Height: size[1] as f32,
-            MinDepth: 0.0,
-            MaxDepth: 1.0,
-        });
-        let of = plane.GetDesc();
-        let texels = [of.Width as f32 / vp.Width, of.Height as f32 / vp.Height].map(f32::to_bits);
-        let constants = [exposure_mul.to_bits(), paper_white.to_bits(), flags, texels[0], texels[1]];
+        let constants = [exposure_mul.to_bits(), paper_white.to_bits(), flags, texels[0].to_bits(), texels[1].to_bits()];
         list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
         if clear {
             list.ClearRenderTargetView(target, &[0.0, 0.0, 0.0, 1.0], None);
@@ -499,6 +577,57 @@ fn draw(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_sampler_is_used_only_where_it_gives_the_box() {
+        let of = |w: f32, h: f32, corner| Filter::of([3840.0 / w, 2160.0 / h], corner);
+        let whole = [0.0, 0.0];
+        assert_eq!(of(3840.0, 2160.0, whole), Filter::One);
+        assert_eq!(of(2560.0, 1440.0, whole), Filter::One);
+        assert_eq!(of(1920.0, 1080.0, whole), Filter::One);
+        // At 2 to 1 a picture that begins within a pixel has its pixels' middles off the texels' corners.
+        assert_eq!(of(1920.0, 1080.0, [0.0, 60.0]), Filter::One);
+        assert_eq!(of(1920.0, 1080.0, [0.5, 0.0]), Filter::Four);
+        assert_eq!(of(1818.0, 993.0, whole), Filter::Four);
+        assert_eq!(of(1536.0, 864.0, whole), Filter::Four);
+        assert_eq!(of(1280.0, 720.0, whole), Filter::Box);
+        // Drawn larger: the sampler, as ever.
+        assert_eq!(Filter::of([0.5, 0.5], [0.5, 0.0]), Filter::One);
+    }
+
+    #[test]
+    fn a_refused_pipeline_gives_way_to_the_box() {
+        for filter in [Filter::One, Filter::Four, Filter::Box] {
+            assert_eq!(filter.or_box(Some), Some(filter), "none refused");
+            assert_eq!(filter.or_box(|f| (f == Filter::Box).then_some(f)), Some(Filter::Box));
+            let mut asked = Vec::new();
+            assert_eq!(filter.or_box(|f| -> Option<()> { asked.push(f); None }), None);
+            assert_eq!(asked.len(), if filter == Filter::Box { 1 } else { 2 }, "the box is asked for once");
+        }
+    }
+
+    /// The shader's `four` against its box, along one axis: the weight each texel gets.
+    #[test]
+    fn four_samples_weigh_the_texels_as_the_box_does() {
+        for step in 0..=100 {
+            let texels = 1.5 + step as f64 / 100.0;
+            for i in 0..200 {
+                let at = 7.0 + i as f64 * 0.0517;
+                let reach = 0.5 * (texels - 0.5).max(1.0);
+                let (from, to) = (at - reach, at + reach);
+                let first = from.floor();
+                let boxed = |k: f64| (to.min(k + 1.0) - from.max(k)).max(0.0) / (to - from);
+                let (a, b, third) = (first + 1.0 - from, (to - (first + 1.0)).min(1.0), (to - (first + 2.0)).max(0.0));
+                let (two, all) = (a + b, a + b + third);
+                // One sample at `first + 0.5 + b / two` gives the first texel 1 - b / two of itself.
+                let got = [two / all * (1.0 - b / two), two / all * (b / two), third / all];
+                for (k, got) in got.into_iter().enumerate() {
+                    assert!((got - boxed(first + k as f64)).abs() < 1e-9, "{texels} texels a pixel at {at}, texel {k}");
+                }
+                assert!(boxed(first + 3.0) < 1e-9 && b >= -1e-12);
+            }
+        }
+    }
 
     #[test]
     fn aspect_viewport_matches_16_9_and_letterboxes_16_10_and_21_9() {

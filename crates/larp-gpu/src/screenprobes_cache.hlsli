@@ -14,7 +14,19 @@
 // written more than WC_LIFE frames ago, holds nothing. After the slots, the levels as the fill last saw them, for the
 // trace and the emitters: (cells across, up, levels, 1), then a level's (centre, half size across) and (half size up)
 // in 32 bytes. The store is u0 in the fill and the emitters' pass, u7 in the trace. t7 is the cache's constants.
-RWByteAddressBuffer wc_target : register(u7);
+RWByteAddressBuffer wc_target : register(u7); // reach: 0
+// reach words in cache_room, cache_fill, cache_emitters: (wc_store_bits & WC_READ) != 0 ? WC_HEAD + 272 : 0
+// reach lamp_colours in cache_room, cache_fill: (wc_store_bits & WC_READ) != 0 ? 0x740 : 0
+// reach means in cache_room: probes * 4
+// reach sky in cache_room, cache_fill, cache_emitters: SKY_END
+// reach wc_target in cache_room: 12
+// reach wc_target in trace: (wc_store_bits & WC_READ) != 0 ? WC_HEAD + 272 : 0
+// The emitters' two sets, by the emitters each has.
+// reach lamps in cache_emitters: count * 128
+// reach lamp_colours in cache_emitters: width * 128
+// reach wc_target in cache_emitters: count * 16
+// reach flags in cache_emitters: width * 16
+// reach k_before in cache_emitters: 8
 #define wc_consts lamp_colours
 #define wc_counting unused3
 #define wc_store words
@@ -183,7 +195,7 @@ void cache_room(uint gi : SV_GroupIndex)
         uint cells = wc_window(of);
         cells *= of.x * of.x * of.y;
         bool indoors = (wc_store_bits & WC_READ) != 0 && t.w > 0 && uint(t.w) * 2 >= wc_counts[0];
-#if defined(TRACE_WHOLE) || !defined(KEPT_LIGHT)
+#ifndef KEPT_LIGHT
         indoors = true;
 #endif
         wc_target.Store3(0, uint3(indoors ? (cells + 63) / 64 : 0, 1, 1));
@@ -392,7 +404,7 @@ void cache_emitters(uint3 id : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint
             uint slot;
             uint2 tag;
             wc_world(q, e, s, head.xy, level, slot, tag);
-            if (slot >= WC_SLOTS || !wc_holds(wc_store, slot, tag, value)) continue;
+            if (slot >= WC_SLOTS || !wc_holds(wc_store, min(slot, WC_SLOTS - 1), tag, value)) continue;
             c0 += wc_safe(wc_l00(wc_store, slot * WC_SLOT));
             held_n += 1;
         }
@@ -415,6 +427,8 @@ void cache_emitters(uint3 id : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint
 }
 
 // The title's curve alone, for the tests: `count` (luminance, exposure) pairs from `records`, f into `means`.
+// reach means in cache_curve: count * 4
+// reach records in cache_curve: count * 8
 [numthreads(64, 1, 1)]
 void cache_curve(uint3 id : SV_DispatchThreadID)
 {
@@ -452,7 +466,7 @@ bool wc_ray(float3 o, float3 d, float inv_k, inout float3 light) {
         uint slot;
         uint2 tag;
         wc_world(p, e, s, head.xy, level, slot, tag);
-        if (slot >= WC_SLOTS || !wc_holds(wc_target, slot, tag, value)) continue;
+        if (slot >= WC_SLOTS || !wc_holds(wc_target, min(slot, WC_SLOTS - 1), tag, value)) continue;
         found = wc_l00(wc_target, slot * WC_SLOT);
         got = true;
     }

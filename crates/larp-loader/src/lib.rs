@@ -47,10 +47,11 @@ pub mod vehicle_notch;
 mod windows;
 
 pub use crash::{
-    crash_records_card, crash_records_name, locate, log_crash, log_crashes_to, note_damaged_file, note_title_output, report_crashes, report_unhandled, set_filter,
+    crash_records_card, crash_records_name, locate, log_crash, log_crash_ahead, log_crash_whole, log_crashes_to, note_damaged_file, note_title_output, report_crashes, report_unhandled, set_filter,
 };
 pub use after::call_after;
-pub use nullread::{BadRead, Interpreter, NoFile, Places, Step, name_files_by, title_faults};
+pub use nullread::{BadRead, Call, Interpreter, NoFile, Places, Step, name_files_by, title_faults};
+pub use callhook::zero_when;
 pub use detour::{DetourError, call_site, call_stub, detour, near_data, patch, replace};
 pub use prepare::{PrepareError, PreparedImage, prepare};
 pub use relocate::{MoveError, Moved, function_ends, move_data};

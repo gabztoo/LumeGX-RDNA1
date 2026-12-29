@@ -58,6 +58,11 @@ pub(crate) fn generation(device_id: u32) -> Option<AmdGen> {
     }
 }
 
+/// The generation of the card with these PCI ids (vendor and device): none for another maker's, whatever its device id.
+pub(crate) fn of_ids(ids: Option<(u32, u32)>) -> Option<AmdGen> {
+    ids.filter(|&(vendor, _)| vendor == 0x1002).and_then(|(_, id)| generation(id))
+}
+
 /// Whether the RX 6000 workarounds go on: by the generation where the table knows the card, else
 /// (an unknown id, RDNA 1) by the driver rule, no byte offset views.
 pub(crate) fn rdna2_workarounds(generation: Option<AmdGen>, byte_offset_views: bool) -> bool {
@@ -80,6 +85,11 @@ pub(crate) fn driver_too_old(generation: Option<AmdGen>, byte_offset_views: bool
 pub(crate) fn driver_version(umd: i64) -> String {
     let v = umd as u64;
     format!("{}.{}.{}.{}", v >> 48, (v >> 32) & 0xffff, (v >> 16) & 0xffff, v & 0xffff)
+}
+
+/// The same as a word, "unknown" where the driver told none.
+pub(crate) fn driver_words(umd: Option<i64>) -> String {
+    umd.map_or_else(|| "unknown".to_owned(), driver_version)
 }
 
 /// `ids` (vendor and device) with the card's own maker. A DLL beside the game can tell NVIDIA's
@@ -231,5 +241,7 @@ mod tests {
         assert_eq!(driver_version(v(32, 0, 32029, 2010)), "32.0.32029.2010");
         assert_eq!(driver_version(v(32, 0, 23033, 1002)), "32.0.23033.1002");
         assert_eq!(driver_version(v(32, 0, 21045, 29003)), "32.0.21045.29003");
+        assert_eq!(driver_words(Some(v(31, 0, 21925, 1000))), "31.0.21925.1000");
+        assert_eq!(driver_words(None), "unknown");
     }
 }

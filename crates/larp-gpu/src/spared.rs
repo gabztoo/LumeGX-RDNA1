@@ -1,5 +1,5 @@
-//! Card work of the title's left out where nothing reads what it would write, each behind a switch
-//! that is on unless turned off.
+//! Card work of the title's left out where nothing reads what it would write, behind a switch that
+//! is on unless turned off.
 //!
 //! `LARP_CURVE_ONCE` (`0`: off): the table of the tone curve (`postfx_aces:CS_BakeACESWithGamutCompressLUT_
 //! QuasiLogShaper`, 64x64x64, 0.06 to 0.09 ms a frame on an RX 5700 XT) is baked every frame from
@@ -8,18 +8,8 @@
 //! run yet, or never run, cannot leave it unwritten; and one bake in [`SPARED_IN_A_ROW`] is made
 //! anyway, so what else might write the table (nothing seen does) is put right within seconds. The
 //! title's barriers around the bake stay.
-//!
-//! `LARP_FIRST_PLANE=clear` (the default; `draw`: off): the title draws its material depth and stencil twice a frame by
-//! compute, first by [`FIRST`], then by [`SECOND`]. A compute write goes to the texture's
-//! twins, and its depth plane is drawn from its twin at the barrier behind each. Between the two
-//! only programs that read the stencil plane use the texture, in every frame recorded so far. The
-//! plane drawn behind the first is then a full-screen pass nothing reads: it is cleared instead,
-//! which costs next to nothing. It is not just left out: the texture lives in memory it shares with
-//! others, and a depth plane must not be used with what those left in it. A mode that read the
-//! depth plane between the two would find 0 there (photo mode and a scope were not looked at yet). Where the second redraw
-//! stops coming, the plane is drawn again as before ([`redrawn_later`]).
 
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use crate::descriptor::View;
@@ -40,26 +30,12 @@ const BAKES_BEFORE: u32 = 8;
 /// Bakes left out in a row before one is made anyway.
 const SPARED_IN_A_ROW: u32 = 120;
 
-/// The two redraws of the frame's material depth and stencil.
-const FIRST: &str = "f0c91b4d2578f5bf";
-const SECOND: &str = "bad01f53f53248e5";
-/// First redraws recorded since the last second one, past which no second is taken to follow. Lists
-/// are recorded side by side, so one or two are normal.
-const FIRSTS_ALONE: u32 = 2;
-
-/// Bakes made and left out, planes cleared, since the last window line.
-static COUNTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
-static FIRSTS: AtomicU32 = AtomicU32::new(0);
+/// Bakes made and left out since the last window line.
+static COUNTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 fn curve_once() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| crate::perf_flags::speed_on("LARP_CURVE_ONCE"))
-}
-
-/// Whether the depth plane behind the first redraw is cleared (unless `LARP_FIRST_PLANE=draw`).
-pub(crate) fn first_plane() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| !std::env::var("LARP_FIRST_PLANE").is_ok_and(|v| ["draw", "0", "off"].iter().any(|o| v.trim().eq_ignore_ascii_case(o))))
 }
 
 /// Whether a dispatch of `hash` bakes the table, with the switch on.
@@ -161,52 +137,13 @@ pub(crate) fn baked(views: &Views, groups: [u32; 3]) -> bool {
     spared
 }
 
-/// A direct dispatch of `hash` was recorded: whether it is the first redraw of the material depth.
-pub(crate) fn redraw(hash: &str) -> bool {
-    counted(&FIRSTS, hash)
-}
-
-fn counted(firsts: &AtomicU32, hash: &str) -> bool {
-    match hash {
-        FIRST => {
-            firsts.fetch_add(1, Relaxed);
-            true
-        }
-        SECOND => {
-            firsts.store(0, Relaxed);
-            false
-        }
-        _ => false,
-    }
-}
-
-/// Whether the second redraw is still taken to follow each first one.
-pub(crate) fn redrawn_later() -> bool {
-    FIRSTS.load(Relaxed) <= FIRSTS_ALONE
-}
-
-/// The textures the views `views` write, by pointer.
-pub(crate) fn written(views: &Views) -> Vec<usize> {
-    views.iter().filter_map(|v| texture_of(&v.3)).map(|t| Arc::as_ptr(&t) as usize).collect()
-}
-
-/// A depth plane was cleared, not drawn.
-pub(crate) fn cleared() {
-    COUNTS[2].fetch_add(1, Relaxed);
-}
-
-/// The window's line, with a switch on.
+/// The window's line, with the switch on.
 pub(crate) fn window(frames: f64) {
-    if !curve_once() && !first_plane() {
+    if !curve_once() {
         return;
     }
-    let [made, spared, cleared] = [0, 1, 2].map(|i| COUNTS[i].swap(0, Relaxed) as f64 / frames.max(1.0));
-    tracing::info!(
-        "work left out per frame: tone curve tables {made:.2} baked, {spared:.2} left out (LARP_CURVE_ONCE={}); first \
-         depth planes {cleared:.2} cleared, not drawn (LARP_FIRST_PLANE={})",
-        u8::from(curve_once()),
-        if first_plane() { "clear" } else { "draw" },
-    );
+    let [made, spared] = [0, 1].map(|i| COUNTS[i].swap(0, Relaxed) as f64 / frames.max(1.0));
+    tracing::info!("work left out per frame: tone curve tables {made:.2} baked, {spared:.2} left out (LARP_CURVE_ONCE=1)");
 }
 
 #[cfg(test)]
@@ -266,29 +203,11 @@ mod tests {
         assert!(parts(&settings[..0x100], &SETTINGS_READ, &mut Vec::new()).is_none());
     }
 
+    /// The switch is on unless turned off.
     #[test]
-    fn a_first_redraw_counts_on_a_second() {
-        let firsts = AtomicU32::new(0);
-        for _ in 0..5 {
-            assert!(counted(&firsts, FIRST));
-            assert!(!counted(&firsts, BAKE));
-            assert!(!counted(&firsts, SECOND));
-        }
-        assert_eq!(firsts.load(Relaxed), 0);
-        for _ in 0..=FIRSTS_ALONE {
-            counted(&firsts, FIRST);
-        }
-        assert!(firsts.load(Relaxed) > FIRSTS_ALONE);
-    }
-
-    /// Both switches are on unless turned off.
-    #[test]
-    fn both_are_on_by_default() {
+    fn it_is_on_by_default() {
         if std::env::var_os("LARP_CURVE_ONCE").is_none() {
             assert!(bakes(BAKE));
-        }
-        if std::env::var_os("LARP_FIRST_PLANE").is_none() {
-            assert!(first_plane());
         }
     }
 }

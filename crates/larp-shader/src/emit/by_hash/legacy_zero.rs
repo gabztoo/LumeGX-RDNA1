@@ -23,4 +23,14 @@
     0x4454_eab1_bf64_eca9, 0x0ce8_8770_4e52_e51d,
     // strands drawn by compute: smh_draw_64, smh_draw_128 CS_VisHair.
     0xedc4_3d3e_658a_4b9d, 0xb6df_66af_105d_8b2d,
+    // what is seen through milky glass (lamp shades, bottles): the scene behind it made smaller
+    // (alphaResolve:CS_AlphTransmissionPrefilterMip), then blurred across and down
+    // (CS_AlphaTransmissionBlurGaussianX, Y). A texel's weight is 1 / (1 + its brightness), 0 for
+    // an infinite one. In the blurs every texel is weighted by such a product, so it drops out on
+    // the console; as a plain product it is no number, and the two make 13 by 13 texels of it. The
+    // first step has the product for one of the four texels it gathers and a plain multiply-add for
+    // the others (0x374, 0x3f8, 0x474), which give no number on the console as well: this rule stops
+    // some of the black squares, not all. The denoiser behind them (559fb027c6d5b1db) holds its
+    // divisor above 0. The finding, for the two blurs, is Sauce's (ab60d55 by nolan-k, GPL-3.0-or-later).
+    0x2da4_beb3_8650_9b77, 0x3d00_2bca_5106_9e01, 0xf753_697c_1c03_772b,
 ]

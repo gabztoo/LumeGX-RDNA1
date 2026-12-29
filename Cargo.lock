@@ -1448,6 +1448,7 @@ dependencies = [
  "larp-loader",
  "larp-pe",
  "larp-tracy",
+ "libdeflate-sys",
  "opus-pure",
  "tracing",
  "windows",
@@ -1483,6 +1484,7 @@ dependencies = [
  "larp-core",
  "larp-pe",
  "larp-tracy",
+ "mimalloc",
  "thiserror 2.0.21",
  "tracing",
  "windows-sys 0.61.2",
@@ -1550,6 +1552,15 @@ name = "libc"
 version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
+
+[[package]]
+name = "libdeflate-sys"
+version = "1.27.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1be553e65dd566bc924b53a099b6ada959e724965b3599d4414f8e472ef393a0"
+dependencies = [
+ "cc",
+]
 
 [[package]]
 name = "libloading"

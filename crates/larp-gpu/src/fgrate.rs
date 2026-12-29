@@ -5,8 +5,8 @@
 //! Adding a picture to some frames only would show the motion in uneven steps. So the
 //! pictures lie at even steps of their own over the title's frames: each is made for its
 //! own moment between two of them ([`Phases`]), and shown at that moment. The title's own
-//! picture is shown where one falls on it. Only MVFG makes a picture for any moment
-//! ([`crate::mvfg`]); the others make theirs at even parts of a frame.
+//! picture is shown where one falls on it. MVFG makes a picture for any moment
+//! ([`crate::mvfg`]), and so does FSR 3.1.6 ([`crate::fsrfg`]); the others make theirs at even parts of a frame.
 
 use std::time::Duration;
 
@@ -129,6 +129,14 @@ impl Phases {
     }
 }
 
+/// How far the next picture is moved, in steps between pictures. Where two pictures (or three to two frames) go with each
+/// of the title's, as at 20 frames and a target of 40, all of the title's own can be among them; a late frame puts them out
+/// of step for good. They go back a little with each frame, too little to be seen.
+fn back_in_step(owed: f64, times: f64) -> f64 {
+    let Some(parts) = [1.0, 2.0].into_iter().find(|parts| times > NEARLY && (times * parts - (times * parts).round()).abs() < 0.005 * times * parts) else { return 0.0 };
+    ((owed * parts).round() / parts - owed).clamp(-0.03, 0.03)
+}
+
 /// Where the next picture falls.
 #[derive(Debug)]
 pub(crate) struct Steps {
@@ -165,14 +173,18 @@ impl Steps {
             self.owed = (self.owed + 0.05).min(1.0);
         }
         let mut phases = Phases::default();
-        while self.owed <= times + 1e-6 && phases.n < MOST {
+        // (Also one due just after the title's own is that one: made in the next frame it would be the same picture again.)
+        let early = times * (1.0 - OWN);
+        // (Not so far back that the next is the picture before it over again.)
+        self.owed = (self.owed + back_in_step(self.owed, times)).max(self.owed.min(early));
+        while self.owed <= times + early + 1e-6 && phases.n < rate.most() as usize {
             let t = (self.owed / times).clamp(0.0, 1.0);
             phases.own = t >= OWN;
             phases.at[phases.n] = if phases.own { 1.0 } else { t as f32 };
             phases.n += 1;
             self.owed += 1.0;
         }
-        self.owed = (self.owed - times).clamp(0.0, 1.0);
+        self.owed = (self.owed - times).clamp(0.0, 1.0 + early);
         phases
     }
 }
@@ -219,6 +231,30 @@ mod tests {
         }
     }
 
+    /// A cap that goes evenly into the target: late frames do not keep the title's own pictures out for long, and the
+    /// pictures stay even.
+    #[test]
+    fn the_titles_own_pictures_come_back_after_a_late_frame() {
+        // (Of the title's frames at the cap, how many are shown.)
+        for (cap, target, part) in [(20, 40, 1.0), (15, 30, 1.0), (30, 60, 1.0), (20, 60, 1.0), (20, 30, 0.5)] {
+            let mut steps = Steps::new();
+            let even = 1000.0 / f64::from(cap);
+            let (mut time, mut own, mut all) = (0.0, 0, Vec::new());
+            for n in 0..4000 {
+                let step = if n % 100 == 50 { even + 7.0 } else { even };
+                let phases = steps.next(Rate::Target(target), Duration::from_secs_f64(step / 1e3));
+                own += u32::from(phases.own);
+                all.extend(phases.at[..phases.n].iter().map(|t| time + f64::from(*t) * step));
+                time += step;
+            }
+            let share = f64::from(own) / 4000.0;
+            assert!(share > 0.6 * part, "{cap} to {target}: {share}");
+            let want = 1000.0 / f64::from(target);
+            let off = all.windows(2).filter(|w| (w[1] - w[0] - want).abs() > 0.06 * want).count();
+            assert!((off as f64) < 0.06 * all.len() as f64, "{cap} to {target}: {off} of {} uneven", all.len());
+        }
+    }
+
     /// The player's case: 22 to 28 of the title's frames a second, 30 shown.
     #[test]
     fn a_target_is_met_however_the_titles_rate_moves() {
@@ -229,7 +265,11 @@ mod tests {
                 let rate = low + (high - low) * (0.5 + 0.5 * (f64::from(n) / 23.0).sin());
                 // Uneven frames too.
                 let frame = 1e3 / rate * if n % 3 == 0 { 1.15 } else { 0.925 };
-                shown += steps.next(Rate::Target(30), ms(frame)).len();
+                let p = steps.next(Rate::Target(30), ms(frame));
+                assert!(p.len() <= Rate::Target(30).most());
+                // None is made that is the title's picture before it over again.
+                assert!(p.generated().iter().all(|&t| t > 0.015), "{low} to {high}: {p:?}");
+                shown += p.len();
                 time += frame / 1e3;
             }
             assert!((f64::from(shown) / time - 30.0).abs() < 0.2, "{low} to {high}: {}", f64::from(shown) / time);
@@ -244,6 +284,47 @@ mod tests {
             steps.owed = 0.3;
             let last = (0..40).map(|_| steps.next(Rate::Target(30), ms(1e3 / rate))).last().unwrap();
             assert!(last.len() == 1 && last.generated().is_empty(), "{rate}: {last:?}");
+        }
+    }
+
+    /// A steady cap under a target (`LARP_REAL_FRAME_CAP`): the pictures a second that are the title's own, and
+    /// the longest and shortest step between two pictures, ms. `late`: one frame in 100 comes 7 ms late.
+    fn capped(cap: u32, target: u32, late: bool) -> (f64, f64, f64, f64) {
+        let mut steps = Steps::new();
+        let (mut time, mut own, mut all) = (0.0, 0, Vec::new());
+        let frames = cap * 200;
+        for n in 0..frames {
+            let frame = f64::from((1_000_000 + cap / 2) / cap) / 1e3 + if late && n % 100 == 50 { 7.0 } else { 0.0 };
+            let p = steps.next(Rate::Target(target), ms(frame));
+            all.extend((0..p.len()).map(|k| time + p.at(k) * frame));
+            own += u32::from(p.own);
+            time += frame;
+        }
+        let gaps: Vec<f64> = all.windows(2).skip(20).map(|w| w[1] - w[0]).collect();
+        let (short, long) = gaps.iter().fold((f64::MAX, 0.0f64), |(a, b), &g| (a.min(g), b.max(g)));
+        (all.len() as f64 / time * 1e3, f64::from(own) / time * 1e3, short, long)
+    }
+
+    /// The target is met in even steps; how many are the title's own goes by the two rates. What a late frame
+    /// does to that is for the steps to say; from 15 to 30 it does nothing.
+    #[test]
+    fn what_a_steady_cap_gives_with_a_target() {
+        for target in [30, 40, 60] {
+            for cap in 15..=60 {
+                let ((shown, own, short, long), late) = (capped(cap, target, false), capped(cap, target, true));
+                // (A cap just under the target is shown as it is.)
+                let want = if f64::from(target) < f64::from(cap) * NEARLY { cap } else { target };
+                assert!((shown - f64::from(want)).abs() < 0.1, "{cap} to {target}: {shown}");
+                assert!(long - short < 3.0 * (1.0 - OWN) * 1e3 / f64::from(cap), "{cap} to {target}: {short} to {long}");
+                match (cap, target) {
+                    (25, 30) => assert!((own - 5.0).abs() < 0.1, "{own}"),
+                    (20, 30) => assert!((own - 10.0).abs() < 0.1, "{own}"),
+                    (15, 30) => assert!((own - 15.0).abs() < 0.1 && (late.1 - 15.0).abs() < 0.1, "{own}"),
+                    (20, 40) => assert!((own - 20.0).abs() < 0.1, "{own}"),
+                    _ => {}
+                }
+                println!("cap {cap} to {target}: {shown:.1} shown, {own:.1} own, steps {short:.1} to {long:.1} ms; with late frames {:.1} own of {:.1}", late.1, late.0);
+            }
         }
     }
 }

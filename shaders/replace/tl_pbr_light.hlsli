@@ -1,7 +1,7 @@
 // One clustered light: the body of tl_main's light loop (console 0x1770-0x39cc). Textual include: it reads
 // tl_main's locals and adds to dacc, tacc and sacc. L is the light, rb its record's byte offset.
 {
-#ifdef TL_SHEEN
+#ifdef TL_LEAN
 #define WETL asfloat(asuint(wet) | zb)
 #define M41L asfloat(asuint(m41) | zb)
 #else
@@ -11,7 +11,7 @@
     uint4 r40 = ld4(lr, rb + 0x40u);
     float kr = ub(r40.w, 3) * K255;
     // The roughness terms (0x9a0 and, widened by the light, 0x17c8): one formula for both.
-#ifdef TL_SHEEN
+#ifdef TL_LEAN
     // zb is 0 but not known to the compiler: terms of these values are made per light, not kept from before
     // the loop.
     const uint zb = rb >> 31;
@@ -24,10 +24,18 @@
 #else
     const float rrl = rr, nvl = nv;
 #endif
+#ifdef TL_HAIR
+    // The light's reach and corners go by the hair's own normal, the highlights by the surface's.
+    const float3 N = Nd;
+#endif
     float rL = rrl;
     if (!(kr <= 0.0f)) rL = mad(kr, 1.0f - rrl, rrl);
     float aL = max(0.001f, rL * rL);
     float lamL = sqrt(mad(nvl * nvl, mad(-aL, aL, 1.0f), aL * aL));
+#ifdef TL_SKIN
+    const float rL2 = kr <= 0.0f ? rough2 : mad(kr, 1.0f - rough2, rough2);
+    const float aL2 = max(asfloat(0x3a83126fu), rL2 * rL2);
+#endif
     float lodS = saturate(asfloat(0x3f8b2164u) * (rL + asfloat(0xbda3d70au)));
     uint4 r00 = ld4(lr, rb), r10 = ld4(lr, rb + 0x10u), r20 = ld4(lr, rb + 0x20u);
     const float3 C = asfloat(r00.xyz);
@@ -137,7 +145,11 @@
                 float sq = sqrt(lodS);
                 lodS = mad(t, lodS - sq, sq);
             }
+#ifdef TL_HAIR
+            lodS = lodk * mad(asfloat(0x3eb33334u), rough0, asfloat(0x3f266666u)); // (0xb94, 0x25a0)
+#else
             lodS = lodk * lodS;
+#endif
             const float NL = mad(N.z, Ln.z, mad(N.x, Ln.x, N.y * Ln.y));
             const float f3c = U(h_lo(r30.w));
             const float inten0 = asfloat(r50.z);
@@ -146,8 +158,21 @@
             LightOut lo_;
             lo_.ld = Ln; lo_.ls = Ln; lo_.sa = 0.0f; lo_.df = 0.0f; lo_.gate = 0.0f; lo_.invls = 1.0f; lo_.d2 = d2;
             lo_.ta = 1.0f; lo_.tbd = 1.0f; lo_.tbs = 1.0f;
-#ifdef TL_SHEEN
+#ifdef TL_BACK
             lo_.fa = 0.0f; lo_.vdlf = 0.0f;   // each light type sets vdlf where the fuzz is on
+#endif
+#ifdef TL_SKIN
+            lo_.ls2 = Ln;
+            const bool lobe2 = mix2 > 0.0f || mix2 < 0.0f;
+            // Light from behind: where the record's byte asks for it, a profile is there, and of stencil bit 6
+            // the profile's bit 3 is set (0x23dc, 0x2630-0x26b0).
+            bool fz = false;
+            {
+                const uint prof = (r10.x >> 9) & 0x1ffu;
+                if (prof != 0x1ffu && ub(r60.x, 3) * K255 >= 0.5f)
+                    fz = ((stencil >> 6) & 1u) == 0u || ((ld1(cb_view(ta, 0x000u), prof * 0x88u) >> 3) & 1u) != 0u;
+            }
+            const float3 R2 = Vr - (2.0f * dot(Vr, N2)) * N2;
 #endif
 
             if (type == 1u) {
@@ -209,6 +234,9 @@
             float nhs = saturate(mad(N.z, hs.z, mad(N.x, hs.x, N.y * hs.y)));
             float lhs = saturate(mad(lo_.ls.z, hs.z, mad(lo_.ls.x, hs.x, lo_.ls.y * hs.y)));
             float3 DC = sc3, SC2 = sc3;
+#ifdef TL_HAIR
+            if (texB != 0u) lo_.tbs = mad(dmod - lo_.tbs, mad(asfloat(0x3f0f5c28u), rough0, asfloat(0x3eae147bu)), lo_.tbs);
+#endif
             if (texB != 0u) { DC = sc3 * dmod; SC2 = sc3 * lo_.tbs; }
             float lum = mad(asfloat(0x3d93a92au), SC2.z, mad(asfloat(0x3e59999au), SC2.x, asfloat(0x3f372474u) * SC2.y));
             SC2 = mad(lum - SC2, desat, SC2);
@@ -295,6 +323,69 @@
             }
 #else
             // ---- BRDF (0x3798-0x39cc) ----
+#ifdef TL_HAIR
+            // ---- the hair's (0x3d18-0x40b4 of the hair program): reflected, let through and reflected inside, by
+            // the title's tables over the angles along and around the strand ----
+            if (lo_.gate > 0.0f) {
+                float cphi;
+                float3 body;
+                float edge1;
+                hair_lobe(ta, strand, lo_.ls, rL, cphi, body, edge1);
+
+                // the light in the hair: how deep the strand lies (0x239c-0x2478), and how it stands to the light
+                float shade = 0.0f;
+                {
+                    const uint prof = (r10.x >> 9) & 0x1ffu;
+                    if (prof != 0x1ffu) {
+                        const float by = ub(r60.x, 3) * K255;
+                        const Raw pr = cb_view(ta, 0x000u);
+                        const bool st6 = ((stencil >> 6) & 1u) == 1u;
+                        if (by >= 0.5f && (!st6 || ((ld1(pr, prof * 0x88u) >> 3) & 1u) != 0u)) {
+                            float reach = 1.0f;
+                            if ((r10.z & 0x10000000u) == 0u)
+                                reach = mad(ldf(pr, prof * 0x88u + 0x6cu), dist, st6 ? 1.0f - ldf(pr, prof * 0x88u + 0x68u) : 0.0f);
+                            shade = saturate(asfloat(0xc2de38e4u) * (((1.0f - by) + reach) + asfloat(0xbc23d70au)));
+                        }
+                    }
+                }
+                const float ks = shade * hairK;
+                const float ndh = saturate(mad(Nh.z, lo_.ld.z, mad(Nh.x, lo_.ld.x, Nh.y * lo_.ld.y)));
+                const float wrap = mad((1.0f - ks) * ndh, saturate(cphi + 1.0f), ks) * mad(-0.5f, ks, 1.5f);
+
+                const float ar = asfloat(0x3dcccccdu) + aL, ar2 = asfloat(0x3f8020c5u) * (ar * ar);
+                const float wide = lo_.sa * (ar2 * rcp(mad(0.25f * rsrc, mad(3.0f, ar, rsrc), ar2)));
+                dacc = mad(DC * wide, body * wrap, dacc);
+                sacc = mad(SC2 * wide, edge1 * wrap, sacc);
+                tacc += tI;
+            }
+#elif defined(TL_SKIN)
+            // ---- the skin's: Lambert, two highlights, light from behind (0x4658-0x4aa0 of the skin program) ----
+            if (lo_.gate > 0.0f) {
+                float fc;
+                float3 spec = skin_lobe(aL, lamL, nv, nls, nhs, lhs, rsrc, F0, f90, fc);
+                if (lobe2) {
+                    const float nv2 = clamp(abs(dot(Vr, N2)), asfloat(0x38d1b717u), 1.0f);
+                    float3 h2 = lo_.ls2 - Vr;
+                    h2 *= rsqrt(dot(h2, h2));
+                    const float lam2 = sqrt(mad(nv2 * nv2, mad(-aL2, aL2, 1.0f), aL2 * aL2));
+                    float fc2;
+                    const float3 spec2 = skin_lobe(aL2, lam2, nv2, saturate(dot(N2, lo_.ls2)), saturate(dot(N2, h2)),
+                                                   saturate(dot(lo_.ls2, h2)), rsrc, F0, f90, fc2);
+                    spec = mad(spec2 - spec, mix2, spec);
+                    fc = mad(fc2 - fc, mix2, fc);
+                }
+                const float3 omF = 1.0f - mad(fc, f90 - F0, F0);
+                float3 back = 0.0f;
+                if (fz) {
+                    const float bt = mad(asfloat(0x3f3fffffu), rcp(exp2(1.5f * log2(1.25f + lo_.vdlf))), 2.0f);
+                    const float3 scatter = skin_scatter(ta, int3(int(0.5f + fx), int(0.5f + fy), int(zb)));
+                    back = ((asfloat(0x3e2ff19au) * scatter) * bt) * (float((r30.w >> 16) & 255u) * (K255 * lo_.fa));
+                }
+                dacc = mad(mad(KPI * omF, lo_.df, back), DC, dacc);
+                tacc = mad(omF, tI, tacc);
+                sacc = mad(SC2 * spec, lo_.sa, sacc);
+            }
+#else
 #ifdef TL_GLINT
             float qg = QuadReadAcrossX(lo_.gate) + lo_.gate;
             qg = qg + QuadReadAcrossY(qg);
@@ -308,7 +399,13 @@
                 float ldh2 = ldh * ldh;
                 float p60 = omnv * omnv, p62 = omnl * omnl;
                 float dd = mad(nhs * a, nhs * a, mad(-nhs, nhs, 1.0f));
+#ifdef TL_TRANS
+                // light from behind (0x3b74-0x3c74)
+                const Back bk = back_terms(through);
+                float am = bk.s44 == 0.0f ? mad(a, 0.5f, -1.0f) : -0.5f;
+#else
                 float am = mad(a, 0.5f, -1.0f);
+#endif
                 p60 = p60 * p60; p62 = p62 * p62;
                 float a2 = a * a;
                 float oma2 = mad(-a, a, 1.0f);
@@ -330,6 +427,17 @@
                 visv = rcp(visv) * 0.5f;
                 float dterm = a * rcp(dd);
                 dterm = dterm * dterm;
+#ifdef TL_TRANS
+                float hgI = 0.0f;
+                float wf = 1.0f;
+                if (bk.s44 > 0.0f) {
+                    float h = mad(bk.g43 + bk.g43, lo_.vdlf, mad(bk.g43, bk.g43, 1.0f));
+                    float n = ((KPI * bk.s44) * mad(asfloat(0xbf6ba0d0u), bk.g43, 1.0f)) * e2;
+                    hgI = (n * mad(mad(-bk.g43, bk.g43, 1.0f), rcp(exp2(1.5f * log2(h))), 2.0f))
+                        * (float((r30.w >> 16) & 255u) * (K255 * lo_.fa));
+                    wf = bk.w42;
+                }
+#endif
                 e2 = mad(s58, ldh2 * a2x, e2);
                 k63 = mad(k63, k64, 1.0f);
                 float o2 = omlh * omlh;
@@ -341,7 +449,7 @@
                 float gD = KPI * dterm;
                 if ((gl.fl & 3u) == 1u) {
                     Raw gfr = raw_view(ta, A_FRAME);
-                    bool sel = false;
+                    bool sel = true; // (a light without a profile takes the second start too: 0x7850-0x788c)
                     const uint prof = (r10.x >> 9) & 0x1ffu;
                     if (prof != 0x1ffu) sel = ((ld1(cb_view(ta, 0x000u), prof * 0x88u) >> 5) & 1u) != 0u;
                     const float fs = ldf(gfr, sel ? 0x660u : 0x65cu);
@@ -389,10 +497,15 @@
                 float3 omF = 1.0f - F;
                 spec = SC2 * spec;
                 float3 dfc = dm * omF;
+#ifdef TL_TRANS
+                dacc = mad(mad(dfc * wf, lo_.df, hgI), DC, dacc);
+#else
                 dacc = mad(DC * lo_.df, dfc, dacc);
+#endif
                 tacc = mad(omF, tI, tacc);
                 sacc = mad(spec, lo_.sa, sacc);
             }
+#endif
 #endif
         }
     }

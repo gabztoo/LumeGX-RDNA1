@@ -41,7 +41,8 @@ impl Watch {
             ..Default::default()
         };
         let there = windows::core::Error::empty;
-        let kind = D3D12_COMMAND_LIST_TYPE_COPY;
+        // (Off the card's copy engine as well where the copies are: `LARP_COPY_ON_GRAPHICS`.)
+        let kind = crate::allocators::copy_type();
         let (mut over, mut back) = (None::<ID3D12Resource>, None::<ID3D12Resource>);
         // SAFETY: plain creations.
         unsafe {
@@ -125,7 +126,7 @@ fn changed(tile: &[u32]) -> Option<(usize, [u32; 4])> {
 }
 
 /// Once a second.
-pub(crate) fn second() {
+pub(super) fn second() {
     static WATCH: Mutex<Option<Option<Watch>>> = Mutex::new(None);
     let (Some(Zeros(Some(heap))), Some(host)) = (ZERO_HEAP.get(), crate::host::host()) else { return };
     let mut watch = WATCH.lock().unwrap_or_else(|e| e.into_inner());

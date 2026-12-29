@@ -2,7 +2,16 @@
 //! generators, through AMD's runtime ([`crate::ffx`]), which runs the newest
 //! version the card has (FSR 4's frame generation on the cards that have
 //! it, else FSR 3.1's frame interpolation). It generates one frame to each
-//! of the title's.
+//! of the title's, the one in the middle.
+//!
+//! Version 3.1.6 also makes pictures of any moment, as many as it takes for a
+//! frame rate ([`any_moment`], [`crate::fgrate`]): in a context whose passes are
+//! ours ([`crate::fgcar::swap`], `patches/fsr3-any-moment.patch`). AMD's code
+//! stays as it is, so the moment goes to the passes in constants that go
+//! through it untouched ([`told`]), and it does not know of a pair's second
+//! picture: that is one more dispatch of the same frame number, before which
+//! the frame before, that each dispatch ends by overwriting, is put back
+//! ([`Moments`]).
 //!
 //! It is driven by hand (`frame-interpolation-api.md`, "Dispatch frame
 //! generation"): AMD's replacement swap chain is not made, since
@@ -35,14 +44,20 @@
 //! before it and shows both, paced by its own thread, as on Windows.
 
 use std::ffi::c_void;
+use std::cell::RefCell;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 
-use windows::Win32::Graphics::Direct3D12::{ID3D12GraphicsCommandList, ID3D12Resource};
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_CLEAR_VALUE, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_RESOURCE_DESC, D3D12_RESOURCE_STATE_COPY_DEST,
+    D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+    D3D12_RESOURCE_STATES, ID3D12GraphicsCommandList, ID3D12Resource,
+};
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R16G16B16A16_FLOAT};
 use windows::core::Interface;
 
 use crate::ffx::{self, Header, OK, Resource};
+use crate::host::transition;
 
 /// `FfxApiCreateContextFramegenerationFlags`.
 const MOTION_VECTORS_AT_OUTPUT: u32 = 1 << 1;
@@ -116,6 +131,100 @@ fn pinned_version() -> Option<(u64, String)> {
             found
         })
         .clone()
+}
+
+/// The version whose passes ours for any moment are made from.
+const MOMENT_VERSION: &str = "3.1.6";
+
+/// Whether a context makes pictures of any moment: found by [`look_for_any_moment`], and off for the run once
+/// one could not be made ([`Context::make`]).
+static ANY_MOMENT: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn any_moment() -> bool {
+    ANY_MOMENT.load(Relaxed)
+}
+
+/// No more pictures of any moment in this run: FSR makes 2x where it is asked for a rate.
+pub(crate) fn no_moments(why: &str) {
+    if ANY_MOMENT.swap(false, Relaxed) {
+        tracing::warn!("FSR frame generation to a frame rate is off for the rest of the run, 2x takes over: {why}");
+    }
+}
+
+/// Whether AMD's runtime, which offers `versions` (the newest first), can make pictures of any moment on
+/// this card in this run: the version it will run is the one ours are for, with our passes in this build and the
+/// host device watched for its, and it is not AMD's swap chain that shows the pictures.
+pub(crate) fn look_for_any_moment(versions: &[String]) {
+    let runs = pinned_version().map(|(_, name)| name).or_else(|| versions.first().cloned()).unwrap_or_default();
+    let why = if proxy_asked() {
+        Some("AMD's swap chain shows the pictures (LARP_FSR_FG_PROXY)".to_owned())
+    } else if runs != MOMENT_VERSION {
+        Some(format!("it is for version {MOMENT_VERSION}, and {runs} runs"))
+    } else if !crate::fgcar::swap::built() {
+        Some("it is not in this build (patches/README.md)".to_owned())
+    } else if !crate::host::host().is_some_and(|host| crate::fgcar::swap::installed(&host.device)) {
+        Some("the device is not watched for AMD's passes".to_owned())
+    } else {
+        None
+    };
+    ANY_MOMENT.store(why.is_none(), Relaxed);
+    match why {
+        None => tracing::info!("FSR frame generation to a frame rate (auto 30, 40, 60): there"),
+        Some(why) => tracing::info!("FSR frame generation to a frame rate (auto 30, 40, 60): not there, 2x only: {why}"),
+    }
+}
+
+/// `ffxCreateBackendDX12AllocationCallbacksDesc`: who makes a context's textures. None named: AMD's own.
+#[repr(C)]
+struct Allocators {
+    header: Header,
+    resource: *const c_void,
+    free_resource: *const c_void,
+    heap: *const c_void,
+    free_heap: *const c_void,
+    constants: *const c_void,
+}
+
+const ALLOCATORS: u64 = 3;
+
+thread_local! {
+    /// The textures of the context being made on this thread, where it is one for any moment.
+    static TEXTURES: RefCell<Vec<ID3D12Resource>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Makes a texture of a context as AMD's own code does, and notes it in [`TEXTURES`].
+unsafe extern "C" fn make_texture(
+    _effect: u32,
+    state: D3D12_RESOURCE_STATES,
+    heap: *const D3D12_HEAP_PROPERTIES,
+    desc: *const D3D12_RESOURCE_DESC,
+    _theirs: *const c_void,
+    clear: *const D3D12_CLEAR_VALUE,
+    out: *mut *mut c_void,
+) -> u32 {
+    let Some(host) = crate::host::host() else { return ffx::ERROR };
+    let mut made: Option<ID3D12Resource> = None;
+    // SAFETY: AMD's descriptions, live through the call, as it gives them to D3D12 itself; `out` is its to be written.
+    unsafe {
+        let clear = (!clear.is_null()).then_some(clear);
+        match host.device.CreateCommittedResource(heap, D3D12_HEAP_FLAG_NONE, desc, state, clear, &mut made) {
+            Ok(()) => {
+                let Some(made) = made else { return ffx::ERROR };
+                TEXTURES.with(|all| all.borrow_mut().push(made.clone()));
+                *out = made.into_raw();
+                OK
+            }
+            Err(_) => ffx::ERROR,
+        }
+    }
+}
+
+unsafe extern "C" fn free_texture(_effect: u32, texture: *mut c_void) -> u32 {
+    if !texture.is_null() {
+        // SAFETY: the reference [`make_texture`] gave.
+        drop(unsafe { ID3D12Resource::from_raw(texture) });
+    }
+    OK
 }
 
 /// `ffxConfigureDescFrameGeneration`.
@@ -260,7 +369,8 @@ const SWAP_CHAIN_VERSION: u32 = 4 << 22;
 /// AMD's swap chain was asked for (`LARP_FSR_FG_PROXY=1`).
 pub(crate) fn proxy_asked() -> bool {
     static ASKED: OnceLock<bool> = OnceLock::new();
-    *ASKED.get_or_init(|| std::env::var("LARP_FSR_FG_PROXY").is_ok_and(|v| v.trim() == "1"))
+    // (AMD's swap chain is not made beside OptiScaler's own frame generation: `crate::optiscaler`.)
+    *ASKED.get_or_init(|| std::env::var("LARP_FSR_FG_PROXY").is_ok_and(|v| v.trim() == "1") && !crate::optiscaler::at_start())
 }
 
 /// The context of AMD's swap chain, once [`wrap`] made it (0: none). Kept
@@ -524,6 +634,110 @@ pub(crate) struct Context {
     pub(crate) memory: u64,
     /// Its passes that are ours ([`crate::fgcar`]).
     pub(crate) patched: crate::fgcar::swap::Passes,
+    /// With it the context makes pictures of any moment.
+    moments: Option<Moments>,
+}
+
+/// What it takes to make another picture of a pair in the same context, at the cost of one texture instead of
+/// all of a second context's.
+struct Moments {
+    /// AMD's copy of the frame before, at rest in unordered access. Each dispatch reads it, and ends by copying
+    /// this frame into it for the next pair.
+    before: ID3D12Resource,
+    /// What it held as the pair began, at rest as a copy's destination; made at the first pair with two pictures.
+    kept: OnceLock<ID3D12Resource>,
+}
+
+impl Moments {
+    /// Of a context's `textures` the one of the frame before, by the name AMD gives it.
+    fn of(textures: &[ID3D12Resource], size: [u32; 2]) -> Option<Moments> {
+        let mut found = textures.iter().filter(|texture| {
+            // SAFETY: a live resource.
+            let desc = unsafe { texture.GetDesc() };
+            (desc.Width, desc.Height, desc.MipLevels) == (u64::from(size[0]), size[1], 1)
+                && crate::bufferbook::name_of(texture).starts_with("FI_PreviousInterpolationSou")
+        });
+        let before = found.next()?.clone();
+        found.next().is_none().then(|| Moments { before, kept: OnceLock::new() })
+    }
+
+    /// Records on `list` a copy of what `before` holds, for [`Moments::put_back`].
+    fn keep(&self, list: &ID3D12GraphicsCommandList) -> Result<(), String> {
+        let (own, from, to) = (D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+        let kept = match self.kept.get() {
+            Some(kept) => kept,
+            None => {
+                // SAFETY: a live resource.
+                let desc = unsafe { self.before.GetDesc() };
+                let made = crate::dlssfg::texture(&desc, to).ok_or("no texture to keep the frame before in")?;
+                self.kept.get_or_init(|| made)
+            }
+        };
+        // SAFETY: an open list; both textures alike and in their states of rest, which they are left in.
+        unsafe {
+            list.ResourceBarrier(&[transition(&self.before, own, from)]);
+            list.CopyResource(kept, &self.before);
+            list.ResourceBarrier(&[transition(&self.before, from, own)]);
+        }
+        Ok(())
+    }
+
+    /// Records on `list` the copy back.
+    fn put_back(&self, list: &ID3D12GraphicsCommandList) {
+        let Some(kept) = self.kept.get() else { return };
+        let to = D3D12_RESOURCE_STATE_COPY_DEST;
+        // SAFETY: as [`Moments::keep`].
+        unsafe { list.ResourceBarrier(&[transition(kept, to, D3D12_RESOURCE_STATE_COPY_SOURCE)]) };
+        self.take(list, kept);
+        // SAFETY: as above.
+        unsafe { list.ResourceBarrier(&[transition(kept, D3D12_RESOURCE_STATE_COPY_SOURCE, to)]) };
+    }
+
+    /// Records on `list` that `picture`, in a copy source's state, is the frame before from here on.
+    fn take(&self, list: &ID3D12GraphicsCommandList, picture: &ID3D12Resource) {
+        let (own, to) = (D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
+        // SAFETY: as [`Moments::keep`].
+        unsafe {
+            list.ResourceBarrier(&[transition(&self.before, own, to)]);
+            list.CopyResource(&self.before, picture);
+            list.ResourceBarrier(&[transition(&self.before, to, own)]);
+        }
+    }
+}
+
+/// A context by `create`: of the pinned version, or where that one is refused of the runtime's own pick, as without
+/// the pin. One for any moment (`moment`) is made once: what a refused one left (passes swapped, a picture of the frame
+/// before) would count for another version's.
+fn made_or_newest(
+    pin: Option<u64>,
+    moment: bool,
+    create: impl Fn(Option<u64>) -> Result<(u32, ffx::Context), String>,
+) -> Result<(u32, ffx::Context), String> {
+    let (result, handle) = create(pin)?;
+    if pin.is_none() || moment || (result == OK && !handle.is_null()) {
+        return Ok((result, handle));
+    }
+    tracing::warn!(result, "FSR frame generation: the pinned version was refused; made with the newest instead");
+    create(None)
+}
+
+/// Why a context that runs `provider` makes no pictures of any moment, if it does not: with the passes `swapped`, and
+/// whether its picture of the frame before was `found`.
+fn not_for_moments(provider: &str, swapped: crate::fgcar::swap::Passes, found: bool) -> Option<&'static str> {
+    if provider != MOMENT_VERSION {
+        Some("it is for another version")
+    } else if !swapped.any_moment() {
+        Some("not every pass of AMD's was swapped")
+    } else if !found {
+        Some("its picture of the frame before was not found")
+    } else {
+        None
+    }
+}
+
+/// `value` with `share` (0 to 1) in its last 12 bits, a two thousandth of it at the most.
+fn told(value: f32, share: f32) -> f32 {
+    f32::from_bits(value.to_bits() & !0xfff | (share * 4096.0).round().clamp(0.0, 4095.0) as u32)
 }
 
 // SAFETY: the runtime's handle, used under [`crate::dlssfg`]'s lock.
@@ -601,7 +815,15 @@ pub(crate) struct Frame<'a> {
     /// The title's picture, in the same state; and the generated one's
     /// texture, in the state of unordered access. Each is left as it was.
     pub picture: &'a ID3D12Resource,
-    pub output: &'a ID3D12Resource,
+    /// One at least; at a rate as many as `phases` has.
+    pub outputs: &'a [ID3D12Resource],
+    /// The moments of the pictures in parts of the way from the frame before (0) to this one (1), of a context for
+    /// any moment ([`Context::make_with`]): maybe none. Others make the one in the middle.
+    pub phases: &'a [f32],
+    /// How the camera went since the frame before, for the same contexts. What is `z` metres away, at `x` and `y`
+    /// of the picture (-1 to 1, right and up), was `way[0] x + way[1] y + way[2] / z + s` times as far away then,
+    /// with `s` the cosine of the camera's turn.
+    pub way: [f32; 3],
     pub size: [u32; 2],
     pub format: DXGI_FORMAT,
     pub render: [u32; 2],
@@ -629,15 +851,22 @@ pub(crate) struct Frame<'a> {
 
 impl Context {
     /// A context for pictures of `size` and `format`, from inputs of
-    /// `render` at most, with creation `flags` ([`flags`]).
-    pub(crate) fn make(size: [u32; 2], format: DXGI_FORMAT, render: [u32; 2], flags: u32) -> Result<Context, String> {
+    /// `render` at most, with creation `flags` ([`flags`]); `moment`: one that
+    /// makes pictures of any moment. Where such a one cannot be made the
+    /// run goes on without them ([`any_moment`]).
+    pub(crate) fn make(size: [u32; 2], format: DXGI_FORMAT, render: [u32; 2], flags: u32, moment: bool) -> Result<Context, String> {
         let mut fixes = crate::fgcar::wanted();
+        fixes.moment = moment;
         if proxy() {
             // AMD's swap chain runs the generation on a list of its own,
             // while the next frame's mark may be written: no car mask there.
             (fixes.car, fixes.low_fps) = (false, false);
         }
-        Context::make_with(size, format, render, flags, fixes)
+        let made = Context::make_with(size, format, render, flags, fixes);
+        if moment && made.is_err() {
+            ANY_MOMENT.store(false, Relaxed);
+        }
+        made
     }
 
     /// [`Context::make`] with the passes of the fixes in `fixes`.
@@ -655,6 +884,17 @@ impl Context {
         // pinned version if any (`LARP_FSR_FG_VERSION`), the backend.
         let create = |pin: Option<u64>| -> Result<(u32, ffx::Context), String> {
             let mut backend = ffx::backend().ok_or("no host device")?;
+            let mut allocators = Allocators {
+                header: Header::new(ALLOCATORS),
+                resource: make_texture as *const c_void,
+                free_resource: free_texture as *const c_void,
+                heap: std::ptr::null(),
+                free_heap: std::ptr::null(),
+                constants: std::ptr::null(),
+            };
+            if fixes.moment {
+                backend.header.next = &mut allocators.header;
+            }
             let mut over = OverrideVersion { header: Header { kind: ffx::OVERRIDE_VERSION, next: &mut backend.header }, id: pin.unwrap_or(0) };
             let after: *mut Header = if pin.is_some() { &mut over.header } else { &mut backend.header };
             let mut version = CreateVersion { header: Header { kind: ffx::CREATE_FRAMEGENERATION_VERSION, next: after }, version: HEADERS_VERSION };
@@ -668,28 +908,21 @@ impl Context {
             let mut handle: ffx::Context = std::ptr::null_mut();
             let result = {
                 let _one = crate::fgaside::library();
-                // SAFETY: a chain of descriptions that live until the call returns;
-                // no allocation callbacks.
+                // SAFETY: a chain of descriptions that live until the call returns.
                 unsafe { ffx::create_frame_generation(&mut handle, &mut desc.header) }
             };
             Ok((result, handle))
         };
         let pinned = pinned_version();
-        let make = || {
-            let (mut result, mut handle) = create(pinned.as_ref().map(|(id, _)| *id))?;
-            if pinned.is_some() && (result != OK || handle.is_null()) {
-                // The pin refused: the runtime's own pick, as without the switch.
-                tracing::warn!(result, "FSR frame generation: the pinned version was refused; made with the newest instead");
-                (result, handle) = create(None)?;
-            }
-            Ok::<_, String>((result, handle))
-        };
+        TEXTURES.with(|all| all.borrow_mut().clear());
+        let make = || made_or_newest(pinned.as_ref().map(|(id, _)| *id), fixes.moment, create);
         // The runtime makes its pipelines in this call.
         let host = crate::host::host().filter(|_| fixes.any());
         let (made, swapped) = match host {
             Some(host) => crate::fgcar::swap::creating(&host.device, flags & DEPTH_INVERTED != 0, fixes, make),
             None => (make(), Default::default()),
         };
+        let textures = TEXTURES.with(|all| std::mem::take(&mut *all.borrow_mut()));
         let (result, mut handle) = made?;
         if result != OK || handle.is_null() {
             return Err(format!("the context could not be made (FidelityFX {result})"));
@@ -699,17 +932,48 @@ impl Context {
         let mut query = MemoryQuery { header: Header::new(ffx::QUERY_FRAMEGENERATION_GPU_MEMORY_USAGE), usage: &mut usage };
         // SAFETY: a context the runtime made; it writes the usage.
         let memory = if unsafe { (api.query)(&mut handle, &mut query.header) } == OK { usage.total } else { 0 };
-        if host.is_some() {
-            crate::fgcar::swap::say(&provider, fixes, swapped);
+        let moments = fixes.moment.then(|| Moments::of(&textures, size)).flatten();
+        let context =
+            Context { handle, configured_onto: AtomicUsize::new(0), next: AtomicU64::new(0), provider, memory, patched: swapped, moments };
+        if fixes.moment {
+            // (Let go again: a pass of AMD's among ours reads as the middle what lies elsewhere.)
+            if let Some(what) = not_for_moments(&context.provider, swapped, context.moments.is_some()) {
+                return Err(format!("to a frame rate it is not there with version {}: {what}; 2x from here on", context.provider));
+            }
+            tracing::info!(version = %context.provider, car = swapped.car(), "FSR frame generation to a frame rate: active, AMD's passes swapped for ours");
+        } else if host.is_some() {
+            crate::fgcar::swap::say(&context.provider, fixes, swapped);
         }
-        Ok(Context { handle, configured_onto: AtomicUsize::new(0), next: AtomicU64::new(0), provider, memory, patched: swapped })
+        Ok(context)
     }
 
-    /// Records the generation of the frame before `f`'s picture on `list`;
+    /// Whether it makes pictures of any moment.
+    pub(crate) fn any_moment(&self) -> bool {
+        self.moments.is_some()
+    }
+
+    /// Records the generation of the frame before `f`'s picture on `list`, or of
+    /// those of its moments;
     /// Err: the call that failed and its code.
     pub(crate) fn generate(&self, list: &ID3D12GraphicsCommandList, f: &Frame) -> Result<(), String> {
         let api = ffx::api().ok_or("no FidelityFX runtime")?;
         card_there()?;
+        // Its first frame has none before it: every picture made is this one's.
+        let reset = f.reset || self.any_moment() && self.next.load(Relaxed) == 0;
+        if let Some(moments) = &self.moments
+            && f.phases.is_empty()
+            && !reset
+        {
+            // No picture of this pair: all the next one needs of it is this frame.
+            let (read, from) = (D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            let source = f.hudless.unwrap_or(f.picture);
+            // SAFETY: an open list and a live picture in the state [`Frame`] says.
+            unsafe { list.ResourceBarrier(&[transition(source, read, from)]) };
+            moments.take(list, source);
+            // SAFETY: as above.
+            unsafe { list.ResourceBarrier(&[transition(source, from, read)]) };
+            return Ok(());
+        }
         let frame = self.next.fetch_add(1, Relaxed);
         let rect = [0, 0, f.size[0] as i32, f.size[1] as i32];
         let mut handle = self.handle;
@@ -752,6 +1016,13 @@ impl Context {
         if result != OK {
             return Err(format!("configuring returned FidelityFX {result}"));
         }
+        let (mut frame_ms, mut planes) = (f.frame_ms, f.planes);
+        if self.any_moment() {
+            // (`patches/fsr3-any-moment.patch`, `LarpFarther`. AMD's code gives the frame's time to its passes, none
+            // of which reads it, and the planes in the order they come in.)
+            frame_ms = f.way[2];
+            planes = [told(planes[0], 0.5 + 0.5 * f.way[0]), told(planes[1], 0.5 + 0.5 * f.way[1])];
+        }
         let prepare = Prepare {
             header: Header::new(ffx::DISPATCH_FRAMEGENERATION_PREPARE_V2),
             frame,
@@ -760,10 +1031,10 @@ impl Context {
             render: f.render,
             jitter: f.jitter,
             vectors_scale: f.vectors_scale.map(|v| if v == 0.0 { 1.0 } else { v }),
-            frame_ms: f.frame_ms,
-            reset: f.reset,
-            near: f.planes[0],
-            far: f.planes[1],
+            frame_ms,
+            reset,
+            near: planes[0],
+            far: planes[1],
             fov: f.fov,
             // As AMD's sample: the runtime's own unit.
             meters: 0.0,
@@ -782,28 +1053,104 @@ impl Context {
         if onto {
             return Ok(());
         }
-        let mut outputs = [Resource::NONE; 4];
-        outputs[0] = ffx::resource(f.output, ffx::STATE_UNORDERED_ACCESS);
         let hdr = hdr(f.format);
-        let generate = Generate {
-            header: Header::new(ffx::DISPATCH_FRAMEGENERATION),
-            list: list.as_raw(),
-            picture: ffx::resource(f.picture, ffx::STATE_COMPUTE_READ),
-            outputs,
-            count: 1,
-            reset: f.reset,
-            // scRGB's 1.0 is 80 nits: a range of 0 to 80 leaves its values
-            // as they are in the runtime's linear colour.
-            transfer: if hdr { TRANSFER_SCRGB } else { TRANSFER_SRGB },
-            luminance: if hdr { [0.0, 80.0] } else { [0.0, 0.0] },
-            rect,
-            frame,
+        let mut generate = |output: &ID3D12Resource, luminance: [f32; 2]| {
+            let mut outputs = [Resource::NONE; 4];
+            outputs[0] = ffx::resource(output, ffx::STATE_UNORDERED_ACCESS);
+            let generate = Generate {
+                header: Header::new(ffx::DISPATCH_FRAMEGENERATION),
+                list: list.as_raw(),
+                picture: ffx::resource(f.picture, ffx::STATE_COMPUTE_READ),
+                outputs,
+                count: 1,
+                reset,
+                // scRGB's 1.0 is 80 nits: a range of 0 to 80 leaves its values
+                // as they are in the runtime's linear colour.
+                transfer: if hdr { TRANSFER_SCRGB } else { TRANSFER_SRGB },
+                luminance,
+                rect,
+                frame,
+            };
+            // SAFETY: as above.
+            match unsafe { (api.dispatch)(&mut handle, &generate.header) } {
+                OK => Ok(()),
+                result => Err(format!("the generation returned FidelityFX {result}")),
+            }
         };
-        // SAFETY: as above.
-        let result = unsafe { (api.dispatch)(&mut handle, &generate.header) };
-        if result != OK {
-            return Err(format!("the generation returned FidelityFX {result}"));
+        let Some(moments) = &self.moments else {
+            return generate(&f.outputs[0], if hdr { [0.0, 80.0] } else { [0.0, 0.0] });
+        };
+        // Started anew one picture is made in any case: AMD's code takes the frame in with it.
+        let phases = if f.phases.is_empty() { &[0.5][..] } else { f.phases };
+        let several = !reset && phases.len() > 1;
+        if several {
+            // A reset needs no history copy and would clear the failure counter every other frame.
+            if let Err(why) = moments.keep(list) {
+                ANY_MOMENT.store(false, Relaxed);
+                return Err(format!("{why}; falling back to FSR 2x"));
+            }
+        }
+        for (n, (output, &phase)) in f.outputs.iter().zip(phases).enumerate() {
+            if several && n > 0 {
+                moments.put_back(list);
+            }
+            // (Never 0: the least that can be told is a 4096th. The brightest luminance is read for HDR10 alone but
+            // for scRGB, where it moves by less than a two thousandth.)
+            generate(output, [0.0, told(80.0, phase.max(1.0 / 4096.0))])?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The passes read 12 bits of a constant as a share; the constant itself hardly moves.
+    #[test]
+    fn a_share_goes_in_the_last_bits_of_a_constant() {
+        for value in [80.0, 0.05, 0.1, 1000.0, 10_000.0] {
+            for share in [0.0, 1.0 / 4096.0, 0.25, 0.5, 0.731, 0.9998] {
+                let packed = told(value, share);
+                let read = (packed.to_bits() & 0xfff) as f32 / 4096.0;
+                assert!((read - share).abs() <= 0.5 / 4096.0, "{share} in {value} reads as {read}");
+                assert!((packed / value - 1.0).abs() < 1.0 / 2048.0, "{value} became {packed}");
+            }
+            // (Out of range: the nearest that can be told.)
+            assert_eq!(told(value, 1.5).to_bits() & 0xfff, 0xfff);
+            assert_eq!(told(value, -0.5).to_bits() & 0xfff, 0);
+        }
+    }
+
+    /// A refused pin goes on with the newest at 2x, as ever; a context for any moment is never made of a second try, nor
+    /// of another version, whatever was swapped and found by then.
+    #[test]
+    fn a_refused_version_is_never_one_for_any_moment() {
+        let there = std::ptr::dangling_mut::<c_void>() as ffx::Context;
+        let refuses = |tried: &RefCell<Vec<Option<u64>>>, pin: Option<u64>| {
+            tried.borrow_mut().push(pin);
+            Ok(if pin.is_some() { (ffx::ERROR, std::ptr::null_mut()) } else { (OK, there) })
+        };
+        for (moment, tries, result) in [(false, vec![Some(7), None], OK), (true, vec![Some(7)], ffx::ERROR)] {
+            let tried = RefCell::new(Vec::new());
+            assert_eq!(made_or_newest(Some(7), moment, |pin| refuses(&tried, pin)).unwrap().0, result);
+            assert_eq!(*tried.borrow(), tries);
+        }
+        let tried = RefCell::new(Vec::new());
+        assert_eq!(made_or_newest(None, true, |pin| refuses(&tried, pin)).unwrap(), (OK, there));
+        let every = crate::fgcar::swap::Passes::every_moment();
+        assert_eq!(not_for_moments(MOMENT_VERSION, every, true), None);
+        for (provider, swapped, found) in [("4.0.0", every, true), ("?", every, true), (MOMENT_VERSION, Default::default(), true), (MOMENT_VERSION, every, false)] {
+            assert!(not_for_moments(provider, swapped, found).is_some(), "{provider}");
+        }
+    }
+
+    /// Only the version ours are made from is offered to a frame rate; without a device of ours none is.
+    #[test]
+    fn another_version_is_not_offered_to_a_frame_rate() {
+        for versions in [&["4.0.0", "3.1.6"][..], &["3.1.5"], &[]] {
+            look_for_any_moment(&versions.iter().map(|v| (*v).to_owned()).collect::<Vec<_>>());
+            assert!(!any_moment(), "{versions:?}");
+        }
     }
 }

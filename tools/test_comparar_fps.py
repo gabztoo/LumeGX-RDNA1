@@ -8,6 +8,33 @@ from comparar_fps import describe_cpu, describe_delivery, describe_groups, descr
 
 
 class TestCompararFps(unittest.TestCase):
+    def test_cpu_sem_quadros_na_linha_de_fps(self):
+        # The FPS line no longer has "fps window N frames"; the CPU line still says the window's frames.
+        # Its role names are those of crates/larp-gpu/src/threadpol/usage.rs.
+        with tempfile.TemporaryDirectory() as folder:
+            log = Path(folder) / "play.log"
+            log.write_text(
+                "2026-12-27T12:00:00Z start\n"
+                "2026-12-27T12:00:05Z 20.0 fps, 50.0 ms/frame test, 5200 draws/frame; dropped per frame: "
+                "0 without a host pipeline (0 being made), 0 indirect executions\n"
+                # The first report has no CPU line: there is no reading before it.
+                "2026-12-27T12:00:10Z 20.0 fps, 50.0 ms/frame test, 5200 draws/frame; dropped per frame: "
+                "0 without a host pipeline (0 being made), 0 indirect executions\n"
+                "2026-12-27T12:00:10Z thread cpu window: frames=100 ms/frame process:80.0000,render:15.0000,"
+                "mixer:1.5000,xma:0.7000,opus:0.2000,job:3.0000\n", encoding="utf-8")
+            rows = list(read_log(log))
+        self.assertNotIn("frames", rows[0])
+        self.assertEqual(rows[1]["frames"], 100)
+        self.assertEqual(rows[1]["cpu"]["process"], [80.0])
+        with redirect_stdout(StringIO()) as output:
+            describe_timing(rows)
+            describe_cpu(rows)
+        text = output.getvalue()
+        self.assertNotIn("Log antigo", text)
+        self.assertIn("em 2 janelas, 100 quadros contados em 1.", text)
+        for label in ("Processo", "Render", "Mixer de áudio", "Áudio XMA", "Áudio Opus", "Tarefas"):
+            self.assertIn(label, text)
+
     def test_janela_inteira_e_cpu_por_funcao(self):
         with tempfile.TemporaryDirectory() as folder:
             log = Path(folder) / "play.log"

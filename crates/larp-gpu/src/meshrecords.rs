@@ -151,6 +151,7 @@ pub(crate) fn records() -> Option<&'static Records> {
         // SAFETY: a plain query of a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
         tracing::info!(mib = size >> 20, "mesh records: buffer made");
+        part_room();
         Ok(Records { buffer, gpu, bytes: size })
     })
 }
@@ -332,6 +333,59 @@ pub(crate) fn part(indirect: bool) {
     }
 }
 
+/// `LARP_MESH_PART_ROOM=1`: the place of a part of an indirect record outside a batch holds all the
+/// groups the clamp may give the part ([`part_most`]).
+///
+/// Without it the clamp gives a part up to what the whole buffer holds, and the place is made for
+/// 4,096 of them ([`crate::indirect::most_record_groups`]): a record of more (players' logs have up to
+/// 8,905) can write over the places after its own, which no barrier waits for, and, where its place is
+/// not the buffer's start, past the buffer's end, which a root view does not stop.
+pub(crate) fn part_room() -> bool {
+    static ROOM: OnceLock<bool> = OnceLock::new();
+    *ROOM.get_or_init(|| {
+        let on = std::env::var("LARP_MESH_PART_ROOM").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!("mesh records: a part outside a batch has room for all the groups it may run (LARP_MESH_PART_ROOM=1)");
+        }
+        on
+    })
+}
+
+/// The most groups a part of an indirect record of `record_bytes` a group runs, of the `per_part` the
+/// buffer's `bytes` hold: with [`part_room`] what its place is made for too.
+pub(crate) fn part_most(per_part: u32, record_bytes: u32, bytes: u64) -> u32 {
+    if !part_room() {
+        return per_part;
+    }
+    let most = crate::indirect::most_record_groups();
+    let given = room_for(per_part, record_bytes, bytes, most, LARGEST.load(std::sync::atomic::Ordering::Relaxed));
+    if given > most {
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        static WIDER: AtomicU64 = AtomicU64::new(0);
+        let n = WIDER.fetch_add(1, Relaxed) + 1;
+        if n == 1 || n.is_multiple_of(100_000) {
+            tracing::info!(executions = n, groups = given, record_bytes, "mesh records: executions whose parts were given more room (LARP_MESH_PART_ROOM)");
+        }
+    }
+    given
+}
+
+/// [`part_most`], the largest record so far having asked for `largest` groups. How many a record
+/// asks for only the card knows.
+///
+/// - Where two places of `most` groups do not fit beside each other every such part waits as it is:
+///   it takes the whole buffer. This is why a program is left out of the batches ([`holds`]).
+/// - Else, so that no more parts wait, `most` groups, until a record has asked for more: then as many,
+///   and a quarter. The first such record is cut to `most` until the card's figure is read, some
+///   frames later, as a batch cuts it always.
+fn room_for(per_part: u32, record_bytes: u32, bytes: u64, most: u32, largest: u32) -> u32 {
+    if 2 * u64::from(most) * u64::from(record_bytes) > bytes {
+        return per_part;
+    }
+    let asked = if largest > most { largest.saturating_add(largest / 4) } else { most };
+    per_part.min(asked)
+}
+
 /// An indirect execution of mesh dispatches run as records, of at most `most` records.
 pub(crate) fn indirect_execution(most: u32) {
     use std::sync::atomic::Ordering::Relaxed;
@@ -416,6 +470,168 @@ pub(crate) fn before_batch(list: &crate::host::HostList, r: &Records) {
     };
     // SAFETY: an open list; the buffers live as long as the process.
     unsafe { list.list7().Barrier(&[group]) };
+}
+
+/// What holds where `LARP_MESH_CLAMP_EARLY` is not set, by the card's maker: on for AMD's, where it
+/// ran for hours. Not for others': no such card ran it here, and one lost the device in these
+/// batches before there was the switch, for a reason not known.
+fn early_by_itself(vendor: Option<u32>) -> u8 {
+    u8::from(vendor == Some(0x1002))
+}
+
+/// What `LARP_MESH_CLAMP_EARLY` (`value`) asks for on a card of `vendor`: 0 off, 1 on, 2 in turns.
+fn early_from(value: Option<&str>, vendor: Option<u32>) -> u8 {
+    let Some(value) = value else { return early_by_itself(vendor) };
+    match value.trim() {
+        "1" => 1,
+        "turns" => 2,
+        _ => 0,
+    }
+}
+
+/// `LARP_MESH_CLAMP_EARLY`, where it can be had.
+fn early_asked() -> u8 {
+    static ASKED: OnceLock<u8> = OnceLock::new();
+    *ASKED.get_or_init(|| {
+        let asked = early_from(std::env::var("LARP_MESH_CLAMP_EARLY").ok().as_deref(), crate::caps::card_vendor());
+        if asked == 0 {
+            return 0;
+        }
+        let fits = precise_on() && halves_on() && batch_size() <= crate::indirect::MOST_OWN;
+        tracing::info!(
+            on = fits,
+            in_turns = asked == 2,
+            "mesh records: a batch's clamp runs before the batch waits for the draws before it, one wait after it \
+             (LARP_MESH_CLAMP_EARLY; needs LARP_MESH_RECORDS_SYNC, LARP_MESH_HALVES and batches of 128 at most)"
+        );
+        if fits { asked } else { 0 }
+    })
+}
+
+/// Whether that is on, or why not (`crate::speedset`).
+pub(crate) fn early_state() -> Result<(), String> {
+    const NAME: &str = "LARP_MESH_CLAMP_EARLY";
+    if !crate::pipeline::mesh_records_on() {
+        return Err("not needed with mesh shaders".to_owned());
+    }
+    if early_asked() != 0 {
+        return Ok(());
+    }
+    let (set, vendor) = (std::env::var(NAME).ok(), crate::caps::card_vendor());
+    Err(if early_from(set.as_deref(), vendor) != 0 {
+        "not with the other switches set".to_owned()
+    } else if set.is_none() && vendor != Some(0x1002) {
+        "not an AMD card".to_owned()
+    } else {
+        crate::speedset::unset_or_set(NAME)
+    })
+}
+
+/// Whether place words of the pairs' own are made ([`early_now`]).
+pub(crate) fn early_made() -> bool {
+    cfg!(test) || early_asked() != 0
+}
+
+/// Tests: the way every batch goes from now on.
+#[cfg(test)]
+pub(crate) static TEST_EARLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+fn test_early() -> bool {
+    TEST_EARLY.load(std::sync::atomic::Ordering::Relaxed)
+}
+#[cfg(not(test))]
+fn test_early() -> bool {
+    false
+}
+
+/// How long each way lasts with `LARP_MESH_CLAMP_EARLY=turns`.
+const TURN_SECONDS: u64 = 10;
+
+/// Whether a pair of batches that begins now is clamped before it waits. As it was, a batch that
+/// writes the records' buffer from its start waited for the draws before it to be done with their
+/// corners, ran its clamp on a card that had nothing else to do, and waited for that. The clamp
+/// touches nothing those draws read once its places are written to words of the pair's own
+/// (`crate::indirect::Pair::own_places`): it runs beside them, and one wait after it is for both.
+pub(crate) fn early_now() -> bool {
+    // (Tests run both ways, whatever is on by default.)
+    if cfg!(test) {
+        return test_early();
+    }
+    match early_asked() {
+        0 => false,
+        1 => true,
+        _ => {
+            static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+            let turn = seconds() / TURN_SECONDS;
+            if LAST.swap(turn, std::sync::atomic::Ordering::Relaxed) != turn {
+                tracing::info!("mesh records: clamps before the wait from now on: {}", if on_in(turn) { "on" } else { "off" });
+            }
+            on_in(turn)
+        }
+    }
+}
+
+/// Seconds since the first batch that asked.
+fn seconds() -> u64 {
+    static BEGAN: OnceLock<std::time::Instant> = OnceLock::new();
+    BEGAN.get_or_init(std::time::Instant::now).elapsed().as_secs()
+}
+
+fn on_in(turn: u64) -> bool {
+    turn % 2 == 1
+}
+
+const fn global(sync: [D3D12_BARRIER_SYNC; 2], access: [D3D12_BARRIER_ACCESS; 2]) -> D3D12_GLOBAL_BARRIER {
+    D3D12_GLOBAL_BARRIER { SyncBefore: sync[0], SyncAfter: sync[1], AccessBefore: access[0], AccessAfter: access[1] }
+}
+
+/// What compute passes wrote, before the executions fetch it as their arguments.
+const TO_ARGUMENTS: D3D12_GLOBAL_BARRIER = global(
+    [D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_EXECUTE_INDIRECT],
+    [D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT],
+);
+/// The place words a clamp wrote, before a batch's passes and draws read them.
+const TO_PLACES: D3D12_GLOBAL_BARRIER = global(
+    [D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC(D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 | D3D12_BARRIER_SYNC_VERTEX_SHADING.0)],
+    [D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS],
+);
+
+/// One call with `globals` and, with `records`, the records' buffer from the stages before to those after.
+fn in_one_call(list: &crate::host::HostList, globals: &[D3D12_GLOBAL_BARRIER], records: Option<(&Records, D3D12_BARRIER_SYNC, D3D12_BARRIER_SYNC)>) {
+    list.noted_barrier();
+    let own = records.map(|(r, before, after)| D3D12_BUFFER_BARRIER {
+        SyncBefore: before,
+        SyncAfter: after,
+        AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+        AccessAfter: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+        // SAFETY: a borrowed pointer the barrier never releases.
+        pResource: unsafe { std::mem::transmute_copy(&r.buffer) },
+        Offset: 0,
+        Size: u64::MAX,
+    });
+    let mut groups = vec![D3D12_BARRIER_GROUP {
+        Type: D3D12_BARRIER_TYPE_GLOBAL,
+        NumBarriers: globals.len() as u32,
+        Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: globals.as_ptr() },
+    }];
+    if let Some(own) = &own {
+        groups.push(D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_BUFFER,
+            NumBarriers: 1,
+            Anonymous: D3D12_BARRIER_GROUP_0 { pBufferBarriers: own },
+        });
+    }
+    // SAFETY: an open list; the barriers live through the call, the buffer as long as the process.
+    unsafe { list.list7().Barrier(&groups) };
+}
+
+/// After the clamps of a batch that did not wait before them ([`early_now`]): what they wrote before
+/// the batch reads it and, with `wait`, the earlier uses of the records' buffer finished before its
+/// passes write there.
+pub(crate) fn clamped_early(list: &crate::host::HostList, r: &Records, wait: bool) {
+    let before = D3D12_BARRIER_SYNC_VERTEX_SHADING | D3D12_BARRIER_SYNC_COMPUTE_SHADING;
+    in_one_call(list, &[TO_ARGUMENTS, TO_PLACES], wait.then_some((r, before, D3D12_BARRIER_SYNC_COMPUTE_SHADING)));
 }
 
 /// After a part's compute pass: its records written before its draw reads them, and `other` (a
@@ -707,18 +923,86 @@ pub(crate) fn clamp_to_records(list: &crate::host::HostList) {
     unsafe { list.list7().Barrier(&[group]) };
 }
 
+/// `LARP_MESH_DEPTH_BIND` (on; `0` goes back to two binds): a gathered mesh execution whose draw takes nothing of the
+/// title's (depth only: our vertex shader reads the records, and there is no pixel program) is
+/// bound for its compute pass alone (`crate::draw`, `State::bind_mesh_records_once`). As it was,
+/// the draw got a bind of its own, whose every setting the batch set again.
+pub(crate) fn depth_bound_once() -> bool {
+    #[cfg(test)]
+    match TEST_ONCE.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => return false,
+        1 => return true,
+        _ => {}
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = bound_once_by(std::env::var("LARP_MESH_DEPTH_BIND").ok().as_deref());
+        if !on {
+            tracing::info!("mesh records: draws of depth alone are bound twice, as before (LARP_MESH_DEPTH_BIND=0)");
+        }
+        on
+    })
+}
+
+/// What the switch's value says: once, but for `0`.
+fn bound_once_by(value: Option<&str>) -> bool {
+    value.is_none_or(|v| v.trim() != "0")
+}
+
+#[cfg(test)]
+#[test]
+fn draws_of_depth_alone_are_bound_once_unless_told_otherwise() {
+    assert!([None, Some(""), Some("once"), Some("1")].into_iter().all(bound_once_by));
+    assert!(!bound_once_by(Some("0")) && !bound_once_by(Some(" 0 ")));
+}
+
+/// Tests: [`depth_bound_once`] from now on: 0 off, 1 on, else as the switch says.
+#[cfg(test)]
+pub(crate) static TEST_ONCE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+
+/// Binds of draws left out by [`depth_bound_once`], and the executions in batches when the last line
+/// was written.
+static ONCE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+pub(crate) fn draw_bind_left_out() {
+    ONCE[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Tests: the binds left out since the last call.
+#[cfg(test)]
+pub(crate) fn taken_for_test() -> u64 {
+    ONCE[0].swap(0, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The line of a window of `frames` frames, with the switch on.
+pub(crate) fn window(frames: f64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !depth_bound_once() {
+        return;
+    }
+    let left = ONCE[0].swap(0, Relaxed) as f64 / frames.max(1.0);
+    let now = BATCHES[1].load(Relaxed);
+    let all = (now - ONCE[1].swap(now, Relaxed)) as f64 / frames.max(1.0);
+    tracing::info!("mesh records: binds of draws left out per frame {left:.0}, of {all:.0} executions in batches (LARP_MESH_DEPTH_BIND)");
+}
+
 /// Batches run and the executions in them, and those whose clamp could not be
 /// recorded (dropped), for a line every 1,000 batches.
-static BATCHES: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+static BATCHES: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
-/// A batch of `n` executions ran, `dropped` of them without a clamp.
-pub(crate) fn batched(n: usize, dropped: usize) {
+/// A batch of `n` executions ran, `dropped` of them without a clamp; `early`: its clamps ran before
+/// its wait ([`early_now`]).
+pub(crate) fn batched(n: usize, dropped: usize, early: bool) {
     use std::sync::atomic::Ordering::Relaxed;
     let b = BATCHES[0].fetch_add(1, Relaxed) + 1;
     let all = BATCHES[1].fetch_add(n as u64, Relaxed) + n as u64;
     let lost = BATCHES[2].fetch_add(dropped as u64, Relaxed) + dropped as u64;
+    let early = BATCHES[3].fetch_add(u64::from(early), Relaxed) + u64::from(early);
     if b == 1 || b % 20_000 == 0 {
         tracing::info!(batches = b, executions = all, without_a_clamp = lost, "mesh records: batches run so far");
+        if early_made() {
+            tracing::info!(clamped_before_the_wait = early, "mesh records: of these batches (LARP_MESH_CLAMP_EARLY)");
+        }
     }
 }
 
@@ -741,6 +1025,35 @@ pub(crate) fn barrier(list: &ID3D12GraphicsCommandList, r: &Records) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// With the switch no part runs more groups than its place holds, and none takes more of the ring than
+    /// before unless a record asked for more or every such part waited already.
+    #[test]
+    fn a_part_has_room_for_all_it_may_run_and_waits_no_more_often() {
+        const MOST: u32 = 4_096;
+        for bytes in [2 * HALF_6GB, 2 * HALF_8GB, 2 * HALF] {
+            for rb in [1_000u32, 2_576, 15_000, 24_000, 25_000, 40_000] {
+                let per_part = (bytes / u64::from(rb)).min(65_535) as u32;
+                let place = |groups: u32| u64::from(groups) * u64::from(rb);
+                let alone = 2 * place(MOST) > bytes;
+                for largest in [0, 1_893, 4_096, 8_905, 65_535] {
+                    let given = room_for(per_part, rb, bytes, MOST, largest);
+                    assert!(place(given) <= bytes);
+                    if alone {
+                        assert_eq!(given, per_part);
+                    } else if largest <= MOST {
+                        assert_eq!(given, per_part.min(MOST), "{rb} {largest}");
+                    } else {
+                        assert!(given >= largest.min(per_part), "{rb} {largest}");
+                    }
+                }
+                // What keeps a program out of the batches is a record this large.
+                if !holds(bytes / 2, rb, 8_905) {
+                    assert!(alone, "{rb}");
+                }
+            }
+        }
+    }
 
     const ROOM: u64 = 128 << 20;
 
@@ -776,6 +1089,16 @@ mod tests {
             sizer.asked(full * n / 128, ROOM, frame, 128);
         }
         sizer.now
+    }
+
+    #[test]
+    fn early_clamps_take_turns_from_off() {
+        assert_eq!([0, 1, 2, 3].map(on_in), [false, true, false, true]);
+        let on = |vendor| [None, Some("0"), Some(" 1 "), Some("turns"), Some("")].map(|v| early_from(v, vendor));
+        assert_eq!(on(Some(0x1002)), [1, 0, 1, 2, 0]);
+        for other in [Some(0x10de), Some(0x8086), None] {
+            assert_eq!(on(other), [0, 0, 1, 2, 0], "{other:x?}");
+        }
     }
 
     #[test]

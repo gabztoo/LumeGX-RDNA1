@@ -39,7 +39,7 @@ impl Sessions {
     }
 
     pub fn parse(bytes: &[u8]) -> Option<Sessions> {
-        let json: Value = serde_json::from_slice(bytes).ok()?;
+        let json: Value = serde_json::from_slice(bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes)).ok()?;
         let list = json.get("sessions")?.as_array()?;
         let list = list.iter().filter_map(|s| Some((s.get(0)?.as_u64()?, s.get(1)?.as_u64()?))).filter(|(from, to)| to >= from).collect();
         Some(Sessions { before: json.get("before").and_then(Value::as_u64).unwrap_or(0), list })
@@ -125,6 +125,12 @@ mod tests {
         }
         assert_eq!(s.list.len(), KEPT);
         assert_eq!(s.minutes(), (KEPT as u64 + 50) * 10);
+    }
+
+    #[test]
+    fn a_file_saved_by_an_editor_with_a_byte_order_mark_keeps_its_time() {
+        let s = Sessions::parse(b"\xEF\xBB\xBF{\"before\":600,\"sessions\":[[0,3600]]}").expect("the file is read");
+        assert_eq!(s.minutes(), 70);
     }
 
     #[test]

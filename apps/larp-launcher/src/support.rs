@@ -1,4 +1,4 @@
-//! "Support us with automated logs": the same zip "Report a problem" makes (`larp.exe zip-logs`:
+//! "Support us with automated logs": the same zip "Save logs as ZIP" makes (`larp.exe zip-logs`:
 //! logs, settings and crash notes, user and computer names stripped), with a few lines about the
 //! upload added ([`ABOUT`]), is sent after a session to
 //! the project's log intake, a Cloudflare Worker that keeps it in R2, so that patterns across
@@ -12,6 +12,11 @@
 //! A session is sent when the game ends while the launcher watches (hidden, by default), or, the
 //! launcher having been closed or the PC having gone down, the next time the launcher starts:
 //! whenever `play.log` is newer than the last one sent.
+//!
+//! Where the player has not said yes, a crash is asked about once ([`asks`]): "Send this time" is a yes for
+//! that session alone ([`once`]), whatever is chosen or answered elsewhere. It is told by [`session`] from the
+//! question on: at the answer, before the zip is made and before it is sent. Where the log is another by
+//! then, nothing is sent.
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -45,6 +50,45 @@ pub fn answered(s: &crate::settings::Settings) -> bool {
 /// earlier builds had it on without an answer.
 pub fn may_send(s: &crate::settings::Settings) -> bool {
     answered(s) && s.on("share_logs")
+}
+
+/// Whether a crash is asked about: no yes to automated logs, and not told to be left alone.
+pub fn asks(s: &crate::settings::Settings) -> bool {
+    !may_send(s) && s.on("crash_ask")
+}
+
+/// The session `play.log` holds, told from every other: the moment its first dated line has, to the
+/// microsecond, which later lines do not change. A log with none yet, or ever, is told by its size and
+/// its time to 100 ns: it is another with each line, and then not sent.
+pub fn session(layer: &Layer) -> Option<String> {
+    use std::os::windows::fs::MetadataExt;
+    let began = log_head(layer)?.lines().find_map(|line| line_time(line).and(plain(line)?.split([' ', '\u{1b}']).next()).map(str::to_owned));
+    began.or_else(|| {
+        let file = std::fs::metadata(layer.home.join("logs").join("play.log")).ok()?;
+        Some(format!("{}-{}", file.last_write_time(), file.len()))
+    })
+}
+
+/// The session of `crash` (its time), where it is the one the log holds and not sent yet (`sent`, as for
+/// [`unsent`]): only then may the player be asked to send it. None where another ran since, or began in
+/// the crash's own second, which cannot be told from it.
+pub fn crashed_session(layer: &Layer, crash: i64, sent: i64) -> Option<String> {
+    let before = session(layer)?;
+    let of_it = play_log_start(layer).is_some_and(|start| crash > start) && matches!(unsent(layer, sent), Some((_, Reason::Crash)));
+    (of_it && session(layer)? == before).then_some(before)
+}
+
+/// The session the player said "Send this time" to; empty without one.
+pub fn once(s: &crate::settings::Settings) -> &str {
+    s.get("logs_once").split('|').next().unwrap_or_default()
+}
+
+/// The mark of a yes whose upload failed, once the player was told.
+pub const TOLD: &str = "|told";
+
+/// Whether `session` may be sent: by the yes to all, or by the one to it alone.
+pub fn may_send_session(s: &crate::settings::Settings, session: &str) -> bool {
+    may_send(s) || (!session.is_empty() && once(s) == session)
 }
 
 /// What a session is sent as.
@@ -83,20 +127,30 @@ pub fn play_log_time(layer: &Layer) -> Option<i64> {
 /// When the session `play.log` holds began, in unix seconds: the time its first dated line
 /// starts with. None for a log with no such line near its start.
 pub fn play_log_start(layer: &Layer) -> Option<i64> {
+    log_head(layer)?.lines().find_map(line_time)
+}
+
+fn log_head(layer: &Layer) -> Option<String> {
     use std::io::Read;
     let mut head = Vec::new();
     let log = std::fs::File::open(layer.home.join("logs").join("play.log")).ok()?;
     log.take(64 << 10).read_to_end(&mut head).ok()?;
-    String::from_utf8_lossy(&head).lines().find_map(line_time)
+    Some(String::from_utf8_lossy(&head).into_owned())
+}
+
+/// `line` past the colour codes larp writes before it.
+fn plain(line: &str) -> Option<&str> {
+    let mut s = line;
+    while let Some(code) = s.strip_prefix('\u{1b}') {
+        s = &code[code.find('m')? + 1..];
+    }
+    Some(s)
 }
 
 /// The unix time a log line starts with (`2026-12-22T08:27:21.790676Z`, always UTC), past the
 /// colour codes larp writes before it.
 fn line_time(line: &str) -> Option<i64> {
-    let mut s = line;
-    while let Some(code) = s.strip_prefix('\u{1b}') {
-        s = &code[code.find('m')? + 1..];
-    }
+    let s = plain(line)?;
     let b = s.as_bytes();
     if b.len() < 19 || [b[4], b[7], b[10], b[13], b[16]] != *b"--T::" {
         return None;
@@ -114,9 +168,10 @@ fn line_time(line: &str) -> Option<i64> {
 /// A session not yet sent: its `play.log` time, newer than `sent` (the last one sent), and why.
 /// A crash counts if it came in that session: after `sent`, and not before the log began. An
 /// older crash is in the zip all the same (`crashes.log` goes with every upload), but the
-/// session sent is not the one it ended.
+/// session sent is not the one it ended. A start on a card that was refused is written down in
+/// `crashes.log` too, and is no crash.
 pub fn unsent(layer: &Layer, sent: i64) -> Option<(i64, Reason)> {
-    let crash = crate::services::last_crash(Some(layer)).map(|c| c.when);
+    let crash = crate::services::last_crash(Some(layer)).filter(|_| !crate::services::card_refused(layer)).map(|c| c.when);
     unsent_by(play_log_time(layer)?, play_log_start(layer), crash, sent)
 }
 
@@ -141,9 +196,13 @@ pub enum Ended {
     Closed,
     /// It wrote a crash down.
     Crashed,
+    /// Windows ended the session it ran in (shut down, restarted, signed out), and it with it.
+    Session,
     /// Neither: its log just stops. The process was killed, the PC went down, or it never got as
     /// far as either.
     Stopped,
+    /// It never began: the graphics card or its driver was refused.
+    Refused,
 }
 
 impl Ended {
@@ -151,14 +210,19 @@ impl Ended {
         match self {
             Ended::Closed => "closed",
             Ended::Crashed => "crashed",
+            Ended::Session => "Windows session ended",
             Ended::Stopped => "stopped",
+            Ended::Refused => "card refused",
         }
     }
 }
 
 /// How the session `play.log` holds ended. `sent` is the last one sent, as for [`unsent`].
 pub fn ended(layer: &Layer, sent: i64) -> Ended {
-    let tail = crate::services::log_tail(&layer.home.join("logs").join("play.log"), 32 << 10).unwrap_or_default();
+    if crate::services::card_refused(layer) {
+        return Ended::Refused;
+    }
+    let tail = crate::services::log_tail(&layer.home.join("logs").join("play.log"), larp_core::runlog::SESSION_TAIL as u64).unwrap_or_default();
     ended_by(&tail, play_log_start(layer), crate::services::written_crash(layer).map(|c| c.when), sent)
 }
 
@@ -177,17 +241,23 @@ fn ended_by(tail: &str, start: Option<i64>, crash: Option<i64>, sent: i64) -> En
         (Some(line), Some(when)) if line_time(line).is_some_and(|at| when > at) => Ended::Crashed,
         (Some(_), _) => Ended::Closed,
         (None, Some(_)) => Ended::Crashed,
+        (None, None) if larp_core::runlog::session_ended(tail) => Ended::Session,
         (None, None) => Ended::Stopped,
     }
 }
 
-/// What goes with the zip, besides it and in it ([`ABOUT`]): the launcher's and the game's versions, and the same card
-/// and system lines the bug report form gets (see [`crate::system::report_lines`]).
+/// What goes with the zip, besides it and in it ([`ABOUT`]): the launcher's and the game's versions, and the card
+/// and system lines (see [`crate::system::report_lines`]). Nothing of a crash's own words, which may name a folder.
 pub struct About {
     pub launcher: String,
     pub game: String,
     pub card: String,
     pub system: String,
+    /// What the session's log says of the experimental driver extension (`rdnative::said_in_log`), if it says anything.
+    /// In the zip only.
+    pub extension: Option<String>,
+    /// The fetched DLLs found replaced ([`crate::deps::report_line`]), empty without any. In the zip only.
+    pub dlls: String,
     /// In the zip only.
     pub ended: Ended,
 }
@@ -198,7 +268,7 @@ pub const ABOUT: &str = "about.txt";
 
 /// What [`ABOUT`] says: the values sent beside the zip and how the session ended, each as it is sent
 /// ([`header_safe`]). None of them holds the Windows user's or the computer's name.
-fn about_text(reason: Reason, about: &About) -> String {
+pub(crate) fn about_text(reason: Reason, about: &About) -> String {
     [
         ("LumeGX", about.game.as_str()),
         ("Launcher", about.launcher.as_str()),
@@ -207,8 +277,13 @@ fn about_text(reason: Reason, about: &About) -> String {
         ("Card", about.card.as_str()),
         ("System", about.system.as_str()),
     ]
-    .map(|(name, value)| format!("{name}: {}\r\n", header_safe(value)))
-    .concat()
+    .into_iter()
+    .chain(about.extension.as_deref().map(|e| ("RDNative", e)))
+    .map(|(name, value)| (name, header_safe(value)))
+    // (Several sets of DLLs take more than a header may.)
+    .chain((!about.dlls.is_empty()).then(|| ("DLLs", printable(&about.dlls, 600))))
+    .map(|(name, value)| format!("{name}: {value}\r\n"))
+    .collect()
 }
 
 /// The zip `zip` with one more file, `name`, stored as it is, after those it has, which are not
@@ -265,7 +340,7 @@ fn with_file(zip: &[u8], name: &str, data: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// The CRC-32 a zip keeps of each file.
-fn crc32(data: &[u8]) -> u32 {
+pub(crate) fn crc32(data: &[u8]) -> u32 {
     !data.iter().fold(!0u32, |crc, &b| (0..8).fold(crc ^ u32::from(b), |c, _| if c & 1 == 1 { c >> 1 ^ 0xEDB8_8320 } else { c >> 1 }))
 }
 
@@ -273,23 +348,46 @@ fn crc32(data: &[u8]) -> u32 {
 /// leaves at most this one file, written over by the next upload.
 pub const UPLOAD_ZIP: &str = "larp-logs-upload.zip";
 
-/// Makes the zip and sends it; the zip is removed from `logs` whether the intake took it or
-/// not (a failed upload is made again from the logs). `stop` set (PLAY was pressed) ends it
-/// at once: no zip is made after that, and no more of one is sent.
-pub fn send(layer: &Layer, install: &str, reason: Reason, about: &About, stop: &AtomicBool) -> Result<()> {
-    let url = URL.context("no log intake in this build")?;
-    ensure!(valid_id(install), "no install id");
-    ensure!(!stop.load(Ordering::Relaxed), "stopped");
-    let made = crate::services::make_log_zip(layer).context("no zip was made")?;
-    let zip = made.with_file_name(UPLOAD_ZIP);
-    let zip = if std::fs::rename(&made, &zip).is_ok() { zip } else { made };
-    let sent = if stop.load(Ordering::Relaxed) { Err(anyhow::anyhow!("stopped")) } else { post(url, &zip, install, reason, about, stop) };
-    let _ = std::fs::remove_file(&zip);
-    sent
+/// The log is another session's by now than the one that was to be sent ([`send`]).
+#[derive(Debug)]
+pub struct Another;
+
+impl std::fmt::Display for Another {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the log is another session's by now")
+    }
 }
 
-fn post(url: &str, zip: &Path, install: &str, reason: Reason, about: &About, stop: &AtomicBool) -> Result<()> {
-    let bytes = std::fs::read(zip).with_context(|| format!("reading {}", zip.display()))?;
+impl std::error::Error for Another {}
+
+/// Makes the zip of `session` (see [`session`]) and sends it, or fails as [`Another`]; the zip is removed from `logs` whether the intake took it or
+/// not (a failed upload is made again from the logs). `stop` set (PLAY was pressed) ends it
+/// at once: no zip is made after that, and no more of one is sent.
+pub fn send(layer: &Layer, session: &str, install: &str, reason: Reason, about: &About, stop: &AtomicBool) -> Result<()> {
+    let url = URL.context("no log intake in this build")?;
+    ensure!(valid_id(install), "no install id");
+    send_by(layer, session, stop, &|| crate::services::make_log_zip(layer), &|zip| post(url, zip, install, reason, about, stop))
+}
+
+/// [`send`] with its two steps given: `make` makes the zip, `post` sends it.
+fn send_by(layer: &Layer, wanted: &str, stop: &AtomicBool, make: &dyn Fn() -> Option<std::path::PathBuf>, post: &dyn Fn(Vec<u8>) -> Result<()>) -> Result<()> {
+    let still = || -> Result<()> {
+        ensure!(!stop.load(Ordering::Relaxed), "stopped");
+        if session(layer).as_deref() == Some(wanted) { Ok(()) } else { Err(Another.into()) }
+    };
+    still()?;
+    let made = make().context("no zip was made")?;
+    let zip = made.with_file_name(UPLOAD_ZIP);
+    let zip = if std::fs::rename(&made, &zip).is_ok() { zip } else { made };
+    // Read before the last look, and these bytes sent: another launcher may put its own zip there.
+    let bytes = std::fs::read(&zip).with_context(|| format!("reading {}", zip.display()));
+    let _ = std::fs::remove_file(&zip);
+    let bytes = bytes?;
+    still()?;
+    post(bytes)
+}
+
+fn post(url: &str, bytes: Vec<u8>, install: &str, reason: Reason, about: &About, stop: &AtomicBool) -> Result<()> {
     let bytes = with_file(&bytes, ABOUT, about_text(reason, about).as_bytes()).unwrap_or(bytes);
     let headers = [
         ("Content-Type", "application/zip"),
@@ -311,12 +409,34 @@ fn post(url: &str, zip: &Path, install: &str, reason: Reason, about: &About, sto
 
 /// `value` as a header may carry it: printable ASCII, at most 160 characters.
 fn header_safe(value: &str) -> String {
-    value.chars().filter(|c| (' '..='~').contains(c)).take(160).collect::<String>().trim().to_owned()
+    printable(value, 160)
+}
+
+fn printable(value: &str, most: usize) -> String {
+    value.chars().filter(|c| (' '..='~').contains(c)).take(most).collect::<String>().trim().to_owned()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refused_card_is_sent_as_a_session_and_not_as_a_crash() {
+        let home = std::env::temp_dir().join(format!("larp-refused-{}", std::process::id()));
+        std::fs::create_dir_all(home.join("logs")).unwrap();
+        std::fs::create_dir_all(home.join("data").join("7952987A")).unwrap();
+        let layer = Layer { exe: home.join("bin").join("larp.exe"), bin: home.join("bin"), replace: None, home: home.clone() };
+        let now = crate::paths::unix_now();
+        std::fs::write(home.join("data").join("7952987A").join("crashes.log"), format!("unix time {now}, process 1\nlarp: LumeGX cannot use this PC's graphics.\n\n")).unwrap();
+        let play = |line: &str| std::fs::write(home.join("logs").join("play.log"), format!("2026-01-01T00:00:00.0Z  INFO start\n{line}\n")).unwrap();
+        play("2026-01-01T00:00:01.0Z ERROR larp_gpu::host: host device: no D3D12 device; command lists will not run error=the host device has no D3D12 enhanced barriers");
+        assert_eq!(unsent(&layer, 1).unwrap().1, Reason::Session);
+        assert_eq!(ended(&layer, 1), Ended::Refused);
+        play("2026-01-01T00:00:01.0Z  INFO larp_gpu::host: host device: selected high-performance adapter");
+        assert_eq!(unsent(&layer, 1).unwrap().1, Reason::Crash, "any other failure stays one");
+        assert_eq!(ended(&layer, 1), Ended::Crashed);
+        let _ = std::fs::remove_dir_all(&home);
+    }
 
     #[test]
     fn a_session_is_sent_once_and_a_crash_after_the_last_send_counts() {
@@ -336,12 +456,65 @@ mod tests {
         assert_eq!(unsent_by(200, Some(140), Some(50), 100), Some((200, Reason::Session)), "the crash was already sent");
     }
 
+    /// The log is looked at before the zip is made and again before it is sent, to less than a second.
+    #[test]
+    fn only_the_session_that_was_meant_is_sent() {
+        use std::cell::Cell;
+        let home = std::env::temp_dir().join(format!("larp-same-session-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let logs = home.join("logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        let layer = Layer { exe: home.join("larp.exe"), bin: home.join("bin"), replace: None, home: home.clone() };
+        let write = |text: &str| std::fs::write(logs.join("play.log"), text).unwrap();
+        // (Two starts in one second.)
+        let (a, b) = ("LumeGX\n\u{1b}[2m2026-12-27T20:00:01.100000Z\u{1b}[0m INFO a\n", "LumeGX\n\u{1b}[2m2026-12-27T20:00:01.100001Z\u{1b}[0m INFO b\n");
+        write(a);
+        let wanted = session(&layer).unwrap();
+        assert_eq!(wanted, "2026-12-27T20:00:01.100000Z");
+        write(&format!("{a}more of it\n"));
+        assert_eq!(session(&layer).as_deref(), Some(&wanted[..]), "it goes on: the same");
+        let (made, posted) = (Cell::new(0), Cell::new(0));
+        // `at`: when the next session begins, 0 before the zip, 1 while it is made, 2 not at all.
+        for (at, zips, posts) in [(0, 0, 0), (1, 1, 0), (2, 2, 1)] {
+            write(if at == 0 { b } else { a });
+            let make = || {
+                made.set(made.get() + 1);
+                if at == 1 {
+                    write(b);
+                }
+                let zip = logs.join("larp-logs-1.zip");
+                std::fs::write(&zip, "zip").unwrap();
+                Some(zip)
+            };
+            let post = |bytes: Vec<u8>| -> Result<()> {
+                assert_eq!(bytes, b"zip", "what was read before the last look");
+                posted.set(posted.get() + 1);
+                Ok(())
+            };
+            let done = send_by(&layer, &wanted, &AtomicBool::new(false), &make, &post);
+            assert_eq!(done.is_ok(), at == 2);
+            assert!(done.err().is_none_or(|e| e.is::<Another>()));
+            assert_eq!((made.get(), posted.get()), (zips, posts), "{at}");
+            assert_eq!(std::fs::read_dir(&logs).unwrap().count(), 1, "no zip is left");
+        }
+        // A new log with nothing dated yet, or none: not that session.
+        for text in ["", "LumeGX\n"] {
+            write(text);
+            assert_ne!(session(&layer).as_deref(), Some(&wanted[..]));
+        }
+        std::fs::remove_file(logs.join("play.log")).unwrap();
+        assert!(session(&layer).is_none());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
     fn an_about() -> About {
         About {
             launcher: "3.1.2".into(),
             game: "1.0.11".into(),
             card: "AMD Radeon RX 5700 XT, 8 GB".into(),
             system: "AMD Ryzen 7 5800X, 32 GB,\r\nWindows 10 Pro 21H2 (19044)".into(),
+            extension: None,
+            dlls: String::new(),
             ended: Ended::Stopped,
         }
     }
@@ -363,6 +536,11 @@ mod tests {
         assert_eq!(ended_by(&closing, start, Some(AT - 300), 0), Ended::Closed, "a failure it lived through");
         assert_eq!(ended_by(&closing, start, Some(AT), 0), Ended::Closed, "in the same second");
         assert_eq!(ended_by(&closing, start, Some(AT + 2), 0), Ended::Crashed, "on its way out");
+        // Windows was shut down with the game running; a crash in that session is how it ended all the same.
+        let session = format!("{playing}2026-12-24T19:50:59.187053Z  INFO larp_hle::modules::lifecycle: window: Windows ends the session (shut down, restarted or signed out)\n");
+        assert_eq!(ended_by(&session, start, None, 0), Ended::Session);
+        assert_eq!(ended_by(&session, start, Some(AT - 300), 0), Ended::Crashed);
+        assert_eq!(ended_by(&format!("{session}larp: host GPU failure: host GPU device removed\n"), start, None, 0), Ended::Stopped);
         // F10's restart: the first game ended, and the one after it was killed.
         assert_eq!(ended_by(&(closing + &playing.repeat(40)), start, None, 0), Ended::Stopped);
     }
@@ -374,6 +552,21 @@ mod tests {
             "LumeGX: 1.0.11\r\nLauncher: 3.1.2\r\nReason: crash\r\nEnded: stopped\r\nCard: AMD Radeon RX 5700 XT, 8 GB\r\n\
              System: AMD Ryzen 7 5800X, 32 GB,Windows 10 Pro 21H2 (19044)\r\n"
         );
+        let with = About { extension: Some("on, 0.9.11".into()), ..an_about() };
+        assert!(about_text(Reason::Session, &with).ends_with("(19044)\r\nRDNative: on, 0.9.11\r\n"));
+        // The replaced DLLs, whole though several: names of our own tables and nothing of where they lie.
+        use crate::deps::{Set, Swap, report_line};
+        let swap = |files: &[&'static str], publisher| Swap { files: files.to_vec(), publisher };
+        let all = [
+            (Set::Fsr, swap(&["amd_fidelityfx_upscaler_dx12.dll", "amd_fidelityfx_framegeneration_dx12.dll"], false)),
+            (Set::Dlss, swap(&["nvngx_dlss.dll", "nvngx_dlssg.dll", "nvngx_dlssd.dll"], true)),
+        ];
+        let with = About { dlls: report_line(&all), ..an_about() };
+        let text = about_text(Reason::Crash, &with);
+        let line = text.lines().last().unwrap();
+        assert!(line.starts_with("DLLs: FSR: amd_fidelityfx_upscaler_dx12.dll, ") && line.ends_with("(another version from its maker)") && line.len() > 160, "{line}");
+        assert!(!line.contains('\\') && !line.contains('/'));
+        assert!(!about_text(Reason::Crash, &an_about()).contains("DLLs"));
     }
 
     /// An empty zip, then one file, then a second beside it: Windows' own `tar` reads each back.
@@ -394,7 +587,7 @@ mod tests {
         std::fs::write(&path, &two).unwrap();
         let tar = |args: &[&str]| {
             let system = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
-            let out = std::process::Command::new(Path::new(&system).join("System32").join("tar.exe")).arg(args[0]).arg(&path).args(&args[1..]).output().unwrap();
+            let out = crate::paths::quiet(Path::new(&system).join("System32").join("tar.exe")).arg(args[0]).arg(&path).args(&args[1..]).output().unwrap();
             assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
             out.stdout
         };

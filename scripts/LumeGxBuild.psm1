@@ -51,12 +51,18 @@ function Get-ToolPath {
 function Invoke-Capture {
     # Run a native tool and capture combined output without letting its
     # stderr terminate the script (Windows PowerShell 5.1 + EAP=Stop trap).
+    #
+    # RUSTUP_AUTO_INSTALL=0 for the duration of the call: inside the repo,
+    # rustup would otherwise fetch whatever rust-toolchain.toml names and
+    # is not installed yet, even for `rustup toolchain list`.
     param(
         [Parameter(Mandatory = $true)][string]$Exe,
         [string[]]$Arguments = @()
     )
     $previous = $ErrorActionPreference
+    $previousAutoInstall = $env:RUSTUP_AUTO_INSTALL
     $ErrorActionPreference = 'Continue'
+    $env:RUSTUP_AUTO_INSTALL = '0'
     try {
         $lines = @(& $Exe @Arguments 2>&1 | ForEach-Object { "$_" })
         $code = $LASTEXITCODE
@@ -70,8 +76,26 @@ function Invoke-Capture {
         return [PSCustomObject]@{ ExitCode = -1; Output = "$($_.Exception.Message)" }
     }
     finally {
+        $env:RUSTUP_AUTO_INSTALL = $previousAutoInstall
         $ErrorActionPreference = $previous
     }
+}
+
+function Invoke-RustProbe {
+    # Run rustc/cargo from the repository root, where the build runs.
+    # rustup picks the toolchain by the current folder, so anywhere else
+    # this would describe the user's default one, not the pinned one.
+    param(
+        [Parameter(Mandatory = $true)][string]$RepoRoot,
+        [Parameter(Mandatory = $true)][string]$Exe,
+        [string[]]$Arguments = @()
+    )
+    if (-not (Test-Path -LiteralPath $RepoRoot -PathType Container)) {
+        return Invoke-Capture $Exe $Arguments
+    }
+    Push-Location -LiteralPath $RepoRoot
+    try { return Invoke-Capture $Exe $Arguments }
+    finally { Pop-Location }
 }
 
 function Get-PinnedToolchain {
@@ -89,6 +113,16 @@ function Get-PinnedToolchain {
             ForEach-Object { $_.Groups[1].Value })
     }
     return $result
+}
+
+function Get-CargoTargetDir {
+    # Where cargo puts its output: CARGO_TARGET_DIR if set, else <repo>\target.
+    # The build runs cargo from the repository root, so a relative
+    # CARGO_TARGET_DIR counts from there, not from the caller's folder.
+    param([Parameter(Mandatory = $true)][string]$RepoRoot)
+    $dir = $env:CARGO_TARGET_DIR
+    if (-not $dir) { $dir = 'target' }
+    return [IO.Path]::GetFullPath([IO.Path]::Combine($RepoRoot, $dir))
 }
 
 function Find-VisualStudio {
@@ -252,7 +286,7 @@ function Test-LumeGxPrerequisites {
 
     if ($rustc) {
         if ($safeToProbeRust) {
-            $v = Invoke-Capture $rustc @('--version')
+            $v = Invoke-RustProbe $RepoRoot $rustc @('--version')
             $results += New-CheckResult 'rustc' 'OK' ("{0} ({1})" -f $v.Output, $rustc)
         }
         else {
@@ -266,7 +300,7 @@ function Test-LumeGxPrerequisites {
     }
     if ($cargo) {
         if ($safeToProbeRust) {
-            $v = Invoke-Capture $cargo @('--version')
+            $v = Invoke-RustProbe $RepoRoot $cargo @('--version')
             $results += New-CheckResult 'cargo' 'OK' ("{0} ({1})" -f $v.Output, $cargo)
         }
         else {
@@ -315,7 +349,7 @@ function Test-LumeGxPrerequisites {
     }
 
     if ($rustc -and $safeToProbeRust) {
-        $vv = Invoke-Capture $rustc @('-vV')
+        $vv = Invoke-RustProbe $RepoRoot $rustc @('-vV')
         if ($vv.Output -match '(?m)^host:\s*(\S+)') {
             $hostTriple = $Matches[1]
             if ($hostTriple -eq 'x86_64-pc-windows-msvc') {
@@ -419,7 +453,7 @@ function Test-LumeGxPrerequisites {
 
     # --- Disk space (warning only) ------------------------------------------
     try {
-        $driveRoot = [IO.Path]::GetPathRoot([IO.Path]::GetFullPath($RepoRoot))
+        $driveRoot = [IO.Path]::GetPathRoot((Get-CargoTargetDir $RepoRoot))
         $drive = New-Object IO.DriveInfo($driveRoot)
         $freeGb = [math]::Round($drive.AvailableFreeSpace / 1GB, 1)
         if ($freeGb -lt 10) {
@@ -518,6 +552,7 @@ Export-ModuleMember -Function @(
     'Get-ToolPath',
     'Invoke-Capture',
     'Get-PinnedToolchain',
+    'Get-CargoTargetDir',
     'Find-VisualStudio',
     'Find-MsvcTool',
     'Find-WindowsSdk',

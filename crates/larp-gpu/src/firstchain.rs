@@ -15,6 +15,12 @@
 //! some milliseconds; between two rounds the title goes on ([`Tries::due`]). From
 //! [`OWN_WINDOW_AFTER`] on the last step is a window of ours over the title's client area:
 //! a disabled child of it, so that mouse and keys go to the title.
+//!
+//! Before the first one the window takes its shape ([`Shape`]). A start in borderless made the swap chain
+//! for the window with its frame, asked the window's thread for the change, and gave the buffers back for
+//! larger ones once it came, seconds later, among the load's first allocations. On one PC (RX 5700 XT,
+//! presents from a queue of their own) two starts in a row stood in that `ResizeBuffers`, the driver in
+//! `DestroyAllocation2`, until the title's watchdog ended them.
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
@@ -149,21 +155,79 @@ impl Tries {
     }
 }
 
-/// The names of the loaded modules that are neither Windows' nor from our folder: what may
-/// stand between us and the swap chain (an overlay, a recorder).
-pub(crate) fn others() -> String {
-    let ours = crate::uploadheaps::own_folder().map(|f| f.to_string_lossy().to_lowercase()).unwrap_or_default();
-    let windows = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_owned()).to_lowercase();
-    let mut names: Vec<String> = crate::uploadheaps::loaded_modules()
-        .iter()
-        .map(|m| m.to_lowercase())
-        .filter(|m| !m.starts_with(&windows) && (ours.is_empty() || !m.starts_with(&ours)))
-        .filter_map(|m| m.rsplit('\\').next().map(str::to_owned))
-        .collect();
-    names.sort();
-    names.dedup();
-    names.truncate(40);
-    if names.is_empty() { "none".to_owned() } else { names.join(", ") }
+/// How long the first swap chain is waited with for the window's thread: it takes messages a second after
+/// the first present as a rule, 9 s after it on a slow start.
+const SHAPE_MOST: Duration = Duration::from_secs(10);
+
+/// Whether a start in borderless changes the window before the first swap chain. By itself only where the hang was
+/// seen: an `amd` card whose swap chain gets a queue of its own (`own_queue`, `crate::presentqueue::wanted`).
+/// `said`: `LARP_BORDERLESS_FIRST`, which goes before that.
+pub(crate) fn shape_first(said: Option<&str>, amd: bool, own_queue: bool) -> bool {
+    match said.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("1" | "on" | "true" | "yes") => true,
+        Some("0" | "off" | "false" | "no") => false,
+        _ => amd && own_queue,
+    }
+}
+
+/// The title's window on its way to borderless before the first swap chain. Nothing waits: a present
+/// before that shows no picture.
+pub(crate) struct Shape {
+    /// The window asked, and when the first one was.
+    asked: Option<(usize, Instant)>,
+    over: bool,
+}
+
+static SHAPE: Mutex<Shape> = Mutex::new(Shape::new());
+/// The window whose thread is through with the change.
+static SHAPED: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) fn shape() -> std::sync::MutexGuard<'static, Shape> {
+    SHAPE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The thread of `window` is through with the change asked for, made or not.
+pub(crate) fn shaped(window: HWND) {
+    SHAPED.store(window.0 as usize, std::sync::atomic::Ordering::Release);
+}
+
+impl Shape {
+    const fn new() -> Shape {
+        Shape { asked: None, over: false }
+    }
+
+    /// Whether `window` was asked already.
+    pub(crate) fn asked(&self, window: HWND) -> bool {
+        self.asked.is_some_and(|a| a.0 == window.0 as usize)
+    }
+
+    /// Whether the swap chain for `window` is left for a later present. `ask` asks its thread for the change,
+    /// once for each window; false: it could not.
+    pub(crate) fn awaited(&mut self, window: HWND, now: Instant, ask: impl FnOnce() -> bool) -> bool {
+        if self.over {
+            return false;
+        }
+        let since = self.asked.map_or(now, |a| a.1);
+        if !self.asked(window) {
+            if !ask() {
+                self.over = true;
+                return false;
+            }
+            self.asked = Some((window.0 as usize, since));
+        }
+        let done = SHAPED.load(std::sync::atomic::Ordering::Acquire) == window.0 as usize;
+        let waited = now.duration_since(since);
+        self.over = done || waited >= SHAPE_MOST;
+        if self.over {
+            let after_ms = waited.as_millis() as u64;
+            if done {
+                tracing::info!(after_ms, "display mode: the window is borderless before the first picture (LARP_BORDERLESS_FIRST)");
+            } else {
+                tracing::warn!(after_ms, "display mode: the window's thread took no message; the picture comes before the borderless window");
+            }
+        }
+        !self.over
+    }
 }
 
 /// Our window over the title's, and the title's; 0 without one.
@@ -335,11 +399,94 @@ mod tests {
         assert!(made.is_none() && asked.iter().all(|a| a.0 == Step::AsAsked) && asked.len() < 10, "{asked:?}");
     }
 
+    /// A real window whose thread is busy for a while, as the title's is in its load: no swap chain until it
+    /// covers its monitor, and nothing waits for it. (Never shown.)
+    #[test]
+    fn the_first_swap_chain_comes_after_the_borderless_window() {
+        extern "system" fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+            if crate::host::alt_enter(hwnd.0, message, wparam.0, lparam.0) {
+                return LRESULT(0);
+            }
+            // SAFETY: the message as it came.
+            unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+        }
+        const BUSY: Duration = Duration::from_millis(600);
+        let (send, made) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            // SAFETY: a window of this thread, which takes its messages after a while.
+            unsafe {
+                let made = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, w!("STATIC"), w!("test"), WS_OVERLAPPEDWINDOW, 0, 0, 320, 200, None, None, None, None);
+                if let Ok(hwnd) = &made {
+                    SetWindowLongPtrW(*hwnd, GWLP_WNDPROC, procedure as *const () as isize);
+                }
+                let _ = send.send(made.map(|hwnd| hwnd.0 as usize).ok());
+                std::thread::sleep(BUSY);
+                let mut message = MSG::default();
+                while GetMessageW(&mut message, None, 0, 0).as_bool() {
+                    DispatchMessageW(&message);
+                }
+            }
+        });
+        let Some(hwnd) = made.recv().unwrap() else {
+            eprintln!("no desktop: not tested");
+            return;
+        };
+        let hwnd = HWND(hwnd as *mut _);
+        let [_, monitor] = crate::host::window_pixels(hwnd).expect("its size");
+        let (mut shape, mut asks, start) = (Shape::new(), 0, Instant::now());
+        let mut longest = Duration::ZERO;
+        loop {
+            let called = Instant::now();
+            let awaited = shape.awaited(hwnd, called, || {
+                asks += 1;
+                crate::host::post_borderless(hwnd)
+            });
+            longest = longest.max(called.elapsed());
+            if !awaited {
+                break;
+            }
+            assert!(crate::host::window_pixels(hwnd).unwrap()[0] != monitor || start.elapsed() >= BUSY / 2);
+            assert!(start.elapsed() < SHAPE_MOST, "never changed");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(start.elapsed() >= BUSY / 2 && longest < BUSY / 4, "{:?}, longest call {longest:?}", start.elapsed());
+        assert_eq!((asks, shape.asked(hwnd)), (1, true));
+        let [client, _] = crate::host::window_pixels(hwnd).unwrap();
+        assert!(client[0] == monitor[0] && client[1].abs_diff(monitor[1]) <= 1, "{client:?} on {monitor:?}");
+        assert!(!shape.awaited(hwnd, Instant::now(), || unreachable!("asked once")));
+        crate::host::forget_borderless(hwnd);
+        // SAFETY: ends the thread's loop.
+        unsafe { PostMessageW(Some(hwnd), WM_QUIT, WPARAM(0), LPARAM(0)) }.unwrap();
+        thread.join().unwrap();
+    }
+
+    #[test]
+    fn the_window_changes_first_only_where_the_hang_was_seen() {
+        let cases = [(false, false), (false, true), (true, false), (true, true)];
+        assert_eq!(cases.map(|(amd, own)| shape_first(None, amd, own)), [false, false, false, true]);
+        assert_eq!(cases.map(|(amd, own)| shape_first(Some(""), amd, own)), [false, false, false, true]);
+        assert!(cases.iter().all(|&(amd, own)| shape_first(Some(" 1 "), amd, own) && !shape_first(Some("0"), amd, own)));
+    }
+
+    #[test]
+    fn a_window_that_takes_no_message_holds_the_picture_back_for_ten_seconds_at_most() {
+        let (one, two) = (HWND(8 as *mut _), HWND(16 as *mut _));
+        let (start, mut shape) = (Instant::now(), Shape::new());
+        let at = |s: u64| start + Duration::from_secs(s);
+        assert!(shape.awaited(one, at(0), || true));
+        // The title makes itself another window: that one is asked, in the same time.
+        assert!(shape.awaited(two, at(6), || true) && !shape.asked(one));
+        assert!(!shape.awaited(two, at(10), || unreachable!()));
+        assert!(!shape.awaited(one, at(11), || unreachable!()), "once a run");
+        assert!(!Shape::new().awaited(one, at(0), || false), "not to be asked");
+    }
+
     /// Windows' own answers, on its software adapter: what each refusal says, and that a
     /// window whose swap chain another holds shows a picture through one of ours. (Needs a
     /// desktop; the windows lie outside of it.)
     #[test]
     fn what_windows_refuses_and_what_helps() {
+        let _one = crate::softdevice::one();
         // SAFETY: plain creations on the software adapter, for windows of this thread.
         unsafe {
             let window = || {
@@ -393,7 +540,7 @@ mod tests {
             for at in (0..4000).step_by(16) {
                 let now = start + Duration::from_millis(at);
                 if tries.due(now)
-                    && let Some(made) = tries.round(now, |_| true, others, |step| {
+                    && let Some(made) = tries.round(now, |_| true, crate::guests::names, |step| {
                         assert!(matches!(step, Step::AsAsked | Step::OwnWindow));
                         make(if step == Step::OwnWindow { own_window(title)? } else { title }, &plain)
                     })

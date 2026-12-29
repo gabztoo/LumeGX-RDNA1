@@ -175,11 +175,11 @@ impl App {
             .into();
         }
         if r.tag == "crash" {
-            let version = r
-                .body
-                .lines()
-                .find(|s| s.starts_with("LumeGX "))
-                .unwrap_or("LumeGX");
+            // An earlier launcher's report has the version on a line of its own; the form's is told
+            // by its title.
+            let Some(version) = r.body.lines().find(|s| s.starts_with("LumeGX ")) else {
+                return format!("#{}   ·   {}", r.count, r.title.trim_start_matches("[Bug]").trim());
+            };
             let hardware = if r.gpu.is_empty() {
                 String::new()
             } else {

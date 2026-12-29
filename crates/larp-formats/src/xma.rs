@@ -124,15 +124,37 @@ impl Cursor<'_> {
     }
 }
 
+/// Where a frame read by [`read_frame_into`] lies: [`Frame`] without its bits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameAt {
+    pub bits: usize,
+    pub start: usize,
+    pub next: Option<usize>,
+}
+
 /// Reads the frame starting at bit `start` (a frame start inside a packet's
 /// payload) of `data`, a buffer of whole packets of one stream.
 pub fn read_frame(data: &[u8], start: usize) -> Option<Frame> {
+    let mut out = Vec::new();
+    let FrameAt { bits, start, next } = read_frame_into(data, start, &mut out)?;
+    Some(Frame {
+        data: out,
+        bits,
+        start,
+        next,
+    })
+}
+
+/// [`read_frame`] into a buffer the caller keeps: `out` is emptied, then
+/// holds the frame's bytes (on `None`, nothing of use).
+pub fn read_frame_into(data: &[u8], start: usize, out: &mut Vec<u8>) -> Option<FrameAt> {
+    out.clear();
     let mut cursor = Cursor { data, pos: start };
     let bits = cursor.bits(LENGTH_BITS)? as usize;
     if bits <= LENGTH_BITS as usize || bits == 0x7fff {
         return None;
     }
-    let mut out = Vec::with_capacity(bits.div_ceil(8));
+    out.reserve_exact(bits.div_ceil(8));
     let mut cursor = Cursor { data, pos: start };
     let mut rem_bytes = bits / 8;
     while rem_bytes > 0 {
@@ -171,12 +193,7 @@ pub fn read_frame(data: &[u8], start: usize) -> Option<Frame> {
     }
     let end = cursor.pos;
     let next = next_frame(data, start, end);
-    Some(Frame {
-        data: out,
-        bits,
-        start,
-        next,
-    })
+    Some(FrameAt { bits, start, next })
 }
 
 /// Where the frame after the one at `start`..`end` begins: right after it,
@@ -434,6 +451,33 @@ fn log2(v: usize) -> u32 {
 
 // The inverse transform.
 
+/// Which code runs the inverse transform's butterflies. Both give the same
+/// bits.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Transform {
+    /// Only ever set where the processor has AVX2 ([`Transform::fastest`]).
+    avx2: bool,
+}
+
+impl Transform {
+    /// Plain Rust, on every processor.
+    pub const PORTABLE: Transform = Transform { avx2: false };
+
+    /// Four doubles at a time where the processor has AVX2, else
+    /// [`Transform::PORTABLE`].
+    pub fn fastest() -> Transform {
+        #[cfg(target_arch = "x86_64")]
+        let avx2 = std::arch::is_x86_feature_detected!("avx2");
+        #[cfg(not(target_arch = "x86_64"))]
+        let avx2 = false;
+        Transform { avx2 }
+    }
+
+    pub fn name(self) -> &'static str {
+        if self.avx2 { "AVX2" } else { "portable" }
+    }
+}
+
 /// Half-length inverse MDCT as FFmpeg defines it (`av_tx` MDCT, inverse):
 /// `n` coefficients to the middle `n` samples of the 2n-sample window,
 /// negated and scaled by `scale`. Computed as a DCT-IV through an
@@ -441,7 +485,7 @@ fn log2(v: usize) -> u32 {
 ///
 /// The rotations come from [`Rotations`], built once per subframe size, so
 /// a subframe costs no sines or cosines and no allocation.
-fn imdct_half(input: &[f32], out: &mut [f32], scale: f32) {
+fn imdct_half(input: &[f32], out: &mut [f32], scale: f32, transform: Transform) {
     let n = input.len();
     let m = n / 2;
     let built;
@@ -473,7 +517,12 @@ fn imdct_half(input: &[f32], out: &mut [f32], scale: f32) {
         re[to as usize] = a * c - b * s;
         im[to as usize] = a * s + b * c;
     }
-    rotations.butterflies(re, im);
+    match transform.avx2 {
+        // SAFETY: `avx2` is only set where the processor has it.
+        #[cfg(target_arch = "x86_64")]
+        true => unsafe { rotations.butterflies_avx2(re, im) },
+        _ => rotations.butterflies(re, im),
+    }
     let post = rotations.post_re.iter().zip(&rotations.post_im);
     for (k, ((&re, &im), (&c, &s))) in re.iter().zip(im.iter()).zip(post).enumerate() {
         let (wr, wi) = (re * c - im * s, re * s + im * c);
@@ -572,6 +621,69 @@ impl Rotations {
                 let (are, bre) = re.split_at_mut(half);
                 let (aim, bim) = im.split_at_mut(half);
                 butterfly_block(are, aim, bre, bim, wr, wi);
+            }
+            len <<= 1;
+        }
+    }
+
+    /// [`Rotations::butterflies`] with four butterflies of a block at a time.
+    /// Each lane does the same multiplies and adds in the same order, with no
+    /// fused multiply-add, so the bits are the same; what does not fill four
+    /// lanes (the first two stages) goes through [`butterfly_block`].
+    ///
+    /// Follows clancy-larp (ka1qux and contributors, GPL-3.0-or-later,
+    /// commit e21fbfc9, `clancy-formats/src/xma.rs`): the approach is theirs
+    /// and the loop over the lanes matches theirs nearly line for line.
+    ///
+    /// # Safety
+    /// The processor must have AVX2.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    unsafe fn butterflies_avx2(&self, re: &mut [f64], im: &mut [f64]) {
+        use std::arch::x86_64::{
+            _mm256_add_pd, _mm256_loadu_pd, _mm256_mul_pd, _mm256_storeu_pd, _mm256_sub_pd,
+        };
+        let m = re.len().min(im.len());
+        let mut len = 2;
+        while len <= m {
+            let half = len / 2;
+            let wr = &self.twiddle_re[half - 1..][..half];
+            let wi = &self.twiddle_im[half - 1..][..half];
+            let blocks = re[..m]
+                .chunks_exact_mut(len)
+                .zip(im[..m].chunks_exact_mut(len));
+            for (re, im) in blocks {
+                let (are, bre) = re.split_at_mut(half);
+                let (aim, bim) = im.split_at_mut(half);
+                // All six slices are `half` long.
+                let lanes = half & !3;
+                for at in (0..lanes).step_by(4) {
+                    // SAFETY: `at + 4 <= lanes <= half`, so every load and
+                    // store is inside its slice; none needs alignment. The
+                    // four written slices do not overlap.
+                    unsafe {
+                        let cr = _mm256_loadu_pd(wr.as_ptr().add(at));
+                        let ci = _mm256_loadu_pd(wi.as_ptr().add(at));
+                        let br = _mm256_loadu_pd(bre.as_ptr().add(at));
+                        let bi = _mm256_loadu_pd(bim.as_ptr().add(at));
+                        let tr = _mm256_sub_pd(_mm256_mul_pd(br, cr), _mm256_mul_pd(bi, ci));
+                        let ti = _mm256_add_pd(_mm256_mul_pd(br, ci), _mm256_mul_pd(bi, cr));
+                        let ar = _mm256_loadu_pd(are.as_ptr().add(at));
+                        let ai = _mm256_loadu_pd(aim.as_ptr().add(at));
+                        _mm256_storeu_pd(bre.as_mut_ptr().add(at), _mm256_sub_pd(ar, tr));
+                        _mm256_storeu_pd(bim.as_mut_ptr().add(at), _mm256_sub_pd(ai, ti));
+                        _mm256_storeu_pd(are.as_mut_ptr().add(at), _mm256_add_pd(ar, tr));
+                        _mm256_storeu_pd(aim.as_mut_ptr().add(at), _mm256_add_pd(ai, ti));
+                    }
+                }
+                butterfly_block(
+                    &mut are[lanes..],
+                    &mut aim[lanes..],
+                    &mut bre[lanes..],
+                    &mut bim[lanes..],
+                    &wr[lanes..],
+                    &wi[lanes..],
+                );
             }
             len <<= 1;
         }
@@ -708,6 +820,7 @@ pub struct Decoder {
     transform: bool,
     transform_band: [bool; MAX_BANDS],
     parsed_all_subframes: bool,
+    butterflies: Transform,
 }
 
 /// What the decoder needs from the stream format: the channel count and
@@ -772,7 +885,15 @@ impl Decoder {
             transform: false,
             transform_band: [false; MAX_BANDS],
             parsed_all_subframes: false,
+            butterflies: Transform::PORTABLE,
         }
+    }
+
+    /// The same decoder with its inverse transforms run by `kind`; a new one
+    /// runs [`Transform::PORTABLE`].
+    pub fn with_transform(mut self, kind: Transform) -> Decoder {
+        self.butterflies = kind;
+        self
     }
 
     pub fn channels(&self) -> usize {
@@ -1290,7 +1411,7 @@ impl Decoder {
                         *t = c * quant;
                     }
                 }
-                imdct_half(&tmp[..subframe_len], &mut ch.out[at..at + subframe_len], scale);
+                imdct_half(&tmp[..subframe_len], &mut ch.out[at..at + subframe_len], scale, self.butterflies);
             }
         } else {
             for i in 0..self.channels_for_cur_subframe {
@@ -1515,7 +1636,7 @@ mod tests {
         for n in [128usize, 256, 512] {
             let input: Vec<f32> = (0..n).map(|i| ((i * 7919) % 97) as f32 - 48.0).collect();
             let mut fast = vec![0f32; n];
-            imdct_half(&input, &mut fast, 1.0);
+            imdct_half(&input, &mut fast, 1.0, Transform::PORTABLE);
             let reference = imdct_reference(&input);
             for (a, b) in fast.iter().zip(&reference) {
                 assert!((a - b).abs() < 1e-2 * (1.0 + b.abs()), "n {n}: {a} vs {b}");
@@ -1597,7 +1718,7 @@ mod tests {
                 let scale = 2.0 / n as f32 / 32768.0;
                 let mut tabled = vec![0f32; n];
                 let mut untabled = vec![0f32; n];
-                imdct_half(&input, &mut tabled, scale);
+                imdct_half(&input, &mut tabled, scale, Transform::PORTABLE);
                 imdct_half_untabled(&input, &mut untabled, scale);
                 let tabled: Vec<u32> = tabled.iter().map(|v| v.to_bits()).collect();
                 let untabled: Vec<u32> = untabled.iter().map(|v| v.to_bits()).collect();
@@ -1605,7 +1726,95 @@ mod tests {
             }
         }
         let mut out = [0f32; 0];
-        imdct_half(&[], &mut out, 1.0);
+        imdct_half(&[], &mut out, 1.0, Transform::PORTABLE);
+    }
+
+    /// Runs `f` with tiny numbers taken for zero, as the decoding thread
+    /// does, then puts the thread's mode back.
+    fn flushed_to_zero(f: impl FnOnce()) {
+        #[cfg(target_arch = "x86_64")]
+        {
+            let mut was = 0u32;
+            // SAFETY: stores, sets and restores this thread's SSE control register.
+            unsafe { std::arch::asm!("stmxcsr [{}]", in(reg) &raw mut was, options(nostack, preserves_flags)) };
+            let set = was | 1 << 15 | 1 << 6;
+            // SAFETY: as above.
+            unsafe { std::arch::asm!("ldmxcsr [{}]", in(reg) &raw const set, options(nostack, preserves_flags)) };
+            f();
+            // SAFETY: as above.
+            unsafe { std::arch::asm!("ldmxcsr [{}]", in(reg) &raw const was, options(nostack, preserves_flags)) };
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        f();
+    }
+
+    /// The AVX2 butterflies give the portable transform's bits, in both
+    /// floating-point modes. (Without AVX2 this compares the portable code
+    /// with itself.)
+    #[test]
+    fn avx2_transform_gives_the_same_bits() {
+        let fastest = Transform::fastest();
+        let compare = || {
+            for n in [2usize, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048] {
+                let mut inputs = vec![
+                    vec![0.0; n],
+                    vec![-0.0; n],
+                    (0..n).map(|i| if i % 2 == 0 { 32768.0 } else { -32768.0 }).collect(),
+                    noise(n, 3).iter().map(|v| v * 1e-42).collect(),
+                    noise(n, 4).iter().map(|v| v * 1e-36).collect(),
+                ];
+                for at in [0, 1, n / 2, n - 1] {
+                    let mut impulse = vec![0.0; n];
+                    impulse[at] = 1.0;
+                    inputs.push(impulse);
+                }
+                inputs.extend((0..16).map(|seed| noise(n, seed * 131 + n as u64)));
+                for (which, input) in inputs.iter().enumerate() {
+                    for scale in [1.0, 2.0 / n as f32 / 32768.0] {
+                        let run = |kind| {
+                            let mut out = vec![0f32; n];
+                            imdct_half(input, &mut out, scale, kind);
+                            out.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+                        };
+                        assert_eq!(run(Transform::PORTABLE), run(fastest), "n {n}, input {which}");
+                    }
+                }
+            }
+        };
+        compare();
+        flushed_to_zero(compare);
+    }
+
+    /// Whole decodes agree too, mono and stereo, over sequences that carry
+    /// the overlap from frame to frame: samples, errors and carry.
+    #[test]
+    fn avx2_decoder_gives_the_same_samples() {
+        fn both(plain: &mut Decoder, fast: &mut Decoder, data: &[u8], bits: usize) -> bool {
+            let (mut a, mut b) = (Vec::new(), Vec::new());
+            let (first, second) = (plain.decode(data, bits, &mut a), fast.decode(data, bits, &mut b));
+            assert_eq!(first, second);
+            assert_eq!(a, b);
+            assert_eq!(plain.carry(), fast.carry());
+            first.is_ok()
+        }
+        let pair = |channels| {
+            (Decoder::new(channels, 48_000), Decoder::new(channels, 48_000).with_transform(Transform::fastest()))
+        };
+        let (_, stereo, bits) = stereo_frame();
+        let (mut plain, mut fast) = pair(2);
+        for round in 0..8 {
+            // A whole frame, then one cut short.
+            assert!(both(&mut plain, &mut fast, &stereo, bits));
+            both(&mut plain, &mut fast, &stereo[..(8 + round * 4).min(stereo.len())], bits);
+        }
+        let mut noise = Noise(0x2545_f491_4f6c_dd1d);
+        for channels in [1, 2] {
+            let (mut plain, mut fast) = pair(channels);
+            for i in 0..4000 {
+                let data = noise.bytes(1 + i % 400, i % 3);
+                both(&mut plain, &mut fast, &data, 16 + i % (data.len() * 8 + 64));
+            }
+        }
     }
 
     /// The cached tables are the ones the sizes ask for.
@@ -1639,7 +1848,7 @@ mod tests {
             let inputs: Vec<Vec<f32>> = (0..64).map(|seed| noise(n, seed)).collect();
             let mut out = vec![0f32; n];
             let rounds = 20_000;
-            let mut time = |f: fn(&[f32], &mut [f32], f32)| {
+            let mut time = |f: &dyn Fn(&[f32], &mut [f32], f32)| {
                 let mut best = f64::MAX;
                 for _ in 0..3 {
                     let started = std::time::Instant::now();
@@ -1655,11 +1864,12 @@ mod tests {
                 }
                 best
             };
-            let before = time(imdct_half_untabled);
-            let after = time(imdct_half);
+            let before = time(&imdct_half_untabled);
+            let after = time(&|i, o, s| imdct_half(i, o, s, Transform::PORTABLE));
+            let fast = time(&|i, o, s| imdct_half(i, o, s, Transform::fastest()));
             println!(
-                "n {n}: untabled {before:.0} ns, tabled {after:.0} ns, {:.1}x",
-                before / after
+                "n {n}: untabled {before:.0} ns, portable {after:.0} ns, {} {fast:.0} ns",
+                Transform::fastest().name()
             );
         }
     }
@@ -1704,12 +1914,39 @@ mod tests {
         }
     }
 
+    /// A buffer used again gives what a new one does, whatever it held: the
+    /// same bytes and positions over frames of all lengths, packet edges and
+    /// buffers that end inside a frame.
+    #[test]
+    fn a_reused_frame_buffer_reads_what_a_new_one_does() {
+        let mut noise = Noise(0x51a7_c0de_0000_0001);
+        let mut kept = vec![0xa5u8; 5000];
+        for round in 0..40 {
+            let (stream, _) = noise_stream(&mut noise, 1 + round % 6, round % 3);
+            for at in (0..stream.len() * 8 + 40).step_by(1 + round * 7) {
+                kept.resize(3000, 0xa5);
+                let into = read_frame_into(&stream, at, &mut kept);
+                let owned = read_frame(&stream, at);
+                assert_eq!(into, owned.as_ref().map(|f| FrameAt { bits: f.bits, start: f.start, next: f.next }));
+                if let Some(frame) = owned {
+                    assert_eq!(kept, frame.data);
+                }
+            }
+        }
+    }
+
     /// A valid 512-sample stereo frame exercising the tile header, scale
     /// factors, vec4 and coefficient codes, the stereo transform and the
     /// IMDCT: the decoder for it, the frame and its bits.
     fn stereo_frame() -> (Decoder, Vec<u8>, usize) {
+        stereo_frame_with(16)
+    }
+
+    /// [`stereo_frame`] with `vectors` groups of four coefficients a channel
+    /// before the run-length coded rest.
+    fn stereo_frame_with(vectors: u32) -> (Decoder, Vec<u8>, usize) {
         let c = codes();
-        let mut frame = vec![0u8; 512];
+        let mut frame = vec![0u8; 1024];
         let mut bw = 0usize;
         let put_at = |buf: &mut [u8], pos: &mut usize, bits: u32, n: u32| {
             set_bits(buf, *pos, n, bits);
@@ -1729,8 +1966,8 @@ mod tests {
         put_at(&mut frame, &mut bw, 1, 1); // ch0 transmit_coefs
         put_at(&mut frame, &mut bw, 1, 1); // ch1 transmit_coefs
         put_at(&mut frame, &mut bw, 1, 1); // transmit_num_vec_coeffs=true
-        put_at(&mut frame, &mut bw, 16, 8); // ch0 num_vec_coeffs = 64
-        put_at(&mut frame, &mut bw, 16, 8); // ch1 num_vec_coeffs = 64
+        put_at(&mut frame, &mut bw, vectors, 8); // ch0 num_vec_coeffs, in fours
+        put_at(&mut frame, &mut bw, vectors, 8); // ch1
         put_at(&mut frame, &mut bw, 0, 6); // quant_step delta=0
         put_at(&mut frame, &mut bw, 0, 3); // modifier_len=0
         put_at(&mut frame, &mut bw, 0, 1); // ch0 mod=false
@@ -1748,7 +1985,7 @@ mod tests {
         let nz_v4: u32 = [0, 4, 8, 12].into_iter().filter(|sh| (v4_sym >> sh) & 0xf != 0).count() as u32;
         for _ in 0..2 {
             put_at(&mut frame, &mut bw, 0, 1); // table=0
-            for _ in 0..16 {
+            for _ in 0..vectors {
                 put_at(&mut frame, &mut bw, v4_nz >> (32 - v4_nz_len), v4_nz_len as u32);
                 put_at(&mut frame, &mut bw, 0xA & ((1 << nz_v4) - 1), nz_v4);
             }
@@ -1856,6 +2093,81 @@ mod tests {
         println!("xma: read_frame {best_walk:.1} ns/frame | vlc {best_vlc:.2} ns/sym | decode {best_dec:.0} ns/frame");
     }
 
+    /// One packet of copies of a frame, and how many it holds.
+    fn packet_of(frame: &[u8], bits: usize) -> (Vec<u8>, usize) {
+        let count = ((PACKET_BITS - HEADER_BITS) / bits).min(63);
+        let mut data = vec![0u8; PACKET_BYTES];
+        set_bits(&mut data, 0, 6, count as u32);
+        for n in 0..count {
+            for i in 0..bits {
+                let bit = u32::from(frame[i / 8] >> (7 - i % 8) & 1);
+                set_bits(&mut data, HEADER_BITS + n * bits + i, 1, bit);
+            }
+        }
+        (data, count)
+    }
+
+    /// The whole decoder, frame extraction and decode, on stereo frames of
+    /// two densities: the portable and AVX2 transforms, each with buffers
+    /// made for every frame and with kept ones, in turn:
+    /// `cargo test --release -p larp-formats xma_decoder_cost -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "benchmark"]
+    fn xma_decoder_cost() {
+        const ROUNDS: usize = 81;
+        for vectors in [16, 64] {
+            let (_, frame, bits) = stereo_frame_with(vectors);
+            let (stream, count) = packet_of(&frame, bits);
+            let fast = Transform::fastest();
+            let variants = [(Transform::PORTABLE, false), (fast, false), (Transform::PORTABLE, true), (fast, true)];
+            let mut decoders = variants.map(|(kind, _)| Decoder::new(2, 48_000).with_transform(kind));
+            let mut times: [Vec<f64>; 4] = Default::default();
+            let mut samples: [Vec<i16>; 4] = Default::default();
+            let (mut data, mut pcm) = (Vec::new(), Vec::new());
+            for round in 0..ROUNDS {
+                for turn in 0..variants.len() {
+                    let which = (round + turn) % variants.len();
+                    let keep = variants[which].1;
+                    let started = std::time::Instant::now();
+                    for _ in 0..50 {
+                        let mut at = Some(HEADER_BITS);
+                        let mut n = 0;
+                        while let Some(from) = at {
+                            if !keep {
+                                (data, pcm) = (Vec::new(), Vec::new());
+                            }
+                            let Some(f) = read_frame_into(std::hint::black_box(&stream), from, &mut data) else {
+                                break;
+                            };
+                            pcm.clear();
+                            pcm.reserve_exact(FRAME_SAMPLES * 2);
+                            decoders[which].decode(&data, f.bits, &mut pcm).unwrap();
+                            std::hint::black_box(&pcm);
+                            at = f.next;
+                            n += 1;
+                        }
+                        assert_eq!(n, count);
+                    }
+                    times[which].push(started.elapsed().as_secs_f64() * 1e9 / (50 * count) as f64);
+                    samples[which].clone_from(&pcm);
+                }
+            }
+            assert!(samples.iter().all(|s| *s == samples[0]));
+            for ((kind, keep), times) in variants.iter().zip(&mut times) {
+                times.sort_by(f64::total_cmp);
+                println!(
+                    "xma stereo, {} coefficients by four, {}, {} buffers: median {:.0} ns/frame, p5 {:.0}, p95 {:.0}",
+                    vectors * 4,
+                    kind.name(),
+                    if *keep { "kept" } else { "new" },
+                    times[ROUNDS / 2],
+                    times[ROUNDS / 20],
+                    times[ROUNDS - 1 - ROUNDS / 20]
+                );
+            }
+        }
+    }
+
     /// Windowed MDCT blocks of a signal, put back together the way the
     /// decoder does (half IMDCT, then window and overlap), give the signal.
     #[test]
@@ -1883,7 +2195,7 @@ mod tests {
                 .collect();
             // The half output is the middle of the 2n window.
             let at = base + n / 2;
-            imdct_half(&coeffs, &mut out[at..at + n], 2.0 / n as f32);
+            imdct_half(&coeffs, &mut out[at..at + n], 2.0 / n as f32, Transform::PORTABLE);
             if block > 0 {
                 window_overlap(&mut out[at - n / 2..at + n / 2], &sine_window(n));
             }

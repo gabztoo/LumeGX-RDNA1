@@ -103,11 +103,15 @@ mod bitcode;
 /// Typed buffer accesses run on the host GPU (normalized codes, d16 data).
 #[cfg(test)]
 mod buffer_tests;
+/// The ray-tracing node test on a card and on WARP against its reference.
+#[cfg(all(test, windows))]
+mod intersect_tests;
 pub(crate) mod by_hash;
-pub use by_hash::{cascade_point, code_identity, code_key, rules_for, rules_for_code};
+pub use by_hash::{cascade_point, code_identity, code_key, fog_steps, rules_for, rules_for_code, set_title_light};
 pub mod sites;
 mod container;
 mod counted;
+mod lightwalk;
 pub mod half_check;
 #[cfg(any(feature = "host", all(test, windows)))]
 pub mod host;
@@ -116,6 +120,15 @@ mod lower;
 mod made;
 mod mesh_records;
 mod own_bits;
+pub mod parts;
+#[cfg(test)]
+mod class_tests;
+#[cfg(test)]
+mod field_tests;
+#[cfg(test)]
+mod max_tests;
+#[cfg(test)]
+mod meets_tests;
 #[cfg(test)]
 mod path_tests;
 mod rect;
@@ -134,8 +147,8 @@ use crate::{ShaderError, io, ir, resource, structure};
 pub use sampler::{StaticSampler, lod_bias};
 pub use lower::{
     bvh_fences_enabled, defer_pixel_discards, heap_first_lane, heap_nonuniform_programs, host_barycentrics, host_max_wave,
-    host_ray_queries, host_uses_wave32, set_host_amd, set_host_barycentrics, set_host_max_wave, set_host_ray_queries,
-    set_host_rdna1, set_host_rdna2,
+    host_ray_queries, host_uses_wave32, lowered_walks, node_reads, set_host_amd, set_host_barycentrics, set_host_max_wave, set_host_ray_queries,
+    set_host_rdna1, set_host_rdna2, set_host_vendor,
 };
 pub use bary::{barycentrics_gs, needs_barycentrics_gs};
 pub use mesh_records::records_corner_weights;
@@ -145,8 +158,8 @@ pub use mesh_records::{
 };
 pub use rect::rect_list_gs;
 pub use shader::{
-    BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
-    SLOT_STRIDES_COUNT, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK,
+    BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, MEMORY_PARTS, MEMORY_PART_VIEWS, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, STRUCTURE_UNIT, SLOT_SHIFTS, SLOT_STRIDES,
+    SLOT_STRIDES_COUNT, SLOT_TABLES, USER_DATA_SPACE, USER_BOX_THREADS, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_ROOT_VIEW,
     USER_VIEW_ADDRESS, USER_VIEW_BIAS, USER_VIEW_END, VIEW_CONSTANT, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, heap_view_slot, ps_nonuniform_first_lane, set_view_heap_limit, set_view_title_limit, view_heap_limit, view_title_limit,
 };
 pub use shader::{LOOP_REPORT_ENTRIES, loop_report_read, loop_report_slot};
@@ -241,6 +254,172 @@ pub fn host_half_convert(rtz: bool) -> half_check::CardHalf {
         return half_check::CardHalf::Off;
     }
     HOST_HALF_CONVERT.lock().unwrap()[usize::from(rtz)]
+}
+
+static HOST_HALF_ADDER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the card gave the console's bits by [`half_check::CardHalf::Adder`] too, set by the host
+/// behind [`set_host_half_convert`].
+pub fn set_host_half_adder(passes: bool) {
+    HOST_HALF_ADDER.store(passes, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the program of hash `h` rounds to halves by the adder where it would by the remainder
+/// (`half_check`): the listed ones on RDNA 1 whose card passed the check; `LARP_HALF_ADDER`: `0`
+/// none, `1` every program. The same bits either way. The key of a kept translation takes it for
+/// its own program ([`by_hash::rules_for`]).
+pub(crate) fn half_adder_of(h: u64) -> bool {
+    let asked = half_adder_asked();
+    lower::host_rdna1()
+        && HOST_HALF_ADDER.load(std::sync::atomic::Ordering::Relaxed)
+        && host_half_convert(false) == half_check::CardHalf::Remainder
+        && asked.unwrap_or_else(|| by_hash::half_adder_listed(h))
+}
+
+/// `LARP_HALF_ADDER`: no program, every one, or (none) the listed ones. With `Some(false)` the host
+/// need not check its card for it.
+pub fn half_adder_asked() -> Option<bool> {
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| match std::env::var("LARP_HALF_ADDER").ok().as_deref().map(str::trim) {
+        Some("0") => Some(false),
+        Some("1") => Some(true),
+        _ => None,
+    })
+}
+
+/// [`half_adder_of`] the program being translated on this thread.
+pub(crate) fn half_adder() -> bool {
+    half_adder_of(by_hash::current_hash())
+}
+
+/// Whether a listed program takes a shorter form with its switch at `value`: `1` yes, `0` no, anything
+/// else as `usual`.
+fn short_at(value: Option<&str>, usual: bool) -> bool {
+    match value.map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => usual,
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: [`class_short_of`] any program on this thread.
+    pub(crate) static TEST_CLASS_SHORT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether the shorter form of tests of a number's kind is on where `LARP_CLASS_SHORT` is not set.
+const CLASS_SHORT_USUAL: bool = true;
+
+/// Whether the program of hash `h` tests what kind of number a value is by one compare of its bits
+/// where the kinds asked for allow it (`lower::class`): the listed ones, by
+/// `LARP_CLASS_SHORT` ([`CLASS_SHORT_USUAL`]). The same answers either way. The key of a kept
+/// translation takes it for its own program ([`by_hash::rules_for`]).
+pub(crate) fn class_short_of(h: u64) -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_CLASS_SHORT.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| short_at(std::env::var("LARP_CLASS_SHORT").ok().as_deref(), CLASS_SHORT_USUAL)) && by_hash::class_test_listed(h)
+}
+
+/// [`class_short_of`] the program being translated on this thread.
+pub(crate) fn class_short() -> bool {
+    class_short_of(by_hash::current_hash())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: [`lane_short_of`] any program on this thread.
+    pub(crate) static TEST_LANE_SHORT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether the shorter form of lane numbers is on where `LARP_LANE_SHORT` is not set.
+const LANE_SHORT_USUAL: bool = true;
+
+/// Whether the program of hash `h` takes its lane's number from the wave as it is, in place of counting
+/// the bits below it in a mask that has them all: the listed ones, by `LARP_LANE_SHORT`
+/// ([`LANE_SHORT_USUAL`]). The same number either way. The key of a kept translation takes it for its own program
+/// ([`by_hash::rules_for`]).
+pub(crate) fn lane_short_of(h: u64) -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_LANE_SHORT.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| short_at(std::env::var("LARP_LANE_SHORT").ok().as_deref(), LANE_SHORT_USUAL)) && by_hash::lane_number_listed(h)
+}
+
+/// [`lane_short_of`] the program being translated on this thread.
+pub(crate) fn lane_short() -> bool {
+    lane_short_of(by_hash::current_hash())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: [`field_short_of`] any program on this thread.
+    pub(crate) static TEST_FIELD_SHORT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether the shorter form of signed bit fields is on where `LARP_FIELD_SHORT` is not set.
+const FIELD_SHORT_USUAL: bool = true;
+
+/// Whether the program of hash `h` reads a signed bit field at a fixed place by two shifts
+/// (`lower::field`): the listed ones, by `LARP_FIELD_SHORT` ([`FIELD_SHORT_USUAL`]). The same bits either
+/// way. The key of a kept translation takes it for its own program ([`by_hash::rules_for`]).
+pub(crate) fn field_short_of(h: u64) -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_FIELD_SHORT.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| short_at(std::env::var("LARP_FIELD_SHORT").ok().as_deref(), FIELD_SHORT_USUAL)) && by_hash::signed_field_listed(h)
+}
+
+/// [`field_short_of`] the program being translated on this thread.
+pub(crate) fn field_short() -> bool {
+    field_short_of(by_hash::current_hash())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: [`max_short_of`] any program on this thread.
+    pub(crate) static TEST_MAX_SHORT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether the shorter form of maxima and minima with a constant is on where `LARP_MAX_SHORT` is not set, on
+/// the cards of [`max_short_for`].
+const MAX_SHORT_USUAL: bool = true;
+
+/// Whether maxima and minima with a constant other than 0 are the host's own alone on this host
+/// (`LARP_MAX_SHORT`, [`MAX_SHORT_USUAL`]), on the cards of [`max_short_for`] alone.
+pub fn max_short_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| short_at(std::env::var("LARP_MAX_SHORT").ok().as_deref(), MAX_SHORT_USUAL)) && max_short_for(lower::host_vendor())
+}
+
+/// Whether [`max_short_on`] may be on for a card of `vendor`: NVIDIA's and Intel's. Not AMD's, where all
+/// maxima and minima are the host's own already ([`amd_native_float`]), nor one whose maker is another or
+/// could not be read, which may be an AMD card.
+pub fn max_short_for(vendor: Option<u32>) -> bool {
+    matches!(vendor, Some(0x10DE | 0x8086))
+}
+
+/// Whether the program of hash `h` leaves out the order of two zeros where one operand of a maximum or
+/// minimum is a constant other than 0 (`Lower::max_min`): the listed ones, where [`max_short_on`]. The same
+/// bits either way. The key of a kept translation takes it for its own program ([`by_hash::rules_for`]).
+pub(crate) fn max_short_of(h: u64) -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_MAX_SHORT.get() {
+        return on;
+    }
+    max_short_on() && by_hash::max_constant_listed(h)
+}
+
+/// [`max_short_of`] the program being translated on this thread.
+pub(crate) fn max_short() -> bool {
+    max_short_of(by_hash::current_hash())
 }
 
 /// Sign test in place of the wrap test on raw read offsets. On unless `LARP_SHIFT_SIGN_TEST=0`.
@@ -367,7 +546,7 @@ fn parse_structured_exits(value: &str) -> Vec<u64> {
 /// Whether the program being translated on this thread takes [`structured_exits`].
 pub(crate) fn structured_exits_here() -> bool {
     let programs = structured_exits_programs();
-    programs == [0] || programs.contains(&by_hash::current_hash())
+    programs == [0] || programs.contains(&by_hash::current_hash()) || parts::here() == Some(parts::Part::CarExits)
 }
 
 /// [`structured_exits`] for the shader cache's key: `None` when off.
@@ -386,6 +565,25 @@ thread_local! {
     pub(crate) static TEST_STRUCTURED_EXITS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
+/// Whether the program being translated is a big pixel program that kills pixels itself and gets
+/// structured regions too (`bitcode::joins`, as [`structured_exits`]; on for RX 5000 unless
+/// `LARP_KILL_SPLITS=0`, [`parts`]). Their kills lie at different depths of their branches and share exits and tails,
+/// and AMD's compiler then keeps some 45 registers more all the way (gfx1010: 229 to 185, a
+/// fifth wave, in each of the eleven lit forward programs two scenes draw). Exact either way.
+/// Other pixel programs are left alone: those of people came out longer.
+pub(crate) fn kill_splits() -> bool {
+    parts::here() == Some(parts::Part::KillSplits)
+}
+
+/// In a dword of [`HostShader::half_views`]: the program reads the typed view there, of elements
+/// of three dwords, a dword at a time (`LARP_BOX_DWORDS`, [`parts`]): element `i` as the
+/// elements `3 * i` on of a view of single dwords, which the host shows it there.
+pub const BY_DWORDS: u32 = 1 << 31;
+
+/// The instructions from which a program is one of [`kill_splits`]': below, none came near a
+/// wave more by it.
+pub(crate) const KILL_SPLITS_FROM: usize = 7000;
+
 /// Whether a lane's condition is lowered without what its way there has settled
 /// (`lower`'s `boolean_there`): in pixel programs, unless `LARP_PATH_CONDITIONS=0`. Exact
 /// either way: the switch is for telling a fault of it from another, and for measuring it.
@@ -398,6 +596,22 @@ pub fn path_conditions(pixel: bool) -> bool {
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     pixel && *ON.get_or_init(|| !std::env::var("LARP_PATH_CONDITIONS").is_ok_and(|v| v.trim() == "0"))
+}
+
+/// Whether a pixel stopped by the loop limit leaves the loop by the loop's own exit and goes on
+/// from there, as loops that end in a test do, in place of a discard (`lower`'s `loop_ends`), in
+/// the program being translated (RX 5000 unless `LARP_LOOP_EXITS=0`, [`parts`]). A program that kills nothing
+/// itself then has no discard, and AMD's compiler no killed lanes to keep. Not in a program's form for
+/// draws with a sample mask ([`translate_quad_masked`]): that one kills pixels first of all, so it keeps
+/// its first-lane reads (`bitcode::lanes`) and nothing would be won.
+pub(crate) fn loop_exits() -> bool {
+    parts::here() == Some(parts::Part::LoopExits) && !lower::quad_masked()
+}
+
+/// Whether first-lane reads of values alike in every lane are left out of the program being
+/// translated (`bitcode::lanes`; RX 5000 unless `LARP_ALIKE_READS=0`, and the programs of [`loop_exits`]).
+pub(crate) fn alike_reads_left_out() -> bool {
+    matches!(parts::here(), Some(parts::Part::AlikeReads | parts::Part::LoopExits))
 }
 
 #[cfg(test)]
@@ -498,6 +712,7 @@ pub struct HostShader {
     /// float one alike; an unsigned view carries them unchanged, and the
     /// host shows a 16-bit float or signed buffer view at these places as
     /// the unsigned format of the same layout.
+    /// A dword with [`BY_DWORDS`] in it is no place of halves.
     pub half_views: Vec<(u8, u32)>,
     /// The accesses lowered so, for the log.
     pub half_accesses: u32,
@@ -580,7 +795,9 @@ fn translate_for_host(container: &[u8]) -> Result<HostShader, ShaderError> {
     let p = crate::spill::build(&native)?;
     // Host ray queries in place of listed structure walks ([`sites`]), or misses where the
     // host has none ([`host_ray_queries`]); as before if that form does not translate.
-    if let Some(q) = sites::substituted(&c, &native, &p) {
+    // With [`lowered_walks`] every program keeps its walks.
+    let queries = if lowered_walks() { None } else { sites::substituted(&c, &native, &p) };
+    if let Some(q) = queries {
         match translate_built(&c, &native, &q) {
             Ok(shader) => return Ok(shader),
             Err(e) => sites::note(by_hash::hash(&c), &format!("translated with its walks: {e}")),
@@ -596,6 +813,55 @@ fn translate_for_host(container: &[u8]) -> Result<HostShader, ShaderError> {
 pub fn translate_quad_masked(container: &[u8]) -> Result<HostShader, ShaderError> {
     lower::with_quad_mask(|| translate(container))
 }
+
+/// [`translate`] of the title's program that lights the hits of its irradiance cache (`CS_IrradianceCache_Shade`), as the
+/// variant that lights any ray's hit: its bindings are the same, but the buffer of hit records (table entry 7 of root
+/// parameter 5) holds [`OWN_HIT_DWORDS`] dwords a ray, and neither the cache's grid nor its distances are read. Refused for
+/// every other program.
+pub fn translate_own_hits(container: &[u8]) -> Result<HostShader, ShaderError> {
+    let c = Container::parse(container)?;
+    if !by_hash::takes_own_hits(&translated_program(&c)?.code) {
+        return Err(ShaderError::Unsupported { offset: 0, what: "hits of our own for a program that is not the irradiance cache's" });
+    }
+    by_hash::with_own_hits(|| translate(container))
+}
+
+/// Whether what the host binds for `title` holds everything `own`, a variant of the same program, takes; `ours`: the table entries
+/// (root parameter, entry) the host names views of its own at when it runs the variant. What the variant no longer reads may be
+/// left out. Otherwise what differs.
+pub fn binds_within(own: &HostShader, title: &HostShader, ours: &[(u8, u32)]) -> Result<(), String> {
+    fn more<T: PartialEq + std::fmt::Debug>(what: &str, own: &[T], title: &[T]) -> Option<String> {
+        let more: Vec<_> = own.iter().filter(|v| !title.contains(v)).collect();
+        (!more.is_empty()).then(|| format!("{what} only the variant has: {more:?} (the title's: {title:?})"))
+    }
+    // (An entry of ours is a view's slot, which every handle takes.)
+    let others = |views: &[(u8, u32)], dwords: u32| -> Vec<(u8, u32)> { views.iter().copied().filter(|&(slot, at)| !ours.contains(&(slot, (at & !BY_DWORDS) / dwords))).collect() };
+    let halves = [own, title].map(|h| others(&h.half_views, 8));
+    let slots = [own, title].map(|h| others(&h.slot_views, 1));
+    let samplers = (own.samplers != title.samplers).then(|| format!("samplers: {} and the title's {}", own.samplers.len(), title.samplers.len()));
+    let found: Vec<String> = [
+        more("user data", &own.user_data, &title.user_data),
+        more("root constant views", &own.root_cbvs, &title.root_cbvs),
+        more("root buffers", &own.root_srvs, &title.root_srvs),
+        more("written root buffers", &own.root_uavs, &title.root_uavs),
+        more("views by a root constant", &own.root_indexed_views, &title.root_indexed_views),
+        more("views of halves", &halves[0], &halves[1]),
+        more("views taken as slots", &slots[0], &slots[1]),
+        samplers,
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if found.is_empty() { Ok(()) } else { Err(found.join("; ")) }
+}
+
+/// A ray's record for [`translate_own_hits`], as a typed buffer of 32-bit words: the ray's start (3 floats, in the title's axes from the camera),
+/// its way (3, of unit length), how far its hit is (10,000: none), the hit's first four bytes as the title packs them (bits 3 to
+/// 5 what goes through in sevenths, 6 to 10 and 11 to 15 the normal's octahedral y and x, 16 to 30 red, green and blue in five
+/// bits each, 31 set: a surface), its other two (the room's low six bits; its others from bit 8 on), one word not read, how far the light
+/// goes in all, from the hit over the ray's start to the eye (a lamp's light grows no more nearer to a hit than this tells),
+/// and the root of the share the cache's own light has at the hit.
+pub const OWN_HIT_DWORDS: u32 = 12;
 
 /// Runs `f` with mesh programs emitted as [`translate_mesh_records`] has them (for callers of
 /// [`emit`] that check the corpus as a host without mesh shaders would run it).
@@ -752,6 +1018,49 @@ pub fn set_learned_no_live_quads(mut programs: Vec<u64>) {
     let _ = LEARNED_NO_LIVE_QUADS.set(programs);
 }
 
+/// Whether the pixel program `hash` is made with its killed lanes leaving at the kill, by the
+/// list or by what was learned.
+fn leaves_at_kills(hash: u64) -> bool {
+    no_live_quads().takes(lower::host_is_amd(), hash)
+        || (*no_live_quads() == NoLiveQuads::ByHost && lower::host_is_amd() && learned(hash))
+}
+
+/// Whether the host's D3D12 is vkd3d-proton ([`set_host_vkd3d_proton`]).
+static HOST_VKD3D_PROTON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Says whether the host's D3D12 is vkd3d-proton, when the host device is made.
+pub fn set_host_vkd3d_proton(on: bool) {
+    HOST_VKD3D_PROTON.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// What `LARP_QUAD_GONE=own` does on this host: nothing where it is not asked for, else whether it
+/// acts. Not on AMD's own Windows driver: it keeps helper lanes past the kills of the programs
+/// that lost the card there, and that driver reads 0 for a lane that left, which does no harm.
+pub fn quad_gone_acts() -> Option<bool> {
+    lower::quad_gone::asked().then(|| HOST_VKD3D_PROTON.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// Whether the program `hash` is one whose quad reads take no value from a lane that left at a
+/// kill (`LARP_QUAD_GONE=own`; off by default). Part of the key of such a program alone
+/// ([`rules_for`]).
+fn quad_gone_own(hash: u64) -> bool {
+    quad_gone_acts() == Some(true) && quad_gone_takes(no_live_quads(), lower::host_is_amd(), hash)
+}
+
+/// The programs `LARP_QUAD_GONE` is for: those of [`DEFAULT_NO_LIVE_QUADS`], which make averages
+/// and spreads of their quad reads, while the list is the host's default. No others that
+/// leave at a kill (learned, or named by `LARP_NO_LIVE_QUADS`): where a normal is made of quad
+/// reads, two equal values make it zero, and its length a NaN.
+fn quad_gone_takes(asked: &NoLiveQuads, host_amd: bool, hash: u64) -> bool {
+    *asked == NoLiveQuads::ByHost && asked.takes(host_amd, hash)
+}
+
+/// [`translate_leaving_at_kills`] with `LARP_QUAD_GONE=own`, whatever the switch says: for tools
+/// and tests.
+pub fn translate_leaving_with_own(container: &[u8]) -> Result<HostShader, ShaderError> {
+    lower::quad_gone::with(true, || translate_leaving_at_kills(container))
+}
+
 fn learned(hash: u64) -> bool {
     LEARNED_NO_LIVE_QUADS.get().is_some_and(|l| l.binary_search(&hash).is_ok())
 }
@@ -874,10 +1183,10 @@ fn translate_built(c: &Container, native: &NativeProgram, p: &ir::Program) -> Re
         return structure::without_live_quads(|| translate_structured(c, native, p));
     }
     let h = by_hash::hash(c);
-    let takes = no_live_quads().takes(lower::host_is_amd(), h)
-        || (*no_live_quads() == NoLiveQuads::ByHost && lower::host_is_amd() && learned(h));
-    if takes && !structure::live_quad_sources(p).is_empty() {
-        return structure::without_live_quads(|| translate_structured(c, native, p));
+    if leaves_at_kills(h) && !structure::live_quad_sources(p).is_empty() {
+        return lower::quad_gone::with(quad_gone_own(h), || {
+            structure::without_live_quads(|| translate_structured(c, native, p))
+        });
     }
     match translate_structured(c, native, p) {
         Err(e) if !structure::live_quad_sources(p).is_empty() => {
@@ -943,8 +1252,29 @@ pub fn lane_reads(container: &[u8]) -> [usize; 3] {
     lower::lane_reads(&p, native.stage, native.wave64)
 }
 
-/// [`translate_built`] of one structurisation.
+/// [`translate_built`] of one program: where it stops at a lane mask read as data, once more with
+/// registers that hold a mask and then a number told apart ([`structure::with_reused_registers`]).
 fn translate_structured(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<HostShader, ShaderError> {
+    match structured_as_set(c, native, p) {
+        Err(e @ ShaderError::Unsupported { what, .. }) if what == lower::MASK_ELSEWHERE => {
+            structure::with_reused_registers(|| structured_as_set(c, native, p)).map_err(|_| e)
+        }
+        r => r,
+    }
+}
+
+/// [`translate_structured`] of one structurisation.
+fn structured_as_set(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<HostShader, ShaderError> {
+    let first = structured_once(c, native, p);
+    // With its loops over table offsets kept ([`keep_resolve_offsets`]) it does not translate: folded, rather than not at all.
+    if matches!(first, Err(ShaderError::Unsupported { .. })) && resource::keeps_offsets(native.stage) {
+        return resource::with_folded_offsets(|| structured_once(c, native, p)).or(first);
+    }
+    first
+}
+
+/// [`structured_as_set`], once.
+fn structured_once(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<HostShader, ShaderError> {
     // Structurisation first: tracing per-lane descriptors needs it (its
     // failure is reported after the earlier stages').
     let st = structure::structure(p);
@@ -974,6 +1304,38 @@ pub fn emit(
             r => r,
         }
     })
+}
+
+/// Whether a compute program keeps the console's loops over table offsets as they are: each pass takes the first waiting lane's
+/// offset, one for the wave, and serves the lanes with the same one under its own mask. On by default on an AMD RDNA 1 host
+/// ([`lower::set_host_rdna1`]), else off; `LARP_KEEP_RESOLVE_OFFSETS=0|1` overrides (part of the shader cache key, and the
+/// `resolve_offsets` revision).
+///
+/// Why: elsewhere such a loop is folded into one access at each lane's own offset, marked non-uniform
+/// ([`resource::Waterfall::loads`]), and AMD's compiler makes a loop of its own for the mark. On an RX 5700 XT that loop did not
+/// end: the programs that light the rays' hits hung the card 3 to 5 seconds into the world, and with their loops kept did not.
+/// Pixel programs have [`shader::ps_nonuniform_first_lane`] for the same; this form is exact.
+///
+/// It is asked where the loops are found ([`resource::track`]), so every form of a program tried has it. One that does not
+/// translate so is folded after all ([`structured_as_set`]).
+pub(crate) fn keep_resolve_offsets() -> bool {
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    #[cfg(test)]
+    if let Some(on) = KEEP_OFFSETS.get() {
+        return on;
+    }
+    let asked = *ASKED.get_or_init(|| match std::env::var("LARP_KEEP_RESOLVE_OFFSETS").ok().as_deref().map(str::trim) {
+        Some("1") => Some(true),
+        Some("0") => Some(false),
+        _ => None,
+    });
+    asked.unwrap_or_else(lower::host_rdna1)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`keep_resolve_offsets`] on this thread, for tests.
+    pub(crate) static KEEP_OFFSETS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// [`emit`]: the forms tried.
@@ -1668,7 +2030,21 @@ fn signature(part: &[u8]) -> Result<Vec<container::SigElement>, ShaderError> {
 
 #[cfg(test)]
 mod no_live_quads_tests {
-    use super::{DEFAULT_NO_LIVE_QUADS, NoLiveQuads, parse_no_live_quads};
+    use super::{DEFAULT_NO_LIVE_QUADS, NoLiveQuads, parse_no_live_quads, quad_gone_takes};
+
+    /// `LARP_QUAD_GONE` is for the listed programs alone, and off unless asked for.
+    #[test]
+    fn the_own_value_is_for_the_listed_programs_alone() {
+        for h in DEFAULT_NO_LIVE_QUADS {
+            assert!(quad_gone_takes(&NoLiveQuads::ByHost, true, h));
+            assert!(!quad_gone_takes(&NoLiveQuads::ByHost, false, h));
+            for other in [NoLiveQuads::All, NoLiveQuads::None, NoLiveQuads::Named(vec![h])] {
+                assert!(!quad_gone_takes(&other, true, h));
+            }
+            assert!(!quad_gone_takes(&NoLiveQuads::ByHost, true, h ^ 1));
+            assert!(!super::quad_gone_own(h));
+        }
+    }
 
     const A: u64 = 0xc10e_7d95_d826_6d2a;
     const B: u64 = 0x43fc_2af1_f709_20f1;

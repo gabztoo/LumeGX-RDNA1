@@ -131,7 +131,7 @@ static OUTSIDE: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 /// write-combined heap and the graphics heap's region 3 commit, and the
 /// latter with flags 0x27. Write-combined, GPU read-write memory that only
 /// physical pages ever back.
-const POOL: (u32, u64, u32) = (0x2040_2000, 0x23, 0x2404);
+pub(crate) const POOL: (u32, u64, u32) = (0x2040_2000, 0x23, 0x2404);
 
 /// Who made a range of [`OWNED`] the GPU's.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -285,6 +285,17 @@ impl<const INLINE: usize> RangeSet<INLINE> {
             .any(|&(b, e)| b <= at && end <= e)
     }
 
+    /// The range `at` lies in: its start and its end.
+    fn around(&self, at: usize) -> Option<(usize, usize)> {
+        let count = self.count.load(Acquire);
+        let inline = (0..count.min(INLINE)).map(|i| (self.slots[i].0.load(Relaxed), self.slots[i].1.load(Relaxed)));
+        let holds = |r: &(usize, usize)| r.0 <= at && at < r.1;
+        inline.into_iter().find(holds).or_else(|| {
+            let overflow = self.overflow.read().unwrap_or_else(|e| e.into_inner());
+            overflow.iter().copied().find(holds)
+        })
+    }
+
     /// Whether any byte of `[at, at + len)` lies inside a range; `len == 0`
     /// asks about the single byte at `at`.
     #[inline]
@@ -350,6 +361,11 @@ static WC_HEAPS: RangeSet<HEAP_INLINE> = RangeSet::new();
 #[inline]
 pub(crate) fn in_wc_heap(at: usize, len: usize) -> bool {
     WC_HEAPS.contains(at, len)
+}
+
+/// The write-combined heap's reservation `at` lies in: its start and its end.
+pub(crate) fn wc_heap_around(at: usize) -> Option<(usize, usize)> {
+    WC_HEAPS.around(at)
 }
 
 /// Whether any of `[at, at + len)` lies in the write-combined heap.

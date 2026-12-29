@@ -33,11 +33,15 @@ pub(crate) fn at_place(what: &'static str, place: &'static Location<'static>, by
     // (Not the lists, nor the textures placed in heaps that stand: thousands a second.)
     match what {
         "texture placed in a heap" | "list" | "copy list" | "host list" => {}
-        "command allocator" | "copy command allocator" | "allocator and list" => note(Kind::AllocatorMade, 0),
+        // (Said by `crate::allocators`, with its number.)
+        "command allocator" | "copy command allocator" => {}
+        "allocator and list" => note(Kind::AllocatorMade, 0),
         "heap of uploaded copies" => note(Kind::CopyHeapMade, bytes >> 10),
-        "heap of placed buffers" | "heap of indirect budgets" => note(Kind::HeapMade, bytes >> 10),
+        "heap of indirect budgets" => note(Kind::OtherHeapMade, bytes >> 10),
+        "heap of placed buffers" => note(Kind::HeapMade, bytes >> 10),
         _ => note(Kind::BufferMade, bytes >> 10),
     }
+    crate::slowframes::made(what, place, bytes);
     let site = (what, place);
     let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
     let entry = made.get_or_insert_with(HashMap::new).entry(site).or_default();

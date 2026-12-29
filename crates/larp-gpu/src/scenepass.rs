@@ -82,12 +82,19 @@ static HOST_KNOWN: AtomicBool = AtomicBool::new(false);
 /// Called by the host device's set-up right after the host's ray queries are known.
 pub(crate) fn host_known() {
     HOST_KNOWN.store(true, std::sync::atomic::Ordering::Release);
+    crate::hitloops::decide();
+}
+
+/// Whether [`host_known`] was called.
+pub(crate) fn is_host_known() -> bool {
+    HOST_KNOWN.load(std::sync::atomic::Ordering::Acquire)
 }
 
 /// Whether the pass is left out now. Decided once, at the first call after the host device is
 /// made (it says whether the host has ray queries); until then, and without a host device, the
 /// pass runs.
 pub fn left_out() -> bool {
+    if larp_shader::emit::lowered_walks() { return false; }
     static DECIDED: OnceLock<bool> = OnceLock::new();
     if let Some(&out) = DECIDED.get() {
         return out;
@@ -96,7 +103,7 @@ pub fn left_out() -> bool {
     if mode == Mode::Run {
         return *DECIDED.get_or_init(|| false);
     }
-    if !HOST_KNOWN.load(std::sync::atomic::Ordering::Acquire) {
+    if !is_host_known() {
         return false;
     }
     let structures = crate::rt::structures_wanted();

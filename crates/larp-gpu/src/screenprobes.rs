@@ -55,7 +55,7 @@ use windows::core::Interface;
 
 #[path = "screenprobes_sky.rs"]
 mod sky;
-pub(crate) use sky::{openings_on, reflections_filled};
+pub(crate) use sky::{openings_on, reflections_filled, rooms_marked};
 
 /// Entry names of the ray programs left out.
 pub(crate) const LEFT_OUT: [&str; 6] = [
@@ -107,23 +107,55 @@ fn grid(probes: u64, width: u32, height: u32) -> Option<(u32, u32)> {
     found.or((probes % u64::from(GRIDS[0].1) == 0).then_some(GRIDS[0]))
 }
 
+mod buffers;
+pub(crate) use buffers::{chosen as light_buffers_chosen, tells};
+mod bodyshade;
 mod carshade;
+mod cloth;
+pub(crate) mod cutword;
 mod histfill;
+mod inject;
 mod kept;
+mod lamppics;
+pub(crate) mod means;
+pub(crate) mod lean;
 mod lampterm;
+pub(crate) mod mirrorroom;
+#[cfg(test)]
+mod largegrid;
+mod places;
+pub(crate) mod raycap;
+mod rays;
+#[cfg(test)]
+pub(crate) use rays::tests::walked_by_the_card;
+mod rayweight;
+#[cfg(test)]
+mod rootrun;
+#[cfg(test)]
+pub(crate) use rootrun::{a_device_of_its_own, compile_all};
 mod score;
 mod simple;
+pub(crate) mod smoke;
+mod aftercut;
+pub(crate) mod mirror;
+/// The stops the simple light takes off the title's exposure in a room by day (`crate::exposure`).
+pub(crate) use simple::glare::drop_now as exposure_drop;
 mod street;
+pub(crate) mod sun;
 mod switch;
 mod tables;
 mod terms;
+pub(crate) mod title;
+pub(crate) mod titlelamps;
+pub(crate) mod bounce;
+pub(crate) mod world;
 mod traced;
 mod worldcache;
-pub(crate) use traced::whole;
 pub(crate) use score::{
     LIT_PROGRAM as SCORE_LIT_PROGRAM, after_wanted as score_after, dispatched as score_dispatched, drawn as score_drawn, on as score_on,
     upscaled as score_upscaled,
 };
+pub(crate) use bodyshade::{before as body_shade_before, dispatched as body_shade_dispatched, line as body_shade_line, wanted as body_shade_wanted};
 pub(crate) use histfill::{after_wanted as history_fill_after, dispatched as history_fill_dispatched};
 pub(crate) use worldcache::{emitters as cache_emitters, emitters_wanted as cache_emitters_wanted};
 
@@ -137,7 +169,7 @@ pub(crate) fn fast() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let kept = std::env::var("LARP_SCREEN_PROBES").is_ok_and(|v| v.trim().eq_ignore_ascii_case("title"));
-        let on = !kept && !larp_shader::emit::host_ray_queries();
+        let on = !kept && !larp_shader::emit::host_ray_queries() && !larp_shader::emit::lowered_walks();
         if on {
             tracing::info!(
                 trace = trace(),
@@ -146,6 +178,16 @@ pub(crate) fn fast() -> bool {
         }
         on
     })
+}
+
+/// Whether the simple light is chosen now.
+pub(crate) fn simple_lit() -> bool {
+    simple::on()
+}
+
+/// Whether the simple light, where it is drawn, is the flat fill and it is chosen.
+pub(crate) fn flat_fill() -> bool {
+    simple::flat::on()
 }
 
 /// Whether our pass traces the probes' light (`LARP_SCREEN_PROBES_TRACE=0`: the light is left at zero).
@@ -199,11 +241,14 @@ struct Held {
     copy: std::sync::Weak<crate::resource::HostTexture>,
     /// The frame it was bound in last.
     at: u64,
+    /// The address of the title's frame constants bound with it ([`GLOBALS_AT`]), which names the frame its list is
+    /// of; 0 where not known. (`at` is a clock that ticks on another thread while a frame's lists are recorded.)
+    of: u64,
 }
 
 impl Held {
     fn of(copy: &Arc<crate::resource::HostTexture>) -> Held {
-        Held { copy: Arc::downgrade(copy), at: crate::frame::current() }
+        Held { copy: Arc::downgrade(copy), at: crate::frame::current(), of: 0 }
     }
 }
 
@@ -211,6 +256,9 @@ impl Held {
 /// last ([`loop_share`]).
 static ALBEDO: Mutex<Option<Held>> = Mutex::new(None);
 static RESOLVED: Mutex<Option<Held>> = Mutex::new(None);
+/// What [`RESOLVED`] held when its frame ended: the title swaps the resolve's textures, and a frame's resolve can be
+/// recorded before its trace, which runs first on the card and wants this one ([`light_before`]).
+static RESOLVED_BEFORE: Mutex<Option<Held>> = Mutex::new(None);
 /// The title's sky cube of sky plus ground, as its ray misses bind it ([`sky_cube`]).
 static SKY_CUBE: Mutex<Option<Held>> = Mutex::new(None);
 
@@ -255,10 +303,16 @@ fn still_good(age: u64, pooled: bool, most: Option<u64>) -> bool {
 
 /// What `slot` holds, where it is [`still_good`].
 fn held_good(slot: &Mutex<Option<Held>>, most: Option<u64>) -> Option<Arc<crate::resource::HostTexture>> {
-    let (copy, at) = {
+    let kept = {
         let kept = slot.lock().unwrap_or_else(|e| e.into_inner());
-        kept.as_ref().and_then(|h| Some((h.copy.upgrade()?, h.at)))?
+        kept.as_ref().and_then(|h| Some((h.copy.upgrade()?, h.at)))
     };
+    good(kept, most)
+}
+
+/// A picture and the frame it was bound in last, where it is [`still_good`].
+fn good(kept: Option<(Arc<crate::resource::HostTexture>, u64)>, most: Option<u64>) -> Option<Arc<crate::resource::HostTexture>> {
+    let (copy, at) = kept?;
     let age = crate::frame::current().saturating_sub(at);
     let pooled = age != 0 && crate::poolheap::pooled(&copy.texture);
     if still_good(age, pooled, most) {
@@ -274,6 +328,47 @@ fn held_good(slot: &Mutex<Option<Held>>, most: Option<u64>) -> Option<Arc<crate:
 /// The resolved diffuse light of this frame or the last.
 fn resolved_light() -> Option<Arc<crate::resource::HostTexture>> {
     held_good(&RESOLVED, Some(RESOLVED_FRESH))
+}
+
+/// The address that names a frame ([`Held::of`]), of the frame constants' view; 0 without one.
+fn frame_of(globals: Option<&View>) -> u64 {
+    globals.and_then(words_of).map_or(0, |w| w.address)
+}
+
+/// Whether two dispatches, each by its frame constants' address and the clock, are of one frame: by the address where
+/// both have one.
+fn same_frame(a: (u64, u64), b: (u64, u64)) -> bool {
+    if a.0 != 0 && b.0 != 0 { a.0 == b.0 } else { a.1 == b.1 }
+}
+
+/// The resolved diffuse light of the frame before the trace's, whose frame constants are at `of`.
+fn light_before(of: u64) -> Option<Arc<crate::resource::HostTexture>> {
+    let now = crate::frame::current();
+    let taken = {
+        // (Both under the one lock, as [`noted_loop`] writes them: another thread can note this frame's at any moment.)
+        let last = RESOLVED.lock().unwrap_or_else(|e| e.into_inner());
+        let kept = |h: &Option<Held>| h.as_ref().and_then(|h| Some((h.copy.upgrade()?, h.at)));
+        let own = last.as_ref().is_some_and(|h| same_frame((h.of, h.at), (of, now)));
+        if let Some(h) = last.as_ref() {
+            count_loop_picks(own, own != (h.at == now), of != 0 && h.of != 0);
+        }
+        if own { kept(&RESOLVED_BEFORE.lock().unwrap_or_else(|e| e.into_inner())) } else { kept(&last) }
+    };
+    good(taken, Some(RESOLVED_FRESH))
+}
+
+/// How often the resolved light bound last was of the trace's own frame (`own`: its resolve was recorded first, and the
+/// card has not written it yet), and how often the clock alone would have said otherwise. Said at 1, 2, 4, 8... traces.
+fn count_loop_picks(own: bool, clock_wrong: bool, named: bool) {
+    static COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+    let [traces, own, clock_wrong, named] = [true, own, clock_wrong, named].map(u64::from);
+    let add = |k: usize, by: u64| COUNTS[k].fetch_add(by, Relaxed) + by;
+    let (traces, own, clock_wrong, named) = (add(0, traces), add(1, own), add(2, clock_wrong), add(3, named));
+    if traces.is_power_of_two() {
+        let (depth_changes, depth_pooled) = sky::depth_changes();
+        let list_pooled = lampterm::list_pooled();
+        tracing::info!(traces, own, clock_wrong, named, depth_changes, depth_pooled, list_pooled, "screen probes: the loop's break: `own`: how often the resolved light bound last was of the trace's own frame, and the one before was taken; `clock_wrong`: how often the frame clock would have told it wrong; `named`: told by the frame's constants");
+    }
 }
 
 /// The title's sky cube: of any age (the title draws it when it needs to), not where its memory is shared.
@@ -301,7 +396,11 @@ fn noted_loop(hash: &str, views: &Views) {
     let slot = if resolves(hash) { &RESOLVED } else { &ALBEDO };
     let mut kept = slot.lock().unwrap_or_else(|e| e.into_inner());
     let new = found.as_ref().is_some_and(|(_, t)| !kept.as_ref().is_some_and(|h| h.copy.upgrade().is_some_and(|k| Arc::ptr_eq(&k, t))));
-    *kept = found.map(|(_, t)| Held::of(&t));
+    let of = if resolves(hash) { frame_of(view(views, GLOBALS_AT.0, GLOBALS_AT.1)) } else { 0 };
+    let was = std::mem::replace(&mut *kept, found.map(|(_, t)| Held { of, ..Held::of(&t) }));
+    if resolves(hash) && was.as_ref().is_some_and(|w| !same_frame((w.of, w.at), (of, crate::frame::current()))) {
+        *RESOLVED_BEFORE.lock().unwrap_or_else(|e| e.into_inner()) = was;
+    }
     if new {
         static SAID: AtomicU64 = AtomicU64::new(0);
         if SAID.fetch_add(1, Relaxed) < 6 {
@@ -320,7 +419,10 @@ struct Words {
 
 impl Words {
     fn gpu(&self) -> u64 {
-        self.shadow.gpu(self.address)
+        let at = self.shadow.gpu(self.address);
+        #[cfg(any(test, feature = "diagnostics"))]
+        let at = crate::rootbounds::told(at, self.len);
+        at
     }
 }
 
@@ -376,6 +478,8 @@ fn image(views: &Views, slot: u8, entry: u32) -> Option<Arc<crate::resource::Hos
 
 /// The scene's depth in the table the title shares between a frame's programs (slot 0).
 const DEPTH_AT: (u8, u32) = (0, 58);
+/// The title's frame constants in that table.
+const GLOBALS_AT: (u8, u32) = (0, 28);
 
 /// Views the pass for `hash` takes from the title's shared table that the title's program does not name.
 ///
@@ -383,7 +487,13 @@ const DEPTH_AT: (u8, u32) = (0, 58);
 /// is recorded first is not the order the card runs them in. So nothing of the filter's inputs is remembered from
 /// ActivateProbes' dispatch; both bind the same table for the frame, and the filter names the rest itself.
 pub(crate) fn shared_views(hash: &str) -> &'static [(u8, u32)] {
-    if hash == FILTER { &[DEPTH_AT] } else { &[] }
+    if hash == FILTER {
+        &[DEPTH_AT]
+    } else if resolves(hash) {
+        &[GLOBALS_AT]
+    } else {
+        &[]
+    }
 }
 
 /// The frame's views the trace reads, all of the filter's own dispatch ([`shared_views`]).
@@ -403,7 +513,7 @@ fn bound(views: &Views) -> Result<Bound<'_>, &'static str> {
         depth: view(views, DEPTH_AT.0, DEPTH_AT.1).ok_or("no depth at t0+58")?,
         camera: view(views, 1, 3).ok_or("no camera at t1+3")?,
         records: view(views, 0, 35).ok_or("no records at t0+35")?,
-        globals: view(views, 0, 28),
+        globals: view(views, GLOBALS_AT.0, GLOBALS_AT.1),
     })
 }
 
@@ -480,6 +590,10 @@ struct Trace {
     lamps: Option<(Words, Words, u32)>,
     /// The title's frame constants, for the camera's eye (reprojection, the occupancy grid).
     globals: Option<Words>,
+    /// The exposure the filter weighs its rays by (`LARP_SWRT_RAY_WEIGHT`; none without it).
+    exposure: Option<Arc<crate::resource::HostTexture>>,
+    /// Their address, which names the frame ([`Held::of`]).
+    frame: u64,
 }
 
 /// The plan for a dispatch of `hash` with `views`, or why there is none.
@@ -514,6 +628,7 @@ fn traced(views: &Views, probes: u64, flags: &Words, means: &Words) -> Result<Tr
     let (depth, depth_copy) = texture_of(bound.depth).ok_or("no host texture of the depth")?;
     let camera = words_of(bound.camera).filter(|w| w.len >= 96).ok_or("no host copy of the camera")?;
     let records = words_of(bound.records).filter(|w| w.len == probes * 12).ok_or("no records of these probes")?;
+    let frame = frame_of(bound.globals);
     let globals = bound.globals.and_then(words_of).filter(|w| w.len >= 956);
     let k_now = words(views, 0, 23, false).filter(|w| w.len >= 16).ok_or("no exposure at t0+23")?;
     let k_before = words(views, 0, 38, false).filter(|w| w.len >= 16).ok_or("no exposure at t0+38")?;
@@ -541,14 +656,23 @@ fn traced(views: &Views, probes: u64, flags: &Words, means: &Words) -> Result<Tr
         depth,
         depth_copy,
         lamps,
-        globals: globals.filter(|_| reproject() || sky::occ_wanted() || worldcache::on() || simple::on()),
+        exposure: rayweight::picture(views),
+        frame,
+        globals: globals.filter(|_| crate::swrt::on() || reproject() || sky::occ_wanted() || worldcache::on() || simple::on()),
     })
 }
 
 /// A dispatch of `hash` (one [`replaced`] answers for) with the views of its
-/// tables: writes what it would have written and answers true, or answers
-/// false and the title's program runs.
-pub(crate) fn dispatched(list: &HostList, state: &mut crate::draw::State, hash: &str, views: &Views) -> bool {
+/// tables: writes what it would have written, or what it is to read ([`Done`]).
+pub(crate) fn dispatched(list: &HostList, state: &mut crate::draw::State, hash: &str, views: &Views) -> Done {
+    dispatched_as(list, state, hash, views, inject::wanted())
+}
+/// The same without the title's filter, for a frame it was fed in and could not be bound behind that: what it would have written.
+pub(crate) fn unfed(list: &HostList, state: &mut crate::draw::State, hash: &str, views: &Views) {
+    inject::told(Err("it could not be bound again"));
+    dispatched_as(list, state, hash, views, false);
+}
+fn dispatched_as(list: &HostList, state: &mut crate::draw::State, hash: &str, views: &Views, feeds: bool) -> Done {
     let _light = crate::lighting::hold();
     let plan = match plan(hash, views) {
         Ok(plan) => plan,
@@ -556,11 +680,11 @@ pub(crate) fn dispatched(list: &HostList, state: &mut crate::draw::State, hash: 
             if REFUSED.fetch_add(1, Relaxed) < 4 {
                 tracing::warn!(hash, why, "screen probes: our pass not run, the title's filter is (LARP_SCREEN_PROBES=title keeps them)");
             }
-            return false;
+            return Done::Nothing;
         }
     };
-    let Some(host) = crate::host::host() else { return false };
-    let Some(pass) = pass(&host.device) else { return false };
+    let Some(host) = crate::host::host() else { return Done::Nothing };
+    let Some(pass) = pass(&host.device) else { return Done::Nothing };
     if TAKEN.fetch_add(1, Relaxed) < 2 {
         tracing::info!(hash, probes = plan.probes, "screen probes: our pass writes the filter's outputs");
     }
@@ -578,9 +702,20 @@ pub(crate) fn dispatched(list: &HostList, state: &mut crate::draw::State, hash: 
             );
         }
     }
-    record(list, &host.device, pass, &plan);
+    let inputs = if hash == FILTER && matches!(plan.trace, Some(Ok(_))) && feeds { Some(inject::Inputs::of(list, &host.device, views, plan.probes)) } else { None };
+    let fed = record(list, state, &host.device, pass, &plan, inputs);
     state.after_foreign(list);
-    true
+    if fed { Done::Fed } else { Done::Written }
+}
+/// What became of a dispatch of the title's.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Done {
+    /// Nothing: its program runs.
+    Nothing,
+    /// Its outputs are written: its program does not run.
+    Written,
+    /// Its inputs are written: it is bound anew and runs.
+    Fed,
 }
 
 /// Our root signature, pipelines and views.
@@ -608,8 +743,9 @@ struct Pass {
     spare: ID3D12Resource,
     /// The mean colour of the sky seen (three floats, then a count), carried from frame to frame.
     sky_mean: ID3D12Resource,
-    /// Which mirror rays leave the room, a word a cell of 2 x 2 pixels ([`exits`]).
-    exits: ID3D12Resource,
+    /// Which mirror rays leave the room, a word a cell of 2 x 2 pixels ([`exits`]); none where they are made by the picture's
+    /// size ([`buffers`]).
+    exits: Option<ID3D12Resource>,
     /// The filter's working buffer and the probes it holds the texels of, made where the filter is on.
     filtered: Mutex<Option<(ID3D12Resource, u64)>>,
     /// The light store's room mean, fill, the log's zeroing and the adaptive emitters, made with
@@ -674,22 +810,46 @@ const SKY_BYTES: u64 = 256 + 64 * 64 * 16 + 96 + kept::BYTES + street::BYTES + t
 const CONSTANTS: u32 = 28;
 /// The hygiene bits of the trace's constant 24 (the shader's `HY_*`).
 const HY_RESET: u32 = 1;
+/// The slot of the trace's constants with all these bits (`hygiene`).
+const C_HYGIENE: u32 = 24;
 
 const SOURCE: &str = include_str!("screenprobes.hlsl");
-/// The same and `screenprobes_sky.hlsli` as they were before the trace was taken apart ([`traced::whole`]).
-const WHOLE_SOURCE: &str = include_str!("screenprobes/whole/trace.hlsl");
 /// The pass's source with `screenprobes_sky.hlsli` and the lamps' level pasted where they are named (the compiler
 /// is given no files), the set's opening plane and its log turned on in the text where their switches are, and the
 /// definitions of the parts that are on in front: each a text of its own, so our passes' cache keeps another entry for it.
 fn source() -> &'static str {
     static S: PerLight<String> = PerLight::new();
     S.get_or_init(|| {
-        let defined: Vec<&str> = [(traced::whole(), traced::WHOLE), (worldcache::switched(), "WORLD_CACHE"), (terms::on(), "PROBE_TERMS"), (sky::occ_own(), "OCC_OWN"), (sky::occ_start(), "OCC_START"), (sky::occ_thin(), "OCC_THIN"), (sky::occ_no_bodies(), "OCC_NO_BODIES"), (kept::on(), "KEPT_LIGHT"), (street::on(), "STREET_LIGHT"), (carshade::on(), "CAR_SHADE")]
+        let defined: Vec<&str> = [(pixel_nearest(), PIXEL_NEAREST), (worldcache::switched(), "WORLD_CACHE"), (terms::on(), "PROBE_TERMS"), (sky::occ_own(), "OCC_OWN"), (sky::occ_start(), "OCC_START"), (sky::occ_thin(), "OCC_THIN"), (sky::occ_no_bodies(), "OCC_NO_BODIES"), (kept::on(), "KEPT_LIGHT"), (kept::glow_held(), kept::GLOW_HELD), (street::on(), "STREET_LIGHT"), (street::far_on(), street::FAR_LIGHT), (carshade::on(), "CAR_SHADE"), (lean::lamps_rest(), "LAMP_REST"), (crate::swrt::on(), OWN_RAYS), (lamppics::on(), "LAMP_PICTURES"), (kept::on() && skyward_asked(std::env::var("LARP_PROBE_SKYWARD").ok().as_deref()), SKYWARD)]
             .into_iter()
             .filter_map(|(on, name)| on.then_some(name))
+            .chain(kept::trials().filter(|_| kept::on()))
+            .chain(bodyshade::passes())
             .collect();
         source_with(sky::opening_plane(), sky::opening_plane_log(), &defined)
     })
+}
+
+/// A ray's place on screen is read at the pixel it lies in, not at the one up and to the left for half of all places
+/// (`LARP_PROBE_PIXEL_NEAREST=1`, off: every light picture changes a little, and it is to be looked at first).
+const PIXEL_NEAREST: &str = "PIXEL_NEAREST";
+fn pixel_nearest() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = larp_core::switch::on_or("LARP_PROBE_PIXEL_NEAREST", false);
+        if on {
+            tracing::info!("screen probes: a ray's place is read at the pixel it lies in (LARP_PROBE_PIXEL_NEAREST=1)");
+        }
+        on
+    })
+}
+
+/// Outside by day, a way of the traced light no camera has followed to its end goes by the ways as steep, not by all of the probe's
+/// (`LARP_PROBE_SKYWARD=1`, off): between houses the ground had a quarter of its daylight. The simple light has it with `simple::solid`. Only with
+/// the light kept by place, whose passes settle the shares: unset they count as open, and a porch would be too bright.
+const SKYWARD: &str = "SKYWARD";
+fn skyward_asked(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim() == "1")
 }
 
 /// The shader and its pasted includes can have different checkout line endings. A splice
@@ -711,8 +871,7 @@ fn splice_input(text: &str) -> (String, &'static str) {
 /// (`screenprobes_cache.hlsli`), and the trace's rays that reach nothing inside read its store
 /// ([`worldcache::trace_part`]).
 fn source_with(plane: bool, log: bool, defined: &[&str]) -> String {
-    let (main, sky) = if defined.contains(&traced::WHOLE) { (WHOLE_SOURCE, include_str!("screenprobes/whole/sky.hlsli")) } else { (SOURCE, include_str!("screenprobes_sky.hlsli")) };
-    let mut text = lampterm::included(&main.replace("#include \"screenprobes_sky.hlsli\"", sky));
+    let mut text = lampterm::included(&SOURCE.replace("#include \"screenprobes_sky.hlsli\"", include_str!("screenprobes_sky.hlsli")));
     if plane {
         text = text.replace("static const bool OPEN_PLANE = false;", "static const bool OPEN_PLANE = true;");
     }
@@ -725,6 +884,9 @@ fn source_with(plane: bool, log: bool, defined: &[&str]) -> String {
     }
     if defined.contains(&"PROBE_TERMS") {
         text = terms::trace_part(&text);
+    }
+    if defined.contains(&OWN_RAYS) {
+        text = rays::marked(&text, crate::swrt::keeps("hits"));
     }
     let mut head: String = defined.iter().map(|name| format!("#define {name} 1\r\n")).collect();
     if defined.contains(&"WORLD_CACHE") {
@@ -746,10 +908,46 @@ fn source_with(plane: bool, log: bool, defined: &[&str]) -> String {
     head
 }
 
+/// The define of a text whose trace marks the rays our own rays leave alone ([`rays`]).
+const OWN_RAYS: &str = "OWN_RAYS";
+
+pub(crate) use rays::built as rays_built;
+/// Whether a pass of ours finds pictures by the title's slots.
+pub(crate) fn lamp_pictures_asked() -> bool {
+    lamppics::wanted() || means::wanted()
+}
+/// The buffer our own rays' tree lies in (`crate::swrt`).
+pub(crate) fn tree_buffer(bytes: u64) -> windows::core::Result<ID3D12Resource> {
+    stateless(&crate::host::host().ok_or_else(windows::core::Error::empty)?.device, bytes)
+}
+/// As [`buffer`], with no resource state: for one that is copied to and written by programs in one list, which only global
+/// barriers order.
+fn stateless(device: &ID3D12Device, bytes: u64) -> windows::core::Result<ID3D12Resource> {
+    let mut made: Option<ID3D12Resource> = None;
+    let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+    let desc = D3D12_RESOURCE_DESC1 {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: bytes,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        ..Default::default()
+    };
+    let device: ID3D12Device10 = device.cast()?;
+    // SAFETY: a plain creation; the out pointer is ours. (A buffer has no layout: undefined is the one to name.)
+    unsafe { device.CreateCommittedResource3(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_BARRIER_LAYOUT_UNDEFINED, None, None::<&ID3D12ProtectedResourceSession>, None, &mut made)? };
+    let made = made.ok_or_else(windows::core::Error::empty)?;
+    crate::hostmem::committed(crate::hostmem::Pool::Bind, &heap, &made);
+    Ok(made)
+}
+
 /// The exits' buffer: a word a cell of 2 x 2 pixels, for a scene of up to 3840 x 2176.
 const EXITS_BYTES: u64 = 1920 * 1088 * 4;
-/// The exits made last: cells across and down, and the frame they were made in.
-static EXITS: Mutex<Option<(u32, u32, u64)>> = Mutex::new(None);
+/// The exits made last: the buffer, cells across and down, and the frame they were made in.
+static EXITS: Mutex<Option<(ID3D12Resource, u32, u32, u64)>> = Mutex::new(None);
 
 /// Whether the reflection of rays that miss is kept whole where the pixel's mirror ray leaves the room
 /// through an opening (part of the lighting set): the floor before a door reflects the sky seen
@@ -763,27 +961,26 @@ pub(crate) fn miss_exits() -> bool {
 /// The exits the probes' pass made last, if within two frames (the title records its lists a frame apart
 /// at times, and a mask a frame old serves): the buffer (a word a cell, rows of `.1`), and the cells
 /// across and down. What it found is said once, and once more if none is found for long.
-pub(crate) fn exits() -> Option<(&'static ID3D12Resource, u32, u32)> {
+pub(crate) fn exits() -> Option<(ID3D12Resource, u32, u32)> {
     let _light = crate::lighting::hold();
-    if !miss_exits() {
+    if !miss_exits() || mirror::holds() {
         return None;
     }
     static FOUND: AtomicU64 = AtomicU64::new(0);
     static MISSED: AtomicU64 = AtomicU64::new(0);
-    let made = *EXITS.lock().unwrap_or_else(|e| e.into_inner());
+    let made = EXITS.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let now = crate::frame::current();
-    let found = made.filter(|m| now.abs_diff(m.2) <= 2);
-    let Some((across, down, frame)) = found else {
+    let at = made.as_ref().map(|m| (m.1, m.2, m.3));
+    let Some((buffer, across, down, frame)) = made.filter(|m| now.abs_diff(m.3) <= 2) else {
         if MISSED.fetch_add(1, Relaxed) == 600 {
-            tracing::warn!(made = ?made, now, "reflections' exits: none made within two frames (the set's reflections through openings); the misses' reflection is scaled everywhere");
+            tracing::warn!(made = ?at, now, "reflections' exits: none made within two frames (the set's reflections through openings); the misses' reflection is scaled everywhere");
         }
         return None;
     };
     if FOUND.fetch_add(1, Relaxed) == 0 {
         tracing::info!(across, down, frame, now, "reflections' exits: the misses' reflection is kept whole where the mirror ray leaves the room (the set's reflections through openings)");
     }
-    let host = crate::host::host()?;
-    Some((&pass(&host.device)?.exits, across, down))
+    Some((buffer, across, down))
 }
 
 /// Whether a probe ray over an opening in the picture leaves through it only once it is as deep as
@@ -820,8 +1017,13 @@ fn light_set() -> bool {
     static ON: PerLight<bool> = PerLight::new();
     *ON.get_or_init(|| {
         // Not with the simple light, which takes the place of all of it.
-        !simple::on() && std::env::var("LARP_LIGHT_SET").map_or(true, |v| !matches!(v.trim(), "0" | "off"))
+        !simple::on() && older_set(std::env::var("LARP_LIGHT_SET").ok().as_deref())
     })
+}
+
+/// What `LARP_LIGHT_SET` says: on unless `0` or `off`. (The light by our own rays is `LARP_LIGHT_RAYS`, which has nothing to do with it.)
+fn older_set(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| matches!(v.trim(), "0" | "off"))
 }
 
 /// A part of the lighting set (named for the log and the code): `set` under [`light_set`], else none.
@@ -1120,8 +1322,6 @@ fn trace_gap() -> f32 {
     LAST.lock().unwrap_or_else(|e| e.into_inner()).replace(now).map_or(0.0, |l| now.duration_since(l).as_secs_f32())
 }
 
-/// A reset asked of the upscaler since the last trace ([`lit`], [`cut_reset`]).
-static CUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Makes the pass, and the sky term's pipelines, where this run uses them (`crate::ours::warm`); whether it did.
 pub(crate) fn warm(device: &ID3D12Device) -> bool {
@@ -1132,8 +1332,27 @@ pub(crate) fn warm(device: &ID3D12Device) -> bool {
     if let Some(pass) = made {
         sky::warm(device, pass);
         histfill::warm(device, pass);
+        bodyshade::warm(device, pass);
+        rays::warm(device, pass);
+        if crate::swrttitle::on() {
+            title::passes(device, pass);
+            cloth::warm(device, pass);
+            if crate::swrtfill::on() {
+                bounce::passes(device);
+            }
+            if crate::swrtworld::on() {
+                world::passes(device);
+            }
+            if crate::swrtsun::on() {
+                sun::passes(device);
+            }
+        }
+        simple::flat::pipe(device, pass);
         simple::pipe(device, pass);
         simple::steady::pipe(device, pass);
+        lean::warm(device, pass);
+        lamppics::warm(device);
+        mirrorroom::warm(device);
     }
     made.is_some()
 }
@@ -1148,7 +1367,20 @@ pub(crate) fn make(light: crate::lighting::Light) -> bool {
     let Some(pass) = pass(&host.device) else { return false };
     sky::warm(&host.device, pass);
     histfill::warm(&host.device, pass);
-    !simple::on() || simple::pipe(&host.device, pass).is_some()
+    bodyshade::warm(&host.device, pass);
+    lean::warm(&host.device, pass);
+    lamppics::warm(&host.device);
+    !simple::on() || simple::flat::pipe(&host.device, pass).is_some() || simple::pipe(&host.device, pass).is_some()
+}
+
+/// Whether what `light` is drawn with beside its programs is there, or made at its first trace ([`buffers`]).
+pub(crate) fn buffers_there(light: crate::lighting::Light) -> bool {
+    !buffers::by_need() || light == crate::lighting::Light::Simple || buffers::there()
+}
+
+/// Makes it: whether it is there.
+pub(crate) fn buffers_made() -> bool {
+    crate::host::host().is_some_and(|host| buffers::ahead(&host.device))
 }
 
 /// The pass of the light held (`crate::lighting`).
@@ -1201,6 +1433,23 @@ fn buffer(device: &ID3D12Device, bytes: u64) -> windows::core::Result<ID3D12Reso
     crate::hostmem::committed(crate::hostmem::Pool::Bind, &heap, &made);
     Ok(made)
 }
+
+/// [`buffer`] with a name of its own, by which the report of a lost card tells it from the others near an address
+/// (`crate::bufferbook`): programs are given these by address alone, and nothing stops a read past the end.
+fn buffer_for(device: &ID3D12Device, what: &str, bytes: u64) -> windows::core::Result<ID3D12Resource> {
+    let made = buffer(device, bytes)?;
+    crate::host::name(&made, || format!("our light ({:?}): {what}", crate::lighting::now()));
+    Ok(made)
+}
+
+/// The bytes of the buffer bound for the root views a pass leaves out. No pass is to read one, and `crate::rootreads` holds the
+/// programs to it; but a root view has no end, and what such a read met behind 256 bytes was, on some days, nobody's memory, which
+/// costs the card. So it is as long as the furthest a program of ours reckons a place without what it was made for: the vehicles'
+/// shade a tile a row of the tallest picture there can be ([`histfill`]), and the title's 384 lamps of 512 bytes.
+const SPARE_BYTES: u64 = {
+    let (rows, lamps) = (80 + 8 * (D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION as u64 + 1), 384 * 512);
+    (if rows > lamps { rows } else { lamps }).next_multiple_of(65536)
+};
 
 impl Pass {
     #[cfg(test)]
@@ -1304,10 +1553,11 @@ impl Pass {
             let step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
             let cpu = views.GetCPUDescriptorHandleForHeapStart().ptr;
             let gpu = views.GetGPUDescriptorHandleForHeapStart().ptr;
-            let spare = buffer(device, 256)?;
-            let sky_mean = buffer(device, SKY_BYTES)?;
-            let exits = buffer(device, if miss_exits() { EXITS_BYTES } else { 256 })?;
-            let filtered = Mutex::new(if filter_on() { Some((buffer(device, FILTER_PROBES * 64 * 8)?, FILTER_PROBES)) } else { None });
+            let spare = buffer_for(device, "spare for views a pass leaves out", SPARE_BYTES)?;
+            let sky_mean = buffers::keeps(device)?;
+            let whole = !buffers::by_need();
+            let exits = if miss_exits() && whole { Some(buffers::counted(device, buffers::EXIT, EXITS_BYTES)?) } else { None };
+            let filtered = Mutex::new(if filter_on() && whole { Some((buffers::counted(device, buffers::FILTERS, FILTER_PROBES * 64 * 8)?, FILTER_PROBES)) } else { None });
             let cache = worldcache::pipelines(device, &root, &root_bytes);
             let kept = kept::made(device, &root, &root_bytes);
             let cars = carshade::pipeline(device, &root, &root_bytes);
@@ -1319,11 +1569,14 @@ impl Pass {
     /// The filter's working buffer for `probes` probes, made larger once where a quality or a screen has more (the lists
     /// that use the one before keep it); none where the filter is off or the memory is not to be had.
     fn filter_words(&self, device: &ID3D12Device, probes: u64) -> Option<ID3D12Resource> {
+        if buffers::by_need() {
+            return buffers::filter(device, probes, false);
+        }
         let mut kept = self.filtered.lock().unwrap_or_else(|e| e.into_inner());
         let have = kept.as_ref()?.1;
         let room = filter_room(have, probes);
         if let Some(room) = room.filter(|r| *r != have)
-            && let Ok(made) = buffer(device, room * 64 * 8)
+            && let Ok(made) = buffers::counted(device, buffers::FILTERS, room * 64 * 8)
         {
             tracing::info!(probes, room, "screen probes: a larger buffer for the probes' filter (more probes than before)");
             *kept = Some((made, room));
@@ -1459,8 +1712,9 @@ unsafe fn bind(l: &ID3D12GraphicsCommandList, pass: &Pass, table: u64, views: &[
 }
 
 /// Records `plan` into `list`, between global barriers.
-fn record(list: &HostList, device: &ID3D12Device, pass: &Pass, plan: &Plan) {
-    let Ok(list7) = list.list().cast::<ID3D12GraphicsCommandList7>() else { return };
+/// Whether the title's filter has its inputs of us (`inputs`) and is to run behind this.
+fn record(list: &HostList, state: &mut crate::draw::State, device: &ID3D12Device, pass: &Pass, plan: &Plan, inputs: Option<Result<inject::Inputs, &'static str>>) -> bool {
+    let Ok(list7) = list.list().cast::<ID3D12GraphicsCommandList7>() else { return false };
     let (cpu, table) = pass.table_for(list, device);
     let at = |k: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu + (k * pass.step) as usize };
     crate::cardzones::own(list, "layer: screen probes written");
@@ -1497,12 +1751,14 @@ fn record(list: &HostList, device: &ID3D12Device, pass: &Pass, plan: &Plan) {
             list.keep(&texture.texture);
         }
     }
+    let mut fed = false;
     if let Some(Ok(t)) = &plan.trace {
         barrier(&list7, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING);
-        traced_pass(list, device, pass, &list7, t, plan.probes, table, at);
+        fed = traced_pass(list, state, device, pass, &list7, t, plan.probes, table, at, inputs);
     }
     barrier(&list7, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_ALL_SHADING);
     list.keep(&pass.spare);
+    fed
 }
 
 /// Whether a ray of a probe inside a room also leaves through an opening that shows a surface outside
@@ -1522,10 +1778,12 @@ fn exit_deep() -> bool {
     *ON.get_or_init(|| switch("exit deep", "1").is_some_and(|v| v.trim() == "1"))
 }
 
-/// The placement and the trace, after the fills and the image's clear (the image's view is in the table's slot 3).
+/// The placement and the trace, after the fills and the image's clear (the image's view is in the table's slot 3). Whether the title's
+/// filter is to run behind it, over the rays that `inputs` hold then.
 #[allow(clippy::too_many_arguments)]
 fn traced_pass(
     list: &HostList,
+    state: &mut crate::draw::State,
     device: &ID3D12Device,
     pass: &Pass,
     list7: &ID3D12GraphicsCommandList7,
@@ -1533,36 +1791,69 @@ fn traced_pass(
     probes: u64,
     table: u64,
     at: impl Fn(u32) -> D3D12_CPU_DESCRIPTOR_HANDLE,
-) {
+    inputs: Option<Result<inject::Inputs, &'static str>>,
+) -> bool {
+    let mut fed = false;
     // SAFETY: a live resource.
     let d = unsafe { t.depth_copy.texture.GetDesc() };
     let Some((depth_format, stencil_format)) = depth_views(d.Format) else {
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| tracing::warn!(format = d.Format.0, "screen probes: the scene's depth is of a format not read; no trace"));
-        return;
+        return false;
     };
+    if let Some(pipe) = simple::flat::pipe(device, pass) {
+        simple::flat::record(list, device, pass, pipe, list7, t, probes, table, at);
+        return false;
+    }
     let (width, height) = (d.Width as u32, d.Height);
     let history = HISTORY.lock().unwrap_or_else(|e| e.into_inner());
     let history = history.as_ref().filter(|h| h.width == width.div_ceil(2) && h.height == height.div_ceil(2));
     // The first trace since the light was switched: it starts with nothing kept, and as after a cut, as the run's first does.
     let (begun, switched) = switch::began();
+    // A camera cut since the last trace: the colour kept is of the view before it (and lit by its probes).
+    let gap = trace_gap();
+    if gap > GAP_CUT {
+        world::anew();
+    }
+    // (By the title's word in the cut's own frame, by the upscaler's alone in the one after.)
+    let word = cutword::now();
+    let told = cutword::WORD.lock().unwrap_or_else(|e| e.into_inner()).trace(word, crate::frame::current());
+    if told.own && told.drops {
+        world::anew();
+    }
+    let resets = cut_reset() || simple::on();
+    let own_frame = resets && told.own;
+    // (A clock set on: what is kept of places is of another hour too, not only what is kept of the view.)
+    let switched = switched || (own_frame && told.drops && word.is_some_and(|w| w.sun));
     if switched {
         switch::cleared(list, device, pass, list7);
     }
-    // A camera cut since the last trace: the colour kept is of the view before it (and lit by its probes).
-    let gap = trace_gap();
-    let cut = begun || ((cut_reset() || simple::on()) && CUT.swap(false, Relaxed)) || (robust() && gap > GAP_CUT);
+    let cut = begun || (resets && told.drops) || (robust() && gap > GAP_CUT);
+    if cut {
+        let by = if begun {
+            aftercut::By::Light
+        } else if robust() && gap > GAP_CUT {
+            aftercut::By::Gap
+        } else if own_frame && word.is_some_and(|w| w.title) {
+            aftercut::By::Title
+        } else if own_frame {
+            aftercut::By::Sun
+        } else {
+            aftercut::By::Picture
+        };
+        aftercut::cut(by, word);
+    }
     // The trace's camera, and whether it only reads the kept state (away from the main view).
-    let eye = if robust() || sky::occ_wanted() || simple::on() { t.globals.as_ref().and_then(eye_of) } else { None };
+    let eye = if crate::swrt::on() || robust() || sky::occ_wanted() || simple::on() { t.globals.as_ref().and_then(eye_of) } else { None };
     static MAIN: Mutex<MainEye> = Mutex::new(MainEye { at: None, away: 0 });
-    let hold = (robust() || simple::on()) && MAIN.lock().unwrap_or_else(|e| e.into_inner()).hold(eye, cut);
+    let hold = (robust() || simple::on()) && MAIN.lock().unwrap_or_else(|e| e.into_inner()).hold(eye, cut || own_frame);
     // The occupancy grid's window moves only when the camera's cell does: its scroll is left out otherwise.
     static OCC_WINDOW_CELL: Mutex<Option<[i64; 3]>> = Mutex::new(None);
     let cell = eye.map(|e| e.map(|c| (c / sky::OCC_CELL).floor() as i64));
     let scroll = hold || cell.is_none() || OCC_WINDOW_CELL.lock().unwrap_or_else(|e| e.into_inner()).replace(cell.unwrap_or_default()) != cell || switched;
     // What keeps light by its place reads the kept colour after a cut too (it is the cut's own frame): without it the
-    // frame had nothing to light the probes by.
-    let kept_history = history.is_some_and(|h| crate::queue::presented().saturating_sub(h.frame) <= 2);
+    // frame had nothing to light the probes by. Not where that is of before the cut, by the title's word.
+    let kept_history = !(resets && told.blind) && history.is_some_and(|h| crate::queue::presented().saturating_sub(h.frame) <= 2);
     let have_history = (!cut || simple::on()) && kept_history;
     let (history_w, history_h) = history.map_or((0, 0), |h| (h.width, h.height));
     let (tile, sets) = t.grid;
@@ -1584,7 +1875,7 @@ fn traced_pass(
         hygiene |= HY_REPROJECT | if t.globals.is_some() { HY_EYE } else { 0 };
     }
     // The loop's break: the G-buffer's colour and the resolved diffuse light, where both are bound and alive.
-    let own = if loop_share() > 0.0 { held(&ALBEDO).zip(resolved_light()) } else { None };
+    let own = if loop_share() > 0.0 { held(&ALBEDO).zip(light_before(t.frame)) } else { None };
     if own.is_some() {
         hygiene |= HY_LOOP;
     }
@@ -1609,8 +1900,13 @@ fn traced_pass(
     if filtered.is_some() {
         hygiene |= if radius >= 2 { HY_FILTER2 } else { HY_FILTER1 };
     } else if filter_on() && radius > 0 {
-        static SAID: std::sync::Once = std::sync::Once::new();
-        SAID.call_once(|| tracing::warn!(probes, most = FILTER_MOST, "screen probes: more probes than the filter's buffer holds; not filtered (the set's probe filter)"));
+        static MANY: std::sync::Once = std::sync::Once::new();
+        static NO_ROOM: std::sync::Once = std::sync::Once::new();
+        if probes > FILTER_MOST {
+            MANY.call_once(|| tracing::warn!(probes, most = FILTER_MOST, "screen probes: more probes than the filter's buffer holds; not filtered (the set's probe filter)"));
+        } else {
+            NO_ROOM.call_once(|| tracing::warn!(probes, "screen probes: no card memory for the filter's buffer; the light is grainy until a later try has it (the set's probe filter; said once)"));
+        }
     }
     if reject_fill() {
         hygiene |= HY_REJECT_FILL;
@@ -1635,7 +1931,7 @@ fn traced_pass(
     if keeps.is_some() {
         hygiene |= kept::HY_KEPT;
     }
-    hygiene |= simple::mend_bit();
+    hygiene |= simple::mend_bit() | simple::glare::bit() | simple::looks_again(kept_history, hold);
     // The street's light by place, likewise; it needs the cube for the time of day.
     let street = pass.street.as_ref().filter(|_| !simple::on() && keeps.is_some() && cube.is_some());
     if street.is_some() {
@@ -1699,7 +1995,7 @@ fn traced_pass(
             )
         });
     }
-    let constants: [u32; CONSTANTS as usize] = [
+    let mut constants: [u32; CONSTANTS as usize] = [
         // The frame, for the passes that draw a number by it (the fills set their own value here).
         crate::frame::current() as u32,
         // The fills' count (the trace reads none here).
@@ -1780,6 +2076,14 @@ fn traced_pass(
     sky::note_depth(&t.depth_copy);
     // What the placement writes in the records reaches the title's readers after the list.
     t.records.shadow.gpu_writes(list, t.records.address, t.records.len);
+    // What each lamp's pictures let through, for the lamps' level and our own rays (the title's heap is bound for it, ours after).
+    if let Some(lamps) = t.lamps.as_ref().filter(|_| (lamp_inputs.is_some() || crate::swrt::on()) && !hold && lamppics::on()) {
+        lamppics::record(list, device, lamps, sky, constants[0]);
+    }
+    // The colours of the materials our rays meet, where the title lights them.
+    if !hold {
+        means::record(list, device);
+    }
     let l = &list.list();
     // SAFETY: an open list; slots of our heap; live buffers and textures the
     // list holds; our heap, root signature and pipelines.
@@ -1804,6 +2108,12 @@ fn traced_pass(
             device.CreateShaderResourceView(&albedo_copy.texture, Some(&srv(DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, 0)), at(5));
             list.keep(&albedo_copy.texture);
         }
+        // (Nothing else reads this slot in the trace.)
+        if let Some(exposure) = &t.exposure {
+            crate::list::reads_kept(list, exposure);
+            device.CreateShaderResourceView(&exposure.texture, Some(&srv(rayweight::FORMAT, 0)), at(rayweight::SLOT));
+            list.keep(&exposure.texture);
+        }
         if let Some(i) = &lamp_inputs {
             lampterm::bind(list, device, i, at(10), at(12));
         }
@@ -1825,7 +2135,38 @@ fn traced_pass(
         l.Dispatch(tiles.div_ceil(64), 1, 1);
     }
     barrier(list7, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING);
-    if room_level && !hold {
+    // Our own rays inside rooms come after the trace, and before it say which probes are traced.
+    let own_rays = filtered.is_some() && crate::swrt::on() && !hold && !simple::on() && probes <= traced::LISTED && eye.is_some() && t.globals.is_some();
+    // What they meet is lit by the title (`LARP_SWRT_LIGHT=title`): then nothing else lights the rooms.
+    if own_rays {
+        crate::swrt::eye(eye);
+        rays::at_once(list, list7);
+    }
+    let titles = if own_rays { title::ready(device, pass, state) } else { None };
+    let rays_step = if titles.is_some() { rays::run_titles() } else { rays::run(own_rays) };
+    let rays_run = rays_step == rays::Step::Rays;
+    let titles = titles.filter(|_| rays_run);
+    if cut {
+        crate::swrtevery::anew();
+    }
+    if !hold {
+        title::traced(titles.is_some(), simple::on());
+    }
+    // Every probe's own rays, in place of the trace and of what is kept on surfaces (`crate::swrtevery`).
+    crate::lowhistory::tell(width, height);
+    let every = if titles.is_some() { crate::swrtevery::rays_of(crate::swrtevery::wanted(), crate::swrtevery::taken_anew()) } else { None };
+    if own_rays {
+        title::told(titles.is_some(), state.shade_pipeline().is_some());
+    }
+    // (No trace looks at the rooms' probes then: what air they stand in is told as they are listed.)
+    if titles.is_some() && keeps.is_some() {
+        constants[C_HYGIENE as usize] |= kept::HY_ROOMS_OURS;
+        // SAFETY: an open list with our root signature bound.
+        unsafe { l.SetComputeRoot32BitConstant(P_CONSTANTS, constants[C_HYGIENE as usize], C_HYGIENE) };
+    }
+    // (With the title's light in this frame's rooms, and nothing else in view, these three have no reader.)
+    let indoors = titles.is_some() && title::rests();
+    if room_level && !hold && !indoors {
         // The room's level from this frame's placed probes, before the trace reads it.
         crate::cardzones::own(list, "layer: screen probes, room level");
         // SAFETY: as above.
@@ -1843,34 +2184,102 @@ fn traced_pass(
         // SAFETY: an open list with our root signature bound; live buffers.
         unsafe { l.SetComputeRootUnorderedAccessView(P_WORDS, filtered.unwrap_or(&pass.spare).GetGPUVirtualAddress()) };
     }
-    sky::fill(&g4, list, list7, width, height, scroll, hygiene & HY_OCC_QUICK != 0);
+    let grid = sky::fill(&g4, list, list7, width, height, scroll, hygiene & HY_OCC_QUICK != 0);
+    if grid && !hold && let Some(eye) = eye {
+        // SAFETY: a live buffer.
+        let lamps = views.iter().find(|v| v.0 == P_LAMPS).map_or_else(|| unsafe { pass.spare.GetGPUVirtualAddress() }, |v| v.1);
+        bodyshade::known(list, list7, device, pass, eye, lamps);
+    }
     if let Some(s) = street.filter(|_| !hold) {
         crate::cardzones::own(list, "layer: screen probes, street light");
         s.record(l, || barrier(list7, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING));
     }
     if let Some(k) = keeps.filter(|_| !hold) {
         crate::cardzones::own(list, "layer: screen probes, light kept by place");
-        k.record(l, (width, height), hygiene & HY_RESET != 0, || barrier(list7, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING));
+        // SAFETY: a live buffer.
+        let words = unsafe { filtered.unwrap_or(&pass.spare).GetGPUVirtualAddress() };
+        k.record(l, list7, (width, height), hygiene & HY_RESET != 0, !indoors, words, || barrier(list7, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING));
     }
     crate::cardzones::own(list, "layer: screen probes, trace");
+    if crate::swrt::on() && !rays_run {
+        rays::alone(l);
+    }
+    // SAFETY: a live buffer.
+    let before = views.iter().find(|v| v.0 == worldcache::P_TARGET).map_or(unsafe { pass.spare.GetGPUVirtualAddress() }, |v| v.1);
     // The simple light writes every probe itself, in the trace's place.
     // SAFETY: as above.
     unsafe {
         if let Some(pipe) = simple::pipe(device, pass) {
+            crate::cardzones::own(list, "layer: screen probes, simple light");
             if let Some(level) = simple::steady::pipe(device, pass) {
                 l.SetPipelineState(level);
                 l.Dispatch(1, 1, 1);
                 barrier(list7, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING);
             }
-            l.SetPipelineState(pipe);
-            let (x, y) = probe_groups(probes);
-            l.Dispatch(x, y, 1);
+            let words = filtered.unwrap_or(&pass.spare).GetGPUVirtualAddress();
+            pipe.record(l, list7, probes, (&pass.trace.args, &pass.trace.dispatch), words, || barrier(list7, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING));
         } else {
             let words = filtered.unwrap_or(&pass.spare).GetGPUVirtualAddress();
-            pass.trace.record(l, list7, probes, words, || barrier(list7, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING));
+            let wait = || barrier(list7, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING);
+            pass.trace.record(l, list7, probes, words, if every.is_some() { 3 } else { usize::from(titles.is_some()) }, wait, || {
+                if rays_run && every.is_none() {
+                    rays::pick(list, device, pass, list7, words, probes, before, titles.map(|t| t.0));
+                }
+            });
         }
     }
-    if filtered.is_some() {
+    if crate::swrt::on() {
+        rays::told(l);
+    }
+    // Our own rays inside rooms, for those the trace found nothing for (the filter's buffer holds them).
+    if let Some(f) = filtered.filter(|_| own_rays) {
+        crate::swrt::eye(eye);
+        let lamps = t.lamps.as_ref().map_or(0, |l| l.2);
+        // SAFETY: our live buffer.
+        let words = unsafe { f.GetGPUVirtualAddress() };
+        // SAFETY: an open list; our heap, root signature and live buffers, as set above.
+        let again = || unsafe {
+            bind(l, pass, table, &views);
+            l.SetComputeRoot32BitConstants(P_CONSTANTS, CONSTANTS, constants.as_ptr().cast(), 0);
+            l.SetComputeRoot32BitConstants(P_G4, G4_CONSTANTS, g4.constants.as_ptr().cast(), 0);
+        };
+        let of = |p: u32| views.iter().find(|v| v.0 == p).map_or(0, |v| v.1);
+        let turn = t.globals.as_ref().filter(|_| crate::swrtworld::on()).and_then(world::turn_of);
+        if let (Some(globals), Some(turn)) = (&t.globals, turn) {
+            mirror::note(globals, turn);
+        }
+        let constants_bytes = t.globals.as_ref().map_or(0, |g| g.len);
+        let inputs = inputs.filter(|_| every.is_some());
+        let title = titles.map(|t| title::Frame::new(t, state, &again, (of(P_MEANS), of(P_GLOBALS), turn), at(11), (probes, constants_bytes, cube.as_ref())).keeping(matches!(inputs, Some(Ok(_)))));
+        let lit = rays::record(list, device, pass, list7, lamps, words, before, (width, height), probes, rays_step, every, title);
+        if lit && let Some(inputs) = &inputs {
+            // The rays as they are to what the title's filter reads, which then runs in our filter's place.
+            if let (Ok(to), Some(rays)) = (inputs, every) {
+                inject::record(list, device, list7, to, t, (probes, rays.each, words));
+                again();
+                fed = true;
+            }
+            inject::told(inputs.as_ref().map(|_| ()).map_err(|why| *why));
+        }
+        if every.is_some() && !lit {
+            // Not one probe has rays then: the whole frame is traced as without them, and the next with them starts anew.
+            crate::swrtevery::anew();
+            crate::swrtevery::failed();
+            again();
+            let wait = || barrier(list7, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING);
+            wait();
+            // SAFETY: as above.
+            unsafe {
+                l.SetComputeRootUnorderedAccessView(P_WORDS, words);
+                l.SetComputeRoot32BitConstant(P_CONSTANTS, constants[C_HYGIENE as usize] & !kept::HY_ROOMS_OURS, C_HYGIENE);
+                pass.trace.record(l, list7, probes, words, 0, wait, || ());
+                l.SetComputeRoot32BitConstant(P_CONSTANTS, constants[C_HYGIENE as usize], C_HYGIENE);
+            }
+        }
+    } else if crate::swrt::on() {
+        rays::copies(list, list7);
+    }
+    if filtered.is_some() && !fed {
         // The filter reads every probe's texels the trace wrote.
         barrier(list7, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING);
         crate::cardzones::own(list, "layer: screen probes, filter");
@@ -1880,17 +2289,26 @@ fn traced_pass(
             let (x, y) = probe_groups(probes);
             l.Dispatch(x, y, 1);
         }
+        // SAFETY: our live buffer.
+        cloth::mix(list, device, pass, list7, filtered.map_or(0, |f| unsafe { f.GetGPUVirtualAddress() }));
     }
     if simple::on() {
         simple::steady::after(list, device, pass, list7);
-        simple::after(list, device, pass, list7);
+        simple::glare::after(list, device, pass, list7, g4.constants[0] >> 8, cut);
     }
+    simple::after(list, device, pass, list7);
     // The probes' light by term (LARP_PROBE_TERMS_LOG), on the trace that counted: copied back and set to zero.
     if constants[22] != 0 {
         barrier(list7, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING);
         terms::after(list, pass, list7, constants[0]);
     }
-    if reproject() && history.is_some() && !hold {
+    let keep_view = reproject() && history.is_some() && !hold;
+    let by_box = lean::exits(device, pass, stencil_format.is_some() && !mirror::holds());
+    if let Some(pipes) = by_box {
+        crate::cardzones::own(list, "layer: screen probes, view kept");
+        // SAFETY: as above.
+        unsafe { lean::rows(l, list7, pipes, &constants, keep_view) };
+    } else if keep_view {
         // This frame's view and depth kept for the next frame's reprojection (after the trace has read last frame's).
         barrier(list7, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING);
         crate::cardzones::own(list, "layer: screen probes, view kept");
@@ -1901,21 +2319,31 @@ fn traced_pass(
         }
     }
     let (across, down) = (width.div_ceil(2), height.div_ceil(2));
-    if miss_exits() && stencil_format.is_some() && u64::from(across) * u64::from(down) * 4 <= EXITS_BYTES {
+    let bytes = buffers::exits_bytes(width, height);
+    if miss_exits()
+        && !mirror::holds()
+        && stencil_format.is_some()
+        && bytes <= EXITS_BYTES
+        && let Some(exits) = pass.exits.clone().or_else(|| buffers::exits(device, bytes, false))
+    {
         crate::cardzones::own(list, "layer: screen probes, mirror rays' exits");
         // SAFETY: as above; our live buffer.
         unsafe {
-            l.SetComputeRootUnorderedAccessView(P_WORDS, pass.exits.GetGPUVirtualAddress());
+            l.SetComputeRootUnorderedAccessView(P_WORDS, exits.GetGPUVirtualAddress());
             l.SetPipelineState(&pass.reflect);
+            if let Some(pipes) = by_box {
+                l.SetPipelineState(&pipes[2]);
+            }
             l.Dispatch(across.div_ceil(8), down.div_ceil(8), 1);
         }
-        list.keep(&pass.exits);
-        *EXITS.lock().unwrap_or_else(|e| e.into_inner()) = Some((across, down, crate::frame::current()));
+        list.keep(&exits);
+        *EXITS.lock().unwrap_or_else(|e| e.into_inner()) = Some((exits, across, down, crate::frame::current()));
     }
+    buffers::traced(width, height, probes);
     // The opening plane's log: the openings' words the trace wrote.
     sky::plane_log(&g4, list, list7, constants[0]);
     // The title's world cache from this trace's probes (LARP_PROBE_WORLD_CACHE), with the views above still bound.
-    if !hold {
+    if !hold && !indoors {
         worldcache::fill(list, pass, list7);
     }
     for w in [&t.camera, &t.k_now, &t.k_before, &t.records, &t.means, &t.flags] {
@@ -1923,13 +2351,14 @@ fn traced_pass(
     }
     list.keep(&t.depth_copy.texture);
     list.keep(&pass.sky_mean);
+    fed
 }
 
 /// Steps of a ray, and how far it reaches in metres (the steps closer together near the probe).
 const STEPS: u32 = 16;
 const REACH: f32 = 6.0;
 /// The stencil bit the title marks a pixel inside a room with.
-const INTERIOR_BITS: u32 = 0x08;
+pub(crate) const INTERIOR_BITS: u32 = 0x08;
 
 /// The upscaler's colour this frame (`crate::dlss`, `crate::fsr`; the title's resource): kept at half size for
 /// the next frame's trace. `reset`: the title asked the upscaler for a reset this frame (a camera cut).
@@ -1938,11 +2367,19 @@ pub(crate) fn lit(list: &HostList, state: &mut crate::draw::State, colour: This,
         return;
     }
     let _light = crate::lighting::hold();
+    // (The flat fill reads no picture.)
+    if simple::flat::on() {
+        return;
+    }
+    // (Nothing, where the trace of this frame was told of the cut by the title's own word.)
+    let reset = reset && cutword::WORD.lock().unwrap_or_else(|e| e.into_inner()).picture(cutword::now(), crate::frame::current());
+    if reset {
+        world::anew();
+    }
     if reset && (cut_reset() || simple::on()) {
-        CUT.store(true, Relaxed);
         static CUTS: AtomicU64 = AtomicU64::new(0);
-        if CUTS.fetch_add(1, Relaxed) < 4 {
-            tracing::info!("screen probes: a camera cut; the next trace reads no kept colour and drops the kept means (the set's cut reset)");
+        if CUTS.fetch_add(1, Relaxed) < 200 {
+            tracing::info!(frame = crate::frame::current(), "screen probes: a camera cut by the upscaler's reset alone; the next trace reads no kept colour and drops the kept means (the set's cut reset)");
         }
     }
     let Some(copy) = crate::resource::host_copy_made(colour) else { return };
@@ -1992,6 +2429,7 @@ pub(crate) fn lit(list: &HostList, state: &mut crate::draw::State, colour: This,
     list.keep(&history.texture);
     list.keep(&pass.spare);
     history.frame = crate::queue::presented();
+    cutword::WORD.lock().unwrap_or_else(|e| e.into_inner()).sees();
     state.after_foreign(list);
 }
 
@@ -2059,6 +2497,14 @@ fn history_texture(device: &ID3D12Device, width: u32, height: u32) -> Option<ID3
 
 #[cfg(test)]
 mod tests {
+    /// `LARP_LIGHT_SET` keeps its meaning beside `LARP_LIGHT_RAYS`: on, unless `0` or `off`.
+    #[test]
+    fn the_older_lighting_set_is_as_it_was() {
+        assert!([None, Some("1"), Some(""), Some("title")].into_iter().all(super::older_set));
+        assert!([Some("0"), Some("off"), Some(" 0 ")].into_iter().all(|v| !super::older_set(v)));
+        assert!(!include_str!("lightset.rs").contains("LARP_LIGHT_SET"), "the set by our rays does not read it");
+    }
+
     #[test]
     fn trace_splices_survive_mixed_include_endings() {
         let lf = super::source_with(false, false, &[]).replace("\r\n", "\n");
@@ -2187,6 +2633,9 @@ mod tests {
         assert!(still_good(0, false, Some(RESOLVED_FRESH)) && still_good(RESOLVED_FRESH, false, Some(RESOLVED_FRESH)));
         assert!(!still_good(RESOLVED_FRESH + 1, false, Some(RESOLVED_FRESH)));
         assert!(still_good(10_000, false, None));
+        // One frame by its constants' address, whatever the clock did meanwhile; by the clock where one has none.
+        assert!(same_frame((64, 7), (64, 8)) && !same_frame((64, 7), (128, 7)));
+        assert!(same_frame((0, 7), (64, 7)) && !same_frame((0, 7), (64, 8)));
         // In shared memory: in its own frame alone.
         assert!(still_good(0, true, None) && !still_good(1, true, None) && !still_good(1, true, Some(RESOLVED_FRESH)));
     }
@@ -2228,8 +2677,7 @@ mod tests {
 
     #[test]
     fn the_passes_entries_compile() {
-        const COMMON: usize = 14;
-        let entries: [_; COMMON] = [
+        let entries = [
             s!("fill"),
             s!("clear"),
             s!("lit"),
@@ -2244,16 +2692,16 @@ mod tests {
             s!("occ_carve"),
             s!("occ_solid"),
             s!("reflection_fill"),
+            s!("trace_frame"),
+            s!("trace_planes"),
+            s!("trace_lists"),
+            s!("trace_groups"),
         ];
         crate::host::compile(&super::source_with(true, false, &["WORLD_CACHE", "OCC_OWN"]), s!("trace"), s!("cs_5_1")).expect("the trace compiles with OCC_OWN");
         for kind in super::traced::KINDS {
             crate::host::compile(&format!("{kind}{}", super::source()), s!("trace"), s!("cs_5_1")).expect("each kind's trace compiles");
         }
         crate::host::compile(&super::source_with(true, false, &["OCC_NO_BODIES"]), s!("occ_solid"), s!("cs_5_1")).expect("the grid's marks compile without bodies");
-        // The trace's own passes, which the old way (`LARP_LIGHT_LEAN=0`) has not, and the old way's text.
-        let own = [s!("trace_frame"), s!("trace_planes"), s!("trace_lists"), s!("trace_groups")];
-        let entries: Vec<_> = entries.into_iter().chain(own.into_iter().filter(|_| !super::traced::whole())).collect();
-        crate::ours::codes(&super::source_with(true, false, &[super::traced::WHOLE, "WORLD_CACHE", "OCC_OWN", "OCC_START", "OCC_THIN", "OCC_NO_BODIES", "KEPT_LIGHT", "STREET_LIGHT"]), &entries[..COMMON], s!("cs_5_1")).expect("the old way's entries compile");
         // Side by side (`crate::ours::codes`, as the pass makes them) each is the code compiled alone.
         let together = crate::ours::codes(super::source(), &entries, s!("cs_5_1")).expect("the entries compile");
         for (entry, code) in entries.into_iter().zip(&together) {

@@ -72,10 +72,43 @@ static WORKED_OUT: Mutex<Option<HashMap<u128, Names>>> = Mutex::new(None);
 static CHANGED: AtomicBool = AtomicBool::new(false);
 /// It was written in this run.
 static SAVED: AtomicBool = AtomicBool::new(false);
-/// A name differed: nothing of the file is taken any more.
-static VOID: AtomicBool = AtomicBool::new(false);
-/// What was passed over by it is to be looked at again ([`voided`]).
-static AGAIN: AtomicBool = AtomicBool::new(false);
+/// Whether the list still holds in this run.
+static VOID: Void = Void::new();
+/// A list one of whose names differed: nothing of it is taken any more, and what it passed over is looked at again the long way.
+/// That can only be asked for by what the list itself passed over, and in all [`ROUNDS`] times: the title waits at its menu for each.
+struct Void {
+    void: AtomicBool,
+    again: AtomicBool,
+    rounds: AtomicU64,
+}
+/// Once when the first name differs, and once more for what other threads were passing over by the list just then.
+const ROUNDS: u64 = 2;
+
+impl Void {
+    const fn new() -> Void {
+        Void { void: AtomicBool::new(false), again: AtomicBool::new(false), rounds: AtomicU64::new(0) }
+    }
+    fn is(&self) -> bool {
+        self.void.load(Relaxed)
+    }
+    /// A name differed: whether it is the first.
+    fn differs(&self) -> bool {
+        let first = !self.void.swap(true, Relaxed);
+        self.again.fetch_or(first, Relaxed);
+        first
+    }
+    /// One was passed over by the list.
+    fn passed(&self) {
+        if self.is() {
+            self.again.store(true, Relaxed);
+        }
+    }
+    /// Whether what the list passed over is to be looked at again now.
+    fn asks(&self) -> bool {
+        self.again.load(Relaxed) && self.again.swap(false, Relaxed) && self.rounds.fetch_add(1, Relaxed) < ROUNDS
+    }
+}
+
 /// Passed over by the list; compared; differing.
 static COUNTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
@@ -104,21 +137,24 @@ fn list() -> &'static List {
         list.stamp = stamp;
         list.kept = true;
         list.salt = std::time::UNIX_EPOCH.elapsed().map_or(0, |t| t.as_nanos() as u64);
-        list.said = match std::fs::read(file) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => "none yet",
-            Err(_) => "not readable, written anew",
-            Ok(bytes) => match decode(&bytes) {
-                None => "damaged, written anew",
-                Some((of, _)) if of != stamp => "of another build, driver or setting, written anew",
-                Some((_, entries)) => {
-                    list.entries = entries;
-                    "read"
-                }
-            },
-        };
+        (list.said, list.entries) = opened(std::fs::read(file), &stamp);
         list.ms = began.elapsed().as_millis() as u64;
         list
     })
+}
+
+/// What a start with `stamp` takes of the file as read.
+fn opened(read: std::io::Result<Vec<u8>>, stamp: &[u8; 32]) -> (&'static str, Vec<(u128, Names)>) {
+    let none = |said| (said, Vec::new());
+    match read {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => none("none yet"),
+        Err(_) => none("not readable, written anew"),
+        Ok(bytes) => match decode(&bytes) {
+            None => none("damaged, written anew"),
+            Some((of, _)) if of != *stamp => none("of another build, driver or setting, written anew"),
+            Some((_, entries)) => ("read", entries),
+        },
+    }
 }
 
 fn file() -> Option<PathBuf> {
@@ -128,7 +164,9 @@ fn file() -> Option<PathBuf> {
 /// What the names follow from beside the title's pipelines: this program itself (its bytes: the
 /// translator, its rules by program, the layer's own stages, the host descriptions), the host's
 /// translation settings, the graphics card and its driver, the replacements, the programs an earlier
-/// run learned to translate another way, and the switches of the host descriptions. `None` where
+/// run learned to translate another way, the switches of the host descriptions, and those that change
+/// single programs alone ([`BY_PROGRAM`], whether the title lights our rays' hits, and what the card's
+/// check of `LARP_HALF_ADDER` said). `None` where
 /// each pipeline is to be looked at.
 fn stamp() -> Option<[u8; 32]> {
     let settings = super::make::name_settings()?;
@@ -145,13 +183,34 @@ fn stamp() -> Option<[u8; 32]> {
         crate::shader_replace::digest().to_vec(),
         learned,
         format!("{settings} {}", super::host::name_settings()).into_bytes(),
+        by_program(|name| std::env::var(name).ok()).into_bytes(),
+        vec![crate::half_check::adder_answer()],
+        crate::swrttitle::stamp().into_bytes(),
     ];
+    Some(stamp_of(&parts))
+}
+
+fn stamp_of(parts: &[Vec<u8>]) -> [u8; 32] {
     let mut hash = blake3::Hasher::new();
-    for part in &parts {
+    for part in parts {
         hash.update(&(part.len() as u64).to_le_bytes());
         hash.update(part);
     }
-    Some(*hash.finalize().as_bytes())
+    *hash.finalize().as_bytes()
+}
+
+/// The switches that change the translations of single programs, which the shader cache keys by program (`KEYED_BY_PROGRAM` of
+/// `larp_shader`), so that the host's translation settings do not have them.
+const BY_PROGRAM: &[&str] = &[
+    "LARP_ALIKE_READS", "LARP_BOX_DWORDS", "LARP_CAR_EXITS", "LARP_FAR_TREES_MEET", "LARP_KILL_SPLITS", "LARP_LIGHT_WALK", "LARP_LIGHT_WALKS", "LARP_LOOP_EXITS",
+    "LARP_CLASS_SHORT", "LARP_LANE_SHORT", "LARP_FIELD_SHORT", "LARP_MAX_SHORT", "LARP_HALF_ADDER", "LARP_HALF_LANES", "LARP_QUAD_GONE", "LARP_WATER_SUMS_MEET",
+    "LARP_ROOM_CELLS", "LARP_FOG_STEPS", "LARP_GATHER_HALF", "LARP_LIGHT_HALF", "LARP_FOLD_COUNT_TEST", "LARP_NODE_WALKS", "LARP_LOADS_TOGETHER", "LARP_GRID_HALF",
+    "LARP_LAMP_HOLD", "LARP_RAY_STEPS", "LARP_REFLECTION_STEPS",
+];
+
+/// Those of them that are set, with their values.
+fn by_program(var: impl Fn(&str) -> Option<String>) -> String {
+    BY_PROGRAM.iter().filter_map(|name| Some(format!("{name}={};", var(name).filter(|v| !v.trim().is_empty())?.trim()))).collect()
 }
 
 fn encode(stamp: &[u8; 32], entries: &[(u128, Names)]) -> Vec<u8> {
@@ -188,17 +247,16 @@ fn decode(bytes: &[u8]) -> Option<([u8; 32], Vec<(u128, Names)>)> {
 /// it, its blobs are on disk, and it is none of this start's sample.
 pub(super) fn passes(key: &str) -> bool {
     let list = list();
-    let Some(key) = hex(key).filter(|_| !list.entries.is_empty() && !VOID.load(Relaxed)) else { return false };
+    let Some(key) = hex(key).filter(|_| !list.entries.is_empty() && !VOID.is()) else { return false };
     let passes = list.passes(key, super::blobs::was_on_disk);
     COUNTS[0].fetch_add(passes.into(), Relaxed);
     passes
 }
 
-/// One passed over by the list stands so: looked at again after all if the list was voided meanwhile.
+/// One passed over by the list ([`passes`], and not because its blob was found the long way) stands so: looked at again after all if
+/// the list was voided meanwhile.
 pub(super) fn passed() {
-    if VOID.load(Relaxed) {
-        AGAIN.store(true, Relaxed);
-    }
+    VOID.passed();
 }
 
 /// From here on the names this thread asks the host's pipelines by are taken down, for [`note`].
@@ -256,8 +314,7 @@ pub(super) fn note(key: &str, there: bool) {
     }
     COUNTS[2].fetch_add(1, Relaxed);
     CHANGED.store(true, Relaxed);
-    if !VOID.swap(true, Relaxed) {
-        AGAIN.store(true, Relaxed);
+    if VOID.differs() {
         tracing::warn!(
             pipeline = key,
             "pipelines: the list of what is made has another name for this one than it has now: the list is not used, \
@@ -266,9 +323,9 @@ pub(super) fn note(key: &str, there: bool) {
     }
 }
 
-/// Whether what was passed over is to be looked at again; asked once for each time.
+/// Whether what the list passed over is to be looked at again; asked once for each time.
 pub(super) fn voided() -> bool {
-    AGAIN.load(Relaxed) && AGAIN.swap(false, Relaxed)
+    VOID.asks()
 }
 
 /// Whether the file is to be written now: it lacks something and the start is through with its
@@ -288,7 +345,7 @@ pub(super) fn save(end: bool) {
     SAVED.store(true, Relaxed);
     let entries = {
         let worked_out = WORKED_OUT.lock().unwrap_or_else(|e| e.into_inner());
-        let old: &[(u128, Names)] = if VOID.load(Relaxed) { &[] } else { &list.entries };
+        let old: &[(u128, Names)] = if VOID.is() { &[] } else { &list.entries };
         joined(old, worked_out.as_ref())
     };
     match write(&file, &encode(&list.stamp, &entries)) {
@@ -360,6 +417,69 @@ mod tests {
         assert_eq!(decode(&[whole.clone(), vec![0]].concat()), None);
         assert_eq!(decode(&encode(&[4; 32], &[(5, [1, 0]), (3, [1, 0])])), None);
         assert_eq!(decode(&encode(&[4; 32], &[])), Some(([4; 32], Vec::new())));
+    }
+
+    /// A name that differs, whatever the cause: what the list passed over is looked at again, and the start comes to its end. What is
+    /// passed over the long way, as nearly all of it is then, asks for nothing.
+    #[test]
+    fn a_voided_list_is_looked_at_again_once_and_not_without_end() {
+        let start = |racing: bool| {
+            let (void, listed) = (Void::new(), some());
+            let list = List { entries: listed.clone(), stamp: [0; 32], salt: 1 << 9, kept: true, said: "", ms: 0 };
+            // (By key: what the list passed over.)
+            let mut queue: Vec<u128> = listed.iter().map(|e| e.0).chain(10..1000).collect();
+            let mut by_list: Vec<u128> = Vec::new();
+            let mut looked_at = 0;
+            for round in 0..100 {
+                for key in std::mem::take(&mut queue) {
+                    looked_at += 1;
+                    if !void.is() && list.passes(key, |_| true) {
+                        by_list.push(key);
+                        void.passed();
+                    } else if key == 500 {
+                        void.differs();
+                    }
+                }
+                if racing {
+                    void.passed();
+                }
+                if void.asks() {
+                    queue.append(&mut by_list);
+                }
+                if queue.is_empty() && !racing {
+                    return (round + 1, looked_at);
+                }
+            }
+            (void.rounds.load(Relaxed), looked_at)
+        };
+        assert_eq!(start(false), (2, 993 + 3), "one more round, of the three the list passed over");
+        // (With something that asks again in every round.)
+        let (asked, looked_at) = start(true);
+        assert!(asked == 100 && looked_at == 993 + 3, "{asked} asked, {looked_at} looked at");
+    }
+
+    /// Two starts with another setting of a switch: the second takes nothing of the first's list, and neither does a third as the first.
+    #[test]
+    fn a_switch_changed_between_two_starts_puts_the_list_aside() {
+        let stamp = |set: &[(&str, &str)]| {
+            let set: HashMap<_, _> = set.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            stamp_of(&[b"the rest".to_vec(), by_program(|name| set.get(name).cloned()).into_bytes()])
+        };
+        let (plain, own) = (stamp(&[]), stamp(&[("LARP_QUAD_GONE", "own")]));
+        let file = encode(&own, &some());
+        assert_eq!(opened(Ok(file.clone()), &own), ("read", some()));
+        let other = "of another build, driver or setting, written anew";
+        assert_eq!(opened(Ok(file), &plain), (other, Vec::new()));
+        assert_eq!(opened(Ok(encode(&plain, &some())), &own), (other, Vec::new()));
+        for name in BY_PROGRAM {
+            assert_ne!(stamp(&[(name, "1")]), plain, "{name}");
+            assert_eq!(stamp(&[(name, " ")]), plain, "{name}");
+        }
+        assert_eq!(stamp(&[("LARP_QUAD_GONE", " own ")]), own);
+        // The same as the shader cache keys by program.
+        let text = include_str!("../../../larp-shader/src/lib.rs");
+        let list = text.split_once("const KEYED_BY_PROGRAM: &[&str] = &[").expect("the list").1.split_once("];").expect("its end").0;
+        assert_eq!(list.split('"').skip(1).step_by(2).collect::<Vec<_>>(), BY_PROGRAM);
     }
 
     #[test]

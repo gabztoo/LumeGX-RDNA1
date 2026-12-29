@@ -67,12 +67,12 @@ use crate::tablespans::{Span, Spans, Writer};
 static ON: AtomicU8 = AtomicU8::new(2);
 
 /// Whether tables' lists are published and bound by offset (`LARP_TABLE_DIRECT`, on unless `0`). Off in
-/// diagnostics builds, whose checks read the lists a bind builds.
+/// diagnostics builds unless `1`: their checks read the lists a bind builds.
 #[inline]
 pub(crate) fn on() -> bool {
     match ON.load(Relaxed) {
         2 => {
-            let on = !cfg!(feature = "diagnostics") && crate::perf_flags::speed_on("LARP_TABLE_DIRECT");
+            let on = crate::perf_flags::speed_on_listless("LARP_TABLE_DIRECT");
             ON.store(u8::from(on), Relaxed);
             if on {
                 tracing::info!("descriptor tables: lists published where the title writes them, bound by offset (LARP_TABLE_DIRECT)");
@@ -98,6 +98,43 @@ fn one_pass() -> bool {
         }
         on
     })
+}
+
+/// What `LARP_TABLE_FLAT` says: on, unless it is `0`.
+fn flat_asked(value: Option<&str>) -> bool {
+    value.is_none_or(|v| v.trim() != "0")
+}
+
+#[cfg(test)]
+#[test]
+fn the_flat_pass_is_on_unless_turned_off() {
+    assert!(flat_asked(None) && flat_asked(Some("1")));
+    assert!(!flat_asked(Some("0")) && !flat_asked(Some(" 0 ")));
+}
+
+/// Whether a transient table is bound in one flat pass, with no published record (`crate::draw`'s
+/// `flat`; `LARP_TABLE_FLAT=0` turns it off). Not without `LARP_ACCESS_GROUPS`: its rows keep apart what
+/// textures and buffers stand under, as the groups do.
+#[inline]
+pub(crate) fn flat() -> bool {
+    #[cfg(test)]
+    if let Some(flat) = FLAT_HERE.get() {
+        return flat;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = flat_asked(std::env::var("LARP_TABLE_FLAT").ok().as_deref()) && crate::access::groups();
+        if on {
+            tracing::info!("descriptor tables: tables filled for one draw bound in one flat pass (LARP_TABLE_FLAT)");
+        }
+        on
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`flat`] for the calling thread, for a test.
+    pub(crate) static FLAT_HERE: Cell<Option<bool>> = const { Cell::new(None) };
 }
 
 /// Words in a page, pages in the buffer: 8 KiB pages, 16 MiB. The most in use
@@ -202,6 +239,11 @@ impl OwnWriter {
     pub(crate) fn publish(&mut self, words: &[u32]) -> Option<Span> {
         spans()?.publish(&mut self.0, words)
     }
+}
+
+/// Room for `n` words in the calling thread's page: the caller holds the span before it asks again.
+pub(crate) fn thread_room(n: usize) -> Option<(Span, *mut u32)> {
+    WRITER.with_borrow_mut(|w| w.room(n))
 }
 
 /// A hold of `span` for one more reader; false if its page was freed since.
@@ -1317,6 +1359,8 @@ pub(crate) enum C {
     AtPublication,
     /// Entries not looked at again: the list published the table with its own look at them.
     LookedOnce,
+    /// Transient tables filled in one flat pass ([`flat`]), their exceptions in `AtPublication`.
+    Flat,
     /// Binds of a table built as before, by why ([`Why`]).
     Fell,
 }
@@ -1339,6 +1383,12 @@ pub(crate) fn local(c: C) -> u64 {
 #[cfg(test)]
 pub(crate) fn set_on(on: bool) {
     ON.store(u8::from(on), Relaxed);
+}
+
+/// What every thread counted of `c`, where the calling one is the only one that counts.
+#[cfg(test)]
+pub(crate) fn counted(c: C) -> u64 {
+    TOTAL[c as usize].load(Relaxed) + local(c)
 }
 
 /// Counted by the calling thread, into the totals every 256 adds.
@@ -1398,6 +1448,7 @@ pub(crate) fn report(frames: f64) {
         completed,
         at_publication,
         looked_once,
+        flat,
     ] = std::array::from_fn(per);
     let fell: Vec<String> = (0..WHYS).map(|w| format!("{} {:.0}", WHY[w], per(C::Fell as usize + w))).collect();
     let (in_use, peak, words, refused) = spans().map_or((0, 0, 0, 0), Spans::counts);
@@ -1409,7 +1460,7 @@ pub(crate) fn report(frames: f64) {
          of them left to every bind); access groups made (shared) {made:.0}, transient groups found in the list \
          {local_hit:.0}, made in the list {local_miss:.0}, lists published with no group {no_group:.0}; spans completed \
          at publication {completed:.0} ({at_publication:.0} exceptions resolved there), private copies per list \
-         {copies:.0}; words published {:.0}; pages in use {in_use} of {PAGES} (most {peak}); publishes refused {:.1}",
+         {copies:.0}; filled in one flat pass {flat:.0}; words published {:.0}; pages in use {in_use} of {PAGES} (most {peak}); publishes refused {:.1}",
         fell.join(", "),
         words as f64 / frames.max(1.0),
         refused as f64 / frames.max(1.0),

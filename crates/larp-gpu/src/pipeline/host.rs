@@ -186,7 +186,9 @@ pub(super) fn name_settings() -> String {
 }
 
 fn name_settings_with(cascades_share: bool) -> String {
-    format!(
+    // (the translator's parts that are on: the global key does not have them)
+    let parts: String = larp_shader::emit::parts::on().iter().map(|(switch, _)| format!("{switch}, ")).collect();
+    parts + &format!(
         "constants first {}, unused stages denied {}, cables {:?}, records' barycentrics {}, records indexed {}, \
          shadow cascades' bias at the bind {cascades_share}",
         constants_first(true),
@@ -838,6 +840,24 @@ pub(crate) struct TablePlan {
 }
 
 impl Plan {
+    /// The plan of a program that reads entries `named` of the table at root parameter 0 through lists.
+    #[cfg(test)]
+    pub(crate) fn of_table(named: &[(u32, larp_shader::ResourceType)]) -> Plan {
+        let used = named.iter().map(|&(k, kind)| larp_shader::UsedResource {
+            kind,
+            root: larp_shader::RootType::Table,
+            table_offset_dwords: 8 * k,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 8,
+            user_data: 0,
+            slot: 0,
+        });
+        let shader = own_pixel(&[]);
+        let empty = shader.translated.get().and_then(Option::as_ref).expect("translated");
+        Plan::of(&Translated { code: super::kept::Code::fixed(Vec::new()), host: empty.host.clone(), used: used.collect(), ..*empty })
+    }
+
     fn of(t: &Translated) -> Plan {
         use larp_shader::RootType;
         use larp_shader::emit::{SLOT_MEMORY, SLOT_TABLES, USER_VIEW_BIAS, sites};
@@ -887,7 +907,7 @@ impl Plan {
                     write_bits[k / 64] |= 1 << (k % 64);
                 }
                 let half_dwords: Vec<u32> = host.half_views.iter().filter(|h| h.0 == slot).map(|h| h.1).collect();
-                let mut halves: Vec<u32> = half_dwords.iter().map(|d| d / 8).collect();
+                let mut halves: Vec<u32> = half_dwords.iter().map(|d| (d & !larp_shader::emit::BY_DWORDS) / 8).collect();
                 halves.sort_unstable();
                 halves.dedup();
                 let indexed: Vec<_> = host.root_indexed_views.iter().filter(|v| v.table_slot == slot).copied().collect();
@@ -978,6 +998,24 @@ impl Plan {
 }
 
 impl Stage {
+    /// Whether a bind of the stage gives it nothing but the mesh records and their place
+    /// (`crate::meshrecords`): no constant, view, table, sampler or structure of the title's, and no
+    /// other word or view of ours.
+    fn takes_records_alone(&self) -> bool {
+        use larp_shader::emit::{SLOT_MESH_PLACE, SLOT_MESH_RECORDS};
+        let plan = &self.plan;
+        self.user_data.is_none()
+            && self.root_cbvs.is_empty()
+            && self.root_srvs.is_empty()
+            && self.root_uavs.iter().all(|&(slot, _)| matches!(slot, SLOT_MESH_RECORDS | SLOT_MESH_PLACE))
+            && !self.walks_listed
+            && !self.heap_structures
+            && !(plan.lists || plan.memory || plan.structures || plan.exposure)
+            && plan.table_used.is_empty()
+            && plan.tables.is_empty()
+            && plan.user.is_empty()
+    }
+
     pub(crate) fn translated(&self) -> &Translated {
         if self.quad { self.shader.quad_translated() } else { self.shader.translated() }
             .expect("host pipelines are made from translated shaders")
@@ -1019,6 +1057,10 @@ pub(crate) struct HostPipeline {
     /// A quad mask variant (`super::quad_pipeline`) of a title pipeline with
     /// no pixel stage, which it was given (`super::quad_mask_stage`).
     pub(crate) quad_stage: bool,
+    /// Shades a mirror's picture (`crate::screenprobes::mirrorroom`).
+    pub(crate) mirror: bool,
+    /// Its draws have a mark of their own for a lost card (`crate::indirect::skin_list_bound`).
+    pub(crate) apart: bool,
     /// What the card's time spent in it goes under (`crate::cardzones::pipeline`): made at its
     /// first mark and kept for the run.
     pub(crate) card_name: std::sync::OnceLock<&'static str>,
@@ -1047,6 +1089,126 @@ pub(crate) struct MeshRecords {
     /// (`larp_shader::emit::mesh_records_vs_indexed`); else `corners` vertices an instance, one
     /// instance a group.
     pub(crate) indexed: bool,
+    /// Where the mesh says how many triangles its groups have, for a program that is known to have
+    /// no more (`crate::pieces::fullest`).
+    pub(crate) header: Option<super::fullest::Header>,
+}
+
+#[cfg(test)]
+impl Stage {
+    /// [`HostPipeline::for_test`]'s stage, of a program named by `code`.
+    fn for_test(code: &[u8], root_uavs: &[(u8, u32)], constant: Option<u32>) -> Stage {
+        let shader = own_pixel(code);
+        let mut plan = Plan::of(shader.translated().unwrap());
+        if constant.is_some() {
+            plan.user = vec![UserWord::Value { index: 0, slot: 0, root: larp_shader::RootType::Constants, dword: 0 }];
+        }
+        Stage {
+            shader,
+            user_data: constant.map(|param| (param, 1)),
+            root_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: root_uavs.to_vec(),
+            walks_listed: false,
+            heap_structures: false,
+            quad: false,
+            plan,
+        }
+    }
+}
+
+#[test]
+fn a_stage_that_takes_anything_of_the_titles_is_bound_in_full() {
+    use larp_shader::emit::{SLOT_FAULTS, SLOT_MESH_INDICES, SLOT_MESH_PLACE, SLOT_MESH_RECORDS, SLOT_TABLES};
+    let ours = || Stage::for_test(b"a stage", &[(SLOT_MESH_RECORDS, 0), (SLOT_MESH_PLACE, 1)], None);
+    assert!(ours().takes_records_alone());
+    assert!(!Stage::for_test(b"a stage", &[(SLOT_MESH_RECORDS, 0)], Some(1)).takes_records_alone(), "a constant");
+    for slot in [0, SLOT_FAULTS, SLOT_MESH_INDICES] {
+        let stage = Stage::for_test(b"a stage", &[(SLOT_MESH_RECORDS, 0), (slot, 1)], None);
+        assert!(!stage.takes_records_alone(), "a root view written through, slot {slot}");
+    }
+    let table = |used: bool| {
+        let mut plan = Plan::of(ours().translated());
+        let entry = larp_shader::UsedResource {
+            kind: larp_shader::ResourceType::Srv,
+            root: larp_shader::RootType::Table,
+            slot: 0,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 8,
+            user_data: 0,
+        };
+        if used { plan.table_used = vec![entry] } else { plan.lists = true }
+        plan
+    };
+    let changes: [(&str, fn(&mut Stage)); 8] = [
+        ("constants", |s| s.root_cbvs = vec![(3, 2)]),
+        ("a root view read", |s| s.root_srvs = vec![(3, 2)]),
+        ("our table lists", |s| s.root_srvs = vec![(SLOT_TABLES, 2)]),
+        ("structures", |s| s.walks_listed = true),
+        ("structures of the heap", |s| s.heap_structures = true),
+        ("title memory by address", |s| s.plan.memory = true),
+        ("a structure view", |s| s.plan.structures = true),
+        ("the exposure", |s| s.plan.exposure = true),
+    ];
+    for (what, change) in changes {
+        let mut stage = ours();
+        change(&mut stage);
+        assert!(!stage.takes_records_alone(), "{what}");
+    }
+    for used in [false, true] {
+        let stage = Stage { plan: table(used), ..ours() };
+        assert!(!stage.takes_records_alone(), "a table");
+    }
+}
+
+impl HostPipeline {
+    /// Whether this draw of mesh records (`HostPipeline::records`) takes nothing of the title's but the
+    /// pipeline itself: a depth-only one has our vertex shader alone, which reads the records.
+    /// One with a pixel program that tests alpha reads the title's tables and is none.
+    pub(crate) fn draws_records_alone(&self) -> bool {
+        self.mesh && !self.compute && self.slots == 0 && self.stages.iter().all(Stage::takes_records_alone)
+    }
+
+    /// A pipeline of a test's own objects: its one stage takes the root views `root_uavs` (slot,
+    /// parameter) and, with `constant`, one dword of the title's constants at root parameter 0, as
+    /// parameter `constant`.
+    #[cfg(test)]
+    pub(crate) fn for_test(
+        compute: bool,
+        pso: &ID3D12PipelineState,
+        root: &ID3D12RootSignature,
+        root_uavs: &[(u8, u32)],
+        constant: Option<u32>,
+    ) -> HostPipeline {
+        static MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let name = format!("a test's {}", MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+        let of = if compute { super::live::Of::Compute } else { super::live::Of::Draws };
+        let held = super::live::pipeline(&name, of, root, || Ok(pso.clone())).unwrap();
+        let stage = Stage::for_test(name.as_bytes(), root_uavs, constant);
+        HostPipeline {
+            compute,
+            mesh: !compute,
+            pso: held.0.clone(),
+            root: held.1.clone(),
+            held,
+            stages: vec![stage],
+            name,
+            slots: 0,
+            inputs: Vec::new(),
+            rects: false,
+            state: String::new(),
+            samples: 1,
+            sample_mask: u32::MAX,
+            dynamic_bias: false,
+            quad_stage: false,
+            mirror: false,
+            apart: false,
+            card_name: std::sync::OnceLock::new(),
+            records: None,
+        }
+    }
 }
 
 /// A pixel program given as a DXIL container (`LARP_SKINNED_RECORDS=ps`), as a translated
@@ -1246,6 +1408,11 @@ impl HostPipeline {
         }
         let cs = Self::make(std::slice::from_ref(ms), None, false, true)?;
         let mut draw = draw?;
+        let translated = cs.stages[0].translated();
+        let constants = translated.host.user_data.iter().filter(|u| u.root == larp_shader::RootType::Constants && u.dword == 0);
+        let header = (!translated.replaced)
+            .then(|| super::fullest::header(&ms.hash, &translated.used, constants.map(|u| u.slot)))
+            .flatten();
         draw.mesh = true;
         draw.name = format!("{shaders:?} as records");
         draw.records = Some(Box::new(MeshRecords {
@@ -1255,6 +1422,7 @@ impl HostPipeline {
             draw: !super::make::skinned_draw_skipped(shaders),
             writes_indices,
             indexed,
+            header,
         }));
         tracing::debug!(?shaders, record_bytes = layout.record_bytes(), "mesh records: pipeline made");
         Some(draw)
@@ -1543,6 +1711,10 @@ impl HostPipeline {
             };
             tracing::trace!(?shaders, "host pipeline: made");
             crate::host::name(&held.0, || format!("{shaders:?}"));
+            // (Ours by the same program is made beside it, so while the title still loads.)
+            if crate::swrttitle::on() && cs.hash == crate::swrttitle::SHADE {
+                crate::screenprobes::title::make(&host.device, cs.clone(), &root, &root_blob);
+            }
             return Some(HostPipeline {
                 compute: true,
                 mesh: false,
@@ -1559,6 +1731,8 @@ impl HostPipeline {
                 sample_mask: u32::MAX,
                 dynamic_bias: false,
                 quad_stage: false,
+                mirror: false,
+                apart: false,
                 card_name: std::sync::OnceLock::new(),
                 records: None,
             });
@@ -1643,6 +1817,8 @@ impl HostPipeline {
                 sample_mask: g.sample_mask,
                 dynamic_bias: g.dynamic_bias,
                 quad_stage: quad_stage.is_some(),
+                mirror: false,
+                apart: false,
                 card_name: std::sync::OnceLock::new(),
                 records: None,
             });
@@ -1716,6 +1892,7 @@ impl HostPipeline {
                 &state,
             ),
         };
+        let sky = bound.iter().any(|s| s.shader.hash == crate::lastchanges::SKY_PROGRAM);
         let create = |desc: &D3D12_GRAPHICS_PIPELINE_STATE_DESC, name: &str| {
             if depth_bounds {
                 return graphics_depth_bounds_pipeline(&host.device, &root, desc, g.depth1(), name);
@@ -1723,10 +1900,14 @@ impl HostPipeline {
             super::blobs::pipeline(
                 name,
                 "graphics",
-                // SAFETY: the description points at live data; the cached
-                // blob outlives the call.
-                |cached| unsafe {
-                    host.device.CreateGraphicsPipelineState(&*with_cached(desc, cached, |d, c| d.CachedPSO = c))
+                |cached| {
+                    let began = if sky { crate::host::now_us() } else { 0 };
+                    // SAFETY: the description points at live data; the cached blob outlives the call.
+                    let made = unsafe { host.device.CreateGraphicsPipelineState(&*with_cached(desc, cached, |d, c| d.CachedPSO = c)) };
+                    if sky && made.is_ok() {
+                        crate::lastchanges::SKY.note(began, cached.is_some());
+                    }
+                    made
                 },
             )
         };
@@ -1773,6 +1954,8 @@ impl HostPipeline {
             cull = g.rasterizer.CullMode.0,
             "host pipeline: graphics state"
         );
+        let apart = crate::indirect::skin_list_bound() && bound.iter().any(|s| s.shader.hash == crate::indirect::GLOW);
+        let mirror = bound.iter().any(|s| crate::screenprobes::mirrorroom::shades(&s.shader.hash));
         Some(HostPipeline {
             compute: false,
             mesh: false,
@@ -1788,6 +1971,8 @@ impl HostPipeline {
             sample_mask: g.sample_mask,
             dynamic_bias: g.dynamic_bias,
             quad_stage: quad_stage.is_some(),
+            mirror,
+            apart,
             card_name: std::sync::OnceLock::new(),
             records: None,
             state: {

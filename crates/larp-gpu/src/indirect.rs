@@ -37,7 +37,7 @@
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
-use windows::core::s;
+use windows::core::{Interface, s};
 
 use crate::host::{HostList, host};
 
@@ -87,12 +87,12 @@ cbuffer Record : register(b0) {
     // had the counter before it did not have.
     uint pair;
 };
-StructuredBuffer<uint> src_args : register(t0);
-StructuredBuffer<uint> count_buf : register(t1);
-RWStructuredBuffer<uint> dst_args : register(u0);
+StructuredBuffer<uint> src_args : register(t0); // reach: by its records
+StructuredBuffer<uint> count_buf : register(t1); // reach: (has_count & 1) != 0 ? count_offset + 4 : 0
+RWStructuredBuffer<uint> dst_args : register(u0); // reach: by its records
 // The list's work so far (vertex instances, threads): past the budget,
 // records run empty.
-RWStructuredBuffer<uint> budget : register(u1);
+RWStructuredBuffer<uint> budget : register(u1); // reach: 72
 static const uint BUDGET = 1u << 27;
 // The vertices or indices an instance from which a draw record runs empty.
 static const uint MOST_DRAW = 1u << 23;
@@ -105,14 +105,14 @@ static const uint BATCH_WORDS = 12;
 // then what its first and its second batch asked for, in ROOM bytes. The
 // high byte of each is the tag of the pair that wrote it; with another
 // pair's the word counts as 0, so that nothing has to set it back.
-RWStructuredBuffer<uint> alloc : register(u2);
+RWStructuredBuffer<uint> alloc : register(u2); // reach: by its records
 static const uint PLACES = 16;
 static const uint COUNTERS = 2064;
 static const uint TAG = 0xff000000u;
 // Bit 9 of has_count: a whole batch in one dispatch, one record a thread.
 // Per record: args offset, count offset, has count, place index, groups a
-// part, corners, bytes a group.
-StructuredBuffer<uint> fold : register(t2);
+// part, corners, bytes a group, corners in full.
+StructuredBuffer<uint> fold : register(t2); // reach: (has_count & 512) != 0 ? records * FOLD_WORDS * 4 : 0
 static const uint FOLD_WORDS = 8;
 // Each group charges the budget once: the costs of its records go here,
 // one thread charges their sum, saturating as each record would in lane
@@ -226,6 +226,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
                 InterlockedAdd(budget[12], 1u, before);
                 if (before == 0u) {
                     for (uint w = 0; w < 4u; w++) budget[13u + w] = src_args[src_at + w];
+                    budget[17] = per_part; // whose draw it is
                 }
             }
         }
@@ -251,6 +252,21 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         // the list would run empty)
         cost = split ? 0u : g.x * g.y * g.z * 64u;
         groups = g;
+        if (alone) {
+            // Whole or not at all, as the draws bounded alone above: more than a dispatch may have
+            // in one dimension, or in all, is no count of the title's.
+            groups = given;
+            cost = 0u;
+            if (max(given.x, max(given.y, given.z)) > 65535u || (given.z != 0u && given.x * given.y > GROUPS / given.z)) {
+                groups = uint3(0u, 0u, 0u);
+                uint earlier;
+                InterlockedAdd(budget[12], 1u, earlier);
+                if (earlier == 0u) {
+                    budget[13] = given.x; budget[14] = given.y; budget[15] = given.z; budget[16] = 0u;
+                    budget[17] = per_part;
+                }
+            }
+        }
     } else if (active) {
         // Mesh dispatches: the console's are one-dimensional.
         uint3 g = uint3(src_args[src_at], src_args[src_at + 1u], src_args[src_at + 2u]);
@@ -268,6 +284,16 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     }
     costs[gi] = cost;
     GroupMemoryBarrierWithGroupSync();
+#ifdef COUNT_CORNERS
+    // Budget words 5 and 6 (`LARP_MESH_FULLEST=check`): triangles launched, and those left out.
+    if (active && folded) {
+        uint full = fold[id.x * FOLD_WORDS + 7u];
+        uint groups_drawn = min(groups.x, pp) * groups.y * groups.z;
+        uint counted;
+        InterlockedAdd(budget[5], groups_drawn * (cn / 3u), counted);
+        InterlockedAdd(budget[6], groups_drawn * ((full - cn) / 3u), counted);
+    }
+#endif
     if (active && rkind > 2) {
         // Diagnostics, in the budget buffer's next words (below): the
         // largest group count a mesh record asked for, and the groups
@@ -611,6 +637,8 @@ fn make_for(device: &ID3D12Device) -> windows::core::Result<Clamp> {
     let mut source = String::new();
     if cfg!(feature = "diagnostics") {
         source.push_str("#define RECORD_STATS 1\n");
+    } else if crate::pieces::fullest::mode() == crate::pieces::fullest::Mode::Check {
+        source.push_str("#define COUNT_CORNERS 1\n");
     }
     if std::env::var("LARP_CLAMP_PARTIALS").as_deref() != Ok("0") {
         source.push_str("#define FAST_FOLDED 1\n");
@@ -658,6 +686,8 @@ fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp
     unsafe {
         let bytes =
             std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
+        #[cfg(any(test, feature = "diagnostics"))]
+        crate::rootbounds::compiled(source, "main", "cs_5_1", bytes);
         let pso = device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
             pRootSignature: std::mem::transmute_copy(&root),
             CS: D3D12_SHADER_BYTECODE {
@@ -714,7 +744,7 @@ fn validate_layout(
 }
 
 /// The words of a list's budget and of what the clamp notes beside it (`HostList::budget`).
-pub(crate) const BUDGET_WORDS: usize = 17;
+pub(crate) const BUDGET_WORDS: usize = 18;
 
 /// The most groups of one part of a dispatch [`bound_split`] splits, and the bytes between parts.
 pub(crate) const PART: u32 = 65_535;
@@ -835,38 +865,354 @@ pub(crate) fn clamp_all() -> bool {
 ///
 /// The depth of field's tiles put on the picture: one draw a frame, its count of tiles made on the
 /// card. The most the title can ask for, a tile for 8x8 pixels at 4320p, is 3.1 million indices.
-const ALONE: &[&str] = &["456f02b52910aabc"];
+///
+/// Behind it the distant windows' light at night, whose count the card makes too (`crate::barriers`
+/// `WINDOW_CULLING`): four players' RX 5000 stopped among four works of which it was one, far more often
+/// than the little those take would have it. Not shown to be the cause, and no bound of it is free, as only
+/// the card knows the count: on those cards alone ([`windows_wanted`]).
+///
+/// The rest is one list, where nine RX 5000 stopped: the light under skin, whose two dispatches take their
+/// groups from counters the card adds to, and behind it the glow of the same distant windows ([`GLOW`]), drawn
+/// by records the same culling adds to. One card's own record of its commands stood at the first of those draws,
+/// and one player's log has ten records of [`WINDOWS`] left out in a frame, with fractions where the counts
+/// belong: what was in that memory was not the draw's. On an RX 5000 alone ([`skin_list_bound`]).
+const ALONE: &[(&str, &str)] = &[
+    ("456f02b52910aabc", "the depth of field's tiles"),
+    (WINDOWS, "the distant windows"),
+    (SKIN_TILES, "the light under skin, its tiles"),
+    (SKIN_SPREAD, "the light under skin, its spread"),
+    (GLOW, "the distant windows' glow"),
+];
+pub(crate) const WINDOWS: &str = "81749e9de9a48b7b";
+const SKIN_TILES: &str = "e3730d3d043e0d90";
+const SKIN_SPREAD: &str = "139e01b0f71621d9";
+/// The distant windows once more, on the lit picture; [`WINDOWS`] is their light before that.
+pub(crate) const GLOW: &str = "5661fc67ffeefd94";
+/// Where in [`ALONE`] the works of [`skin_list_bound`] begin.
+const SKIN_FROM: usize = 2;
 
-/// The draw of a pipeline of these programs is bounded alone.
-pub(crate) fn alone<'a>(mut programs: impl Iterator<Item = &'a str>) -> bool {
-    programs.any(|hash| ALONE.contains(&hash)) && clamped() != Which::Nothing
+/// Whether the works of the list of the light under skin are bounded, told of and marked:
+/// `LARP_SKIN_LIST_BOUND`, where it says 0 or 1; else on an RX 5000 (`rdna1`).
+fn skin_list_wanted(set: Option<&str>, rdna1: bool) -> bool {
+    match set.map(str::trim) {
+        Some("0") => false,
+        Some("1") => true,
+        _ => rdna1,
+    }
+}
+
+/// [`skin_list_wanted`] here, chosen once.
+pub(crate) fn skin_list_bound() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let set = std::env::var("LARP_SKIN_LIST_BOUND").ok();
+        let rdna1 = crate::host::host().is_some_and(|h| h.caps.amd_generation == Some(crate::amdgen::AmdGen::Rdna1));
+        let on = skin_list_wanted(set.as_deref(), rdna1);
+        if on || set.is_some() {
+            tracing::info!(
+                on,
+                bounded = on && clamped() != Which::Nothing,
+                rx_5000 = rdna1,
+                set = set.as_deref().unwrap_or("-"),
+                "indirect works: the light under skin and the distant windows' glow are bounded alone and marked \
+                 (LARP_SKIN_LIST_BOUND; not bounded with LARP_INDIRECT_CLAMP=0)"
+            );
+        }
+        on
+    })
+}
+
+/// Whether the distant windows' draw is bounded: `LARP_WINDOWS_BOUND`, where it says 0 or 1; else on an
+/// RX 5000 (`rdna1`), or `learned` from losses there ([`crate::losslearned`]).
+fn windows_wanted(set: Option<&str>, rdna1: bool, learned: bool) -> bool {
+    match set.map(str::trim) {
+        Some("0") => false,
+        Some("1") => true,
+        _ => rdna1 || learned,
+    }
+}
+
+/// [`windows_wanted`] here, chosen once; not with `LARP_INDIRECT_CLAMP=0`.
+fn windows_bound() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let set = std::env::var("LARP_WINDOWS_BOUND").ok();
+        let rdna1 = crate::host::host().is_some_and(|h| h.caps.amd_generation == Some(crate::amdgen::AmdGen::Rdna1));
+        let asked = windows_wanted(set.as_deref(), rdna1, crate::losslearned::on(crate::losslearned::Place::Windows));
+        let on = asked && clamped() != Which::Nothing;
+        if asked || set.is_some() {
+            tracing::info!(
+                on,
+                rx_5000 = rdna1,
+                set = set.as_deref().unwrap_or("-"),
+                "indirect draws: the distant windows' is bounded alone (LARP_WINDOWS_BOUND; not with LARP_INDIRECT_CLAMP=0)"
+            );
+        }
+        on
+    })
+}
+
+/// The indirect dispatch whose sizes a lost card's report tells: two RX 5000 cards stopped at it, and nothing
+/// said how many groups they had been given.
+pub(crate) const SIZES_OF: &str = "ba8d7e9186d13c60";
+/// The works whose records a lost card's report tells, each with a place of its own in a list's words
+/// (`crate::cardmarks`): [`SIZES_OF`], and with [`skin_list_bound`] those of that list.
+pub(crate) const LOOKED: [&str; 4] = [SIZES_OF, SKIN_TILES, SKIN_SPREAD, GLOW];
+
+/// The place in [`LOOKED`] of an indirect work of these programs that is not [`SIZES_OF`], where its record is kept.
+pub(crate) fn looked<'a>(mut programs: impl Iterator<Item = &'a str>) -> Option<usize> {
+    if !skin_list_bound() || !sizes_kept() {
+        return None;
+    }
+    programs.find_map(|hash| LOOKED.iter().skip(1).position(|l| *l == hash)).map(|k| k + 1)
+}
+
+/// In `list`, before the record at `src` of [`LOOKED`]'s work `which` is bounded and run: its first `words`
+/// words, as the title and the card made them, are copied where they can be read after a lost card.
+pub(crate) fn keep_record(list: &HostList, which: usize, src: (&ID3D12Resource, u64), words: u32) {
+    if let Some(to) = crate::cardzones::card_marks(list).sizes(which) {
+        copy_record(list.list(), to, src, words, None);
+    }
+}
+/// Where that program has the counters its sizes are made of, unordered: slot and entry of the table; and the
+/// byte of the one that counts its work.
+const COUNTERS_IN: (u8, u32) = (1, 15);
+const COUNTED_AT: u64 = 28;
+
+/// Whether they are kept: `LARP_LOST_SIZES`, where it says 0 or 1; else on an RX 5000.
+fn sizes_wanted(set: Option<&str>, rdna1: bool) -> bool {
+    match set.map(str::trim) {
+        Some("0") => false,
+        Some("1") => true,
+        _ => rdna1,
+    }
+}
+
+/// [`sizes_wanted`] here, chosen once.
+pub(crate) fn sizes_kept() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let rdna1 = crate::host::host().is_some_and(|h| h.caps.amd_generation == Some(crate::amdgen::AmdGen::Rdna1));
+        sizes_wanted(std::env::var("LARP_LOST_SIZES").ok().as_deref(), rdna1) && crate::cardmarks::on()
+    })
+}
+
+/// The buffer view of the counters among `views`, those of the dispatch.
+pub(crate) fn counters_in<'a>(views: &'a [(&'static str, u8, u32, crate::descriptor::View)]) -> Option<&'a crate::descriptor::View> {
+    views.iter().find(|v| (v.1, v.2) == COUNTERS_IN).map(|v| &v.3)
+}
+
+/// In `list`, right before the dispatch of [`SIZES_OF`] with the record at `src`: the card copies the record's
+/// three words, and the counter from the buffer `counters` begins at, to the marks' memory
+/// ([`crate::cardmarks::Marks::sizes`]), which is there after the device is gone.
+///
+/// The title's barrier before this dispatch has all earlier work done with, so that ours finds nothing to wait
+/// for (`b957ea3d24638c72`, which may run beside it, comes after). The dispatch waits for the two copies: they
+/// must have landed if it hangs.
+pub(crate) fn keep_sizes(list: &HostList, src: (&ID3D12Resource, u64), counters: Option<(&ID3D12Resource, u64)>) {
+    if let Some(to) = crate::cardzones::card_marks(list).sizes(0) {
+        copy_sizes(list.list(), to, src, counters);
+    }
+}
+
+/// [`keep_sizes`] into the buffer `words` at byte `at`.
+pub(crate) fn copy_sizes(l: &ID3D12GraphicsCommandList, to: (&ID3D12Resource, u64), src: (&ID3D12Resource, u64), counters: Option<(&ID3D12Resource, u64)>) {
+    copy_record(l, to, src, 3, counters);
+}
+
+/// The record's first `count` words, at most four, to the buffer `words` at byte `at`; and behind three of them
+/// the counter of `counters`.
+pub(crate) fn copy_record(
+    l: &ID3D12GraphicsCommandList,
+    (words, at): (&ID3D12Resource, u64),
+    src: (&ID3D12Resource, u64),
+    count: u32,
+    counters: Option<(&ID3D12Resource, u64)>,
+) {
+    let Ok(list7) = l.cast::<ID3D12GraphicsCommandList7>() else { return };
+    let given = |sync: D3D12_BARRIER_SYNC, access: D3D12_BARRIER_ACCESS| {
+        [
+            D3D12_GLOBAL_BARRIER { SyncBefore: sync, AccessBefore: access, SyncAfter: D3D12_BARRIER_SYNC_COPY, AccessAfter: D3D12_BARRIER_ACCESS_COPY_SOURCE },
+            D3D12_GLOBAL_BARRIER { SyncBefore: D3D12_BARRIER_SYNC_COPY, AccessBefore: D3D12_BARRIER_ACCESS_COPY_SOURCE, SyncAfter: sync, AccessAfter: access },
+        ]
+    };
+    let record = given(D3D12_BARRIER_SYNC_EXECUTE_INDIRECT, D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT);
+    let counter = given(D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS);
+    // What the copies wrote is to leave the card's caches before the dispatch: if that hangs, no list's end does it.
+    let wrote = D3D12_GLOBAL_BARRIER {
+        SyncBefore: D3D12_BARRIER_SYNC_COPY,
+        AccessBefore: D3D12_BARRIER_ACCESS_COPY_DEST,
+        // (Behind a record of the skin's list a draw may come, with no dispatch of ours before it.)
+        SyncAfter: if count == 3 { D3D12_BARRIER_SYNC_COMPUTE_SHADING } else { D3D12_BARRIER_SYNC_ALL },
+        AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
+    };
+    let (before, behind) = ([record[0], counter[0]], [record[1], counter[1], wrote]);
+    let group = |g: &[D3D12_GLOBAL_BARRIER]| D3D12_BARRIER_GROUP {
+        Type: D3D12_BARRIER_TYPE_GLOBAL,
+        NumBarriers: g.len() as u32,
+        Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: g.as_ptr() },
+    };
+    // SAFETY: an open list; groups pointing at live barriers; the title's copies, which the list holds for the
+    // dispatch, and the marks' memory, which stays.
+    unsafe {
+        list7.Barrier(&[group(&before)]);
+        l.CopyBufferRegion(words, at, src.0, src.1, u64::from(count.min(4)) * 4);
+        if let Some((buffer, begins)) = counters {
+            l.CopyBufferRegion(words, at + 12, buffer, begins + COUNTED_AT, 4);
+        }
+        list7.Barrier(&[group(&behind)]);
+    }
+}
+
+/// Which of [`ALONE`] the draw or dispatch of a pipeline of these programs is, if it is bounded alone.
+pub(crate) fn alone<'a>(programs: impl Iterator<Item = &'a str>) -> Option<u32> {
+    alone_of(programs, windows_bound(), skin_list_bound()).filter(|_| clamped() != Which::Nothing)
+}
+
+fn alone_of<'a>(mut programs: impl Iterator<Item = &'a str>, windows: bool, skin: bool) -> Option<u32> {
+    let list = if skin { ALONE } else { &ALONE[..SKIN_FROM] };
+    let of = programs.find_map(|hash| list.iter().position(|a| a.0 == hash))?;
+    (ALONE[of].0 != WINDOWS || windows).then_some(of as u32)
+}
+
+/// Says once that a draw of the distant windows was bounded.
+fn windows_ran(of: u32) {
+    if ALONE[of as usize].0 == WINDOWS {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| tracing::info!("indirect draws: a draw of the distant windows is bounded (LARP_WINDOWS_BOUND)"));
+    }
 }
 
 /// [`bound`] for a draw of [`ALONE`]: the same record, or one that draws nothing if it asks for
-/// more vertices than any of the title's draws has. Those are told ([`left_out`]).
+/// more vertices than any of the title's draws has. Those are told ([`left_out`]). `of`: [`alone`]'s.
 pub(crate) fn bound_alone(
     list: &HostList,
     src: (&ID3D12Resource, u64),
     count: Option<(&ID3D12Resource, u64)>,
     spec: (u32, u32, u32),
-) -> Option<(ID3D12Resource, u64)> {
-    let bytes = validate_layout(spec, src.1, count.map(|c| c.1)).filter(|&b| b > 0)?;
-    let (c, budget) = (clamp()?, list.budget()?);
-    let (dst, at) = list.indirect_slot(bytes)?;
-    clamp_into_at(list, c, (&dst, at), budget, src, count, spec, BY_ITSELF, [0; 9]).then_some((dst, at))
+    of: u32,
+) -> Result<(ID3D12Resource, u64), Unbounded> {
+    let place = bound_as(list, src, count, spec, BY_ITSELF, [of, 0, 0, 0, 0, 0, 0, 0, 0])?;
+    windows_ran(of);
+    Ok(place)
 }
 
-/// A list's last run left out `records` draws of [`ALONE`], `first` the first one's words: said
-/// once, with the values.
-pub(crate) fn left_out(records: u32, first: [u32; 4]) {
-    if let Some(said) = said_of(records, first) {
-        static ONCE: std::sync::Once = std::sync::Once::new();
-        ONCE.call_once(|| tracing::warn!(program = ALONE[0], "{said}"));
+/// Why records that were to be bounded are not. Such a draw or dispatch is left out ([`not_bounded`]): as the title made it,
+/// it may be just the one the bound is there for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Unbounded {
+    /// A layout or an address the clamp does not take.
+    Layout,
+    /// No clamp: it could not be compiled or made.
+    Clamp,
+    /// No memory for the list's budget.
+    Budget,
+    /// No memory for the bounded records.
+    Place,
+}
+
+impl Unbounded {
+    fn says(self) -> &'static str {
+        match self {
+            Self::Layout => "the clamp does not take its layout",
+            Self::Clamp => "the clamp could not be made",
+            Self::Budget => "no memory for the list's budget",
+            Self::Place => "no memory for the bounded record",
+        }
     }
 }
 
-fn said_of(records: u32, [count, instances, first, next]: [u32; 4]) -> Option<String> {
+/// The steps of a bound, each as it is asked for: `bytes` of the records, the clamp, the list's budget, the place, the clamp
+/// recorded. The first that fails ends it.
+fn bound_steps<C, B, P>(
+    bytes: Option<u64>,
+    clamp: impl FnOnce() -> Option<C>,
+    budget: impl FnOnce() -> Option<B>,
+    place: impl FnOnce(u64) -> Option<P>,
+    record: impl FnOnce(C, B, &P) -> bool,
+) -> Result<P, Unbounded> {
+    let bytes = bytes.filter(|&b| b > 0).ok_or(Unbounded::Layout)?;
+    let clamp = clamp().ok_or(Unbounded::Clamp)?;
+    let budget = budget().ok_or(Unbounded::Budget)?;
+    let place = place(bytes).ok_or(Unbounded::Place)?;
+    if record(clamp, budget, &place) { Ok(place) } else { Err(Unbounded::Layout) }
+}
+
+fn bound_as(
+    list: &HostList,
+    src: (&ID3D12Resource, u64),
+    count: Option<(&ID3D12Resource, u64)>,
+    spec: (u32, u32, u32),
+    how: u32,
+    words: [u32; 9],
+) -> Result<(ID3D12Resource, u64), Unbounded> {
+    bound_steps(
+        validate_layout(spec, src.1, count.map(|c| c.1)),
+        clamp,
+        || list.budget(),
+        |bytes| list.indirect_slot(bytes),
+        |c, budget, (dst, at)| clamp_into_at(list, c, (dst, *at), budget, src, count, spec, how, words),
+    )
+}
+
+/// How an indirect execution runs.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Run<P> {
+    /// By the title's own records: no bound was asked for, or there is no record.
+    AsMade,
+    /// By the bounded ones, there.
+    Bounded(P),
+    /// Not at all: a bound was asked for and could not be made.
+    LeftOut(Unbounded),
+}
+
+/// [`Run`] of `records` records, `asked` to be bounded or not, by `bound`.
+pub(crate) fn run_of<P>(asked: bool, records: u32, bound: impl FnOnce() -> Result<P, Unbounded>) -> Run<P> {
+    if !asked || records == 0 {
+        return Run::AsMade;
+    }
+    bound().map_or_else(Run::LeftOut, Run::Bounded)
+}
+
+/// A draw or dispatch of `program` was left out for `why`: counted, and said the 1st, 10th, 100th, ... time.
+#[cold]
+pub(crate) fn not_bounded(why: Unbounded, program: &str) {
+    static LEFT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let left = LEFT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if said_at(left) {
+        tracing::warn!(
+            program,
+            left,
+            "indirect execution: not bounded ({}), so left out; run as it was made it could lose the card (after a lost card \
+             this only follows from it)",
+            why.says()
+        );
+    }
+}
+
+fn said_at(n: u64) -> bool {
+    n > 0 && 10u64.pow(n.ilog10()) == n
+}
+
+/// A list's last run left out `records` draws of [`ALONE`], `first` the first one's words, `of` which
+/// of them it was: said once for each, with the values.
+pub(crate) fn left_out(records: u32, first: [u32; 4], of: u32) {
+    if let Some((program, what)) = ALONE.get(of as usize)
+        && let Some(said) = said_of(records, first, [SKIN_TILES, SKIN_SPREAD].contains(program))
+    {
+        static ONCE: [std::sync::Once; ALONE.len()] = [const { std::sync::Once::new() }; ALONE.len()];
+        ONCE[of as usize].call_once(|| tracing::warn!(program, "{what}: {said}"));
+    }
+}
+
+fn said_of(records: u32, [count, instances, first, next]: [u32; 4], dispatch: bool) -> Option<String> {
     (records > 0).then(|| {
+        if dispatch {
+            return format!(
+                "indirect dispatch left out: its record asks for more groups than one may have ({records} so; the \
+                 first: {count:#x} x {instances:#x} x {first:#x})"
+            );
+        }
         format!(
             "indirect draw left out: its record asks for more than any draw of the game's, as one nothing wrote \
              does ({records} so; the first: count {count:#x}, instances {instances:#x}, then {first:#x}, {next:#x})"
@@ -882,11 +1228,8 @@ pub(crate) fn bound(
     src: (&ID3D12Resource, u64),
     count: Option<(&ID3D12Resource, u64)>,
     spec: (u32, u32, u32),
-) -> Option<(ID3D12Resource, u64)> {
-    let bytes = validate_layout(spec, src.1, count.map(|c| c.1)).filter(|&b| b > 0)?;
-    let (c, budget) = (clamp()?, list.budget()?);
-    let (dst, at) = list.indirect_slot(bytes)?;
-    clamp_into_at(list, c, (&dst, at), budget, src, count, spec, 0, [0; 9]).then_some((dst, at))
+) -> Result<(ID3D12Resource, u64), Unbounded> {
+    bound_as(list, src, count, spec, 0, [0; 9])
 }
 
 /// Bytes the clamp writes for one part of a mesh record run as records
@@ -966,9 +1309,35 @@ const COUNTERS_AT: usize = PLACES as usize + PLACE_WORDS;
 const _: () = assert!((COUNTERS_AT + 4 * PAIR_COUNTERS as usize) * 4 <= PLACE_BYTES as usize);
 const PLACE_BYTES: u64 = 1 << 16;
 
+/// With `LARP_MESH_CLAMP_EARLY` (`crate::meshrecords::early_made`) each pair has places of its own,
+/// after all of those: no batch before still reads them, so a clamp may write them before the wait.
+/// So many pairs have them before they come round, each batch [`own_places`].
+pub(crate) const OWN_PAIRS: usize = PAIR_COUNTERS as usize / 2;
+/// The most records a batch may have then.
+pub(crate) const MOST_OWN: usize = 128;
+/// The place index of the first of them ([`mesh_place`] counts from [`PLACES`]).
+const OWN_FROM: usize = PLACE_BYTES as usize / 4 - PLACES as usize;
+
+fn own_places() -> usize {
+    if cfg!(test) { MOST_OWN } else { crate::meshrecords::batch_size().min(MOST_OWN) }
+}
+
+fn own_words() -> usize {
+    if crate::meshrecords::early_made() { OWN_PAIRS * 2 * own_places() } else { 0 }
+}
+
+fn place_bytes() -> u64 {
+    PLACE_BYTES + 4 * own_words() as u64
+}
+
+/// Place index `k`, inside the buffer.
+fn place_index(k: usize) -> usize {
+    if k >= OWN_FROM && k - OWN_FROM < own_words() { k } else { k.min(PLACE_WORDS - 1) }
+}
+
 /// Address of record `k`'s place word, or of a word that is always 0.
 pub(crate) fn mesh_place(k: Option<usize>) -> Option<u64> {
-    let word = k.map_or(PLACES - 1, |k| PLACES + k.min(PLACE_WORDS - 1) as u64);
+    let word = k.map_or(PLACES - 1, |k| PLACES + place_index(k) as u64);
     alloc_gpu().map(|a| a + 4 * word)
 }
 
@@ -980,12 +1349,12 @@ fn alloc_gpu() -> Option<u64> {
 /// by D3D12.
 pub(crate) fn place_words() -> Option<&'static (ID3D12Resource, u64)> {
     static MADE: crate::madeonce::MadeOnce<(ID3D12Resource, u64)> = crate::madeonce::MadeOnce::new();
-    MADE.get_or_try("mesh records' batch allocation", crate::shortmem::Of::Card, PLACE_BYTES, || {
+    MADE.get_or_try("mesh records' batch allocation", crate::shortmem::Of::Card, place_bytes(), || {
         let host = host().ok_or(crate::madeonce::Not::Off)?;
         let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-            Width: PLACE_BYTES,
+            Width: place_bytes(),
             Height: 1,
             DepthOrArraySize: 1,
             MipLevels: 1,
@@ -1001,6 +1370,7 @@ pub(crate) fn place_words() -> Option<&'static (ID3D12Resource, u64)> {
         };
         r?;
         let buffer = made.ok_or(crate::madeonce::Not::Off)?;
+        crate::bufferbook::made(&buffer, String::new);
         crate::host::name(&buffer, || "mesh records' batch allocation".to_owned());
         // SAFETY: a plain query of a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -1014,21 +1384,62 @@ pub(crate) fn place_words() -> Option<&'static (ID3D12Resource, u64)> {
 pub(crate) struct Pair {
     /// `pair` in the clamp.
     word: u32,
+    /// Its batches are clamped before they wait (`crate::meshrecords::early_now`).
+    pub early: bool,
     /// The batch is the second: it takes what the first left.
     pub second: bool,
 }
 
+/// The numbers of the first pairs of the frame before and of this one. Lists get their pairs while
+/// several threads record them, so numbers and the card's order differ within a frame. A clamp that
+/// does not wait may write places only if none of the pairs recorded with it has them.
+struct Handed {
+    frame: u64,
+    first: [u32; 2],
+}
+
+impl Handed {
+    const fn new() -> Self {
+        Self { frame: 0, first: [0; 2] }
+    }
+
+    /// Whether the places of pair `n`, taken in frame `frame`, were given out last before the frame
+    /// before: fewer than [`OWN_PAIRS`] pairs since that one began. Small batches make many pairs;
+    /// where no frame ends (a loading screen), all count as one frame's.
+    fn free(&mut self, n: u32, frame: u64) -> bool {
+        if frame > self.frame {
+            self.first = [if frame == self.frame + 1 { self.first[1] } else { n }, n];
+            self.frame = frame;
+        }
+        n.wrapping_sub(self.first[0]) < OWN_PAIRS as u32
+    }
+}
+
 impl Pair {
-    /// The next pair, on its first batch.
-    pub(crate) fn next() -> Self {
+    /// The next pair, on its first batch. With `early` its batches are clamped before they wait, if
+    /// the places of its own were given out last before the frame before this one ([`Handed`]).
+    pub(crate) fn next(early: bool) -> Self {
         static PAIRS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-        Self::numbered(PAIRS.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+        static HANDED: std::sync::Mutex<Handed> = std::sync::Mutex::new(Handed::new());
+        let next = || PAIRS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if !crate::meshrecords::early_made() {
+            return Self::numbered(next());
+        }
+        let mut handed = HANDED.lock().unwrap_or_else(|e| e.into_inner());
+        let n = next();
+        let free = handed.free(n, crate::frame::current());
+        Self { early: early && free, ..Self::numbered(n) }
     }
 
     /// The counters go round (some thirty frames of play), and with each round the tag changes: it
     /// comes back after 255 rounds.
     fn numbered(n: u32) -> Self {
-        Self { word: (n % PAIR_COUNTERS) | ((1 + n / PAIR_COUNTERS % 255) << 24), second: false }
+        Self { word: (n % PAIR_COUNTERS) | ((1 + n / PAIR_COUNTERS % 255) << 24), early: false, second: false }
+    }
+
+    /// The place index of the first record of this batch of the pair, in words of its own.
+    pub(crate) fn own_places(self) -> usize {
+        OWN_FROM + ((self.word & 0xffff) as usize % OWN_PAIRS * 2 + usize::from(self.second)) * own_places()
     }
 
     fn how(self) -> u32 {
@@ -1072,7 +1483,7 @@ pub(crate) fn mesh_records_batch_args(
         ring as u32,
         (ring >> 32) as u32,
         ring_bytes.min(u64::from(u32::MAX)) as u32,
-        k.min(PLACE_WORDS - 1) as u32,
+        place_index(k) as u32,
         pair.word,
     ];
     let how = RECORDS | RECORDS_BATCHED | pair.how() | if again { RECORDS_AGAIN } else { 0 };
@@ -1093,9 +1504,51 @@ pub(crate) struct FoldItem<'a> {
     pub sizes: (u32, u32, u32),
     /// Place index ([`mesh_place`]).
     pub k: usize,
+    /// Fewer corners, by the mesh's fullest group, and the number they rest on
+    /// (`crate::pieces::fullest`): for the batch in one dispatch alone.
+    pub fullest: Option<(u32, crate::pieces::fullest::Number)>,
 }
 
 const FOLD_WORDS: usize = 8;
+/// The word of a record that says its corners.
+const CORNERS: usize = 5;
+
+/// What [`mesh_batch_clamps`] works in: a thread keeps one from batch to batch ([`FoldRoom::take`]).
+#[derive(Default)]
+pub(crate) struct FoldRoom {
+    /// Each record's arguments; None where it can't be clamped.
+    pub out: Vec<Option<Clamped>>,
+    addressed: Vec<Option<(u64, u32, u64, u32, bool)>>,
+    passes: Vec<Pass>,
+    /// The numbers its records rest on.
+    used: Vec<crate::pieces::fullest::Used>,
+}
+
+thread_local! {
+    static FOLD_ROOM: std::cell::Cell<FoldRoom> = const {
+        std::cell::Cell::new(FoldRoom { out: Vec::new(), addressed: Vec::new(), passes: Vec::new(), used: Vec::new() })
+    };
+}
+
+impl FoldRoom {
+    /// The thread's, empty. (A batch has at most [`MOST_PLACES`] records, so it stays small.)
+    pub(crate) fn take() -> FoldRoom {
+        FOLD_ROOM.take()
+    }
+
+    /// Emptied, so that it holds no buffer, for the thread's next batch.
+    pub(crate) fn give_back(mut self) {
+        self.clear();
+        FOLD_ROOM.set(self);
+    }
+
+    fn clear(&mut self) {
+        self.out.clear();
+        self.addressed.clear();
+        self.passes.clear();
+        self.used.clear();
+    }
+}
 
 /// `LARP_MESH_CLAMP_FOLD=0` goes back to one clamp dispatch per record.
 fn fold_on() -> bool {
@@ -1105,56 +1558,56 @@ fn fold_on() -> bool {
 
 /// Clamps a batch's records in as few dispatches as possible: records whose arguments (and
 /// counts) live in the same buffers share one dispatch. Same output as
-/// [`mesh_records_batch_args`] per record; None where a record can't be clamped. `again`: with
-/// the arguments of a second run, after the batch, for what the ring has no room for.
-pub(crate) fn mesh_batch_clamps(
+/// [`mesh_records_batch_args`] per record, in `room.out`; None where a record can't be clamped.
+/// `item` gives record `0..count`. `again`: with the arguments of a second run, after the batch,
+/// for what the ring has no room for.
+pub(crate) fn mesh_batch_clamps<'a>(
     list: &HostList,
-    items: &[FoldItem<'_>],
+    (count, item): (usize, impl Fn(usize) -> FoldItem<'a>),
     (ring, ring_bytes): (u64, u64),
     pair: Pair,
     again: bool,
-) -> Vec<Option<Clamped>> {
+    room: &mut FoldRoom,
+) {
+    room.clear();
+    let FoldRoom { out, addressed, passes, used } = room;
     if !fold_on() {
-        return items
-            .iter()
-            .map(|it| mesh_records_batch_args(list, it.src, it.count, it.stride, it.sizes, (ring, ring_bytes), it.k, pair, again))
-            .collect();
+        out.extend((0..count).map(&item).map(|it| {
+            mesh_records_batch_args(list, it.src, it.count, it.stride, it.sizes, (ring, ring_bytes), it.k, pair, again)
+        }));
+        return;
     }
-    let mut out: Vec<Option<Clamped>> = (0..items.len()).map(|_| None).collect();
-    let (Some(c), Some(budget)) = (clamp(), list.budget()) else { return out };
-    let addressed: Vec<Option<(u64, u32, u64, u32, bool)>> = items
-        .iter()
-        .map(|it| {
-            let bytes = validate_layout((10, it.stride, 1), it.src.1, it.count.map(|(_, off)| off))?;
-            // SAFETY: a live D3D12 buffer resource.
-            let src_base = unsafe { it.src.0.GetGPUVirtualAddress() };
-            if !src_base.is_multiple_of(4) {
-                return None;
-            }
-            let (src_gpu, args_off) = match it.src.1.checked_add(bytes).filter(|&end| end <= u64::from(u32::MAX)) {
-                Some(_) => (src_base, it.src.1 as u32),
-                None => (src_base.checked_add(it.src.1)?, 0),
-            };
-            let (count_gpu, count_off, has) = match it.count {
-                Some((buf, off)) => {
-                    // SAFETY: a live D3D12 buffer resource.
-                    let base = unsafe { buf.GetGPUVirtualAddress() };
-                    if !base.is_multiple_of(4) {
-                        return None;
-                    }
-                    match off.checked_add(4).filter(|&end| end <= u64::from(u32::MAX)) {
-                        Some(_) => (base, off as u32, true),
-                        None => (base.checked_add(off)?, 0, true),
-                    }
+    out.resize_with(count, || None);
+    let (Some(c), Some(budget)) = (clamp(), list.budget()) else { return };
+    addressed.extend((0..count).map(&item).map(|it| {
+        let bytes = validate_layout((10, it.stride, 1), it.src.1, it.count.map(|(_, off)| off))?;
+        // SAFETY: a live D3D12 buffer resource.
+        let src_base = unsafe { it.src.0.GetGPUVirtualAddress() };
+        if !src_base.is_multiple_of(4) {
+            return None;
+        }
+        let (src_gpu, args_off) = match it.src.1.checked_add(bytes).filter(|&end| end <= u64::from(u32::MAX)) {
+            Some(_) => (src_base, it.src.1 as u32),
+            None => (src_base.checked_add(it.src.1)?, 0),
+        };
+        let (count_gpu, count_off, has) = match it.count {
+            Some((buf, off)) => {
+                // SAFETY: a live D3D12 buffer resource.
+                let base = unsafe { buf.GetGPUVirtualAddress() };
+                if !base.is_multiple_of(4) {
+                    return None;
                 }
-                None => (0, 0, false),
-            };
-            Some((src_gpu, args_off, count_gpu, count_off, has))
-        })
-        .collect();
-    let mut passes: Vec<Pass> = Vec::new();
+                match off.checked_add(4).filter(|&end| end <= u64::from(u32::MAX)) {
+                    Some(_) => (base, off as u32, true),
+                    None => (base.checked_add(off)?, 0, true),
+                }
+            }
+            None => (0, 0, false),
+        };
+        Some((src_gpu, args_off, count_gpu, count_off, has))
+    }));
     let mut i = 0;
-    while i < items.len() {
+    while i < count {
         let Some((src_gpu, ..)) = addressed[i] else {
             i += 1;
             continue;
@@ -1162,7 +1615,7 @@ pub(crate) fn mesh_batch_clamps(
         // Find the run of records sharing buffers.
         let mut run_count: Option<u64> = None;
         let mut j = i;
-        while j < items.len() {
+        while j < count {
             let Some((s, _, count_gpu, _, has)) = addressed[j] else { break };
             if s != src_gpu || (has && run_count.is_some_and(|r| r != count_gpu)) {
                 break;
@@ -1181,21 +1634,27 @@ pub(crate) fn mesh_batch_clamps(
         };
         // SAFETY: `n * FOLD_WORDS` words of upload memory the list holds until it is reset.
         let table_words = unsafe { std::slice::from_raw_parts_mut(words.cast::<u32>(), n * FOLD_WORDS) };
-        for (m, it) in items[i..j].iter().enumerate() {
+        for m in 0..n {
             let Some((_, args_off, _, count_off, has)) = addressed[i + m] else { continue };
+            let it = item(i + m);
             table_words[m * FOLD_WORDS..(m + 1) * FOLD_WORDS].copy_from_slice(&[
                 args_off,
                 count_off,
                 u32::from(has),
-                it.k.min(PLACE_WORDS - 1) as u32,
+                place_index(it.k) as u32,
                 it.sizes.0.min(most_record_groups()),
-                it.sizes.1,
+                it.fullest.map_or(it.sizes.1, |(corners, _)| corners),
                 it.sizes.2,
-                0,
+                it.sizes.1,
             ]);
+            if let Some((_, number)) = it.fullest {
+                // SAFETY: a word of the table just written.
+                let word = unsafe { words.cast::<u32>().add(m * FOLD_WORDS + CORNERS) };
+                used.push(crate::pieces::fullest::Used { number, word, all: it.sizes.1 });
+            }
             out[i + m] = Some((dst.clone(), at + BATCH_RECORD_BYTES * m as u64, at + BATCH_RECORD_BYTES * (n + m) as u64));
         }
-        let first = &items[i];
+        let first = item(i);
         let constants = [
             10,
             first.stride,
@@ -1218,8 +1677,8 @@ pub(crate) fn mesh_batch_clamps(
         passes.push((src_gpu, run_count.unwrap_or(src_gpu), dst_gpu, constants, n as u32, table));
         i = j;
     }
-    record_passes(c, &list.list(), budget, &passes);
-    out
+    record_passes(c, &list.list(), budget, passes);
+    list.fullest.add(used);
 }
 
 /// Words of the clamp's constants (`b0`): the mesh records' three
@@ -1680,6 +2139,20 @@ fn record_passes(c: &Clamp, l: &ID3D12GraphicsCommandList, budget: u64, passes: 
     }
 }
 
+/// For a measurement: what a work of the skin's list has recorded before it, on `device`. The record lies in the
+/// first buffer, its bounded copy goes to the second at the byte given, the kept words to the third.
+#[cfg(test)]
+pub(crate) fn guard_on(device: &ID3D12Device) -> impl Fn(&ID3D12GraphicsCommandList, &ID3D12Resource, (&ID3D12Resource, u64), &ID3D12Resource) {
+    let c = make_for(device).expect("the clamp");
+    move |l, src, (dst, at), kept| {
+        copy_record(l, (kept, 1 << 16), (src, 0), 4, None);
+        // SAFETY: a plain query of a live buffer.
+        let budget = unsafe { dst.GetGPUVirtualAddress() } + (1 << 15);
+        assert!(record_clamp_at(&c, l, (dst, at), budget, (src, 0), None, (0, 16, 1), BY_ITSELF, [4, 0, 0, 0, 0, 0, 0, 0, 0]));
+        crate::barriers::wait_on(&l.cast().expect("a list"), crate::barriers::Wait::ClampAfter);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1794,7 +2267,7 @@ mod tests {
         let mut words: Vec<u32> = groups.iter().flat_map(|&g| [g, 1, 1]).collect();
         let table_at = words.len() * 4;
         for k in 0..n as u32 {
-            words.extend([k * 12, 0, 0, k, 4096, 3, rb, 0]);
+            words.extend([k * 12, 0, 0, k, 4096, 3, rb, 3]);
         }
         let (dst_bytes, alloc_bytes) = (2 * n * BATCH_RECORD_BYTES as usize, PLACE_BYTES as usize);
         let given = buffer(D3D12_HEAP_TYPE_UPLOAD, words.len() * 4);
@@ -1935,6 +2408,55 @@ mod tests {
 
     /// Pairs near each other have other counters, one that takes a counter over has another tag, no
     /// tag is 0 (what the words start with), and the clamp reads them where they are.
+    /// Whatever the number of pairs a frame, a pair whose clamp does not wait has places that no pair
+    /// of its frame or the one before has. In play all go so, with batches of one or two none past
+    /// the places there are.
+    #[test]
+    fn places_still_in_use_are_not_written_before_the_wait() {
+        for a_frame in [1u32, 60, 440, 512, 513, 1_000, 1_750, 3_500] {
+            let mut handed = Handed::new();
+            let mut early = 0;
+            // (the numbers go round their 32 bits on the way)
+            let start = u32::MAX - 5 * a_frame;
+            for k in 0..20 * a_frame {
+                let (n, frame) = (start.wrapping_add(k), 7 + u64::from(k / a_frame));
+                if handed.free(n, frame) {
+                    early += 1;
+                    let before = k.checked_sub(OWN_PAIRS as u32).map(|b| b / a_frame);
+                    assert!(before.is_none_or(|b| b + 1 < k / a_frame), "{a_frame} a frame: pair {k} has the places of frame {before:?}");
+                }
+            }
+            assert_eq!(early == 20 * a_frame, a_frame <= 512, "{a_frame} a frame: {early}");
+        }
+        // Frames that made none, and none that ends.
+        let mut handed = Handed::new();
+        assert!(handed.free(5_000, 3) && handed.free(5_001, 9));
+        assert!((5_002..5_001 + OWN_PAIRS as u32).all(|n| handed.free(n, 9)));
+        assert!(!handed.free(5_001 + OWN_PAIRS as u32, 9) && !handed.free(9_000, 10));
+        assert!(handed.free(9_001, 11));
+    }
+
+    /// The pairs' own places: apart from one another, from the halves' and from the counters, inside
+    /// the buffer, and the same again only after [`OWN_PAIRS`].
+    #[test]
+    fn the_places_of_pairs_are_apart() {
+        let mut taken = std::collections::HashSet::new();
+        for n in 0..OWN_PAIRS as u32 {
+            for second in [false, true] {
+                let from = Pair { second, ..Pair::numbered(n) }.own_places();
+                for k in from..from + MOST_OWN {
+                    assert!(taken.insert(k) && place_index(k) == k, "{n}");
+                    assert!(PLACES as usize + k >= COUNTERS_AT + 4 * PAIR_COUNTERS as usize, "{n}");
+                    assert!((PLACES as usize + k + 1) * 4 <= place_bytes() as usize, "{n}");
+                }
+            }
+            assert_eq!(Pair::numbered(n).own_places(), Pair::numbered(n + OWN_PAIRS as u32).own_places());
+        }
+        // One past them all is no place of another pair's.
+        assert_eq!(place_index(OWN_FROM + own_words()), PLACE_WORDS - 1);
+        assert_eq!(place_index(7), 7);
+    }
+
     #[test]
     fn a_pair_never_reads_the_words_of_the_one_before() {
         for n in [0, 1, PAIR_COUNTERS * 254 + 5, PAIR_COUNTERS * 255 + 5, u32::MAX - PAIR_COUNTERS] {
@@ -1992,6 +2514,7 @@ mod tests {
     fn clamped_on(device: &ID3D12Device, (kind, stride): (u32, u32), words: &[u32], how: u32, parts: u32) -> (Vec<u32>, Vec<u32>) {
         use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
         use windows::core::Interface;
+        crate::rootbounds::watch(device);
         let bytes = words.len() * 4;
         let out = bytes * parts.max(1) as usize;
         let buffer = |kind: D3D12_HEAP_TYPE, flags, state| -> ID3D12Resource {
@@ -2043,6 +2566,7 @@ mod tests {
             (constants[4], constants[8]) = (how, parts);
             l.SetComputeRoot32BitConstants(0, CONSTANTS as u32, constants.as_ptr().cast(), 0);
             l.Dispatch(records.div_ceil(64), 1, 1);
+            assert_eq!(crate::rootbounds::faults(Some(&l)), []);
             for from in [&dst, &budget] {
                 l.ResourceBarrier(&[crate::host::transition(from, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
             }
@@ -2122,9 +2646,60 @@ mod tests {
             let (got, budget) = clamped_on(&device, (1, 20), &draw, BY_ITSELF, 0);
             assert_eq!(got[..2], [0, 0], "{draw:?}");
             assert_eq!(budget[12..17], [1, x, draw[1], draw[2], draw[3]], "{draw:?}");
+            assert_eq!(budget[17], 0, "the first program's");
         }
-        assert_eq!(said_of(0, [0; 4]), None);
-        assert!(said_of(1, [6, NONE, 0, 1]).is_some_and(|s| s.contains("count 0x6, instances 0xffffffff, then 0x0, 0x1")));
+        assert_eq!(said_of(0, [0; 4], false), None);
+        assert!(said_of(1, [6, NONE, 0, 1], false).is_some_and(|s| s.contains("count 0x6, instances 0xffffffff, then 0x0, 0x1")));
+    }
+
+    /// A dispatch bounded alone is the title's to the bit or runs nothing, and the log line has its groups.
+    fn dispatches_bounded_alone(device: &ID3D12Device) {
+        for given in [[1, 1, 1], [32_400, 1, 1], [65_535, 1, 1], [0, 1, 1], [7, 0, 1], [1_024, 1_024, 1]] {
+            let (got, budget) = clamped_on(device, (2, 12), &given, BY_ITSELF, 0);
+            assert_eq!((got, budget[0], budget[12]), (given.to_vec(), 0, 0), "{given:?}: the title's");
+        }
+        for given in [[u32::MAX; 3], [65_536, 1, 1], [0xb994_e5d6, 0x3f5f_aabd, 0x402d_a600], [1, u32::MAX, 1], [65_535, 65_535, 1], [2_048, 1_024, 1]] {
+            let (got, budget) = clamped_on(device, (2, 12), &given, BY_ITSELF, 0);
+            assert_eq!(got, [0; 3], "{given:?}: nothing");
+            assert_eq!((budget[12], &budget[13..17]), (1, &[given[0], given[1], given[2], 0][..]), "{given:?}");
+        }
+        // What the player's log had in the place of a draw.
+        let (got, budget) = clamped_on(device, (0, 16), &[0xb994_e5d6, 0x3f5f_aabd, 0x402d_a600, 0x3f58_03de], BY_ITSELF, 0);
+        assert_eq!((&got[..2], budget[12]), (&[0, 0][..], 1));
+    }
+
+    #[test]
+    fn a_dispatch_bounded_alone_is_the_titles_or_none() {
+        let _one = crate::softdevice::one();
+        dispatches_bounded_alone(&software_device());
+        assert!(said_of(2, [9, 1, 1, 0], true).is_some_and(|s| s.ends_with("(2 so; the first: 0x9 x 0x1 x 0x1)")));
+    }
+
+    #[test]
+    #[ignore = "a check on the card"]
+    fn a_dispatch_bounded_alone_is_the_titles_or_none_on_the_card() {
+        dispatches_bounded_alone(&crate::softdevice::card());
+    }
+
+    #[test]
+    fn the_skins_list_is_bounded_on_an_rx_5000_unless_told() {
+        for (set, rdna1, on) in [(None, true, true), (None, false, false), (Some("0"), true, false), (Some(" 1 "), false, true), (Some("auto"), true, true)] {
+            assert_eq!(skin_list_wanted(set, rdna1), on, "{set:?} {rdna1}");
+        }
+        for (k, (hash, _)) in ALONE.iter().enumerate().skip(SKIN_FROM) {
+            assert_eq!([false, true].map(|skin| alone_of([*hash].into_iter(), true, skin)), [None, Some(k as u32)]);
+            // (One that runs in parts is not looked at.)
+            assert_eq!(bounded(hash), Some(Bound::Unread), "{hash}");
+            assert_eq!(parts_of(hash, || Some([3840, 2160])), 1, "{hash}");
+        }
+        assert_eq!(LOOKED[1..], [ALONE[SKIN_FROM].0, ALONE[SKIN_FROM + 1].0, GLOW]);
+    }
+
+    #[test]
+    fn the_sizes_are_kept_on_an_rx_5000_unless_told() {
+        assert!(sizes_wanted(None, true) && sizes_wanted(Some("auto"), true) && sizes_wanted(Some(" 1 "), false));
+        assert!(!sizes_wanted(None, false) && !sizes_wanted(Some("0"), true));
+        assert_eq!(bounded(SIZES_OF), Some(Bound::Unread), "executed where the title's record lies");
     }
 
     #[test]
@@ -2135,8 +2710,98 @@ mod tests {
             Which::Nothing,
             Which::All
         ]);
-        assert!(!alone(["e732a8b4bea4c0dd"].into_iter()));
-        assert!(clamped() == Which::Nothing || alone(["e732a8b4bea4c0dd", "456f02b52910aabc"].into_iter()));
+        let of = |programs: &[&'static str], windows| alone_of(programs.iter().copied(), windows, false);
+        assert_eq!(of(&["e732a8b4bea4c0dd"], true), None);
+        assert_eq!(of(&["e732a8b4bea4c0dd", "456f02b52910aabc"], false), Some(0));
+        assert_eq!([false, true].map(|on| of(&[WINDOWS, "cd20e83400000000"], on)), [None, Some(1)]);
+    }
+
+    #[test]
+    fn the_distant_windows_are_bounded_on_an_rx_5000_unless_told() {
+        for (set, rdna1, learned, on) in [
+            (None, true, false, true),
+            (None, false, false, false),
+            (None, false, true, true),
+            (Some("0"), true, true, false),
+            (Some(" 1 "), false, false, true),
+            (Some(""), true, false, true),
+        ] {
+            assert_eq!(windows_wanted(set, rdna1, learned), on, "{set:?} {rdna1} {learned}");
+        }
+    }
+
+    /// With nothing set and nothing learned: no other card's pipeline of the windows is one to bound, so its draw is
+    /// recorded as it was; and what they learn, they learn as before.
+    #[test]
+    fn the_distant_windows_are_left_as_they_were_on_every_card_but_rx_5000() {
+        use crate::amdgen::{AmdGen, of_ids};
+        let rx_5000 = |vendor, device| of_ids(Some((vendor, device))) == Some(AmdGen::Rdna1);
+        let bounded = |rdna1, learned| alone_of([WINDOWS].into_iter(), windows_wanted(None, rdna1, learned), false);
+        for (device, card) in [(0x731f, "RX 5700 XT"), (0x7340, "RX 5500 XT"), (0x7360, "Navi 12")] {
+            assert!(rx_5000(0x1002, device), "{card}");
+            assert_eq!(bounded(rx_5000(0x1002, device), false), Some(1), "{card}");
+        }
+        for (vendor, device, card) in [
+            (0x1002, 0x73bf, "RX 6800 XT"),
+            (0x1002, 0x73df, "RX 6700 XT"),
+            (0x1002, 0x73ff, "RX 6600"),
+            (0x1002, 0x743f, "RX 6500 XT"),
+            (0x1002, 0x744c, "RX 7900 XTX"),
+            (0x1002, 0x747e, "RX 7800 XT"),
+            (0x1002, 0x7480, "RX 7600"),
+            (0x1002, 0x7550, "RX 9070 XT"),
+            (0x1002, 0x7551, "Radeon AI PRO R9700"),
+            (0x1002, 0x7590, "RX 9060 XT"),
+            (0x1002, 0x1638, "graphics in a Ryzen"),
+            (0x10de, 0x1b80, "GTX 1080"),
+            (0x10de, 0x2684, "RTX 4090"),
+            (0x10de, 0x731f, "another maker's with an RX 5700 XT's number"),
+            (0x8086, 0x56a0, "Arc A770"),
+            (0x8086, 0xe20b, "Arc B580"),
+        ] {
+            let rdna1 = rx_5000(vendor, device);
+            assert!(!rdna1, "{card}");
+            assert_eq!([false, true].map(|learned| bounded(rdna1, learned)), [None, Some(1)], "{card}");
+        }
+        assert!(of_ids(None).is_none(), "a card that tells no ids");
+    }
+
+    /// Whatever a bound fails at, the records do not run as the title made them; the steps behind it are not asked for.
+    #[test]
+    fn what_was_to_be_bounded_and_is_not_is_left_out() {
+        let run = |fails: usize, layout: Option<u64>| {
+            let asked = std::cell::Cell::new(0);
+            let step = |n: usize| {
+                asked.set(n);
+                fails != n
+            };
+            let run = run_of(true, 1, || {
+                bound_steps(layout, || step(1).then_some(()), || step(2).then_some(()), |bytes| step(3).then_some(bytes), |(), (), _| step(4))
+            });
+            (run, asked.get())
+        };
+        let bytes = validate_layout((1, 20, 1), 64, None);
+        assert_eq!(run(0, bytes), (Run::Bounded(20), 4), "a bound that is made is as before");
+        assert_eq!(run(1, bytes), (Run::LeftOut(Unbounded::Clamp), 1));
+        assert_eq!(run(2, bytes), (Run::LeftOut(Unbounded::Budget), 2));
+        assert_eq!(run(3, bytes), (Run::LeftOut(Unbounded::Place), 3));
+        assert_eq!(run(4, bytes), (Run::LeftOut(Unbounded::Layout), 4));
+        for layout in [validate_layout((1, 20, 1), 66, None), validate_layout((1, 16, 1), 64, None), validate_layout((1, 20, 1), 64, Some(2)), Some(0)] {
+            assert_eq!(run(0, layout), (Run::LeftOut(Unbounded::Layout), 0), "{layout:?}");
+        }
+    }
+
+    /// Without a bound asked for, and without a record, all is as the title made it: nothing is asked of the clamp.
+    #[test]
+    fn what_is_not_to_be_bounded_runs_as_made() {
+        for (asked, records) in [(false, 1), (false, 0), (true, 0)] {
+            assert_eq!(run_of::<()>(asked, records, || unreachable!()), Run::AsMade);
+        }
+    }
+
+    #[test]
+    fn those_left_out_are_said_ever_more_seldom() {
+        assert_eq!((0..=1_000).filter(|&n| said_at(n)).collect::<Vec<_>>(), [1, 10, 100, 1_000]);
     }
 
     #[test]

@@ -165,6 +165,9 @@ fn chosen(asked: u32, ready: impl Fn(u32) -> bool) -> u32 {
 /// frame reset the reset is asked for.
 const RESET_AFTER: std::time::Duration = std::time::Duration::from_millis(700);
 
+/// The same for a value that is tuned in small steps ([`reset_change_tuned`]).
+const TUNED_AFTER: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// The least from one frame reset to the next that a change in the layer's
 /// menu asks for. At a reset the targets and the upscaler are made anew while
 /// lists still running hold the old ones; with resets close together three and
@@ -192,6 +195,37 @@ static MENU_CHANGED: Mutex<Option<std::time::Instant>> = Mutex::new(None);
 /// seconds, and memory for the targets of two placements.
 pub fn reset_change_made() {
     *MENU_CHANGED.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
+}
+
+/// As [`reset_change_made`], of a value with many small steps: two seconds after the last, as one looks at the
+/// number between presses, and each reset is a stop of the game.
+pub fn reset_change_tuned() {
+    *MENU_CHANGED.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now() + TUNED_AFTER - RESET_AFTER);
+}
+
+/// Such a change is still held, as a slider under the mouse is: no reset until [`reset_change_settled`], or for this
+/// long after the last word of it.
+pub fn reset_change_held() {
+    const AT_MOST: std::time::Duration = std::time::Duration::from_secs(60);
+    *MENU_CHANGED.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now() + AT_MOST);
+}
+
+/// No more such changes come: the last is taken without [`RESET_AFTER`].
+pub fn reset_change_settled() {
+    *MENU_CHANGED.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+/// Another render size is asked for than the title was last given, and waits for the frame reset.
+pub fn scale_waits() -> bool {
+    let (asked, taken) = (asked_now(), TAKEN.load(Relaxed));
+    live() && taken != NOT_TAKEN && upscaler_of(asked) == upscaler_of(taken) && !same_answer(asked, taken, ahead::output())
+}
+
+/// The title would be answered the same with both: the same upscaler, and at this output the same render size,
+/// which two parts next to each other can give.
+fn same_answer(a: u64, b: u64, output: Option<[u32; 2]>) -> bool {
+    let size = |of: u64, [w, h]: [u32; 2]| render_size_at(f32::from_bits(of as u32), w as i32, h as i32);
+    a == b || upscaler_of(a) == upscaler_of(b) && output.is_some_and(|o| size(a, o) == size(b, o))
 }
 
 /// More changes may be on their way ([`reset_change_made`]), or the last
@@ -379,7 +413,7 @@ pub fn status() -> String {
         return said.join(" ");
     }
     match TAKEN.load(Relaxed) {
-        taken if taken != NOT_TAKEN && taken != asked_for() => {
+        taken if taken != NOT_TAKEN && !same_answer(taken, asked_for(), ahead::output()) => {
             let key = if live() { "status.waits_frame_reset" } else { "status.taken_next_start" };
             said.push(larp_core::i18n::text(key).to_owned());
         }
@@ -433,7 +467,7 @@ pub fn render_frame_begins() {
     if taken != NOT_TAKEN && upscaler_of(asked) == DLSS && upscaler_of(taken) != DLSS && ahead::owed(asked) && !changes_come(std::time::Instant::now()) {
         ahead::picked(asked);
     }
-    if request != 0 && taken != NOT_TAKEN && taken != asked_for() && !reset_waits() {
+    if request != 0 && taken != NOT_TAKEN && !same_answer(taken, asked_for(), ahead::output()) && !reset_waits() {
         // SAFETY: the title's global in its mapped image, a byte its own
         // code sets to 1 (`frame_reset_request`) and reads on its update
         // and render threads.
@@ -513,6 +547,13 @@ pub(crate) fn rendered() -> Option<[u32; 2]> {
         let (w, h) = render_size_at(scale, w as i32, h as i32);
         [w as u32, h as u32]
     })
+}
+
+/// The render size the title is given for an output of `width` x `height` with `part` asked ([`ask_scale`]), for the
+/// menu: the same number, held as the request holds it, by the same arithmetic.
+pub fn size_of_part(part: f64, width: u32, height: u32) -> (u32, u32) {
+    let (w, h) = render_size_at(sanitised_scale(part, 0.5), width as i32, height as i32);
+    (w as u32, h as u32)
 }
 
 fn render_size_at(scale: f32, width: i32, height: i32) -> (i32, i32) {
@@ -1037,6 +1078,7 @@ pub fn prepare() -> Result<String, String> {
         ));
     }
     HELIX_CORE.store(helix_named(&core), Relaxed);
+    crate::upscalerlib::say(vec![(&core).into()]);
     let preset = preset();
     let negate_jitter = std::env::var("LARP_DLSS_JITTER").as_deref() == Ok("negate");
     let _ = NGX.set(Ngx { preset, negate_jitter, ..ngx });
@@ -1256,6 +1298,15 @@ static LAST_KIND: AtomicU32 = AtomicU32::new(OWN);
 pub(crate) fn last_upscale() -> (u64, u32, [u32; 4]) {
     (DISPATCHES.load(Relaxed), LAST_KIND.load(Relaxed), SIZES.each_ref().map(|s| s.load(Relaxed)))
 }
+
+/// Last dispatched render and output sizes, only while the same upscaler still answers.
+/// Reading the menu must not select an upscaler, start loading a runtime or request a reset.
+pub fn upscaled_picture() -> Option<(u32, [u32; 4])> {
+    let (count, kind, sizes) = last_upscale();
+    let taken = TAKEN.load(Relaxed);
+    (count != 0 && taken != NOT_TAKEN && kind != OWN && kind == upscaler_of(taken) && NOT_USED.get().is_none()).then_some((kind, sizes))
+}
+
 /// The jitter passed since the last report: x and y, least and most.
 static JITTER: Mutex<Option<[f32; 4]>> = Mutex::new(None);
 /// Diagnostics: the pre-exposure passed since the last report, least and
@@ -2114,6 +2165,56 @@ mod reset_ask_tests {
         assert!(waits(&mut changed, start + Duration::from_millis(1100)));
         assert!(!waits(&mut changed, start + Duration::from_millis(1200)));
         assert!(changed.is_none());
+    }
+
+    /// A value tuned by keys: a look at the number between two presses is no reset.
+    #[test]
+    fn a_tuned_change_waits_two_seconds() {
+        let start = Instant::now();
+        let mut changed = Some(start + super::TUNED_AFTER - super::RESET_AFTER);
+        assert!(waits(&mut changed, start + Duration::from_millis(1900)));
+        assert!(!waits(&mut changed, start + Duration::from_millis(2000)));
+    }
+
+    /// A slider held under the mouse, however long it stands still; let go, the change is due at once.
+    #[test]
+    fn a_change_held_waits_until_it_is_let_go() {
+        let start = Instant::now();
+        let mut changed = Some(start + Duration::from_secs(60));
+        assert!(waits(&mut changed, start + Duration::from_secs(20)));
+        assert!(waits(&mut changed, start + Duration::from_secs(60)));
+        assert!(!waits(&mut changed, start + Duration::from_secs(61)), "its end was never told");
+    }
+
+    #[test]
+    fn two_parts_of_one_render_size_are_one_answer() {
+        let of = |upscaler: u32, part: f64| u64::from((part as f32).to_bits()) | u64::from(upscaler) << UPSCALER_SHIFT;
+        let small = Some([1280, 720]);
+        // At 1280 x 720 a percent is less than a line of the grid.
+        assert_eq!(render_size_at(0.62, 1280, 720), render_size_at(0.63, 1280, 720));
+        assert!(same_answer(of(FSR, 0.62), of(FSR, 0.63), small));
+        assert!(!same_answer(of(FSR, 0.62), of(DLSS, 0.62), small), "another upscaler");
+        assert!(!same_answer(of(FSR, 0.62), of(FSR, 0.63), Some([3840, 2160])));
+        assert!(!same_answer(of(FSR, 0.62), of(FSR, 0.63), None), "no output known yet");
+        assert!(same_answer(of(FSR, 0.62), of(FSR, 0.62), None));
+    }
+
+    /// What the menu shows for a percentage is what the title gets once it is asked, at every output.
+    #[test]
+    fn the_size_told_is_the_size_given() {
+        for (w, h) in [(1280, 720), (1920, 1080), (2560, 1440), (3840, 2160), (3440, 1440), (5120, 1440)] {
+            for part in (33..=100).map(|n| f64::from(n) / 100.0).chain([1.0 / 3.0, 2.0 / 3.0]) {
+                // The bits as `ask_scale` keeps them and `render_size` reads them.
+                let asked = u64::from(sanitised_scale(part, 0.5).to_bits());
+                let given = render_size_at(f32::from_bits(asked as u32), w, h);
+                let told = size_of_part(part, w as u32, h as u32);
+                assert_eq!((told.0 as i32, told.1 as i32), given, "{part} of {w} x {h}");
+                assert!(given.0 % 16 == 0 && given.1 % 16 == 0 && given.0 <= w && given.1 <= h);
+            }
+        }
+        // Halfway between two lines as a number of the settings', just under it as the request holds it.
+        assert_eq!(size_of_part(0.7, 3840, 2160).1, 1504);
+        assert_eq!((size_of_part(0.58, 1920, 1080), size_of_part(1.0, 1366, 1930)), ((1120, 624), (1360, 1920)));
     }
 
     /// A slider moved for ten seconds, a step every 100 ms, with a stop of a

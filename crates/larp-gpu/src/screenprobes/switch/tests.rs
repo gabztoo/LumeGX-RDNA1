@@ -216,7 +216,9 @@ fn scene(host: &'static crate::host::Host) -> Scene {
         depth: std::ptr::null_mut(),
         depth_copy: depth.clone(),
         lamps: None,
+        frame: 0,
         globals: Some(w(6)),
+        exposure: None,
     };
     let plan = Plan { fills: vec![(w(4), 0), (w(3), 0), (w(7), AGES)], clear: Some(image.clone()), probes: u64::from(PROBES), trace: Some(Ok(trace)) };
     let means = all[3].buffer.clone();
@@ -250,7 +252,7 @@ impl Scene {
     fn stay(&self, light: Light, frames: u32) -> [Vec<f32>; 2] {
         let _light = hold_to(light);
         let pass = pass(&self.host.device).expect("the pass");
-        let mut all = (0..frames).map(|_| self.run(|list| record(list, &self.host.device, pass, &self.plan))).collect::<Vec<_>>();
+        let mut all = (0..frames).map(|_| self.run(|list| _ = record(list, &mut crate::draw::State::default(), &self.host.device, pass, &self.plan, None))).collect::<Vec<_>>();
         [all.swap_remove(0), all.pop().expect("more than one frame")]
     }
 

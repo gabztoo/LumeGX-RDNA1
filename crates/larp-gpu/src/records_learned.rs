@@ -69,6 +69,37 @@ pub(crate) fn learn_from_removal(programs: &[u64]) {
     }
 }
 
+/// Noted wrongly up to 1.0.14: the last draw of the title's before its upscaler. A card that stopped in the upscaler
+/// had it noted, though it was done (`host::draws`).
+const WRONG: &str = "456f02b52910aabc";
+
+/// Takes [`WRONG`] out of the learned list of pixel programs at `path` (`shader_cache`), at the first start with this
+/// alone: a line of the file says so from then on, also where the name or the file was not there, so that a note made
+/// later, where its own draw stops, is kept. Called before that list is read.
+pub fn drop_wrong(path: &Path) {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(_) => return,
+    };
+    let Some(new) = without_wrong(&text) else { return };
+    let named = parse(&text).len() != parse(&new).len();
+    match std::fs::write(path, new) {
+        Ok(()) if named => tracing::info!("shader translation: {WRONG} is no longer among the programs noted at a lost card; it was noted for another's work"),
+        Ok(()) => {}
+        Err(e) => tracing::warn!("shader translation: the list of programs noted at a lost card could not be written: {e}"),
+    }
+}
+
+/// The list's `text` without [`WRONG`] and with the line that says so; none where that line is there.
+fn without_wrong(text: &str) -> Option<String> {
+    let said = format!("# {WRONG} taken out once");
+    if text.lines().any(|l| l == said) {
+        return None;
+    }
+    Some(text.lines().filter(|l| l.trim() != WRONG).chain([said.as_str()]).map(|l| format!("{l}\n")).collect())
+}
+
 /// The programs a learned list's text names: one 16-digit hash a line, other lines ignored.
 fn parse(text: &str) -> Vec<u64> {
     text.lines()
@@ -105,6 +136,30 @@ fn note_new(path: &Path, programs: &[u64]) -> Option<(String, std::io::Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_program_noted_wrongly_is_taken_out_once() {
+        let list = "c10e7d95d8266d2a\n456f02b52910aabc\n";
+        let without = without_wrong(list).unwrap();
+        assert_eq!(parse(&without), [0xc10e_7d95_d826_6d2a]);
+        // Noted again, at its own draw: kept.
+        assert_eq!(without_wrong(&format!("{without}456f02b52910aabc\n")), None);
+        // Not in the list, or no list yet: said all the same, so that a note made later is kept.
+        for (before, others) in [(Some("c10e7d95d8266d2a\n"), 1), (None, 0)] {
+            let path = std::env::temp_dir().join(format!("larp-drop-wrong-test-{}-{others}.txt", std::process::id()));
+            let _ = std::fs::remove_file(&path);
+            if let Some(before) = before {
+                std::fs::write(&path, before).unwrap();
+            }
+            drop_wrong(&path);
+            assert_eq!(parse(&std::fs::read_to_string(&path).unwrap()).len(), others);
+            note_new(&path, &[0x456f_02b5_2910_aabc]).unwrap().1.unwrap();
+            drop_wrong(&path);
+            let after = parse(&std::fs::read_to_string(&path).unwrap());
+            let _ = std::fs::remove_file(&path);
+            assert_eq!(after.last(), Some(&0x456f_02b5_2910_aabc));
+        }
+    }
 
     #[test]
     fn learned_list_takes_new_programs_once() {

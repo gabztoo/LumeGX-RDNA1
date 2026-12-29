@@ -14,7 +14,8 @@ INTERVALS = re.compile(r"times between presents over (\d+) frames: .*?95th perce
 FPS_WINDOW = re.compile(r"fps window (\d+) frames in (\d+\.\d+) ms")
 CPU_WINDOW = re.compile(r"thread cpu window: frames=(\d+) ms/frame (\S+)")
 CPU_LABELS = (("process", "Processo"), ("update", "Atualização"), ("render", "Render"),
-              ("submit", "Envio"), ("record", "Gravação"), ("audio", "Áudio"), ("background", "Segundo plano"))
+              ("submit", "Envio"), ("record", "Gravação"), ("audio", "Áudio"), ("mixer", "Mixer de áudio"),
+              ("xma", "Áudio XMA"), ("opus", "Áudio Opus"), ("job", "Tarefas"), ("background", "Segundo plano"))
 VARIATION = re.compile(r"longest ([\d.]+); change from one to the next: median [\d.]+ ms, 95th percentile ([\d.]+)")
 MEM = re.compile(r"card memory: the card's own (\d+) MB in use of a budget of (\d+) MB")
 RESOLUTION = re.compile(r"DLSS: feature made render=(\d+x\d+) output=(\d+x\d+)")
@@ -109,7 +110,9 @@ def _read_windows(path):
                 if last_mem and 0 <= seconds - last_mem[0] <= 12:
                     current["room"] = last_mem[1]
             elif current is not None and (m := CPU_WINDOW.search(line)):
-                if int(m[1]) == current.get("frames"):
+                # Current FPS lines leave out the window's frames. This line follows its own
+                # FPS line and has them.
+                if int(m[1]) == current.setdefault("frames", int(m[1])):
                     cpu = {}
                     for item in m[2].split(","):
                         if sample := re.fullmatch(r"([a-z]+):(\d+\.\d+)", item):
@@ -272,7 +275,10 @@ def describe(label, rows):
 
 
 def describe_timing(rows):
-    legacy = [r for r in rows if "frames" not in r]
+    # The CPU line is newer than whole-window averages: a log with one has no older windows,
+    # though its first window has no CPU line.
+    counted = [r for r in rows if "frames" in r]
+    legacy = [] if any("cpu" in r for r in rows) else [r for r in rows if "frames" not in r]
     if legacy:
         print(f"Log antigo em {len(legacy)} janelas. A tabela mantém FPS, tempo de quadro e desenhos "
               "do último segundo. Os percentis cobrem a janela inteira.")
@@ -287,7 +293,8 @@ def describe_timing(rows):
                   "Valores por quadro das etapas de envio omitidos.")
     else:
         print(f"FPS e desenhos da janela inteira em {len(rows)} janelas, "
-              f"{sum(r['frames'] for r in rows)} quadros.")
+              f"{sum(r['frames'] for r in counted)} quadros"
+              + (f" contados em {len(counted)}." if len(counted) < len(rows) else "."))
 
 
 def describe_cpu(rows, matched=()):

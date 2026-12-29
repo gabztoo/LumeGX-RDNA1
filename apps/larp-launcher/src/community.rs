@@ -109,8 +109,31 @@ fn clean(text: &str, max: usize) -> String {
     }
     part
 }
+/// The words of `s` in lower case that may name a card, joined. A number that is a processor's
+/// ("Ryzen 5 5600", "Ryzen 7 5700X") or a memory's speed ("DDR4-3600", "5600 MHz") is left out:
+/// reports name those beside the card, and many are a Radeon's number too.
+fn card_words(s: &str) -> String {
+    let s = s.to_ascii_lowercase();
+    let words: Vec<&str> = s.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    let digits = |w: &str| w.bytes().take_while(u8::is_ascii_digit).count();
+    let mut out = String::new();
+    for (i, w) in words.iter().enumerate() {
+        let before = |n: usize| i.checked_sub(n).map_or("", |at| words[at]);
+        let (number, behind) = w.split_at(digits(w));
+        let ryzen = |w: &str| w == "ryzen" || matches!(w, "r3" | "r5" | "r7" | "r9");
+        let other = number.len() == 4
+            && (ryzen(before(1))
+                || before(1).len() == 1 && before(2) == "ryzen"
+                || !matches!(behind, "" | "xt")
+                || before(1).starts_with("ddr")
+                || words.get(i + 1).is_some_and(|w| matches!(*w, "mhz" | "mt" | "mb" | "x3d")));
+        // (A mark in place of it, so that what is around it does not run together.)
+        out.push_str(if other { "|" } else { w });
+    }
+    out
+}
 pub fn gpu(s: &str) -> String {
-    let normalized = s.to_ascii_lowercase().replace([' ', '-'], "");
+    let normalized = card_words(s);
     for name in [
         "5700xt", "5700", "5600xt", "5600", "5500xt", "5500", "vega64", "rx580", "rx590", "6600xt",
         "6700xt", "6800xt", "6900xt",
@@ -173,6 +196,12 @@ fn simple(v: &Value, group: usize, tag: &str) -> Item {
         ..Default::default()
     }
 }
+/// Whether an issue's title is a crash report's: `[Bug] Crash: ...` as the launcher and the
+/// project's form write it, `Crash: ...` as earlier launchers did.
+fn is_crash(title: &str) -> bool {
+    let title = title.trim().to_lowercase();
+    title.strip_prefix("[bug]").unwrap_or(&title).trim_start().starts_with("crash:")
+}
 fn collect_posts(issues: &[Value], comments: &[Value]) -> Vec<Item> {
     let mut out = vec![];
     let mut threads = HashMap::new();
@@ -186,7 +215,7 @@ fn collect_posts(issues: &[Value], comments: &[Value]) -> Vec<Item> {
             } else {
                 "pr"
             }
-        } else if field(&v["title"]).to_lowercase().starts_with("crash:") {
+        } else if is_crash(field(&v["title"])) {
             "crash"
         } else {
             "issue"
@@ -525,6 +554,24 @@ mod tests {
     fn quote_filter() {
         assert_eq!(clean("> someone used FG\n\n10 FPS", 50), "10 FPS");
         assert_eq!(gpu("Radeon RX 5700 XT (8 GB)"), "RX 5700 XT");
+        for (said, card) in [
+            // The form's lines, as the launcher fills them in.
+            ("AMD Radeon RX 5500 XT, 8 GB\nAMD Ryzen 5 5600 6-Core Processor, 8 GB", "RX 5500 XT"),
+            ("AMD Radeon RX 5600 XT, 6 GB\nAMD Ryzen 7 5700X3D 8-Core Processor, 32 GB", "RX 5600 XT"),
+            ("AMD Radeon RX 5700, 8 GB\nAMD Ryzen 5 5600G with Radeon Graphics", "RX 5700"),
+            ("AMD Radeon RX 6700 XT, 12 GB\nAMD Ryzen 7 5700X 8-Core Processor", "RX 6700 XT"),
+            ("NVIDIA GeForce RTX 3060, 12 GB\nAMD Ryzen 5 5500, 16 GB", ""),
+            // A player's own words.
+            ("rx 5700xt, ryzen 5 5600, 32gb ddr5-5600", "RX 5700 XT"),
+            ("RX5700XT and an R5 5600", "RX 5700 XT"),
+            ("5600 XT with Ryzen 5600", "RX 5600 XT"),
+            ("GTX 1660, 16 GB at 5600 MHz", ""),
+            ("a 5700-XT", "RX 5700 XT"),
+            ("Vega 64", "Vega 64"),
+            ("rx 580", "RX 580"),
+        ] {
+            assert_eq!(gpu(said), card, "{said}");
+        }
     }
     #[test]
     fn comments_do_not_inherit_results() {
@@ -563,4 +610,15 @@ fn fps_requires_a_number() {
     assert!(reports_fps("25–30fps with FG"));
     assert!(reports_fps("FPS: 24"));
     assert!(reports_fps("21.5 FPS"));
+}
+
+#[test]
+fn a_crash_is_told_by_the_forms_title_too() {
+    let issues: Vec<Value> = ["[Bug] Crash: unhandled exception 0xc0000005", "Crash: 0x887a0005", "[Bug] crash", "[Bug] The shadows crash into view"]
+        .iter()
+        .zip(1..)
+        .map(|(title, n)| serde_json::json!({"number": n, "title": title, "body": "a"}))
+        .collect();
+    let tags: Vec<String> = collect_posts(&issues, &[]).into_iter().map(|r| r.tag).collect();
+    assert_eq!(tags, ["crash", "crash", "issue", "issue"]);
 }

@@ -130,6 +130,16 @@ pub(crate) fn presents() -> u64 {
     PRESENTS.load(Ordering::Relaxed)
 }
 
+/// Pictures shown so far: the presents, and what Intel's or AMD's swap chain shows between them.
+pub(crate) fn shown_so_far() -> u64 {
+    presents() + crate::xefg::generated() + crate::dlssfg::proxied()
+}
+
+/// Whether frame generation runs now, of whatever kind.
+pub(crate) fn generating() -> bool {
+    crate::dlssfg::generated_each() != 0 || crate::xefg::status().is_some()
+}
+
 /// A swap chain present was made.
 pub(crate) fn presented() {
     PRESENTS.fetch_add(1, Ordering::Relaxed);
@@ -212,7 +222,7 @@ mod sampler {
     use super::super::{Band, Panel, Row, Span, Tone, gpu, reader};
     use super::super::reader::{Card, Figures};
     use crate::hostmem::{Place, Pool};
-    use super::{BUSY, CHANGES, COPIED, Ordering, PRESENTS, View, view};
+    use super::{BUSY, CHANGES, COPIED, Ordering, View, view};
 
     /// The panel's width in characters, enough for "resolution" and a
     /// render and output size of 4K. The graph has a bar for each three
@@ -324,7 +334,7 @@ mod sampler {
             return;
         }
         s.refreshed = Some(now);
-        s.presents.push_back((now, PRESENTS.load(Ordering::Relaxed)));
+        s.presents.push_back((now, super::shown_so_far()));
         if s.presents.len() > PRESENT_SAMPLES {
             s.presents.pop_front();
         }
@@ -640,19 +650,9 @@ mod sampler {
     }
 
     /// The pictures a second the screen is given while frame generation runs, the generated ones
-    /// with the title's, from the presents' counts of the last second; `None` while none runs.
+    /// with the title's, as counted over the last second ([`super::shown_so_far`]); `None` while none runs.
     fn rate_shown(presents: &VecDeque<(Instant, u64)>) -> Option<f64> {
-        let each = crate::dlssfg::generated_each();
-        // Intel's swap chain (`crate::xefg`) shows this many pictures for each the layer presents.
-        let xess = crate::xefg::status().map(|(_, shown_each)| shown_each);
-        if each == 0 && xess.is_none() {
-            return None;
-        }
-        // Under AMD's swap chain only the title's own pictures are presented by the layer; the swap
-        // chain shows the generated ones besides (`crate::fsrfg::proxy`).
-        let amd = crate::fsrfg::proxy() && crate::dlssfg::running() == Some(crate::dlssfg::Generator::Fsr);
-        let for_each = xess.map_or(if amd { f64::from(each + 1) } else { 1.0 }, f64::from);
-        presents_a_second(presents).map(|rate| rate * for_each)
+        if super::generating() { presents_a_second(presents) } else { None }
     }
 
     /// The rate of the presents counted in `presents`, oldest first.
@@ -702,7 +702,7 @@ mod sampler {
         let mut rows = vec![Row { band: Band::Head, spans: head }];
         // A row of its own: beside the title's rate there is no room for both of three digits.
         if let Some(rate) = with_generated {
-            let text = format!("{rate:.0} fps");
+            let text = format!("{rate:.0} shown");
             let at = COMPACT_COLUMNS.saturating_sub(text.len() as u16);
             rows.push(Row { band: Band::Plain, spans: vec![span(0, "With FG", Tone::Dim), span(at, text, Tone::Rgb(GENERATED))] });
         }
@@ -756,13 +756,11 @@ mod sampler {
                 let rate = format!("{:.0}", n as f32 * 1000.0 / sum);
                 let mut after = rate.chars().count() as u16 * 2 + 1;
                 head.push(span(0, rate, Tone::Heading));
-                if let Some(shown) = shown {
-                    let shown = format!("({shown:.0})");
-                    let width = shown.chars().count() as u16;
-                    head.push(span(after, shown, Tone::Rgb(GENERATED)));
-                    after += width + 1;
-                }
                 head.push(span(after, "fps", Tone::Dim));
+                if let Some(shown) = shown {
+                    after += 4;
+                    head.push(span(after, format!("({shown:.0} shown)"), Tone::Rgb(GENERATED)));
+                }
                 head.push(right(format!("{:.1} ms", sum / n as f32), Tone::Value));
             } else {
                 head.push(span(0, "-", Tone::Dim));
@@ -849,13 +847,13 @@ mod sampler {
                 let target = crate::cardmem::figures().map_or(g[0][0], |f| f.target());
                 rows.push(line("VRAM", format!("{:.1} / {:.1} / {:.1} GB", gb(g[0][1]), gb(target), gb(g[0][0])), over(g[0])));
                 // A full card (`crate::cardmem::second`): said under the
-                // figures, with the levels the layer took off for it.
+                // figures, with the level the layer took off for it.
                 match crate::cardmem::full_card() {
-                    (0, false) => {}
-                    (0, true) => rows.push(line("", larp_core::i18n::text("perf.vram_full"), Tone::Fixed)),
-                    (_, full) => rows.push(line(
+                    (false, false) => {}
+                    (false, true) => rows.push(line("", larp_core::i18n::text("perf.vram_full"), Tone::Fixed)),
+                    (true, full) => rows.push(line(
                         "",
-                        larp_core::i18n::format("perf.vram_full_textures", &[&crate::cardmem::texture_drop()]),
+                        larp_core::i18n::text("perf.vram_full_textures"),
                         if full { Tone::Fixed } else { Tone::Dim },
                     )),
                 }
@@ -922,7 +920,7 @@ mod sampler {
                 Some(crate::dlssfg::Generator::Mvfg) if each > 0 => (format!("MVFG {}", crate::dlssfg::times()), Tone::Rgb(GENERATED)),
                 Some(crate::dlssfg::Generator::Helix) if each > 0 => (format!("HelixSR {}x", each + 1), Tone::Rgb(GENERATED)),
                 Some(crate::dlssfg::Generator::Fsr) if each > 0 => {
-                    (format!("{} {}x", fsr(crate::dlssfg::fsr_version_made()), each + 1), Tone::Rgb(GENERATED))
+                    (format!("{} {}", fsr(crate::dlssfg::fsr_version_made()), crate::dlssfg::times()), Tone::Rgb(GENERATED))
                 }
                 _ => (larp_core::i18n::text("menu.choice.off").to_owned(), Tone::Dim),
             };
@@ -999,7 +997,7 @@ mod sampler {
             let (off, on) = (compact(&times, None, None, Some(50), 0), compact(&times, Some(119.6), None, Some(50), 0));
             assert_eq!(on.rows.len(), off.rows.len() + 1);
             assert_eq!(on.rows[0], off.rows[0], "the title's own rate stays");
-            assert_eq!(on.rows[1].spans[1].text, "120 fps");
+            assert_eq!(on.rows[1].spans[1].text, "120 shown");
             assert_eq!(on.rows[2..], off.rows[1..]);
             let wide = compact(&times, Some(1000.0), None, Some(50), 0);
             let [name, rate] = &wide.rows[1].spans[..] else { panic!("two texts") };

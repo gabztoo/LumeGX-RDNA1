@@ -12,7 +12,9 @@
 //! - `bin\helixsr\`: HelixSR 3.4.1's DLSS (github.com/lonewolf0622/HelixSR, freeware, closed
 //!   source), on a card without NVIDIA's, when asked: its release fetched and checked, then its own
 //!   setup builds DLSS's network on this PC from NVIDIA's DLSS DLL, which that setup fetches from
-//!   NVIDIA. Not signed: only the release's SHA-256 is checked.
+//!   NVIDIA. Not signed: only the release's SHA-256 is checked;
+//! - `bin\RDNative\`: the experimental driver extension, when asked (see [`crate::rdnative`]): its latest release, checked
+//!   by the SHA-256 beside it. Not signed.
 //!
 //! A file already in place with the right SHA-256 is kept; nothing half-written is left.
 
@@ -84,6 +86,8 @@ pub enum Set {
     PresetK,
     /// HelixSR's FSR 4 upscaler, AMD's FidelityFX drop-in, beside copies of AMD's files in `bin\helixsr-fsr`.
     HelixFsr,
+    /// The experimental driver extension, in `bin\RDNative` ([`crate::rdnative`]).
+    RdNative,
 }
 
 fn has_sha(path: &Path, sha: &str) -> bool {
@@ -116,6 +120,8 @@ fn pinned(set: Set) -> Option<Pinned> {
         Set::Xess => Some(("xess", &XESS_FILES[..], "Intel Corporation")),
         // Built on this PC, or copied there from AMD's own: no fixed checksum to compare.
         Set::Helixsr | Set::PresetK | Set::HelixFsr => None,
+        // Its latest release, whichever that is: it checks its own.
+        Set::RdNative => None,
     }
 }
 
@@ -137,8 +143,8 @@ pub fn all_swapped(bin: &Path) -> Vec<(Set, Swap)> {
     [Set::Agility, Set::Fsr, Set::Dlss, Set::Xess].into_iter().filter_map(|s| swapped(bin, s).map(|w| (s, w))).collect()
 }
 
-/// The bug report form's "replaced components" line for `swaps` (see [`all_swapped`]), empty when
-/// there are none: "FSR: amd_fidelityfx_upscaler_dx12.dll (another build); ...".
+/// What an upload says of replaced components (`crate::support::About`), for `swaps` (see [`all_swapped`]), empty when
+/// there are none. Names from the tables above only, nothing read from the PC: "FSR: amd_fidelityfx_upscaler_dx12.dll (another build); ...".
 pub fn report_line(swaps: &[(Set, Swap)]) -> String {
     swaps
         .iter()
@@ -151,6 +157,7 @@ pub fn report_line(swaps: &[(Set, Swap)]) -> String {
                 Set::Helixsr => "HelixSR",
                 Set::PresetK => "Preset K",
                 Set::HelixFsr => "HelixSR FSR",
+                Set::RdNative => "RDNative",
             };
             let what = if w.publisher { "another version from its maker" } else { "another build" };
             format!("{name}: {} ({what})", w.files.join(", "))
@@ -224,13 +231,13 @@ pub fn stop() {
 /// Held while a build's folders in `bin` are in use, by this window or another.
 fn build_lock(bin: &Path) -> Result<std::fs::File> {
     let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(bin.join("helixsr-build.lock"))?;
-    file.try_lock().context("HelixSR is being installed by another window")?;
+    file.try_lock().context("Another window of the launcher is installing files here")?;
     Ok(file)
 }
 
 /// At the start: what an install cut short left in `bin` (some 700 MB for HelixSR's).
 pub fn tidy(bin: &Path) {
-    let left: Vec<PathBuf> = ["helixsr-build", "helixsr-fsr-build", "helixsr.new", "helixsr-fsr.new"].iter().map(|n| bin.join(n)).filter(|p| p.is_dir()).collect();
+    let left: Vec<PathBuf> = ["helixsr-build", "helixsr-fsr-build", "helixsr.new", "helixsr-fsr.new", crate::rdnative::NEW, crate::rdnative::OLD].iter().map(|n| bin.join(n)).filter(|p| p.is_dir()).collect();
     if left.is_empty() {
         return;
     }
@@ -256,11 +263,15 @@ pub fn install(bin: &Path, set: Set, progress: &Progress) -> Result<Vec<String>>
     if set == Set::HelixFsr {
         return install_helix_fsr(bin, &say);
     }
+    if set == Set::RdNative {
+        let _lock = build_lock(bin)?;
+        return crate::rdnative::install(bin, &say);
+    }
     let mut done = Vec::new();
     let temp = std::env::temp_dir().join(format!("larp-deps-{}", std::process::id()));
     std::fs::create_dir_all(&temp)?;
     match set {
-        Set::Helixsr | Set::PresetK | Set::HelixFsr => unreachable!("installed above"),
+        Set::Helixsr | Set::PresetK | Set::HelixFsr | Set::RdNative => unreachable!("installed above"),
         Set::Agility => {
             let dir = bin.join("D3D12");
             std::fs::create_dir_all(&dir)?;

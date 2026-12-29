@@ -280,6 +280,42 @@ fn is_archive(path: &[u16], access: u32, disposition: u32, flags: u32) -> bool {
         && flags & (FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED) == FILE_FLAG_NO_BUFFERING
 }
 
+/// The name of the archive `path` is in the package (`G:`), below the drive: one of the game's by its ending.
+fn archive_name(path: &[u16]) -> Option<&[u16]> {
+    let path = path.strip_prefix(&VERBATIM[..]).unwrap_or(path);
+    let [letter, colon, name @ ..] = path else { return None };
+    let lower = |c: u16| if (0x41..=0x5A).contains(&c) { c + 0x20 } else { c };
+    let ends = |with: &[u8]| name.len() >= with.len() && name[name.len() - with.len()..].iter().zip(with).all(|(&c, &w)| lower(c) == u16::from(w));
+    if lower(*letter) != u16::from(b'g') || *colon != u16::from(b':') || !(ends(b".rpf") || ends(b".ttpf")) {
+        return None;
+    }
+    let start = name.iter().position(|c| !SEPARATORS.contains(c))?;
+    Some(&name[start..])
+}
+
+/// Notes for the crash record that the archive `path` was opened (`Ok`) or Windows' error ([`larp_core::lastfile`]): no
+/// lock, no memory asked for. The thread's last error stays as it is.
+fn note_archive(path: Option<&[u16]>, opened: bool) {
+    let Some(name) = path.and_then(archive_name) else { return };
+    if opened {
+        larp_core::lastfile::opened(name);
+    } else {
+        // SAFETY: a plain query, straight after the call that failed.
+        larp_core::lastfile::refused(name, unsafe { windows_sys::Win32::Foundation::GetLastError() });
+    }
+}
+
+/// [`note_archive`] of a narrow path (the archives' names are ASCII), made wide on the stack.
+fn note_archive_a(path: *const c_char, opened: bool) {
+    let mut wide = [0u16; 160];
+    // SAFETY: the title passes a NUL-terminated path, checked for null.
+    let Some(bytes) = (!path.is_null()).then(|| unsafe { CStr::from_ptr(path) }.to_bytes()).filter(|b| b.len() <= wide.len()) else { return };
+    for (to, &from) in wide.iter_mut().zip(bytes) {
+        *to = from.into();
+    }
+    note_archive(Some(&wide[..bytes.len()]), opened);
+}
+
 /// The flags an archive ([`is_archive`]) is opened with: through Windows' file cache, so that
 /// small reads near each other do not each wait for the drive (`LARP_ARCHIVE_CACHE=0`: past it,
 /// as the title asks). No hint that the reads are sequential: they go from entry to entry.
@@ -309,11 +345,12 @@ pub extern "system" fn CreateFileW(
     template: Handle,
 ) -> Handle {
     let p = wide(path);
-    let flags = match units(path) {
+    let title = units(path);
+    let flags = match title {
         Some(title) if is_archive(title, access, disposition, flags) => archive_flags(title, flags),
         _ => flags,
     };
-    host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
+    let file = host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
         p.ptr(),
         access,
         share,
@@ -321,7 +358,9 @@ pub extern "system" fn CreateFileW(
         disposition,
         flags,
         template,
-    )
+    );
+    note_archive(title, file != windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE);
+    file
 }
 
 pub extern "system" fn CreateFileA(
@@ -333,7 +372,7 @@ pub extern "system" fn CreateFileA(
     flags: u32,
     template: Handle,
 ) -> Handle {
-    match narrow(path) {
+    let file = match narrow(path) {
         Some(p) => {
             host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
                 p.as_ptr(),
@@ -356,7 +395,9 @@ pub extern "system" fn CreateFileA(
                 template,
             )
         }
-    }
+    };
+    note_archive_a(path, file != windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE);
+    file
 }
 
 /// Used by Bink.
@@ -368,13 +409,15 @@ pub extern "system" fn CreateFile2(
     params: *const c_void,
 ) -> Handle {
     let p = wide(path);
-    host!("kernel32.dll", "CreateFile2": extern "system" fn(*const u16, u32, u32, u32, *const c_void) -> Handle)(
+    let file = host!("kernel32.dll", "CreateFile2": extern "system" fn(*const u16, u32, u32, u32, *const c_void) -> Handle)(
         p.ptr(),
         access,
         share,
         disposition,
         params,
-    )
+    );
+    note_archive(units(path), file != windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE);
+    file
 }
 
 pub extern "system" fn DeleteFileA(path: *const c_char) -> i32 {
@@ -407,7 +450,7 @@ pub extern "system" fn SetFileAttributesW(path: *const u16, attributes: u32) -> 
 }
 
 pub extern "system" fn GetFileAttributesA(path: *const c_char) -> u32 {
-    match narrow(path) {
+    let done = match narrow(path) {
         Some(p) => {
             host!("kernel32.dll", "GetFileAttributesW": extern "system" fn(*const u16) -> u32)(
                 p.as_ptr(),
@@ -418,7 +461,11 @@ pub extern "system" fn GetFileAttributesA(path: *const c_char) -> u32 {
                 path,
             )
         }
+    };
+    if done == windows_sys::Win32::Storage::FileSystem::INVALID_FILE_ATTRIBUTES {
+        note_archive_a(path, false);
     }
+    done
 }
 
 pub extern "system" fn CreateDirectoryW(path: *const u16, security: *const c_void) -> i32 {
@@ -435,16 +482,24 @@ pub extern "system" fn GetFileAttributesExW(
     info: *mut c_void,
 ) -> i32 {
     let p = wide(path);
-    host!("kernel32.dll", "GetFileAttributesExW": extern "system" fn(*const u16, i32, *mut c_void) -> i32)(
+    let done = host!("kernel32.dll", "GetFileAttributesExW": extern "system" fn(*const u16, i32, *mut c_void) -> i32)(
         p.ptr(),
         level,
         info,
-    )
+    );
+    if done == 0 {
+        note_archive(units(path), false);
+    }
+    done
 }
 
 pub extern "system" fn GetFileAttributesW(path: *const u16) -> u32 {
     let p = wide(path);
-    host!("kernel32.dll", "GetFileAttributesW": extern "system" fn(*const u16) -> u32)(p.ptr())
+    let done = host!("kernel32.dll", "GetFileAttributesW": extern "system" fn(*const u16) -> u32)(p.ptr());
+    if done == windows_sys::Win32::Storage::FileSystem::INVALID_FILE_ATTRIBUTES {
+        note_archive(units(path), false);
+    }
+    done
 }
 
 pub extern "system" fn GetDiskFreeSpaceExW(
@@ -823,6 +878,63 @@ mod archive_tests {
         assert!(!archive(r"G:\levels.rpf", GENERIC_READ, CREATE_ALWAYS, RAW));
         assert!(!archive(r"T:\levels.rpf", GENERIC_READ, OPEN_EXISTING, RAW));
         assert!(!archive("", GENERIC_READ, OPEN_EXISTING, RAW));
+    }
+
+    #[test]
+    fn an_archive_is_named_below_its_drive_and_nothing_else_is() {
+        let of = |p: &str| archive_name(&p.encode_utf16().collect::<Vec<_>>()).map(String::from_utf16_lossy);
+        assert_eq!(of(r"G:\levels.rpf").as_deref(), Some("levels.rpf"));
+        assert_eq!(of(r"\\?\g:/pack\story000/STORY000.RPF").as_deref(), Some(r"pack\story000/STORY000.RPF"));
+        assert_eq!(of("G:x.ttpf").as_deref(), Some("x.ttpf"));
+        // Another drive of the title's, a path on this PC, another kind of file, no file.
+        for other in [r"T:\levels.rpf", r"C:\Users\someone\levels.rpf", r"\\server\g\levels.rpf", r"G:\levels.rpf\x", r"G:\rpf", "G:", ""] {
+            assert_eq!(of(other), None, "{other}");
+        }
+    }
+
+    /// The title's opens that fail, by each way it has, leave the archive's name and Windows' error, and the error where the
+    /// title looks for it. One test, as there is one place for the last.
+    #[test]
+    fn an_archive_that_is_not_there_is_noted_and_the_error_stays() {
+        use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, INVALID_HANDLE_VALUE};
+        let folder = std::env::temp_dir().join(format!("larp-package-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        mount_at('G', &folder);
+        let said = || {
+            let mut s = String::new();
+            larp_core::lastfile::said(&mut s);
+            s
+        };
+        let wide = |p: &str| p.encode_utf16().chain([0]).collect::<Vec<u16>>();
+        let null = std::ptr::null_mut::<c_void>();
+        let error = || unsafe { GetLastError() };
+        assert_eq!(CreateFileW(wide(r"G:\one.rpf").as_ptr(), GENERIC_READ, 1, null, OPEN_EXISTING, FILE_FLAG_NO_BUFFERING, null), INVALID_HANDLE_VALUE);
+        assert_eq!(error(), ERROR_FILE_NOT_FOUND);
+        assert!(said().contains("not opened: one.rpf (Windows' error 2: it is not there; "), "{}", said());
+        assert_eq!(CreateFileA(c"G:\\two.rpf".as_ptr(), GENERIC_READ, 1, null, OPEN_EXISTING, 0, null), INVALID_HANDLE_VALUE);
+        assert_eq!(error(), ERROR_FILE_NOT_FOUND);
+        assert!(said().contains("not opened: two.rpf ("), "{}", said());
+        GetFileAttributesW(wide(r"G:\three.rpf").as_ptr());
+        assert!(said().contains("not opened: three.rpf ("), "{}", said());
+        GetFileAttributesA(c"G:\\four.rpf".as_ptr());
+        assert!(said().contains("not opened: four.rpf ("), "{}", said());
+        let folder_name = folder.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(!said().contains(&folder_name) && !said().contains("opened last"), "{}", said());
+        std::fs::write(folder.join("five.rpf"), [0u8; 4096]).unwrap();
+        // Held by another: here by this test, which lets nobody else in.
+        let held = {
+            use std::os::windows::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new().read(true).share_mode(0).open(folder.join("five.rpf")).unwrap()
+        };
+        assert_eq!(CreateFileW(wide(r"G:\five.rpf").as_ptr(), GENERIC_READ, 1, null, OPEN_EXISTING, FILE_FLAG_NO_BUFFERING, null), INVALID_HANDLE_VALUE);
+        assert!(said().contains("not opened: five.rpf (Windows' error 32: another program holds it; "), "{}", said());
+        drop(held);
+        let file = CreateFileW(wide(r"G:\five.rpf").as_ptr(), GENERIC_READ, 1, null, OPEN_EXISTING, FILE_FLAG_NO_BUFFERING, null);
+        assert_ne!(file, INVALID_HANDLE_VALUE);
+        // SAFETY: the handle just opened.
+        unsafe { windows_sys::Win32::Foundation::CloseHandle(file) };
+        assert!(said().contains("opened last: five.rpf ("), "{}", said());
+        let _ = std::fs::remove_dir_all(&folder);
     }
 
     /// The title's read loop (title+0x314200): positional reads until `len` bytes are in, ended

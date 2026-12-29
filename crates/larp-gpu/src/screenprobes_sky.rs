@@ -9,7 +9,7 @@
 //!   ground's level, over the opening's solid angle; openings behind a solid cell are left out, and with the opening
 //!   plane (`LARP_PROBE_OPENING_PLANE`, on; `0` leaves it out) those the grid shows covered at their own plane (a curtain);
 //! - the reflections' fill (`1` whole): the reflections' misses inside a room take the probes' resolved diffuse
-//!   light (times the share) in place of the scaled sky, by daylight only.
+//!   light (times the share) in place of the scaled sky, by daylight only, or at any hour ([`night_reflections`]).
 //!
 //! The light comes from the cube of this frame (x 8 to the scene's units, / k to the probes'), so it follows the
 //! title's sky at once; only geometry persists.
@@ -30,7 +30,7 @@ fn openings() -> bool {
 
 /// Whether the room's openings are read: by the set's term, or by the simple light, for those no camera has seen.
 fn openings_read() -> bool {
-    openings() || simple::on()
+    openings() || (simple::on() && !simple::flat::asked())
 }
 
 /// Whether an opening the grid shows covered at its own plane gives no light (`LARP_PROBE_OPENING_PLANE`, on; `0` leaves it out; with the
@@ -69,14 +69,30 @@ pub(super) fn refl_share() -> f32 {
     })
 }
 
+/// What holds where `LARP_NIGHT_REFLECTIONS` is not set.
+const NIGHT_REFLECTIONS_DEFAULT: bool = true;
+
+/// Whether the reflections' fill is whole by night too, while our own rays light the rooms (`LARP_NIGHT_REFLECTIONS`, on; `0` turns it
+/// off). By night a miss inside kept a share of the night sky, darker than the room about it. The hold behind the fill stays
+/// (`crate::ambient`), and so does the sky where the mirror ray leaves the room.
+pub(super) fn night_reflections() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::on_or("LARP_NIGHT_REFLECTIONS", NIGHT_REFLECTIONS_DEFAULT))
+}
+
+/// The fill's `G4_*` bits: with the exits bound, and with the fill `asked` for by night where the rooms' light is `ours`.
+fn fill_bits(exits: bool, asked: bool, ours: bool) -> u32 {
+    G4_CUBE | if exits { G4_EXITS } else { 0 } | if asked && ours { G4_REFL_NIGHT } else { 0 }
+}
+
 /// Whether any of the three reads the title's sky cube.
 pub(super) fn wants_cube() -> bool {
     sky_term() || openings() || refl_share() > 0.0
 }
 
-/// Whether the occupancy grid is kept (it needs the frame constants' camera).
+/// Whether the occupancy grid is kept (it needs the frame constants' camera). The flat fill has none.
 pub(super) fn occ_wanted() -> bool {
-    sky_term() || openings()
+    (sky_term() || openings()) && !simple::flat::on()
 }
 
 /// Whether the ways of a probe inside whose own place in the grid is solid start in the air before it
@@ -158,7 +174,7 @@ pub(super) fn occ_grid(device: &ID3D12Device) -> windows::core::Result<(ID3D12Re
         occ_bytes()
     });
     let bytes = bytes[0].max(bytes[1]);
-    let made = (buffer(device, bytes)?, bytes);
+    let made = (buffer_for(device, "occupancy grid", bytes)?, bytes);
     *grid = Some(made.clone());
     Ok(made)
 }
@@ -170,6 +186,7 @@ const G4_OPENINGS: u32 = 2;
 const G4_CUBE: u32 = 4;
 const G4_OCC: u32 = 8;
 const G4_EXITS: u32 = 16;
+const G4_REFL_NIGHT: u32 = 32;
 
 /// The scene's depth the last trace read (its stencil, for the reflections' fill).
 static DEPTH: Mutex<Option<Held>> = Mutex::new(None);
@@ -194,6 +211,11 @@ pub(super) fn warm(device: &ID3D12Device, pass: &Pass) {
     if occ_wanted() || (refl_share() > 0.0 && trace()) {
         let _ = pipes(device, pass);
     }
+}
+
+/// The occupancy grid, where this light has one.
+pub(super) fn grid(device: &ID3D12Device, pass: &Pass) -> Option<&'static ID3D12Resource> {
+    pipes(device, pass).map(|p| &p.occ)
 }
 
 fn pipes(device: &ID3D12Device, pass: &Pass) -> Option<&'static Pipes> {
@@ -342,6 +364,13 @@ pub(super) fn frame(
     Frame { constants, occ, records: kept }
 }
 
+/// The constants of a pass that reads the sky cube, where there is one, and nothing else of this.
+pub(super) fn cube_alone(cube: bool) -> [u32; G4_CONSTANTS as usize] {
+    let mut constants = [0; G4_CONSTANTS as usize];
+    constants[0] = if cube { G4_CUBE } else { 0 };
+    constants
+}
+
 impl Frame {
     /// The occupancy grid neither read nor filled this trace.
     pub(super) fn no_grid(&mut self) {
@@ -354,8 +383,9 @@ impl Frame {
 /// camera sees through, then the surfaces. After the trace's bindings are set.
 /// `scroll`: the camera's cell may have moved since the grid's window was set (else its scroll is left out).
 /// `quick`: the carve's quarter of the pixels a frame (the shader's `HY_OCC_QUICK`, the set's occ quick).
-pub(super) fn fill(f: &Frame, list: &HostList, list7: &ID3D12GraphicsCommandList7, width: u32, height: u32, scroll: bool, quick: bool) {
-    let Some(p) = f.occ else { return };
+/// Whether there is a grid to fill.
+pub(super) fn fill(f: &Frame, list: &HostList, list7: &ID3D12GraphicsCommandList7, width: u32, height: u32, scroll: bool, quick: bool) -> bool {
+    let Some(p) = f.occ else { return false };
     let carve = if quick { 64 } else { 32 };
     let steps = [
         (&p.occ_scroll, [OCC_CELLS / 4, OCC_CELLS / 4, OCC_CELLS / 4]),
@@ -370,6 +400,7 @@ pub(super) fn fill(f: &Frame, list: &HostList, list7: &ID3D12GraphicsCommandList
         }
         barrier(list7, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING);
     }
+    true
 }
 
 /// The opening plane's log, after the trace (`frame`: the trace's constant 0, the frame the shader marks its words
@@ -458,12 +489,30 @@ fn plane_words(words: &[u32], records: &[[f32; 16]], frame: u32) -> String {
 
 /// The scene's depth a trace read, kept weakly for the reflections' fill and the history fill.
 pub(super) fn note_depth(copy: &Arc<crate::resource::HostTexture>) {
-    *DEPTH.lock().unwrap_or_else(|e| e.into_inner()) = Some(Held::of(copy));
+    let was = DEPTH.lock().unwrap_or_else(|e| e.into_inner()).replace(Held::of(copy));
+    if was.is_some_and(|w| !std::ptr::eq(w.copy.as_ptr(), Arc::as_ptr(copy))) {
+        DEPTH_CHANGES.fetch_add(1, Relaxed);
+    }
+}
+
+/// How often the depth noted was another texture than the one before, and whether its memory is shared: the log's
+/// answer to whether a depth of the frame before can be read as this one's.
+static DEPTH_CHANGES: AtomicU64 = AtomicU64::new(0);
+pub(super) fn depth_changes() -> (u64, bool) {
+    (DEPTH_CHANGES.load(Relaxed), held(&DEPTH).is_some_and(|d| crate::poolheap::pooled(&d.texture)))
 }
 
 /// The depth last noted, if it still lives.
 pub(super) fn depth_noted() -> Option<Arc<crate::resource::HostTexture>> {
     held(&DEPTH)
+}
+
+/// The depth last noted, with the view of its stencil, whose [`INTERIOR_BITS`] say which surfaces are a room's.
+pub(crate) fn rooms_marked() -> Option<(Arc<crate::resource::HostTexture>, D3D12_SHADER_RESOURCE_VIEW_DESC)> {
+    let depth = depth_noted()?;
+    // SAFETY: a live resource.
+    let (_, stencil) = depth_views(unsafe { depth.texture.GetDesc() }.Format)?;
+    Some((depth, srv(stencil?, 1)))
 }
 
 /// the reflections' fill: behind the title's ray misses and their scaling (`crate::ambient`), over the reflections'
@@ -510,11 +559,15 @@ pub(crate) fn reflections_filled(list: &HostList, state: &mut crate::draw::State
     constants[3] = height;
     constants[12] = INTERIOR_BITS;
     let mut g4 = [0u32; G4_CONSTANTS as usize];
-    g4[0] = G4_CUBE | if exits.is_some() { G4_EXITS } else { 0 };
+    g4[0] = fill_bits(exits.is_some(), night_reflections(), super::title::rooms_ours());
+    if g4[0] & G4_REFL_NIGHT != 0 {
+        static NIGHT: std::sync::Once = std::sync::Once::new();
+        NIGHT.call_once(|| tracing::info!("reflections' fill: at any hour while our rays light the rooms (LARP_NIGHT_REFLECTIONS=0 leaves the night out)"));
+    }
     g4[1] = share.to_bits();
-    g4[2] = exits.map_or(0, |(_, across, down)| across | down << 16);
+    g4[2] = exits.as_ref().map_or(0, |(_, across, down)| across | down << 16);
     let mut views = Vec::new();
-    if let Some((e, _, _)) = exits {
+    if let Some((e, _, _)) = &exits {
         // SAFETY: our live buffer.
         views.push((P_WORDS, unsafe { e.GetGPUVirtualAddress() }));
         list.keep(e);
@@ -546,9 +599,136 @@ pub(crate) fn reflections_filled(list: &HostList, state: &mut crate::draw::State
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use windows::core::s;
+
+    /// Rooms reflect their own light by night unless it is turned off, and only where our rays light them.
+    #[test]
+    fn rooms_reflect_their_own_light_by_night_by_default() {
+        let bits = |ours| fill_bits(false, NIGHT_REFLECTIONS_DEFAULT, ours) & G4_REFL_NIGHT;
+        assert_eq!((bits(true), bits(false)), (G4_REFL_NIGHT, 0));
+    }
+
+    /// The fill by night only where it is asked for and the rooms' light is our rays'.
+    #[test]
+    fn the_fill_by_night_needs_our_rays() {
+        assert_eq!(fill_bits(true, false, true), G4_CUBE | G4_EXITS);
+        assert_eq!(fill_bits(false, true, false), G4_CUBE);
+        assert_eq!(fill_bits(true, true, true), G4_CUBE | G4_EXITS | G4_REFL_NIGHT);
+    }
+
+    /// The fill and the hold behind it, as recorded, on the software device. By night the misses in a room take the share of its light,
+    /// and none is brighter than the light around it, nor than the room's light at its place, also under a lamp many times as bright;
+    /// outdoors and where the mirror ray leaves the room they are as they were. By day, and with the switch off, nothing changes.
+    #[test]
+    fn a_miss_by_night_takes_the_rooms_light_and_no_more() {
+        use super::super::{street::tests::cube, worldcache::tests::{Card, bytes32, half_bits}};
+        const N: u32 = 64;
+        const SHARE: f32 = 0.5;
+        let _one = crate::softdevice::one();
+        let card = Card::software();
+        // R11G11B10 and back (a half without its last bits), and R9G9B9E5.
+        let packed = |c: [f32; 3]| {
+            let h = c.map(|v| u32::from(half_bits(v)));
+            h[0] >> 4 | (h[1] >> 4) << 11 | (h[2] >> 5) << 22
+        };
+        let small = |v: u32, bits: u32| {
+            let (e, m) = (v >> bits, (v & ((1 << bits) - 1)) as f32 / (1 << bits) as f32);
+            if e == 0 { m * 2f32.powi(-14) } else { (1.0 + m) * 2f32.powi(e as i32 - 15) }
+        };
+        let colour = |w: u32| [small(w & 0x7ff, 6), small(w >> 11 & 0x7ff, 6), small(w >> 22, 5)];
+        let luma = |c: [f32; 3]| c[0] * 0.2126 + c[1] * 0.7152 + c[2] * 0.0722;
+        let e5 = |c: [f32; 3]| {
+            let e = (c[0].max(c[1]).max(c[2]).log2().floor() as i32 + 1 - 9 + 24).clamp(0, 31);
+            let m = c.map(|v| ((v * 2f32.powi(24 - e)).round() as u32).min(511));
+            m[0] | m[1] << 9 | m[2] << 18 | (e as u32) << 27
+        };
+        let all = |f: &dyn Fn(u32, u32) -> u32| bytes32(&(0..N * N).map(|i| f(i % N, i / N)).collect::<Vec<_>>());
+        // The room is the left half; a lamp lights one corner of it; of the top rows the mirror ray leaves the room.
+        let room = |x: u32| x < N / 2;
+        let leaves = |y: u32| y < 8;
+        let light = |x: u32, y: u32| if x < 12 && y > 48 { [6.0f32, 4.0, 2.0] } else { [0.03f32, 0.024, 0.015].map(|v| v * (1.0 + y as f32 / 16.0)) };
+        let miss = [0.002f32, 0.003, 0.005];
+        let around = |x: u32| 0.01 + 0.0004 * x as f32;
+        let stencil = card.texture(N, N, DXGI_FORMAT_R32G32_UINT, 8, &bytes32(&(0..N * N).flat_map(|i| [0, if room(i % N) { INTERIOR_BITS } else { 0 }]).collect::<Vec<_>>()), false);
+        let resolved = card.texture(N, N, DXGI_FORMAT_R32_UINT, 4, &all(&|x, y| e5(light(x, y))), false);
+        let exits = card.buffer(&bytes32(&(0..64u32).map(|i| u32::from(leaves(i / 8 * 8))).collect::<Vec<_>>()));
+        let pso = card.pso(source(), s!("reflection_fill"));
+        let level = card.input(&crate::ambient::level_of(around));
+        let run = |sky: f32, bits: u32, held: bool| -> Vec<[f32; 3]> {
+            let target = card.texture(N, N, DXGI_FORMAT_R11G11B10_FLOAT, 4, &all(&|_, _| packed(miss)), true);
+            let cube = cube(&card, sky);
+            let (cpu, table) = card.pass.table(&card.device);
+            let at = |k: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu + (k * card.pass.step) as usize };
+            let mut c = [0u32; CONSTANTS as usize];
+            (c[2], c[3], c[12]) = (N, N, INTERIOR_BITS);
+            let mut g4 = [0u32; G4_CONSTANTS as usize];
+            (g4[0], g4[1], g4[2]) = (bits, SHARE.to_bits(), 8 | 8 << 16);
+            // SAFETY: slots of our heap; live textures and buffers; an open list, waited for before they go.
+            unsafe {
+                card.device.CreateShaderResourceView(&stencil, Some(&srv(DXGI_FORMAT_R32G32_UINT, 0)), at(1));
+                card.device.CreateUnorderedAccessView(&target, None::<&ID3D12Resource>, Some(&uav(DXGI_FORMAT_R11G11B10_FLOAT)), at(4));
+                card.device.CreateShaderResourceView(&resolved, Some(&srv(DXGI_FORMAT_R32_UINT, 0)), at(6));
+                card.device.CreateShaderResourceView(&cube, Some(&srv_faces(DXGI_FORMAT_R11G11B10_FLOAT)), at(7));
+                bind(&card.list, &card.pass, table, &[(P_WORDS, exits.GetGPUVirtualAddress())]);
+                card.list.SetComputeRoot32BitConstants(P_CONSTANTS, CONSTANTS, c.as_ptr().cast(), 0);
+                card.list.SetComputeRoot32BitConstants(P_G4, G4_CONSTANTS, g4.as_ptr().cast(), 0);
+                card.list.SetPipelineState(&pso);
+                card.list.Dispatch(N / 8, N / 8, 1);
+                card.uav_barrier();
+                let _hold = held.then(|| crate::ambient::hold_recorded(&card.device, &card.list, &target, [N, N], &level));
+                card.list.ResourceBarrier(&[crate::host::transition(&target, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                let back = card.made(D3D12_HEAP_TYPE_READBACK, u64::from(N * N * 4), false, D3D12_RESOURCE_STATE_COPY_DEST);
+                let from = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(&target),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                };
+                let footprint = D3D12_SUBRESOURCE_FOOTPRINT { Format: DXGI_FORMAT_R11G11B10_FLOAT, Width: N, Height: N, Depth: 1, RowPitch: N * 4 };
+                let into = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(&back),
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT { Offset: 0, Footprint: footprint } },
+                };
+                card.list.CopyTextureRegion(&into, 0, 0, 0, &from, None);
+                card.run();
+                let mut p = std::ptr::null_mut();
+                back.Map(0, None, Some(&mut p)).expect("mapped");
+                let got = std::slice::from_raw_parts(p.cast::<u32>(), (N * N) as usize).iter().map(|w| colour(*w)).collect();
+                back.Unmap(0, None);
+                got
+            }
+        };
+        let (off, on) = (fill_bits(true, false, true), fill_bits(true, true, true));
+        let before = colour(packed(miss));
+        const NIGHT: f32 = 0.0015;
+        const DAY: f32 = 2000.0;
+        assert!(run(NIGHT, off, false).iter().all(|c| *c == before), "off: the night's misses are as they were");
+        let day = run(DAY, off, false);
+        assert!(day.iter().any(|c| *c != before), "by day the fill is there without the switch");
+        assert_eq!(day, run(DAY, on, false), "by day the switch changes nothing");
+        let (filled, held) = (run(NIGHT, on, false), run(NIGHT, on, true));
+        let mut most = [0.0f32; 2];
+        for (i, (f, h)) in filled.iter().zip(&held).enumerate() {
+            let (x, y) = (i as u32 % N, i as u32 / N);
+            if !room(x) || leaves(y) {
+                assert_eq!(*f, before, "{x}, {y}: outdoors, or the ray leaves the room");
+                continue;
+            }
+            let own = light(x, y);
+            for k in 0..3 {
+                assert!((f[k] - own[k] * SHARE).abs() <= own[k] * 0.04, "{x}, {y}: {f:?} of {own:?}");
+            }
+            // (The grid's cells are a texel wide here; the light between two is never above the brighter one's.)
+            let limit = around(x + 1);
+            assert!(luma(*h) <= limit * 1.001 && luma(*h) <= luma(*f) * 1.001, "{x}, {y}: {} past {limit}", luma(*h));
+            assert!(luma(*h) > luma(before), "{x}, {y}: brighter than the night sky's share");
+            most = [most[0].max(luma(*f) / limit), most[1].max(luma(*h) / limit)];
+        }
+        println!("the brightest against the light around it: filled {:.2}, held {:.3}", most[0], most[1]);
+        assert!(most[0] > 10.0, "the lamp's corner tries the hold");
+    }
 
     /// The occupancy grid's slot of a world cell (the shader's `occ_at`, inside the window).
     fn slot(c: [i32; 3]) -> usize {
@@ -766,5 +946,35 @@ mod tests {
             back.Unmap(0, None);
             got
         }
+    }
+
+    /// The fill recorded over `target`, a room everywhere and by night, everything left bound; what it returns must live until the list
+    /// has run.
+    pub(in crate::screenprobes) fn fill_recorded(card: &super::super::worldcache::tests::Card, target: &ID3D12Resource, [w, h]: [u32; 2]) -> Vec<ID3D12Resource> {
+        let stencil = card.texture(w, h, DXGI_FORMAT_R32G32_UINT, 8, &bytes32(&[0, INTERIOR_BITS].repeat((w * h) as usize)), false);
+        let resolved = card.texture(w, h, DXGI_FORMAT_R32_UINT, 4, &bytes32(&vec![200 | 180 << 9 | 150 << 18 | 14 << 27; (w * h) as usize]), false);
+        let exits = card.buffer(&vec![0u8; (w * h * 4) as usize]);
+        use super::super::worldcache::tests::bytes32;
+        let pso = card.pso(source(), s!("reflection_fill"));
+        let (cpu, table) = card.pass.table(&card.device);
+        let at = |k: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu + (k * card.pass.step) as usize };
+        let mut c = [0u32; CONSTANTS as usize];
+        (c[2], c[3], c[12]) = (w, h, INTERIOR_BITS);
+        let mut g4 = [0u32; G4_CONSTANTS as usize];
+        (g4[0], g4[1], g4[2]) = (fill_bits(true, true, true), 0.5f32.to_bits(), w | h << 16);
+        // SAFETY: slots of our heap; live textures and buffers; an open list.
+        unsafe {
+            card.device.CreateShaderResourceView(&stencil, Some(&srv(DXGI_FORMAT_R32G32_UINT, 0)), at(1));
+            card.device.CreateUnorderedAccessView(target, None::<&ID3D12Resource>, None, at(4));
+            card.device.CreateShaderResourceView(&resolved, Some(&srv(DXGI_FORMAT_R32_UINT, 0)), at(6));
+            card.device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&srv_faces(DXGI_FORMAT_R11G11B10_FLOAT)), at(7));
+            bind(&card.list, &card.pass, table, &[(P_WORDS, exits.GetGPUVirtualAddress())]);
+            card.list.SetComputeRoot32BitConstants(P_CONSTANTS, CONSTANTS, c.as_ptr().cast(), 0);
+            card.list.SetComputeRoot32BitConstants(P_G4, G4_CONSTANTS, g4.as_ptr().cast(), 0);
+            card.list.SetPipelineState(&pso);
+            card.list.Dispatch(w.div_ceil(8), h.div_ceil(8), 1);
+        }
+        std::mem::forget(pso);
+        vec![stencil, resolved, exits]
     }
 }

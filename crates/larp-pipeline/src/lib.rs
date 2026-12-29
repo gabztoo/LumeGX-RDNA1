@@ -9,8 +9,10 @@
 //! id, converter version and input bytes, so re-running the pipeline after
 //! a game update or a converter fix only redoes what changed.
 
+mod asked;
 mod cache;
 
+pub use asked::save_asked;
 pub use cache::{Cache, CacheKey, Pace};
 
 /// A deterministic transformation of one input into one output.

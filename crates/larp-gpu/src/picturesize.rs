@@ -28,7 +28,7 @@
 //!
 //! Nor where another program's `dxgi.dll` or `d3d12.dll` runs from our folder
 //! (`crate::uploadheaps::proxy`; OptiScaler): it would see the buffers made again at every
-//! start.
+//! start. (`LARP_OWN_DLLS=trust`, for tests: not counted.)
 //!
 //! `LARP_WINDOW_PICTURE=0`: the size of the larger one, as before.
 
@@ -49,7 +49,7 @@ pub(crate) fn on() -> bool {
     const WHAT: &str = "the window's picture at the window's size";
     const SWITCH: &str = "LARP_WINDOW_PICTURE";
     *ON.get_or_init(|| {
-        crate::uploadheaps::without_proxy(crate::perf_flags::env_bool(&ASKED, SWITCH, WHAT), WHAT, SWITCH)
+        crate::uploadheaps::without_untrusted_proxy(crate::perf_flags::env_bool(&ASKED, SWITCH, WHAT), WHAT, SWITCH)
     }) && !crate::xefg::on()
         && !crate::fsrfg::proxy_asked()
 }

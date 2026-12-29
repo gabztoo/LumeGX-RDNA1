@@ -205,9 +205,7 @@ pub extern "system" fn XMemVirtualAlloc(
     // The write-combined heap is committed as the title allocates from it
     // (`larp_gpu::wcdemand`), where its allocator's entries are hooked.
     let on_demand = base.is_null() && larp_gpu::wcdemand::on_demand(asked_kind, flags, asked_protect);
-    // So are, if asked for, the fixed heaps, at their first use.
-    let first_touch = base.is_null() && larp_gpu::heapdemand::on_demand(asked_kind, flags, asked_protect, size);
-    if on_demand || first_touch {
+    if on_demand {
         kind &= !MEM_COMMIT;
     }
     if placeholder {
@@ -311,9 +309,6 @@ pub extern "system" fn XMemVirtualAlloc(
     }
     if on_demand && !at.is_null() {
         larp_gpu::wcdemand::reserved(at as usize, size, protect);
-    }
-    if first_touch && !at.is_null() {
-        larp_gpu::heapdemand::reserved(at as usize, size, protect);
     }
     // What physical pages are mapped into, for their places
     // (`Physical::wanted`).
@@ -743,13 +738,16 @@ pub fn alias_pool_pages(count: usize) {
         }
         let n = ALIAS_POOL_TOUCHED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         if n <= 8 || n.is_power_of_two() {
-            tracing::warn!(
-                n,
-                at = format_args!("{at:#x}"),
-                code = format_args!("{:#x}", r.ExceptionAddress as usize),
-                write = r.ExceptionInformation[0] == 1,
-                "alias pool: the title accessed its memory, the page committed"
-            );
+            // (Not on a thread at its very end, which has no thread-locals for it.)
+            larp_core::tls::with(|| {
+                tracing::warn!(
+                    n,
+                    at = format_args!("{at:#x}"),
+                    code = format_args!("{:#x}", r.ExceptionAddress as usize),
+                    write = r.ExceptionInformation[0] == 1,
+                    "alias pool: the title accessed its memory, the page committed"
+                );
+            });
         }
         EXCEPTION_CONTINUE_EXECUTION
     }

@@ -60,8 +60,13 @@ fn takes(render: [u32; 2], output: [u32; 2]) -> u64 {
 }
 
 /// Whether a card with these `figures` (none: not known) has room for `bytes` more under the target.
-fn fits(figures: Option<crate::cardmem::Figures>, bytes: u64) -> bool {
-    figures.is_none_or(|f| f.used.saturating_add(bytes) <= f.target())
+/// With `lines` (`LARP_POOL_LINES`) loads stand close to the target, so what is taken for some seconds
+/// may go down to `cardmem::BACK_ROOM` under the budget: about as much as fits today where they stop.
+fn fits(figures: Option<crate::cardmem::Figures>, bytes: u64, lines: bool) -> bool {
+    figures.is_none_or(|f| {
+        let to = if lines { f.target().max(f.budget.saturating_sub(crate::cardmem::BACK_ROOM)) } else { f.target() };
+        f.used.saturating_add(bytes) <= to
+    })
 }
 
 /// Waits until no feature is `alive`, for [`GONE_IN`] at the most (`pause` is one look's wait):
@@ -198,7 +203,7 @@ fn begin(flags: u32, render: [u32; 2], output: [u32; 2], beside: bool) {
             None => Ok(false),
             Some(false) => Err("another feature is still there".to_owned()),
             // (Looked at now, with the earlier ones gone.)
-            Some(true) if beside && !fits(crate::cardmem::figures(), takes(render, output)) => {
+            Some(true) if beside && !fits(crate::cardmem::figures(), takes(render, output), crate::pager::lines()) => {
                 ends.1 = true;
                 Err(format!("the card has no {} MB free for it", takes(render, output) >> 20))
             }
@@ -321,12 +326,18 @@ mod tests {
         let at_1080p = takes([1920, 1072], [1920, 1080]);
         assert!((200 * MB..260 * MB).contains(&at_1080p));
         // An 8 GB card (its target 6,920 MB): with 420 MB under it, and with 120.
-        assert!(fits(card(7382, 6500), at_1080p));
-        assert!(!fits(card(7382, 6800), at_1080p));
+        assert!(fits(card(7382, 6500), at_1080p, false));
+        assert!(!fits(card(7382, 6800), at_1080p, false));
         // 4K takes more than the first has.
-        assert!(!fits(card(7382, 6500), takes([1920, 1088], [3840, 2160])));
-        assert!(!fits(card(7382, 8000), at_1080p), "past the budget");
-        assert!(fits(None, at_1080p), "no figures: as without the look");
+        assert!(!fits(card(7382, 6500), takes([1920, 1088], [3840, 2160]), false));
+        assert!(!fits(card(7382, 8000), at_1080p, false), "past the budget");
+        assert!(fits(None, at_1080p, false), "no figures: as without the look");
+        // Where loads stop, without the lines (678 MB free of 6,750) and with them (454): the same answer, and 224 MB stay free.
+        for (used, lines) in [(6750 - 678, false), (6750 - 454, true)] {
+            assert!(fits(card(6750, used), at_1080p, lines), "{lines}");
+            assert!(!fits(card(6750, used), takes([1920, 1088], [2560, 1440]), lines), "{lines}");
+        }
+        assert!(!fits(card(6750, 6750 - 454), at_1080p, false) && !fits(card(6750, 6750 - 440), at_1080p, true));
     }
 
     /// Without room beside another upscaler the change does not wait, and the shaders are still
@@ -410,6 +421,7 @@ mod tests {
     /// textures and let go; none where the title was first.
     #[test]
     fn a_feature_is_evaluated_once_and_let_go() {
+        let _one = crate::softdevice::one();
         use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
         use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter, IDXGIFactory4};
         // SAFETY: plain creations on the software adapter.

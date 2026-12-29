@@ -514,6 +514,8 @@ fn load() -> Result<String, String> {
         export(module, c"ffxQuery")?,
         export(module, c"ffxDispatch")?,
     ]);
+    let beside = |name: &str| std::path::Path::new(&path).with_file_name(name);
+    crate::upscalerlib::say(vec![beside("amd_fidelityfx_upscaler_dx12.dll"), beside("amd_fidelityfx_framegeneration_dx12.dll")]);
     let _ = API.set(Api { create, destroy, configure, query, dispatch });
     let names = |kind| {
         let v: Vec<String> = versions(kind).into_iter().map(|(_, name)| name).collect();

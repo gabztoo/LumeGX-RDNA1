@@ -19,6 +19,7 @@ extern "system" fn create_device(
 ) -> HRESULT {
     larp_gpu::resource::use_allocator(super::xmem::XMemAlloc, super::xmem::XMemFree);
     larp_gpu::on_failure(host_gpu_failed);
+    larp_gpu::on_failure_ahead(|what| larp_loader::log_crash_ahead(&format!("larp: host GPU failure: {what}")));
     device::create(adapter, parameters, iid, out)
 }
 
@@ -27,7 +28,7 @@ extern "system" fn create_device(
 /// device was removed).
 fn host_gpu_failed(what: &str, code: u32) -> ! {
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
-    larp_loader::log_crash(&format!("larp: host GPU failure: {what}"));
+    larp_loader::log_crash_whole(&format!("larp: host GPU failure: {what}"));
     // SAFETY: ends our own process.
     unsafe { TerminateProcess(GetCurrentProcess(), code) };
     unreachable!("the process has ended")
@@ -41,6 +42,7 @@ pub fn use_shader_cache(dir: std::path::PathBuf) {
     // (the mesh programs run as records an earlier run removed the device at, beside the
     // learned pixel programs)
     larp_gpu::records_learned::use_dir(&dir);
+    larp_gpu::records_learned::drop_wrong(&dir.join("no-live-quads-learned.txt"));
     larp_gpu::firsttargets::use_dir(&dir);
     larp_gpu::shader_cache::use_shader_cache(dir);
 }
@@ -54,6 +56,11 @@ pub use larp_gpu::shader_replace;
 /// threads wait for pipelines.
 pub fn feed_watchdog_at(at: usize) {
     larp_gpu::pipeline::feed_watchdog_at(at);
+}
+
+/// The title's code is about to run: its watchdog is fed until its first picture, for a bounded time.
+pub fn title_begins() {
+    larp_gpu::pipeline::title_begins();
 }
 
 pub(crate) fn module() -> HleModule {

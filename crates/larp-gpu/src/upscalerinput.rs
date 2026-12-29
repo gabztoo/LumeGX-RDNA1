@@ -19,7 +19,7 @@ const EVERY: u64 = 64;
 const COUNT: &str = r"
 cbuffer C : register(b0) { uint width; uint height; uint at; uint channels; };
 Texture2D<float4> src : register(t0);
-RWByteAddressBuffer counts : register(u0);
+RWByteAddressBuffer counts : register(u0); // reach: at + 12
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
     if (id.x >= width || id.y >= height) return;
@@ -105,7 +105,7 @@ impl Pass {
                     .ok()?,
                 step: device.GetDescriptorHandleIncrementSize(kind),
                 zeros: zeros.0,
-                counts: host.uav_buffer(Pool::Bind, BYTES)?,
+                counts: host.uav_buffer(Pool::Bind, BYTES).inspect(|b| crate::host::name(b, || "counts of the upscaler's inputs".to_owned()))?,
                 back,
                 data: data as usize,
                 busy: AtomicBool::new(false),

@@ -56,6 +56,8 @@ pub(crate) struct Caps {
     pub(crate) relaxed_format_casting: bool,
     /// `D3D12_OPTIONS8.UnalignedBlockTexturesSupported`.
     pub(crate) unaligned_blocks: bool,
+    /// `D3D12_OPTIONS.PSSpecifiedStencilRefSupported`: a pixel shader writes the stencil.
+    pub(crate) stencil_ref: bool,
     /// `D3D12_OPTIONS.ResourceHeapTier` and `TiledResourcesTier` (0 if not
     /// asked).
     pub(crate) resource_heap_tier: i32,
@@ -110,12 +112,12 @@ fn name_of(name: &str, told: Option<(u32, u32)>, ids: Option<(u32, u32)>) -> Str
 fn card_words(name: &str, ids: Option<(u32, u32)>, driver: Option<i64>) -> String {
     let name = if name.is_empty() { "unknown card" } else { name };
     let ids = ids.map_or_else(String::new, |(vendor, device)| format!(" ({vendor:04x}:{device:04x})"));
-    let driver = driver.map_or_else(|| "unknown".to_owned(), crate::amdgen::driver_version);
+    let driver = crate::amdgen::driver_words(driver);
     format!("{name}{ids}, driver {driver}")
 }
 
 /// `device`'s answer to `feature` in a `T`, if it gives one.
-fn ask<T: Default>(device: &ID3D12Device, feature: D3D12_FEATURE) -> Option<T> {
+pub(crate) fn ask<T: Default>(device: &ID3D12Device, feature: D3D12_FEATURE) -> Option<T> {
     let mut data = T::default();
     // SAFETY: a plain query into a structure of the size given.
     unsafe { device.CheckFeatureSupport(feature, (&raw mut data).cast(), size_of::<T>() as u32) }
@@ -142,8 +144,7 @@ impl Caps {
             }
             ids
         });
-        let amd_generation =
-            ids.filter(|&(vendor, _)| vendor == 0x1002).and_then(|(_, id)| crate::amdgen::generation(id));
+        let amd_generation = crate::amdgen::of_ids(ids);
         // SAFETY: as above.
         let driver = adapter.and_then(|a| unsafe { a.CheckInterfaceSupport(&IDXGIDevice::IID) }.ok());
         if let Some(tell) = ON_CARD.get() {
@@ -217,6 +218,7 @@ impl Caps {
                 .is_some_and(|o| o.RelaxedFormatCastingSupported.as_bool()),
             unaligned_blocks: ask::<D3D12_FEATURE_DATA_D3D12_OPTIONS8>(device, D3D12_FEATURE_D3D12_OPTIONS8)
                 .is_some_and(|o| o.UnalignedBlockTexturesSupported.as_bool()),
+            stencil_ref: o.is_some_and(|o| o.PSSpecifiedStencilRefSupported.as_bool()),
             resource_heap_tier: o.map_or(0, |o| o.ResourceHeapTier.0),
             tiled_resources_tier: o.map_or(0, |o| o.TiledResourcesTier.0),
             tearing,
@@ -245,7 +247,7 @@ impl Caps {
         vec![
             ("adapter", self.ids.map_or_else(|| "unknown".to_owned(), |(v, d)| format!("{v:04x}:{d:04x}"))),
             ("AMD generation", self.amd_generation.map_or("none known", AmdGen::name).to_owned()),
-            ("driver", self.driver.map_or_else(|| "unknown".to_owned(), crate::amdgen::driver_version)),
+            ("driver", crate::amdgen::driver_words(self.driver)),
             ("dedicated memory", mb(self.dedicated_memory)),
             ("local budget", mb(self.local_budget)),
             ("GPU upload heaps", self.gpu_upload_heaps.to_string()),
@@ -261,6 +263,7 @@ impl Caps {
             ("depth bounds test", self.depth_bounds.to_string()),
             ("relaxed format casting", self.relaxed_format_casting.to_string()),
             ("unaligned block textures", self.unaligned_blocks.to_string()),
+            ("stencil from pixel shaders", self.stencil_ref.to_string()),
             ("resource heap tier", self.resource_heap_tier.to_string()),
             ("tiled resources tier", self.tiled_resources_tier.to_string()),
             ("presents without vertical sync", self.tearing.to_string()),

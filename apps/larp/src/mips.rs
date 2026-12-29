@@ -27,7 +27,9 @@
 //! the console counted the bucket blocks the range lay in: added to the
 //! residency update's counter when it is handed out, taken from it (or
 //! released) when it is given back. The size each small handle was counted
-//! at is kept until its release.
+//! at is kept until its release. The small ranges of a job can so come to more
+//! than the pages it had set aside; what is missing is kept and taken from the
+//! next bytes given back ([`PoolCount`]).
 //!
 //! A loaded texture (a resource's, placed by `tex_init_loaded_q`) is held
 //! under the third kind of handle (`larp_gpu::mips::hand_out_loaded`),
@@ -191,9 +193,14 @@ impl At {
         f(a, b, c, d)
     }
 
-    fn pool_release(&self, bytes: u64) {
-        // SAFETY: `xmem_stream_pool_release(bytes)`.
-        unsafe { self.call1(self.m.calls.pool_release, bytes) };
+    /// `bytes` are given back to the stream pool's count, or taken from it below 0.
+    fn pool_gives(&self, bytes: i64) {
+        static COUNT: Mutex<PoolCount> = Mutex::new(PoolCount { short: 0 });
+        let release = COUNT.lock().unwrap_or_else(|e| e.into_inner()).give(bytes);
+        if release != 0 {
+            // SAFETY: `xmem_stream_pool_release(bytes)`.
+            unsafe { self.call1(self.m.calls.pool_release, release) };
+        }
     }
     fn round_size(&self, bytes: u32) -> u32 {
         // SAFETY: `xmem_mip_round_alloc_size(bytes) -> bytes`.
@@ -498,6 +505,42 @@ fn unreached(address: u64, what: &str) -> ! {
     std::process::abort()
 }
 
+/// What the title's count of the stream pool is short of. Its release (0x14221C130) takes a count
+/// with no sign and stops the title (a breakpoint, +0x221C150) at one above what the pool has in
+/// use; a number below 0 passed on is such a one. Bytes to take are kept here instead, and the next
+/// ones given back pay for them.
+/// (The fault was found by the Mandy project.)
+struct PoolCount {
+    short: u64,
+}
+
+impl PoolCount {
+    /// The bytes to release at the title for `bytes` given back (below 0: taken).
+    fn give(&mut self, bytes: i64) -> u64 {
+        if bytes < 0 {
+            self.short += bytes.unsigned_abs();
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::info!(
+                    bytes = bytes.unsigned_abs(),
+                    "mips: a job's small textures came to more than the pages it had set aside; the next ones given back pay for it (said once)"
+                );
+            });
+            return 0;
+        }
+        let bytes = bytes as u64;
+        let paid = bytes.min(self.short);
+        self.short -= paid;
+        bytes - paid
+    }
+}
+
+/// What a job gives back once its ranges are handed out: the pages it had set aside, less the
+/// bytes its small ranges were counted at. Below 0 where those came to more.
+fn job_gives(pages: i32, small: i32) -> i64 {
+    (i64::from(pages) << 16) - i64::from(small)
+}
+
 /// The size each small whole handle was counted at.
 static SMALL: LazyLock<Mutex<HashMap<u64, u32>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
@@ -645,7 +688,7 @@ extern "system" fn residency_update(job: u64) -> u64 {
         let out = get::<i32>(job + 0x7C);
         if out < 0 {
             // 0x140122DBB
-            t.pool_release(out.wrapping_mul(-65536) as i64 as u64);
+            t.pool_gives(job_gives(out, 0).saturating_neg());
         }
         let mut i = get::<u32>(job + 0x68);
         let write_at = get::<u32>(job + 0x6C);
@@ -717,7 +760,7 @@ extern "system" fn residency_update(job: u64) -> u64 {
         }
         // 0x14012308B
         let pages_in = get::<i32>(job + 0x78);
-        t.pool_release((i64::from(pages_in.wrapping_shl(16))).wrapping_sub(i64::from(counter)) as u64);
+        t.pool_gives(job_gives(pages_in, counter));
         put::<u64>(job + 0x58, u64::MAX);
         let pending = t.g(t.m.globals.jobs_pending);
         put::<usize>(pending, get::<usize>(get::<usize>(pending)));
@@ -959,9 +1002,7 @@ extern "system" fn release_levels(texinfo: u64, entry: u64) -> u64 {
         let size = t.round_size(u32::from(class.pages(class.first(entry.cur()))) << 12);
         // 0x140121EE7: `xmem_mip_free_gpu_only`; 0x140121F02 the count.
         if let Some(bytes) = release_whole(entry.memory(), size).or((!small(size)).then_some(size)) {
-            if bytes != 0 {
-                t.pool_release(u64::from(bytes));
-            }
+            t.pool_gives(i64::from(bytes));
         }
     } else if n >= w {
         // 0x140121CD4: the old in-place memory (in place -> whole).
@@ -977,7 +1018,7 @@ extern "system" fn release_levels(texinfo: u64, entry: u64) -> u64 {
         // 0x140121E56, 0x140121E62: the unmap and the address space's free.
         release_in_place(entry.memory());
         // 0x140121E73
-        t.pool_release(u64::from(bytes));
+        t.pool_gives(i64::from(bytes));
     }
     0
 }
@@ -1128,10 +1169,8 @@ extern "system" fn slot_free_memory(texinfo: u64, at_texture: u64) -> u64 {
             let given = release_whole(memory(owner), size).or((!small(size)).then_some(size));
             set_memory(owner, 0);
             if let Some(bytes) = given {
-                if bytes != 0 {
-                    // 0x14516B69D
-                    t.pool_release(u64::from(bytes));
-                }
+                // 0x14516B69D
+                t.pool_gives(i64::from(bytes));
             }
         }
     }
@@ -2701,4 +2740,34 @@ pub fn install(blake3_hex: &str, base: usize) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_job_can_have_bytes_to_take() {
+        assert_eq!(job_gives(3, 0x1_1000), 0x1_F000);
+        assert_eq!(job_gives(1, 0x1_1000), -0x1000);
+        assert_eq!(job_gives(0, -0x3000), 0x3000);
+        assert_eq!(job_gives(0x8000, 0), 0x8000_0000);
+    }
+
+    /// The title's count beside the bytes really handed out: never released past what is in use, and
+    /// equal to them again once what was short is paid.
+    #[test]
+    fn the_pools_count_never_goes_below_zero_and_ends_right() {
+        let mut count = PoolCount { short: 0 };
+        // One page set aside, 0x11000 bytes handed out for it.
+        let (mut used, mut out) = (0x1_0000u64, 0x1_1000i64);
+        used -= count.give(job_gives(1, 0x1_1000));
+        assert_eq!((used, count.short), (0x1_0000, 0x1000));
+        for back in [0x800, 0x3000, 0xD800] {
+            used = used.checked_sub(count.give(back)).expect("the title stops");
+            out -= back;
+            assert_eq!(used + count.short, out as u64);
+        }
+        assert_eq!((used, count.short), (0, 0));
+    }
 }

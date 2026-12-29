@@ -25,7 +25,7 @@ pub(crate) fn adapter(low: u32, high: i32) {
 }
 
 /// The adapter given to [`adapter`].
-pub(super) fn of_host() -> Option<LUID> {
+pub(crate) fn of_host() -> Option<LUID> {
     ADAPTER.get().copied()
 }
 

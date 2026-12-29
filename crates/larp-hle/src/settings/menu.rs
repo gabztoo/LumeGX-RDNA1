@@ -203,6 +203,8 @@ pub(super) struct Menu {
     swallow: Option<Swallow>,
     /// A line for the next panel (a confirmation or refused change).
     pub(super) note: Option<String>,
+    /// Windows' question for the shader heap (`extra::ask_heap`), shared with its thread.
+    pub(super) heap_request: std::sync::Arc<std::sync::Mutex<super::extra::Request>>,
     /// The upscaler there was before it was turned off here, for frame generation to bring back.
     upscaler_before: Pick,
     /// The menu's own file (style, console, see-through and the start
@@ -292,7 +294,7 @@ pub(super) fn switch_style(s: &mut State) {
 }
 
 /// The options of a settings page (`TAB_PICTURE` or `TAB_UNTESTED`), by index.
-fn on_page(s: &State, page: usize) -> Vec<usize> {
+pub(super) fn on_page(s: &State, page: usize) -> Vec<usize> {
     let target = match page {
         TAB_PICTURE => Page::Picture,
         TAB_UNTESTED => Page::Untested,
@@ -300,6 +302,7 @@ fn on_page(s: &State, page: usize) -> Vec<usize> {
     };
     let mut list: Vec<usize> = (0..s.opts.len())
         .filter(|&i| s.opts[i].def.page == target && !larp_game::settings::hidden(s.opts[i].def.key))
+        .filter(|&i| !super::look::without_effect(s.opts[i].def.key))
         .filter(|&i| s.opts[i].def.key != "field_of_view" || !crate::fov::left_out())
         .collect();
     // The first page ends with the menu's style (the way to the new look) and
@@ -430,6 +433,15 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
     }
     if share::picking() {
         s.menu.held = held;
+        return true;
+    }
+    // Windows' question for the shader heap was answered, on a thread of its own too. The menu
+    // stays in use meanwhile: the question can stand unseen behind other windows. The key that
+    // answered it is no press here.
+    if super::look::heap_answered(s) && s.menu.open {
+        s.menu.held = held;
+        s.menu.dialog_release = Some((now, now + DIALOG_RELEASE));
+        show(s);
         return true;
     }
     if let Some((started, until)) = s.menu.dialog_release {
@@ -571,6 +583,11 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
         if s.menu.open {
             show(s);
         }
+    } else {
+        super::look::let_go_unseen(s);
+        if super::look::was_taken(s) {
+            show(s);
+        }
     }
     true
 }
@@ -604,11 +621,6 @@ pub(super) fn pointer_back() -> bool {
     true
 }
 
-/// Whether the mouse is the menu's now.
-pub(super) fn pointer_taken() -> bool {
-    state().as_ref().is_some_and(takes_mouse)
-}
-
 /// Whether the menu shown takes the mouse now.
 fn takes_mouse(s: &State) -> bool {
     s.menu.open
@@ -620,6 +632,7 @@ fn takes_mouse(s: &State) -> bool {
 }
 
 pub(super) fn close(s: &mut State) {
+    super::look::leave(s);
     s.menu.open = false;
     s.menu.look.choosing = None;
     super::set_menu_open(false);
@@ -950,10 +963,10 @@ fn act_on_controls(s: &mut State, act: u32) {
     keep_cursor_in_view(s);
 }
 
-/// The next place after `e` of option `o`'s values, `by` further each time, that is offered.
+/// The next place after `e` of option `o`'s values, `by` further each time, that is listed.
 fn step(s: &State, o: usize, e: usize, by: usize) -> usize {
     let n = s.opts[o].def.choices.len() + 1;
-    (1..=n).map(|k| (e + k * by) % n).find(|&at| pick(at).is_none_or(|i| super::offered(s.opts[o].def, i))).unwrap_or(e)
+    (1..=n).map(|k| (e + k * by) % n).find(|&at| pick(at).is_none_or(|i| super::listed(&s.opts[o], i))).unwrap_or(e)
 }
 
 /// The file's value of option `o` becomes `to`: written to the file at
@@ -970,6 +983,7 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
     let before = opt.wanted;
     let (was, def) = (opt.text(opt.wanted), opt.def);
     opt.wanted = to;
+    s.menu.look.unsettled |= def.target == Target::UpscalerScale;
     let text = to.map_or("default", |i| def.choices[i].text);
     s.file.set(def.key, text, def.page);
     let saved = match save(&s.path, &s.file.text()) {
@@ -979,7 +993,11 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
     let opt = &mut s.opts[o];
     let when = opt.when(s.live);
     if when == When::Reset {
-        larp_gpu::dlss::reset_change_made();
+        if def.target == Target::UpscalerScale {
+            larp_gpu::dlss::reset_change_tuned();
+        } else {
+            larp_gpu::dlss::reset_change_made();
+        }
     }
     let when = match when {
         w @ (When::Now | When::Reset) if !def.target.in_block() => {

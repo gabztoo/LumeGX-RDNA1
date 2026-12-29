@@ -71,8 +71,8 @@ If your PC has both an Intel/AMD integrated GPU and a dedicated NVIDIA/AMD GPU, 
 |---|---|---|---|
 | **16–32 GB** (RTX 4080/4090/5070 Ti/5080/5090, RX 7900/9070 XT) | `series-x.cmd` | `stream_budget = default` | DLSS/FSR Quality, Frame Gen 2x–4x, Reflex On |
 | **12 GB** (RTX 3060 12GB, 4070, 5070, RX 6700 XT / 9060 XT) | `series-s.cmd` *(or `series-x.cmd` w/ budget)* | `stream_budget = auto` | DLSS/FSR Quality or Balanced, Frame Gen 2x |
-| **8–10 GB** (RTX 3070, 3070 Ti, 3080 10GB, 4060 Ti 8GB) | **`series-s.cmd`** | `stream_budget = auto` | DLSS Quality or Balanced, Frame Gen 2x, Texture Detail Default/-1 |
-| **6 GB** (RTX 2060, 3060 Laptop, 4050 Laptop — *tight!*) | **`series-s.cmd`** | `stream_budget = auto` | DLSS Performance, Texture Detail -2, close browsers/overlays |
+| **8–10 GB** (RTX 3070, 3070 Ti, 3080 10GB, 4060 Ti 8GB) | **`series-s.cmd`** | `stream_budget = auto` | DLSS Quality or Balanced, Frame Gen 2x, Texture detail `full` or `1 level down` |
+| **6 GB** (RTX 2060, 3060 Laptop, 4050 Laptop — *tight!*) | **`series-s.cmd`** | `stream_budget = auto` | DLSS/FSR Performance, not Native; Frame Gen off is the safer choice (FSR takes about 200 MB of the card, MVFG about 100 MB); Texture detail `2 levels down`, close browsers/overlays |
 
 > [!NOTE]
 > **Do I always launch via `series-s.cmd` or `series-x.cmd`?**

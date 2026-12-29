@@ -585,6 +585,11 @@ impl FileId {
     pub(crate) fn path(&self) -> &str {
         &self.path
     }
+
+    /// The path as one number.
+    pub(crate) fn path_hash(&self) -> u64 {
+        self.path_hash
+    }
 }
 
 fn fnv(bytes: &[u8]) -> u64 {

@@ -304,6 +304,10 @@ enum Say {
         blocking: u32,
         rung: i32,
         passes: u32,
+        /// Frames in which no load was refused and texture detail did not fit, and whether the
+        /// title is told of those (they are then in `refused` too).
+        detail_frames: u32,
+        told_of_detail: bool,
     },
 }
 
@@ -340,6 +344,7 @@ impl Seen {
         if now < self.from + MINUTE {
             return None;
         }
+        let (detail_frames, told_of_detail) = limit::detail_frames();
         let Seen {
             said_at,
             frames,
@@ -353,12 +358,14 @@ impl Seen {
             said_at,
             ..Seen::new(now)
         };
-        (refused != 0).then_some(Say::Minute {
+        (refused != 0 || detail_frames != 0).then_some(Say::Minute {
             frames,
             refused,
             blocking,
             rung,
             passes,
+            detail_frames,
+            told_of_detail,
         })
     }
 }
@@ -445,13 +452,18 @@ pub unsafe fn after_check(object: usize) {
             blocking,
             rung,
             passes,
+            detail_frames,
+            told_of_detail,
         }) => tracing::info!(
             in_use_mb = mb(|p| p.0),
             budget_mb = mb(|p| p.1),
             tries = TRIES.swap(0, Relaxed),
             "streamed memory: in the last minute the game's pool was refused in {refused} of {frames} frames ({blocking} in \
-             a blocking load), up to step {rung} of 6, {passes} passes with nothing left to give (tries: of that minute, in_use_mb: now); last refused load: {}",
-            last_refused()
+             a blocking load), {}, {passes} passes with nothing left to give (tries: of that minute, in_use_mb: now); last refused load: {}; frames in which no load was refused \
+             and only texture detail did not fit: {detail_frames}, {}",
+            highest(rung),
+            last_refused(),
+            if told_of_detail { "told to the game as a refused pool all the same" } else { "not told to the game (LARP_POOL_TELL_LOADS)" }
         ),
     }
     if broke() {
@@ -461,6 +473,11 @@ pub unsafe fn after_check(object: usize) {
         );
     }
     heaps_now(now);
+}
+
+/// The highest step of a minute in words; below nought the title took none.
+fn highest(rung: i32) -> String {
+    if rung < 0 { "no step taken for room".to_owned() } else { format!("up to step {rung} of 6") }
 }
 
 /// The title's heaps.
@@ -506,8 +523,9 @@ fn heaps_now(now: u64) {
     }
 }
 
-/// The run ends in order: the heaps once more.
+/// The run ends in order: the heaps once more, and what the title's full loader held back.
 pub fn at_end() {
+    needed::held::at_end();
     if WATCH.get().is_some() {
         heaps_line("at the end");
     }
@@ -894,6 +912,7 @@ pub(super) mod tests {
 
     #[test]
     fn a_rung_is_said_once_a_minute_and_the_minute_only_with_pressure() {
+        let _serial = title_of_statics(LOW, LOW);
         let mut s = Seen::new(1000);
         assert_eq!(s.look(1000, at(-1, 0)), None);
         assert_eq!(s.look(1100, at(0, 0)), Some(Say::Rung(at(0, 0))));
@@ -916,12 +935,19 @@ pub(super) mod tests {
             blocking: 1,
             rung: 6,
             passes: 9,
+            detail_frames: 0,
+            told_of_detail: true,
         };
         assert_eq!(s.look(61_000, at(-1, 0)), Some(sum));
         // The next minute: nothing to say, then the ladder from the start.
         assert_eq!(s.look(70_000, at(-1, 0)), None);
         assert_eq!(s.look(121_000, at(-1, 0)), None);
         assert_eq!(s.look(121_100, at(2, 0)), Some(Say::Rung(at(2, 0))));
+    }
+
+    #[test]
+    fn a_minute_without_a_step_does_not_name_one() {
+        assert_eq!([-1, 0, 6].map(highest), ["no step taken for room", "up to step 0 of 6", "up to step 6 of 6"]);
     }
 
     #[test]

@@ -51,7 +51,7 @@ Two possibilities:
 - **Crashes after 5–10 minutes:**
   1. Verify the NVIDIA shader heap (`0x001ABC0F`) is actually applied to **`larp.exe`** (`& "C:\path\to\Larp\bin\larp.exe" nv-profile` should say `1024 MiB` or `2048 MiB`, not `512 MiB`).
   2. Open `Larp\options.ini` and use a lighter **upscaler mode** or a lower resolution, and turn frame generation off. Leave `stream_budget = auto`: it is the memory for everything the game streams, models and animations too, and a low value makes them load late or not at all, and VRAM falls by only part of what is taken away.
-  3. Press **`F10`** in-game and set **Texture Detail** to **`-1`** if VRAM still hits 100%.
+  3. Press **`F10`** in-game and set **Texture detail** to **`1 level down`** if VRAM still hits 100%.
   4. On 16 GB RAM PCs, make sure your Windows **Pagefile (Virtual Memory)** is enabled on an SSD (System Managed or 16–32 GB).
 - **Stutters / frame drops in new areas:**
   - Ensure the game and `Larp\cache` are on an **NVMe SSD** (not an HDD).
@@ -65,8 +65,8 @@ Two possibilities:
 
 ---
 
-### 8. Is FitGirl's repack the same as the raw/CyberLeek files? Does `larp` work with both?
-Yes — once unpacked, both contain the same Xbox Series `game_scarlett_master.exe` (`b99f876b...`) and `.rpf` files. Just make sure `<game_dir>\data\ttdb\graphics\ttdb_graphics.ttpf` (`34,411,776` bytes) is present and intact (if you paused/resumed your torrent, run a **Force Recheck** in qBittorrent).
+### 8. How do I check that I selected the right game folder?
+Check that `Larp\game-dir.txt` points to the folder containing `game_scarlett_master.exe`, `appdata0.rpf` and the other `.rpf` archives. If the game crashes just after the title screen, check that `data\ttdb\graphics\ttdb_graphics.ttpf` exists under that folder and is `34,411,776` bytes.
 
 ---
 
@@ -82,10 +82,10 @@ Yes — once unpacked, both contain the same Xbox Series `game_scarlett_master.e
 
 ---
 
-### 11. I have Windows 10, or Windows 11 before 24H2. How do I get the faster memory access of Resizable BAR?
-On these versions Windows lets the game write straight into the card's memory only with **Developer Mode** on. You need three things:
-1. **Resizable BAR** (AMD: **Smart Access Memory**) on in the BIOS, with a card that has it.
-2. A **recent graphics driver**.
-3. **Developer Mode** on in Windows' settings (the launcher's **Game** page has a button that opens them while it is off). It also lets Windows install apps from outside the Store, so turn it on only if you are fine with that.
+### 11. How do I get ReBAR (Resizable BAR)?
+With it the game writes straight into the graphics card's memory. It is optional: the game runs without it too. The launcher's **Game** page shows under **Status** whether the last session had it, and what is missing if not. It needs:
+1. **Resizable BAR** (AMD: **Smart Access Memory**) on in the BIOS, with a card that has it. NVIDIA cards before the RTX 30 and AMD cards before the RX 5000 may not.
+2. A **recent graphics driver**, with Resizable BAR on there too. On the RX 5000 the driver may also need the registry value named in the [README](../README.md#running-on-an-rx-5700-xt).
+3. **Windows 10, and Windows 11 before 24H2, only: Developer Mode** on in Windows' settings (the launcher has a button that opens them). It is a developer setting for the whole of Windows and also lets it install apps from outside the Store, so turn it on only if you are fine with that. Windows 11 24H2 and later do not need it. On the older versions it works for some players; we have not tested it there ourselves.
 
-Windows 11 **24H2 and later** need no Developer Mode. Without it the game runs as before, only slower on such cards. We have not yet tested this on these older Windows versions ourselves.
+On Windows before 24H2 it stays off while another program's `dxgi.dll` or `d3d12.dll` (OptiScaler, say, under any name) is loaded beside LumeGX: the game might not start otherwise.

@@ -154,6 +154,7 @@ impl Clock {
             };
             let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
             device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut back).ok()?;
+            crate::bufferbook::made(back.as_ref()?, String::new);
             crate::host::name_kind(back.as_ref()?, || "frame generation's clock readback".to_owned());
             back.as_ref()?.Map(0, None, Some(&mut read)).ok()?;
             let ticks = queue.GetTimestampFrequency().ok()?;

@@ -52,7 +52,9 @@
 // sees the same values: here each thread writes its v5 (the translation's value of it, the same in every case
 // above) into xch[lane], one barrier over the group, and the threads of the EXEC read their eight dwords. No
 // barrier follows the reads: xch is not written again. The loops' indices are below 64 by the clamps; a thread
-// outside the EXEC reads nothing. The translation's loops (a guard of 4096 passes each, six barriers a pass inside
+// outside the EXEC reads nothing. Known, and left as the title has it: the group's 8 x 8 lanes are two tiles of 4 x 8 that need not
+// be neighbours on the screen, and the reads are clamped to the group, not to the tile. So a lane two columns or fewer from the line
+// between them (v0 2 and 3, 4 and 5) mixes in values of the other tile, from wherever that lies. The translation's loops (a guard of 4096 passes each, six barriers a pass inside
 // a loop whose back edge is taken per thread) are taken out with them.
 //
 // Lanes. The console lane is the thread's SV_GroupIndex (the group is one console wave of 64; v0 = lane % 8, v1 =

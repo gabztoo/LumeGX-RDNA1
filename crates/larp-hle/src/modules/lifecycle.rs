@@ -46,8 +46,10 @@ const CONSTRAIN_DEADLINE: Duration = Duration::from_secs(1);
 /// How long its suspend routines may run once it is. The console gives a second;
 /// a PC's disk and card may take longer over what the title writes there.
 const SUSPEND_DEADLINE: Duration = Duration::from_secs(4);
-/// How long the end waits for a save being written.
-const SAVE_DEADLINE: Duration = Duration::from_secs(3);
+/// How long the end, and a restart from the menu, wait for a save being written.
+const SAVE_DEADLINE: Duration = if cfg!(test) { Duration::from_millis(300) } else { Duration::from_secs(3) };
+/// How long the title's own relaunch waits for one: no game goes on that the player could be kept from.
+const RELAUNCH_SAVE_DEADLINE: Duration = if cfg!(test) { Duration::from_millis(1500) } else { Duration::from_secs(15) };
 
 const ERROR_INVALID_PARAMETER: u32 = 87;
 
@@ -211,7 +213,7 @@ fn hook(hwnd: HWND) {
         wm::SetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC, window_proc as *const () as isize);
     }
     super::theme::apply(hwnd);
-    super::gameinput::mnk::register_raw_mouse(hwnd);
+    super::gameinput::mnk::window(hwnd);
 }
 
 /// Mouse and keyboard's share of the window's messages
@@ -221,19 +223,19 @@ fn mouse_and_keyboard(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) 
     if !mnk::enabled() {
         return None;
     }
+    super::gameinput::rawmouse::came(hwnd, message, (!mnk::mouse_captured()).then_some(super::gameinput::mouse::Free::LetGo));
     match message {
         wm::WM_INPUT if mnk::mouse_captured() => {
-            mnk::on_raw_input(lparam);
+            mnk::on_motion(hwnd, message, lparam);
             return Some(0);
         }
+        wm::WM_MOUSEMOVE if mnk::mouse_captured() => mnk::on_motion(hwnd, message, lparam),
         wm::WM_SETCURSOR if mnk::native_mouse_enabled() && (lparam & 0xffff) == wm::HTCLIENT as isize => {
-            // SAFETY: plain cursor calls on the window's thread.
-            unsafe {
-                wm::SetCursor(if mnk::mouse_captured() {
-                    std::ptr::null_mut()
-                } else {
-                    wm::LoadCursorW(std::ptr::null_mut(), wm::IDC_ARROW)
-                });
+            let captured = mnk::mouse_captured();
+            super::gameinput::rawmouse::show(!captured);
+            if !captured {
+                // SAFETY: plain calls on the window's thread.
+                unsafe { wm::SetCursor(wm::LoadCursorW(std::ptr::null_mut(), wm::IDC_ARROW)) };
             }
             return Some(1);
         }
@@ -244,7 +246,7 @@ fn mouse_and_keyboard(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) 
             }
         }
         wm::WM_KILLFOCUS | wm::WM_NCDESTROY => mnk::on_focus_lost(),
-        wm::WM_MOVE | wm::WM_SIZE => mnk::refresh_cursor_clip(hwnd),
+        wm::WM_MOVE | wm::WM_SIZE => mnk::on_window_changed(hwnd),
         wm::WM_KEYDOWN if (lparam & (1 << 30)) == 0 => match wparam as u32 {
             mnk::VK_TOGGLE => {
                 mnk::toggle_capture();
@@ -270,6 +272,7 @@ extern "system" fn window_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     say_window(message, wparam);
+    crate::nativekeys::feed(message, wparam, lparam);
     // A user close (close button, Alt+F4, window or taskbar menu); a
     // console title never sees one, nor a WM_CLOSE from it.
     if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize {
@@ -372,7 +375,7 @@ impl Told {
                 "window: closed by the player (its button, Alt+F4 or its menu)".to_owned()
             }
             wm::WM_CLOSE => "window: asked to close by another program (the task manager, Windows)".to_owned(),
-            wm::WM_ENDSESSION if wparam != 0 => "window: Windows ends the session (shut down, restarted or signed out)".to_owned(),
+            wm::WM_ENDSESSION if wparam != 0 => larp_core::runlog::SESSION.to_owned(),
             _ => return None,
         };
         self.said += 1;
@@ -391,10 +394,17 @@ fn say_window(message: u32, wparam: usize) {
     }
 }
 
+/// The title is being suspended for its end ([`end_title`]).
+static ENDING: AtomicBool = AtomicBool::new(false);
+
+/// Whether the title is being suspended for its end: what it gives up now is no failure.
+pub fn ending() -> bool {
+    ENDING.load(Ordering::SeqCst)
+}
+
 /// Suspends the title as the console does when it ends it, runs `then`
 /// (once), then ends the process. Returns at once; later calls do nothing.
 pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
-    static ENDING: AtomicBool = AtomicBool::new(false);
     if ENDING.swap(true, Ordering::SeqCst) {
         return;
     }
@@ -444,17 +454,44 @@ fn call(routines: Vec<(usize, Routine, usize)>) {
 }
 
 /// Set in the environment of a relaunched `larp`: an inherited handle
-/// of the process it replaces.
+/// of the process it replaces, a comma and the language that one spoke.
 const RELAUNCHED_FROM: &str = "LARP_RELAUNCHED_FROM";
 
-/// Starts `larp` again with `args` (after the title has suspended); the
-/// new process waits until this one has ended.
-pub(crate) fn relaunch(args: Vec<std::ffi::OsString>) {
+/// Starts `larp` again with `args` (after the title has suspended) and ends this process; the
+/// new one waits for that.
+pub(crate) fn relaunch(args: Vec<std::ffi::OsString>) -> ! {
+    let exe = std::env::current_exe().unwrap_or_else(|_| "larp.exe".into());
+    let mut command = std::process::Command::new(exe);
+    command.args(&args);
+    tracing::info!(?args, "relaunch");
+    relaunch_as(command)
+}
+
+/// As [`restart`], for a title that is suspended and cannot go on: it ends in any case.
+fn relaunch_as(command: std::process::Command) -> ! {
+    // Held until the process is gone, as in [`restart`].
+    settle_saves(RELAUNCH_SAVE_DEADLINE);
+    match start_after_us(command) {
+        Ok(id) => {
+            tracing::info!(pid = id, "relaunch: started, it waits for this one to end");
+            end_by(END_DEADLINE);
+        }
+        Err(e) => {
+            let _ = std::io::Write::write_all(&mut std::io::stderr(), format!("Error: the game was not started again: {e}\n").as_bytes());
+            tell_not_restarted(&e.to_string());
+        }
+    }
+    finish()
+}
+
+/// Starts `command`, a `larp run`, to take this process's place: it waits until this one has ended
+/// ([`wait_for_previous`]). Its process id.
+fn start_after_us(mut command: std::process::Command) -> std::io::Result<u32> {
     use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE};
     let mut me: HANDLE = std::ptr::null_mut();
     // SAFETY: an inheritable duplicate of our own process handle.
-    let duplicated = unsafe {
-        DuplicateHandle(
+    unsafe {
+        if DuplicateHandle(
             GetCurrentProcess(),
             GetCurrentProcess(),
             GetCurrentProcess(),
@@ -462,54 +499,144 @@ pub(crate) fn relaunch(args: Vec<std::ffi::OsString>) {
             0,
             1,
             DUPLICATE_SAME_ACCESS,
-        )
-    } != 0;
-    let spawned = std::env::current_exe().and_then(|exe| {
-        let mut command = std::process::Command::new(exe);
-        command.args(&args);
-        if duplicated {
-            command.env(RELAUNCHED_FROM, (me as usize).to_string());
+        ) == 0
+        {
+            return Err(std::io::Error::last_os_error());
         }
-        command.spawn()
-    });
-    match spawned {
-        Ok(child) => tracing::info!(pid = child.id(), ?args, "relaunch: started"),
-        Err(e) => tracing::warn!(%e, "relaunch: failed, the title just ends"),
     }
+    let spawned = command.env(RELAUNCHED_FROM, format!("{},{}", me as usize, larp_core::i18n::language())).spawn();
+    if spawned.is_err() {
+        // SAFETY: our own duplicate, which nobody got.
+        unsafe { windows_sys::Win32::Foundation::CloseHandle(me) };
+    }
+    Ok(spawned?.id())
 }
 
-/// In a relaunched `larp`: waits (30 s at most) for the process it
-/// replaces to be gone, so the two never share the title's files.
-pub fn wait_for_previous() {
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
-    use windows_sys::Win32::System::Threading::WaitForSingleObject;
-    let Some(handle) = std::env::var(RELAUNCHED_FROM)
-        .ok()
-        .and_then(|h| h.parse::<usize>().ok())
-    else {
-        return;
+/// Why a restart was not made.
+#[derive(Debug)]
+pub(crate) enum NotRestarted {
+    /// A save was still being written after [`SAVE_DEADLINE`].
+    Saving,
+    Failed(std::io::Error),
+}
+
+/// Starts `command` in this process's place and ends this one, once no save is being written. Returns
+/// only where nothing was started: the game then goes on, and saves as before.
+pub(crate) fn restart(command: std::process::Command) -> NotRestarted {
+    // First, and held until the process is gone: it never ends with a save half written.
+    let Some(saves) = super::xgamesave::hold(SAVE_DEADLINE) else {
+        tracing::warn!("restart: a save is still being written; the game goes on");
+        return NotRestarted::Saving;
     };
+    match start_after_us(command) {
+        Ok(id) => tracing::info!(pid = id, "restart: the new game is started, it waits for this one to end"),
+        Err(e) => return NotRestarted::Failed(e),
+    }
+    std::mem::forget(saves);
+    end_by(END_DEADLINE);
+    super::gameinput::shutdown();
+    finish()
+}
+
+/// How long this process may take over its last work, with a new one waiting for it.
+const END_DEADLINE: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 20 });
+
+/// Ends the process after `most` whatever its last work does. Only once the saves are held, or were waited for.
+fn end_by(most: Duration) {
+    std::thread::spawn(move || {
+        std::thread::sleep(most);
+        tracing::warn!(s = most.as_secs(), "restart: the last work of the run took too long and is left");
+        // SAFETY: ends this process.
+        unsafe { TerminateProcess(GetCurrentProcess(), 0) };
+    });
+}
+
+/// How long a new process waits for the one it replaces: longer than that one gives itself.
+const PREVIOUS_DEADLINE: Duration = Duration::from_secs(if cfg!(test) { 6 } else { 60 });
+
+/// Whether this process was started to take another one's place.
+static TOOK_OVER: AtomicBool = AtomicBool::new(false);
+
+/// In a relaunched `larp`: waits for the process it replaces to be gone, so the two never share
+/// the title's files. An error where that one still runs after [`PREVIOUS_DEADLINE`]: this one is
+/// not to start then.
+pub fn wait_for_previous() -> Result<(), String> {
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    let Ok(from) = std::env::var(RELAUNCHED_FROM) else { return Ok(()) };
+    let (handle, language) = from.split_once(',').unwrap_or((&from, ""));
+    let Ok(handle) = handle.parse::<usize>() else { return Ok(()) };
+    TOOK_OVER.store(true, Ordering::SeqCst);
+    // (The settings, which have the language, are read later than this may fail.)
+    if !language.is_empty() {
+        larp_core::i18n::set_language(Some(language));
+    }
     // SAFETY: removing our own variable before any other thread reads it.
     unsafe { std::env::remove_var(RELAUNCHED_FROM) };
     let handle = handle as HANDLE;
+    let gone = gone_within(handle, PREVIOUS_DEADLINE);
     // SAFETY: the inherited process handle the previous process gave us.
-    unsafe {
-        WaitForSingleObject(handle, 30_000);
-        CloseHandle(handle);
+    unsafe { CloseHandle(handle) };
+    if gone {
+        return Ok(());
+    }
+    tracing::warn!(s = PREVIOUS_DEADLINE.as_secs(), "restart: the game that was running has not ended, so none is started beside it");
+    Err(larp_core::i18n::format("look.restart.old_runs", &[&PREVIOUS_DEADLINE.as_secs()]))
+}
+
+/// The run was not started, for `why`: the player is told where the game was to come back by itself
+/// ([`wait_for_previous`]). Nobody looks at the log then, and the window that was there is gone.
+pub fn not_started(why: &str) {
+    if TOOK_OVER.load(Ordering::SeqCst) {
+        tell_not_restarted(why);
     }
 }
 
+/// Shows that the game is not started again, and why, until the player closes it.
+fn tell_not_restarted(why: &str) {
+    let text = larp_core::i18n::format("look.restart.not_started", &[&why]);
+    #[cfg(test)]
+    tests::told(&text);
+    #[cfg(not(test))]
+    {
+        let text: Vec<u16> = text.encode_utf16().chain([0]).collect();
+        // SAFETY: two terminated texts, and no owner.
+        unsafe { wm::MessageBoxW(std::ptr::null_mut(), text.as_ptr(), w!("LumeGX"), wm::MB_ICONERROR | wm::MB_SETFOREGROUND | wm::MB_TOPMOST) };
+    }
+}
+
+/// Whether the process of `handle` has ended, waited for up to `most`. One that cannot be waited
+/// for is taken as ended.
+fn gone_within(handle: windows_sys::Win32::Foundation::HANDLE, most: Duration) -> bool {
+    use windows_sys::Win32::Foundation::WAIT_TIMEOUT;
+    use windows_sys::Win32::System::Threading::WaitForSingleObject;
+    // SAFETY: a plain wait; a handle that is none makes it fail.
+    unsafe { WaitForSingleObject(handle, most.as_millis() as u32) != WAIT_TIMEOUT }
+}
+
 fn end() {
-    // The title ends with its last save whole on the disk, not only the one before.
-    if !super::xgamesave::settle(SAVE_DEADLINE) {
+    settle_saves(SAVE_DEADLINE);
+    finish()
+}
+
+/// The title ends with its last save whole on the disk, not only the one before; none begins after this.
+fn settle_saves(most: Duration) {
+    if !super::xgamesave::settle(most) {
         tracing::warn!("title: a save was still being written as the game ended: the one before it is kept");
     }
+}
+
+/// The last work of a run, the saves done, and its end.
+fn finish() -> ! {
+    #[cfg(test)]
+    tests::last_work();
     larp_gpu::pager::pressure::at_end();
     // Compiled host pipelines kept for the next run.
     larp_gpu::pipeline::save_pipeline_cache();
     larp_core::runlog::ended();
     // SAFETY: ends this process, as the console ends a suspended title.
     unsafe { TerminateProcess(GetCurrentProcess(), 0) };
+    // (It does not come back from ending itself.)
+    std::process::abort()
 }
 
 pub(crate) fn module() -> HleModule {
@@ -533,6 +660,145 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_process_is_waited_for_until_it_is_gone_and_not_longer() {
+        use std::os::windows::io::AsRawHandle;
+        let start = Instant::now();
+        // SAFETY: this process's own pseudo-handle.
+        assert!(!gone_within(unsafe { GetCurrentProcess() }, Duration::from_millis(30)), "it runs");
+        assert!(start.elapsed() >= Duration::from_millis(25));
+        let mut child = std::process::Command::new("cmd").args(["/c", "exit"]).spawn().unwrap();
+        assert!(gone_within(child.as_raw_handle().cast(), Duration::from_secs(30)));
+        let _ = child.wait();
+    }
+
+    /// Set for a process standing in for a game that restarts: what it is to do, and the folder it writes to.
+    const STAND_IN: &str = "LARP_TEST_STAND_IN";
+    const STAND_IN_DIR: &str = "LARP_TEST_STAND_IN_DIR";
+
+    fn note(name: &str, text: &str) {
+        if let Some(dir) = std::env::var_os(STAND_IN_DIR) {
+            std::fs::write(std::path::Path::new(&dir).join(name), text).unwrap();
+        }
+    }
+
+    pub(super) fn told(text: &str) {
+        note("told", text);
+    }
+
+    /// The run's last work, which hangs where the stand-in is told so.
+    pub(super) fn last_work() {
+        if std::env::var(STAND_IN).is_ok_and(|role| role.contains("hangs")) {
+            loop {
+                std::thread::park();
+            }
+        }
+    }
+
+    const AS_STAND_IN: [&str; 3] = ["--exact", "modules::lifecycle::tests::stand_in", "--nocapture"];
+
+    /// No test of its own: the game before a restart and the one after it, each a process of its own.
+    #[test]
+    fn stand_in() {
+        let Ok(role) = std::env::var(STAND_IN) else { return };
+        if std::env::var_os(RELAUNCHED_FROM).is_some() {
+            let waited = wait_for_previous();
+            if let Err(why) = &waited {
+                not_started(why);
+            }
+            return note("new", &waited.err().unwrap_or_else(|| "went on".to_owned()));
+        }
+        larp_core::i18n::set_language(Some("de"));
+        let again = || {
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            command.args(AS_STAND_IN);
+            command
+        };
+        let nowhere = || std::process::Command::new("no such program");
+        if role.contains("saves") {
+            super::super::xgamesave::one_unwritten();
+        }
+        match role.as_str() {
+            "restart" | "restart hangs" | "restart saves" => {
+                note("old", &format!("{:?}", restart(again())));
+            }
+            "restart nowhere" => {
+                let failed = matches!(restart(nowhere()), NotRestarted::Failed(_));
+                let goes_on = super::super::xgamesave::hold(SAVE_DEADLINE).is_some();
+                note("old", &format!("failed {failed}, saves go on {goes_on}"));
+            }
+            "relaunch" | "relaunch hangs" | "relaunch saves" => relaunch(AS_STAND_IN.map(Into::into).into()),
+            "relaunch nowhere" => relaunch_as(nowhere()),
+            "never ends" => {
+                start_after_us(again()).unwrap();
+                std::thread::sleep(PREVIOUS_DEADLINE * 2);
+            }
+            _ => panic!("{role}"),
+        }
+    }
+
+    /// What the old game, the new one and the message box said, and how long the old one ran.
+    fn played(role: &str) -> ([Option<String>; 3], Duration) {
+        let dir = std::env::temp_dir().join(format!("larp-restart-{}-{}", std::process::id(), role.replace(' ', "-")));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let start = Instant::now();
+        let mut old = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(AS_STAND_IN)
+            .env(STAND_IN, role)
+            .env(STAND_IN_DIR, &dir)
+            .env_remove(RELAUNCHED_FROM)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        assert!(old.wait().unwrap().success(), "{role}");
+        let ran = start.elapsed();
+        let read = |name: &str| std::fs::read_to_string(dir.join(name)).ok().filter(|t| !t.is_empty());
+        // The new one is no child of ours: it is waited for by what it leaves, where one is to come.
+        let comes = !role.contains("nowhere") && role != "restart saves";
+        let until = Instant::now() + Duration::from_secs(if comes { 30 } else { 1 });
+        while read("new").is_none() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let said = ["old", "new", "told"].map(read);
+        let _ = std::fs::remove_dir_all(&dir);
+        (said, ran)
+    }
+
+    /// Both ways of starting again: the new game goes on once the old one is gone, which ends in time
+    /// though its last work hangs.
+    #[test]
+    fn a_restarted_game_goes_on_once_the_old_one_is_gone_even_one_that_hangs() {
+        for way in ["restart", "relaunch"] {
+            let went_on = [None, Some("went on".to_owned()), None];
+            assert_eq!(played(way).0, went_on, "{way}");
+            let (said, ran) = played(&format!("{way} hangs"));
+            assert_eq!(said, went_on, "{way} hangs");
+            assert!(ran >= END_DEADLINE, "{way}: it did hang");
+        }
+    }
+
+    #[test]
+    fn a_save_not_written_stops_a_restart_but_not_a_title_that_has_ended() {
+        assert_eq!(played("restart saves").0, [Some("Saving".to_owned()), None, None]);
+        let (said, ran) = played("relaunch saves");
+        assert_eq!(said, [None, Some("went on".to_owned()), None]);
+        assert!(ran >= RELAUNCH_SAVE_DEADLINE, "the title's own waits longer for the save: {ran:?}");
+    }
+
+    /// F10's goes on in the old game, which has a note for it; the title's own has no game left.
+    #[test]
+    fn a_new_game_that_does_not_start_is_told() {
+        assert_eq!(played("restart nowhere").0, [Some("failed true, saves go on true".to_owned()), None, None]);
+        let ([old, new, told], _) = played("relaunch nowhere");
+        assert!(old.is_none() && new.is_none());
+        assert!(told.unwrap().starts_with("Das Spiel "), "in the player's language");
+        let ([_, new, told], _) = played("never ends");
+        let (new, told) = (new.unwrap(), told.unwrap());
+        assert!(new.contains("larp.exe") && told.starts_with("Das Spiel ") && told.contains(&new), "{told}");
+    }
 
     #[test]
     fn the_log_says_what_became_of_the_window() {

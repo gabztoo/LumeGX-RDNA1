@@ -267,6 +267,12 @@ pub(crate) fn meets_window(at: u64, len: u64) -> bool {
     size != 0 && at < base + size && base < at.saturating_add(len.max(1))
 }
 
+/// The arena's start and end, if `at` lies in it.
+pub(crate) fn arena_around(at: usize) -> Option<(usize, usize)> {
+    let (base, size) = (ARENA[0].load(Relaxed), ARENA[1].load(Relaxed));
+    in_arena(at, 1).then_some((base, base + size))
+}
+
 /// Whether `[at, at + len)` lies in the arena (none before [`open`]).
 pub(crate) fn in_arena(at: usize, len: usize) -> bool {
     let (base, size) = (ARENA[0].load(Relaxed), ARENA[1].load(Relaxed));
@@ -562,6 +568,11 @@ impl Title {
     }
     fn starve(&self) {
         limit::loads_refused();
+        self.starve_for_detail();
+    }
+    /// [`Title::starve`] where no load was refused: texture detail alone is to make room. (The
+    /// title's own refusals of texture levels raise the same flag, with no note of ours either.)
+    fn starve_for_detail(&self) {
         pressure::refused(self);
         // SAFETY: the title's flag, a byte in its image. (Written only where it is not set: a
         // thread that is refused over and over leaves the counters' line to the others.)
@@ -775,10 +786,9 @@ impl Locked {
         }
     }
 
-    /// The budget, the count of loans and what is lent for the processor's part now, for
-    /// [`Locked::unlend`].
-    fn loans(&self) -> (u64, u64, u64) {
-        (self.budget(), LOANS.load(Relaxed), needed::processors::lent_so_far())
+    /// The budget and the count of loans now, for [`Locked::unlend`].
+    fn loans(&self) -> (u64, u64) {
+        (self.budget(), LOANS.load(Relaxed))
     }
 
     /// A hand-out refused after loans made for it ([`Locked::lend`]) leaves
@@ -788,9 +798,8 @@ impl Locked {
     /// back where it was then, and at most the budget then. The hand-out's
     /// last settle ([`alloc_map`]) then keeps it to the pause as it is by
     /// then.
-    fn unlend(&self, before: (u64, u64, u64)) {
+    fn unlend(&self, before: (u64, u64)) {
         LOANS.store(before.1, Relaxed);
-        needed::processors::lent_again(before.2);
         if self.budget() != before.0 {
             self.set_budget(before.0.max(self.used().saturating_add(0xFFFF) & !0xFFFF));
         }
@@ -900,6 +909,11 @@ impl Locked {
         }
         Pause::Held { ceiling, room }
     }
+}
+
+/// Whether loads fill the pool by `crate::cardmem::LOADS_LEAVE` (`LARP_POOL_LINES`).
+pub(crate) fn lines() -> bool {
+    needed::lines()
 }
 
 /// The title's streamed pool: in use and its budget, in bytes, read without its lock.
@@ -1818,7 +1832,6 @@ pub unsafe fn free_map(map: *mut u8) {
         unsafe { (usize::from(map.read()), usize::from(map.add(1).read()), map.add(2).cast::<u16>().read_unaligned()) };
     // SAFETY: the map's chunks.
     let field = |i: usize, f: usize| unsafe { chunk(map, i).add(f).read_unaligned() };
-    let used = t.used();
     let mut g = state();
     let Some(st) = g.as_mut() else {
         breach(format_args!("a resource map's release before the arena was opened; nothing is given back"));
@@ -1857,9 +1870,6 @@ pub unsafe fn free_map(map: *mut u8) {
         if gpu {
             crate::texevents::unmapped(at, bytes as usize);
         }
-    }
-    if physicals == 0 {
-        needed::processors::repaid(used.saturating_sub(t.used()));
     }
     t.settle();
     // Refused threads start their streak again: something may fit now.
@@ -1989,7 +1999,7 @@ fn say_refused(budget: u64, room: u64, no_lock: u64) {
     // without its lock, for the log.
     let (used, now) = unsafe { ((t.used as *const u64).read_volatile(), (t.budget as *const u64).read_volatile()) };
     let [detail_mb, share_mb, ceiling_mb, left_out, naps] = needed::figures();
-    let [processors_mb, processors_lent_mb] = needed::processors::figures();
+    let processors_mb = needed::processors::held() >> 20;
     tracing::info!(
         for_budget,
         for_room,
@@ -2001,7 +2011,6 @@ fn say_refused(budget: u64, room: u64, no_lock: u64) {
         loans = LOANS.load(Relaxed),
         detail_mb,
         processors_mb,
-        processors_lent_mb,
         share_mb,
         ceiling_mb,
         left_out,
@@ -2010,7 +2019,7 @@ fn say_refused(budget: u64, room: u64, no_lock: u64) {
         waited = needed::waited_by_kind(),
         "streamed memory: hand-outs refused since the last such line (tries, said at most once a minute; waited: the \
          kind of load, how many waited, the longest wait in seconds, how many wait now; processors_mb: of the pool, \
-         what the card never reads, and how much of the budget is lent for that)"
+         what the card never reads)"
     );
 }
 
@@ -2272,7 +2281,7 @@ mod tests {
     // tests run one at a time ([`title_of_statics`]) and set what they read.
     static T_USED: AtomicU64 = AtomicU64::new(0);
     static T_BUDGET: AtomicU64 = AtomicU64::new(0);
-    static T_STARVED: AtomicU8 = AtomicU8::new(0);
+    pub(super) static T_STARVED: AtomicU8 = AtomicU8::new(0);
     static T_PEAK: AtomicU64 = AtomicU64::new(0);
     static T_CATEGORIES: [AtomicU64; CATEGORIES] = [const { AtomicU64::new(0) }; CATEGORIES];
     pub(super) static T_PAUSE: AtomicU8 = AtomicU8::new(0);

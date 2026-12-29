@@ -15,6 +15,8 @@ fn first(slot: &Mutex<Option<Light>>, light: Light) -> (bool, bool) {
 
 /// As [`first`], for the light this thread holds; the log says which light is drawn from here on.
 pub(super) fn began() -> (bool, bool) {
+    crate::lighting::turns();
+    crate::lighting::again();
     let (new, switched) = first(&BEFORE, crate::lighting::now());
     if new {
         if simple::on() {
@@ -32,7 +34,7 @@ fn stale(device: &ID3D12Device, pass: &Pass) -> Vec<(ID3D12Resource, u64)> {
     if worldcache::on()
         && let Some(store) = worldcache::store(device)
     {
-        all.push((store.clone(), worldcache::STORE_BYTES));
+        all.push((store.clone(), worldcache::store_bytes()));
     }
     // The grid is filled under either light; only where the other keeps none it is an old one.
     let other = crate::lighting::hold_to(crate::lighting::now().other());
@@ -51,13 +53,15 @@ fn stale(device: &ID3D12Device, pass: &Pass) -> Vec<(ID3D12Resource, u64)> {
 pub(super) fn cleared(list: &HostList, device: &ID3D12Device, pass: &Pass, list7: &ID3D12GraphicsCommandList7) {
     crate::cardzones::own(list, "layer: screen probes, a light's start");
     let l = &list.list();
-    for (buffer, bytes) in stale(device, pass) {
+    // (The surfaces' pieces too: their times are of the clock that begins anew here.)
+    let pieces = crate::swrt::pieces().map(|(b, from, bytes)| (b.clone(), from, bytes));
+    for (buffer, from, bytes) in stale(device, pass).into_iter().map(|(b, bytes)| (b, 0, bytes)).chain(pieces) {
         let (count, tail) = fill_words(bytes);
         // SAFETY: an open list with our root signature bound; our live buffer of `bytes`, which the list holds.
         unsafe {
             l.SetPipelineState(&pass.fill);
             l.SetComputeRoot32BitConstants(P_CONSTANTS, 4, [0u32, count, tail, 0].as_ptr().cast(), 0);
-            l.SetComputeRootUnorderedAccessView(P_WORDS, buffer.GetGPUVirtualAddress());
+            l.SetComputeRootUnorderedAccessView(P_WORDS, buffer.GetGPUVirtualAddress() + from);
             l.Dispatch((count + u32::from(tail != 0)).div_ceil(64), 1, 1);
         }
         list.keep(&buffer);

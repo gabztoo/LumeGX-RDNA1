@@ -66,6 +66,10 @@ const ENTRY: u64 = 16;
 const STORE_SLOTS: u64 = 163_840;
 const STORE_SLOT: u64 = 64;
 pub(super) const STORE_BYTES: u64 = STORE_SLOTS * STORE_SLOT + 512;
+/// The store's bytes: a slot is 16 with `LARP_LIGHT_STORE=1` ([`lean::small_store`]).
+pub(super) fn store_bytes() -> u64 {
+    if lean::small_store() { STORE_SLOTS * 16 + 512 } else { STORE_BYTES }
+}
 /// The bits of the trace's constant 21 (`screenprobes_cache_trace.hlsli`): the store is bound and the camera's world
 /// position known; the log counts the rays the store answers.
 pub(super) const WC_READ: u32 = 1;
@@ -129,7 +133,7 @@ pub(super) fn store(device: &ID3D12Device) -> Option<&'static ID3D12Resource> {
             if !switched() {
                 return None;
             }
-            buffer(device, STORE_BYTES)
+            buffer_for(device, "light store", store_bytes())
                 .map_err(|e| tracing::warn!(error = %e, "screen probes: the light store could not be made; its cells are not kept (LARP_PROBE_WORLD_CACHE)"))
                 .ok()
         })
@@ -262,6 +266,10 @@ fn emitter_constants(views: &Views) -> Option<[f32; 5]> {
 /// (t1+6 for the set at t1+2, t1+5 for t1+4). Whether anything was recorded (the caller then sets the title's state
 /// again).
 pub(crate) fn emitters(list: &HostList, views: &Views) -> bool {
+    // (Our store rests in rooms whose light is the title's, and the title's own cache is filled there: its own W holds.)
+    if crate::swrtfill::on() && super::title::in_use() && super::title::indoors() {
+        return false;
+    }
     let _light = crate::lighting::hold();
     let Some(globals) = GLOBALS.lock().unwrap_or_else(|e| e.into_inner()).clone() else { return false };
     let Some(eye) = eye_of(&globals) else { return false };
@@ -486,7 +494,7 @@ fn counts(list: &HostList, pass: &Pass, list7: &ID3D12GraphicsCommandList7, zero
     PENDING.store(true, Relaxed);
 }
 
-fn readback(device: &ID3D12Device) -> Option<ID3D12Resource> {
+pub(super) fn readback(device: &ID3D12Device) -> Option<ID3D12Resource> {
     let mut made: Option<ID3D12Resource> = None;
     // SAFETY: a plain creation; the out pointer is ours.
     let result = unsafe {
@@ -509,7 +517,10 @@ fn readback(device: &ID3D12Device) -> Option<ID3D12Resource> {
         )
     };
     result.map_err(|e| tracing::warn!(error = %e, "screen probes: the light store log's readback could not be made")).ok()?;
-    made.inspect(|b| crate::host::name_kind(b, || "screen probes: the light store log's readback".to_owned()))
+    made.inspect(|b| {
+        crate::bufferbook::made(b, String::new);
+        crate::host::name_kind(b, || "screen probes: the light store log's readback".to_owned());
+    })
 }
 
 /// The pipelines of the room's mean, the fill, the log's zeroing and the emitters, from the pass's text with the
@@ -520,7 +531,9 @@ pub(super) fn pipelines(device: &ID3D12Device, root: &ID3D12RootSignature, root_
         return None;
     }
     let made = || -> windows::core::Result<[ID3D12PipelineState; 4]> {
-        let codes = crate::ours::codes(source(), &[s!("cache_room"), s!("cache_fill"), s!("fill"), s!("cache_emitters")], s!("cs_5_1"))?;
+        let small = if lean::small_store() { Some(lean::store_text()?) } else { None };
+        let (text, fill) = small.as_ref().map_or((source(), s!("cache_fill")), |(text, fill)| (text.as_str(), *fill));
+        let codes = crate::ours::codes(text, &[s!("cache_room"), fill, s!("fill"), s!("cache_emitters")], s!("cs_5_1"))?;
         let made = |code: &[u8]| crate::pipeline::ours_compute(device, root, root_bytes, code);
         Ok([made(&codes[0])?, made(&codes[1])?, made(&codes[2])?, made(&codes[3])?])
     };
@@ -688,6 +701,16 @@ pub(super) mod tests {
         value: std::cell::Cell<u64>,
     }
 
+    /// What a test's passes may have gone past (`crate::rootbounds`): the test fails by it.
+    impl Drop for Card {
+        fn drop(&mut self) {
+            let faults = crate::rootbounds::faults(Some(&self.list));
+            if !std::thread::panicking() {
+                assert!(faults.is_empty(), "past what is bound: {faults:#?}");
+            }
+        }
+    }
+
     /// The bench gives its device back with all it made, and has one that no other bench shares.
     #[test]
     #[ignore = "needs a D3D12 device: cargo test --release -p larp-gpu --lib -- --ignored the_bench_gives"]
@@ -751,6 +774,26 @@ pub(super) mod tests {
             }
         }
 
+        /// As [`Card::new`], on the process's one device: the debug layer turned on for the process does not reach a device of
+        /// [`Card::fast`]'s own factory.
+        pub(in crate::screenprobes) fn debugged() -> Card {
+            use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+            use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IDXGIAdapter1, IDXGIFactory6};
+            if std::env::var("LARP_BENCH_WARP").is_ok_and(|v| v == "1") {
+                return Card::software();
+            }
+            // SAFETY: plain creations.
+            unsafe {
+                let factory: IDXGIFactory6 = CreateDXGIFactory1().expect("a factory");
+                let adapter: IDXGIAdapter1 = factory.EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE).expect("a card");
+                let name = adapter.GetDesc1().expect("its name").Description;
+                println!("on {}", String::from_utf16_lossy(&name).trim_end_matches('\0'));
+                let mut device: Option<ID3D12Device> = None;
+                D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).expect("a device");
+                Card::of(device.expect("a device"))
+            }
+        }
+
         /// On the system's software device: a program that never ends there takes no card with it.
         pub(in crate::screenprobes) fn software() -> Card {
             use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
@@ -769,6 +812,7 @@ pub(super) mod tests {
             Card::with(device, D3D12_COMMAND_QUEUE_FLAG_NONE)
         }
         fn with(device: ID3D12Device, flags: D3D12_COMMAND_QUEUE_FLAGS) -> Card {
+            crate::rootbounds::watch(&device);
             // SAFETY: plain creations.
             unsafe {
                 let pass = Pass::new(&device).expect("the pass");
@@ -916,6 +960,7 @@ pub(super) mod tests {
         /// Runs the list; whether it ended within `most` (if not, nothing of the card's may be used any more).
         pub(in crate::screenprobes) fn run_within(&self, most: std::time::Duration) -> bool {
             let started = std::time::Instant::now();
+            assert!(crate::rootbounds::sees(&self.list), "what this list was given was not looked at: that nothing goes past an end is not known");
             // SAFETY: our list, queue and fence; waited for.
             unsafe {
                 self.list.Close().expect("closed");
@@ -1062,21 +1107,29 @@ pub(super) mod tests {
     fn the_store_keeps_a_cell_off_screen() {
         for grid in super::super::GRIDS {
             println!("grid {grid:?}");
-            keeps_a_cell(grid);
+            keeps_a_cell(&Card::new(), grid, false);
         }
     }
 
-    fn keeps_a_cell(grid: (u32, u32)) {
+    /// The store of one term (`LARP_LIGHT_STORE=1`) does the same from the probes' means, here on the software device.
+    #[test]
+    fn the_small_store_keeps_a_cell_off_screen() {
+        let card = Card::software();
+        for grid in super::super::GRIDS {
+            keeps_a_cell(&card, grid, true);
+        }
+    }
+
+    fn keeps_a_cell(card: &Card, grid: (u32, u32), small: bool) {
         let text = super::super::source_with(false, false, &["WORLD_CACHE"]);
-        let card = Card::new();
-        let [room, fill, clear] = [s!("cache_room"), s!("cache_fill"), s!("clear")].map(|e| card.pso(&text, e));
+        let (text, entry) = if small { (lean::small_text(&text).expect("the text known"), s!("cache_fill_mean")) } else { (text, s!("cache_fill")) };
+        let [room, fill, clear] = [s!("cache_room"), entry, s!("clear")].map(|e| card.pso(&text, e));
         let (records, tiles, probes) = base_records(3.0, 127 | (127 << 16), grid);
         let (k, eighth) = (2.0f32, 0.125f32);
         let colour = [1.0f32, 0.5, 0.25];
         let colour_word = 256u32 | 128 << 9 | 64 << 18 | 16 << 27; // (1, 0.5, 0.25)
         let colour2 = [0.25f32, 0.5, 1.0];
         let colour2_word = 64u32 | 128 << 9 | 256 << 18 | 16 << 27; // (0.25, 0.5, 1)
-        let grey_word = 64u32 | 64 << 9 | 64 << 18 | 16 << 27; // (0.25, 0.25, 0.25)
         // The world cell of the probe at the first tile's centre.
         let p = at_pixel(16.0, 16.0, 3.0);
         let (slot, tag) = world_slot(std::array::from_fn(|i| EYE[i] + p[i]));
@@ -1085,7 +1138,6 @@ pub(super) mod tests {
 
         let store = card.buffer(&vec![0u8; STORE_BYTES as usize]);
         let records_d = card.buffer(&bytes32(&records));
-        let means_d = card.buffer(&bytes32(&vec![grey_word; probes as usize]));
         let sky_d = card.buffer(&vec![0u8; SKY_BYTES as usize]);
         let stencil: Vec<u8> = bytes32(&(0..W * H).flat_map(|_| [0u32, INTERIOR_BITS]).collect::<Vec<u32>>());
         let stencil_t = card.texture(W, H, DXGI_FORMAT_R32G32_UINT, 8, &stencil, false);
@@ -1119,6 +1171,7 @@ pub(super) mod tests {
         let gpu = |r: &ID3D12Resource| unsafe { r.GetGPUVirtualAddress() };
         // One frame `now`: the image one colour, the room's mean, the fill, with `camera`; the cell's slot after.
         let frame = |camera: &ID3D12Resource, word: u32, now: u32| {
+            let means_d = card.buffer(&bytes32(&vec![word; probes as usize]));
             let views = [
                 (P_CAMERA, gpu(camera)),
                 (P_K_NOW, gpu(&k_b)),
@@ -1146,6 +1199,14 @@ pub(super) mod tests {
             card.go(table, &views, &cf, &room, 1);
             card.go(table, &views, &cf, &fill, CELLS.div_ceil(64));
             card.run();
+            if small {
+                // The same slot in the store of 64 bytes a slot.
+                let b = card.read(&store, slot as u64 * 16, 16);
+                let mut whole = vec![0u8; STORE_SLOT as usize];
+                whole[..8].copy_from_slice(&b[..8]);
+                whole[56..].copy_from_slice(&b[8..]);
+                return slot_of(&whole, 0);
+            }
             slot_of(&card.read(&store, 0, STORE_BYTES), slot)
         };
         let near = |a: [f32; 3], b: [f32; 3], tol: f32| (0..3).all(|i| (a[i] - b[i]).abs() <= tol * b[i].abs().max(1e-3));
@@ -1717,14 +1778,18 @@ pub(super) mod tests {
             let (w, h) = (*w, *h);
             // The left half lies in a room, where the marks are read.
             let marks: Vec<u8> = (0..w * h).flat_map(|i| [0u32, if i % w < w / 2 { INTERIOR_BITS } else { 0 }]).flat_map(u32::to_le_bytes).collect();
-            for reach in 0..3u32 {
-                let run = |lean: bool| history_rounds(&card, w, h, [light, counts, depth], reach, (reach == 2).then_some(&marks), lean);
+            for reach in 0..5u32 {
+                let run = |lean: bool| history_rounds(&card, w, h, [light, counts, depth], reach, (reach >= 2).then_some(&marks), lean);
                 let ((old, _, old_ms), (new, tiles, new_ms)) = (run(false), run(true));
                 let changed = old.chunks_exact(8).zip(light.chunks_exact(4).zip(counts)).filter(|(o, (l, c))| o[..4] != **l || o[4] != **c).count();
                 println!("{name}, reach {reach}: {tiles} of {} tiles listed, {changed} pixels filled, whole {old_ms:.3} ms, listed {new_ms:.3} ms", w.div_ceil(8) * h.div_ceil(8));
                 assert!(old == new, "{name}, reach {reach}: the listed fill leaves other images");
-                if let Some(n) = listed {
-                    assert_eq!(tiles, *n, "{name}");
+                // (3 and 4: what lies in a room keeps its own light and count, `LARP_PROBE_FILL_ROOMS`.)
+                let in_room = |i: usize| reach >= 3 && (i as u32) % w < w / 2;
+                let own = |i: usize, o: &[u8]| o[..4] == light[i * 4..i * 4 + 4] && o[4] == counts[i];
+                assert!(new.chunks_exact(8).enumerate().all(|(i, o)| !in_room(i) || own(i, o)), "{name}, reach {reach}: a room's pixel was filled");
+                if let Some(n) = listed.filter(|n| reach < 3 || *n == 0) {
+                    assert_eq!(tiles, n, "{name}");
                 }
                 assert_eq!(changed > 0, *name != "settled", "{name}, reach {reach}: what the fill is given to do");
             }
@@ -1736,6 +1801,7 @@ pub(super) mod tests {
     /// (On the system's software device, with the plain tests: a fill that does nothing shows nowhere else but in play.)
     #[test]
     fn uncovered_ground_takes_its_neighbours_history() {
+        let _one = crate::softdevice::one();
         let card = Card::software();
         let (w, h) = (96u32, 64u32);
         let e5 = |v: u32| v | (v << 9) | (v << 18) | (23 << 27); // v / 2 in each channel, as the encoder writes it for v of 256..512

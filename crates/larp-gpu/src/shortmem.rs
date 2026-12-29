@@ -584,6 +584,8 @@ pub(crate) fn pressed<H>(of: Of, size: u64, mut ask: impl FnMut() -> windows::co
 
 /// The title was refused `size` bytes of commit ([`crate::commit_refused`]).
 pub(crate) fn title_refused(size: u64) {
+    // (The size may not be known, and the refusal was the commit limit's for certain.)
+    larp_core::refused::memory(size.max(1 << 30), crate::commitmem::left());
     crate::commitmem::note_short(size);
     use_reserve();
     if crate::commitmem::refused() && crate::commitmem::watched() {
@@ -637,16 +639,14 @@ pub(crate) enum Point {
     Side = 4,
 }
 
-const POINTS: [&str; 7] = ["close", "ahead", "copies", "texture", "side", "resident", "twins"];
+const POINTS: [&str; 6] = ["close", "ahead", "copies", "texture", "side", "resident"];
 /// Not a [`Point`] of every so many times: evicted heaps are refused for so many seconds each time
 /// they are to come back ([`resident_refused_for`]).
 const RESIDENT: usize = 5;
-/// As that, for the depth twins the first submission brings in ([`twins_refused_for`]).
-const TWINS: usize = 6;
 
 /// `LARP_TEST_REFUSE` read: every how many times each point fails, 0 never.
-fn points(text: &str) -> [u64; 7] {
-    let mut every = [0; 7];
+fn points(text: &str) -> [u64; 6] {
+    let mut every = [0; 6];
     for (name, n) in text.split(',').filter_map(|p| p.split_once('=')) {
         if let (Some(i), Ok(n)) = (POINTS.iter().position(|p| *p == name.trim()), n.trim().parse()) {
             every[i] = n;
@@ -655,20 +655,12 @@ fn points(text: &str) -> [u64; 7] {
     every
 }
 
-static EVERY: LazyLock<Option<[u64; 7]>> =
-    LazyLock::new(|| std::env::var("LARP_TEST_REFUSE").ok().map(|t| points(&t)).filter(|e| *e != [0; 7]));
+static EVERY: LazyLock<Option<[u64; 6]>> =
+    LazyLock::new(|| std::env::var("LARP_TEST_REFUSE").ok().map(|t| points(&t)).filter(|e| *e != [0; 6]));
 
 /// How long evicted heaps are refused each time, by `LARP_TEST_REFUSE` (`resident=15`: seconds).
 pub(crate) fn resident_refused_for() -> Duration {
     Duration::from_secs(EVERY.map_or(0, |e| e[RESIDENT]))
-}
-
-/// How long depth twins (`crate::twinaway`) are refused, the first time any is to come, by
-/// `LARP_TEST_REFUSE` (`twins=15`: seconds).
-pub(crate) fn twins_refused_for() -> Duration {
-    static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    let seconds = EVERY.map_or(0, |e| e[TWINS]);
-    Duration::from_secs(if seconds != 0 && !ONCE.swap(true, Relaxed) { seconds } else { 0 })
 }
 
 /// For tests on a PC with memory enough: a made-up refusal at every so many
@@ -988,7 +980,7 @@ pub(crate) fn refused(of: Of, size: u64, error: &windows::core::Error) {
 }
 
 fn note_refused(of: Of, size: u64, ours: bool) {
-    crate::commitmem::note_short(size);
+    crate::commitmem::note_ask(size, !ours);
     let left = crate::commitmem::left();
     with_rule(of, size, |r, now| ((), r.refused(size, now, left, ours)));
 }
@@ -1138,9 +1130,9 @@ mod tests {
 
     #[test]
     fn the_test_variable_names_points_and_how_often() {
-        assert_eq!(points("close=500, ahead=20"), [500, 20, 0, 0, 0, 0, 0]);
-        assert_eq!(points("nothing=3,copies=x,texture=7,resident=15,twins=12"), [0, 0, 0, 7, 0, 15, 12]);
-        assert_eq!(points(""), [0; 7]);
+        assert_eq!(points("close=500, ahead=20"), [500, 20, 0, 0, 0, 0]);
+        assert_eq!(points("nothing=3,copies=x,texture=7,resident=15"), [0, 0, 0, 7, 0, 15]);
+        assert_eq!(points(""), [0; 6]);
     }
 
     /// The reserve, and the commit left as a test has it, are the process's.

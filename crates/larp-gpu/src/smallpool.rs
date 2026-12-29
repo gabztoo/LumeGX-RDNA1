@@ -12,7 +12,9 @@
 //! the first read, by the same upload that fills a committed one. One made before the title said its memory written
 //! holds zeros until then, which only a committed one does. A target's or a shader-written texture's first use
 //! would need a clear of the card's own compression data too, which a committed one has from its making: those stay
-//! committed, and of all small committed ones the last [`KEPT`] made are held ([`hold`]).
+//! committed, and of all small committed ones the last [`KEPT`] **made** are held ([`hold`]). That is no hold after
+//! their end: one that outlives [`KEPT`] later makings gives its memory back at once when it ends.
+//! `crate::smallkeep` holds by the end, and takes the place of [`hold`] where it is on.
 //!
 //! **Memory.** A place is 64 KiB, what a committed one takes. The heaps ([`PLACES`] places each) are as many as the
 //! most that were alive at once needed. None free: another heap. Refused by the host: the texture is committed, as
@@ -37,7 +39,7 @@ use windows::core::{GUID, HRESULT, IUnknown, Interface};
 pub(crate) const PLACE: u64 = 64 << 10;
 /// Places a heap: 4 MB.
 const PLACES: u32 = 64;
-/// Small committed textures held after their end, the last made: 16 MB at most.
+/// Small committed textures held from their making on, the last made: 16 MB, if each takes 64 KiB.
 const KEPT: usize = 256;
 
 const TARGETS_AND_WRITTEN: i32 = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0
@@ -119,6 +121,7 @@ fn place(device: &ID3D12Device) -> windows::core::Result<(u32, ID3D12Heap)> {
         let mut made: Option<ID3D12Heap> = None;
         // SAFETY: plain creation of a heap.
         unsafe { device.CreateHeap(&desc, &mut made)? };
+        crate::lastchanges::note(crate::lastchanges::Kind::OtherHeapMade, desc.SizeInBytes >> 10);
         let heap = made.ok_or_else(windows::core::Error::empty)?;
         crate::hostmem::heap(crate::hostmem::Pool::Textures, &heap);
         pool.heaps.push(heap);
@@ -159,7 +162,7 @@ pub(crate) fn texture(
 }
 
 /// Holds a small committed texture just made, until [`KEPT`] later ones have come: its addresses stay
-/// mapped that long after its end.
+/// mapped that long after its making, which may be past its end or long before it.
 pub(crate) fn hold(texture: &ID3D12Resource) {
     static HELD: Mutex<VecDeque<ID3D12Resource>> = Mutex::new(VecDeque::new());
     let last = {

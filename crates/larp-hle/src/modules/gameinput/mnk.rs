@@ -39,8 +39,7 @@ use std::time::Instant;
 use super::events::Clicks;
 
 use larp_core::pad::{PadControl, letter_in_layout};
-use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
-use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
+use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
 use super::{
@@ -79,11 +78,21 @@ static NATIVE_MOUSE_ALLOWED: LazyLock<bool> = LazyLock::new(|| !var_is("LARP_NAT
 static MOUSE_INVERT_Y: LazyLock<bool> = LazyLock::new(|| var_is("LARP_MOUSE_INVERT_Y", "1"));
 static BINDINGS_ONLY: LazyLock<bool> = LazyLock::new(|| var_is("LARP_BINDINGS_ONLY", "1"));
 static MOUSE_SENS_BITS: LazyLock<AtomicU32> = LazyLock::new(|| {
-    let sens = var_f32("LARP_MOUSE_SENS")
-        .unwrap_or(DEFAULT_MOUSE_SENS)
-        .clamp(MIN_MOUSE_SENS, MAX_MOUSE_SENS);
-    AtomicU32::new(sens.to_bits())
+    AtomicU32::new(asked_sens(var_f32("LARP_MOUSE_SENS")).to_bits())
 });
+
+/// The radians a count of the mouse turns for `LARP_MOUSE_SENS`: the radians themselves, or from 0.2 on,
+/// far more than any mouse is set to, how many times the default (what the launcher sends, and what the
+/// variable means to the built-in mouse).
+fn asked_sens(value: Option<f32>) -> f32 {
+    const TIMES_FROM: f32 = 0.2;
+    match value {
+        Some(times) if times >= TIMES_FROM => DEFAULT_MOUSE_SENS * times,
+        Some(radians) => radians,
+        None => DEFAULT_MOUSE_SENS,
+    }
+    .clamp(MIN_MOUSE_SENS, MAX_MOUSE_SENS)
+}
 static WHEEL_SENS: LazyLock<f32> = LazyLock::new(|| {
     var_f32("LARP_WHEEL_SENS")
         .unwrap_or(DEFAULT_WHEEL_SENS)
@@ -97,8 +106,21 @@ pub fn enabled() -> bool {
 
 /// The F10 menu's switch: mouse and keyboard on or off while the title runs. Off lets the
 /// mouse go at once; the camera hook and the raw mouse input stay in place and only act
-/// while it is on.
+/// while it is on. Not on while keys and mouse are the title's own sources
+/// ([`crate::nativekeys`]): this would take the mouse's messages, and nothing would ask for them.
 pub fn set_enabled(on: bool) {
+    set(on, crate::nativekeys::chosen());
+}
+
+fn set(on: bool, native: bool) {
+    static REFUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let refused = on && native;
+    if REFUSED.swap(refused, Ordering::Relaxed) < refused {
+        tracing::warn!("mouse and keyboard: Darner's stays off, LARP_CONTROLS=native has the keyboard and the mouse");
+    }
+    if refused {
+        return;
+    }
     if ON.swap(on, Ordering::SeqCst) == on {
         return;
     }
@@ -526,15 +548,19 @@ fn bound_only_pad(keys: &[KeyState], b: &Bindings, driving: bool) -> PadState {
     }
 }
 
-/// The keys' pad: the table, and the file's buttons, a key the file binds
+/// The keys' pad: the table and the file's bindings, a key the file binds
 /// driving only that. Driving: W and S are the triggers, Shift and Ctrl
 /// pitch (the table's stick clicks on them are off).
 fn stand_in_pad(keys: &[KeyState], seat: VehicleSeat) -> PadState {
-    let b = &*BINDINGS;
     let driving = seat == VehicleSeat::Driver;
     if *BINDINGS_ONLY {
-        return bound_only_pad(keys, b, driving);
+        return bound_only_pad(keys, &BINDINGS, driving);
     }
+    table_and_bound_pad(keys, &BINDINGS, driving)
+}
+
+/// [`stand_in_pad`] for one set of bindings.
+fn table_and_bound_pad(keys: &[KeyState], b: &Bindings, driving: bool) -> PadState {
     let on_key = |vk: u8| -> f32 {
         if keys.iter().any(|k| pad_key(k) == vk) {
             1.0
@@ -542,8 +568,24 @@ fn stand_in_pad(keys: &[KeyState], seat: VehicleSeat) -> PadState {
             0.0
         }
     };
-    let rebound = |vk: u8| b.buttons.iter().any(|&(key, _)| same_key(key, vk));
-    let on = |vk: u8| if rebound(vk) { 0.0 } else { on_key(vk) };
+    let rebound = |vk: u8| {
+        let mut bound = b.buttons.iter().map(|(key, _)| key).chain(b.axes.iter().flatten());
+        bound.any(|&key| same_key(key, vk))
+    };
+    // The table's key for one of `AXES`, or one the file binds to it: a letter
+    // the table has by its place alone, so that no other layout's letter there
+    // drives two.
+    let axis = |i: usize, vk: u8| -> f32 {
+        let bound = b.axes[i].iter().any(|&bound| {
+            keys.iter().any(|k| match pad_key(k) {
+                0 => bound == k.virtual_key,
+                key => same_key(bound, key),
+            })
+        });
+        if bound || !rebound(vk) && on_key(vk) != 0.0 { 1.0 } else { 0.0 }
+    };
+    let (lt, rt) = (axis(0, KEY_LT), axis(1, KEY_RT));
+    let (down, up) = (axis(4, KEY_MOVE_DOWN), axis(5, KEY_MOVE_UP));
     let buttons = FALLBACK_BUTTONS
         .iter()
         .filter(|&&(vk, _)| {
@@ -562,21 +604,21 @@ fn stand_in_pad(keys: &[KeyState], seat: VehicleSeat) -> PadState {
     });
     let (left_trigger, right_trigger, left_y) = if driving {
         (
-            on(KEY_LT).max(on(KEY_MOVE_DOWN)),
-            on(KEY_RT).max(on(KEY_MOVE_UP)),
+            lt.max(down),
+            rt.max(up),
             on_key(0xA0) - on_key(0xA2),
         )
     } else {
-        (on(KEY_LT), on(KEY_RT), on(KEY_MOVE_UP) - on(KEY_MOVE_DOWN))
+        (lt, rt, up - down)
     };
     PadState {
         buttons,
         left_trigger,
         right_trigger,
-        left_x: on(KEY_MOVE_RIGHT) - on(KEY_MOVE_LEFT),
+        left_x: axis(3, KEY_MOVE_RIGHT) - axis(2, KEY_MOVE_LEFT),
         left_y,
-        right_x: on(KEY_LOOK_RIGHT) - on(KEY_LOOK_LEFT),
-        right_y: on(KEY_LOOK_UP) - on(KEY_LOOK_DOWN),
+        right_x: axis(7, KEY_LOOK_RIGHT) - axis(6, KEY_LOOK_LEFT),
+        right_y: axis(9, KEY_LOOK_UP) - axis(8, KEY_LOOK_DOWN),
     }
 }
 
@@ -624,100 +666,39 @@ pub fn take_mouse_delta_for_block(block: usize) -> (i32, i32) {
     (dx, dy)
 }
 
-/// Asks for raw mouse input on the title's window (its own thread).
-pub(crate) fn register_raw_mouse(hwnd: HWND) {
-    use windows_sys::Win32::UI::Input::{RAWINPUTDEVICE, RegisterRawInputDevices};
-    if !native_mouse_allowed() || hwnd.is_null() {
-        return;
-    }
+/// The title's window, and with it the mouse's raw input.
+pub(crate) fn window(hwnd: HWND) {
     // SAFETY: a plain query.
-    if !unsafe { wm::GetParent(hwnd) }.is_null() {
+    if !native_mouse_allowed() || hwnd.is_null() || !unsafe { wm::GetParent(hwnd) }.is_null() {
         return;
     }
     GAME_HWND.store(hwnd as usize, Ordering::Relaxed);
-    let rid = RAWINPUTDEVICE {
-        usUsagePage: 0x01,
-        usUsage: 0x02,
-        dwFlags: 0,
-        hwndTarget: hwnd,
-    };
-    // SAFETY: one valid entry for `hwnd`.
-    if unsafe { RegisterRawInputDevices(&rid, 1, size_of::<RAWINPUTDEVICE>() as u32) } == 0 {
-        tracing::warn!(error = %std::io::Error::last_os_error(), "mouse and keyboard: RegisterRawInputDevices failed");
+    super::rawmouse::give(hwnd);
+}
+
+/// `WM_INPUT` and `WM_MOUSEMOVE`: the mouse's motion, while captured.
+pub(crate) fn on_motion(hwnd: HWND, message: u32, lparam: isize) {
+    super::rawmouse::keep(hwnd, false);
+    let by = if message == wm::WM_INPUT {
+        super::rawmouse::read(lparam)
     } else {
-        tracing::info!("mouse and keyboard: raw mouse input on the title's window");
+        super::rawmouse::by_message(hwnd, lparam)
+    };
+    if let Some((dx, dy)) = by {
+        moved(dx, dy);
     }
 }
 
-/// `WM_INPUT`: the mouse's motion, while captured.
-pub(crate) fn on_raw_input(lparam: isize) {
-    use windows_sys::Win32::UI::Input::{
-        GetRawInputData, HRAWINPUT, MOUSE_MOVE_ABSOLUTE, RAWINPUT, RAWINPUTHEADER, RID_INPUT,
-        RIM_TYPEMOUSE,
-    };
-    let mut buf = [0u64; 8];
-    let mut size = size_of_val(&buf) as u32;
-    // SAFETY: a buffer large enough for a mouse's `RAWINPUT` (48 bytes).
-    let read = unsafe {
-        GetRawInputData(
-            lparam as HRAWINPUT,
-            RID_INPUT,
-            buf.as_mut_ptr().cast(),
-            &mut size,
-            size_of::<RAWINPUTHEADER>() as u32,
-        )
-    };
-    if read == u32::MAX || (read as usize) < size_of::<RAWINPUTHEADER>() {
-        return;
-    }
-    // SAFETY: 8-byte aligned, holds at least the header.
-    let raw = unsafe { &*(buf.as_ptr() as *const RAWINPUT) };
-    if raw.header.dwType != RIM_TYPEMOUSE {
-        return;
-    }
-    // SAFETY: a mouse's data.
-    let mouse = unsafe { &raw.data.mouse };
-    // Absolute pointers (tablets, remote desktop) give positions, not motion: left out.
-    if (mouse.usFlags & MOUSE_MOVE_ABSOLUTE) == 0 {
-        RAW_DX.fetch_add(mouse.lLastX, Ordering::Relaxed);
-        RAW_DY.fetch_add(mouse.lLastY, Ordering::Relaxed);
-    }
+/// The captured mouse's motion, for the look hook.
+pub(super) fn moved(dx: i32, dy: i32) {
+    RAW_DX.fetch_add(dx, Ordering::Relaxed);
+    RAW_DY.fetch_add(dy, Ordering::Relaxed);
 }
 
-/// Keeps the cursor inside the window's client area (1 px in).
-pub(crate) fn refresh_cursor_clip(hwnd: HWND) {
-    if !mouse_captured() || hwnd.is_null() {
-        return;
-    }
-    let mut rect = RECT::default();
-    // SAFETY: plain queries on a live window.
-    unsafe {
-        if wm::GetClientRect(hwnd, &mut rect) == 0 {
-            return;
-        }
-        let mut tl = POINT {
-            x: rect.left,
-            y: rect.top,
-        };
-        let mut br = POINT {
-            x: rect.right,
-            y: rect.bottom,
-        };
-        if ClientToScreen(hwnd, &mut tl) == 0 || ClientToScreen(hwnd, &mut br) == 0 {
-            return;
-        }
-        if br.x - tl.x > 4 && br.y - tl.y > 4 {
-            tl.x += 1;
-            tl.y += 1;
-            br.x -= 1;
-            br.y -= 1;
-        }
-        wm::ClipCursor(&RECT {
-            left: tl.x,
-            top: tl.y,
-            right: br.x,
-            bottom: br.y,
-        });
+/// The window moved or changed its size.
+pub(crate) fn on_window_changed(hwnd: HWND) {
+    if mouse_captured() {
+        super::rawmouse::keep(hwnd, true);
     }
 }
 
@@ -743,6 +724,7 @@ fn apply_capture(capture: bool) {
     if CAPTURED.swap(capture, Ordering::SeqCst) == capture {
         return;
     }
+    super::positions::forget();
     RAW_DX.store(0, Ordering::Relaxed);
     RAW_DY.store(0, Ordering::Relaxed);
     let hwnd = GAME_HWND.load(Ordering::Relaxed) as HWND;
@@ -750,12 +732,12 @@ fn apply_capture(capture: bool) {
         // Buttons already down (the click that took it) stay the player's own.
         LATCHED.forget_presses();
         SWALLOWED.store(LATCHED.held(), Ordering::Relaxed);
-        refresh_cursor_clip(hwnd);
+        super::rawmouse::taken(hwnd);
+        super::rawmouse::keep(hwnd, true);
         tracing::info!("mouse and keyboard: mouse captured");
     } else {
         SWALLOWED.store(0, Ordering::Relaxed);
-        // SAFETY: lets the cursor go.
-        unsafe { wm::ClipCursor(std::ptr::null()) };
+        super::rawmouse::free();
         tracing::info!(
             cause = mousehook::menu_or_paused_cause(),
             "mouse and keyboard: mouse let go"
@@ -799,6 +781,7 @@ pub(crate) fn on_button(message: u32) -> bool {
 /// The window lost the focus: no button-up messages are coming.
 pub(crate) fn on_focus_lost() {
     LATCHED.clear();
+    super::rawmouse::left_front();
     apply_capture(false);
 }
 
@@ -866,6 +849,9 @@ fn mouse_pad(seat: VehicleSeat) -> PadState {
 pub(super) fn pad(keys: &[KeyState]) -> PadState {
     let in_menu = mousehook::is_menu_or_paused() || crate::settings::is_open();
     apply_capture(USER_WANTS.load(Ordering::Relaxed) && focused() && !in_menu);
+    if mouse_captured() {
+        super::rawmouse::look(GAME_HWND.load(Ordering::Relaxed) as HWND);
+    }
     let seat = mousehook::vehicle_seat();
     let k = stand_in_pad(keys, seat);
     let m = mouse_pad(seat);
@@ -903,6 +889,21 @@ mod tests {
     }
 
     #[test]
+    fn the_launchers_sensitivity_is_a_multiple_of_the_default() {
+        for (value, radians) in [(None, 0.0015), (Some(1.0), 0.0015), (Some(0.5), 0.00075), (Some(2.0), 0.003), (Some(0.0022), 0.0022), (Some(0.05), 0.05)] {
+            assert!((asked_sens(value) - radians).abs() < 1e-6, "{value:?}: {}", asked_sens(value));
+        }
+    }
+
+    #[test]
+    fn it_is_not_switched_on_beside_the_native_keys() {
+        set(true, true);
+        assert!(!enabled());
+        set(false, true);
+        assert!(!enabled());
+    }
+
+    #[test]
     fn darners_default_file_parses() {
         let b = parse(DEFAULT_BINDINGS).unwrap();
         assert!(b.buttons.contains(&(0x20, X)));
@@ -927,5 +928,38 @@ mod tests {
         assert_eq!((on_foot.left_y, on_foot.right_trigger), (1.0, 0.0));
         let driving = stand_in_pad(&w, VehicleSeat::Driver);
         assert_eq!((driving.left_y, driving.right_trigger), (0.0, 1.0));
+    }
+
+    /// A key as the keyboard sends it: its scan code and virtual key.
+    fn pressed(scan_code: u32, virtual_key: u8) -> [KeyState; 1] {
+        [KeyState { scan_code, virtual_key, ..Default::default() }]
+    }
+
+    #[test]
+    fn movement_look_and_trigger_bindings_are_used() {
+        let b = parse("MoveUp = T\nLookLeft = N\nRT = G\nLT = W, Shift\n").unwrap();
+        let pad = |scan, vk, driving| table_and_bound_pad(&pressed(scan, vk), &b, driving);
+        assert_eq!(pad(0x14, b'T', false).left_y, 1.0);
+        assert_eq!(pad(0x14, b'T', true).right_trigger, 1.0);
+        assert_eq!(pad(0x31, b'N', false).right_x, -1.0);
+        assert_eq!(pad(0x22, b'G', false).right_trigger, 1.0);
+        // A key bound elsewhere drives only that.
+        let w = pad(0x11, b'W', false);
+        assert_eq!((w.left_trigger, w.left_y), (1.0, 0.0));
+        let shift = pad(0x2A, 0xA0, false);
+        assert_eq!((shift.left_trigger, shift.buttons), (1.0, 0));
+        // The table's keys the file does not name stay.
+        assert_eq!(pad(0x1F, b'S', false).left_y, -1.0);
+        assert_eq!(pad(0x2E, b'C', false).right_trigger, 1.0);
+    }
+
+    #[test]
+    fn letters_go_by_their_place_on_other_layouts() {
+        let b = parse(DEFAULT_BINDINGS).unwrap();
+        // AZERTY: Z where W is moves, and W where Z is pulls the trigger alone.
+        let up = table_and_bound_pad(&pressed(0x11, b'Z'), &b, false);
+        assert_eq!((up.left_y, up.left_trigger), (1.0, 0.0));
+        let lt = table_and_bound_pad(&pressed(0x2C, b'W'), &b, false);
+        assert_eq!((lt.left_y, lt.left_trigger), (0.0, 1.0));
     }
 }

@@ -305,6 +305,16 @@ extern "C" UINT64 larp_d3d12ma_heap_of(Heaps* heaps, ID3D12Resource* texture, UI
     return id;
 }
 
+// The heap `texture` was placed in here and its place there, without a reference: the heap stands while the texture does.
+extern "C" BOOL larp_d3d12ma_place_of(ID3D12Resource* texture, ID3D12Heap** heap, UINT64* offset) {
+    D3D12MA::Allocation* piece = piece_of(texture);
+    if (!piece) return FALSE;
+    *heap = piece->GetHeap();
+    *offset = piece->GetOffset();
+    piece->Release();
+    return *heap != nullptr;
+}
+
 // A texture like `old` in `state`, placed in the free space of a fuller heap of the same pool
 // (`larp_d3d12ma_piece_fuller`); `bytes` is its piece's size. `old` stays as it is. Not for a target:
 // those need a clear or a discard before their first use in memory another texture held.

@@ -28,6 +28,7 @@ use larp_loader::callhook::{self, Regs};
 
 use crate::modules::gameinput::mnk;
 use crate::modules::gameinput::mouse;
+use crate::modules::gameinput::positions;
 
 const PREFERRED: usize = 0x1_4000_0000;
 const LOOK_PULL: usize = 0x00e4_e3d0;
@@ -96,11 +97,14 @@ static CAM_DY: AtomicI32 = AtomicI32::new(0);
 static LAST_LOOK_US: AtomicU64 = AtomicU64::new(0);
 /// The title asked for the camera since [`load_over`] last looked.
 static LOOKED: AtomicBool = AtomicBool::new(false);
+/// When the title's look last came back, and when last with a turn of its own, the pad's
+/// (µs since [`START`]; 0: never).
+static PAD_LOOK_US: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// `(block, when, dx, dy)` of the last hand-out, for the second camera.
 static BLEND_LATCH: Mutex<(usize, u64, i32, i32)> = Mutex::new((0, 0, 0, 0));
 static START: LazyLock<Instant> = LazyLock::new(Instant::now);
 
-fn now_us() -> u64 {
+pub(crate) fn now_us() -> u64 {
     START.elapsed().as_micros() as u64 + 1
 }
 
@@ -189,6 +193,26 @@ fn cached_radial_wheel_active() -> bool {
     }
 }
 
+/// When the title last asked for its camera's turn, and when a pad last turned it.
+pub(crate) fn looked() -> (u64, u64) {
+    (PAD_LOOK_US[0].load(Ordering::Relaxed), PAD_LOOK_US[1].load(Ordering::Relaxed))
+}
+
+/// Notes a look of the title's before the mouse's share is added.
+///
+/// # Safety
+/// `block` is the live `LookInputBlock` that was just filled.
+unsafe fn note_look(block: u64) {
+    positions::camera_asked();
+    let now = now_us();
+    PAD_LOOK_US[0].store(now, Ordering::Relaxed);
+    // SAFETY: the caller's; heading and pitch lie at its start.
+    let [h, p] = [0, 1].map(|n| unsafe { (block as *const f32).add(n).read_unaligned() });
+    if h.abs().max(p.abs()) > 1e-6 {
+        PAD_LOOK_US[1].store(now, Ordering::Relaxed);
+    }
+}
+
 /// Raw mouse motion (counts), from `WM_INPUT` while the mouse is captured.
 pub fn add_motion(dx: i32, dy: i32) {
     if BASE.load(Ordering::Relaxed) != 0 {
@@ -199,8 +223,7 @@ pub fn add_motion(dx: i32, dy: i32) {
 
 /// Drops motion not yet given to the camera (the mouse was let go).
 pub fn clear_motion() {
-    CAM_DX.store(0, Ordering::Relaxed);
-    CAM_DY.store(0, Ordering::Relaxed);
+    positions::camera_dropped(CAM_DX.swap(0, Ordering::Relaxed), CAM_DY.swap(0, Ordering::Relaxed));
 }
 
 /// Whether the mouse turns the camera directly now: the hook is in, the
@@ -227,7 +250,12 @@ fn take_motion(block: usize) -> (i32, i32) {
     }
     let dx = CAM_DX.swap(0, Ordering::AcqRel);
     let dy = CAM_DY.swap(0, Ordering::AcqRel);
-    let (dx, dy) = if last == 0 || now.saturating_sub(last) >= LIVE_US { (0, 0) } else { (dx, dy) };
+    let (dx, dy) = if last == 0 || now.saturating_sub(last) >= LIVE_US {
+        positions::camera_dropped(dx, dy);
+        (0, 0)
+    } else {
+        (dx, dy)
+    };
     *latch = (block, now, dx, dy);
     (dx, dy)
 }
@@ -240,6 +268,7 @@ unsafe extern "C" fn look_entered(regs: *mut Regs) {
         return;
     }
     LOOKED.store(true, Ordering::Relaxed);
+    crate::inputage::read(crate::inputage::Read::View);
     LOOK_CALLS.with(|c| c.borrow_mut().push((regs.ret, block)));
     regs.ret = AFTER.load(Ordering::Relaxed) as u64;
 }
@@ -250,6 +279,8 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     };
     // SAFETY: `after_code`'s return-address slot on the stack.
     unsafe { *slot = ret };
+    // SAFETY: the block `look_entered` checked, filled by the call that just returned.
+    unsafe { note_look(block) };
 
     // Darner's mouse and keyboard (`mnk`) or the built-in one (`gameinput::mouse`):
     // only one of them takes the mouse at a time (the window's messages go to
@@ -278,6 +309,7 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     if dx == 0 && dy == 0 {
         return;
     }
+    positions::camera_turned(dx, dy);
     let _ = std::panic::catch_unwind(|| {
         let base = BASE.load(Ordering::Relaxed);
         let (sens, invert_y) = if darner {
@@ -468,7 +500,7 @@ fn entered(was: bool, loading: bool, looked: bool) -> bool {
 }
 
 /// Whether there is a player in a world, whatever menu is open.
-fn in_world() -> bool {
+pub(crate) fn in_world() -> bool {
     let base = READ_BASE.load(Ordering::Acquire);
     // SAFETY: `READ_BASE` is set only for the known build; the RVA lies in its `.data`.
     base != 0 && unsafe { ((base + LOCAL_PLAYER) as *const u64).read_unaligned() } != 0

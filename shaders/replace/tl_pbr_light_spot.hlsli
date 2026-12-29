@@ -12,7 +12,7 @@
     float cosL = saturate(mad(-D.z, Ln.z, mad(D.x, -Ln.x, -(D.y * Ln.y))));
     float cone = saturate(mad(cosL, h_lo(r10.w), h_hi(r10.w)));
     float h44l = U(h_lo(r40.y)), h44h = U(h_hi(r40.y));
-#ifdef TL_SHEEN
+#ifdef TL_BACK
     float2 lut2 = tex2(ta, 0xc80).SampleLevel(s_clamp_lin, float2(u, lut_v(ratio)), 0).xy;
     float lutv = lut2.x;
 #else
@@ -57,7 +57,7 @@
     lo_.df = dI * lutv;
     lo_.gate = dI;
     lo_.invls = il2;
-#ifdef TL_SHEEN
+#ifdef TL_BACK
     // fuzz: toward the view instead of the reflection (0x2618-0x26e4)
     lo_.fa = dI * lut2.y;
     if (fz) {
@@ -70,6 +70,15 @@
         float f2 = mad(f.z, f.z, mad(f.x, f.x, f.y * f.y));
         const float3 lf = asfloat(0x38d1b717u) < f2 ? rsqrt(f2) * f : Ln;
         lo_.vdlf = mad(-Vr.z, lf.z, mad(-Vr.x, lf.x, -Vr.y * lf.y));
+    }
+#endif
+#ifdef TL_SKIN
+    if (lobe2) {
+        float d2_ = asfloat(0x3a83126fu) + saturate(dot(D, R2));
+        float3 r2_ = R2 - D * d2_;
+        float3 p2_ = r2_ * (dLp * rcp(dot(D, r2_))) + (P - Cs);
+        float3 l2_ = saturate(s70 * rsqrt(dot(p2_, p2_))) * p2_ + Lp;
+        lo_.ls2 = l2_ * rsqrt(asfloat(0x358637bdu) + dot(l2_, l2_));
     }
 #endif
     if (texA != 0u) {

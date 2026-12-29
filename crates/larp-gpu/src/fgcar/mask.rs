@@ -21,7 +21,9 @@ const UNDER: usize = 6;
 const PASSES: usize = 7;
 
 /// Rounds of spreading the mark along rows, then columns.
-const SPREADS: usize = 4;
+pub(crate) const SPREADS: usize = 4;
+/// The same for pictures of any moment ([`crate::fsrfg`]): with one round the bumper lost its corners (`dr_0` 60).
+pub(crate) const SPREADS_MOMENT: usize = SPREADS;
 /// The longest line a spread takes (1024 threads of 4 pixels).
 const LONGEST: u32 = 4096;
 
@@ -37,7 +39,7 @@ const VEHICLE_STENCIL: u32 = 0x40;
 const BODY_MASK: u32 = 0x43;
 const BODY: u32 = 0x42;
 
-const REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+pub(super) const REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -57,9 +59,10 @@ struct Settings {
 const SETTINGS: u32 = (size_of::<Settings>() / 4) as u32;
 const _: () = assert!(size_of::<Settings>() == 56);
 
-struct Shared {
+/// The programs of a fix and the heap they read their textures through (here, in [`super::turn`] and in [`super::edge`]).
+pub(super) struct Shared {
     root: ID3D12RootSignature,
-    pipelines: Vec<ID3D12PipelineState>,
+    pub(super) pipelines: Vec<ID3D12PipelineState>,
     views: ID3D12DescriptorHeap,
     cpu: usize,
     gpu: u64,
@@ -74,7 +77,12 @@ unsafe impl Sync for Shared {}
 
 fn shared(device: &ID3D12Device) -> Result<&'static Shared, String> {
     static SHARED: OnceLock<Result<Shared, String>> = OnceLock::new();
-    SHARED.get_or_init(|| Shared::new(device)).as_ref().map_err(Clone::clone)
+    SHARED
+        .get_or_init(|| {
+            let sources: Vec<String> = (0..PASSES).map(|pass| source(pass, super::low_fps())).collect();
+            Shared::new(device, SETTINGS, &sources)
+        })
+        .as_ref().map_err(Clone::clone)
 }
 
 /// The mask's source for `pass`, with the low frame rate seeds
@@ -84,7 +92,13 @@ fn source(pass: usize, low_fps: bool) -> String {
 }
 
 impl Shared {
-    fn new(device: &ID3D12Device) -> Result<Shared, String> {
+    /// `sources`: a program each, with `settings` root constants.
+    pub(super) fn new(device: &ID3D12Device, settings: u32, sources: &[String]) -> Result<Shared, String> {
+        Shared::with(device, settings, sources, SRVS, TABLE)
+    }
+
+    /// The same with tables of `size` views, the first `srvs` of them read.
+    pub(super) fn with(device: &ID3D12Device, settings: u32, sources: &[String], srvs: u32, size: u32) -> Result<Shared, String> {
         let range = |kind, count, at| D3D12_DESCRIPTOR_RANGE {
             RangeType: kind,
             NumDescriptors: count,
@@ -93,11 +107,11 @@ impl Shared {
             OffsetInDescriptorsFromTableStart: at,
         };
         let ranges = [
-            range(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, SRVS, 0),
-            range(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, TABLE - SRVS, SRVS),
+            range(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, srvs, 0),
+            range(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, size - srvs, srvs),
         ];
         let params = [
-            crate::host::root_param_constants(0, SETTINGS),
+            crate::host::root_param_constants(0, settings),
             D3D12_ROOT_PARAMETER {
                 ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
                 Anonymous: D3D12_ROOT_PARAMETER_0 {
@@ -116,18 +130,17 @@ impl Shared {
         let views: ID3D12DescriptorHeap = unsafe {
             device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                 Type: kind,
-                NumDescriptors: TABLE * TABLES,
+                NumDescriptors: size * TABLES,
                 Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
                 NodeMask: 0,
             })
         }
         .map_err(|e| format!("its heap ({e})"))?;
         // Side by side, and kept across runs (`crate::ours`).
-        let sources: Vec<String> = (0..PASSES).map(|pass| source(pass, super::low_fps())).collect();
         let jobs: Vec<_> = sources.iter().map(|s| (s.as_str(), windows::core::s!("main"))).collect();
         let codes = crate::ours::many(&jobs, windows::core::s!("cs_5_1"))
             .map_err(|e| format!("a pass of it did not compile ({e})"))?;
-        let mut pipelines = Vec::with_capacity(PASSES);
+        let mut pipelines = Vec::with_capacity(sources.len());
         for (pass, code) in codes.iter().enumerate() {
             // SAFETY: the description points at the live code and root signature through the call.
             let pso = unsafe {
@@ -149,9 +162,68 @@ impl Shared {
                 views,
                 root,
                 pipelines,
-                tables: Tables::new(TABLES, TABLE),
+                tables: Tables::new(TABLES, size),
             })
         }
+    }
+
+    pub(super) fn table(&'static self) -> Result<Table, String> {
+        self.tables.take().ok_or_else(|| "every descriptor table is still named by a list in flight".to_owned())
+    }
+
+    pub(super) fn views<'a>(&'a self, device: &'a ID3D12Device, table: &Table) -> Views<'a> {
+        Views { device, shared: self, slot: table.slot }
+    }
+
+    /// Sets the heap, the root signature, its constants and `table` on `list`.
+    ///
+    /// # Safety
+    /// `list` is open, and `settings` points at `count` values of 32 bits.
+    pub(super) unsafe fn begin(&self, list: &ID3D12GraphicsCommandList, table: &Table, count: u32, settings: *const std::ffi::c_void) {
+        let table = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: self.gpu + u64::from(table.slot * self.step) };
+        // SAFETY: the caller's word, and objects of ours that live for the run.
+        unsafe {
+            list.SetDescriptorHeaps(&[Some(self.views.clone())]);
+            list.SetComputeRootSignature(&self.root);
+            list.SetComputeRoot32BitConstants(0, count, settings, 0);
+            list.SetComputeRootDescriptorTable(1, table);
+        }
+    }
+}
+
+/// Writes the views of one table.
+pub(super) struct Views<'a> {
+    device: &'a ID3D12Device,
+    shared: &'a Shared,
+    slot: u32,
+}
+
+impl Views<'_> {
+    fn cpu(&self, at: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+        D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.shared.cpu + ((self.slot + at) * self.shared.step) as usize }
+    }
+
+    pub(super) fn srv(&self, resource: &ID3D12Resource, format: DXGI_FORMAT, plane: u32, at: u32) {
+        let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: format,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, PlaneSlice: plane, ..Default::default() },
+            },
+        };
+        // SAFETY: a live resource and a slot of our heap.
+        unsafe { self.device.CreateShaderResourceView(resource, Some(&desc), self.cpu(at)) };
+    }
+
+    pub(super) fn uav(&self, resource: &ID3D12Resource, format: DXGI_FORMAT, at: u32) {
+        let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: format,
+            ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV { MipSlice: 0, PlaneSlice: 0 } },
+        };
+        // SAFETY: a live resource and a slot of our heap.
+        unsafe { self.device.CreateUnorderedAccessView(resource, None::<&ID3D12Resource>, Some(&desc), self.cpu(at)) };
     }
 }
 
@@ -220,6 +292,8 @@ pub(crate) struct Inputs<'a> {
     pub reset: bool,
     /// Vertical field of view, in radians.
     pub fov: f32,
+    /// [`SPREADS`] or [`SPREADS_MOMENT`].
+    pub spreads: usize,
 }
 
 fn sane_fov(fov: f32) -> bool {
@@ -251,7 +325,7 @@ pub(crate) struct Mask {
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for Mask {}
 
-fn texture(size: [u32; 2], format: DXGI_FORMAT, state: D3D12_RESOURCE_STATES, what: &str) -> Result<ID3D12Resource, String> {
+pub(super) fn texture(size: [u32; 2], format: DXGI_FORMAT, state: D3D12_RESOURCE_STATES, what: &str) -> Result<ID3D12Resource, String> {
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
         Width: u64::from(size[0].max(1)),
@@ -353,39 +427,16 @@ impl Mask {
             zoom,
         };
 
-        let held = shared.tables.take().ok_or("every descriptor table is still named by a list in flight")?;
-        let slot = held.slot;
-        let cpu = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: shared.cpu + ((slot + at) * shared.step) as usize };
-        let table = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: shared.gpu + u64::from(slot * shared.step) };
-        let srv = |resource: &ID3D12Resource, format: DXGI_FORMAT, plane: u32, at: u32| {
-            let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
-                Format: format,
-                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
-                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                    Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, PlaneSlice: plane, ..Default::default() },
-                },
-            };
-            // SAFETY: a live resource and a slot of our heap.
-            unsafe { device.CreateShaderResourceView(resource, Some(&desc), cpu(at)) };
-        };
-        let uav = |resource: &ID3D12Resource, format: DXGI_FORMAT, at: u32| {
-            let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
-                Format: format,
-                ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
-                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV { MipSlice: 0, PlaneSlice: 0 } },
-            };
-            // SAFETY: a live resource and a slot of our heap.
-            unsafe { device.CreateUnorderedAccessView(resource, None::<&ID3D12Resource>, Some(&desc), cpu(at)) };
-        };
-        srv(f.depth, stencil_format, 1, 0);
-        srv(f.vectors, motion_format, 0, 1);
-        srv(f.depth, depth_format, 0, 2);
-        srv(&self.marks[before], DXGI_FORMAT_R32_UINT, 0, 3);
-        uav(&self.marks[write], DXGI_FORMAT_R32_UINT, 4);
-        uav(&self.field, DXGI_FORMAT_R16G16_FLOAT, 5);
-        uav(&self.nearest, DXGI_FORMAT_R32_UINT, 6);
-        uav(&self.bounds, DXGI_FORMAT_R32_UINT, 7);
+        let held = shared.table()?;
+        let views = shared.views(device, &held);
+        views.srv(f.depth, stencil_format, 1, 0);
+        views.srv(f.vectors, motion_format, 0, 1);
+        views.srv(f.depth, depth_format, 0, 2);
+        views.srv(&self.marks[before], DXGI_FORMAT_R32_UINT, 0, 3);
+        views.uav(&self.marks[write], DXGI_FORMAT_R32_UINT, 4);
+        views.uav(&self.field, DXGI_FORMAT_R16G16_FLOAT, 5);
+        views.uav(&self.nearest, DXGI_FORMAT_R32_UINT, 6);
+        views.uav(&self.bounds, DXGI_FORMAT_R32_UINT, 7);
 
         let all_uav = D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() };
         let groups = [self.size[0].div_ceil(8), self.size[1].div_ceil(8)];
@@ -396,10 +447,7 @@ impl Mask {
                 transition(&self.marks[write], REST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
                 transition(&self.field, REST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
             ]);
-            list.SetDescriptorHeaps(&[Some(shared.views.clone())]);
-            list.SetComputeRootSignature(&shared.root);
-            list.SetComputeRoot32BitConstants(0, SETTINGS, (&raw const settings).cast(), 0);
-            list.SetComputeRootDescriptorTable(1, table);
+            shared.begin(list, &held, SETTINGS, (&raw const settings).cast());
             let dispatch = |pass: usize, x: u32, y: u32| {
                 list.SetPipelineState(&shared.pipelines[pass]);
                 list.Dispatch(x, y, 1);
@@ -407,7 +455,7 @@ impl Mask {
             };
             dispatch(NEAREST, groups[0], groups[1]);
             dispatch(MARK, groups[0], groups[1]);
-            for _ in 0..SPREADS {
+            for _ in 0..f.spreads {
                 dispatch(ROWS, self.size[1], 1);
                 dispatch(COLUMNS, self.size[0], 1);
             }

@@ -136,7 +136,51 @@
         const float a2 = a * a, oma2 = mad(-a, a, 1.0f);
         const float lam = sqrt(mad(nv * nv, oma2, a2));
 
-#ifdef TL_SHEEN
+#if defined(TL_HAIR)
+        // ---- the hair's lobes (0x2404-0x27c0 of the hair variant e5a6ec7657990b89), as in the light loop ----
+        float cphi;
+        float3 body;
+        float edge1;
+        hair_lobe(ta, strand, Ls, rs, cphi, body, edge1);
+        // the light in the hair near the eye, less with the distance
+        const float ks = saturate(mad(ldf(cb_view(tb, 0x160u), 0x158), ldf(cam, 0x4) * (asfloat(0xc35e38e4u) * lin), asfloat(0x3f8e38e4u))) * hairK;
+        const float ndh = saturate(mad(Nh.z, Ld.z, mad(Nh.x, Ld.x, Nh.y * Ld.y)));
+        const float wrap = mad((1.0f - ks) * ndh, saturate(cphi + 1.0f), ks) * mad(-0.5f, ks, 1.5f);
+        const float ar = asfloat(0x3dcccccdu) + a, ar2 = asfloat(0x3f8020c5u) * (ar * ar);
+        const float wide = ar2 * rcp(mad(0.25f * c118.x, mad(3.0f, ar, c118.x), ar2));
+        sacc = (scol * wide) * (edge1 * wrap);
+        hsun = (tint * wide) * (body * wrap);
+#elif defined(TL_SKIN)
+        // ---- the skin's lobes (0x26a8-0x2c60 of the skin variant 01999631eaafe981), as in the light loop ----
+        const float2 area2 = tex2(ta, 0xc80).SampleLevel(s_clamp_lin, float2(sgn_sqrt_u(ndl), 1.0f), 0).xy;
+        float fc;
+        float3 spec = skin_lobe(a, lam, nv, nls, nhs, lhs, c118.x, F0, f90, fc);
+        if (mix2 > 0.0f || mix2 < 0.0f) {
+            const float3 R2 = Vr - (2.0f * dot(Vr, N2)) * N2;
+            const float rdl2 = saturate(dot(Ld, R2));
+            float3 l2 = R2;
+            if (rdl2 < c118.y) {
+                const float3 p = R2 - Ld * rdl2;
+                const float3 q = (c118.x * p) * rsqrt(dot(p, p)) + Ld;
+                l2 = q * rsqrt(dot(q, q));
+            }
+            float3 h2 = l2 - Vr;
+            h2 *= rsqrt(dot(h2, h2));
+            const float rs2 = bias > 0.0f ? mad(bias, 1.0f - rough2, rough2) : rough2;
+            const float as2 = max(asfloat(0x3a83126fu), rs2 * rs2);
+            const float nv2 = clamp(abs(dot(Vr, N2)), asfloat(0x38d1b717u), 1.0f);
+            const float lam2 = sqrt(mad(nv2 * nv2, mad(-as2, as2, 1.0f), as2 * as2));
+            float fc2;
+            const float3 spec2 = skin_lobe(as2, lam2, nv2, saturate(dot(N2, l2)), saturate(dot(N2, h2)), saturate(dot(l2, h2)),
+                                           c118.x, F0, f90, fc2);
+            spec = mad(spec2 - spec, mix2, spec);
+            fc = mad(fc2 - fc, mix2, fc);
+        }
+        const float bt = mad(asfloat(0x3f3fffffu), rcp(exp2(1.5f * log2(1.25f - dot(Vr, Ld)))), 2.0f);
+        const float3 back = (asfloat(0x3e2ff19au) * skin_scatter(ta, xy)) * bt;
+        sacc = scol * spec;
+        dacc = tint * mad(KPI * (1.0f - mad(fc, f90 - F0, F0)), area2.x, back * area2.y);
+#elif defined(TL_SHEEN)
         // ---- BRDF with the cloth lobes (0x2214-0x27fc of the sheen variant 78a7a69c077ecfdc) ----
         // The sheen's roughness is widened by the same setting; the fuzz looks along the sun's direction.
         const Cloth cl = cloth(ta, xy);
@@ -201,7 +245,13 @@
         dacc = tint * mad(((1.0f - F) * dm) * area2.x, base, hg * area2.y);
 #else
         // ---- BRDF (0x1f90-0x21a0) ----
+#ifdef TL_TRANS
+        const float2 area2 = tex2(ta, 0xc80).SampleLevel(s_clamp_lin, float2(sgn_sqrt_u(ndl), 1.0f), 0).xy;
+        const float area = area2.x;
+        const Back bk = back_terms(through); // light from behind, as in the light loop
+#else
         float area = tex2(ta, 0xc80).SampleLevel(s_clamp_lin, float2(sgn_sqrt_u(ndl), 1.0f), 0).x;
+#endif
         float omnl = 1.0f - ndlD, omnv = 1.0f - nv;
         float p61 = omnl * omnl, p64 = omnv * omnv;
         p61 = p61 * p61; p64 = p64 * p64;
@@ -211,8 +261,22 @@
         float dsum = mad(p61, omnl, fv);
         dsum = mad(fl * fv, mad(t2, a, -1.0f), dsum);
         dsum = dsum * (t2 * a);
+#ifdef TL_TRANS
+        float am = bk.s44 == 0.0f ? mad(a, 0.5f, -1.0f) : -0.5f;
+        const float e = mad(am, fl, 1.0f) * mad(am, fv, 1.0f);
+        dsum = dsum + e;
+        float hg = 0.0f;
+        if (bk.s44 > 0.0f) {
+            const float vdl = mad(-Vr.z, Ld.z, mad(-Vr.x, Ld.x, -Vr.y * Ld.y));
+            float h = mad(bk.g43 + bk.g43, vdl, mad(bk.g43, bk.g43, 1.0f));
+            float n = ((KPI * bk.s44) * mad(asfloat(0xbf6ba0d0u), bk.g43, 1.0f)) * e;
+            hg = n * mad(mad(-bk.g43, bk.g43, 1.0f), rcp(exp2(1.5f * log2(h))), 2.0f);
+            dsum = dsum * bk.w42;
+        }
+#else
         float am = mad(a, 0.5f, -1.0f);
         dsum = mad(mad(am, fl, 1.0f), mad(am, fv, 1.0f), dsum);
+#endif
         float dm = KPI * (mad(asfloat(0xbeaced5au), a, 1.0f) * dsum);
         float omlh = 1.0f - lhs;
         float o2 = omlh * omlh;
@@ -263,7 +327,11 @@
         pn = mad(pn, nls, asfloat(0x404615a0u));
         float ms = rcp(mad(((asfloat(0xbfbacd9fu) * nls) * pn) * a, pa, 1.0f)) + -1.0f;
         sacc = scol * ((F * visv) * mad(ms, F0, 1.0f));
+#ifdef TL_TRANS
+        dacc = tint * mad((1.0f - F) * dm, area, hg * area2.y);
+#else
         dacc = (area * tint) * ((1.0f - F) * dm);
+#endif
 #endif
     }
 }

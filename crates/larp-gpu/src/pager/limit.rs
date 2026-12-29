@@ -39,6 +39,20 @@
 //! textures half of it ([`yields`]). It is back at what was asked for as it rises by itself:
 //! after some seconds with no load refused, a step a second ([`ease`]).
 //!
+//! **Without a limit** the same can be had for a lowered budget (`LARP_POOL_TELL_LOADS`, off):
+//! a frame in which only texture levels did not fit, or in which a load was lent for and the
+//! textures are to make room ([`super::needed`]), has the fit run and is not told to the title as a
+//! refused pool ([`detail_alone`]). Told so, the title unloads objects and stops asking for one class
+//! of them after another, though every load came in; in the next frame that is not told it asks
+//! for all of them again. A refused load is told as ever.
+//!
+//! Then nothing but the textures gives way, with the pool full all the time: levels given back until
+//! nothing is free are pushed out by the next load and read again, over and over, many in one frame. So
+//! the rule above goes for them too, with what the pool's budget leaves them in place of a limit
+//! ([`Band`]): thinned to [`SPARE`] under it when a level does not fit, held between, and given back
+//! only with [`SPARE`] and [`CLEAR`] free, once none was short for [`QUIET`], a few at a time. The
+//! fit's flag stays up until then.
+//!
 //! In the title's streaming pause the limit rests: the title is held until what is around a point
 //! is streamed, and it is not known to do without its textures there.
 //!
@@ -50,6 +64,9 @@
 //! another. One that does not show on the card, less what else the title loaded meanwhile, is taken
 //! back, and the next is a minute away, after another such twice as long, and so on: on a card
 //! that is full whatever the textures give, they are left as they are. It is a choice, not the default.
+
+use std::sync::MutexGuard;
+use std::time::{Duration, Instant};
 
 use super::*;
 
@@ -180,12 +197,87 @@ fn thins(short: bool, detail: u64, limit: u64) -> bool {
 /// What the title's fit is to leave free of the `room` the title finds under its budget. It then
 /// thins or gives back by what is left of it, or by nothing (module comment). While loads are
 /// refused at least the title's own `titles`, bounded.
-fn reserve(titles: Option<u64>, room: u64, short: bool, detail: u64, limit: u64) -> u64 {
+/// It gives back no more than `give`.
+fn reserve(titles: Option<u64>, room: u64, short: bool, detail: u64, limit: u64, give: u64) -> u64 {
     let free = limit as i64 - detail as i64;
     let (spare, clear) = (SPARE as i64, (SPARE + CLEAR) as i64);
-    let by = if thins(short, detail, limit) || free > clear { free - spare } else { 0 };
+    let by = if thins(short, detail, limit) || free > clear { (free - spare).min(give.min(1 << 40) as i64) } else { 0 };
     let ours = (room as i64 - by).max(0) as u64;
     ours.max(titles.map_or(0, |t| t.min(detail.saturating_sub(limit) + FOR_LOADS)))
+}
+
+/// How long no level was short before thinned textures get levels back in the band.
+const QUIET: Duration = Duration::from_secs(2);
+/// The most given back at once in the band: the finest level of a texture of 4096 by 4096 has to
+/// fit, as the title's fit stops at the first that does not.
+const GIVE_MOST: u64 = 32 << 20;
+/// The frames what the band leaves the textures stands from a thinning on: what they let go is out
+/// of the count of the detail at once, of the use only some frames later.
+const BAND_FRAMES: u8 = 6;
+
+/// The rule of a limit for textures that have none, while the title is not told of them
+/// (`LARP_POOL_TELL_LOADS`; module comment).
+struct Band {
+    /// What the pool's budget leaves the textures, and the frames it stands for.
+    limit: u64,
+    frames: u8,
+    /// When a level was short last, and when [`Band::give`] was last asked.
+    short: Option<Instant>,
+    asked: Option<Instant>,
+    /// What may be given back now, and the detail as it was then.
+    give: u64,
+    detail: u64,
+}
+
+static BAND: Mutex<Band> = Mutex::new(Band::NONE);
+/// What the band gave back since it was last said.
+static GIVEN: AtomicU64 = AtomicU64::new(0);
+
+fn band() -> MutexGuard<'static, Band> {
+    BAND.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl Band {
+    const NONE: Band = Band { limit: 0, frames: 0, short: None, asked: None, give: 0, detail: 0 };
+
+    /// What the textures may hold with `used` of `budget` in use and `detail` of it theirs: half of
+    /// their `share` at the least, which is what they keep elsewhere ([`yields`]).
+    fn limit(&mut self, short: bool, used: u64, budget: u64, detail: u64, share: u64) -> u64 {
+        if self.frames == 0 {
+            self.limit = (budget + detail).saturating_sub(used).max(share / 2);
+            if thins(short, detail, self.limit) {
+                self.frames = BAND_FRAMES;
+            }
+        }
+        self.limit
+    }
+
+    /// A level was short less than [`QUIET`] before `now`.
+    fn holds(&self, now: Instant) -> bool {
+        self.short.is_some_and(|at| now.saturating_duration_since(at) < QUIET)
+    }
+
+    /// What they may be given back at `now`: as time goes by, half of what is free a second, less
+    /// what they took of it.
+    fn give(&mut self, now: Instant, detail: u64) -> u64 {
+        let since = self.asked.replace(now).map_or(Duration::ZERO, |at| now.saturating_duration_since(at));
+        let took = detail.saturating_sub(std::mem::replace(&mut self.detail, detail)).min(self.give);
+        GIVEN.fetch_add(took, Relaxed);
+        let comes = self.limit.saturating_sub(detail) as f64 / 2.0 * since.as_secs_f64();
+        self.give = if self.holds(now) { 0 } else { (self.give - took + comes as u64).min(GIVE_MOST) };
+        self.give
+    }
+}
+
+/// What texture detail is held to: the limit, or with none what the pool's budget leaves it while the
+/// title is not told of it.
+fn bound(t: &Title) -> Option<u64> {
+    active(t).or_else(|| {
+        (tells_loads() && detail_alone(t)).then(|| {
+            let short = SHORT.load(Relaxed) != 0;
+            band().limit(short, t.used(), t.budget(), needed::detail(), needed::SHARE.load(Relaxed))
+        })
+    })
 }
 
 /// What the limit counts as at the most for refused loads (module comment); 0: as it is.
@@ -275,6 +367,7 @@ fn take() {
         Asked::Share => (share.min(native), None),
         Asked::Auto => (0, Some(Auto::new(share, native))),
     };
+    BY_ROOM.store(auto.is_some().into(), Relaxed);
     *AUTO.lock().unwrap_or_else(|e| e.into_inner()) = auto;
     LIMIT.store(limit, Relaxed);
     YIELD.store(0, Relaxed);
@@ -342,7 +435,7 @@ pub(super) fn load_cap(t: &Title) -> u64 {
 static LOADS_REFUSED: AtomicU8 = AtomicU8::new(0);
 
 pub(super) fn loads_refused() {
-    if LIMIT.load(Relaxed) != 0 && LOADS_REFUSED.load(Relaxed) == 0 {
+    if (LIMIT.load(Relaxed) != 0 || LOWERED.load(Relaxed) != 0) && LOADS_REFUSED.load(Relaxed) == 0 {
         LOADS_REFUSED.store(1, std::sync::atomic::Ordering::Release);
     }
 }
@@ -352,6 +445,39 @@ pub(super) fn long_refused() {
     if LIMIT.load(Relaxed) != 0 {
         LONG_REFUSED.store(1, Relaxed);
     }
+}
+
+/// `LARP_POOL_TELL_LOADS`: with a lowered budget and no limit, the title is told of a refused pool
+/// for loads alone. Off unless `1` or `on`.
+fn tells_loads() -> bool {
+    #[cfg(test)]
+    {
+        tests::TELLS_LOADS.get()
+    }
+    #[cfg(not(test))]
+    {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| asked_on(std::env::var("LARP_POOL_TELL_LOADS").ok().as_deref()))
+    }
+}
+
+fn asked_on(value: Option<&str>) -> bool {
+    value.map(str::trim).is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("on"))
+}
+
+/// Whether a refused pool with no load refused is texture detail's alone: with a lowered budget, and
+/// not while the title holds its game, which it does until all it waits for is in.
+fn detail_alone(t: &Title) -> bool {
+    LOWERED.load(Relaxed) != 0 && FIT.get().is_some() && needed::counts_detail() && !pressure::held(t)
+}
+
+/// Frames in which texture detail alone did not fit with no limit, told or not, since the pressure
+/// line last took them.
+static DETAIL_FRAMES: AtomicU32 = AtomicU32::new(0);
+
+/// Those frames since this was last asked, and whether the title is told of them.
+pub(super) fn detail_frames() -> (u32, bool) {
+    (DETAIL_FRAMES.swap(0, Relaxed), !tells_loads())
 }
 
 /// Before the title's check of a refused pool, once a frame on its thread. Where only texture
@@ -365,9 +491,7 @@ pub fn before() -> bool {
     // ([`Title::starve`]), so one whose flag is seen here is known, and the note of one that is
     // between the two stays for the next check.
     if !t.starved() {
-        if limited {
-            SHORT.store(SHORT.load(Relaxed).saturating_sub(1), Relaxed);
-        }
+        SHORT.store(SHORT.load(Relaxed).saturating_sub(1), Relaxed);
         return false;
     }
     let loads = LOADS_REFUSED.swap(0, std::sync::atomic::Ordering::AcqRel) != 0;
@@ -375,6 +499,15 @@ pub fn before() -> bool {
         t.unstarve();
         SHORT.store(SHORT_FRAMES, Relaxed);
         return false;
+    }
+    if !limited && !loads && detail_alone(&t) {
+        DETAIL_FRAMES.fetch_add(1, Relaxed);
+        if tells_loads() {
+            t.unstarve();
+            SHORT.store(SHORT_FRAMES, Relaxed);
+            band().short = Some(Instant::now());
+            return false;
+        }
     }
     if limited {
         yield_to_loads(LONG_REFUSED.swap(0, Relaxed) != 0);
@@ -387,7 +520,13 @@ pub fn before() -> bool {
 pub fn after(told: bool) {
     let (Some(t), Some(fit)) = (TITLE.get(), FIT.get()) else { return };
     let ours = THINNING.load(Relaxed) != 0;
-    let limit = active(t);
+    let limit = bound(t);
+    let limited = active(t).is_some();
+    let held = {
+        let mut band = band();
+        band.frames = band.frames.saturating_sub(1);
+        limit.is_some() && !limited && band.holds(Instant::now())
+    };
     let detail = needed::detail();
     LEAST.fetch_min(detail, Relaxed);
     MOST.fetch_max(detail, Relaxed);
@@ -402,7 +541,7 @@ pub fn after(told: bool) {
         THINNING.store(0, Relaxed);
         return;
     }
-    let thin = limit.is_some_and(|l| thins(SHORT.load(Relaxed) != 0, detail, l));
+    let thin = held || limit.is_some_and(|l| thins(SHORT.load(Relaxed) != 0, detail, l));
     if thin && !ours {
         BEGUN.fetch_add(1, Relaxed);
     }
@@ -411,7 +550,7 @@ pub fn after(told: bool) {
         unsafe { (fit.flag as *mut u8).write_volatile(u8::from(thin)) };
         THINNING.store(u8::from(thin), Relaxed);
     }
-    if limit.is_some() || SET.load(Relaxed) != 0 {
+    if limited || SET.load(Relaxed) != 0 {
         // The use may have moved by levels alone, with no hand-out to settle the budget.
         Locked::take().settle();
     }
@@ -420,10 +559,17 @@ pub fn after(told: bool) {
 /// The title's fit has just worked out its reserve, on the thread and under the locks of the fit.
 pub fn after_reserve() {
     let (Some(t), Some(fit)) = (TITLE.get(), FIT.get()) else { return };
-    let Some(limit) = active(t) else { return };
+    let Some(limit) = bound(t) else { return };
     // SAFETY: the title's flag, a byte in its image.
     let up = unsafe { (fit.flag as *const u8).read_volatile() } != 0;
     let theirs = up && THINNING.load(Relaxed) == 0;
+    let limited = active(t).is_some();
+    if theirs && !limited {
+        // A load was refused, and the title was told: as it has it.
+        return;
+    }
+    let (short, detail) = (SHORT.load(Relaxed) != 0, needed::detail());
+    let give = if limited { u64::MAX } else { band().give(Instant::now(), detail) };
     // The title takes the pool's lock under the fit's too, for the levels it gets next.
     let t = Locked::take();
     t.settle();
@@ -433,7 +579,7 @@ pub fn after_reserve() {
     // while it holds the fit's lock.
     unsafe {
         let titles = theirs.then(|| at.read_volatile());
-        at.write_volatile(reserve(titles, room, SHORT.load(Relaxed) != 0, needed::detail(), limit));
+        at.write_volatile(reserve(titles, room, short, detail, limit, give));
     }
 }
 
@@ -546,6 +692,20 @@ impl Auto {
 }
 
 static AUTO: Mutex<Option<Auto>> = Mutex::new(None);
+/// Whether there is one.
+static BY_ROOM: AtomicU8 = AtomicU8::new(0);
+
+/// Whether the limit goes by the card's room (`auto`). It rises only with more room under the target than
+/// loads leave with `LARP_POOL_LINES`, so the two are not had together ([`needed::lines`]).
+pub(super) fn by_room() -> bool {
+    BY_ROOM.load(Relaxed) != 0
+}
+
+#[cfg(test)]
+pub(super) fn set_by_room(on: bool) {
+    BY_ROOM.store(on.into(), Relaxed);
+}
+
 /// Seconds since the figures were last said.
 static SINCE: AtomicU64 = AtomicU64::new(0);
 
@@ -557,6 +717,7 @@ pub(crate) fn second(card: Option<(u64, u64)>) {
     if !t.streaming_pause() {
         ease();
     }
+    needed::second(card);
     let detail = needed::detail();
     if let (Some((used, target)), Some(auto)) = (card, AUTO.lock().unwrap_or_else(|e| e.into_inner()).as_mut()) {
         // Neither while it rests: the card fills for the place the title waits for.
@@ -590,27 +751,313 @@ pub(crate) fn second(card: Option<(u64, u64)>) {
         least_mb = least >> 20,
         most_mb = most >> 20,
         thinnings = BEGUN.swap(0, Relaxed),
+        given_mb = GIVEN.swap(0, Relaxed) >> 20,
         pool_mb = t.used() >> 20,
         budget_mb = t.budget() >> 20,
         card_mb,
         target_mb,
-        "streamed textures: detail in the pool (limit 0: none; for_loads: what it counts as at the most as loads were refused, 0: as it is; the least and the most since the last such line)"
+        "streamed textures: detail in the pool (limit 0: none; for_loads: what it counts as at the most as loads were refused, 0: as it is; the least and the most since the last such line; given: levels given back a few at a time, with LARP_POOL_TELL_LOADS)"
     );
 }
 
 #[cfg(test)]
 pub(super) mod tests {
-    use super::super::tests::{MIB, T_PAUSE, title_of_statics};
+    use super::super::tests::{MIB, T_PAUSE, T_STARVED, title_of_statics};
     use super::*;
 
     static T_FLAG: AtomicU8 = AtomicU8::new(0);
     static T_RESERVE: AtomicU64 = AtomicU64::new(0);
 
+    thread_local! {
+        pub(super) static TELLS_LOADS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    #[test]
+    fn telling_loads_alone_is_off_unless_asked_for() {
+        for (v, on) in [(None, false), (Some(""), false), (Some("0"), false), (Some(" 1 "), true), (Some("ON"), true)] {
+            assert_eq!(asked_on(v), on, "{v:?}");
+        }
+    }
+
+    /// The title's ladder over a refused pool, as its check and its unloading go by it: a class of
+    /// objects less is asked for at each step, and all are again in the first frame without a refusal.
+    #[derive(Default)]
+    struct Ladder {
+        was: bool,
+        left_out: u32,
+        /// The most classes left out, frames told, and times all of them came back.
+        most: u32,
+        told: u32,
+        back: u32,
+        thinned: u32,
+    }
+
+    impl Ladder {
+        fn frame(&mut self) {
+            super::super::before_pressure_check();
+            let told = before();
+            // The title's check: it takes the flag down, and its fit's flag goes with the refusals.
+            let refused = T_STARVED.swap(0, Relaxed) != 0;
+            assert_eq!(told, refused);
+            if refused {
+                self.left_out = (self.left_out + 1).min(7);
+                T_FLAG.store(1, Relaxed);
+            } else if self.was {
+                self.back += 1;
+                self.left_out = 0;
+                T_FLAG.store(0, Relaxed);
+            }
+            self.was = refused;
+            after(told);
+            self.most = self.most.max(self.left_out);
+            self.told += u32::from(refused);
+            self.thinned += u32::from(T_FLAG.load(Relaxed) != 0);
+        }
+    }
+
+    /// A fast drive with the pool at its lowered budget: in most frames loads come in by a loan while
+    /// the textures hold more than half their share, or a texture level does not fit. No load is
+    /// ever refused. Told of each such frame the title drops classes of objects and asks for them
+    /// again, over and over; told of loads alone it never does, and the textures are thinned
+    /// all the same.
+    #[test]
+    fn a_drive_in_which_every_load_comes_in_drops_no_objects() {
+        let drive = |loads_alone: bool| {
+            const LOW: u64 = 3000 * MIB;
+            let _serial = limited(0, LOW, LOW, 700 * MIB);
+            needed::tests::forget();
+            crate::cardmem::set_room(Some(0));
+            TELLS_LOADS.set(loads_alone);
+            let mut title = Ladder::default();
+            for n in 0..600u32 {
+                if n % 10 < 7 {
+                    assert!(needed::tests::try_load(100 + n, 2, MIB), "frame {n}: lent for");
+                } else if n % 10 == 7 {
+                    // The title's own reservation of a texture level.
+                    T_STARVED.store(1, Relaxed);
+                }
+                title.frame();
+                // What was passed goes, as fast as the new comes.
+                let t = Locked::take();
+                t.set_used(LOW);
+                t.settle();
+            }
+            title
+        };
+        let all = drive(false);
+        assert_eq!((all.told, all.most, all.back, all.thinned), (480, 7, 60, 480));
+        assert_eq!(detail_frames().0, 480, "counted as such");
+        let loads = drive(true);
+        assert_eq!((loads.told, loads.most, loads.back, loads.thinned), (0, 0, 0, 600), "the fit's flag stays up from the first");
+    }
+
+    /// A load that is refused is told as ever, also beside texture levels that do not fit, and so is
+    /// everything while the title holds its game; with the title's own budget nothing is changed.
+    #[test]
+    fn a_refused_load_is_told_whatever_else_did_not_fit() {
+        const LOW: u64 = 3000 * MIB;
+        let _serial = limited(0, LOW, LOW, 0);
+        needed::tests::forget();
+        crate::cardmem::set_room(Some(0));
+        TELLS_LOADS.set(true);
+        let detail = || T_STARVED.store(1, Relaxed);
+        assert!(!needed::tests::try_load(1, 2, 4 * MIB));
+        detail();
+        assert!(before() && Locked::take().starved());
+        after(true);
+        // Left out as nothing changed, the load is still refused.
+        assert!(!needed::tests::try_load(1, 2, 4 * MIB));
+        assert!(before());
+        after(true);
+        detail();
+        assert!(!before() && !Locked::take().starved());
+        after(false);
+        assert_eq!(T_FLAG.load(Relaxed), 1);
+        assert!(!before());
+        after(false);
+        assert_eq!(T_FLAG.load(Relaxed), 1, "up as long as nothing is given back");
+        band().short = Instant::now().checked_sub(QUIET);
+        SHORT.store(0, Relaxed);
+        assert!(!before());
+        after(false);
+        assert_eq!(T_FLAG.load(Relaxed), 0);
+        for by_pause in [true, false] {
+            pressure::tests::hold(by_pause, true);
+            detail();
+            assert!(before());
+            after(true);
+            pressure::tests::hold(by_pause, false);
+            T_STARVED.store(0, Relaxed);
+        }
+        LOWERED.store(0, Relaxed);
+        detail();
+        assert!(before());
+    }
+
+    /// The band by its parts: what it leaves the textures stands while a thinning shows in the use,
+    /// nothing goes back before it was quiet, and then by the time that went by.
+    #[test]
+    fn the_band_holds_and_gives_back_slowly() {
+        let (mut b, now) = (Band::NONE, Instant::now());
+        let after = |ms| now + Duration::from_millis(ms);
+        assert_eq!(b.limit(false, 2900 * MIB, 3000 * MIB, 700 * MIB, 0), 800 * MIB);
+        assert_eq!(b.limit(true, 2990 * MIB, 3000 * MIB, 700 * MIB, 0), 710 * MIB);
+        // Thinned to 32 MB under it, and not again for the use that lags.
+        let by = |short, detail, give| 3000 * MIB as i64 - reserve(None, 3000 * MIB, short, detail, 710 * MIB, give) as i64;
+        assert_eq!(by(true, 700 * MIB, 0), -22 * MIB as i64);
+        assert_eq!(b.limit(true, 2990 * MIB, 3000 * MIB, 678 * MIB, 0), 710 * MIB);
+        assert_eq!(by(true, 678 * MIB, 0), 0);
+        assert_eq!(by(false, 650 * MIB, u64::MAX), 0, "held up to 64 MB");
+        assert_eq!(by(false, 640 * MIB, 4 * MIB), 4 * MIB as i64);
+        assert_eq!(Band { ..Band::NONE }.limit(true, 3200 * MIB, 3000 * MIB, 400 * MIB, 738 * MIB), 369 * MIB, "half their share is theirs");
+        b.short = Some(now);
+        assert_eq!(b.give(now, 610 * MIB), 0);
+        assert_eq!(b.give(after(1999), 610 * MIB), 0);
+        assert!(b.holds(after(1999)) && !b.holds(after(2000)));
+        // 100 MB free: 50 a second.
+        assert_eq!(b.give(after(2199), 610 * MIB), 10 * MIB);
+        assert_eq!(b.give(after(2199), 614 * MIB), 6 * MIB, "less what was taken");
+        assert_eq!(b.give(after(9000), 614 * MIB), GIVE_MOST);
+        b.short = Some(after(9001));
+        assert_eq!(b.give(after(9002), 614 * MIB), 0);
+    }
+
+    /// What a drive on a full pool made in the model: frames short of a level, levels put back and
+    /// their bytes, of these such as had been read within the last 512 MB, and by the frame the 95th
+    /// percentile and the most of them.
+    #[derive(Debug)]
+    struct Driven {
+        short: usize,
+        thinnings: usize,
+        levels: usize,
+        mb: u64,
+        again_mb: u64,
+        p95: usize,
+        most: usize,
+        detail_mb: u64,
+    }
+
+    /// Seventy seconds of a drive at 30 frames a second in the model of the title's fit: 3000 MB of
+    /// pool, models that come and go, and textures whose order turns with the way driven. `band`: by
+    /// the rule here, else with the fit's flag up in each frame in which a level was short.
+    fn driven(band: bool, turn: u64, others: u64) -> Driven {
+        const LOW: u64 = 3000 * MIB;
+        const N: usize = 600;
+        /// The world's first filling is none of it.
+        const FIRST: u64 = 300;
+        let (mut m, mut b, start) = (Model::new(N as u64, 0), Band::NONE, Instant::now());
+        m.used += others * MIB;
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        let (mut models, mut world) = (Vec::<(u64, u64)>::new(), 0u64);
+        let (mut up, mut short) = (0u64, 0u8);
+        let (mut sent, mut read) = (0u64, vec![[None::<u64>; 4]; N]);
+        let mut of = Driven { short: 0, thinnings: 0, levels: 0, mb: 0, again_mb: 0, p95: 0, most: 0, detail_mb: 0 };
+        let (mut by_frame, mut sent_first) = (Vec::new(), 0);
+        for frame in 0..2100 + FIRST {
+            m.used -= m.leaving.iter().filter(|l| l.0 == frame).map(|l| l.1).sum::<u64>();
+            m.leaving.retain(|l| l.0 > frame);
+            // The nearest are the first: the way driven brings others there.
+            if turn != 0 && frame % turn == 0 {
+                m.textures.rotate_left(1);
+                read.rotate_left(1);
+                m.caps.rotate_left(1);
+            }
+            // Models: some 90 MB a second in, as much out some seconds later, more and less in turns.
+            let wave = if frame / 90 % 2 == 0 { 9 } else { 4 };
+            let mut refused = false;
+            for _ in 0..next(wave) {
+                let size = (1 + next(16)) * MIB / 8;
+                // (Lent for where it does not fit, and the textures are to make room if they have some.)
+                refused |= m.used + size > LOW && m.detail() > 369 * MIB;
+                m.used += size;
+                world += size;
+                models.push((frame + 60 + next(240), size));
+            }
+            for gone in models.iter().filter(|l| l.0 == frame) {
+                m.used -= gone.1;
+                world -= gone.1;
+            }
+            models.retain(|l| l.0 > frame);
+            m.budget = LOW.max(m.used);
+            let now = start + Duration::from_millis(frame * 33);
+            let was = (short, up);
+            if band && short > 0 || up > 0 || m.thinned() {
+                let reserve = if band {
+                    let limit = b.limit(short > 0, m.used, m.budget, m.detail(), 738 * MIB);
+                    let give = b.give(now, m.detail());
+                    reserve(None, m.budget - m.used, short > 0, m.detail(), limit, give)
+                } else {
+                    // The title's own grows to its whole budget within a second of its flag.
+                    m.budget * up.saturating_sub(1).min(30) / 30
+                };
+                m.fit(reserve);
+            }
+            let before: Vec<u32> = m.textures.iter().map(|t| t.1).collect();
+            refused |= m.batch(frame);
+            let mut levels = 0;
+            for i in 0..N {
+                let (full, off) = m.textures[i];
+                for level in off..before[i] {
+                    let bytes = Model::size((full, level)) - Model::size((full, level + 1));
+                    let again = read[i][level as usize].is_some_and(|at| sent - at < 512 * MIB);
+                    sent += bytes;
+                    read[i][level as usize] = Some(sent);
+                    levels += 1;
+                    of.again_mb += if again { bytes } else { 0 };
+                }
+            }
+            b.frames = b.frames.saturating_sub(1);
+            if frame == FIRST {
+                (of, sent_first, by_frame) = (Driven { short: 0, thinnings: 0, levels: 0, mb: 0, again_mb: 0, p95: 0, most: 0, detail_mb: 0 }, sent, Vec::new());
+                levels = 0;
+            }
+            if refused {
+                b.short = Some(now);
+                of.short += 1;
+            }
+            short = if refused { SHORT_FRAMES } else { short.saturating_sub(1) };
+            up = if band { u64::from(b.holds(now)) } else if refused { up + 1 } else { 0 };
+            of.thinnings += usize::from(up > 0 && was.1 == 0);
+            by_frame.push(levels);
+            of.levels += levels;
+            of.detail_mb += m.detail() / MIB;
+        }
+        assert!(world < LOW);
+        (of.mb, of.again_mb, of.detail_mb) = ((sent - sent_first) / MIB, of.again_mb / MIB, of.detail_mb / 2100);
+        by_frame.sort_unstable();
+        (of.p95, of.most) = (by_frame[by_frame.len() * 95 / 100], by_frame[by_frame.len() - 1]);
+        of
+    }
+
+    /// With the title not told, a drive on a full pool: in the band fewer levels go out and come back,
+    /// fewer in one frame. (The model makes more of it than the game: it is held to the direction.)
+    #[test]
+    fn in_the_band_levels_do_not_go_round() {
+        for others in [300, 500, 700] {
+            for turn in [0, 30, 10, 4] {
+                let (was, is) = (driven(false, turn, others), driven(true, turn, others));
+                println!("{others} a texture nearer every {turn} frames:\n  as it was {was:?}\n  the band  {is:?}");
+                assert!(is.levels * 10 < was.levels && is.mb * 10 < was.mb && is.again_mb * 5 < was.again_mb);
+                assert!(is.p95 * 10 < was.p95 && is.most * 2 < was.most && is.thinnings * 5 < was.thinnings);
+                assert!(is.short < was.short && is.detail_mb > was.detail_mb, "and no detail is lost for it");
+            }
+        }
+    }
+
     /// No limit, as every other test has it.
     pub(in super::super) fn clear() {
-        for a in [&LIMIT, &BEGUN, &YIELD, &YIELD_CALM] {
+        *band() = Band::NONE;
+        for a in [&LIMIT, &BEGUN, &YIELD, &YIELD_CALM, &GIVEN] {
             a.store(0, Relaxed);
         }
+        TELLS_LOADS.set(false);
+        DETAIL_FRAMES.store(0, Relaxed);
         for a in [&THINNING, &SHORT, &LOADS_REFUSED, &LONG_REFUSED, &YIELDING, &SET, &T_FLAG] {
             a.store(0, Relaxed);
         }
@@ -1013,7 +1460,7 @@ pub(super) mod tests {
                             m.settle(limit);
                             // The title's own is at its whole budget after a second.
                             let titles = loads.then(|| m.budget * told.min(30) / 30);
-                            reserve(titles, m.budget - m.used, short > 0, m.detail(), limit)
+                            reserve(titles, m.budget - m.used, short > 0, m.detail(), limit, u64::MAX)
                         };
                         m.fit(reserve);
                     }
@@ -1212,6 +1659,11 @@ pub(super) mod tests {
     /// second, what was refused as late ones in the next. The detail wanted is 700 MB and does not
     /// go under 300, the least players' logs show; the pool is taken to be on the card whole.
     fn six_gb(others: u64, free: u64) -> SixGb {
+        six_gb_with(others, free, |_, _| ())
+    }
+
+    /// `look`: called with the second and the load before each load.
+    fn six_gb_with(others: u64, free: u64, look: impl Fn(usize, usize)) -> SixGb {
         let lowered = super::super::auto_budget_mb(6144, crate::console::Console::SeriesS).0 * MIB;
         let titles = [1029, 96, 100, 80, 100, 16, 8, 16, 1, 0].map(|mb: u64| mb * MIB);
         let share: u64 = super::super::category_budgets(titles, lowered, 3977 * MIB).iter().sum();
@@ -1233,6 +1685,7 @@ pub(super) mod tests {
             t.settle();
             let late = std::mem::take(&mut waiting);
             for n in 0..late + 10 {
+                look(s, n);
                 needed::LOADING.set(Some(if n < late { needed::Who::Late } else { needed::Who::Other }));
                 needed::IN_HEAPS.set(free != 0);
                 if t.used() + 4 * MIB <= t.budget() && active(&t).is_none() || t.lend(4 * MIB) {
@@ -1286,6 +1739,57 @@ pub(super) mod tests {
         let of = six_gb(SIX_TARGET - 2700 * MIB, 0);
         assert!(of.limited.is_none_or(|s| s > of.refused.unwrap()), "{of:?}");
         assert!(of.card <= SIX_TARGET + 56 * MIB, "{of:?}");
+    }
+
+    /// With `LARP_POOL_LINES` the same order on such a card, and no more of the pool and the card where it is full.
+    #[test]
+    fn the_pools_lines_change_nothing_on_a_full_card_of_6_gb() {
+        let on_and_off = |others: u64, free: u64| {
+            [false, true].map(|on| {
+                needed::tests::LINES.set(on);
+                let of = six_gb(others, free);
+                needed::tests::LINES.set(false);
+                of
+            })
+        };
+        for over in [100, 600, 1100] {
+            for free in [0, 400, 2000] {
+                let [off, on] = on_and_off(SIX_TARGET + over * MIB - 2000 * MIB, free * MIB);
+                assert!(on.limited.unwrap() < on.refused.unwrap(), "{over} {free}: {on:?}");
+                assert_eq!((on.pool, on.card), (off.pool, off.card), "{over} {free}");
+            }
+        }
+        // With room for some of it loads come in for longer, and the card still ends under its target and what late ones take.
+        let [off, on] = on_and_off(SIX_TARGET - 2700 * MIB, 0);
+        assert!(on.refused >= off.refused && on.card <= off.card.max(SIX_TARGET + 56 * MIB), "{off:?} {on:?}");
+    }
+
+    /// Other tests make things on the card this runs on, whose looks are none of the card of 6 GB.
+    #[test]
+    fn a_look_at_the_real_card_is_none_of_a_made_up_ones() {
+        let others = SIX_TARGET + 600 * MIB - 2000 * MIB;
+        let same = |a: SixGb, b: SixGb| assert_eq!(format!("{a:?}"), format!("{b:?}"));
+        same(six_gb(others, 2000 * MIB), six_gb_with(others, 2000 * MIB, |_, _| crate::cardmem::real_look(28 << 30)));
+    }
+
+    /// In play a look can show room that is gone at the next one (another program let go of memory and took
+    /// it again). What fits is loaded, and the detail is still cut before a load is refused.
+    #[test]
+    fn room_for_one_look_does_not_turn_the_order() {
+        for over in [100, 600, 1100] {
+            for free in [0, 400, 2000] {
+                for at in (0..60).flat_map(|s| [(s, 0), (s, 7)]) {
+                    let others = SIX_TARGET + over * MIB - 2000 * MIB;
+                    let of = six_gb_with(others, free * MIB, |s, n| {
+                        if (s, n) == at {
+                            crate::cardmem::set_room(Some(28 << 30));
+                        }
+                    });
+                    assert!(of.limited.unwrap() < of.refused.unwrap(), "{over} {free} {at:?}: {of:?}");
+                    assert!(of.detail_then < 700 * MIB, "{over} {free} {at:?}: {of:?}");
+                }
+            }
+        }
     }
 
     /// The automatic limit with a card whose use follows the detail some seconds late.

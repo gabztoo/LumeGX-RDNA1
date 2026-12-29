@@ -222,6 +222,9 @@ pub(crate) fn frame_drew(frame: u64, drawn: u64) {
     use std::sync::atomic::Ordering::Relaxed;
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let before = LAST.swap(drawn, Relaxed);
+    if drawn.saturating_sub(before) >= 500 {
+        WORLD_SEEN.store(true, Relaxed);
+    }
     if world_on()
         && drawn.saturating_sub(before) >= 500
         && WORLD.compare_exchange(u64::MAX, frame, Relaxed, Relaxed).is_ok()
@@ -253,6 +256,9 @@ pub(crate) fn wanted(n: u64) -> bool {
     });
     let first = WORLD.load(std::sync::atomic::Ordering::Relaxed);
     let in_world = world_on() && first != u64::MAX && n > first && (n - first).is_multiple_of(every);
+    if even_file().is_some() {
+        return WORLD_SEEN.load(std::sync::atomic::Ordering::Relaxed);
+    }
     folder().is_some() && (n.is_power_of_two() || listed(n) || before_world || in_world)
 }
 
@@ -411,6 +417,41 @@ fn read_back_of(
 }
 
 /// Saves a frame read back by [`read_back`] (8-bit color only).
+/// A frame of 500 draws or more was shown.
+static WORLD_SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// `LARP_EVEN_PICTURE=<file>`, for measuring only: every shown frame from the world on, the mean linear light of each 8 x 8
+/// pixels as halves of 1/65535, behind a line of 16 bytes: the frame, milliseconds, across, down. Each frame waits for its copy.
+fn even_file() -> Option<&'static std::sync::Mutex<std::fs::File>> {
+    static FILE: std::sync::OnceLock<Option<std::sync::Mutex<std::fs::File>>> = std::sync::OnceLock::new();
+    FILE.get_or_init(|| {
+        let path = std::env::var_os("LARP_EVEN_PICTURE").filter(|v| !v.is_empty())?;
+        std::fs::File::create(path).map(std::sync::Mutex::new).map_err(|e| tracing::warn!("LARP_EVEN_PICTURE: {e}")).ok()
+    })
+    .as_ref()
+}
+fn even(file: &std::sync::Mutex<std::fs::File>, frame: u64, (w, h): (u32, u32), pitch: usize, bgra: bool, rows: &[u8]) {
+    static BEGAN: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    static LINEAR: std::sync::OnceLock<[[f32; 256]; 3]> = std::sync::OnceLock::new();
+    let linear = LINEAR.get_or_init(|| {
+        let share = if bgra { [0.0722, 0.7152, 0.2126] } else { [0.2126, 0.7152, 0.0722] };
+        share.map(|s| std::array::from_fn(|v| s * (v as f32 / 255.0).powf(2.2)))
+    });
+    let (across, down) = (w as usize / 8, h as usize / 8);
+    let ms = BEGAN.get_or_init(std::time::Instant::now).elapsed().as_millis() as u32;
+    let mut out = Vec::with_capacity(16 + across * down * 2);
+    out.extend([frame as u32, ms, across as u32, down as u32].iter().flat_map(|v| v.to_le_bytes()));
+    let mut line = vec![0f32; across];
+    for y in 0..down {
+        line.fill(0.0);
+        for row in (0..8).map(|k| &rows[(y * 8 + k) * pitch..][..across * 32]) {
+            for (sum, cell) in line.iter_mut().zip(row.chunks_exact(32)) {
+                *sum += cell.chunks_exact(4).map(|p| linear[0][p[0] as usize] + linear[1][p[1] as usize] + linear[2][p[2] as usize]).sum::<f32>();
+            }
+        }
+        out.extend(line.iter().flat_map(|v| ((v / 64.0 * 65535.0 + 0.5) as u16).to_le_bytes()));
+    }
+    let _ = std::io::Write::write_all(&mut *file.lock().unwrap_or_else(|e| e.into_inner()), &out);
+}
 pub(crate) fn save_read_back(
     frame: u64,
     buffer: &ID3D12Resource,
@@ -434,7 +475,10 @@ pub(crate) fn save_read_back(
         }
         let len = f.RowPitch as usize * f.Height as usize;
         let rows = std::slice::from_raw_parts(data.cast::<u8>(), len);
-        save(frame, f.Width, f.Height, f.RowPitch as usize, bgra, rows);
+        match even_file() {
+            Some(file) => even(file, frame, (f.Width, f.Height), f.RowPitch as usize, bgra, rows),
+            None => save(frame, f.Width, f.Height, f.RowPitch as usize, bgra, rows),
+        }
         buffer.Unmap(0, None);
     }
 }

@@ -26,6 +26,10 @@ pub(crate) enum End {
     Stuck,
 }
 
+thread_local! {
+    pub(crate) static CONSTANT_WORD: std::cell::Cell<Option<(u32, u32)>> = const { std::cell::Cell::new(None) };
+}
+
 fn mix(h: u64, x: u64) -> u64 {
     let mut z = (h ^ x).wrapping_add(0x9E37_79B9_7F4A_7C15);
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
@@ -52,6 +56,44 @@ fn half_bits(h: u16) -> u32 {
     }
 }
 
+/// The lanes of one wave, run one after the other: what only the lane itself has is made for each,
+/// all else is the same for them, and a wave operation gives what it gave the first lane that came
+/// to it (by instruction and the round of each loop around it). `reads` are looked at: the operand is to be
+/// what the first lane had there.
+#[derive(Default)]
+pub(crate) struct Together {
+    pub reads: Vec<u32>,
+    lane: u64,
+    given: HashMap<(u32, u64), Val>,
+    operands: HashMap<(u32, u64), u64>,
+    /// The loops: header, blocks, the round this lane is in.
+    loops: Vec<(usize, Vec<bool>, u64)>,
+    /// Operands compared; those that differed, by read.
+    pub compared: u64,
+    pub differ: Vec<u32>,
+}
+
+impl Together {
+    pub fn looking_at(m: &Module, reads: &[u32]) -> Self {
+        let loops = super::lanes::loops_of(m).into_iter().map(|(h, holds)| (h, holds, 0)).collect();
+        Together { reads: reads.to_vec(), loops, ..Self::default() }
+    }
+
+    /// One more lane of the wave through `m`, for made-up inputs `seed`.
+    pub fn run(&mut self, m: &Module, seed: u64, most: u32) -> End {
+        self.lane += 1;
+        m.run_lane(seed, most, &|_, _| None, Some(self)).1
+    }
+
+    /// Whether the operation `name` gives a lane something of its own.
+    fn own(name: &str) -> bool {
+        ["loadInput", "threadId", "flattenedThreadId", "coverage", "sampleIndex", "primitiveID", "vertexID", "evalSnapped", "evalCentroid",
+         "evalSample", "attributeAtVertex", "innerCoverage", "waveGetLaneIndex", "wavePrefix", "waveIsFirstLane", "quad", "deriv"]
+            .iter()
+            .any(|n| name.starts_with(n))
+    }
+}
+
 struct Run<'a> {
     m: &'a Module,
     vals: HashMap<u32, Val>,
@@ -66,6 +108,13 @@ impl Module {
             TypeDef::Double => 64,
             _ => 32,
         }
+    }
+
+    /// Whether a block that can be reached calls the function `name`.
+    pub(crate) fn calls(&self, name: &str) -> bool {
+        let reached = self.reached();
+        let mut run = (0..self.blocks.len()).filter(|&b| reached[b]).flat_map(|b| &self.blocks[b].body);
+        run.any(|&i| matches!(&self.insts[i as usize].op, Op::Call(f, _) if self.funcs[*f as usize].name == name))
     }
 
     fn is_float(&self, t: Ty) -> bool {
@@ -95,6 +144,16 @@ impl Module {
     /// bits) with the bits of its result, or of the result's first part; `None` leaves the
     /// answer to the hash with `seed`.
     pub(crate) fn trace(&self, seed: u64, most: u32, input: &dyn Fn(&str, &[u64]) -> Option<u64>) -> (Vec<u64>, End) {
+        self.run_lane(seed, most, input, None)
+    }
+
+    fn run_lane(
+        &self,
+        seed: u64,
+        most: u32,
+        input: &dyn Fn(&str, &[u64]) -> Option<u64>,
+        mut wave: Option<&mut Together>,
+    ) -> (Vec<u64>, End) {
         let mut r = Run { m: self, vals: HashMap::new(), memory: HashMap::new() };
         let mut out = Vec::new();
         let mut visits = vec![0u32; self.blocks.len()];
@@ -104,6 +163,14 @@ impl Module {
             if visits[at] > most {
                 return (out, End::Stuck);
             }
+            let round = wave.as_mut().map_or(0, |w| {
+                for (h, holds, n) in &mut w.loops {
+                    if *h == at {
+                        *n = if from != usize::MAX && holds[from] { *n + 1 } else { 0 };
+                    }
+                }
+                w.loops.iter().filter(|l| l.1[at]).fold(0, |k, l| mix(k, l.2))
+            });
             let block = &self.blocks[at];
             let joined: Vec<(u32, Val)> = block
                 .phis
@@ -116,7 +183,29 @@ impl Module {
                 .collect();
             r.vals.extend(joined);
             for &i in &block.body {
-                let v = r.step(&self.insts[i as usize], seed, &mut out, input);
+                let inst = &self.insts[i as usize];
+                let mut seed = seed;
+                let mut same = false;
+                if let (Some(w), Op::Call(f, args)) = (&mut wave, &inst.op) {
+                    let name = &self.funcs[*f as usize].name;
+                    let name = name.strip_prefix("dx.op.").unwrap_or(name);
+                    if Together::own(name) {
+                        seed = mix(seed, w.lane);
+                    } else {
+                        same = name.starts_with("wave");
+                    }
+                    if w.reads.contains(&i) {
+                        let x = r.num(args[1]);
+                        w.compared += 1;
+                        if *w.operands.entry((i, round)).or_insert(x) != x {
+                            w.differ.push(i);
+                        }
+                    }
+                }
+                let mut v = r.step(inst, seed, &mut out, input);
+                if same && let Some(w) = &mut wave {
+                    v = w.given.entry((i, round)).or_insert(v).clone();
+                }
                 r.vals.insert(i, v);
             }
             from = at;
@@ -290,6 +379,15 @@ impl Run<'_> {
                 if !wave && !matches!(f.attr, Some(Attr::ReadNone | Attr::ReadOnly)) {
                     out.push(h);
                 }
+                // Test input for a particular word of the compute constants. The normal
+                // input callback supplies only component zero of a structured result.
+                if name == "cbufferLoadLegacy.i32" && let Some((word, value)) = CONSTANT_WORD.get()
+                    && nums.get(1) == Some(&u64::from(word / 4))
+                {
+                    let mut parts = vec![Val::N(0); 4];
+                    parts[(word % 4) as usize] = Val::N(u64::from(value));
+                    return Val::Parts(parts);
+                }
                 if let Some(x) = input(name, &nums) {
                     return match m.types[inst.ty.0 as usize].clone() {
                         TypeDef::Struct(_, parts) => Val::Parts(
@@ -305,6 +403,13 @@ impl Run<'_> {
                     "waveGetLaneIndex" | "wavePrefixOp" | "wavePrefixBitCount" => return keep(0),
                     // (exact: the low sixteen bits as a half)
                     "legacyF16ToF32" => return Val::N(u64::from(half_bits(nums[0] as u16))),
+                    // (exact: a loop over the bits of a word ends when they are gone)
+                    "unaryBits" if name == "unaryBits.i32" => match self.get(args[0]) {
+                        Val::N(31) => return Val::N(u64::from((nums[0] as u32).count_ones())),
+                        Val::N(32) if nums[0] as u32 == 0 => return Val::N(0xFFFF_FFFF),
+                        Val::N(32) => return Val::N(u64::from((nums[0] as u32).trailing_zeros())),
+                        _ => {}
+                    },
                     "waveIsFirstLane" => return keep(1),
                     "waveGetLaneCount" => return keep(32),
                     "waveActiveBallot" => {

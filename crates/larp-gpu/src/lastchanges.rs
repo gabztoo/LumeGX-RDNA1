@@ -6,9 +6,11 @@
 //! allocates nothing: it may be taken with any lock held and in any drop. The report ([`lines`])
 //! waits for nobody either.
 
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
 
-/// The kinds, with what the report calls each and what its number counts.
+/// The kinds, with what the report calls each and what its number counts ("#": it is a number, by
+/// which the runtime's data names a command allocator, `crate::allocators`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(usize)]
 pub(crate) enum Kind {
@@ -18,10 +20,14 @@ pub(crate) enum Kind {
     TextureHeapBegun,
     TextureHeapGone,
     CopyHeapMade,
+    CopyHeapGone,
+    OtherHeapMade,
+    OtherHeapGone,
     AllocatorMade,
     AllocatorGone,
     BufferMade,
     TextureMade,
+    OwnGone,
     TilesNew,
     TilesMapped,
     TilesTaken,
@@ -35,12 +41,16 @@ const NAMES: [(&str, &str); KINDS] = [
     ("heap of buffers let go", "KB"),
     ("heap of textures made ahead", "KB"),
     ("heap of textures begun", "KB in it"),
-    ("heap of textures let go", ""),
+    ("heap of textures let go", "KB"),
     ("heap of uploaded copies made", "KB"),
-    ("command allocator made", ""),
-    ("command allocator let go", ""),
+    ("heap of copies let go", "KB"),
+    ("other heap made", "KB"),
+    ("other heap let go", "KB"),
+    ("command allocator made", "#"),
+    ("command allocator let go", "#"),
     ("buffer made on its own", "KB"),
     ("texture made on its own", "KB"),
+    ("buffer or texture on its own let go", "KB"),
     ("tiles of new buffers set", "ranges"),
     ("tiles mapped", "ranges"),
     ("tiles taken away", "ranges"),
@@ -123,7 +133,11 @@ impl Changes {
         for ((at, thread, amount), k) in notes {
             let (name, unit) = NAMES[k];
             let ms = now.saturating_sub(at) as f64 / 1000.0;
-            let much = if unit.is_empty() { String::new() } else { format!(", {amount} {unit}") };
+            let much = match unit {
+                "" => String::new(),
+                "#" => format!(", number {amount}"),
+                _ => format!(", {amount} {unit}"),
+            };
             let said = format!("{ms:.1} ms before: {name}{much} (thread {thread})");
             if line.len() + said.len() + 2 > LINE {
                 lines.push(std::mem::take(&mut line));
@@ -144,9 +158,54 @@ impl Changes {
     }
 }
 
+/// The pixel program of the sky's reflection, the one draw at which RX 7600 cards were lost with a fault at one and the same
+/// distance from the view heap's start: [`SKY`] says when its pipeline was made.
+pub(crate) const SKY_PROGRAM: &str = "a7cfe758751c20aa";
+pub(crate) static SKY: Made = Made(Mutex::new((0, [(0, 0, 0, false); 4])));
+
+/// The times a pipeline was made: how many, and of the last four the end (microseconds), how long it took, the thread and whether
+/// the driver had its code from an earlier run.
+pub(crate) struct Made(Mutex<(usize, [(u64, u64, u32, bool); 4])>);
+
+impl Made {
+    /// Made since `began`, by this thread.
+    pub(crate) fn note(&self, began: u64, kept_code: bool) {
+        let now = crate::host::now_us();
+        let mut made = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let at = made.0 % 4;
+        made.1[at] = (now, now.saturating_sub(began), crate::host::thread_id(), kept_code);
+        made.0 += 1;
+    }
+
+    /// For the report of a lost card; it waits for nobody.
+    pub(crate) fn line(&self, now: u64) -> Option<String> {
+        let (count, last) = *crate::lastword::try_for(&self.0)?;
+        let one = |n: usize| {
+            let (at, took, thread, kept) = last[n % 4];
+            let from = if kept { "from code kept of an earlier run" } else { "compiled" };
+            format!("{:.1} s after the start, {:.1} s before this, {from} in {:.1} ms (thread {thread})", at as f64 / 1e6, now.saturating_sub(at) as f64 / 1e6, took as f64 / 1e3)
+        };
+        let told: Vec<_> = (count.saturating_sub(4)..count).map(one).collect();
+        (count > 0).then(|| format!("device removal: the pipeline of the sky's reflection (pixel {SKY_PROGRAM}) was made {count} times, newest last: {}", told.join("; ")))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_report_says_when_the_skys_pipeline_was_made() {
+        let made = Made(Mutex::new((0, [(0, 0, 0, false); 4])));
+        assert_eq!(made.line(5), None, "never");
+        for n in 0..5 {
+            made.note(crate::host::now_us(), n == 4);
+        }
+        let line = made.line(crate::host::now_us() + 3_000_000).unwrap();
+        assert!(line.starts_with("device removal: the pipeline of the sky's reflection (pixel a7cfe758751c20aa) was made 5 times"), "{line}");
+        assert_eq!((line.matches(", compiled in").count(), line.matches("from code kept").count()), (3, 1), "the last four: {line}");
+        assert!(line.contains(" 3.0 s before this") && line.len() < LINE, "{line}");
+    }
 
     #[test]
     fn a_frequent_kind_pushes_no_rare_one_out_and_the_newest_is_last() {
@@ -173,7 +232,7 @@ mod tests {
             }
         }
         let lines = changes.lines(3_600_000_000);
-        assert!(lines.len() <= 40, "{}", lines.len());
+        assert!(lines.len() <= 50, "{}", lines.len());
         assert!(lines.iter().all(|l| l.len() <= 1_500));
     }
 

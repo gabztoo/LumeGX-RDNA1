@@ -222,6 +222,17 @@ fn folder() -> Result<PathBuf, String> {
 /// The fog laid over the picture (`shaders/replace/577248728544d74b.compute.hlsl`).
 const FOG_APPLY: &str = "577248728544d74b";
 
+/// The one program of the fog and cloud march with a replacement (`CS_Gather_Classified_4`), which walks in the title's steps:
+/// left out where the translations of the march walk in longer ones (`LARP_FOG_STEPS`).
+const FOG_MARCH: &str = "7c1419b5888b6d38";
+/// Lights of our own that are used only where their switch is `1`: the switch, the programs, what they light.
+const ON_REQUEST: [(&str, &[&str], &str); 4] = [
+    ("LARP_NIGHT_GROUND", &["7e39ed4b99383eeb"], "ground with glints while no sun shines"),
+    ("LARP_SEE_THROUGH", &["1702071f810bed34", "a9a0b814cd938ec0"], "surfaces that light comes through"),
+    ("LARP_SKIN_LIGHT", &["e3bcc5316b65b7b0", "01999631eaafe981"], "skin"),
+    ("LARP_HAIR_LIGHT", &["a944b2f732760372", "e5a6ec7657990b89"], "hair"),
+];
+
 /// Replacements that LumeGX had once and ships no more: a newer version unpacked over an old one
 /// leaves their files in the folder. The tiled sun shadows' (1.0.0) is slower than the
 /// translation that took its place.
@@ -232,10 +243,9 @@ fn gone(path: &Path) -> bool {
     path.file_name().and_then(|n| n.to_str()).is_some_and(|n| GONE.iter().any(|g| n.starts_with(g)))
 }
 
-/// Whether the replacement at `path` is left where it is for the title's own program: the fog's
-/// with `fog` false (`LARP_FOG_APPLY=0`).
-fn left_out(path: &Path, fog: bool) -> bool {
-    !fog && path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(FOG_APPLY))
+/// Whether the file at `path` is of the replacement for `program`, which a switch leaves where it is for the title's own.
+fn left_out(path: &Path, program: &str) -> bool {
+    path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(program))
 }
 
 /// A digest of all that the usable files put in place of a translation.
@@ -269,7 +279,18 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
     });
     if !crate::perf_flags::speed_on("LARP_FOG_APPLY") {
         tracing::info!("shader replacements: the fog is laid over the picture by the title's own program (LARP_FOG_APPLY=0)");
-        paths.retain(|p| !left_out(p, false));
+        paths.retain(|p| !left_out(p, FOG_APPLY));
+    }
+    if larp_shader::emit::fog_steps() != 0 {
+        tracing::info!(thousandths = larp_shader::emit::fog_steps(), "the fog and cloud march goes in longer steps the farther it is (LARP_FOG_STEPS)");
+        paths.retain(|p| !left_out(p, FOG_MARCH));
+    }
+    for (switch, programs, what) in ON_REQUEST {
+        if std::env::var(switch).is_ok_and(|v| v.trim() == "1") {
+            tracing::info!("shader replacements: {what}: our own light ({switch}=1)");
+        } else {
+            paths.retain(|p| !programs.iter().any(|program| left_out(p, program)));
+        }
     }
     let (declarations, paths): (Vec<PathBuf>, Vec<PathBuf>) =
         paths.into_iter().partition(|p| p.extension().is_some_and(|e| e == "views"));
@@ -647,14 +668,8 @@ fn with_views(host: &HostShader, views: &[View]) -> Result<HostShader, String> {
 /// declares added to the interface. The file's path when it did.
 pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static Path> {
     let file = file(hash, stage)?;
-    if !larp_shader::emit::host_ray_queries() && traces(&file.bytes) {
-        // (not a refusal: the host has no ray queries, and its translation's sites miss)
-        tracing::debug!(hash, stage, file = %file.path.display(), "shader replacement not used: it traces with ray queries, which the host has not");
-        return None;
-    }
-    if larp_shader::emit::host_uses_wave32() && wave_lanes(&file.bytes) > 32 {
-        // (the same: NVIDIA's waves are 32 lanes, and it refuses a pipeline that asks for 64)
-        tracing::debug!(hash, stage, file = %file.path.display(), "shader replacement not used: it asks for waves of 64 lanes, which the host has not");
+    if let Some(needs) = lacking(file) {
+        tracing::debug!(hash, stage, file = %file.path.display(), "shader replacement not used: it needs {needs}");
         return None;
     }
     let with = match with_views(host, &file.views) {
@@ -727,6 +742,28 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
         "shader replaced"
     );
     Some(&file.path)
+}
+
+/// What the replacement for program `hash` of `stage` needs and this host has not or does not use: it is left out
+/// for that, which is no refusal ([`apply`]).
+pub fn needs(hash: &str, stage: &str) -> Option<&'static str> {
+    lacking(file(hash, stage)?)
+}
+
+fn lacking(file: &File) -> Option<&'static str> {
+    use larp_shader::emit::{host_ray_queries, host_uses_wave32};
+    missing(traces(&file.bytes), wave_lanes(&file.bytes), host_ray_queries(), host_uses_wave32())
+}
+
+/// What a replacement that traces (`traces`) in waves of at least `lanes` misses on a host with ray queries
+/// (`rays`), or whose waves are 32 lanes at most (`narrow`).
+fn missing(traces: bool, lanes: u32, rays: bool, narrow: bool) -> Option<&'static str> {
+    if traces && !rays {
+        // (the translation's own sites miss there)
+        return Some("ray queries, which are off or missing here");
+    }
+    // (NVIDIA's waves are 32 lanes, and it refuses a pipeline that asks for 64)
+    (narrow && lanes > 32).then_some("waves of 64 lanes, which the host has not")
 }
 
 /// Whether a compiled container uses inline ray queries: its `SFI0` feature flags ask for
@@ -1021,10 +1058,25 @@ mod tests {
     /// NVIDIA's waves have 32 lanes: a pipeline that asks for 64 is refused,
     /// and its dispatches did nothing.
     #[test]
-    fn the_fogs_program_alone_is_left_out() {
-        let fog = std::path::Path::new("x/577248728544d74b.compute.dxil");
-        let other = std::path::Path::new("x/002e93a6cc2aa355.compute.dxil");
-        assert!(super::left_out(fog, false) && !super::left_out(fog, true) && !super::left_out(other, false));
+    fn a_switch_leaves_its_own_program_out_alone() {
+        let shipped = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
+        for &program in super::ON_REQUEST.iter().flat_map(|(_, programs, _)| *programs).chain([&super::FOG_APPLY]) {
+            let of: Vec<_> = std::fs::read_dir(&shipped).unwrap().flatten().filter(|f| super::left_out(&f.path(), program)).collect();
+            assert_eq!(of.iter().filter(|f| f.path().extension().is_some_and(|e| e == "hlsl")).count(), 1, "{program} is one that ships");
+            assert!(of.iter().all(|f| f.file_name().to_str().unwrap().starts_with(program)));
+        }
+    }
+
+    /// A replacement left out for what the host lacks says so; one the host can run lacks nothing.
+    #[test]
+    fn what_a_replacement_lacks_is_named() {
+        for narrow in [false, true] {
+            assert!(super::missing(true, 0, false, narrow).unwrap().starts_with("ray queries"));
+            assert_eq!(super::missing(true, 32, true, narrow), None);
+            assert_eq!(super::missing(false, 32, false, narrow), None);
+        }
+        assert!(super::missing(false, 64, true, true).unwrap().starts_with("waves of 64"));
+        assert_eq!(super::missing(false, 64, true, false), None);
     }
 
     #[test]
@@ -1061,5 +1113,24 @@ mod tests {
                     if (g > 0u) { g = q.CommittedInstanceID(); }\n\
                     uint i = hit ? q.CommittedInstanceIndex() : 0u;\n";
         assert_eq!(unguarded(&uncommented(code)), [2, 12, 13]);
+    }
+
+    /// The ray-traced lamp shadows (07c93bfb77fecebb) keep a tile's flags in one texel from picture to
+    /// picture, and two host waves share a tile: it is read once, and stored once by thread 0 behind a
+    /// barrier that waits for both and orders the views.
+    #[test]
+    fn a_tiles_flags_are_stored_once_behind_both_halves_reads() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../shaders/replace/07c93bfb77fecebb.compute.hlsl");
+        let code = uncommented(&std::fs::read_to_string(path).unwrap());
+        let lines: Vec<&str> = code.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+        // (the texel's view is the table's dword at `_254`, written out or named)
+        let mut names = vec!["_254".to_owned()];
+        names.extend(lines.iter().filter(|l| l.starts_with("uint ") && l.contains("(_254 >>")).map(|l| l[5..].split(' ').next().unwrap().to_owned()));
+        let texel = |l: &str| l.contains("[uint2(_274, _275)]") && names.iter().any(|n| super::tests::names(l).any(|w| w == n));
+        let at: Vec<usize> = (0..lines.len()).filter(|&i| texel(lines[i])).collect();
+        let [read, store] = at[..] else { panic!("the flags' texel is used in {} lines", at.len()) };
+        assert!(lines[read].starts_with("float4 ") && lines[store].starts_with("heap_rwtex2d_float("));
+        let barrier = (read..store).rfind(|&i| lines[i].contains("BarrierWithGroupSync")).expect("a barrier");
+        assert_eq!(lines[barrier..barrier + 3], ["AllMemoryBarrierWithGroupSync();", "if (0u == ((_115 << 3u) + _110))", "{"]);
     }
 }

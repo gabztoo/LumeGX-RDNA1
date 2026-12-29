@@ -147,6 +147,8 @@ fn vkd3d_host() -> Option<&'static str> {
 /// (`super::created::save`), and says so.
 pub(crate) fn save_created() {
     super::took::save();
+    // (Before the list of what is made: a pipeline a later start passes over has its keys listed.)
+    larp_pipeline::save_asked();
     super::madelist::save(false);
     match super::created::save() {
         Some(Ok((new, listed))) if new > 0 => {
@@ -1285,6 +1287,14 @@ mod tests {
         // With memory there it is not that: not compiled twice.
         assert_eq!(run(&[Err(E_OUTOFMEMORY)], false), (None, 1, 1, true));
         assert!(!super::lacked(), "told of once");
+    }
+
+    #[test]
+    fn another_program_or_root_signature_of_ours_has_another_name() {
+        let of = |root: &[u8], code: &[u8]| super::name("ours compute", root, &[code], "");
+        let one = of(b"root", b"code");
+        assert_eq!(one, of(b"root", b"code"));
+        assert!([of(b"root", b"codf"), of(b"roos", b"code"), of(b"roo", b"tcode"), super::name("compute", b"root", &[b"code"], "")].iter().all(|n| *n != one));
     }
 
     #[test]

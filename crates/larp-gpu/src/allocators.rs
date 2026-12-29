@@ -34,7 +34,31 @@ use windows::Win32::Graphics::Direct3D12::*;
 /// `crate::queues::COMPUTE_TYPE`) and for the copy queue's.
 pub(crate) const DIRECT: usize = 0;
 pub(crate) const COPY: usize = 1;
-const KINDS: [D3D12_COMMAND_LIST_TYPE; 2] = [D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_LIST_TYPE_COPY];
+
+/// `LARP_COPY_ON_GRAPHICS=1`, or learned from a loss there ([`crate::losslearned`]): the copy queue is a graphics
+/// queue, for a PC that loses the card with our copies first in line there. The copies then run on the graphics engine beside the frame,
+/// not on the card's copy engine; their order against the other queues is the same fences. Buffers alone:
+/// a copy queue leaves a texture it wrote in the common layout, a graphics queue does not, so the
+/// uploads of `LARP_TEX_UPLOAD_QUEUE=copy` stay on the graphics queue (`crate::objectqueue`).
+pub(crate) fn copies_on_graphics() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_COPY_ON_GRAPHICS").is_ok_and(|v| v.trim() == "1") || crate::losslearned::on(crate::losslearned::Place::Copies);
+        if on {
+            tracing::info!("copy queue: made as a graphics queue (LARP_COPY_ON_GRAPHICS)");
+        }
+        on
+    })
+}
+
+/// The type of the copy queue and of its lists and allocators.
+pub(crate) fn copy_type() -> D3D12_COMMAND_LIST_TYPE {
+    if copies_on_graphics() { D3D12_COMMAND_LIST_TYPE_DIRECT } else { D3D12_COMMAND_LIST_TYPE_COPY }
+}
+
+fn type_of(kind: usize) -> D3D12_COMMAND_LIST_TYPE {
+    if kind == COPY { copy_type() } else { D3D12_COMMAND_LIST_TYPE_DIRECT }
+}
 
 /// One thread's reset-and-free allocators, by kind (LIFO for hot reuse).
 struct Home<T> {
@@ -112,6 +136,9 @@ struct Pooled {
     allocator: ID3D12CommandAllocator,
     kind: usize,
     home: Weak<Home<Arc<Pooled>>>,
+    /// Its number since the start, from 1: in its name, by which the report of a page fault tells it
+    /// from the pools of other libraries, and in the notes of `crate::lastchanges`.
+    number: u64,
     state: Mutex<State>,
 }
 
@@ -143,7 +170,7 @@ impl Drop for Pooled {
         COUNTS[ALIVE].fetch_sub(1, Relaxed);
         COPIES.fetch_sub(u64::from(self.kind == COPY), Relaxed);
         crate::listguard::gone(&self.allocator);
-        crate::lastchanges::note(crate::lastchanges::Kind::AllocatorGone, 0);
+        crate::lastchanges::note(crate::lastchanges::Kind::AllocatorGone, self.number);
     }
 }
 
@@ -412,13 +439,21 @@ fn take(kind: usize, taken: bool, home: Option<&Arc<Home<Arc<Pooled>>>>) -> wind
             crate::made::at(if kind == COPY { "copy command allocator" } else { "command allocator" }, 0);
             let part = crate::firsttargets::timed(crate::firsttargets::Part::Allocators);
             // SAFETY: plain object creation.
-            let allocator: ID3D12CommandAllocator = unsafe { host.device.CreateCommandAllocator(KINDS[kind]) }?;
+            let allocator: ID3D12CommandAllocator = unsafe { host.device.CreateCommandAllocator(type_of(kind)) }?;
             drop(part);
             COUNTS[ALIVE].fetch_add(1, Relaxed);
             COPIES.fetch_add(u64::from(kind == COPY), Relaxed);
+            static NUMBER: AtomicU64 = AtomicU64::new(0);
+            let number = NUMBER.fetch_add(1, Relaxed) + 1;
+            crate::lastchanges::note(crate::lastchanges::Kind::AllocatorMade, number);
+            crate::host::name(&allocator, || {
+                let of = if kind == COPY { "copy command allocator" } else { "command allocator" };
+                format!("{of} {number} of thread {}", crate::host::thread_id())
+            });
             Arc::new(Pooled {
                 allocator,
                 kind,
+                number,
                 home: home.map(Arc::downgrade).unwrap_or_default(),
                 state: Mutex::default(),
             })
@@ -442,7 +477,7 @@ pub(crate) fn closed_list(kind: usize, device: &ID3D12Device) -> windows::core::
     let device = device.cast::<ID3D12Device4>()?;
     // SAFETY: plain object creation.
     crate::shortmem::repeated("a command list", || unsafe {
-        device.CreateCommandList1(0, KINDS[kind], D3D12_COMMAND_LIST_FLAG_NONE)
+        device.CreateCommandList1(0, type_of(kind), D3D12_COMMAND_LIST_FLAG_NONE)
     })
 }
 

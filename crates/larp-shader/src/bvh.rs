@@ -92,3 +92,7 @@ pub fn vertex_map(k: u32) -> u32 {
 
 /// What a triangle the ray misses returns.
 pub const MISS: [f32; 4] = [f32::INFINITY, 1.0, 0.0, 0.0];
+
+#[cfg(test)]
+#[path = "bvh_reference.rs"]
+pub(crate) mod reference;

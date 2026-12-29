@@ -35,6 +35,8 @@ pub enum Target {
     Reflex,
     /// AMD Radeon Anti-Lag 2 (`larp_gpu::antilag`): 0 off, 1 on.
     AntiLag2,
+    /// The layer's own cap on the title's frames (`larp_gpu::frame::real`): 0 none, else frames a second.
+    RealFrameCap,
     /// What answers the title's upscaler (`larp_gpu::dlss`): 0 the
     /// title's own, 1 DLSS, 2 FSR.
     Upscaler,
@@ -60,7 +62,8 @@ pub enum Target {
     /// The title's first-person view (`larp_hle::firstperson`): 0 off,
     /// 1 on.
     FirstPerson,
-    /// The width of the third-person view in play (`larp_hle::fov`): 1 the title's own.
+    /// The width of the third-person view in play (`larp_hle::fov`), degrees across at 16:9:
+    /// [`OWN_VIEW`] the title's own.
     FieldOfView,
     /// Mouse and keyboard as in Darner (`larp_hle` `gameinput::mnk`): 0 off, 1 on.
     DarnerMouse,
@@ -104,7 +107,7 @@ impl Target {
             Target::Exposure => Some("0.0 EV"),
             Target::Borderless => Some("as the window is (Alt+Enter switches)"),
             Target::Reflex => Some("on"),
-            Target::AntiLag2 => Some("off"),
+            Target::AntiLag2 | Target::RealFrameCap => Some("off"),
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("DLSS where it can generate, else FSR, else MVFG"),
             Target::TextureDetail => Some("full"),
@@ -112,9 +115,11 @@ impl Target {
             Target::Language => Some("English"),
             Target::FirstPerson => Some("off"),
             Target::DarnerMouse => Some("off"),
-            Target::DrawScale | Target::CrowdDensity | Target::TrafficDensity | Target::FieldOfView => Some("100%"),
+            Target::DrawScale | Target::CrowdDensity | Target::TrafficDensity => Some("100%"),
+            Target::FieldOfView => Some("80"),
             Target::Vignette | Target::FilmGrain | Target::LensFlares => Some("on"),
             Target::ShaderNotice => Some("needed"),
+            // (On a card with little memory the other: `larp_hle`'s settings ask the card.)
             Target::Lighting => Some("normal"),
         }
     }
@@ -127,6 +132,7 @@ impl Target {
             Target::UpscalerScale
             | Target::Reflex
             | Target::AntiLag2
+            | Target::RealFrameCap
             | Target::Upscaler
             | Target::Sharpening
             | Target::Exposure
@@ -245,17 +251,59 @@ const DRAW_SCALE: &[Choice] = &[
     c("150%", 1.50),
 ];
 /// Not narrower than 90%: there the normal view nears the one for aiming, which stays the title's.
+/// The step of [`Target::FieldOfView`] that is the title's own view, left as it is (78.7 degrees to be exact).
+pub const OWN_VIEW: f64 = 80.0;
+/// Narrower than 70 the view on foot would come close to the one of aiming.
 const FIELD_OF_VIEW: &[Choice] = &[
-    c("90%", 0.90),
-    c("95%", 0.95),
-    c("100%", 1.0),
-    c("105%", 1.05),
-    c("110%", 1.10),
-    c("115%", 1.15),
-    c("120%", 1.20),
-    c("125%", 1.25),
-    c("130%", 1.30),
+    c("70", 70.0),
+    c("75", 75.0),
+    c("80", OWN_VIEW),
+    c("85", 85.0),
+    c("90", 90.0),
+    c("95", 95.0),
+    c("100", 100.0),
+    c("105", 105.0),
 ];
+/// Off, and each rate from 15 to 60.
+const REAL_FRAME_CAP: &[Choice] = {
+    macro_rules! rates {
+        ($($n:literal)*) => { &[c("off", 0.0), $(c(stringify!($n), $n as f64)),*] };
+    }
+    rates!(15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60)
+};
+/// The upscaler's render size as a part of each side of the output's, the largest first: the five modes by name, and
+/// between them every whole percentage that is none of theirs.
+const RENDER_SCALE: &[Choice] = {
+    macro_rules! parts {
+        ($($mode:literal = $part:expr, $($n:literal)*;)*) => {
+            &[$(c($mode, $part), $(c(concat!($n, "%"), $n as f64 / 100.0),)*)*]
+        };
+    }
+    parts! {
+        "native" = 1.0, 99 98 97 96 95 94 93 92 91 90 89 88 87 86 85 84 83 82 81 80 79 78 77 76 75 74 73 72 71 70 69 68;
+        "quality" = 2.0 / 3.0, 66 65 64 63 62 61 60 59;
+        "balanced" = 0.58, 57 56 55 54 53 52 51;
+        "performance" = 0.5, 49 48 47 46 45 44 43 42 41 40 39 38 37 36 35 34;
+        "ultra performance" = 1.0 / 3.0, ;
+    }
+};
+/// The render sizes there are, in percent of each side.
+pub const RENDER_PERCENTS: std::ops::RangeInclusive<u32> = 33..=100;
+
+/// Whether a choice of `upscaler_mode` is one of the modes, not a percentage of its own.
+pub fn is_mode(choice: &Choice) -> bool {
+    !choice.text.ends_with('%')
+}
+
+/// A choice of `upscaler_mode` in whole percent: quality, two thirds, is 67.
+pub fn render_percent(choice: &Choice) -> u32 {
+    (choice.value * 100.0).round() as u32
+}
+
+/// The place among the choices of `upscaler_mode` of `percent`: the mode's where it is a mode's.
+pub fn render_choice(percent: u32) -> Option<usize> {
+    RENDER_SCALE.iter().position(|c| render_percent(c) == percent)
+}
 const DENSITY_SCALE: &[Choice] = &[
     c("0%", 0.0),
     c("10%", 0.10),
@@ -292,6 +340,7 @@ const fn untested(
 /// once (+0x5AD09F0's copy, `frame_build_render_state`), which then reads the
 /// texture's size with no check: turned on in play, it crashed at +0x7B5799.
 /// Its frame reset would build the targets too.
+const LIGHT: When = When::Start("the shaders and buffers of a light are chosen once, as the title starts");
 const SHADOW_TEXTURE: When = When::Start("its shadow texture is made only as the title starts");
 
 /// The scene the local lights' rays are traced in is made once (title+0x5B28160,
@@ -391,7 +440,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "frame_rate",
         page: Page::Picture,
         label: "Frame-rate cap",
-        about: "Frames a second the title aims for: the frame interval it asks for and the least step of its game clock.",
+        about: "The most frames a second the game itself makes. Frame generation adds its pictures on top: 30 with 2x shows 60, 60 with 2x shows 120, 60 with 4x up to 240. If your PC makes more than 30, 60 answers your controls sooner.",
         // video.frameRateLimit: frame_settings_apply_display_q makes the
         // target interval and the game timer's least step from it at
         // every apply.
@@ -399,6 +448,17 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("30", 30.0), c("40", 40.0), c("60", 60.0)],
         when: When::Now,
         env: Some("LARP_FRAME_RATE"),
+    },
+    Setting {
+        key: "real_frame_cap",
+        page: Page::Picture,
+        label: "Real frame cap",
+        about: "A second cap on the frames the game itself makes, in steps of 1 and evenly spaced. The lower of the two caps counts. Set it to a rate your PC nearly always holds: frame generation then runs more evenly and the card has less to do. Goes best with auto 30: 15 or 20; auto 40: 20; auto 60: 20 or 30.",
+        // Not through video.frameRateLimit, which also sets the least step of the game's clock.
+        target: Target::RealFrameCap,
+        choices: REAL_FRAME_CAP,
+        when: When::Now,
+        env: Some("LARP_REAL_FRAME_CAP"),
     },
     Setting {
         key: "upscaler",
@@ -414,15 +474,9 @@ pub const SETTINGS: &[Setting] = &[
         key: "upscaler_mode",
         page: Page::Picture,
         label: "Upscaler mode",
-        about: "Render size while DLSS or FSR upscales, each side as a part of the output's: native 1 (the upscaler only smooths edges: FSR native AA, DLAA), quality 0.667, balanced 0.58, performance 0.5, ultra performance 0.333, to the nearest multiple of 16 pixels.",
+        about: "Render size while DLSS or FSR upscales, each side as a part of the output's: native 1 (the upscaler only smooths edges: FSR native AA, DLAA), quality 0.667, balanced 0.58, performance 0.5, ultra performance 0.333, or a percentage between them, to the nearest multiple of 16 pixels.",
         target: Target::UpscalerScale,
-        choices: &[
-            c("native", 1.0),
-            c("quality", 2.0 / 3.0),
-            c("balanced", 0.58),
-            c("performance", 0.5),
-            c("ultra performance", 1.0 / 3.0),
-        ],
+        choices: RENDER_SCALE,
         when: When::Reset,
         env: Some("LARP_UPSCALER_SCALE"),
     },
@@ -490,7 +544,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "frame_generation",
         page: Page::Picture,
         label: "Frame generation",
-        about: "Pictures generated between the title's frames: one, two or three to each (2x to 4x; FSR makes one, MVFG up to three). With the frame generator mvfg also any step from 1.1x, and auto 30, 40 or 60: as many as it takes for that many pictures a second. Needs DLSS or FSR upscaling.",
+        about: "Adds frames for smoother motion but delays controls. Auto 30, 40 or 60 aims for that many fps. 1.1x to 4x multiplies the game’s frame rate. Auto needs MVFG or FSR 3.1.6, the steps between 2x, 3x and 4x need MVFG. Use DLSS, FSR or XeSS upscaling. Choose XeSS frame generation in the launcher.",
         target: Target::FrameGeneration,
         // Pictures to each frame, or from 10 up the pictures a second to reach
         // (`larp_gpu::dlssfg::ask_rate`). In the order of the F10 menu's slider.
@@ -567,7 +621,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "texture_detail",
         page: Page::Picture,
         label: "Texture detail",
-        about: "Streamed textures one or two levels coarser than the title asks for, at every distance: each level down takes about three quarters off the nearest textures' memory on the card. For a card whose memory fills (the VRAM row of the panel, F9).",
+        about: "If F9 shows VRAM is nearly full, lower streamed texture detail by 1–2 levels at all distances. Each step can save about 75% of the memory used by nearby textures that lose a level.",
         target: Target::TextureDetail,
         choices: &[c("full", 0.0), c("1 level down", 1.0), c("2 levels down", 2.0)],
         when: When::Now,
@@ -606,7 +660,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "field_of_view",
         page: Page::Picture,
         label: "Field of view",
-        about: "How much of the world you see to the left and right in third person, on foot and in a vehicle. 100% is the game's own view (about 79 degrees across at 16:9 on foot), 115% about 91, 130% about 102. Cutscenes, aiming, scopes and first person stay as they are. A wider view draws more and costs frame rate. Not yet confirmed in game. Game build 1.0.2.1 only.",
+        about: "How wide you see in third person, on foot and in a vehicle: degrees across on a 16:9 screen, on foot. 80 is the game's own view. Cutscenes, aiming, scopes and first person stay as they are. A wider view draws more and costs frame rate. Not yet confirmed in game. Game build 1.0.2.1 only.",
         target: Target::FieldOfView,
         choices: FIELD_OF_VIEW,
         when: When::Now,
@@ -636,10 +690,11 @@ pub const SETTINGS: &[Setting] = &[
         key: "lighting",
         page: Page::Picture,
         label: "Lighting",
-        about: "How light spreads without ray tracing: normal is our full lighting, simple a softer, simpler one; where ray tracing is in use this has no effect.",
+        about: "normal is the game's own ray-traced light; cards without ray tracing work it out with shaders, which takes more of their time. simple is a flat, even light that is faster and takes much less memory of the card. With nothing chosen a card with 6 GB or less of its own memory starts with simple, any other with normal.",
         target: Target::Lighting,
+        // (`normal` is the default light chosen by the player, whatever the card; `default` leaves it to the card.)
         choices: &[c("normal", 0.0), c("simple", 1.0)],
-        when: When::Now,
+        when: LIGHT,
         env: Some("LARP_SCREEN_PROBES_LIGHT"),
     },
     Setting {
@@ -676,7 +731,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "scaling_mode",
         page: Page::Picture,
         label: "Render scale (title's)",
-        about: "The title's own render size as a part of the output size; while DLSS or FSR upscales its size is used instead.",
+        about: "Changes nothing for now: the title's own upscaler always renders at two thirds of the output size, DLSS, FSR and XeSS by the upscaler mode. No row in the menu.",
         // advancedGraphics.scalingMode: frame_render_ratio_by_mode_q.
         target: field(0x594, Kind::I32),
         choices: &[
@@ -799,86 +854,86 @@ pub const SETTINGS: &[Setting] = &[
         when: When::Reset,
         env: None,
     },
-    untested("desired_fps", "Desired frame rate", "A frame rate the title keeps beside the cap; no reader of it was found.", 0x49c, Kind::U32, &[c("30", 30.0), c("40", 40.0), c("60", 60.0)], When::Now),
-    untested("directional_shadow_quality", "Sun shadow quality", "Quality of the sun's shadows.", 0x4a0, Kind::I32, QUALITY, When::Reset),
-    untested("global_illumination_quality", "Global illumination quality", "Quality of the global illumination.", 0x4a8, Kind::I32, QUALITY, When::Reset),
-    untested("graphics_quality_preset", "Graphics quality preset", "The title's graphics preset number; no reader of it was found.", 0x4ac, Kind::F32, &[c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0)], When::Now),
-    untested("lighting_quality", "Lighting quality", "Quality of the lighting.", 0x4b4, Kind::I32, QUALITY, When::Now),
-    untested("local_shadow_quality", "Local shadow quality", "Quality of the shadows of local lights.", 0x4b8, Kind::I32, QUALITY, When::Reset),
-    untested("mirror_quality", "Mirror quality", "Quality of mirror reflections.", 0x4bc, Kind::I32, QUALITY, When::Reset),
-    untested("particle_quality", "Particle quality", "Quality of particles.", 0x4c0, Kind::I32, QUALITY, When::Now),
-    untested("reflection_quality", "Reflection quality", "Quality of reflections.", 0x4c4, Kind::I32, QUALITY, When::Reset),
-    untested("subsurface_scatter_quality", "Subsurface scattering", "Quality of subsurface scattering (skin and the like).", 0x4c8, Kind::I32, QUALITY, When::Reset),
-    untested("tessellation", "Tessellation", "Tessellation level.", 0x4d0, Kind::I32, QUALITY, When::Now),
-    untested("texture_quality", "Texture quality", "Texture quality; no reader of it was found.", 0x4d4, Kind::I32, QUALITY, When::Now),
-    untested("volumetrics_quality", "Volumetrics quality", "Quality of volumetric effects (fog, light shafts).", 0x4d8, Kind::I32, QUALITY, When::Now),
-    untested("water_quality", "Water quality", "Quality of water.", 0x4dc, Kind::I32, QUALITY, When::Now),
+    untested("desired_fps", "Desired frame rate", "The game stores this target separately from the frame rate cap. No game code was found that uses this setting.", 0x49c, Kind::U32, &[c("30", 30.0), c("40", 40.0), c("60", 60.0)], When::Now),
+    untested("directional_shadow_quality", "Sun shadow quality", "How sharp and detailed shadows from the sun are, such as those of buildings, trees and people.", 0x4a0, Kind::I32, QUALITY, When::Reset),
+    untested("global_illumination_quality", "Global illumination quality", "Controls how light bounces between surfaces. Lower it to ease GPU load and save memory.", 0x4a8, Kind::I32, QUALITY, When::Reset),
+    untested("graphics_quality_preset", "Graphics quality preset", "This is the game’s graphics preset number. No game code was found that uses this setting.", 0x4ac, Kind::F32, &[c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0)], When::Now),
+    untested("lighting_quality", "Lighting quality", "How finely light and shade are worked out on surfaces such as walls, roads and cars.", 0x4b4, Kind::I32, QUALITY, When::Now),
+    untested("local_shadow_quality", "Local shadow quality", "Controls how detailed shadows from lights like street lamps look. Lower it if VRAM is tight.", 0x4b8, Kind::I32, QUALITY, When::Reset),
+    untested("mirror_quality", "Mirror quality", "How sharp the picture in mirrors looks. It only matters when a mirror is in view.", 0x4bc, Kind::I32, QUALITY, When::Reset),
+    untested("particle_quality", "Particle quality", "How detailed effects such as smoke, sparks and dust look.", 0x4c0, Kind::I32, QUALITY, When::Now),
+    untested("reflection_quality", "Reflection quality", "How clear reflections look on shiny surfaces such as cars, windows and wet roads.", 0x4c4, Kind::I32, QUALITY, When::Reset),
+    untested("subsurface_scatter_quality", "Subsurface scattering", "Controls how light spreads just beneath surfaces such as skin.", 0x4c8, Kind::I32, QUALITY, When::Reset),
+    untested("tessellation", "Tessellation", "Splits surfaces into smaller triangles to show finer shapes.", 0x4d0, Kind::I32, QUALITY, When::Now),
+    untested("texture_quality", "Texture quality", "No game code was found that uses this setting. For sharper textures, use Texture detail.", 0x4d4, Kind::I32, QUALITY, When::Now),
+    untested("volumetrics_quality", "Fog and light shafts", "How smooth and detailed fog and shafts of light look.", 0x4d8, Kind::I32, QUALITY, When::Now),
+    untested("water_quality", "Water quality", "How detailed the sea, rivers and pools look overall. It only matters when water is in view.", 0x4dc, Kind::I32, QUALITY, When::Now),
     untested("async_compute_enabled", "Asynchronous compute", "Lets the title run work on its asynchronous compute queue.", 0x4f0, Kind::Bool, SWITCH, When::Now),
-    untested("alpha_transmission", "Light through thin surfaces", "Quality of light through thin surfaces (leaves, cloth).", 0x4f4, Kind::I32, QUALITY, When::Now),
-    untested("bvh_quality", "Ray-tracing structure quality", "Quality of the ray-tracing structures.", 0x4f8, Kind::I32, QUALITY, When::Now),
+    untested("alpha_transmission", "Glass blur", "Quality of the blur behind glass, and how large a pane must be on screen to have it.", 0x4f4, Kind::I32, QUALITY, When::Now),
+    untested("bvh_quality", "Ray-tracing structure quality", "Controls how the game groups objects to check what a ray hits.", 0x4f8, Kind::I32, QUALITY, When::Now),
     untested("damage_models_enabled", "Damage models", "Damage models of vehicles and objects.", 0x4fc, Kind::Bool, SWITCH, When::Now),
-    untested("decal_quality", "Decal quality", "Quality of decals.", 0x500, Kind::I32, QUALITY, When::Now),
+    untested("decal_quality", "Decal quality", "How detailed marks on surfaces look, such as bullet holes and dirt.", 0x500, Kind::I32, QUALITY, When::Now),
     untested("decoration_resolution_shift", "Decoration texture shift", "Resolution of decoration textures, as a power-of-two shift down.", 0x504, Kind::I32, &[c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0)], When::Reset),
-    untested("deepsurface_quality", "Deep surface quality", "Quality of deep surfaces (snow, mud, sand that deforms).", 0x508, Kind::I32, QUALITY, When::Reset),
-    untested("directional_screen_space_shadow_quality", "Sun screen-space shadows", "Quality of the sun's screen-space shadows.", 0x50c, Kind::F32, &[c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0)], When::Now),
-    untested("fur_display_quality", "Fur display quality", "Quality of fur.", 0x514, Kind::I32, QUALITY, When::Now),
-    untested("grass_lod", "Grass detail distance", "Distance scale of grass detail.", 0x518, Kind::F32, &[c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.5", 1.5), c("2", 2.0), c("4", 4.0)], When::Now),
+    untested("deepsurface_quality", "Deep surface quality", "How detailed footprints and tire tracks look in soft ground such as sand and mud.", 0x508, Kind::I32, QUALITY, When::Reset),
+    untested("directional_screen_space_shadow_quality", "Sun screen-space shadows", "Controls the detail of sun shadows calculated from what’s visible on screen.", 0x50c, Kind::F32, &[c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0)], When::Now),
+    untested("fur_display_quality", "Fur display quality", "How detailed the fur of animals looks up close.", 0x514, Kind::I32, QUALITY, When::Now),
+    untested("grass_lod", "Grass detail distance", "How far away grass stays detailed. Lower it to draw less grass in the distance.", 0x518, Kind::F32, &[c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.5", 1.5), c("2", 2.0), c("4", 4.0)], When::Now),
     untested("hair_gpu_memory_budget", "Hair memory budget", "Memory budget of hair on the card.", 0x51c, Kind::I32, QUALITY, When::Now),
-    untested("hair_simulation_quality", "Hair simulation quality", "Quality of the hair simulation.", 0x520, Kind::I32, QUALITY, When::Now),
-    untested("lod_scale", "Object detail distance", "Distance scale of object detail.", 0x524, Kind::F32, &[c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.5", 1.5), c("2", 2.0), c("4", 4.0)], When::Now),
-    untested("tex_lod_scale_global", "Texture distance, all", "Texture detail distance scale, all textures.", 0x528, Kind::F32, &[c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.5", 1.5), c("2", 2.0), c("4", 4.0)], When::Now),
-    untested("tex_lod_scale_mat_high", "Texture distance, high mat.", "Texture detail distance scale, high-detail materials.", 0x52c, Kind::F32, &[c("0.0625", 0.0625), c("0.125", 0.125), c("0.1875", 0.1875), c("0.25", 0.25), c("0.375", 0.375), c("0.5", 0.5), c("1", 1.0)], When::Now),
-    untested("tex_lod_scale_mat_med", "Texture distance, medium mat.", "Texture detail distance scale, medium-detail materials.", 0x530, Kind::F32, &[c("0.125", 0.125), c("0.25", 0.25), c("0.375", 0.375), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("2", 2.0)], When::Now),
-    untested("tex_lod_scale_mat_low", "Texture distance, low mat.", "Texture detail distance scale, low-detail materials.", 0x534, Kind::F32, &[c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.5", 1.5), c("2", 2.0), c("4", 4.0)], When::Now),
-    untested("tex_lod_scale_buildings", "Texture distance, buildings", "Texture detail distance scale, buildings.", 0x538, Kind::F32, &[c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.5", 1.5), c("2", 2.0), c("4", 4.0)], When::Now),
-    untested("tex_lod_scale_objects", "Texture distance, objects", "Texture detail distance scale, objects.", 0x53c, Kind::F32, &[c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.5", 1.5), c("2", 2.0), c("4", 4.0)], When::Now),
-    untested("tex_lod_scale_hd", "Texture distance, HD models", "Texture detail distance scale, high-detail models.", 0x540, Kind::F32, &[c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.5", 1.5), c("2", 2.0), c("4", 4.0)], When::Now),
-    untested("tex_lod_scale_orphan_hd", "Texture distance, lone HD", "Texture detail distance scale, high-detail models without a parent.", 0x544, Kind::F32, &[c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.5", 1.5), c("2", 2.0), c("4", 4.0)], When::Now),
-    untested("tex_lod_scale_lod", "Texture distance, distant", "Texture detail distance scale, distant models.", 0x548, Kind::F32, &[c("0.5", 0.5), c("1", 1.0), c("1.5", 1.5), c("2", 2.0), c("3", 3.0), c("4", 4.0), c("8", 8.0)], When::Now),
-    untested("tex_lod_scale_slod1", "Texture distance, far 1", "Texture detail distance scale, far models, level 1.", 0x54c, Kind::F32, &[c("1", 1.0), c("2", 2.0), c("3", 3.0), c("4", 4.0), c("6", 6.0), c("8", 8.0), c("16", 16.0)], When::Now),
-    untested("tex_lod_scale_slod2", "Texture distance, far 2", "Texture detail distance scale, far models, level 2.", 0x550, Kind::F32, &[c("2", 2.0), c("4", 4.0), c("6", 6.0), c("8", 8.0), c("12", 12.0), c("16", 16.0), c("32", 32.0)], When::Now),
-    untested("tex_lod_scale_slod3", "Texture distance, far 3", "Texture detail distance scale, far models, level 3.", 0x554, Kind::F32, &[c("4", 4.0), c("8", 8.0), c("12", 12.0), c("16", 16.0), c("24", 24.0), c("32", 32.0), c("64", 64.0)], When::Now),
-    untested("tex_lod_scale_slod4", "Texture distance, far 4", "Texture detail distance scale, far models, level 4.", 0x558, Kind::F32, &[c("8", 8.0), c("16", 16.0), c("24", 24.0), c("32", 32.0), c("48", 48.0), c("64", 64.0), c("128", 128.0)], When::Now),
-    untested("small_cull_threshold", "Small object cull size", "Size under which small objects are not drawn.", 0x55c, Kind::F32, &[c("0", 0.0), c("0.5", 0.5), c("1", 1.0), c("2", 2.0), c("4", 4.0)], When::Now),
-    untested("max_tex_upgrades_per_frame", "Texture upgrades a frame", "Texture detail upgrades the streamer makes a frame at most.", 0x560, Kind::I32, &[c("1", 1.0), c("2", 2.0), c("5", 5.0), c("10", 10.0), c("20", 20.0), c("40", 40.0)], When::Now),
-    untested("texture_streaming_quality", "Texture streaming quality", "Quality of texture streaming.", 0x564, Kind::I32, QUALITY, When::Now),
+    untested("hair_simulation_quality", "Hair simulation quality", "How detailed the movement of hair is, for example in the wind.", 0x520, Kind::I32, QUALITY, When::Now),
+    untested("lod_scale", "Object detail distance", "How far away objects keep their detail. Lower it to draw less in busy scenes.", 0x524, Kind::F32, &[c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.5", 1.5), c("2", 2.0), c("4", 4.0)], When::Now),
+    untested("tex_lod_scale_global", "Texture distance, all", "How far away textures stay sharp across the whole scene.", 0x528, Kind::F32, &[c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.5", 1.5), c("2", 2.0), c("4", 4.0)], When::Now),
+    untested("tex_lod_scale_mat_high", "Texture distance, high mat.", "How far away textures stay sharp on high-detail materials.", 0x52c, Kind::F32, &[c("0.0625", 0.0625), c("0.125", 0.125), c("0.1875", 0.1875), c("0.25", 0.25), c("0.375", 0.375), c("0.5", 0.5), c("1", 1.0)], When::Now),
+    untested("tex_lod_scale_mat_med", "Texture distance, medium mat.", "How far away textures stay sharp on medium-detail materials.", 0x530, Kind::F32, &[c("0.125", 0.125), c("0.25", 0.25), c("0.375", 0.375), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("2", 2.0)], When::Now),
+    untested("tex_lod_scale_mat_low", "Texture distance, low mat.", "How far away textures stay sharp on low-detail materials.", 0x534, Kind::F32, &[c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.5", 1.5), c("2", 2.0), c("4", 4.0)], When::Now),
+    untested("tex_lod_scale_buildings", "Texture distance, buildings", "How far away textures stay sharp on buildings.", 0x538, Kind::F32, &[c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.5", 1.5), c("2", 2.0), c("4", 4.0)], When::Now),
+    untested("tex_lod_scale_objects", "Texture distance, objects", "How far away textures stay sharp on objects.", 0x53c, Kind::F32, &[c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.5", 1.5), c("2", 2.0), c("4", 4.0)], When::Now),
+    untested("tex_lod_scale_hd", "Texture distance, HD models", "How far away textures stay sharp on high-detail models.", 0x540, Kind::F32, &[c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.5", 1.5), c("2", 2.0), c("4", 4.0)], When::Now),
+    untested("tex_lod_scale_orphan_hd", "Texture distance, lone HD", "How far away textures stay sharp on high-detail models without a parent.", 0x544, Kind::F32, &[c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.5", 1.5), c("2", 2.0), c("4", 4.0)], When::Now),
+    untested("tex_lod_scale_lod", "Texture distance, distant", "How far away textures stay sharp on distant models.", 0x548, Kind::F32, &[c("0.5", 0.5), c("1", 1.0), c("1.5", 1.5), c("2", 2.0), c("3", 3.0), c("4", 4.0), c("8", 8.0)], When::Now),
+    untested("tex_lod_scale_slod1", "Texture distance, far 1", "How far away textures stay sharp on distant models at level 1.", 0x54c, Kind::F32, &[c("1", 1.0), c("2", 2.0), c("3", 3.0), c("4", 4.0), c("6", 6.0), c("8", 8.0), c("16", 16.0)], When::Now),
+    untested("tex_lod_scale_slod2", "Texture distance, far 2", "How far away textures stay sharp on distant models at level 2.", 0x550, Kind::F32, &[c("2", 2.0), c("4", 4.0), c("6", 6.0), c("8", 8.0), c("12", 12.0), c("16", 16.0), c("32", 32.0)], When::Now),
+    untested("tex_lod_scale_slod3", "Texture distance, far 3", "How far away textures stay sharp on distant models at level 3.", 0x554, Kind::F32, &[c("4", 4.0), c("8", 8.0), c("12", 12.0), c("16", 16.0), c("24", 24.0), c("32", 32.0), c("64", 64.0)], When::Now),
+    untested("tex_lod_scale_slod4", "Texture distance, far 4", "How far away textures stay sharp on distant models at level 4.", 0x558, Kind::F32, &[c("8", 8.0), c("16", 16.0), c("24", 24.0), c("32", 32.0), c("48", 48.0), c("64", 64.0), c("128", 128.0)], When::Now),
+    untested("small_cull_threshold", "Small object cull size", "Objects smaller than this are skipped. Raise it to draw fewer small objects.", 0x55c, Kind::F32, &[c("0", 0.0), c("0.5", 0.5), c("1", 1.0), c("2", 2.0), c("4", 4.0)], When::Now),
+    untested("max_tex_upgrades_per_frame", "Texture upgrades a frame", "Limits how many textures can gain detail in a single frame as they load.", 0x560, Kind::I32, &[c("1", 1.0), c("2", 2.0), c("5", 5.0), c("10", 10.0), c("20", 20.0), c("40", 40.0)], When::Now),
+    untested("texture_streaming_quality", "Texture streaming quality", "Controls the quality of textures loaded as you move around.", 0x564, Kind::I32, QUALITY, When::Now),
     untested("lens_flares_screen_res_div_exponent", "Lens flare resolution shift", "Resolution of lens flares, as a power-of-two division of the screen.", 0x568, Kind::I32, &[c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0), c("4", 4.0)], When::Now),
-    untested("ped_max_texture_quality", "People texture limit", "Highest texture quality of people.", 0x57c, Kind::I32, QUALITY, When::Now),
-    untested("ped_prop_max_texture_quality", "People props texture limit", "Highest texture quality of people's props.", 0x580, Kind::I32, QUALITY, When::Now),
-    untested("pom_quality", "Parallax occlusion quality", "Quality of parallax occlusion mapping.", 0x584, Kind::I32, QUALITY, When::Now),
-    untested("rt_directional_shadows", "Ray-traced sun shadows", "Ray-traced shadows of the sun.", 0x588, Kind::I32, QUALITY, When::Now),
+    untested("ped_max_texture_quality", "People texture limit", "Limits how sharp textures can look on people.", 0x57c, Kind::I32, QUALITY, When::Now),
+    untested("ped_prop_max_texture_quality", "People props texture limit", "Limits how sharp textures can look on items people carry.", 0x580, Kind::I32, QUALITY, When::Now),
+    untested("pom_quality", "Parallax occlusion quality", "Makes bumps and grooves in flat textures look deeper using parallax.", 0x584, Kind::I32, QUALITY, When::Now),
+    untested("rt_directional_shadows", "Ray-traced sun shadows", "Ray-traced shadows of the sun. Stays at low on a card without ray tracing.", 0x588, Kind::I32, QUALITY, When::Now),
     untested("rt_local_shadows", "Ray-traced local shadows", "Ray-traced shadows of local lights.", 0x58c, Kind::I32, QUALITY, LOCAL_SHADOW_SCENE),
     untested("rt_lod_light_shadows", "Ray-traced distant lights", "Ray-traced shadows of distant lights.", 0x590, Kind::Bool, SWITCH, When::Now),
     untested("rt_dynamic_shadows", "Ray-traced moving shadows", "Ray-traced shadows of moving objects.", 0x591, Kind::Bool, SWITCH, When::Now),
-    untested("shadow_alpha_shadow_quality", "See-through shadow quality", "Quality of shadows of see-through surfaces.", 0x59c, Kind::I32, QUALITY, When::Now),
-    untested("shadow_alpha_tinted_shadows", "Tinted see-through shadows", "Tinted shadows of see-through surfaces.", 0x5a0, Kind::Bool, SWITCH, SHADOW_TEXTURE),
-    untested("shadow_grass_shadows", "Grass shadows", "Quality of grass shadows.", 0x5a4, Kind::I32, QUALITY, When::Now),
-    untested("shadow_long_shadows", "Long shadows", "Long shadows.", 0x5a8, Kind::Bool, SWITCH, When::Now),
-    untested("shadow_particle_shadows", "Particle shadows", "Shadows of particles.", 0x5a9, Kind::Bool, SWITCH, SHADOW_TEXTURE),
-    untested("shadow_soft_shadows", "Soft shadows", "Soft shadows.", 0x5ac, Kind::I32, QUALITY, When::Reset),
-    untested("sharpen_intensity", "Sharpening strength (adv.)", "A second sharpening strength, of the advanced part; no reader of it was found.", 0x5b4, Kind::F32, &[c("0", 0.0), c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.25", 1.25), c("1.5", 1.5), c("2", 2.0)], When::Now),
+    untested("shadow_alpha_shadow_quality", "See-through shadow quality", "How detailed the shadows of see-through surfaces such as glass are.", 0x59c, Kind::I32, QUALITY, When::Now),
+    untested("shadow_alpha_tinted_shadows", "Tinted see-through shadows", "Lets see-through surfaces cast colored shadows.", 0x5a0, Kind::Bool, SWITCH, SHADOW_TEXTURE),
+    untested("shadow_grass_shadows", "Grass shadows", "How detailed the small shadows between blades of grass are.", 0x5a4, Kind::I32, QUALITY, When::Now),
+    untested("shadow_long_shadows", "Long shadows", "Lets shadows stretch farther across the ground.", 0x5a8, Kind::Bool, SWITCH, When::Now),
+    untested("shadow_particle_shadows", "Particle shadows", "Lets particles cast shadows.", 0x5a9, Kind::Bool, SWITCH, SHADOW_TEXTURE),
+    untested("shadow_soft_shadows", "Soft shadows", "Softens the edges of shadows.", 0x5ac, Kind::I32, QUALITY, When::Reset),
+    untested("sharpen_intensity", "Sharpening strength (adv.)", "This is a second sharpening control in advanced settings. No game code was found that uses this setting.", 0x5b4, Kind::F32, &[c("0", 0.0), c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.25", 1.25), c("1.5", 1.5), c("2", 2.0)], When::Now),
     untested("ssro_sample_count", "Screen-space samples", "Samples of the screen-space reflection and occlusion.", 0x5b8, Kind::I32, &[c("1", 1.0), c("2", 2.0), c("4", 4.0), c("8", 8.0)], When::Now),
     untested("transfer_queues_enabled", "Transfer queues", "Lets the title use its transfer queues.", 0x5c4, Kind::Bool, SWITCH, When::Now),
-    untested("tree_quality", "Tree quality", "Quality of trees.", 0x5c8, Kind::I32, QUALITY, When::Now),
-    untested("tree_tessellation_enabled", "Tree tessellation", "Tessellation of trees.", 0x5cc, Kind::Bool, SWITCH, When::Now),
-    untested("imposter_quality", "Imposter quality", "Quality of imposters (flat stand-ins for distant objects).", 0x5d0, Kind::I32, QUALITY, When::Now),
-    untested("vehicle_lod_bias", "Vehicle detail bias", "Detail bias of vehicles.", 0x5d4, Kind::F32, &[c("-0.5", -0.5), c("0", 0.0), c("0.5", 0.5), c("1", 1.0)], When::Now),
-    untested("vehicle_max_texture_quality", "Vehicle texture limit", "Highest texture quality of vehicles.", 0x5d8, Kind::I32, QUALITY, When::Now),
+    untested("tree_quality", "Tree quality", "How detailed trees look, including their leaves and branches.", 0x5c8, Kind::I32, QUALITY, When::Now),
+    untested("tree_tessellation_enabled", "Tree tessellation", "Splits tree surfaces into smaller triangles for finer shapes.", 0x5cc, Kind::Bool, SWITCH, When::Now),
+    untested("imposter_quality", "Imposter quality", "Controls the detail of flat images that stand in for distant objects.", 0x5d0, Kind::I32, QUALITY, When::Now),
+    untested("vehicle_lod_bias", "Vehicle detail bias", "Higher values keep vehicles detailed farther away. At 0 the usual distances apply.", 0x5d4, Kind::F32, &[c("-0.5", -0.5), c("0", 0.0), c("0.5", 0.5), c("1", 1.0)], When::Now),
+    untested("vehicle_max_texture_quality", "Vehicle texture limit", "Limits how sharp textures can look on vehicles.", 0x5d8, Kind::I32, QUALITY, When::Now),
     untested("vehicle_hd_count", "High-detail vehicles", "Vehicles in high detail at once.", 0x5dc, Kind::I32, &[c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0), c("4", 4.0), c("6", 6.0), c("8", 8.0)], When::Now),
-    untested("volumetrics_lighting_quality", "Volumetric lighting quality", "Quality of the lighting of volumetric effects.", 0x5e0, Kind::I32, QUALITY, When::Reset),
+    untested("volumetrics_lighting_quality", "Volumetric lighting quality", "How finely light is worked out inside fog and light shafts.", 0x5e0, Kind::I32, QUALITY, When::Reset),
     untested("volumetrics_raymarch_resolution_unclamped", "Volumetric full resolution", "Ray marching of volumetric effects at an unclamped resolution.", 0x5e8, Kind::Bool, SWITCH, When::Reset),
-    untested("water_lighting_quality", "Water lighting quality", "Quality of the lighting of water.", 0x5ec, Kind::I32, QUALITY, When::Reset),
+    untested("water_lighting_quality", "Water lighting quality", "How detailed light on water looks, such as the glint of the sun.", 0x5ec, Kind::I32, QUALITY, When::Reset),
     untested("water_reflection_res_x", "Water reflection width", "Width of the water reflection.", 0x5f0, Kind::I32, &[c("256", 256.0), c("512", 512.0), c("1024", 1024.0), c("2048", 2048.0)], When::Now),
     untested("water_reflection_res_y", "Water reflection height", "Height of the water reflection.", 0x5f4, Kind::I32, &[c("128", 128.0), c("256", 256.0), c("512", 512.0), c("1024", 1024.0)], When::Now),
-    untested("water_reflection_ssr", "Water screen-space reflection", "Screen-space reflections on water.", 0x5f8, Kind::Bool, SWITCH, When::Now),
-    untested("water_simulation_quality", "Water simulation quality", "Quality of the water simulation.", 0x604, Kind::I32, QUALITY, When::Reset),
-    untested("water_surface_wave_sim_quality", "Water wave simulation", "Quality of the water surface wave simulation.", 0x608, Kind::I32, QUALITY, When::Now),
-    untested("water_tessellation_quality", "Water tessellation", "Tessellation of water.", 0x60c, Kind::I32, QUALITY, When::Now),
-    untested("weapon_max_texture_quality", "Weapon texture limit", "Highest texture quality of weapons.", 0x610, Kind::I32, QUALITY, When::Now),
-    untested("world_height_shadow_quality", "Height-map shadow quality", "Quality of the world height-map shadows.", 0x614, Kind::F32, &[c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0)], When::Now),
-    untested("map_msaa", "Map multisampling", "Multisampling of the map.", 0x618, Kind::Bool, SWITCH, When::Now),
-    untested("vrs_enabled", "Variable-rate shading", "Variable-rate shading.", 0x619, Kind::Bool, SWITCH, When::Now),
-    untested("timecycle_quality", "Time-of-day quality", "Quality of the time-of-day effects.", 0x61c, Kind::I32, QUALITY, When::Now),
+    untested("water_reflection_ssr", "Water screen-space reflection", "Uses what’s visible on screen to draw reflections on water.", 0x5f8, Kind::Bool, SWITCH, When::Now),
+    untested("water_simulation_quality", "Water simulation quality", "How detailed the movement of water is, such as ripples.", 0x604, Kind::I32, QUALITY, When::Reset),
+    untested("water_surface_wave_sim_quality", "Water wave simulation", "How detailed waves on the surface of the water look.", 0x608, Kind::I32, QUALITY, When::Now),
+    untested("water_tessellation_quality", "Water tessellation", "Controls how finely the water surface is divided into triangles.", 0x60c, Kind::I32, QUALITY, When::Now),
+    untested("weapon_max_texture_quality", "Weapon texture limit", "Limits how sharp textures can look on weapons.", 0x610, Kind::I32, QUALITY, When::Now),
+    untested("world_height_shadow_quality", "Height-map shadow quality", "Controls the detail of shadows calculated from the terrain height map.", 0x614, Kind::F32, &[c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0)], When::Now),
+    untested("map_msaa", "Map multisampling", "Smooths jagged edges on the map by taking several samples per pixel.", 0x618, Kind::Bool, SWITCH, When::Now),
+    untested("vrs_enabled", "Variable-rate shading", "Lets the GPU shade some parts of the picture in less detail than others.", 0x619, Kind::Bool, SWITCH, When::Now),
+    untested("timecycle_quality", "Time-of-day quality", "Sets the detail of effects that change with the time of day.", 0x61c, Kind::I32, QUALITY, When::Now),
     untested("manual_mip_bias", "Texture level bias", "Texture level bias added by hand (below 0 sharper, above 0 blurrier).", 0x620, Kind::F32, &[c("-2", -2.0), c("-1", -1.0), c("-0.5", -0.5), c("0", 0.0), c("0.5", 0.5), c("1", 1.0)], When::Now),
 ];
 
@@ -1041,11 +1096,17 @@ mod table_tests {
     fn the_scales_run_the_way_their_names_say() {
         // Upscaler modes, sharpest first: each renders fewer pixels than the one before.
         let modes = setting("upscaler_mode").choices;
-        let names: Vec<&str> = modes.iter().map(|c| c.text).collect();
-        assert_eq!(names, ["native", "quality", "balanced", "performance", "ultra performance"]);
         assert!(modes.windows(2).all(|w| w[0].value > w[1].value));
-        assert_eq!(modes[0].value, 1.0);
-        assert!((modes[1].value - 2.0 / 3.0).abs() < 1e-12, "quality is the title's two thirds");
+        let named: Vec<(&str, f64)> = modes.iter().filter(|c| is_mode(c)).map(|c| (c.text, c.value)).collect();
+        // (Quality is the title's two thirds, not 0.67.)
+        assert_eq!(named, [("native", 1.0), ("quality", 2.0 / 3.0), ("balanced", 0.58), ("performance", 0.5), ("ultra performance", 1.0 / 3.0)]);
+        // Every whole percentage once, by its mode's name where it is one's.
+        assert_eq!(modes.iter().rev().map(render_percent).collect::<Vec<_>>(), RENDER_PERCENTS.collect::<Vec<_>>());
+        for n in RENDER_PERCENTS {
+            let c = &modes[render_choice(n).expect("a choice")];
+            assert!(is_mode(c) || c.text == format!("{n}%") && c.value == f64::from(n) / 100.0, "{n}");
+        }
+        assert_eq!((render_choice(32), render_choice(101)), (None, None));
 
         // Texture detail: full, then levels down, in order.
         let textures = setting("texture_detail").choices;
@@ -1055,11 +1116,17 @@ mod table_tests {
         );
 
         // The world-load scales rise step by step and pass through 100% = the title's own.
-        for key in ["draw_scale", "crowd_density", "traffic_density", "field_of_view"] {
+        for key in ["draw_scale", "crowd_density", "traffic_density"] {
             let choices = setting(key).choices;
             assert!(choices.windows(2).all(|w| w[0].value < w[1].value), "{key}");
             let full = choices.iter().find(|c| c.text == "100%").expect("100% is offered");
             assert_eq!(full.value, 1.0, "{key}");
         }
+        // The view's width: from 70 degrees in steps of 5, the title's own among them.
+        let view = setting("field_of_view");
+        assert_eq!(view.choices.iter().map(|c| c.value).collect::<Vec<_>>(), (14..=21).map(|n| f64::from(n) * 5.0).collect::<Vec<_>>());
+        assert!(view.choices.iter().all(|c| c.text == c.value.to_string()));
+        assert_eq!(view.target.layer_default(), Some("80"));
+        assert_eq!(OWN_VIEW, 80.0);
     }
 }

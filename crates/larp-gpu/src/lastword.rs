@@ -160,6 +160,12 @@ impl Report {
         (record(&head, &k.lines), k.code)
     }
 
+    /// The record as it stands: its first line is the whole one's.
+    fn so_far(&self) -> String {
+        let k = self.known();
+        format!("{}\n  (written ahead: this report had come to {})", record(&k.head, &k.lines), k.at)
+    }
+
     /// Until the limit of the report under way, which may move meanwhile.
     fn wait_limit(&self) {
         let mut k = self.known();
@@ -210,6 +216,11 @@ pub(crate) fn keep(lines: Vec<String>, places: Places) {
     (k.lines, k.places) = (lines, places);
 }
 
+/// A line of the record before those of [`keep`].
+pub(crate) fn add_first(line: String) {
+    REPORT.known().lines.insert(0, line);
+}
+
 /// Where the card's lists are in the report under way.
 pub(crate) fn places() -> Places {
     REPORT.known().places.clone()
@@ -224,6 +235,15 @@ pub(crate) fn head(text: &str, code: u32) {
 /// What the report is at from now on.
 pub(crate) fn at(what: &'static str) {
     REPORT.known().at = what;
+}
+
+/// The record with what there is so far goes to the disk, in the place of an earlier one; the whole one takes its place.
+pub(crate) fn ahead() {
+    if REPORT.written.load(Ordering::Acquire) {
+        return;
+    }
+    let text = REPORT.so_far();
+    crate::host::keep_ahead(&text);
 }
 
 /// The report waits for something that takes up to `more`.
@@ -429,6 +449,36 @@ mod tests {
         assert_eq!(report.known().head, format!("thread {}", mine[0]), "the others add nothing");
         assert_eq!(report.claim(mine[0], "again", 0, Instant::now()), Claim::Again);
         assert_eq!(report.claim(99, "late", 0, Instant::now()), Claim::Others);
+    }
+
+    /// The thread that presents, with the presenter in its hand, and a submission find the loss at
+    /// once: one record, by whichever came first, and neither waits for the other.
+    #[test]
+    fn a_present_and_a_submission_that_meet_the_loss_give_one_record() {
+        for _ in 0..64 {
+            let (report, presenter, go) = (Report::new(), Mutex::new(()), std::sync::Barrier::new(2));
+            let says = |n: u32, what: &str| {
+                go.wait();
+                let mine = report.claim(n, what, 0x887A_0005, Instant::now()) == Claim::Mine;
+                (mine, mine && report.writes())
+            };
+            let begun = Instant::now();
+            let done = std::thread::scope(|s| {
+                let presents = s.spawn(|| {
+                    let _held = presenter.lock().unwrap();
+                    says(1, "the swap chain's Present said 0x887a0005")
+                });
+                let submits = s.spawn(|| says(2, "host GPU device removed after a submission of 3 lists"));
+                [presents.join().unwrap(), submits.join().unwrap()]
+            });
+            assert!(begun.elapsed() < Duration::from_secs(2));
+            assert_eq!(done.iter().filter(|d| d.0).count(), 1);
+            assert_eq!(done.iter().filter(|d| d.1).count(), 1);
+            let present = done[0].0;
+            assert_eq!(report.known().head.starts_with("the swap chain's Present"), present, "the first one's words");
+        }
+        let said = headline("the swap chain's Present said 0x887a0005", true, 7, "render");
+        assert_eq!(said, "host GPU device removed, first met by thread 7 \"render\", where the swap chain's Present said 0x887a0005");
     }
 
     /// The owner hangs in the driver: the record has what was known before, and where it stood.

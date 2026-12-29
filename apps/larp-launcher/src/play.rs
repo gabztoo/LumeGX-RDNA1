@@ -396,13 +396,16 @@ const AGILITY: u16 = 620;
 /// An ordered list of `key = value` choices.
 pub type Values = Vec<(&'static str, String)>;
 
-fn mode_of(upscaler: &str, prefix: &str) -> Option<&'static str> {
-    let mode = upscaler.strip_prefix(prefix)?;
-    crate::profiles::MODES.into_iter().find(|m| *m == mode)
+/// The upscaler's mode, or its render size of its own in percent.
+fn mode_of<'a>(upscaler: &'a str, prefix: &str) -> Option<&'a str> {
+    upscaler.strip_prefix(prefix).filter(|mode| crate::profiles::mode_percent(mode).is_some())
 }
 
 /// The pictures a second MVFG can be asked to reach.
 pub const FG_TARGETS: [&str; 3] = ["30", "40", "60"];
+
+/// The rates of the real frame cap, beside off, as F10 has them.
+pub const REAL_CAPS: std::ops::RangeInclusive<u32> = 15..=60;
 
 /// MVFG's multipliers in tenths: 1.1x to 4x.
 pub const FG_TENTHS: std::ops::RangeInclusive<u32> = 11..=40;
@@ -419,14 +422,19 @@ pub fn fg_tenths(rate: &str) -> Option<u32> {
 
 /// Whether MVFG takes `rate`: a multiplier (`1.2x`) or pictures a second to reach (`auto 30`).
 fn fg_rate(rate: &str) -> bool {
-    fg_tenths(rate).is_some() || rate.strip_prefix("auto ").is_some_and(|n| FG_TARGETS.contains(&n))
+    fg_tenths(rate).is_some() || fg_target(rate)
+}
+
+/// Whether `rate` is pictures a second to reach (`auto 30`), which MVFG and FSR take.
+fn fg_target(rate: &str) -> bool {
+    rate.strip_prefix("auto ").is_some_and(|n| FG_TARGETS.contains(&n))
 }
 
 /// A frame-generation choice as the picker names it (`dlss 4x` is "DLSS 4\u{d7}").
 pub fn fg_label(choice: &str) -> String {
     match choice.split_once(' ') {
         Some(("dlss", n)) => format!("DLSS {}", n.replace('x', "\u{d7}")),
-        Some(("fsr", n)) => format!("FSR {}", n.replace('x', "\u{d7}")),
+        Some(("fsr", n)) => format!("FSR {}", n.replace('x', "\u{d7}").replace("auto", "Auto")),
         Some(("mvfg", n)) => format!("MVFG {}", n.replace('x', "\u{d7}").replace("auto", "Auto")),
         Some(("xess", n)) => format!("Intel XeSS {}", n.replace('x', "\u{d7}")),
         Some(("helixsr", n)) => format!("HelixSR {}", n.replace('x', "\u{d7}")),
@@ -444,7 +452,8 @@ pub fn fg_label(choice: &str) -> String {
 /// is then left as requested.
 pub fn fg_actual(choice: &str, nvidia: bool, intel: Option<bool>, xess_runtime: bool, upscaler: bool, helix: bool) -> (String, Option<&'static str>) {
     let known = matches!(choice, "off" | "fsr 2x" | "fsr 3x" | "fsr 4x" | "dlss 2x" | "dlss 3x" | "dlss 4x" | "xess 2x" | "xess 3x" | "xess 4x" | HELIX_FG)
-        || choice.strip_prefix("mvfg ").is_some_and(fg_rate);
+        || choice.strip_prefix("mvfg ").is_some_and(fg_rate)
+        || choice.strip_prefix("fsr ").is_some_and(fg_target);
     if !known {
         return ("off".into(), Some("not a frame-generation choice this launcher knows"));
     }
@@ -488,6 +497,8 @@ fn frame_generation_on(file: &mut Values, choice: &str, nvidia: bool, helix: boo
         "dlss 4x" => ("mvfg", "4x"),
         HELIX_FG if helix => ("helixsr", "2x"),
         _ if let Some(rate) = choice.strip_prefix("mvfg ").filter(|r| fg_rate(r)) => ("mvfg", rate),
+        // (The layer makes 2x of it where AMD's DLL is not the version it knows, and says so.)
+        _ if let Some(rate) = choice.strip_prefix("fsr ").filter(|r| fg_target(r)) => ("fsr", rate),
         _ => {
             if !nvidia {
                 file.push(("frame_generator", "fsr".into()));
@@ -591,6 +602,8 @@ pub fn menu_choices(s: &Settings, layer: Option<&Layer>) -> (Values, Values) {
     file.push(("language", if s.get("language") == "auto" { "default".into() } else { s.get("language").into() }));
     file.push(("resolution", s.get("resolution").into()));
     file.push(("frame_rate", s.get("frame_rate").into()));
+    // The default as no choice, so that nothing of the launcher's fixes the F10 row.
+    file.push(("real_frame_cap", match s.get("real_frame_cap") { "off" => "default", v => v }.into()));
     // A DLSS choice with no DLSS here (neither NVIDIA's DLL nor HelixSR's, or another card now): the
     // same mode by FSR.
     let mut up = s.get("upscaler").to_owned();
@@ -652,8 +665,8 @@ pub fn menu_choices(s: &Settings, layer: Option<&Layer>) -> (Values, Values) {
     file.push(("darner_mouse", if s.get("keyboard") == "darner" { "on" } else { "off" }.into()));
     // The default as no choice, so that nothing of the launcher's fixes the F10 row.
     file.push(("shader_notice", match s.get("shader_notice") { v @ ("off" | "always") => v, _ => "default" }.into()));
-    // The same for the light, which the console's profile may have chosen.
-    file.push(("lighting", if s.on("simple_light") { "simple" } else { "default" }.into()));
+    // The same for the light: `default` leaves it to the card's memory, `normal` is the ray-traced light chosen.
+    file.push(("lighting", match s.get("simple_light") { "on" => "simple", "never" => "normal", _ => "default" }.into()));
     file.push(("borderless", if s.get("window_mode") == "windowed" { "off" } else { "on" }.into()));
     menu.push(("prompts", s.get("prompts").into()));
     menu.push(("controls", s.get("input").into()));
@@ -684,6 +697,8 @@ const CONTROL_OPTIONS: &[&str] = &[
     "profile",
     "enabled",
     "sensitivity",
+    // The older name of the same: the game takes either, this one where the other is not there.
+    "mouse_sensitivity",
     "invert_y",
     "wheel_invert",
     "vehicle_auto_center",
@@ -694,6 +709,35 @@ const CONTROL_OPTIONS: &[&str] = &[
     "stick_drag_range",
     "flight_mouse",
 ];
+
+/// The values of `controls.ini` as the game reads them (`parse_ini_text` in larp's built-in
+/// keyboard): what follows a `;` or `#` on a line is a comment, a key with no value is not there.
+fn control_values(path: &Path) -> std::collections::HashMap<String, String> {
+    let mut out = std::collections::HashMap::new();
+    let Ok((text, _)) = read_ini(path) else { return out };
+    for line in text.trim_start_matches('\u{FEFF}').lines() {
+        let code = line.split([';', '#']).next().unwrap_or_default().trim();
+        if !code.starts_with('[')
+            && let Some((k, v)) = code.split_once('=')
+            && !k.trim().is_empty()
+            && !v.trim().is_empty()
+        {
+            out.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
+        }
+    }
+    out
+}
+
+/// The profile `controls.ini` names, as the game takes its names: any case, and `default` for
+/// Modern PC. None where it names none the game knows.
+fn profile_in(values: &std::collections::HashMap<String, String>) -> Option<&'static str> {
+    match values.get("profile")?.to_ascii_lowercase().as_str() {
+        "classic" => Some("classic"),
+        "modern" | "default" => Some("modern"),
+        "custom" => Some("custom"),
+        _ => None,
+    }
+}
 
 /// The keyboard's scheme chosen (`keyboard`), as the built-in keyboard takes it: its profile in
 /// `controls.ini` ([`controls_ini`]). Classic or Modern PC where the file has another: every key
@@ -707,8 +751,9 @@ pub fn apply_keyboard(s: &Settings, layer: &Layer) -> std::io::Result<bool> {
     };
     let path = controls_ini(layer);
     let (text, encoding) = read_ini(&path)?;
-    let values = ini_values(&path);
-    if values.get("profile").map(String::as_str) == Some(profile) {
+    let values = control_values(&path);
+    let named = profile_in(&values);
+    if named == Some(profile) {
         return Ok(false);
     }
     let is_key = |line: &str| {
@@ -720,7 +765,7 @@ pub fn apply_keyboard(s: &Settings, layer: &Layer) -> std::io::Result<bool> {
     };
     let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
     // The player's own keys: under Custom, or in a file that names no profile.
-    let own = matches!(values.get("profile").map(String::as_str), Some("custom") | None);
+    let own = named == Some("custom") || !values.contains_key("profile");
     let kept = path.with_file_name("controls.custom.ini");
     let mut options = Values::new();
     if profile != "custom" && lines.iter().any(|l| is_key(l)) {
@@ -731,6 +776,10 @@ pub fn apply_keyboard(s: &Settings, layer: &Layer) -> std::io::Result<bool> {
         // Back to Custom: the keys it had, with the options as they are now.
         lines = text.lines().map(str::to_owned).collect();
         options = CONTROL_OPTIONS.iter().filter(|k| **k != "profile").filter_map(|k| Some((*k, values.get(*k)?.clone()))).collect();
+        // Under its older name alone it would not count beside a `sensitivity` of the kept file.
+        if !values.contains_key("sensitivity") && let Some(v) = values.get("mouse_sensitivity") {
+            options.push(("sensitivity", v.clone()));
+        }
     }
     options.push(("profile", profile.to_owned()));
     let mut out = lines.join("\r\n");
@@ -748,7 +797,7 @@ pub fn apply_keyboard(s: &Settings, layer: &Layer) -> std::io::Result<bool> {
 /// Another folder's `controls.ini`, `from`, for a layer that has no keys of the player's yet.
 pub fn import_keys(from: &Path, layer: &Layer) {
     let to = controls_ini(layer);
-    let has_keys = |p: &Path| ini_values(p).keys().any(|k| !CONTROL_OPTIONS.contains(&k.as_str()));
+    let has_keys = |p: &Path| control_values(p).keys().any(|k| !CONTROL_OPTIONS.contains(&k.as_str()));
     if from.is_file() && !has_keys(&to) {
         let _ = std::fs::copy(from, to);
     }
@@ -835,6 +884,9 @@ pub(crate) fn ini_values(path: &Path) -> std::collections::HashMap<String, Strin
 /// The limits of the textures' memory the launcher offers beside off and auto, as F10 has them.
 pub const TEXTURE_MEMORY: [&str; 6] = ["400 MB", "600 MB", "800 MB", "1000 MB", "1200 MB", "1500 MB"];
 
+/// The strengths of the upscaler's sharpening, as F10 has them.
+pub const SHARPENING: [&str; 14] = ["0.1", "0.2", "0.3", "0.4", "0.5", "0.6", "0.7", "0.8", "0.9", "1", "1.25", "1.5", "1.75", "2"];
+
 /// The mouse sensitivities the launcher offers.
 pub const MOUSE_SENS: [&str; 6] = ["0.5", "0.75", "1.0", "1.25", "1.5", "2.0"];
 
@@ -848,6 +900,7 @@ const HELD: &[&[&str]] = &[
     &["f.language"],
     &["f.resolution"],
     &["f.frame_rate"],
+    &["f.real_frame_cap"],
     &["f.lod_scale"],
     &["f.upscaler", "f.upscaler_mode"],
     &["f.upscaler_sharpening"],
@@ -877,7 +930,7 @@ fn held(layer: &Layer, id: &str) -> Held {
     let data = layer.home.join("data").join(id);
     let mut all = Held::new();
     for (place, values) in
-        [("f", ini_values(&data.join("settings.ini"))), ("m", ini_values(&data.join("menu_style.ini"))), ("c", ini_values(&controls_ini(layer)))]
+        [("f", ini_values(&data.join("settings.ini"))), ("m", ini_values(&data.join("menu_style.ini"))), ("c", control_values(&controls_ini(layer)))]
     {
         for (k, v) in values {
             let key = format!("{place}.{k}");
@@ -945,6 +998,12 @@ fn mouse_to_write(s: &Settings, layer: &Layer, id: &str) -> Values {
     values
 }
 
+/// The error with the file it is about.
+fn naming(path: &Path, e: &std::io::Error) -> String {
+    let (path, e) = (path.display().to_string(), e.to_string());
+    if e.contains(&path) { e } else { format!("{path}: {e}") }
+}
+
 /// Writes PLAY's choices into the files of the title `id`, and notes them in `s`.
 fn write_choices(s: &mut Settings, layer: &Layer, id: &str) -> std::io::Result<()> {
     texture_step(s, layer, id);
@@ -964,10 +1023,14 @@ fn write_choices(s: &mut Settings, layer: &Layer, id: &str) -> std::io::Result<(
         file.retain(|(k, _)| *k != "texture_memory");
         file.push(("texture_memory", mine.into()));
     }
-    set_ini_values(&data.join("settings.ini"), &file)?;
-    set_ini_values(&data.join("menu_style.ini"), &menu)?;
+    // Each for itself: one that cannot be written does not keep the others from it.
+    let mut all = vec![(data.join("settings.ini"), file), (data.join("menu_style.ini"), menu)];
     if !mouse.is_empty() {
-        set_ini_values(&controls_ini(layer), &mouse)?;
+        all.push((controls_ini(layer), mouse));
+    }
+    let failed: Vec<_> = all.iter().filter_map(|(path, values)| set_ini_values(path, values).err().map(|e| naming(path, &e))).collect();
+    if !failed.is_empty() {
+        return Err(std::io::Error::other(failed.join("\n")));
     }
     let want = wanted(s, layer);
     note_seen(s, layer, id, &want);
@@ -1036,7 +1099,7 @@ pub fn reset(s: &mut Settings, layer: Option<&Layer>) -> Result<usize, String> {
     let files: Vec<std::path::PathBuf> =
         titles.iter().flat_map(|t| ["settings.ini", "menu_style.ini"].map(|f| data.join(t).join(f))).collect();
     let keys = controls_ini(layer);
-    let had = ini_values(&keys);
+    let had = control_values(&keys);
     let mouse: Values = [("sensitivity", "1.0"), ("mouse_sensitivity", "1.0"), ("invert_y", "0")]
         .into_iter()
         .filter(|(k, v)| had.get(*k).is_some_and(|now| now != v))
@@ -1067,19 +1130,25 @@ pub fn reset(s: &mut Settings, layer: Option<&Layer>) -> Result<usize, String> {
 /// The built-in keyboard's scheme by its file: its profile, else Classic PC (the layer's default)
 /// unless the file binds keys.
 fn keys_scheme(layer: &Layer) -> String {
-    let controls = ini_values(&controls_ini(layer));
-    match controls.get("profile").map(String::as_str) {
-        Some(p @ ("classic" | "modern" | "custom")) => p.to_owned(),
+    let controls = control_values(&controls_ini(layer));
+    match profile_in(&controls) {
+        Some(p) => p.to_owned(),
         _ if controls.keys().all(|k| CONTROL_OPTIONS.contains(&k.as_str())) => "classic".to_owned(),
         _ => "custom".to_owned(),
     }
+}
+
+/// Simple lighting switched off, on a card of so many GB: a choice where the card itself would ask for it, or is not known;
+/// elsewhere the same as none, so that a profile stays the one chosen.
+pub fn no_simple_light(vram_gb: Option<f64>) -> &'static str {
+    if vram_gb.is_some_and(|gb| gb >= crate::profiles::SMALL_CARD_GB) { "auto" } else { "never" }
 }
 
 /// The launcher's choices that F10 has too, beside the ones of [`HELD`]'s files: its built-in
 /// defaults put back these as well, which it cannot itself, as PLAY gives them by the command
 /// line and by variables.
 const F10_HAS: &[&str] = &[
-    "console", "title_options", "window_mode", "resolution", "frame_rate", "exposure", "upscaler", "sharpening", "frame_generation", "fg_queue",
+    "console", "title_options", "window_mode", "resolution", "frame_rate", "real_frame_cap", "exposure", "upscaler", "sharpening", "frame_generation", "fg_queue",
     "texture_detail", "texture_memory", "stream_budget", "world_lod", "draw_scale", "crowd_density", "traffic_density", "simple_light",
     "input", "mouse_sens", "invert_y", "prompts", "ds_triggers", "first_person", "perf_panel", "shader_notice",
 ];
@@ -1096,7 +1165,7 @@ fn setting_defaults(layer: &Layer) -> String {
 /// What the game's own files hold of the launcher's choices ([`menu_choices`] in reverse): a
 /// change made in the F10 menu, which writes them while the game runs, is taken into `s`, so
 /// that the launcher shows it and PLAY does not write it back over. A value the launcher has no
-/// choice for (a sharpening of 0.3, a resolution it does not list) leaves the launcher's
+/// choice for (a sharpening of 0.35, a resolution it does not list) leaves the launcher's
 /// own, and PLAY leaves it in the file ([`to_write`]). `default` in the world's load is `keep`, so
 /// that a profile's value does not come back; in the options PS5 Pro holds it is no choice of the
 /// player's, and they stay held. Intel XeSS frame generation, which the game's files do not hold,
@@ -1156,17 +1225,26 @@ pub fn sync_from_game(s: &mut Settings, layer: Option<&Layer>) -> Vec<&'static s
     if let Some(v) = get(&file, "frame_rate").filter(|v| matches!(*v, "30" | "40" | "60")) {
         put(s, "frame_rate", v.to_owned());
     }
+    if let Some(v) = get(&file, "real_frame_cap") {
+        // Match the game's named choices and numeric equivalents in settings.ini.
+        let number = v.parse::<f64>().ok();
+        if v.eq_ignore_ascii_case("default") || v.eq_ignore_ascii_case("off") || number.is_some_and(|n| n.abs() < 1e-4) {
+            put(s, "real_frame_cap", "off".to_owned());
+        } else if let Some(n) = REAL_CAPS.into_iter().find(|&n| number.is_some_and(|v| (f64::from(n) - v).abs() < 1e-4)) {
+            put(s, "real_frame_cap", n.to_string());
+        }
+    }
     if s.get("world_lod") != "keep" && let Some(v) = get(&file, "lod_scale") {
         put(s, "world_lod", if matches!(v, "0.5" | "default") { v } else { "keep" }.to_owned());
     }
-    match (get(&file, "upscaler"), get(&file, "upscaler_mode")) {
-        (Some(up @ ("fsr" | "dlss" | "xess")), Some(mode)) if mode_of(&format!("x {mode}"), "x ").is_some() => {
-            put(s, "upscaler", format!("{up} {mode}"));
+    match (get(&file, "upscaler"), get(&file, "upscaler_mode").and_then(crate::profiles::mode_percent)) {
+        (Some(up @ ("fsr" | "dlss" | "xess")), Some(n)) => {
+            put(s, "upscaler", format!("{up} {}", crate::profiles::mode_at(n)));
         }
         (Some("off"), _) => put(s, "upscaler", "game taa".to_owned()),
         _ => {}
     }
-    if let Some(v) = get(&file, "upscaler_sharpening").filter(|v| matches!(*v, "default" | "off" | "0.2" | "0.4" | "0.6" | "0.8" | "1" | "1.25" | "1.5" | "1.75" | "2")) {
+    if let Some(v) = get(&file, "upscaler_sharpening").filter(|v| matches!(*v, "default" | "off") || SHARPENING.contains(v)) {
         put(s, "sharpening", v.to_owned());
     }
     match (get(&file, "frame_generation"), get(&file, "frame_generator")) {
@@ -1178,6 +1256,7 @@ pub fn sync_from_game(s: &mut Settings, layer: Option<&Layer>) -> Vec<&'static s
             put(s, "frame_generation", format!("{g} {n}"));
         }
         (Some(n), Some("mvfg")) if fg_rate(n) => put(s, "frame_generation", format!("mvfg {n}")),
+        (Some(n), Some("fsr")) if fg_target(n) => put(s, "frame_generation", format!("fsr {n}")),
         // (A rate only MVFG makes, left from it: the others make the next whole one of it.)
         (Some(n), Some(g @ ("fsr" | "dlss"))) if fg_rate(n) => {
             put(s, "frame_generation", format!("{g} {}x", fg_tenths(n).map_or(2, |t| t.div_ceil(10))));
@@ -1287,7 +1366,8 @@ pub fn sync_from_game(s: &mut Settings, layer: Option<&Layer>) -> Vec<&'static s
         _ => {}
     }
     match get(&file, "lighting") {
-        Some("default" | "normal" | "0") => put(s, "simple_light", "off".to_owned()),
+        Some("default") => put(s, "simple_light", "auto".to_owned()),
+        Some("normal" | "0") => put(s, "simple_light", no_simple_light(card().map(|c| c.1)).to_owned()),
         Some("simple" | "1") => put(s, "simple_light", "on".to_owned()),
         _ => {}
     }
@@ -1428,6 +1508,7 @@ pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
             ("resolution", "LARP_RESOLUTION"),
             ("upscaler", "LARP_UPSCALER"),
             ("frame_rate", "LARP_FRAME_RATE"),
+            ("real_frame_cap", "LARP_REAL_FRAME_CAP"),
             ("output", "LARP_HDR"),
             ("upscaler_sharpening", "LARP_SHARPENING"),
             ("exposure", "LARP_EXPOSURE"),
@@ -1450,8 +1531,9 @@ pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
         for (k, v) in file.iter().chain(menu.iter()) {
             if *k == "upscaler_mode" {
                 // The mode's own name: the layer takes it exactly
-                // (quality is 2/3, not 0.667), ultra performance too.
-                if !crate::profiles::MODES.contains(&v.as_str()) {
+                // (quality is 2/3, not 0.667), ultra performance too;
+                // or its percentage.
+                if crate::profiles::mode_percent(v).is_none() {
                     continue;
                 }
                 set(&mut e, "LARP_UPSCALER_SCALE", v.clone());
@@ -1528,10 +1610,14 @@ pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
     if s.on("discord") {
         set(&mut e, "LARP_DISCORD", "1".into());
     }
+    // Last: what it needs stands over the player's own.
+    if crate::rdnative::on(s, Some(layer)) {
+        crate::rdnative::add_to(&mut e);
+    }
     e
 }
 
-/// Whether smoother frame generation has something to do with the frame generation that `choice`
+/// Whether the separate queue for frame generation has something to do with the frame generation that `choice`
 /// runs as here ([`fg_actual`]): all that show their pictures through the layer (DLSS, FSR, MVFG, HelixSR), not Intel's.
 pub fn fg_queue_applies(actual: &str) -> bool {
     ["dlss ", "fsr ", "mvfg ", "helixsr "].iter().any(|g| actual.starts_with(g))
@@ -1578,6 +1664,13 @@ pub fn mfg_missing(s: &Settings, layer: &Layer) -> Option<std::path::PathBuf> {
 /// The file the game keeps its achievements in; none while the game folder is not known.
 pub fn achievements_file(s: &Settings, layer: Option<&Layer>) -> Option<std::path::PathBuf> {
     Some(layer?.home.join("data").join(crate::paths::title_id(s.get("game_dir"))?).join(larp_achievements::FILE))
+}
+
+/// What asks `larp.exe` for the language of Windows, in front of its command: nothing written in
+/// `settings.ini` is English there. No variable, which would hold F10's own language row where it is;
+/// a language picked in F10 goes before this.
+fn language_arguments(s: &Settings) -> &'static [&'static str] {
+    if s.get("language") == "auto" { &["--lang", "auto"] } else { &[] }
 }
 
 /// The game's command line after `larp.exe`.
@@ -1654,29 +1747,190 @@ pub fn share(layer: &Layer, game_dir: &str, file: &Path, export: bool, lang: &st
 /// The log of the run before is kept beside it if that run ended badly
 /// (`larp_core::runlog`). The game's process: `larp.exe` is the game itself (it starts no other), so it ends when the
 /// game does. What the files hold is noted in `s` (`game_seen`), for the caller to save.
-pub fn start(s: &mut Settings, layer: &Layer) -> anyhow::Result<std::process::Child> {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+///
+/// The error is [`Running`] where this folder's game runs by now: started by another window since
+/// the caller looked, and [`Starting`] where another window is still at it. Nothing of its files is
+/// touched then. It is [`Unwritten`] where the choices could not be written to the game's files, and
+/// [`Broken`] while one of them is only partly there. `go` is what the player said to the first ones.
+pub fn start(s: &mut Settings, layer: &Layer, go: Go) -> anyhow::Result<std::process::Child> {
+    start_unless(s, layer, go, std::time::Duration::from_secs(10), &|| crate::paths::game_processes_of(&layer.exe))
+}
+
+/// What the player agreed to for one start ([`start`]).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Go {
+    /// With what the game's settings files hold, where they cannot be written ([`Unwritten`]).
+    pub old_settings: bool,
+    /// Though another window has not done with its start ([`Starting`]).
+    pub past_start: bool,
+    /// Though a settings file may be cut short ([`Broken`]).
+    pub past_cut: bool,
+}
+
+/// Another window has been starting this folder's game for a while, which does not run yet ([`start`]).
+#[derive(Debug)]
+pub struct Starting;
+
+impl std::fmt::Display for Starting {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("another window is starting the game")
+    }
+}
+
+impl std::error::Error for Starting {}
+
+/// Files of this folder whose writing was cut short, and the good ones not put back yet
+/// (`crate::keptcopy`): the game reads them only at the player's word ([`start`]).
+#[derive(Debug)]
+pub struct Broken(String);
+
+impl std::fmt::Display for Broken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Broken {}
+
+/// Puts back what was cut short; [`Broken`] while that fails for a file of this folder, or another
+/// window does not get done with writing one of the title `id`. With `past` it is tried once, and what
+/// is left is returned.
+fn put_right(layer: &Layer, id: Option<&str>, past: bool) -> Result<Vec<std::path::PathBuf>, Broken> {
+    let places = crate::keptcopy::places();
+    let absolute = |path: &Path| std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let (home, keys) = (absolute(&layer.home), absolute(&controls_ini(layer)));
+    let mut files = vec![keys.clone()];
+    files.extend(id.into_iter().flat_map(|id| ["settings.ini", "menu_style.ini"].map(|name| home.join("data").join(id).join(name))));
+    // (A write takes a moment.)
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(1);
+    loop {
+        let mut broken = crate::keptcopy::mend(&places);
+        broken.retain(|path| path.starts_with(&home) || *path == keys);
+        broken.extend(files.iter().filter(|path| crate::keptcopy::waits(path, &places)).cloned());
+        broken.sort();
+        broken.dedup();
+        if broken.is_empty() || past {
+            return Ok(broken);
+        }
+        if std::time::Instant::now() >= until {
+            return Err(Broken(broken.iter().map(|path| path.display().to_string()).collect::<Vec<_>>().join("\n")));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+/// Settings files of the game could not be written ([`start`]): which, and why. They are as they were.
+#[derive(Debug)]
+pub struct Unwritten(String);
+
+impl std::fmt::Display for Unwritten {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Unwritten {}
+
+/// This folder's game runs already ([`start`]).
+#[derive(Debug)]
+pub struct Running;
+
+impl std::fmt::Display for Running {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the game of this folder is running")
+    }
+}
+
+impl std::error::Error for Running {}
+
+fn start_unless(
+    s: &mut Settings,
+    layer: &Layer,
+    go: Go,
+    wait: std::time::Duration,
+    running: &dyn Fn() -> Vec<u32>,
+) -> anyhow::Result<std::process::Child> {
+    // Until its process is there, which the next one to start finds.
+    let one = crate::recovery::hold_start(&layer.home, if go.past_start { std::time::Duration::ZERO } else { wait });
+    if !running().is_empty() {
+        return Err(Running.into());
+    }
+    if one.is_err() && !go.past_start {
+        return Err(Starting.into());
+    }
+    let game = prepared(s, layer, go, running);
+    match &game {
+        // It runs from the files beside it now.
+        Ok(_) => crate::rdnative::release(&layer.bin),
+        Err(_) if !crate::paths::game_running() => {
+            crate::rdnative::put_away(&layer.bin);
+        }
+        Err(_) => {}
+    }
+    drop(one);
+    game
+}
+
+fn prepared(s: &mut Settings, layer: &Layer, go: Go, running: &dyn Fn() -> Vec<u32>) -> anyhow::Result<std::process::Child> {
     // Not from files an update is moving.
     let _files = crate::recovery::hold(&layer.home, std::time::Duration::from_secs(20))?;
+    // (That may have taken a while.)
+    if !running().is_empty() {
+        return Err(Running.into());
+    }
     for d in ["data", "cache", "logs"] {
         std::fs::create_dir_all(layer.home.join(d))?;
     }
-    apply_keyboard(s, layer)?;
+    // The experimental driver extension's DLLs beside `larp.exe`, or none left of an earlier run.
+    let extension = crate::rdnative::on(s, Some(layer));
+    if extension {
+        crate::rdnative::place(&layer.bin).map_err(|stop| anyhow::anyhow!("RDNative: {stop:?}"))?;
+    } else if !crate::paths::game_running() {
+        anyhow::ensure!(crate::rdnative::put_away(&layer.bin), "RDNative: d3d12.dll");
+    }
+    start_from(s, layer, extension, go)
+}
+
+/// [`start`], once the files beside `larp.exe` are as they are to be: `extension` says whether the experimental driver
+/// extension's are there.
+fn start_from(s: &mut Settings, layer: &Layer, extension: bool, go: Go) -> anyhow::Result<std::process::Child> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let id = crate::paths::title_id(s.get("game_dir"));
-    if let Some(id) = &id {
-        write_choices(s, layer, id)?;
+    // Before they are read, and again after they were written.
+    let mut cut = put_right(layer, id.as_deref(), go.past_cut)?;
+    let keys = apply_keyboard(s, layer).err().map(|e| naming(&controls_ini(layer), &e));
+    let choices = id.as_ref().and_then(|id| write_choices(s, layer, id).err()).map(|e| e.to_string());
+    cut.extend(put_right(layer, id.as_deref(), go.past_cut)?);
+    cut.sort();
+    cut.dedup();
+    // (Up to 1.0.16 the game did not start then. What stands in its files is good all the same.)
+    let unwritten: Vec<_> = keys.into_iter().chain(choices).collect();
+    if !unwritten.is_empty() && !go.old_settings {
+        return Err(Unwritten(unwritten.join("\n")).into());
     }
     let env = environment(s, layer, id.is_some(), &crate::paths::stamp_now());
     let logs = layer.home.join("logs");
     // The last run's log stays if that run ended badly: its crash record names it.
     larp_core::runlog::keep_if_bad(&logs);
+    crate::rdnative::drop_logs(&logs, extension);
     let mut err = std::fs::File::create(logs.join("play.log"))?;
     // What was chosen, at the head of the log; the game writes on behind it.
     let _ = std::io::Write::write_fmt(&mut err, format_args!("{}\n", disclosure(s, layer)));
+    let _ = std::io::Write::write_fmt(&mut err, format_args!("{}\n", crate::gamefiles::note(s.get("game_dir"))));
     if let Some(note) = crate::recovery::build_note(&layer.exe) {
         let _ = std::io::Write::write_fmt(&mut err, format_args!("{note}\n"));
     }
+    for path in &cut {
+        let _ = std::io::Write::write_fmt(&mut err, format_args!("launcher       warning: a settings file may be cut short, started all the same at the player's word: {}\n", path.display()));
+    }
+    for e in unwritten.iter().flat_map(|e| e.lines()) {
+        let _ = std::io::Write::write_fmt(&mut err, format_args!("launcher       warning: a settings file could not be written and is as before: {e}\n"));
+    }
+    if let Some(note) = crate::rdnative::head_note(s, layer, extension) {
+        let _ = std::io::Write::write_fmt(&mut err, format_args!("{note}\n"));
+    }
+    s.set("rdnative_ran", if extension { crate::paths::unix_now().to_string() } else { "0".to_owned() });
     if let Some(note) = texture_note(s) {
         let _ = std::io::Write::write_fmt(&mut err, format_args!("{note}\n"));
     }
@@ -1685,7 +1939,7 @@ pub fn start(s: &mut Settings, layer: &Layer) -> anyhow::Result<std::process::Ch
     }
     let out = std::fs::File::create(logs.join("play-out.log"))?;
     let mut cmd = std::process::Command::new(&layer.exe);
-    cmd.args(arguments(s)).current_dir(&layer.home).stdout(out).stderr(err).creation_flags(CREATE_NO_WINDOW);
+    cmd.args(language_arguments(s)).args(arguments(s)).current_dir(&layer.home).stdout(out).stderr(err).creation_flags(CREATE_NO_WINDOW);
     // The launcher's own LARP_* variables are not passed on: only what it sets.
     for (k, _) in std::env::vars_os() {
         if k.to_string_lossy().to_ascii_uppercase().starts_with("LARP_") {
@@ -1712,6 +1966,15 @@ pub(crate) use tests::write_dll as write_test_dll;
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn the_automatic_language_is_asked_for_and_a_picked_one_is_in_the_file() {
+        let language = |s: &Settings| menu_choices(s, None).0.into_iter().find(|(k, _)| *k == "language").unwrap().1;
+        let mut s = Settings::default();
+        assert_eq!((language_arguments(&s), language(&s).as_str()), (&["--lang", "auto"][..], "default"));
+        s.set("language", "es");
+        assert_eq!((language_arguments(&s), language(&s).as_str()), (&[][..], "es"));
+    }
 
     /// A whole PE32+ x86-64 DLL, as `dll_ok` takes one: headers and one section in the file.
     pub(crate) fn write_dll(path: &Path) {
@@ -1745,6 +2008,179 @@ mod tests {
             write_dll(&bin.join("dlss").join("nvngx_dlss.dll"));
         }
         Layer { exe: bin.join("larp.exe"), bin, replace: None, home: dir.to_path_buf() }
+    }
+
+    /// A settings file of the game that can neither be replaced nor written: said first, then started
+    /// with what is there, and the file is as it was.
+    #[test]
+    fn the_game_starts_with_its_old_settings_where_they_cannot_be_written() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = std::env::temp_dir().join(format!("larp-old-settings-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut layer = layer_in(&dir, false, false);
+        std::fs::create_dir_all(&layer.bin).unwrap();
+        layer.exe = layer.bin.join("stand-in.exe");
+        let system = std::env::var_os("SystemRoot").map_or_else(|| PathBuf::from("C:\\Windows"), PathBuf::from).join("System32");
+        std::fs::copy(system.join("where.exe"), &layer.exe).unwrap();
+        let game = dir.join("game");
+        std::fs::create_dir_all(&game).unwrap();
+        std::fs::write(game.join("MicrosoftGame.config"), "<Game><TitleId>7952987A</TitleId></Game>").unwrap();
+        let ini = dir.join("data").join("7952987A").join("settings.ini");
+        std::fs::create_dir_all(ini.parent().unwrap()).unwrap();
+        std::fs::write(&ini, "mine = 1\r\n").unwrap();
+        let mut s = Settings::default();
+        s.set("game_dir", game.display().to_string());
+        let start = |s: &mut Settings, old_settings| start_unless(s, &layer, Go { old_settings, ..Go::default() }, std::time::Duration::from_secs(20), &Vec::new);
+        {
+            let _held = std::fs::OpenOptions::new().read(true).share_mode(1).open(&ini).unwrap();
+            let e = start(&mut s, false).unwrap_err();
+            assert!(e.is::<Unwritten>() && e.to_string().contains("settings.ini"), "{e}");
+            // Only the one that failed is named, and the other is written all the same.
+            assert!(!e.to_string().contains("menu_style.ini"), "{e}");
+            let menu = std::fs::read_to_string(ini.with_file_name("menu_style.ini")).unwrap_or_default();
+            assert!(!menu.is_empty());
+            start(&mut s, true).unwrap().wait().unwrap();
+        }
+        assert_eq!(std::fs::read_to_string(&ini).unwrap(), "mine = 1\r\n");
+        let log = std::fs::read_to_string(dir.join("logs").join("play.log")).unwrap();
+        assert!(log.contains("could not be written and is as before"), "{log}");
+        // Let go of: written as ever, nothing asked.
+        start(&mut s, false).unwrap().wait().unwrap();
+        let text = std::fs::read_to_string(&ini).unwrap();
+        assert!(text.contains("mine = 1") && text.len() > 12, "{text}");
+        // Cut short, and held so that the good one cannot be put back: no start, whatever was agreed to,
+        // until it can.
+        let mut held = None;
+        {
+            let hold = std::cell::RefCell::new(&mut held);
+            let cut = |path: &Path, bytes: &[u8]| -> std::io::Result<()> {
+                if hold.borrow().is_none() {
+                    std::fs::write(path, &bytes[..3])?;
+                    **hold.borrow_mut() = Some(std::fs::OpenOptions::new().read(true).share_mode(1).open(path)?);
+                }
+                Err(std::io::Error::from_raw_os_error(5))
+            };
+            assert!(crate::keptcopy::write_in_place(&ini, b"new = 5\r\n", &crate::keptcopy::places(), &cut).is_err());
+        }
+        for old_settings in [false, true, true] {
+            let e = start(&mut s, old_settings).unwrap_err();
+            assert!(e.is::<Broken>() && e.to_string().contains("settings.ini"), "{e}");
+        }
+        assert_eq!(std::fs::read_to_string(&ini).unwrap(), "new");
+        drop(held);
+        start(&mut s, false).unwrap().wait().unwrap();
+        let good = std::fs::read_to_string(&ini).unwrap();
+        assert!(good.contains("mine = 1"));
+        // Another window that stands still in the middle of its write: PLAY here neither starts nor
+        // touches the file, and starts once the other is done.
+        let log = dir.join("logs").join("play.log");
+        std::fs::write(&log, "of the run before").unwrap();
+        let new = format!("{good}more = 2\r\n");
+        let stands = |path: &Path, bytes: &[u8]| -> std::io::Result<()> {
+            let half = &bytes[..bytes.len() / 2];
+            std::fs::write(path, half)?;
+            for old_settings in [false, true] {
+                let mut s = Settings::default();
+                s.set("game_dir", game.display().to_string());
+                let e = start(&mut s, old_settings).unwrap_err();
+                assert!(e.is::<Broken>() && e.to_string().contains("settings.ini"), "{e}");
+            }
+            assert_eq!(std::fs::read(path).unwrap(), half);
+            assert_eq!(std::fs::read_to_string(&log).unwrap(), "of the run before");
+            crate::keptcopy::synced(path, bytes)
+        };
+        crate::keptcopy::write_in_place(&ini, new.as_bytes(), &crate::keptcopy::places(), &stands).unwrap();
+        start(&mut s, false).unwrap().wait().unwrap();
+        assert!(std::fs::read_to_string(&ini).unwrap().contains("more = 2"));
+        // A copy that nobody can open, the file whole: asked, and with the player's yes the game starts
+        // and the choices are written as ever.
+        let place = crate::keptcopy::places().remove(0);
+        std::fs::create_dir_all(&place).unwrap();
+        let copy = place.join(format!("{}stuck.kept", crate::keptcopy::named(&ini)));
+        let stuck = std::fs::OpenOptions::new().write(true).create(true).truncate(true).share_mode(0).open(&copy).unwrap();
+        std::fs::write(&ini, "mine = 1\r\n").unwrap();
+        assert!(start(&mut s, true).unwrap_err().is::<Broken>());
+        assert_eq!(std::fs::read_to_string(&ini).unwrap(), "mine = 1\r\n");
+        let go = Go { past_cut: true, ..Go::default() };
+        start_unless(&mut s, &layer, go, std::time::Duration::from_secs(20), &Vec::new).unwrap().wait().unwrap();
+        let text = std::fs::read_to_string(&ini).unwrap();
+        assert!(text.contains("mine = 1") && text.len() > 12, "{text}");
+        assert!(std::fs::read_to_string(&log).unwrap().contains("may be cut short"));
+        drop(stuck);
+        let _ = std::fs::remove_file(&copy);
+        // Really cut, and held so that it can be replaced but not written: after the yes the half is
+        // written anew with the choices, and the good one still lies beside the copies.
+        std::fs::write(&ini, "mine = 1\r\nonly_in_f10 = 7\r\n").unwrap();
+        let held = std::cell::RefCell::new(None);
+        let cut = |path: &Path, bytes: &[u8]| -> std::io::Result<()> {
+            if held.borrow().is_none() {
+                std::fs::write(path, &bytes[..5])?;
+                *held.borrow_mut() = Some(std::fs::OpenOptions::new().read(true).share_mode(1 | 4).open(path)?);
+            }
+            Err(std::io::Error::from_raw_os_error(5))
+        };
+        assert!(crate::keptcopy::write_in_place(&ini, b"new = 5\r\n", &crate::keptcopy::places(), &cut).is_err());
+        assert!(start(&mut s, false).unwrap_err().is::<Broken>());
+        start_unless(&mut s, &layer, go, std::time::Duration::from_secs(20), &Vec::new).unwrap().wait().unwrap();
+        assert!(std::fs::read_to_string(&log).unwrap().contains("may be cut short"));
+        drop(held);
+        start(&mut s, false).unwrap().wait().unwrap();
+        assert!(!std::fs::read_to_string(&ini).unwrap().contains("only_in_f10"));
+        let aside = crate::keptcopy::aside(&ini, &place);
+        assert!(String::from_utf8_lossy(&std::fs::read(&aside).unwrap()).contains("only_in_f10 = 7"));
+        let _ = std::fs::remove_file(&aside);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Two windows that both found no game running start it at the same moment: one does, the other is
+    /// told, and the log of the game that runs is not begun anew.
+    #[test]
+    fn of_two_starts_at_once_one_is_told_that_the_game_runs() {
+        use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
+        let dir = std::env::temp_dir().join(format!("larp-two-starts-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut layer = layer_in(&dir, false, false);
+        std::fs::create_dir_all(&layer.bin).unwrap();
+        // (A program of Windows' in the game's place, that ends at once.)
+        layer.exe = layer.bin.join("stand-in.exe");
+        let system = std::env::var_os("SystemRoot").map_or_else(|| PathBuf::from("C:\\Windows"), PathBuf::from).join("System32");
+        std::fs::copy(system.join("where.exe"), &layer.exe).unwrap();
+        let log = dir.join("logs").join("play.log");
+        const WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+        let start = |running: &dyn Fn() -> Vec<u32>| {
+            let mut s = Settings::default();
+            start_unless(&mut s, &layer, Go::default(), WAIT, running).map(|mut game| game.wait()).map_err(|e| e.is::<Running>())
+        };
+        assert!(start(&Vec::new).is_ok(), "none runs: started");
+        std::fs::write(&log, "of the game that runs").unwrap();
+        assert_eq!(start(&|| vec![7]).unwrap_err(), true, "told that it runs");
+        // Two more, both let go while a third start is under way: neither looks before that one's game is there.
+        let held = crate::recovery::hold_start(&dir, std::time::Duration::ZERO).unwrap().unwrap();
+        assert!(crate::recovery::hold_start(&dir, std::time::Duration::from_millis(150)).is_err(), "one at a time");
+        // One that is at it for too long: said, not passed by.
+        let short = std::time::Duration::from_millis(150);
+        let mut s = Settings::default();
+        assert!(start_unless(&mut s, &layer, Go::default(), short, &Vec::new).unwrap_err().is::<Starting>());
+        assert!(start_unless(&mut s, &layer, Go::default(), short, &|| vec![7]).unwrap_err().is::<Running>());
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "of the game that runs");
+        // The player's yes goes past it, but not past a game that runs by now.
+        let past = Go { past_start: true, ..Go::default() };
+        assert!(start_unless(&mut s, &layer, past, short, &|| vec![7]).unwrap_err().is::<Running>());
+        start_unless(&mut s, &layer, past, short, &Vec::new).unwrap().wait().unwrap();
+        std::fs::write(&log, "of the game that runs").unwrap();
+        let runs = AtomicU32::new(0);
+        std::thread::scope(|scope| {
+            let both = [(); 2].map(|()| scope.spawn(|| start(&|| (0..runs.load(SeqCst)).collect())));
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            assert!(both.iter().all(|t| !t.is_finished()));
+            runs.store(1, SeqCst);
+            drop(held);
+            for t in both {
+                assert_eq!(t.join().unwrap().unwrap_err(), true, "told that the game runs");
+            }
+        });
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "of the game that runs");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -2039,20 +2475,22 @@ mod tests {
             ("upscaler", &["game taa"]),
             ("language", &["auto", "en", "pt-BR", "es", "de", "fr", "pl", "tr", "zh-CN", "zh-TW"]),
             ("frame_rate", &["30", "40", "60"]),
-            ("sharpening", &["default", "off", "0.2", "0.4", "0.6", "0.8", "1", "1.25", "1.5", "1.75", "2"]),
-            ("frame_generation", &["off", "fsr 2x", "mvfg auto 30", "mvfg auto 40", "mvfg auto 60", "mvfg 1.1x", "mvfg 1.2x", "mvfg 2x", "mvfg 2.5x", "mvfg 3x", "mvfg 3.9x", "mvfg 4x", "dlss 2x", "dlss 3x", "dlss 4x", "xess 2x", "xess 3x", "xess 4x", "helixsr 2x"]),
+            ("sharpening", &["default", "off", "0.1", "0.2", "0.3", "0.4", "0.5", "0.6", "0.7", "0.8", "0.9", "1", "1.25", "1.5", "1.75", "2"]),
+            ("frame_generation", &["off", "fsr 2x", "fsr auto 30", "fsr auto 40", "fsr auto 60", "mvfg auto 30", "mvfg auto 40", "mvfg auto 60", "mvfg 1.1x", "mvfg 1.2x", "mvfg 2x", "mvfg 2.5x", "mvfg 3x", "mvfg 3.9x", "mvfg 4x", "dlss 2x", "dlss 3x", "dlss 4x", "xess 2x", "xess 3x", "xess 4x", "helixsr 2x"]),
             ("exposure", &["-2", "-1.5", "-1", "-0.75", "-0.5", "-0.25", "0", "0.25", "0.5", "0.75", "1", "1.5", "2"]),
             ("world_lod", &["keep", "default", "0.5"]),
             ("texture_detail", &["full", "1 level down", "2 levels down"]),
             ("texture_memory", &["off", "auto", "400 MB", "1500 MB"]),
             ("first_person", &["on", "off"]),
             ("shader_notice", &["off", "needed", "always"]),
-            ("simple_light", &["on", "off"]),
+            ("simple_light", &["on", "auto", "never"]),
             ("keyboard", &["classic", "darner"]),
             ("window_mode", &["windowed", "borderless", "fullscreen"]),
         ] {
             choices.extend(values.iter().map(|v| (key, (*v).to_owned())));
         }
+        choices.extend(REAL_CAPS.map(|n| ("real_frame_cap", n.to_string())));
+        choices.push(("real_frame_cap", "off".to_owned()));
         for (key, value) in choices {
             let mut s = Settings::default();
             s.set(key, value.clone());
@@ -2358,7 +2796,7 @@ mod tests {
     fn simple_lighting_is_off_by_default_and_asks_for_the_simple_light() {
         let d = scratch("simple-light");
         let layer = layer_in(&d, true, false);
-        for (ini, value) in [("", "default"), ("simple_light = on\n", "simple")] {
+        for (ini, value) in [("", "default"), ("simple_light = off\n", "default"), ("simple_light = never\n", "normal"), ("simple_light = on\n", "simple")] {
             let s = Settings::parse(ini);
             assert!(menu_choices(&s, Some(&layer)).0.contains(&("lighting", value.into())), "{ini}");
             // Never as a variable, which would hold the F10 row; one the player set by hand goes along.
@@ -2534,7 +2972,7 @@ mod tests {
                 ("upscaler_mode", "quality".into()),
                 ("frame_rate", "60".into()),
                 ("borderless", "on".into()),
-                ("upscaler_sharpening", "0.3".into()),
+                ("upscaler_sharpening", "0.35".into()),
                 ("exposure", "-1.0".into()),
                 ("texture_detail", "1 level down".into()),
             ],
@@ -2546,7 +2984,7 @@ mod tests {
         assert_eq!(s.get("upscaler"), "fsr quality");
         assert_eq!(s.get("frame_rate"), "60");
         assert_eq!(s.get("window_mode"), "borderless");
-        assert_eq!(s.get("sharpening"), before_sharp, "0.3 is no launcher choice");
+        assert_eq!(s.get("sharpening"), before_sharp, "0.35 is no launcher choice");
         assert_eq!(exposure(s.get("exposure")), "-1.0");
         assert_eq!(s.get("texture_detail"), "1 level down");
         assert_eq!(s.get("perf_panel"), "compact");
@@ -2563,7 +3001,7 @@ mod tests {
         sync_from_game(&mut s, Some(&layer));
         assert_eq!(s.get("frame_generation"), "fsr 4x");
         // Every generator and multiplier of the menu's comes back as picked, and XeSS as the upscaler.
-        for (generator, factor) in [("mvfg", "2x"), ("mvfg", "1.2x"), ("mvfg", "auto 30"), ("mvfg", "3x"), ("mvfg", "4x"), ("dlss", "2x"), ("dlss", "3x"), ("dlss", "4x")] {
+        for (generator, factor) in [("mvfg", "2x"), ("mvfg", "1.2x"), ("mvfg", "auto 30"), ("mvfg", "3x"), ("mvfg", "4x"), ("fsr", "2x"), ("fsr", "auto 40"), ("dlss", "2x"), ("dlss", "3x"), ("dlss", "4x")] {
             set_ini_values(&data.join("settings.ini"), &vec![("frame_generator", generator.into()), ("frame_generation", factor.into())])
                 .unwrap();
             sync_from_game(&mut s, Some(&layer));
@@ -2611,17 +3049,30 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// Every step F10 has is one here too, so that the launcher shows what the game uses.
+    #[test]
+    fn f10s_sharpening_steps_are_all_taken() {
+        let steps = larp_game::settings::SETTINGS.iter().find(|o| o.key == "upscaler_sharpening").unwrap().choices;
+        assert_eq!(steps.iter().map(|c| c.text).filter(|t| *t != "off").collect::<Vec<_>>(), SHARPENING);
+        let (d, layer, mut s) = played("sharp", true, &[("upscaler", "fsr quality"), ("sharpening", "0.2")]);
+        let ini = layer.home.join("data").join("7952987A").join("settings.ini");
+        set_ini_values(&ini, &vec![("upscaler_sharpening", "0.3".into())]).unwrap();
+        s = reopened(&s, &layer);
+        assert_eq!(s.get("sharpening"), "0.3");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     #[test]
     fn f10s_values_with_no_choice_here_stay_until_one_is_made() {
         let (d, layer, mut s) = played("beyond", true, &[("upscaler", "fsr quality"), ("sharpening", "0.2")]);
         let data = layer.home.join("data").join("7952987A");
-        set_ini_values(&data.join("settings.ini"), &vec![("upscaler_sharpening", "0.3".into())]).unwrap();
+        set_ini_values(&data.join("settings.ini"), &vec![("upscaler_sharpening", "0.35".into())]).unwrap();
         set_ini_values(&data.join("menu_style.ini"), &vec![("perf_overlay", "mini".into())]).unwrap();
         let value = |file: &str, k: &str| ini_values(&data.join(file)).get(k).cloned().unwrap_or_default();
         for _ in 0..2 {
             s = reopened(&s, &layer);
             write_as_play(&mut s, &layer);
-            assert_eq!(value("settings.ini", "upscaler_sharpening"), "0.3");
+            assert_eq!(value("settings.ini", "upscaler_sharpening"), "0.35");
             assert_eq!(value("menu_style.ini", "perf_overlay"), "mini");
         }
         s.set("sharpening", "0.6");
@@ -2718,14 +3169,23 @@ mod tests {
         let ini = layer.home.join("data").join("7952987A").join("settings.ini");
         let value = || ini_values(&ini).get("lighting").cloned();
         assert_eq!(value().as_deref(), Some("simple"));
-        for (f10, here) in [("normal", "off"), ("simple", "on"), ("default", "off"), ("simple", "on")] {
+        for (gb, off) in [(0.0, "never"), (6.0, "never"), (7.9, "auto")] {
+            CARD_GB.set(gb);
+            set_ini_values(&ini, &vec![("lighting", "simple".into())]).unwrap();
+            s = reopened(&s, &layer);
+            set_ini_values(&ini, &vec![("lighting", "normal".into())]).unwrap();
+            s = reopened(&s, &layer);
+            assert_eq!(s.get("simple_light"), off, "{gb} GB");
+        }
+        CARD_GB.set(0.0);
+        for (f10, here) in [("simple", "on"), ("normal", "never"), ("simple", "on"), ("default", "auto"), ("simple", "on")] {
             set_ini_values(&ini, &vec![("lighting", f10.into())]).unwrap();
             s = reopened(&s, &layer);
             assert_eq!(s.get("simple_light"), here);
             write_as_play(&mut s, &layer);
             assert_eq!(value().as_deref(), Some(f10), "not touched here");
         }
-        for (here, file) in [("off", "default"), ("on", "simple")] {
+        for (here, file) in [("auto", "default"), ("never", "normal"), ("on", "simple")] {
             s.set("simple_light", here);
             write_as_play(&mut s, &layer);
             assert_eq!(value().as_deref(), Some(file));
@@ -2821,6 +3281,16 @@ mod tests {
         assert!(environment(&s, &layer, false, "").contains(&("LARP_UPSCALER_SCALE".into(), "ultra performance".into())));
         s.set("upscaler", "fsr performance");
         write_as_play(&mut s, &layer);
+        // A render size of its own from F10 is kept, goes back to the game as it is, and to its variable.
+        set_ini_values(&ini, &vec![("upscaler_mode", "62%".into())]).unwrap();
+        s = reopened(&s, &layer);
+        assert_eq!(s.get("upscaler"), "fsr 62%");
+        s.set("upscaler", "fsr 71%");
+        write_as_play(&mut s, &layer);
+        assert_eq!(ini_values(&ini).get("upscaler_mode").map(String::as_str), Some("71%"));
+        assert!(environment(&s, &layer, false, "").contains(&("LARP_UPSCALER_SCALE".into(), "71%".into())));
+        s.set("upscaler", "fsr performance");
+        write_as_play(&mut s, &layer);
         // The same option changed in both: the game's, the later one.
         set_ini_values(&ini, &vec![("upscaler_mode", "balanced".into())]).unwrap();
         s = reopened(&s, &layer);
@@ -2838,17 +3308,48 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// Every real frame cap goes to the game's file and stands here again after it, F10's too, off as well.
+    #[test]
+    fn every_real_frame_cap_goes_to_the_game_and_back() {
+        let (d, layer, mut s) = played("real-cap", true, &[]);
+        let ini = layer.home.join("data").join("7952987A").join("settings.ini");
+        for n in REAL_CAPS {
+            s.set("real_frame_cap", &n.to_string());
+            write_as_play(&mut s, &layer);
+            assert_eq!(ini_values(&ini).get("real_frame_cap"), Some(&n.to_string()));
+            assert_eq!(reopened(&s, &layer).get("real_frame_cap"), n.to_string());
+            assert!(environment(&s, &layer, false, "").contains(&("LARP_REAL_FRAME_CAP".into(), n.to_string())));
+        }
+        for n in REAL_CAPS {
+            set_ini_values(&ini, &vec![("real_frame_cap", n.to_string())]).unwrap();
+            s = reopened(&s, &layer);
+            assert_eq!(s.get("real_frame_cap"), n.to_string());
+        }
+        for (raw, expected) in [("0", "off"), ("25.0", "25"), ("OFF", "off"), ("20", "20")] {
+            set_ini_values(&ini, &vec![("real_frame_cap", raw.into())]).unwrap();
+            s = reopened(&s, &layer);
+            assert_eq!(s.get("real_frame_cap"), expected);
+        }
+        set_ini_values(&ini, &vec![("real_frame_cap", "default".into())]).unwrap();
+        s = reopened(&s, &layer);
+        assert_eq!(s.get("real_frame_cap"), "off");
+        assert!(environment(&s, &layer, false, "").iter().all(|(k, _)| k != "LARP_REAL_FRAME_CAP"));
+        // A file from before there was one.
+        assert_eq!(Settings::default().get("real_frame_cap"), "off");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     /// A choice that is not a new install's for every key a Reset puts back.
     const CHANGED: &[(&str, &str)] = &[
-        ("console", "ps5-pro"), ("window_mode", "windowed"), ("resolution", "2560x1440"), ("frame_rate", "40"), ("exposure", "1"),
+        ("console", "ps5-pro"), ("window_mode", "windowed"), ("resolution", "2560x1440"), ("frame_rate", "40"), ("real_frame_cap", "25"), ("exposure", "1"),
         ("upscaler", "fsr quality"), ("fsr_version", "newest"), ("dlss_model", "k"), ("sharpening", "0.6"), ("frame_generation", "fsr 2x"), ("fg_queue", "on"),
         ("texture_detail", "2 levels down"), ("texture_memory", "800 MB"), ("texture_auto", "was"), ("stream_budget", "2500"), ("budget_raised", "2000"), ("input", "pad"), ("keyboard", "modern"),
         ("darner_mouse", "on"), ("mouse_sens", "1.5"), ("invert_y", "on"), ("prompts", "xbox"), ("ds_triggers", "off"), ("first_person", "on"),
         ("perf_panel", "on"), ("shader_notice", "always"), ("audio_lock", "off"), ("pipelines_at_menu", "on"), ("pipeline_wait", "8"),
         ("cpu_reuse", "off"), ("mesh_defer", "off"), ("simple_light", "on"), ("recording_threads", "5"), ("async_compute", "on"),
         ("world_lod", "keep"), ("draw_scale", "60%"), ("crowd_density", "50%"), ("traffic_density", "25%"),
-        ("title_options", "rt_local_shadows=low;local_shadow_quality=high"), ("check_seen", "x"), ("mfg_seen", "on"), ("files_seen", "x"),
-        ("extra", "LARP_X=1"), ("hide_on_play", "off"), ("skip_intro", "off"), ("achievement_popup", "off"), ("achievement_place", "top"), ("achievement_size", "large"),
+        ("title_options", "rt_local_shadows=low;local_shadow_quality=high"), ("check_seen", "x"), ("mfg_seen", "on"), ("files_seen", "x"), ("files_stop", "5"),
+        ("extra", "LARP_X=1"), ("hide_on_play", "off"), ("skip_intro", "off"), ("achievement_popup", "off"), ("achievement_place", "top"), ("achievement_size", "large"), ("rdnative", "on"),
     ];
 
     /// The game's files as F10 leaves them with nothing at its default: every option of the
@@ -2876,6 +3377,28 @@ mod tests {
             let want = own.iter().find(|(k, _)| k == o.key).map_or("default", |(_, v)| v);
             assert_eq!(now.get(o.key).map_or("default", String::as_str), want, "{}", o.key);
         }
+    }
+
+    /// The experimental driver extension has the last word on its variables while it is on, and none while it is not.
+    #[test]
+    fn the_driver_extension_sets_what_it_needs_only_while_it_is_on() {
+        let d = scratch("rdnative-env");
+        let layer = layer_in(&d, true, false);
+        crate::rdnative::tests::installed_with(&layer.bin, "cmd");
+        let mut s = Settings::default();
+        s.set("extra", "LARP_BARYCENTRICS=1;LARP_XESS_FG=2;LARP_X=1");
+        s.set("rdnative_agreed", "on");
+        let of = |s: &Settings, name: &str| environment(s, &layer, true, "").into_iter().find(|(n, _)| n == name).map(|(_, v)| v);
+        for (chosen, used) in [("off", false), ("on", true)] {
+            s.set("rdnative", chosen);
+            let want = |on: &str, off: Option<&str>| if used { Some(on.to_owned()) } else { off.map(str::to_owned) };
+            assert_eq!(of(&s, "LARP_BARYCENTRICS"), want("0", Some("1")));
+            assert_eq!(of(&s, "LARP_MESH_RECORDS"), want("1", None));
+            assert_eq!(of(&s, "LARP_OWN_DLLS"), want("trust", None));
+            assert_eq!(of(&s, "LARP_XESS_FG"), (!used).then(|| "2".to_owned()));
+            assert_eq!(of(&s, "LARP_X").as_deref(), Some("1"));
+        }
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// Every key a Reset puts back.
@@ -2968,7 +3491,7 @@ mod tests {
         }
     }
 
-    /// Smoother frame generation: off unless chosen, one choice with F10's, the player's variable first.
+    /// The separate queue for frame generation: off unless chosen, one choice with F10's, the player's variable first.
     #[test]
     fn smoother_frame_generation_is_the_players_choice_only() {
         assert_eq!((Settings::default().get("fg_queue"), fresh(None).get("fg_queue")), ("off", "off"));
@@ -3002,7 +3525,7 @@ mod tests {
         assert_eq!((kept().as_deref(), reopened(&s, &layer).get("fg_queue")), (Some("0"), "off"));
         // Where it does something.
         for (choice, nvidia, applies) in [
-            ("off", true, false), ("fsr 2x", false, true), ("mvfg 4x", false, true), ("dlss 2x", true, true), ("dlss 3x", false, true), ("xess 2x", false, false),
+            ("off", true, false), ("fsr 2x", false, true), ("fsr auto 30", false, true), ("mvfg 4x", false, true), ("dlss 2x", true, true), ("dlss 3x", false, true), ("xess 2x", false, false),
         ] {
             assert_eq!(fg_queue_applies(&fg_actual(choice, nvidia, None, true, true, true).0), applies, "{choice}");
         }
@@ -3564,6 +4087,57 @@ mod tests {
     }
 
     #[test]
+    fn the_older_sensitivity_name_is_an_option_and_stays_with_every_scheme() {
+        let d = scratch("keyboard-older-name");
+        let layer = layer_in(&d, true, false);
+        let path = controls_ini(&layer);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut s = Settings::default();
+        // No key of the player's in it: the layer's default scheme, not Custom.
+        std::fs::write(&path, "mouse_sensitivity = 0.25\r\n").unwrap();
+        assert_eq!(keys_scheme(&layer), "classic");
+        std::fs::write(&path, "sensitivity = 2\r\njump = J\r\nprofile = custom\r\n").unwrap();
+        assert!(apply_keyboard(&s, &layer).unwrap());
+        std::fs::write(&path, "mouse_sensitivity = 0.25\r\nsprint = K\r\nprofile = classic\r\n").unwrap();
+        s.set("keyboard", "modern");
+        assert!(apply_keyboard(&s, &layer).unwrap());
+        let values = control_values(&path);
+        assert_eq!(values.get("mouse_sensitivity").map(String::as_str), Some("0.25"));
+        assert!(!values.contains_key("sprint"));
+        // Back to the kept keys: the sensitivity in use, not the one of the kept file.
+        s.set("keyboard", "custom");
+        assert!(apply_keyboard(&s, &layer).unwrap());
+        let values = control_values(&path);
+        assert_eq!(values.get("jump").map(String::as_str), Some("J"));
+        assert_eq!(values.get("sensitivity").map(String::as_str), Some("0.25"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_keyboards_file_is_read_as_the_game_reads_it() {
+        let d = scratch("keyboard-comments");
+        let layer = layer_in(&d, true, false);
+        let path = controls_ini(&layer);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        for (line, scheme) in [("profile = Classic", "classic"), ("profile = modern ; for now", "modern"), ("profile = default # as it was", "modern"), ("Profile = CUSTOM", "custom")] {
+            let text = format!("sensitivity = 1.5 ; quick\r\njump = J\r\n{line}\r\n");
+            std::fs::write(&path, &text).unwrap();
+            assert_eq!(keys_scheme(&layer), scheme, "{line}");
+            assert_eq!(held(&layer, "7952987A").get("c.sensitivity").map(String::as_str), Some("1.5"));
+            // The scheme it has already: the file and its keys stay.
+            let mut s = Settings::default();
+            s.set("keyboard", scheme);
+            assert!(!apply_keyboard(&s, &layer).unwrap(), "{line}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        }
+        // The player's own keys, with a comment behind the profile's name: kept for Custom.
+        std::fs::write(&path, "jump = J\r\nprofile = custom ; mine\r\n").unwrap();
+        assert!(apply_keyboard(&Settings::default(), &layer).unwrap());
+        assert!(path.with_file_name("controls.custom.ini").is_file());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
     fn a_custom_controls_file_in_ansi_or_utf16_keeps_its_keys() {
         let d = scratch("keyboard-encodings");
         let layer = layer_in(&d, true, false);
@@ -3634,6 +4208,19 @@ mod frame_generation_tests {
             assert_eq!(fg_actual(&choice, false, None, false, true, false).1.is_none(), taken, "{choice}");
         }
         assert_eq!((fg_label("mvfg auto 30"), fg_label("mvfg 1.2x")), ("MVFG Auto 30".to_owned(), "MVFG 1.2\u{d7}".to_owned()));
+    }
+
+    /// FSR takes the targets beside its multiplier, and no rate between.
+    #[test]
+    fn fsr_takes_the_targets() {
+        for (rate, taken) in [("auto 30", true), ("auto 40", true), ("auto 60", true), ("auto 35", false), ("1.2x", false), ("auto", false)] {
+            let choice = format!("fsr {rate}");
+            let mut file = Values::new();
+            frame_generation_on(&mut file, &choice, false, false);
+            assert_eq!(file == [("frame_generator", "fsr".to_owned()), ("frame_generation", rate.to_owned())], taken, "{choice}");
+            assert_eq!(fg_actual(&choice, false, None, false, true, false).1.is_none(), taken, "{choice}");
+        }
+        assert_eq!(fg_label("fsr auto 30"), "FSR Auto 30");
     }
 
     /// Without one, DLSS's frame generation cannot run: 2x goes to FSR, 3x and 4x to motion

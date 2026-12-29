@@ -11,9 +11,24 @@ Stock `larp` only supported keyboard-as-gamepad buttons with no mouse input. Our
 ### Capturing & Releasing the Mouse
 - In `auto`, an active physical controller takes priority. Keyboard/mouse mapping returns after the last active pad has been idle for 300 ms, or immediately when it disconnects. `mnk` keeps the configured bindings available regardless of past controller input.
 - Every key press, click and wheel notch reaches the game as a press of its own, up to 8 of a button, however short it is and however long a frame takes, for up to a second; in menus and with either keyboard layout too. This does not change key bindings, extend mouse movement or generate repeated presses.
-- After Alt+Tab the first mouse move over the window takes the mouse back, if the game had it before.
-- **Capture mouse:** Wait for startup shader compilation to finish, then **left-click inside the game window** (when no controller is active, or anytime when `LARP_CONTROLS=mnk`).
-- **Release mouse:** Press **`F10`** (opens the settings overlay) or **`Alt+Tab`** out of the window.
+- **The game has the mouse without a click** while its window is in front, after the shaders are made. In `auto`, once you use a controller the mouse is free again, until you press a key or click in the picture; after a click it stays the game's, controller or not.
+- **Release mouse:** Press **`F6`** (again, or a click, takes it back), **`F10`** (opens the settings overlay) or **`Alt+Tab`** out of the window.
+- **`F5`: on-foot keys in vehicles.** For a seat in which the game expects the keys you use on foot. While it is on, keyboard driving and the flight keys are off, so **`W` and `S` do not drive**; press `F5` again to drive. A notice at the right edge says which it is. It is off at every start.
+
+### Keys in the game's own input system (`LARP_CONTROLS=native`, to try)
+The game maps every control to actions with names of their own (`INPUT_JUMP`, `INPUT_VEH_CAR_ACCELERATE`), and this version of it has no key for any. With `LARP_CONTROLS=native` LumeGX adds keys and mouse buttons there, in place of pressing the buttons of a gamepad for them. The game then decides by what you are doing which action of a key counts, as it does for a gamepad's buttons, and prompts show the key of the very action.
+
+- **Off by default, and for game version 1.0.2.1 only.** With another version it does nothing and says so in the log; the controls are then those of `auto`.
+- **`keys.ini`** is written beside `controls.ini` at the first start. It shows the default keys behind a `#`; take the `#` away, or add a line, to choose your own: one line an action, `INPUT_RELOAD = R, Mouse4`. A line `PAD_RLEFT = Space` holds for every action the game has on that button, unless the action has a line of its own. `-` stands before the keys of the left or upper half of a stick (`PAD_LX = -A, D`), `none` for no key, and `0x...` for an action whose name is not known. A line that cannot be read is left out and named in the log.
+- **The file is read again when you save it**, while the game runs.
+- **Keys go by their place** on the keyboard: `W` is the key above `S` on every layout, and prompts show what your keyboard prints on it.
+- **Prompts follow the device used last**: any key, click or move of the mouse shows keys, a pressed button or a moved stick of a gamepad shows the gamepad's. `LARP_PROMPTS=xbox`, `playstation` or `keys` holds one of them.
+- **Esc** pauses in play and goes back in menus (`MenuEsc` in the file).
+- **`Left Alt` held** moves the gamepad's right stick with the mouse, for minigames that read only that. The mouse does so by itself on the weapon wheel.
+- **The keyboard scheme "Darner"** cannot be used together with it: chosen in the launcher or in F10 it stays off, and F10 and the log say so.
+- **The default keys are those of the Classic PC layout below**, also at the wheel and in aircraft. On top of them the right mouse button aims at the wheel, `Esc` goes back in menus, `Page Up` / `Page Down` and the wheel turn pages, `Y`, `U`, `O` and `N` stand beside the D-pad keys for talking, the second choice, the other shoulder and dropping a weapon. Not there yet: slow walk (`G`), and `Mouse4` for puzzles with the left stick.
+- `I` `J` `K` `L` look round (`PAD_RY = -I, K`, `PAD_RX = -J, L`). For other keys write your own lines, `PAD_RX = -Num4, Num6` and `PAD_RY = -Num8, Num2` for instance, or `none`.
+- Mouse sensitivity, the camera and the world map are as with the other modes. `controls.ini`'s keys, `walk`, the drag keys, `lmb_melee` and the flight keys have no effect in this mode; F10 does not edit `keys.ini` yet.
 
 ### Default PC Keyboard & Mouse Bindings
 
@@ -21,6 +36,7 @@ Stock `larp` only supported keyboard-as-gamepad buttons with no mouse input. Our
 |---|---|---|
 | **Move / Steer** | `W` `A` `S` `D` | Left Stick |
 | **Camera Look / Aim** | **Mouse Movement** | Right Stick |
+| **Look round with keys** | `I` `J` `K` `L` *(in aircraft they fly)* | Right Stick |
 | **Shoot / Accelerate (Gas)** | **Left Mouse Button** *(or `X`)* | Right Trigger (`RT`) |
 | **Aim / Brake / Reverse** | **Right Mouse Button** *(or `Z`)* | Left Trigger (`LT`) |
 | **Sprint** | `Shift` | `L3` |
@@ -40,6 +56,7 @@ Stock `larp` only supported keyboard-as-gamepad buttons with no mouse input. Our
 | **Pause** | `Esc` or `P` | Menu |
 | **Larp Settings Menu** | **`F10`** | — |
 | **Larp Performance Overlay** | **`F9`**: once for the compact meter, again within 5 seconds for the full panel, then off. While frame generation runs, both also show the rate the screen gets with the generated frames, in green (in the compact meter under the game's own rate, "With FG"). Both have a CPU row: how busy the whole PC keeps the processor (not only the game), and a small bar for each core, coloured by its load (blue, amber from 60%, red from 90%). A core with two threads shows the busier one; performance cores come first, then a gap and the efficiency cores. The graphics card's use is there too, as Windows' Task Manager shows it in the card's 3D graph (the whole PC's, not only the game's); near 100% is normal for a card | — |
+| **On-foot keys in vehicles** | **`F5`** (again: driving keys back) | — |
 | **Borderless Window Toggle** | **`Alt + Enter`** | — |
 
 ### Controls profiles
@@ -48,11 +65,12 @@ Stock `larp` only supported keyboard-as-gamepad buttons with no mouse input. Our
 Use `profile = classic`, `profile = modern` or `profile = custom` in `controls.ini`. A file with an older or unknown profile name is recognised by its layout: the Classic PC layout loads as Classic PC, anything else as Custom. Existing Classic PC preset files pick up the inventory and puzzle shortcuts automatically. Edited layouts retain their bindings. Some INI names predate the game's Default layout. For example, `sprint` sends Xbox A, `crouch` sends L3, and `reload` sends Xbox B. The table above lists what those buttons do in the game.
 
 ### Sharing `F10` settings (export / import)
-`F10` → More → **Export settings** writes every `F10` setting to `larp-settings-export.ini` beside `settings.ini` and shows it in Explorer; **Import settings** (same section; on the Picture page in the classic panel) reads such a file chosen in the Windows file dialog and applies it through the menu's own save. The file has `[larp-settings]` (`format`, `version = 1`), `[settings]` (the `settings.ini` options), `[menu]` (the menu's own options and start options) and `[controls]` (profile, mouse options, keyboard driving and, for a Custom profile, every binding). Unknown keys are ignored; invalid values are skipped, and the result line says how many were applied, skipped and ignored and whether some wait for the next start. Never exported or imported: folders and paths (`pipeline_cache_dir`, anything `*_dir` / path / DLL / device-like), and the memory budgets (`stream_budget`, `card_budget`), which depend on the machine. An option fixed by an environment variable or the command line is skipped.
+`F10` → More → **Export settings** writes every `F10` setting to `larp-settings-export.ini` beside `settings.ini` and shows it in Explorer; **Import settings** (same section; on the Picture page in the classic panel) reads such a file chosen in the Windows file dialog and applies it through the menu's own save. The file has `[larp-settings]` (`format`, `version = 1`), `[settings]` (the `settings.ini` options), `[menu]` (the menu's own options and start options) and `[controls]` (profile, mouse options, keyboard driving and, for a Custom profile, every binding). Unknown keys are ignored; invalid values are skipped, and the result line says how many were applied, skipped and ignored and whether some wait for the next start. Never exported or imported: folders and paths (`pipeline_cache_dir`, anything `*_dir` / path / DLL / device-like), what depends on the machine (`stream_budget`, `card_budget`, `texture_memory`, `fg_present_queue`, `tearing`), and your own `language` and `resolution`. An option fixed by an environment variable or the command line is skipped.
 
 ### Vehicle Controls
 - **Keyboard driving** (on by default in Classic PC, configurable with `keyboard_driving` in `controls.ini`). At the wheel, `W` / `S` are gas / brake, `A` / `D` steer, `Space` is the handbrake, and `Shift` / `Ctrl` lean.
-- **No vehicle camera auto-center** (`vehicle_auto_center = 0`, or `LARP_VEHICLE_AUTO_CENTER=0`): in a vehicle the camera stays where you left it.
+- **Looking round with keys** (`I` `J` `K` `L`) pushes the right stick, as in every version. A key you give another action in `controls.ini` no longer looks round.
+- **Vehicle camera auto-center** (`vehicle_auto_center`, or `LARP_VEHICLE_AUTO_CENTER`): with `auto`, the default, the game turns the camera back behind the vehicle 1.5 seconds after you last moved the mouse; `1` leaves it to the game alone, `0` keeps the camera where you left it. With a gamepad `auto` is the same as `1`. `F8` changes it while you drive.
 
 - **Horn / radio / headlights** (Classic PC binds `G`, `Q` and `H`). With keyboard driving enabled, these keys sound the horn, open the radio / vehicle menu, and toggle headlights.
 
@@ -94,10 +112,10 @@ Enhanced `larp.exe` includes **native HID support** over **both USB and Bluetoot
    - **USB Audio Haptics (`PadHaptics`)** (`LARP_DS_HAPTICS=1`, default auto): streams the title's `PadHaptics` submix to channels 3–4 (the actuators) of the 4-channel USB DualSense audio endpoint when connected over USB. Channels 1–2 are zeroed, so the **DualSense built-in speaker stays silent**.
    - **Capacitive Touchpad** (`LARP_DS_TOUCHPAD`, default `auto`/`on`, USB and Bluetooth): on the world map (build `1.0.2.1`), **1-finger drag** pans the map and **2-finger pinch** zooms smoothly around the center reticle; during gameplay, deliberate **4-direction 1-finger swipes** emit D-pad taps (up/down/left/right) with deadzone and duration filtering to ignore accidental thumb brushes. Set `LARP_DS_TOUCHPAD=map` for map pan/pinch only, `split` to also split right-half clicks to `Menu` (left half stays `View`), or `0`/`off` to disable capacitive gestures (physical click stays `View`).
    - **Not with `SDL3.dll`:** the trigger effects and the light bar are sent by larp's own HID reader, which only runs while pads are read through XInput. If `SDL3.dll` is in `Larp\bin\` (or in the folder `LARP_SDL_PATH` names) and starts, SDL becomes the pad source and reads the gamepads it recognizes, a DualSense included, and larp's HID reader is not started, so the triggers and light bar get nothing from the game. `play.log` tells which path is active: `host pads: from SDL <version> (<path>)` means SDL, while `PlayStation pad connected` and `PlayStation pad active: ...` mean the HID reader. To get them, remove or rename `SDL3.dll`, or point `$env:LARP_SDL_PATH` in `launch.ps1` at an empty folder. See #1083 for reading PlayStation pads over HID even with SDL present.
-5. **Optional Customization** (live in **`F10 → Controls → Pad`**, or via `Larp\bin\launch.ps1`):
-   - **DualSense trigger intensity** (`LARP_DS_TRIGGER_STRENGTH`): scale adaptive trigger strength live between `Strong` (default), `Medium`, `Weak`, or `Off`
-   - **DualSense light bar** (`LARP_DS_LIGHTBAR`): switch live between `Dynamic (game)`, `Off`, `Blue`, `Red`, `Amber`, `Magenta`, `White` (or set any `#RRGGBB` hex color in env)
-   - **DualSense USB haptics & gain** (`LARP_DS_HAPTICS`, `LARP_HAPTICS_GAIN_DB`): toggle USB actuator haptics and adjust gain (`0` to `+14 dB`, default `+8 dB`) live in `F10 → Controls`
+5. **Optional Customization** (set in `Larp\bin\launch.ps1`, read when the game starts; `F10` → Controls → Controller has only **DualSense adaptive triggers**, `LARP_DS_TRIGGERS`, and the button prompts):
+   - **DualSense trigger intensity** (`LARP_DS_TRIGGER_STRENGTH`): scale adaptive trigger strength: `strong` (default), `medium`, `weak`, or `off`
+   - **DualSense light bar** (`LARP_DS_LIGHTBAR`): `off`, `blue`, `red`, `amber`, `magenta`, `white`, or any `#RRGGBB` hex color; unset, it follows the game
+   - **DualSense USB haptics & gain** (`LARP_DS_HAPTICS`, `LARP_HAPTICS_GAIN_DB`): turn USB actuator haptics off (`0`) and set their gain in dB (default `8`)
    - `$env:LARP_DS_TRIGGER_RUMBLE = 'wall'` (use rigid wall instead of 28–80 Hz vibration for scalar trigger rumble fallback)
    - `$env:LARP_PROMPTS = 'xbox'` (if you prefer Xbox ABXY icons on a PlayStation pad)
 

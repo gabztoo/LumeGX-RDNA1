@@ -1,5 +1,7 @@
 # RX 5700 XT · iluminação interna e tempo de quadro
 
+> O script `teste-cpu-i3.ps1`, que os comandos abaixo usam, foi removido na 1.0.15; ele está no histórico do repositório.
+
 ## 14/12/2026 · investigação dos 18 FPS da madrugada
 
 **A versão antiga também ficou abaixo de 18 FPS.** A maior diferença observada com o mesmo executável e perfil ocorreu entre C e E. A carga da cena, o tempo de geometria, a espera por envios e a pressão de memória mudaram juntos. A comparação anterior de 4,09 com 13,32 ms de espera não isolou a versão.
@@ -264,7 +266,7 @@ Os enquadramentos e a carga de geometria variaram. A diferença de 0,2 FPS não 
 
 Na rodada `20261212-155028-178-run-Comparar-GPU-LOD0.5-Balanced`, o jogo usou a luz adaptativa de base. O perfil de dia estava habilitado, mas não apareceu a mensagem de primeira correspondência com a curva de exposição da casa inicial. O usuário relatou o escurecimento em todos os interiores visitados.
 
-A versão isolada `507CBDC514C1` acrescenta uma segunda forma de reconhecer áreas escuras. Para experimentar no PowerShell, na raiz do repositório, use o [script de teste](../teste-cpu-i3.ps1).
+A versão isolada `507CBDC514C1` acrescenta uma segunda forma de reconhecer áreas escuras. Para experimentar no PowerShell, na raiz do repositório, use o script de teste.
 
 ```powershell
 .\teste-cpu-i3.ps1 -Modo Base -Diagnostico GPU -Lod 0.5 -Qualidade Balanced -Iluminacao Interiores

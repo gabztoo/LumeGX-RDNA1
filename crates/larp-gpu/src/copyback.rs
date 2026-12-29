@@ -245,7 +245,9 @@ pub(crate) fn behind(
     let kept = buffers::written(runs);
     // The readback objects the runs' lists wrote, and the check's compares.
     let buffer_copies = readbacks::copies(host, runs, number);
-    if kept.is_empty() && buffer_copies.is_empty() {
+    // The headers of the title's ray structures the runs' lists had unpacked.
+    let trees = crate::trees::backs(host, runs, number);
+    if kept.is_empty() && buffer_copies.is_empty() && trees.is_empty() {
         return None;
     }
     let frame = crate::frame::current();
@@ -273,6 +275,7 @@ pub(crate) fn behind(
         buffers::record(list, &kept);
         crate::barriers::record_textures(list, &from);
         readbacks::record(list, &buffer_copies);
+        crate::trees::record(list, &trees);
     });
     let Some(list) = list else {
         buffers::not_recorded(&kept);
@@ -280,6 +283,7 @@ pub(crate) fn behind(
         return None;
     };
     readbacks::recorded(last, buffer_copies, frame);
+    last.defer_tree_backs(trees);
     buffers::sent(&kept, frame);
     if !kept.is_empty() {
         last.defer_texture_backs(kept.into_iter().map(|(k, copy)| Back(k, copy, frame)).collect());

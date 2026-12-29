@@ -12,6 +12,10 @@
 //! The ops that wait keep their upload memory, just when memory is short:
 //! past [`most`] the oldest go without their texture, which is given up
 //! (`Hosted::give_up`): the handle then shows nothing until its next change.
+//!
+//! With `LARP_TEX_SEND_MS` what is past a frame's limit waits by the same rule
+//! ([`super::limit`]), but only while no texture is refused and the buffers kept
+//! whole for it are no more than [`LATER_MOST`].
 
 use std::collections::{HashMap, HashSet};
 
@@ -25,15 +29,19 @@ fn most() -> u64 {
     if crate::commitmem::tight() { 32 << 20 } else { 128 << 20 }
 }
 
+/// The upload buffers what waits for a later frame may keep whole. (It is little of each, as the
+/// small go first; it lasts a second at most, and the bytes themselves are bounded in `limit`.)
+const LATER_MOST: u64 = 256 << 20;
+
 /// What an op names, each texture by its address.
 #[derive(Clone, Copy)]
-enum Names {
+pub(super) enum Names {
     Write(usize),
     Copy { from: usize, into: usize },
     Shows { handle: u64, texture: usize },
 }
 
-fn names(op: &Op) -> Names {
+pub(super) fn names(op: &Op) -> Names {
     let of = |h: &Arc<Hosted>| Arc::as_ptr(h) as usize;
     match op {
         Op::Upload { into, .. } => Names::Write(of(into)),
@@ -43,7 +51,7 @@ fn names(op: &Op) -> Names {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Fate {
+pub(super) enum Fate {
     Goes,
     Waits,
     /// Not needed any more: another texture is shown at the handle.
@@ -52,7 +60,7 @@ enum Fate {
 
 /// What becomes of each of `ops`, in their order; `lacks`: whether a texture
 /// could not be made and may be later.
-fn fates(ops: &[Names], lacks: impl Fn(usize) -> bool) -> Vec<Fate> {
+pub(super) fn fates(ops: &[Names], lacks: impl Fn(usize) -> bool) -> Vec<Fate> {
     let mut waiting: HashSet<usize> = HashSet::new();
     let mut shows: HashMap<u64, Vec<usize>> = HashMap::new();
     let mut fates = vec![Fate::Goes; ops.len()];
@@ -127,17 +135,13 @@ fn textures(op: &Op) -> impl Iterator<Item = &Arc<Hosted>> {
     std::iter::once(one).chain(other)
 }
 
-/// What waits for the submission about to start, in order: what waited at
-/// the drains before, then what was queued since, without what goes on
-/// waiting for its texture.
-pub(crate) fn take() -> Vec<Op> {
-    let mut ops = std::mem::take(&mut *HELD.lock().unwrap_or_else(|e| e.into_inner()));
-    ops.append(&mut OPS.lock().unwrap_or_else(|e| e.into_inner()));
-    // (Each texture is made here if none needed it yet: a drain that finds
-    // it refused has the copies no more.)
-    let mut lacking: HashSet<usize> = HashSet::new();
+/// The textures of `ops` that could not be made and may be later; those of `later` are not asked for.
+/// (Each is made here if none needed it yet: a drain that finds it refused has the copies no more.)
+fn lacking(ops: &[Op], later: &HashSet<usize>) -> HashSet<usize> {
+    let mut lacking = HashSet::new();
     for hosted in ops.iter().flat_map(textures) {
-        if hosted.made().is_some() || hosted.unmade() {
+        let name = Arc::as_ptr(hosted) as usize;
+        if hosted.made().is_some() || hosted.unmade() || later.contains(&name) {
             continue;
         }
         let made = {
@@ -145,24 +149,78 @@ pub(crate) fn take() -> Vec<Op> {
             hosted.texture(crate::texevents::Maker::Drain).is_some()
         };
         if !made && !hosted.unmade() {
-            lacking.insert(Arc::as_ptr(hosted) as usize);
+            lacking.insert(name);
         }
     }
-    if lacking.is_empty() {
+    lacking
+}
+
+/// `ops` without those that wait for a texture of `lacking`, and those.
+fn split(ops: Vec<Op>, lacking: &HashSet<usize>) -> (Vec<Op>, Vec<Op>) {
+    let named: Vec<Names> = ops.iter().map(names).collect();
+    let (mut go, mut wait) = (Vec::new(), Vec::new());
+    for (op, fate) in ops.into_iter().zip(fates(&named, |t| lacking.contains(&t))) {
+        match fate {
+            Fate::Goes => go.push(op),
+            Fate::Waits => wait.push(op),
+            Fate::Over => {}
+        }
+    }
+    (go, wait)
+}
+
+/// [`take`] later in a frame whose choice is made ([`super::limit`]): of what was queued since, what may
+/// not wait. `None`: all is to be looked at again, what was queued since behind what waits.
+fn take_new() -> Option<Vec<Op>> {
+    let ops = std::mem::take(&mut *OPS.lock().unwrap_or_else(|e| e.into_inner()));
+    if ops.is_empty() {
+        return Some(ops);
+    }
+    let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(later) = super::limit::more(&ops).filter(|later| lacking(&ops, later).is_empty()) else {
+        held.extend(ops);
+        return None;
+    };
+    let (go, wait) = split(ops, &later);
+    super::limit::held(wait.iter());
+    held.extend(wait);
+    Some(go)
+}
+
+/// What waits for the submission about to start, in order: what waited at
+/// the drains before, then what was queued since, without what goes on
+/// waiting for its texture.
+pub(crate) fn take() -> Vec<Op> {
+    if super::limit::stands()
+        && let Some(go) = take_new()
+    {
+        return go;
+    }
+    let mut ops = std::mem::take(&mut *HELD.lock().unwrap_or_else(|e| e.into_inner()));
+    ops.append(&mut OPS.lock().unwrap_or_else(|e| e.into_inner()));
+    let mut later = super::limit::waits(&ops);
+    let waiting: Vec<Option<(usize, u64)>> =
+        ops.iter().filter(|op| !later.is_empty() && textures(op).any(|t| later.contains(&(Arc::as_ptr(t) as usize)))).map(buffer).collect();
+    if over(&waiting, LATER_MOST) > 0 {
+        super::limit::none_waits(super::limit::Why::Buffers);
+        later.clear();
+    }
+    let mut lacking = lacking(&ops, &later);
+    if !lacking.is_empty() && !later.is_empty() {
+        // (Memory is short: nothing waits for the frame's sake as well.)
+        super::limit::none_waits(super::limit::Why::Refused);
+        later.clear();
+        lacking = self::lacking(&ops, &later);
+    }
+    if lacking.is_empty() && later.is_empty() {
         return ops;
     }
-    let split = |ops: Vec<Op>, lacking: &HashSet<usize>| {
-        let named: Vec<Names> = ops.iter().map(names).collect();
-        let (mut go, mut wait) = (Vec::new(), Vec::new());
-        for (op, fate) in ops.into_iter().zip(fates(&named, |t| lacking.contains(&t))) {
-            match fate {
-                Fate::Goes => go.push(op),
-                Fate::Waits => wait.push(op),
-                Fate::Over => {}
-            }
-        }
-        (go, wait)
-    };
+    if !later.is_empty() {
+        let (go, wait) = split(ops, &later);
+        super::limit::held(wait.iter());
+        *HELD.lock().unwrap_or_else(|e| e.into_inner()) = wait;
+        return go;
+    }
     let (mut go, mut wait) = split(ops, &lacking);
     let kept: Vec<Option<(usize, u64)>> = wait.iter().map(buffer).collect();
     let n = over(&kept, most());

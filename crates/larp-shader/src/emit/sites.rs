@@ -835,7 +835,8 @@ fn check_all(entry: &Entry, native: &crate::NativeProgram, p: &Program) -> Resul
     let st = crate::structure::structure(p).map_err(|e| format!("structurisation: {e}"))?;
     // The resources as the program translates with its walks (its per-lane loops proven
     // there are lowered as one pass). Untracked, none is taken as proven.
-    let res = crate::resource::track(p, &native.layout, native.stage, Some(&st)).ok();
+    // (Loops over table offsets proven too where they are then kept: either way each lane reads by its own.)
+    let res = crate::resource::with_folded_offsets(|| crate::resource::track(p, &native.layout, native.stage, Some(&st)).ok());
     let mut sites: Vec<Planned> = Vec::new();
     let mut walks: Vec<Vec<bool>> = Vec::new();
     let mut ranges: Vec<Option<Range>> = Vec::new();
@@ -3156,7 +3157,8 @@ pub fn substituted(c: &crate::Container, native: &crate::NativeProgram, p: &Prog
 fn loops_kept(native: &crate::NativeProgram, p: &Program, q: &Program) -> bool {
     let proven = |p: &Program| -> Option<BTreeSet<(usize, usize)>> {
         let st = crate::structure::structure(p).ok()?;
-        let res = crate::resource::track(p, &native.layout, native.stage, Some(&st)).ok()?;
+        let track = || crate::resource::track(p, &native.layout, native.stage, Some(&st));
+        let res = crate::resource::with_folded_offsets(track).ok()?;
         Some(res.waterfall.compares.iter().copied().collect())
     };
     let Some(before) = proven(p) else { return true };

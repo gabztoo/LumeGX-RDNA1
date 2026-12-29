@@ -41,7 +41,7 @@ pub(crate) fn copy_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let asked = asked();
-        let on = asked.as_deref() == Some("copy");
+        let on = asked.as_deref() == Some("copy") && !crate::allocators::copies_on_graphics();
         if on {
             tracing::info!(
                 target: "larp_gpu::host",

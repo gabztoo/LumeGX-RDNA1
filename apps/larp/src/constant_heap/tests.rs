@@ -372,11 +372,14 @@ mod in_the_titles_code {
         // Several threads, the heap too small for what they hold: no block of the overflow is
         // another's. (Of the heap's some are, with or without the hooks: the title moves its cursor
         // before it marks a run taken, and in a nearly full heap another thread comes round to the
-        // run in between.)
+        // run in between.) All eight hold their 110 blocks at once before any goes on: that is more than
+        // the heap has. Left to themselves they may run one after another on a busy PC, and each alone
+        // finds room.
         let gave = GIVEN.load(Ordering::Relaxed);
+        let (holding, began) = (AtomicUsize::new(0), Instant::now());
         std::thread::scope(|s| {
             for thread in 0..8usize {
-                let image = &image;
+                let (image, holding) = (&image, &holding);
                 s.spawn(move || {
                     let mut held = std::collections::VecDeque::new();
                     for i in 0..6000usize {
@@ -387,6 +390,13 @@ mod in_the_titles_code {
                         // SAFETY: this thread's block.
                         unsafe { std::slice::from_raw_parts_mut(block as *mut u64, bytes / 8) }.fill(mark);
                         held.push_back((block, bytes, mark));
+                        if i == 109 {
+                            holding.fetch_add(1, Ordering::Relaxed);
+                            // (Not for ever: one that failed never comes.)
+                            while holding.load(Ordering::Relaxed) < 8 && began.elapsed().as_secs() < 10 {
+                                std::thread::yield_now();
+                            }
+                        }
                         if held.len() > 110 {
                             let (block, bytes, mark) = held.pop_front().unwrap();
                             // SAFETY: as above.

@@ -623,18 +623,25 @@ unsafe extern "C" fn log(message: *const std::ffi::c_char, level: i32) {
     }
 }
 
-/// `xess_quality_settings_t` for a ratio of output to render size: the
-/// preset whose range of input sizes (`xess_sr_developer_guide`, "Dynamic
-/// Input Resolution", XeSS 1.3 and later) holds it, the tightest first.
-fn preset(ratio: f32) -> (i32, &'static str) {
+/// `xess_quality_settings_t` for a `render` size and its `output`: the preset
+/// whose range of input sizes (`xess_sr_developer_guide`, "Dynamic Input
+/// Resolution", XeSS 1.3 and later) holds it, the tightest first. Each takes its
+/// own size up to the output's, and nothing under it.
+fn preset(render: [u32; 2], output: [u32; 2]) -> (i32, &'static str) {
+    if render.contains(&0) || output.contains(&0) {
+        // No size at all is not ultra performance.
+        return (103, "quality");
+    }
+    // The largest size there is on the title's grid of 16 (1920x1072 for 1920x1080) is native too.
+    if (0..2).all(|i| render[i].saturating_add(16) > output[i]) {
+        return (106, "native anti-aliasing");
+    }
+    let ratio = (0..2).map(|i| f64::from(output[i]) / f64::from(render[i])).fold(0.0, f64::max);
     match ratio {
-        // No ratio at all is not ultra performance.
-        r if !r.is_finite() || r <= 0.0 => (103, "quality"),
-        r if r <= 1.01 => (106, "native anti-aliasing"),
-        r if r <= 1.51 => (104, "ultra quality"),
-        r if r <= 1.71 => (103, "quality"),
-        r if r <= 2.01 => (102, "balanced"),
-        r if r <= 2.31 => (101, "performance"),
+        r if r <= 1.5 => (104, "ultra quality"),
+        r if r <= 1.7 => (103, "quality"),
+        r if r <= 2.0 => (102, "balanced"),
+        r if r <= 2.3 => (101, "performance"),
         _ => (100, "ultra performance"),
     }
 }
@@ -840,8 +847,7 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
     let flags = read(0x10);
     let max_render = [read(0x14), read(0x18)];
     let output = [read(0x1C), read(0x20)];
-    let ratio = (output[0] as f32 / max_render[0].max(1) as f32).max(output[1] as f32 / max_render[1].max(1) as f32);
-    let (quality, quality_name) = preset(ratio);
+    let (quality, quality_name) = preset(max_render, output);
     let mut ctx = Context { runtime: None, flags, max_render, output, quality };
     let refused = |why: String| {
         REFUSED.fetch_add(1, Relaxed);
@@ -1139,14 +1145,39 @@ mod tests {
     use super::*;
 
     #[test]
-    fn presets_hold_the_title_ratios() {
-        assert_eq!(preset(1.0).0, 106);
-        assert_eq!(preset(1.5).0, 104); // quality, 2/3
-        assert_eq!(preset(1.0 / 0.58).0, 102); // balanced
-        assert_eq!(preset(2.0).0, 102); // performance, 1/2
-        assert_eq!(preset(3.0).0, 100); // ultra performance, 1/3
-        assert_eq!(preset(f32::NAN).0, 103);
-        assert_eq!(preset(0.0).0, 103);
+    fn presets_hold_the_title_sizes() {
+        let of = |render, output| preset(render, output).0;
+        // The modes: native, quality, balanced, performance, ultra performance.
+        for (render, quality) in [([2560, 1440], 106), ([1712, 960], 104), ([1488, 832], 102), ([1280, 720], 102), ([848, 480], 100)] {
+            assert_eq!(of(render, [2560, 1440]), quality, "{render:?}");
+        }
+        for (render, quality) in [([1920, 1072], 106), ([1280, 720], 104), ([960, 544], 102), ([640, 368], 100)] {
+            assert_eq!(of(render, [1920, 1080]), quality, "{render:?}");
+        }
+        // Just under a preset's own size it is the next one's: 59 % of 1440p, and 99 % is not native.
+        assert_eq!((of([1504, 848], [2560, 1440]), of([1520, 864], [2560, 1440])), (102, 103));
+        assert_eq!((of([1904, 1072], [1920, 1080]), of([3808, 2144], [3840, 2160])), (104, 104));
+        assert_eq!((of([0, 0], [1920, 1080]), of([1280, 720], [0, 0])), (103, 103));
+    }
+
+    /// Every render size of the slider is one its preset takes: not smaller than the preset's own.
+    #[test]
+    fn no_render_size_is_under_its_presets() {
+        for output in [[1280, 720], [1920, 1080], [2560, 1440], [3440, 1440], [3840, 2160]] {
+            // (Quality and ultra performance are thirds, not 67 and 33 %.)
+            for part in (33..=100).map(|n| f64::from(n) / 100.0).chain([1.0 / 3.0, 2.0 / 3.0]) {
+                let (w, h) = crate::dlss::size_of_part(part, output[0], output[1]);
+                let least = match preset([w, h], output).0 {
+                    104 => 1.5,
+                    103 => 1.7,
+                    102 => 2.0,
+                    101 => 2.3,
+                    // (Native by the grid; a third to the nearest 16 can be a few pixels under it, as before.)
+                    _ => continue,
+                };
+                assert!(f64::from(w) >= f64::from(output[0]) / least && f64::from(h) >= f64::from(output[1]) / least, "{part} of {output:?}: {w}x{h}");
+            }
+        }
     }
 
     /// Whoever comes while it is made waits for it and gets it; it is made once, for one taker;
@@ -1237,7 +1268,7 @@ mod tests {
             assert!((api.build)(handle, std::ptr::null_mut(), true, flags) >= SUCCESS);
             let params = InitParams {
                 output: out,
-                quality: preset(1.5).0,
+                quality: 104,
                 flags,
                 creation_node_mask: 1,
                 visible_node_mask: 1,

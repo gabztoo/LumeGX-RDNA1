@@ -282,6 +282,7 @@ fn benchmark_unchanged_parts() {
 /// its own, writes the title's bytes alone. (On the software device.)
 #[test]
 fn a_first_upload_ends_in_zeros_where_a_place_is_used_again() {
+    let _one = crate::softdevice::one();
     use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
     use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter, IDXGIFactory4};
     use windows::Win32::Graphics::Direct3D12::*;

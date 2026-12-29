@@ -20,6 +20,21 @@
 //! and may have made a device as it loaded, which the request removes. The
 //! runtime then gives that same removed device to the layer too, and the game
 //! has none.
+//!
+//! `LARP_OWN_DLLS=trust`, for tests of another driver's set of DLLs in our folder: a `dxgi.dll` or
+//! `d3d12.dll` there counts as Windows' own for this request and for the window's picture
+//! (`crate::picturesize`). And what the card's maker has beside Direct3D is not asked, as it does not
+//! know such a set's device: AMD's `amdxc64.dll` (`crate::antilag`), NVIDIA's `nvapi64.dll`
+//! (`crate::reflex`) and Aftermath. Two exceptions: the shader heap setting is read
+//! from NVIDIA's settings through `nvapi64.dll` at the start, which takes no device, and DLSS, where it
+//! is chosen, takes ours. (AMD's FSR library may still look for its driver by itself.)
+//! Where such a DLL lies there but another of its name is in use, the log says so ([`passed_over`]): the first one loaded
+//! under a name is everybody's, and a mod's loader beside us can bring Windows' own in before ours is looked for.
+//! Nothing else changes, and with OptiScaler's files beside us nothing at all. Whose the DLLs are is never guessed: whoever sets it says so.
+//! The places that keep the rule: pictures put among the game's lists (`crate::fgplace`), where a
+//! present is made in the middle of a submission, under its lock; and the queue of its own for the
+//! presents (`crate::presentqueue`), which some sets' swap chains cannot take, with what the menu
+//! and the launcher say of it. Both are frame generation's alone.
 
 use std::sync::OnceLock;
 
@@ -116,27 +131,141 @@ pub(crate) fn own_folder() -> Option<std::path::PathBuf> {
 }
 
 /// The `dxgi.dll` or `d3d12.dll` of another program that runs from our own
-/// folder (OptiScaler, say, that one under its other names too), by its name. Read once: such a file is loaded with
+/// folder (OptiScaler, say, that one under any name and from a folder for mods too), by its name. Read once: such a file is loaded with
 /// the process, before the first device.
 pub fn proxy() -> Option<&'static str> {
     static PROXY: OnceLock<Option<String>> = OnceLock::new();
     PROXY
         .get_or_init(|| {
             let folder = own_folder()?;
-            let optiscaler = folder.join("OptiScaler.ini").exists() || folder.join("OptiScaler").is_dir();
             let modules = loaded_modules();
-            let path = proxy_beside(&folder.to_string_lossy(), &modules, optiscaler)?;
-            Some(path.rsplit('\\').next().unwrap_or(path).to_owned())
+            if let Some(path) = proxy_beside(&folder.to_string_lossy(), &modules, optiscaler_in(&folder)) {
+                return Some(path.rsplit('\\').next().unwrap_or(path).to_owned());
+            }
+            // OptiScaler under any other name, by what its file says of itself.
+            Some(crate::optiscaler::dll()?.file_name()?.to_string_lossy().into_owned())
         })
         .as_deref()
 }
 
+/// Whether OptiScaler's files lie in `folder`, under whatever name its DLL goes.
+fn optiscaler_in(folder: &std::path::Path) -> bool {
+    folder.join("OptiScaler.ini").exists() || folder.join("OptiScaler").is_dir()
+}
+
+/// Whether the value of `LARP_OWN_DLLS` is `trust`; `Err`: a value that is not known.
+fn trust_asked(value: Option<&str>) -> Result<bool, &str> {
+    match value.map(str::trim) {
+        None | Some("" | "0") => Ok(false),
+        Some(v) if v.eq_ignore_ascii_case("trust") => Ok(true),
+        Some(v) => Err(v),
+    }
+}
+
+/// `LARP_OWN_DLLS=trust`, and no OptiScaler beside us: its DLL may have made a device as it loaded,
+/// which the request removes, and the game would have none. Said once, at the first look, before the
+/// first device.
+pub(crate) fn trusted() -> bool {
+    static TRUST: OnceLock<bool> = OnceLock::new();
+    *TRUST.get_or_init(|| {
+        let value = std::env::var("LARP_OWN_DLLS").ok();
+        let trust = trust_asked(value.as_deref()).unwrap_or_else(|v| {
+            tracing::warn!("LARP_OWN_DLLS={v:?} is not known (trust, or unset): not used");
+            false
+        });
+        let folder = own_folder().unwrap_or_default();
+        if trust && optiscaler_in(&folder) {
+            tracing::warn!("LARP_OWN_DLLS=trust: ignored, as OptiScaler's files lie beside larp.exe: with it the game may not start");
+            return false;
+        }
+        if trust {
+            let (path, modules) = (folder.to_string_lossy(), loaded_modules());
+            let beside = files_in(&folder);
+            if let Some(said) = passed_over_words(&passed_over(&path, &beside, &modules), &beside) {
+                tracing::warn!("{said}");
+            }
+            let there = own_dlls(&path, &modules);
+            tracing::warn!(
+                "LARP_OWN_DLLS=trust (for tests): {} in LumeGX's own folder counts as Windows' own for the window's \
+                 picture and for the request for GPU upload heaps; the card maker's own interfaces (Anti-Lag 2, Reflex, \
+                 Aftermath) are not asked, but for the shader heap setting read through nvapi64.dll at the start and for DLSS, \
+                 which takes this device where it is chosen",
+                if there.is_empty() { "no DLL, as none is loaded,".to_owned() } else { there.join(" and ") }
+            );
+        }
+        trust
+    })
+}
+
+/// Names under which mods' loaders lie beside a game: Windows' own DLLs that a program loads at its start.
+/// (Not the other Direct3D DLLs: they belong to a set such as DXVK's.)
+const LOADERS: [&str; 11] = [
+    "xinput1_4.dll", "xinput1_3.dll", "xinput9_1_0.dll", "dinput8.dll", "dinput.dll", "dsound.dll", "version.dll", "winmm.dll",
+    "wininet.dll", "winhttp.dll", "dbghelp.dll",
+];
+
+/// The `d3d12.dll` and `dxgi.dll` among `beside`, the names of the files in `folder`, that are not in use while another
+/// of the same name is, by the loaded `modules`: each one's path and the other's.
+fn passed_over(folder: &str, beside: &[String], modules: &[String]) -> Vec<(String, String)> {
+    let ours = own_dlls(folder, modules);
+    let there = beside.iter().filter(|file| ["d3d12.dll", "dxgi.dll"].iter().any(|dll| file.eq_ignore_ascii_case(dll)));
+    there
+        .filter(|file| !ours.iter().any(|own| own.eq_ignore_ascii_case(file)))
+        .filter_map(|file| {
+            let used = modules.iter().find(|m| m.rsplit(['\\', '/']).next().is_some_and(|name| name.eq_ignore_ascii_case(file)))?;
+            Some((format!(r"{}\{file}", folder.trim_end_matches('\\')), used.clone()))
+        })
+        .collect()
+}
+
+/// What the log says of [`passed_over`]'s `dlls`, with the loaders ([`LOADERS`]) among `beside`.
+fn passed_over_words(dlls: &[(String, String)], beside: &[String]) -> Option<String> {
+    let pairs: Vec<String> = dlls.iter().map(|(ours, used)| format!("{ours} is not in use, but {used}")).collect();
+    let loaders: Vec<&str> = beside.iter().map(String::as_str).filter(|file| LOADERS.iter().any(|name| file.eq_ignore_ascii_case(name))).collect();
+    let why = if loaders.is_empty() {
+        "something loaded that one first".to_owned()
+    } else {
+        format!("a possible reason is {} beside larp.exe: if it is a mod's loader, it may have loaded that one first; try without it", loaders.join(" and "))
+    };
+    (!pairs.is_empty()).then(|| format!("LARP_OWN_DLLS=trust: {}; {why}", pairs.join("; ")))
+}
+
+/// The names of the files in `folder`.
+fn files_in(folder: &std::path::Path) -> Vec<String> {
+    let files = std::fs::read_dir(folder).into_iter().flatten().flatten();
+    let mut names: Vec<String> = files.filter(|f| f.path().is_file()).map(|f| f.file_name().to_string_lossy().into_owned()).collect();
+    names.sort();
+    names
+}
+
+/// Why an interface of the card's maker, beside Direct3D, is not to be asked, if it is not:
+/// `LARP_OWN_DLLS=trust`.
+pub(crate) fn maker_left_alone() -> Result<(), String> {
+    left_alone(trusted())
+}
+
+fn left_alone(trust: bool) -> Result<(), String> {
+    if trust { Err("not asked, as LARP_OWN_DLLS=trust is set: the card maker's software does not know this device".to_owned()) } else { Ok(()) }
+}
+
+/// The names of the `dxgi.dll` and `d3d12.dll` in `folder` among `modules`.
+fn own_dlls(folder: &str, modules: &[String]) -> Vec<String> {
+    let own = modules.iter().filter(|module| proxy_beside(folder, std::slice::from_ref(*module), false).is_some());
+    own.map(|m| m.rsplit('\\').next().unwrap_or(m).to_owned()).collect()
+}
+
+/// [`proxy`], unless `LARP_OWN_DLLS=trust` has it count as Windows' own ([`trusted`]: what is there
+/// then is a `dxgi.dll` or `d3d12.dll`, as the other names are OptiScaler's).
+fn proxy_not_trusted() -> Option<&'static str> {
+    if trusted() { None } else { proxy() }
+}
+
 /// Whether a way of showing pictures that other programs' hooks have not been tried
 /// with (`what`, for the log, by its switch `switch`) is taken: `asked`, and no
-/// [`proxy`]. OptiScaler and the like stand between us and every present and every
-/// change of the swap chain's buffers.
-pub(crate) fn without_proxy(asked: bool, what: &str, switch: &str) -> bool {
-    alone(asked, proxy(), what, switch)
+/// [`proxy`], but where `LARP_OWN_DLLS=trust` counts. OptiScaler and the like stand
+/// between us and every present and every change of the swap chain's buffers.
+pub(crate) fn without_untrusted_proxy(asked: bool, what: &str, switch: &str) -> bool {
+    alone(asked, proxy_not_trusted(), what, switch)
 }
 
 fn alone(asked: bool, proxy: Option<&str>, what: &str, switch: &str) -> bool {
@@ -175,10 +304,12 @@ fn windows_build() -> u32 {
 pub(crate) fn opt_in() -> OptIn {
     static DONE: OnceLock<OptIn> = OnceLock::new();
     *DONE.get_or_init(|| {
+        // (Said at the start, also where nothing is asked.)
+        trusted();
         let build = windows_build();
         let switch = std::env::var("LARP_UPLOAD_HEAPS_OPT_IN").ok();
         let ask = should_ask(build, crate::host::on_wine(), switch.as_deref()).and_then(|()| {
-            let Some(proxy) = proxy() else { return Ok(()) };
+            let Some(proxy) = proxy_not_trusted() else { return Ok(()) };
             tracing::info!(
                 "GPU upload heaps (LARP_UPLOAD_HEAPS_OPT_IN): not asked for, as a {} beside LumeGX is loaded (another \
                  program's, such as OptiScaler): a device it has made already would be removed by the request",
@@ -221,7 +352,7 @@ pub(crate) fn opt_in() -> OptIn {
 
 #[cfg(test)]
 mod tests {
-    use super::{alone, NATIVE_FROM_BUILD, OptIn, loaded_modules, own_folder, proxy_beside, should_ask};
+    use super::{alone, left_alone, optiscaler_in, own_dlls, passed_over, passed_over_words, trust_asked, NATIVE_FROM_BUILD, OptIn, loaded_modules, own_folder, proxy_beside, should_ask};
 
     #[test]
     fn a_proxy_is_a_dxgi_or_d3d12_in_our_own_folder_only() {
@@ -258,6 +389,61 @@ mod tests {
         for proxy in ["dxgi.dll", "D3D12.dll"] {
             assert!(!alone(true, Some(proxy), "a thing", "LARP_X") && !alone(false, Some(proxy), "a thing", "LARP_X"));
         }
+    }
+
+    #[test]
+    fn own_dlls_are_trusted_only_where_it_is_said() {
+        assert_eq!([None, Some(""), Some("0"), Some("trust"), Some(" Trust ")].map(trust_asked), [false, false, false, true, true].map(Ok));
+        for unknown in ["1", "on", "dxgi.dll"] {
+            assert_eq!(trust_asked(Some(unknown)), Err(unknown));
+        }
+        assert!(left_alone(false).is_ok() && left_alone(true).is_err());
+        let bin = r"D:\LumeGX\bin";
+        let list = |paths: &[&str]| paths.iter().map(|p| (*p).to_owned()).collect::<Vec<_>>();
+        let windows = [r"C:\Windows\System32\dxgi.dll", r"D:\LumeGX\bin\D3D12\D3D12Core.dll"];
+        assert!(own_dlls(bin, &list(&windows)).is_empty());
+        let set = list(&[windows[0], windows[1], r"D:\LumeGX\bin\dxgi.dll", r"d:\lumegx\bin\D3D12.dll"]);
+        assert_eq!(own_dlls(bin, &set), list(&["dxgi.dll", "D3D12.dll"]));
+    }
+
+    #[test]
+    fn a_dll_beside_us_that_another_took_the_place_of_is_told() {
+        let bin = r"D:\LumeGX\bin";
+        let list = |names: &[&str]| names.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>();
+        let beside = list(&["D3D12.dll", "dxgi.dll", "larp.exe", "xinput1_4.dll"]);
+        let system = [r"C:\Windows\System32\d3d12.dll", r"C:\WINDOWS\SYSTEM32\dxgi.dll", r"D:\LumeGX\bin\xinput1_4.dll"];
+        let over = passed_over(bin, &beside, &list(&system));
+        assert_eq!(over, [
+            (r"D:\LumeGX\bin\D3D12.dll".to_owned(), system[0].to_owned()),
+            (r"D:\LumeGX\bin\dxgi.dll".to_owned(), system[1].to_owned()),
+        ]);
+        let said = passed_over_words(&over, &beside).unwrap();
+        assert!(over.iter().all(|(ours, used)| said.contains(ours) && said.contains(used)) && said.contains("reason is xinput1_4.dll beside"), "{said}");
+        // One of the two alone, and no loader there.
+        let one = passed_over(bin, &beside, &list(&[system[0], r"d:\lumegx\BIN\DXGI.dll"]));
+        assert!(one.len() == 1 && passed_over_words(&one, &beside[..3]).is_some_and(|s| s.contains("something loaded")), "{one:?}");
+        // Ours in use, though it brings Windows' own in behind it; none there; none of the name loaded yet.
+        assert!(passed_over(bin, &beside, &list(&[system[1], r"D:\LumeGX\bin\dxgi.dll"])).is_empty());
+        assert!(passed_over(bin, &beside[2..], &list(&system)).is_empty());
+        assert!(passed_over(bin, &beside, &list(&[r"D:\LumeGX\bin\D3D12\D3D12Core.dll"])).is_empty());
+        assert_eq!(passed_over_words(&[], &beside), None);
+        // The rest of such a set is no loader.
+        let set = list(&["d3d10.dll", "d3d11.dll", "d3d12.dll", "d3d9.dll", "dxgi.dll"]);
+        assert!(passed_over_words(&over, &set).is_some_and(|s| s.contains("something loaded")));
+    }
+
+    #[test]
+    fn optiscaler_is_known_by_its_files() {
+        let folder = std::env::temp_dir().join(format!("larp-own-dlls-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("dxgi.dll"), b"").unwrap();
+        assert!(!optiscaler_in(&folder), "a DLL alone says nothing of whose it is");
+        std::fs::write(folder.join("OptiScaler.ini"), b"").unwrap();
+        assert!(optiscaler_in(&folder));
+        std::fs::remove_file(folder.join("OptiScaler.ini")).unwrap();
+        std::fs::create_dir(folder.join("OptiScaler")).unwrap();
+        assert!(optiscaler_in(&folder));
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]

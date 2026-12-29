@@ -10,6 +10,19 @@ use std::ops::Range;
 
 /// Tag codes of the SWF tag stream.
 const END: u16 = 0;
+const EXPORT_ASSETS: u16 = 56;
+const IMPORT_ASSETS: u16 = 57;
+const IMPORT_ASSETS_2: u16 = 71;
+/// The tags whose body starts with the id of the character they define:
+/// shapes, morph shapes, bitmaps, fonts, texts, edit texts, sounds,
+/// buttons, sprites, video streams and binary data; then Scaleform's own,
+/// external images (1001, 1009), compacted fonts, external sounds and
+/// sub-images.
+const DEFINES: &[u16] = &[
+    2, 6, 7, 10, 11, 14, 20, 21, 22, 32, 33, 34, 35, 36, 37, 39, 46, 48, 60, 75, 83, 84, 87, 90, 91,
+    1001, 1005, 1006, 1008, 1009,
+];
+const DO_ABC: u16 = 82;
 const SHOW_FRAME: u16 = 1;
 const PLACE_OBJECT: u16 = 4;
 const REMOVE_OBJECT: u16 = 5;
@@ -399,6 +412,169 @@ impl<'a> Movie<'a> {
         out.get_mut(4..8)?.copy_from_slice(&len);
         Some(out)
     }
+
+    // The copies of sprites below, down to `tag_bytes`, are from larpcity/larp
+    // (crates/larp-formats/src/gfx.rs, 27ca307b; GPL-3.0-or-later).
+
+    /// The body of the one top-level tag with `code` whose body starts with
+    /// the character `id`; `None` when there is none or more than one.
+    fn defined(&self, code: u16, id: u16) -> Option<&'a [u8]> {
+        let mut found = self.bodies(code).filter(|body| u16_at(body, 0) == Some(id));
+        let body = found.next()?;
+        found.next().is_none().then_some(body)
+    }
+
+    /// The highest character id the movie defines, imports, or names in a
+    /// class or export table. `None` when a table is cut short.
+    fn highest_character(&self) -> Option<u16> {
+        let defined = self
+            .tags
+            .iter()
+            .filter(|tag| DEFINES.contains(&tag.code))
+            .filter_map(|tag| u16_at(self.bytes.get(tag.body.clone())?, 0));
+        let mut highest = defined.max().unwrap_or(0);
+        for tag in &self.tags {
+            let body = self.bytes.get(tag.body.clone())?;
+            let table = match tag.code {
+                SYMBOL_CLASS | EXPORT_ASSETS => body,
+                // A URL, then (for the second form) two reserved bytes.
+                IMPORT_ASSETS | IMPORT_ASSETS_2 => {
+                    let url = body.iter().position(|&byte| byte == 0)? + 1;
+                    let reserved = if tag.code == IMPORT_ASSETS_2 { 2 } else { 0 };
+                    body.get(url + reserved..)?
+                }
+                _ => continue,
+            };
+            visit_name_table(table, |id, _| highest = highest.max(id))?;
+        }
+        Some(highest)
+    }
+
+    /// A copy of the movie that also defines a copy of each sprite of
+    /// `copies` (and of the shapes it places) under new character ids,
+    /// exported under its class name, with `abc` (a `DoABC` body, as
+    /// [`crate::abc::Abc`] makes) defining those classes. The new tags
+    /// go before the first `ShowFrame` (or the end, in a movie without
+    /// one). Every other tag is as it was. `None`
+    /// when a sprite is not one `DefineSprite` of its movie, places anything
+    /// but shapes each defined once there, uses `PlaceObject3`, or the ids
+    /// run out.
+    #[must_use]
+    pub fn with_sprite_copies(
+        &self,
+        copies: &[SpriteCopy],
+        abc: &[u8],
+    ) -> Option<Vec<u8>> {
+        let mut next = self.highest_character()?.checked_add(1)?;
+        let mut take = || {
+            let id = next;
+            next = next.checked_add(1)?;
+            Some(id)
+        };
+        let mut added = Vec::new();
+        let mut names: Vec<(u16, &[u8])> = Vec::with_capacity(copies.len());
+        for copy in copies {
+            let from = copy.from;
+            let body = from.defined(DEFINE_SPRITE, copy.sprite)?;
+            let mut sprite = body.to_vec();
+            let mut renamed: HashMap<u16, u16> = HashMap::new();
+            for tag in tags(body, 4..body.len())? {
+                // The character is read from the placement's own body, as
+                // `placements` reads it, never from the tag after it.
+                let own = body.get(tag.body.clone())?;
+                let at = match tag.code {
+                    PLACE_OBJECT => 0,
+                    PLACE_OBJECT_2 if own.first()? & PLACE_NAMES_CHARACTER != 0 => 3,
+                    PLACE_OBJECT_2 => continue,
+                    PLACE_OBJECT_3 | DEFINE_BUTTON | DEFINE_BUTTON_2 => return None,
+                    _ => continue,
+                };
+                let shape = u16_at(own, at)?;
+                let at = tag.body.start + at;
+                let new = match renamed.get(&shape) {
+                    Some(&new) => new,
+                    None => {
+                        let shape_body = from.defined(DEFINE_SHAPE_3, shape)?;
+                        let new = take()?;
+                        let mut copied = shape_body.to_vec();
+                        copied.get_mut(..2)?.copy_from_slice(&new.to_le_bytes());
+                        added.extend(tag_bytes(DEFINE_SHAPE_3, &copied)?);
+                        renamed.insert(shape, new);
+                        new
+                    }
+                };
+                sprite.get_mut(at..at + 2)?.copy_from_slice(&new.to_le_bytes());
+            }
+            let id = take()?;
+            sprite.get_mut(..2)?.copy_from_slice(&id.to_le_bytes());
+            added.extend(tag_bytes(DEFINE_SPRITE, &sprite)?);
+            names.push((id, &copy.class));
+        }
+        let mut table = u16::try_from(names.len()).ok()?.to_le_bytes().to_vec();
+        for (id, name) in &names {
+            if name.contains(&0) {
+                return None;
+            }
+            table.extend(id.to_le_bytes());
+            table.extend(*name);
+            table.push(0);
+        }
+        added.extend(tag_bytes(EXPORT_ASSETS, &table)?);
+        added.extend(tag_bytes(DO_ABC, abc)?);
+        added.extend(tag_bytes(SYMBOL_CLASS, &table)?);
+
+        // Before the first frame ends; a movie of one frame may not say so.
+        let show_frame = self
+            .tags
+            .iter()
+            .find(|tag| tag.code == SHOW_FRAME)
+            .or_else(|| self.tags.iter().find(|tag| tag.code == END))?
+            .start;
+        let mut out = Vec::with_capacity(self.bytes.len() + added.len());
+        out.extend(self.bytes.get(..show_frame)?);
+        out.extend(&added);
+        out.extend(self.bytes.get(show_frame..)?);
+        let len = u32::try_from(out.len()).ok()?.to_le_bytes();
+        out.get_mut(4..8)?.copy_from_slice(&len);
+        Some(out)
+    }
+}
+
+/// A sprite of a movie, to copy into another one under a class name
+/// ([`Movie::with_sprite_copies`]).
+pub struct SpriteCopy<'m, 'a> {
+    pub from: &'m Movie<'a>,
+    pub sprite: u16,
+    /// The full class name, package and all, without a NUL.
+    pub class: Vec<u8>,
+}
+
+/// A table of a count, then a character id and a NUL-ended name each, as
+/// `SymbolClass`, `ExportAssets` and (after their URL) the imports hold
+/// them; the names without their NUL. `None` when the table is cut short.
+fn visit_name_table<'a>(body: &'a [u8], mut visit: impl FnMut(u16, &'a [u8])) -> Option<()> {
+    let mut rest = body.get(2..)?;
+    for _ in 0..u16_at(body, 0)? {
+        let id = u16_at(rest, 0)?;
+        let named = rest.get(2..)?;
+        let end = named.iter().position(|&byte| byte == 0)?;
+        visit(id, named.get(..end)?);
+        rest = named.get(end + 1..)?;
+    }
+    Some(())
+}
+
+/// A whole tag: its header, long when the body needs it, then `body`.
+fn tag_bytes(code: u16, body: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(body.len() + 6);
+    if body.len() < usize::from(LONG_TAG) {
+        out.extend(((code << 6) | u16::try_from(body.len()).ok()?).to_le_bytes());
+    } else {
+        out.extend(((code << 6) | LONG_TAG).to_le_bytes());
+        out.extend(u32::try_from(body.len()).ok()?.to_le_bytes());
+    }
+    out.extend(body);
+    Some(out)
 }
 
 /// A defined shape seen from outside: its bounds in twips, and the colour
@@ -591,7 +767,7 @@ mod tests {
     use super::{
         Change, Contour, DEFINE_SHAPE_3, DEFINE_SPRITE, Depth, END, Edge, Movie, PLACE_OBJECT_2,
         PLACE_OBJECT_3, Placement, Point, REMOVE_OBJECT_2, SHOW_FRAME, SYMBOL_CLASS, ShapeBody,
-        Sprite, Tag, names_movie, shape, tags,
+        Sprite, SpriteCopy, Tag, names_movie, shape, tags,
     };
 
     fn tag(code: u16, body: &[u8]) -> Vec<u8> {
@@ -1022,6 +1198,40 @@ mod tests {
 
         assert_eq!(shape(1, [0; 4], &[open]), None);
         assert_eq!(shape(1, [0; 4], &[empty]), None);
+    }
+
+    #[test]
+    fn a_copied_sprite_takes_no_id_of_a_scaleform_character() {
+        // External image, compacted font, external sound, sub-image and the
+        // second external image, each the highest character of its movie.
+        for code in [1001, 1005, 1006, 1008, 1009] {
+            let sprite = [
+                &[10, 0, 1, 0][..],
+                &tag(PLACE_OBJECT_2, &[2, 1, 0, 5, 0]),
+                &tag(SHOW_FRAME, &[]),
+                &tag(END, &[]),
+            ]
+            .concat();
+            let bytes = movie(&[
+                tag(code, &[11, 0, 0, 0, 0, 0, 0, 0]),
+                tag(DEFINE_SHAPE_3, &[5, 0, 1]),
+                tag(DEFINE_SPRITE, &sprite),
+                tag(SHOW_FRAME, &[]),
+                tag(END, &[]),
+            ]);
+            let from = Movie::parse(&bytes).unwrap();
+            let copy = SpriteCopy {
+                from: &from,
+                sprite: 10,
+                class: b"a.B".to_vec(),
+            };
+
+            let copied = from.with_sprite_copies(&[copy], &[]).unwrap();
+            let copied = Movie::parse(&copied).unwrap();
+
+            assert_eq!(copied.shape_counts(), &HashMap::from([(5, 1), (12, 1)]), "{code}");
+            assert_eq!(copied.classes().unwrap(), [(13, &b"a.B"[..])], "{code}");
+        }
     }
 
     #[test]

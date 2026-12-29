@@ -354,6 +354,7 @@ mod tests {
     /// A texture that is handed out is not written over before the last who holds it lets it go.
     #[test]
     fn a_copy_that_is_read_is_not_taken_again() {
+        let _one = crate::softdevice::one();
         use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
         use windows::Win32::Graphics::Direct3D12::*;
         use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory4};

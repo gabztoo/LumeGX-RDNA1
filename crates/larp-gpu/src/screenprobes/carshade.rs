@@ -27,7 +27,8 @@ fn asked(value: Option<&str>) -> bool {
 pub(super) fn on() -> bool {
     static ON: PerLight<bool> = PerLight::new();
     *ON.get_or_init(|| {
-        let on = sky::sky_term() && asked(std::env::var("LARP_PROBE_CAR_SHADE").ok().as_deref());
+        // (The shade by formula, `bodyshade`, stands in its place.)
+        let on = sky::sky_term() && asked(std::env::var("LARP_PROBE_CAR_SHADE").ok().as_deref()) && !bodyshade::on();
         if on {
             tracing::info!("screen probes: vehicles shade the ground under and beside them (LARP_PROBE_CAR_SHADE)");
         }
@@ -68,7 +69,7 @@ pub(super) fn record(list: &HostList, device: &ID3D12Device, pipe: &ID3D12Pipeli
     let buffer = {
         let mut held = HALVES.lock().unwrap_or_else(|e| e.into_inner());
         if held.as_ref().is_none_or(|(_, have)| *have != half) {
-            let Ok(made) = buffer(device, u64::from(half) * 2) else { return };
+            let Ok(made) = buffer_for(device, "vehicles' shade", u64::from(half) * 2) else { return };
             *held = Some((made, half));
         }
         held.as_ref().map(|(b, _)| b.clone())
@@ -96,6 +97,8 @@ pub(super) fn half_of(frame: u32, half: u32) -> u32 {
 
 #[cfg(test)]
 mod tests {
+    mod formula;
+
     use std::sync::atomic::AtomicU32;
 
     use windows::core::s;
@@ -462,12 +465,23 @@ mod tests {
         /// the fill on the card.
         repeat: u32,
         took: [f64; 4],
+        /// What stands in the picture's light but not in its history (`formula`), and the light so shown.
+        over: Option<formula::Over>,
+        shown: Vec<f32>,
+        /// The title's own contact shade in what a pixel gathers.
+        contact: bool,
+        /// What the title marks as a room's inside.
+        rooms: Option<fn(V3) -> bool>,
     }
 
     impl Bench {
         fn new(way: Way, shade: bool, sunny: bool) -> Bench {
+            Bench::with(way, shade, sunny, &[])
+        }
+        /// With more of the trace's parts defined.
+        fn with(way: Way, shade: bool, sunny: bool, more: &[&'static str]) -> Bench {
             let card = Card::new();
-            let defined: Vec<&str> = [(true, "OCC_OWN"), (true, "OCC_NO_BODIES"), (shade, "CAR_SHADE"), (way == Way::Simple, "KEPT_LIGHT")].into_iter().filter_map(|(on, n)| on.then_some(n)).collect();
+            let defined: Vec<&str> = [(true, "OCC_OWN"), (true, "OCC_NO_BODIES"), (shade, "CAR_SHADE"), (way == Way::Simple, "KEPT_LIGHT")].into_iter().filter_map(|(on, n)| on.then_some(n)).chain(more.iter().copied()).collect();
             let mut text = source_with(true, false, &defined);
             if way == Way::Simple {
                 text += include_str!("../screenprobes_simple.hlsl");
@@ -517,6 +531,10 @@ mod tests {
                 kept: None,
                 repeat: 1,
                 took: [0.0; 4],
+                over: None,
+                shown: Vec::new(),
+                contact: false,
+                rooms: None,
             }
         }
 
@@ -547,7 +565,13 @@ mod tests {
                 [c, c, c, 255]
             });
             let albedo = card.texture(wide(), high(), DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, 4, &albedo, false);
-            let stencil: Vec<u8> = seen.at.iter().flat_map(|s| [0, 0, 0, 0, if s.0 > 0.0 && scene[s.2].3 { 0x42 } else { 0 }, 0, 0, 0]).collect();
+            let place = |i: usize, z: f32| along(seen.camera.eye, seen.camera.ray((i as u32 % wide()) as f32, (i as u32 / wide()) as f32), z);
+            let room = |i: usize, z: f32| self.rooms.is_some_and(|r| r(place(i, z)));
+            let mark = |(i, s): (usize, &(f32, V3, usize))| {
+                let what = if s.0 <= 0.0 { 0 } else if scene[s.2].3 { 0x42 } else { 0 };
+                [0, 0, 0, 0, what | if s.0 > 0.0 && room(i, s.0) { INTERIOR_BITS as u8 } else { 0 }, 0, 0, 0]
+            };
+            let stencil: Vec<u8> = seen.at.iter().enumerate().flat_map(mark).collect();
             let stencil = card.texture(wide(), high(), DXGI_FORMAT_R32G32_UINT, 8, &stencil, false);
             let history = !self.lit.is_empty();
             let none = vec![0u8; (wide() / 2 * (high() / 2) * 8) as usize];
@@ -629,6 +653,11 @@ mod tests {
                     if timed && clocks[1].free() {
                         clocks[1].tick(l, 1);
                     }
+                    // Behind the grid's last pass.
+                    if i == if self.way == Way::Simple { 3 } else { 4 } && let Some(o) = &self.over {
+                        o.tell(card, scene, seen.camera.eye);
+                        l.SetComputeRootShaderResourceView(P_LAMPS, gpu(&card.pass.spare));
+                    }
                     if i == 0 && self.shade {
                         l.SetComputeRootUnorderedAccessView(P_WORDS, gpu(&self.halves));
                         l.SetComputeRoot32BitConstants(P_CONSTANTS, 1, [half_of(self.frame, half_bytes(tiles()))].as_ptr().cast(), 1);
@@ -675,14 +704,14 @@ mod tests {
                 let s = &seen.at[(y.clamp(0, high() as i32 - 1) as u32 * wide() + x.clamp(0, wide() as i32 - 1) as u32) as usize];
                 s.0 > 0.0 && scene[s.2].3
             };
-            let (lit, kept, beside, sunny) = (&self.probes, &self.kept, self.beside, self.sunny);
+            let (lit, kept, beside, sunny, contact) = (&self.probes, &self.kept, self.beside, self.sunny, self.contact);
             let now: Vec<(f32, u8)> = pixels(|x, y| {
                 let (z, n, i) = seen.at[(y * wide() + x) as usize];
                 if z <= 0.0 {
                     return (0.0, 15);
                 }
                 let p = along(camera.eye, camera.ray(x as f32, y as f32), z);
-                let new = gathered(lit, p, n, x, y);
+                let new = gathered(lit, p, n, x, y) * if contact { formula::contact(&seen, x, y) } else { 1.0 };
                 if scene[i].3 {
                     return (new, 0x80 | 1);
                 }
@@ -722,6 +751,7 @@ mod tests {
                     ((w >> 9 & 511) as f32 * 2f32.powi((w >> 27) as i32 - 24), b[4])
                 })
                 .unzip();
+            let shown = self.over.as_ref().map_or_else(|| light.clone(), |o| o.shown(&self.card, scene, &seen, &light));
             let lit: Vec<[u8; 8]> = pixels(|x, y| {
                 if x % 2 != 0 || y % 2 != 0 {
                     return [0; 8];
@@ -729,11 +759,12 @@ mod tests {
                 let at = (y * wide() + x) as usize;
                 let (z, n, i) = seen.at[at];
                 let d = camera.ray(x as f32, y as f32);
-                let l = if z > 0.0 { scene[i].2 * (light[at] + sun(sunny, scene, along(camera.eye, d, z), n)) } else { sky_at(unit(d)) / K };
+                let l = if z > 0.0 { scene[i].2 * (shown[at] + sun(sunny, scene, along(camera.eye, d, z), n)) } else { sky_at(unit(d)) / K };
                 let (l, z) = (half_bits(l).to_le_bytes(), half_bits(z).to_le_bytes());
                 [l[0], l[1], l[0], l[1], l[0], l[1], z[0], z[1]]
             });
             self.lit = lit.chunks_exact(wide() as usize).step_by(2).flat_map(|row| row.iter().step_by(2).flatten().copied()).collect();
+            self.shown = shown;
             self.kept = Some(Kept { light, counts, camera, depth: seen.at.iter().map(|s| s.0).collect() });
         }
 
@@ -803,7 +834,7 @@ mod tests {
                 return None;
             }
             let at = py as usize * wide() as usize + px as usize;
-            (k.counts[at] < 64 && (k.depth[at] - z).abs() < 0.02 * z).then(|| k.light[at])
+            (k.counts[at] < 64 && (k.depth[at] - z).abs() < 0.02 * z).then(|| self.shown[at])
         }
     }
 

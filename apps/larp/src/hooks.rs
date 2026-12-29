@@ -3,7 +3,7 @@
 //! what a hook learns goes to the graphics side.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 static FENCE_WAIT_ORIG: AtomicUsize = AtomicUsize::new(0);
 static DEFAULT_COMPARE: AtomicUsize = AtomicUsize::new(0);
@@ -202,7 +202,10 @@ unsafe extern "C" fn audio_output_mode(regs: *mut larp_loader::callhook::Regs) {
         unsafe { (*(flag as *const std::sync::atomic::AtomicU8)).store(1, Ordering::Release) };
     }
     let was = AUDIO_NO_OUTPUT.swap(on, Ordering::Relaxed);
-    if on && !was {
+    if on && !was && larp_hle::modules::lifecycle::ending() {
+        // Its suspend takes the outputs down: every game that is closed comes through here.
+        tracing::info!("audio: the title gives its audio output up as it ends");
+    } else if on && !was {
         let count = engine as usize + larp_game::hooks::AudioMixUnlock::DEVICES;
         // SAFETY: the engine is the call's first argument; its count of devices is a u32 in it.
         let devices = unsafe { (count as *const u32).read() };
@@ -536,6 +539,60 @@ pub fn gi_ultra_reflections(blake3_hex: &str, base: usize) {
     }
 }
 
+/// The title's table of qualities, a quality's bytes there, where in them its number of grid levels is, and where the title keeps the
+/// number its light cache and its world probes have.
+const QUALITIES: usize = 0x6B4_D760;
+const QUALITY: usize = 256;
+const LEVELS: usize = 248;
+const LEVELS_KEPT: [usize; 2] = [0x6B4_DD78, 0x6B4_DE04];
+static QUALITIES_BASE: AtomicUsize = AtomicUsize::new(0);
+
+/// Where a quality lies in the table, as the title takes it: 0 to 3.
+fn quality_at(quality: i32) -> usize {
+    QUALITIES + QUALITY * quality.clamp(0, 3) as usize
+}
+
+/// Before the title makes the tables of its light cache and world probes, for the quality in `rcx`.
+unsafe extern "C" fn light_tables_made(regs: *mut larp_loader::callhook::Regs) {
+    let base = QUALITIES_BASE.load(Ordering::Acquire);
+    if base == 0 {
+        return;
+    }
+    // SAFETY: the thunk's registers; the title's own table and numbers in its image, which the function entered next alone writes, on
+    // this thread.
+    unsafe {
+        let levels = *((base + quality_at((*regs).rcx as i32) + LEVELS) as *const u32);
+        for kept in LEVELS_KEPT {
+            let kept = (base + kept) as *mut u32;
+            if *kept < levels {
+                tracing::info!(before = *kept, now = levels, "hook: the title's light tables are made for the new quality's grid levels");
+                *kept = levels;
+            }
+        }
+    }
+}
+
+/// The title's light cache and world probes have room for the global illumination quality just chosen, in the image at `base`.
+///
+/// At a frame reset the title makes their tables for the number of grid levels it kept from before, and only at the end keeps the new
+/// quality's. So from low (three levels) to a higher one (five) the two far levels had no room until the next frame reset. The number is
+/// raised before; to a lower quality it stays as the title has it, whose tables are then too long and no harm.
+/// `LARP_GI_TABLES_TITLE=1` leaves the title as it is.
+pub fn gi_tables_in_time(blake3_hex: &str, base: usize) {
+    const RETAIL_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+    const MADE: (usize, [u8; 7]) = (0xCD_3B40, [0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55]);
+    if blake3_hex != RETAIL_BUILD || std::env::var("LARP_GI_TABLES_TITLE").is_ok_and(|v| v.trim() == "1") {
+        return;
+    }
+    QUALITIES_BASE.store(base, Ordering::Release);
+    // SAFETY: the build is the one the site is of, the prologue is whole, position independent instructions, compared before the write,
+    // and no title code runs yet.
+    match unsafe { larp_loader::callhook::hook_entry(base + MADE.0, &MADE.1, light_tables_made) } {
+        Ok(()) => tracing::info!("hook: the title's light tables are made for the quality just chosen (LARP_GI_TABLES_TITLE=1: as the title does)"),
+        Err(e) => tracing::warn!("hook: the title's light tables at title+{:#x} not watched: {e}; after a change from low its far light is short until the next frame reset", MADE.0),
+    }
+}
+
 /// Start, end, start, start of each range, as the table has them.
 const ULTRA_RANGES: [[f32; 4]; 5] =
     [[1.0, 2.0, 1.0, 1.0], [1.0, 2.0, 1.0, 1.0], [0.0, 0.25, 0.0, 0.0], [0.0, 0.25, 0.0, 0.0], [0.0, 0.25, 0.0, 0.0]];
@@ -548,6 +605,42 @@ mod gi_low_tests {
     fn low_changes_its_probes_and_their_normals_alone() {
         let changed: Vec<usize> = (0..16).filter(|&i| LOW_PROBES[i] != MEDIUM_PROBES[i]).collect();
         assert_eq!(changed, [0, 12]);
+    }
+}
+
+#[cfg(test)]
+mod gi_tables_tests {
+    use super::*;
+
+    /// The title's own order, over an image of its numbers: its tables are made from what it keeps, then it keeps the new quality's.
+    #[test]
+    fn low_then_medium_has_its_five_levels_at_once() {
+        let mut image = vec![0u32; (LEVELS_KEPT[1] + 4) / 4];
+        for (quality, levels) in [3u32, 5, 5, 5].into_iter().enumerate() {
+            image[(quality_at(quality as i32) + LEVELS) / 4] = levels;
+        }
+        assert_eq!((quality_at(-1), quality_at(9)), (QUALITIES, QUALITIES + 3 * QUALITY));
+        LEVELS_KEPT.iter().for_each(|&k| image[k / 4] = 5);
+        let image = image.as_mut_ptr();
+        let mut reset = |quality: i32, hooked: bool| -> [u32; 2] {
+            // SAFETY: all places lie in the image; nothing else uses it or the hook's base in this test program.
+            unsafe {
+                if hooked {
+                    QUALITIES_BASE.store(image as usize, Ordering::Release);
+                    let mut regs: larp_loader::callhook::Regs = std::mem::zeroed();
+                    regs.rcx = quality as u32 as u64;
+                    light_tables_made(&mut regs);
+                    QUALITIES_BASE.store(0, Ordering::Release);
+                }
+                let made = LEVELS_KEPT.map(|k| *image.add(k / 4));
+                LEVELS_KEPT.iter().for_each(|&k| *image.add(k / 4) = *image.add((quality_at(quality) + LEVELS) / 4));
+                made
+            }
+        };
+        // As the title does it: a start at low, a reset there, then medium, short until one more.
+        assert_eq!([0, 0, 1, 1].map(|q| reset(q, false)), [[5; 2], [3; 2], [3; 2], [5; 2]]);
+        // With the hook medium has its room at once and keeps it; what goes to low is as before.
+        assert_eq!([0, 0, 1, 1, 0, 0, 3].map(|q| reset(q, true)), [[5; 2], [3; 2], [5; 2], [5; 2], [5; 2], [3; 2], [5; 2]]);
     }
 }
 
@@ -1488,15 +1581,18 @@ extern "system" fn phase_invoke(phase: usize) -> u64 {
     let id = unsafe { ((phase + PHASE_ID.load(Ordering::Relaxed)) as *const u32).read_unaligned() };
     let names = PHASE_NAMES.get().and_then(|names| names.get(id as usize)).copied();
     let _zone = larp_tracy::Zone::named(names.map_or("title records a phase", |n| n.1));
+    // (and to the threads of the layer's that record the lists it writes down)
+    let named = larp_gpu::phases::begin(id);
     let before = larp_hle::cardzones::title_records(names.map(|n| n.0));
     let counted = larp_gpu::phases::on().then(|| larp_gpu::phases::enter(id));
-    let ran = larp_gpu::phases::ran();
+    let ran = larp_gpu::phases::ran(id);
     let result = original(phase);
     drop(ran);
     if let Some(entered) = counted {
         larp_gpu::phases::leave(entered);
     }
     larp_hle::cardzones::title_records(before);
+    drop(named);
     result
 }
 
@@ -1505,7 +1601,7 @@ extern "system" fn phase_invoke(phase: usize) -> u64 {
 /// so the zones of the card's time are grouped by the phase whose work
 /// they are. Call before the title runs.
 pub fn render_phases(blake3_hex: &str, base: usize) {
-    // (and for the counts by phase, `LARP_PHASE_COUNTS`, and the late frames', `LARP_STUTTER`:
+    // (and for the counts by phase, `LARP_PHASE_COUNTS`, and the late frames', `LARP_STUTTER` and `LARP_SLOW_FRAMES`:
     // larp_gpu `phases`)
     if !larp_tracy::ON && !larp_gpu::phases::on() && !larp_gpu::phases::timed() {
         return;
@@ -1590,7 +1686,8 @@ pub fn render_phases_create(blake3_hex: &str, base: usize) {
 /// `frame_game_state_ingame_tick_q` as it was.
 static INGAME_TICK: AtomicUsize = AtomicUsize::new(0);
 
-/// In place of `frame_game_state_ingame_tick_q(state)`: the driver's Anti-Lag
+/// In place of `frame_game_state_ingame_tick_q(state)`: the real frame cap's
+/// wait (`larp_gpu::frame::real`), the driver's Anti-Lag
 /// 2 update just before the tick reads the pad (`larp_gpu::antilag`), then
 /// the driver's sleep with the start of a frame's simulation and that
 /// simulation's end (`larp_gpu::reflex`).
@@ -1604,10 +1701,14 @@ extern "system" fn ingame_ticking(state: usize) -> usize {
     let original: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(INGAME_TICK.load(Ordering::Acquire)) };
     larp_gpu::threadpol::tag(larp_gpu::threadpol::Role::Update);
     let _tick = larp_gpu::timeline::span(larp_gpu::timeline::TICK);
+    // Before the drivers' own sleeps, which then go by the card alone.
+    larp_gpu::frame::real::tick_begins();
     #[cfg(windows)]
     larp_hle::antilag::tick_start();
     larp_hle::reflex::tick_begin();
+    larp_hle::inputage::tick_begins();
     let result = original(state);
+    larp_hle::inputage::tick_ends();
     larp_hle::reflex::tick_end();
     result
 }
@@ -1625,9 +1726,45 @@ extern "system" fn frame_token_posting(token: u64) -> u64 {
     let original: extern "system" fn(u64) -> u64 = unsafe { std::mem::transmute(POST_FRAME_TOKEN.load(Ordering::Acquire)) };
     larp_gpu::threadpol::tag(larp_gpu::threadpol::Role::Render);
     larp_hle::reflex::frame_posted(token);
+    larp_hle::inputage::frame_posted(token);
     larp_hle::dlss::render_frame_begins();
+    // (Whole rounds of the 9 and the 64 steps the title's shaders take of it.)
+    FRAME_NUMBER.store((FRAME_NUMBER.load(Ordering::Relaxed) + 1) % 576, Ordering::Relaxed);
     crate::stuck::test_endless();
     original(token)
+}
+
+/// The number of the frame the render thread is at, for [`frame_numbering`].
+static FRAME_NUMBER: AtomicU32 = AtomicU32::new(0);
+/// The title's function for it as it was, and where the title has whether its own anti-aliasing is on.
+static TITLES_FRAME_NUMBER: AtomicUsize = AtomicUsize::new(0);
+static TITLES_TAA: AtomicUsize = AtomicUsize::new(0);
+
+/// In place of the title's number of the frame for its shaders (`larp_game::hooks::Hooks::frame_number`). FSR and DLSS
+/// blend the frames in place of the title's anti-aliasing, which is off then, and the title gives 0 for every frame: what
+/// fades in or out (trees far off) stood on the screen as one unmoving grid of dots.
+extern "system" fn frame_numbering() -> u32 {
+    // SAFETY: the function as it was, and a byte of the title's mapped image.
+    let (original, taa): (extern "system" fn() -> u32, u8) = unsafe {
+        (std::mem::transmute(TITLES_FRAME_NUMBER.load(Ordering::Acquire)), (TITLES_TAA.load(Ordering::Acquire) as *const u8).read_volatile())
+    };
+    if taa != 1 && larp_gpu::dlss::external_active() { FRAME_NUMBER.load(Ordering::Relaxed) } else { original() }
+}
+
+/// Detours the title's number of the frame. Call before the title runs, after [`reflex`], whose hook counts the frames.
+/// `LARP_FRAME_NUMBER=0` leaves it out.
+pub fn frame_number(blake3_hex: &str, base: usize) {
+    if std::env::var("LARP_FRAME_NUMBER").is_ok_and(|v| v.trim() == "0") || POST_FRAME_TOKEN.load(Ordering::Acquire) == 0 {
+        tracing::info!("hook: the frame's number for the title's shaders is left as it is");
+        return;
+    }
+    let Some((f, taa)) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.frame_number) else { return };
+    TITLES_TAA.store(base + taa, Ordering::Release);
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`, and no title code runs yet.
+    match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, frame_numbering as *const () as usize, &TITLES_FRAME_NUMBER) } {
+        Ok(()) => tracing::info!("hook: the frame's number for the title's shaders at title+{:#x}: it counts under FSR and DLSS too", f.rva),
+        Err(e) => tracing::warn!("hook: the frame's number at title+{:#x} not placed: {e}; what fades stands as a grid of dots", f.rva),
+    }
 }
 
 /// Detours the title's in-game tick and its render thread's posting of a
@@ -1657,6 +1794,8 @@ pub fn reflex(blake3_hex: &str, base: usize) {
                 tracing::debug!("hook: {name} at title+{:#x} (Reflex)", f.rva);
                 if std::ptr::eq(original, &POST_FRAME_TOKEN) {
                     larp_hle::dlss::render_thread_hooked();
+                } else {
+                    larp_gpu::frame::real::tick_hooked();
                 }
             }
             Err(e) => tracing::warn!("hook: {name} at title+{:#x} not placed: {e}; {without}", f.rva),
@@ -1718,7 +1857,10 @@ fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
                     GLOBAL_TABLE_COUNTS[0].load(Ordering::Relaxed) + 1
                 );
             }
-            GLOBAL_TABLE_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+            let since = larp_gpu::timeline::since();
+            let held = GLOBAL_TABLE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            larp_gpu::timeline::long(since, larp_gpu::timeline::TABLES_WAITED, block);
+            held
         }
     };
     GLOBAL_TABLE_COUNTS[0].fetch_add(1, Ordering::Relaxed);
@@ -2224,6 +2366,92 @@ pub fn own_upscaler(base: usize, mode: &larp_game::hooks::UpscalerMode) -> bool 
     }
 }
 
+/// Where [`own_upscaler_mask`] finds the title's two functions and its two sizes.
+struct OwnMask {
+    plain: usize,
+    spread: usize,
+    render: usize,
+    output: usize,
+    masked: usize,
+}
+static OWN_MASK: std::sync::OnceLock<OwnMask> = std::sync::OnceLock::new();
+
+/// Whether the mask must be drawn to the output's size: there is one, and it was made at another.
+fn mask_to_spread(masked: bool, render: [u32; 2], output: [u32; 2]) -> bool {
+    masked && render != output
+}
+
+/// In place of the title's own upscaler's call for the mask of marked things
+/// (`larp_game::hooks::OwnUpscalerMask`): where the picture is upscaled, the function the title's
+/// FidelityFX run calls there, which also brings the mask to the output's size; else the title's own.
+extern "system" fn own_upscaler_mask(run: usize) -> usize {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    let m = OWN_MASK.get().expect("set before the call was changed");
+    // SAFETY: the run's record, the title's for this call; its two sizes in its mapped image, which
+    // it compares itself for the same choice.
+    let (masked, render, output) = unsafe {
+        (
+            ((run + m.masked) as *const u8).read() == 1,
+            (m.render as *const [u32; 2]).read_volatile(),
+            (m.output as *const [u32; 2]).read_volatile(),
+        )
+    };
+    let spread = mask_to_spread(masked, render, output);
+    if spread {
+        SAID.call_once(|| {
+            tracing::info!(?render, ?output, "upscaler: the title's own; the mask Focus tints by is brought to the output's size");
+        });
+    }
+    // SAFETY: two functions of this exact image (compared before the call was changed), each taking
+    // the run's record; the second ends in the first.
+    let f: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(if spread { m.spread } else { m.plain }) };
+    f(run)
+}
+
+/// Changes the title's own upscaler's call for the mask of marked things in the image at `base`
+/// ([`own_upscaler_mask`]), unless `LARP_OWN_UPSCALER_MASK=0`: without it Focus tints nothing where
+/// that upscaler enlarges the picture, as it does on a Series S. Call before the title runs.
+pub fn own_upscaler_mask_kept(base: usize, mode: &larp_game::hooks::UpscalerMode) {
+    if !larp_core::switch::on_or("LARP_OWN_UPSCALER_MASK", true) {
+        return;
+    }
+    let m = &mode.own_mask;
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`.
+    let read = |at: usize, len: usize| Some(unsafe { std::slice::from_raw_parts((base + at) as *const u8, len) }.to_vec());
+    if !m.holds(read) {
+        tracing::warn!("hook: the own upscaler's mask call at title+{:#x} is not the code the table names; left alone", m.site.rva);
+        return;
+    }
+    let _ = OWN_MASK.set(OwnMask {
+        plain: base + m.plain,
+        spread: base + m.spread.rva,
+        render: base + m.render,
+        output: base + m.output,
+        masked: m.masked,
+    });
+    // SAFETY: a direct call of this exact image, compared above; the hook has the called function's
+    // signature; no title code runs yet.
+    match unsafe { larp_loader::call_site(base + m.site.rva, &m.site.bytes, own_upscaler_mask as *const () as usize) } {
+        Ok(()) => tracing::debug!("hook: the own upscaler's mask call at title+{:#x} (LARP_OWN_UPSCALER_MASK)", m.site.rva),
+        Err(e) => tracing::warn!("hook: the own upscaler's mask call at title+{:#x} not changed: {e}", m.site.rva),
+    }
+}
+
+#[cfg(test)]
+mod own_mask_tests {
+    use super::*;
+
+    /// The mask is drawn larger only where there is one and the sizes differ, on either side.
+    #[test]
+    fn a_mask_is_spread_only_where_the_picture_is_upscaled() {
+        let (small, full) = ([1280, 720], [1920, 1080]);
+        assert!(mask_to_spread(true, small, full));
+        assert!(mask_to_spread(true, [1920, 720], full) && mask_to_spread(true, [1280, 1080], full));
+        assert!(!mask_to_spread(true, small, small));
+        assert!(!mask_to_spread(false, small, full));
+    }
+}
+
 /// The title's viewport records, as addresses ([`camera_source`]).
 static VIEWPORTS: std::sync::OnceLock<(larp_game::hooks::Viewports, usize, u32)> = std::sync::OnceLock::new();
 
@@ -2507,6 +2735,8 @@ pub fn bvh_memory(blake3_hex: &str, base: usize) -> bool {
 /// `rt_scene_fill` as it was, and the image's addresses of its two lists' counts.
 static SCENE_FILL: AtomicUsize = AtomicUsize::new(0);
 static SCENE_LISTS: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
+/// What the pass would build from, for our own rays (`larp_gpu::swrt`).
+static SCENE_AT: std::sync::OnceLock<larp_hle::swrt::SceneAt> = std::sync::OnceLock::new();
 
 /// In place of `rt_scene_fill(context, a, b, c, d)`: nothing when the pass is left out
 /// (`larp_gpu::scenepass`), counted with the objects its lists hold; else the function as it was.
@@ -2516,11 +2746,28 @@ extern "system" fn scene_filled(context: u64, a: u64, b: u64, c: u64, d: u64) ->
         // SAFETY: the dwords at +4 of two list heads in the title's mapped image.
         let listed = SCENE_LISTS.iter().map(|at| u64::from(unsafe { ((at.load(Ordering::Relaxed) + 4) as *const u32).read_volatile() })).sum();
         larp_hle::scenepass::counted(listed);
+        if let Some(at) = SCENE_AT.get() {
+            larp_hle::swrt::scene(at, a);
+        }
+        larp_hle::rtbooks::phase_over();
         return 0;
     }
+    larp_hle::rtbooks::phase_over();
     // SAFETY: the function as it was, with the five arguments its callers pass.
     let original: extern "system" fn(u64, u64, u64, u64, u64) -> u64 = unsafe { std::mem::transmute(SCENE_FILL.load(Ordering::Acquire)) };
     original(context, a, b, c, d)
+}
+
+/// Tells `larp_gpu::bodies` where the image at `base` keeps its vehicles and people (`LARP_BODY_SHADE`). Nothing is placed.
+pub fn bodies(blake3_hex: &str, base: usize) {
+    let Some(b) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.bodies) else { return };
+    let larp_game::hooks::Bodies { pools, kinds, frame, kind, model, drawn_by, matrix, drawn_in, index, location, box_of_model, states, live } = b;
+    larp_hle::bodies::known(larp_hle::bodies::Table { pools, kinds, frame, kind, model, drawn_by, matrix, drawn_in, index, location, box_of_model, states, live }, base);
+}
+
+/// Whether [`rt_scene_pass`] placed its hook.
+pub fn rt_scene_pass_placed() -> bool {
+    SCENE_FILL.load(Ordering::Acquire) != 0
 }
 
 /// Detours the ray-tracing scene's GPU pass in the image at `base` (`larp_gpu::scenepass`), with
@@ -2546,6 +2793,28 @@ pub fn rt_scene_pass(blake3_hex: &str, base: usize) {
     }
     for (slot, rva) in SCENE_LISTS.iter().zip(p.lists) {
         slot.store(base + rva, Ordering::Relaxed);
+    }
+    let s = &p.scene;
+    if s.find.iter().all(|f| read(f.rva, f.entry.len()).as_deref() == Some(f.entry)) {
+        let _ = SCENE_AT.set(larp_hle::swrt::SceneAt {
+            tables: s.tables.map(|t| base + t),
+            set: base + s.set,
+            find: s.find.map(|f| base + f.rva),
+            list: base + p.lists[0],
+            camera: s.camera.map(|c| base + c),
+            materials: s.materials.map(|m| base + m),
+            objects: s.objects.map(|o| base + o),
+            paint: larp_hle::swrt::PaintAt {
+                constants: base + s.paint.constants,
+                pictures: base + s.paint.pictures,
+                kinds: base + s.paint.kinds,
+                names: base + s.paint.names,
+                from: base + s.paint.from,
+                clock: base + s.paint.clock,
+            },
+            bones: base + s.bones,
+            own: base + s.own,
+        });
     }
     // SAFETY: the table is for this exact image (its hash), mapped at `base`, its entry and
     // calls compared above, and no title code runs yet.
@@ -3034,6 +3303,26 @@ pub fn population(blake3_hex: &str, base: usize) {
     larp_hle::population::mark_hooked(ok);
 }
 
+/// Tells the rows of `LARP_STUTTER` where the title keeps its frame number and game clock; nothing is hooked.
+pub fn frame_counters(blake3_hex: &str, base: usize) {
+    let Some(t) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.frame_counters) else { return };
+    // SAFETY: the table is for this exact image (its hash), mapped at `base` for the whole run: two u32 of its data.
+    if unsafe { larp_hle::stutter::title_counters_at(base + t.frame, base + t.clock_ms) } {
+        tracing::info!("stutter: the rows hold the title's frame number and game clock (title_frame, game_ms)");
+    }
+}
+
+/// Tells the probes where the title keeps its own word for a cut (`LARP_LIGHT_CUT_EARLY`); nothing is hooked.
+pub fn light_cut(blake3_hex: &str, base: usize) {
+    let Some(t) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.light_cut) else {
+        tracing::info!("screen probes: a cut is known by the upscaler's reset alone, a frame late (none for this build)");
+        return;
+    };
+    // SAFETY: the table is for this exact image (its hash), mapped at `base` for the whole run: two bytes, a u32 and
+    // three f32 of its data.
+    unsafe { larp_gpu::light_cut_at(base + t.ran, base + t.cut, base + t.turn, base + t.sun) };
+}
+
 /// The image's base and the shadow choice's table, for [`local_shadows_task`].
 static LOCAL_SHADOWS: std::sync::OnceLock<(usize, larp_game::hooks::LocalShadows)> = std::sync::OnceLock::new();
 
@@ -3055,7 +3344,7 @@ extern "system" fn local_shadows_task() -> u8 {
             ((base + t.cap) as *mut u8).write_volatile(cap);
         }
         let update: extern "system" fn() = std::mem::transmute(base + t.update);
-        update();
+        crate::lampmaps::around(update);
     }
     if !ss::on() && ss::hold().is_none() {
         return 1;
@@ -3142,7 +3431,7 @@ extern "system" fn local_shadow_score(
 pub fn local_shadows(blake3_hex: &str, base: usize) {
     use larp_hle::shadowslots as ss;
     let scores = ss::hold().is_some();
-    if !ss::on() && ss::cap().is_none() && !scores {
+    if !ss::on() && ss::cap().is_none() && !scores && larp_hle::lampmaps::wait().is_none() {
         return;
     }
     let Some(t) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.local_shadows) else {
@@ -3166,6 +3455,7 @@ pub fn local_shadows(blake3_hex: &str, base: usize) {
             return;
         }
     }
+    crate::lampmaps::install(blake3_hex, base);
     if scores {
         let s = t.score;
         // SAFETY: exact verified prologue (eight pushes) in the mapped image before title execution.

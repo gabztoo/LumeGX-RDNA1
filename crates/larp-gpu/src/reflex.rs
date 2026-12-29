@@ -227,6 +227,7 @@ fn give(wanted: u8) {
 
 fn load() -> Result<Api, String> {
     use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    crate::uploadheaps::maker_left_alone()?;
     let host = crate::host::host().ok_or("no host device")?;
     let name: Vec<u16> = "nvapi64.dll\0".encode_utf16().collect();
     // SAFETY: a terminated name.

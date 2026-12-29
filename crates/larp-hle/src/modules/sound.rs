@@ -13,7 +13,7 @@
 //!   order, so all of them go to one thread.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, TryLockError};
 use std::thread::Thread;
 use std::time::{Duration, Instant};
@@ -33,6 +33,16 @@ static WAITS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// The longest waits for a thread since the last call, in milliseconds: an echo's part, a packet.
 pub(super) fn take_waits() -> [f64; 2] {
     std::array::from_fn(|i| WAITS[i].swap(0, Ordering::Relaxed) as f64 / 1e3)
+}
+
+/// A packet that waited longer than this for a thread may be heard: the title keeps 120 ms of a
+/// decoded stereo voice ahead, twice that of a mono one.
+const LATE: Duration = Duration::from_millis(100);
+/// The packets that did, since the last [`take_late`].
+static LATE_PACKETS: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn take_late() -> u64 {
+    LATE_PACKETS.swap(0, Ordering::Relaxed)
 }
 
 pub(super) enum Work {
@@ -71,7 +81,11 @@ impl Queues {
             let (queued, job) = packets.pop_front()?;
             (1, queued, Work::Packet(job))
         };
-        WAITS[kind].fetch_max(queued.elapsed().as_micros() as u64, Ordering::Relaxed);
+        let waited = queued.elapsed();
+        WAITS[kind].fetch_max(waited.as_micros() as u64, Ordering::Relaxed);
+        if kind == 1 && waited > LATE {
+            LATE_PACKETS.fetch_add(1, Ordering::Relaxed);
+        }
         Some(work)
     }
 
@@ -79,6 +93,52 @@ impl Queues {
     fn wake(&mut self, lane: usize) -> Option<Thread> {
         let lane = self.lanes.get_mut(lane)?;
         std::mem::take(&mut lane.idle).then(|| lane.thread.clone()).flatten()
+    }
+}
+
+/// What a decoder of ours failed at (a panic), so that the same sound does not fail again and again:
+/// an Opus packet, or the first packet of an XMA input. By a hash; these many at most.
+const FAILED_MOST: usize = 64;
+/// Failures told of in the log.
+const FAILURES_SAID: usize = 8;
+static FAILED: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+/// Entries of [`FAILED`]: while there is none, nothing is hashed.
+static FAILED_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+fn hash_of(bytes: &[u8]) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hasher = DefaultHasher::new();
+    bytes.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Whether a decoder failed at these bytes before.
+pub(super) fn failed_before(bytes: &[u8]) -> bool {
+    FAILED_COUNT.load(Ordering::Acquire) != 0
+        && FAILED.lock().unwrap_or_else(|e| e.into_inner()).contains(&hash_of(bytes))
+}
+
+/// A decoder failed at these bytes: remembered, and false if there was no room for that.
+pub(super) fn failed_at(bytes: &[u8]) -> bool {
+    let hash = hash_of(bytes);
+    let mut failed = FAILED.lock().unwrap_or_else(|e| e.into_inner());
+    if failed.contains(&hash) {
+        return true;
+    }
+    if failed.len() >= FAILED_MOST {
+        return false;
+    }
+    failed.push(hash);
+    FAILED_COUNT.store(failed.len(), Ordering::Release);
+    true
+}
+
+/// Tells of a failure caught in work on a sound; the first [`FAILURES_SAID`] only.
+pub(super) fn say_failure(what: &str, index: u32, said: &str) {
+    static SAID: AtomicUsize = AtomicUsize::new(0);
+    let n = SAID.fetch_add(1, Ordering::Relaxed);
+    if n < FAILURES_SAID {
+        tracing::error!(index, "sound: {what} failed; the other sounds go on (the first {FAILURES_SAID} are logged): {said}");
     }
 }
 
@@ -202,6 +262,14 @@ impl InQueue {
 mod tests {
     use super::*;
 
+    /// What failed once is known again, and nothing else is.
+    #[test]
+    fn what_failed_is_known_again() {
+        assert!(!failed_before(b"a sound that fails"));
+        assert!(failed_at(b"a sound that fails") && failed_at(b"a sound that fails"));
+        assert!(failed_before(b"a sound that fails") && !failed_before(b"another sound"));
+    }
+
     /// An echo's part goes before the packets queued shortly before it and behind those that
     /// have waited; whatever comes in, the oldest of each kind is out in bounded time.
     #[test]
@@ -222,5 +290,12 @@ mod tests {
         }
         assert_eq!(order, "ppeepp");
         assert!(q.take(1).is_none(), "no such thread");
+        // One that waited too long is counted, an echo's part as old is not. (Tests beside this one
+        // may count too, never less.)
+        take_late();
+        q.lanes[0].packets.push_back((ago(150), apu::Job::none()));
+        q.echoes.push_back((ago(150), Arc::new(Part::none())));
+        assert!(q.take(0).is_some() && q.take(0).is_some());
+        assert!(take_late() >= 1);
     }
 }

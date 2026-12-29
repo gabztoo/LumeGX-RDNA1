@@ -5,16 +5,6 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
-### Frame rate
-
-#### Added
-- **Frame generation in small steps, and to a frame rate.** With MVFG the *Frame generation* row of the F10 menu is a slider from 1.1x to 4x, and *Auto 30*, *Auto 40* and *Auto 60* add just the pictures it takes to reach that rate: a game at 22 to 28 frames a second is shown at an even 30. The launcher has the same under Quality. The frame-rate cap is best at the rate chosen or under it. DLSS, FSR and XeSS keep their whole steps.
-
-#### Fixed
-- **Frame generation turned on in F10 with the upscaler off now works.** It makes its pictures from the upscaler's, so with that off it was shown as on and did nothing. The upscaler there was before is turned on with it, and the menu says so.
-- **The frame-rate cap holds after a slow frame too.** The frame after a late one came sooner, to catch up: at a cap of 30 one of 45 ms was followed by one some 14 to 25 ms later, over the cap for that moment. A frame now comes one interval after the last or, if it is late, at once (`LARP_EVEN_PACING=0`: as before).
-- **DLSS, FSR and MVFG frame generation keep their even steps at a low frame rate.** At some 20 to 25 frames a second LumeGX took the ordinary waits for the graphics card for another program holding its presents, and let go of the even placing for a minute, the third time to the end of the run: about half of the pictures then came right behind another. What counts as long now goes by the time between the pictures, and where it does let go it tries again after 2 seconds, then twice as long each time, up to a minute.
-
 ### Launcher
 
 #### Changed
@@ -31,8 +21,271 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 #### Removed
 - **The generated pictures** on Home, beside the settings, on Community and on the achievements in the launcher. Without a connection a game put in Steam has Steam's plain tile until the store's own pictures are fetched.
 
-#### Fixed
 - **A controller's layout counts with `SDL3.dll` too.** With that optional file in `bin`, larp read the controller through it and passed the changed buttons and dead zones by.
+
+## [1.0.17] - 2026-12-28
+
+### Stability
+
+#### Fixed
+- **A cause of lost graphics cards on cards without ray tracing in use.** After a cut, a load or a change of resolution, one of our light passes could read memory that was not there. That was seen on RX 5000 cards; there are other causes, so a card can still be lost. LumeGX's reader of packed ray tracing data had the same mistake.
+- **Some of the crashes when a script of the game calls something that is already gone** (`+0x3de5cea`; `LARP_TITLE_NULL_CALLS`, on; `0` goes back). Where the script throws the answer away, the game goes on. Everywhere else it still closes there, and the log names the script and its next step.
+- **When the PC was very busy the picture could go white, and the game then closed.** LumeGX did not get its finished work back in time, ran out of room for new work, and left out more and more of the picture. The game's own thread helps out now where too much has piled up (`LARP_LAND_HELP`, on; `0` goes back), and the log says if the room runs out all the same. In that case LumeGX also leaves out for a moment the work whose size comes from work that was left out, as that may be what loses the graphics card (`LARP_SLOT_GUARD`, on). We saw this here.
+- **A crash record can no longer be overwritten or cut short by another one written at the same moment.** That could happen where two threads failed together, or a lost graphics card was being reported, and one of them waited too long for the other.
+- **Two safeguards no longer fail open when memory is short.** A draw or dispatch whose sizes LumeGX was to check first ran unchecked where that check could not be made; it is left out for that frame now, and the log says so. And a shader could be told a wrong end for a buffer that LumeGX had no memory for, and could read past its stand-in. A mesh draw that has to be left out no longer upsets the next one. No lost card is known to come from either.
+- **A read past the end of a buffer.** With the highest global illumination quality at some large picture sizes, one of our lighting passes could read past the end of its buffer (1.0.15 and 1.0.16).
+- **Shapes that are not loaded yet no longer go into ray tracing with useless positions** (cards with ray tracing). Direct3D does not say what a card does with such numbers. LumeGX now leaves these shapes out of the rays until they are there, and the log says if it happened. We have not seen that this was behind a lost graphics card.
+- **A ray tracing structure is no longer updated from a shape it was not built from, and one that is missing is built again** (cards with ray tracing). Direct3D does not allow that, and a card may hang on it. LumeGX now builds the structure anew. Where there is no room for that it leaves the structure as it was until the game builds or updates it again. The log says how often each happened. We have not seen that this was behind a lost graphics card.
+- **A lost graphics card that shows first as a picture is put on the screen ends the game at once, with a record.** Before, the game could go on for a moment, and the record then named another place.
+- **One crash as a save is loaded** (`+0xfa8aba`; `LARP_TITLE_NULLS`, on as before). A thing of the world that is taken away while its drawing is prepared is passed over.
+
+#### Added
+- **To try, if an RX 6600 card is lost: vertices of people and hair are checked before ray tracing uses them** (`LARP_RT_CHECK_POSITIONS=1`, off). Those that are no usable numbers go to a harmless place, and the log says how many were checked and how many were bad. We do not know whether such vertices are behind the lost cards.
+- **To try, on AMD cards with ray tracing: its memory stays in place** (`LARP_RT_STAYS_MAPPED=1`, off). LumeGX takes memory away from ray tracing once it stands idle for a moment. With this it stays until the card is short of memory. Other projects report fewer lost cards with it; we have not been able to show that. It takes some more graphics memory.
+- **The report of a lost graphics card says more about memory that had just been given back.**
+- **Where the game stops at its start because one of its files is missing, damaged or in use by another program, LumeGX now says so** (`+0x1ce6e13` and `+0x2237178`). The crash record names the archive that was opened last and the one Windows would not open, and why. The launcher tells you what to check, and asks about missing or incomplete files again after such a stop, even if you chose to start anyway before. Its check of the files' sizes is now in the log. LumeGX never changes the game's files.
+- **Crash records say more about where a crash comes from:** the name of the thread, what Windows found wrong with a damaged heap, and whether a failed division could have failed at all (if not, it was most likely the processor). Of LumeGX's own memory they show a few numbers around the damaged place, never text. Where another program's file, such as a mod, had a part in the crash, the launcher names it, and the record says what part it had. The memory that the registers point to is left out as well where it looks like text.
+
+### Streaming
+
+#### Changed
+- **What the game has waited for longest is read from the drive first** (`LARP_DSTORAGE_OLDEST_FIRST`, on; `0` goes back). The game takes what it asked for strictly in that order, so on a drive that falls behind new parts of the world arrive one after another instead of all late together.
+
+#### Added
+- **The log says how long animations take to come in** (`animations: the slowest of the last minute ...`), where one takes a second or more. What a character does waits for them, and nothing in the log showed that wait. The log's list of what waited for a full pool also names the right kinds: up to 1.0.16 it named the one before.
+
+#### Fixed
+- **A part of the world that fits is no longer left out for a moment** when room was made just as the full pool refused it. LumeGX remembered the pool as it was after the try, with that room in it, and did not ask again until something else changed.
+
+### Graphics memory
+
+#### Changed
+- **On a full card textures are lowered by one level at most, not two** (`LARP_TEXTURE_AUTO`). The second level blurred everything near and made next to no room. If your *Texture detail* is already a level or two down, nothing more is taken off.
+- **LumeGX itself takes less graphics memory** (`LARP_LIST_BUFFERS_BACK` and `LARP_TWIN_HEAPS`, both on; `0` turns each off). Buffers of work the card is done with are used again instead of standing idle. On cards with less than about 10 GB, the second copies of small shadow maps lie closer together. The picture is the same.
+
+#### Fixed
+- **Textures come back after the graphics card's memory was full** (`LARP_TEXTURE_AUTO`, on as before; `0` leaves the textures as set). On a full card LumeGX lowers the detail of the streamed textures. That stayed so until the next start, even where a setting tried for a few seconds had filled the card. The detail now comes back once there has been room for it for a while, and waits longer if it had to go again soon. Full *Texture detail* chosen in `F10` brings it back at once; if the card is still full, it is lowered again.
+
+### Lighting
+
+#### Changed
+- **There are two lights to choose from now: *Ray traced* and *Simple*** (**Lighting** in the `F10` menu, **Simple lighting** in the launcher; a change takes a restart). *Ray traced* is the game's own light. On cards without ray tracing LumeGX now runs the game's ray programs as ordinary shaders (`LARP_RT_LOWERED`), in place of the light of our own that stood in for them; cards with ray tracing trace the rays as before. *Simple* is a flat, even light that takes much less time and memory of the card, for cards with little memory. It works on every card now, also on one with ray tracing. With nothing chosen, a card with 6 GB or less of its own memory starts with *Simple*, any other with *Ray traced*. A light that was chosen stays. `LARP_RT_LOWERED=0` brings the earlier light back, `LARP_SIMPLE_FLAT=0` the earlier simple one.
+- **To try: reading the nearest pixel for light rays** (`LARP_PROBE_PIXEL_NEAREST`, off), which changes the picture a little along edges.
+
+#### Fixed
+- **Ray-traced shadows of lamps: soft edges are smoothed evenly.** With *Ray-traced local shadows* raised, LumeGX judged each small square of the picture by half of its pixels, so some were smoothed that need not be and others were not. The shadows at full size are now judged by the whole square as well.
+- **The sparkle of earth and sand near lamps fades as in the game.** On ground with glints, LumeGX faded them too late with the distance from most lamps.
+
+#### The light LumeGX had before
+What follows is about the earlier lights, which run with `LARP_RT_LOWERED=0` or `LARP_SIMPLE_FLAT=0` on cards without ray tracing.
+- **Full lighting in rooms no longer stays away on a full graphics card** (`LARP_SWRT_EARLY`, on; `0` goes back; cards of 8 GB and more without ray tracing in use). The light rays need a little memory of their own, and LumeGX asked for it only when you first came to a room. By then the game had often filled the card, and the rays stayed off until the next start. The memory is now taken at the start, when normal lighting is chosen. If you change from Simple to normal lighting in play on a full card, the light now comes back as soon as the card has a little room, before the textures do.
+- **Normal lighting works in full with "Global illumination quality" on low.** The game then keeps a smaller store of light, which LumeGX took for a wrong one: rooms lost the light that surfaces pass on, the light behind windows and in glass, and the sun's part in it, for as long as the setting was low.
+- **Light in the distance is complete at once after "Global illumination quality" goes from low to a higher setting.** The game made its tables of light for the old setting, so the far part was missing until the next change (`LARP_GI_TABLES_TITLE=1` leaves the game as it is).
+- **Rooms lit by our own rays keep no old light in their mean level.** The level of the light in a room was still averaged with values from before the rays took over.
+- **By night the street, people and cars no longer glow with the light of a room you were in before** (`LARP_PROBE_KEPT_NIGHT`, on; `0` goes back; normal lighting, cards without ray tracing in use). The light of the last room, a sunlit one perhaps, was kept for whatever had no light of its own yet, outdoors too: a glow that went along with you and was strongest on your own figure and car. Simple lighting has been without it since 1.0.14. A lit sign no longer brightens the whole street around it either.
+- **Simple lighting: a dark room is dark sooner when you come from a lit one** (`LARP_SIMPLE_ROOM_LEFT`, on; `0` goes back; cards without ray tracing). The bright room's light level used to come along until you were some way in. And what comes into view as you turn in a room starts with its own light, no longer with that of the wall beside it (`LARP_PROBE_FILL_ROOMS=1` goes back), as it already does with normal lighting.
+- **Simple lighting: what is far away has a light of its own** (`LARP_PROBE_FAR`, on; `0` goes back; cards without ray tracing). By night it had the light of the street you stood in, or none at all from the air; at dusk and from a plane the ground was far too dark; and by day a road under a bridge was as bright as one in the open.
+- **Simple lighting: a street at dusk is no longer too dark** (`LARP_SIMPLE_DUSK`, on; `0` goes back; cards without ray tracing). It had only the light from high up in the sky.
+- **Simple lighting: after a cut the light of a new place is there sooner** (`LARP_SIMPLE_AGAIN`, on; `0` goes back; cards without ray tracing). The first picture is still without it.
+- **Our lighting does less work that nobody sees.** Simple lighting looks only at the places that need light, not at the empty ones as well. The light kept in the air rests by day, when nothing takes it, and what the light rays count for the log is counted in one frame every four seconds. The picture is the same. The lines about light rays in the log now tell of that one frame.
+
+### Glass
+
+#### Fixed
+- **Glass no longer shows fine horizontal bands on AMD cards** (`LARP_HALF_LANES`, on; `0` goes back). Where the card works on 64 pixels at a time, half of them took the light of one and the same place.
+- **Lamps no longer miss parts of the picture at many render sizes** (every card). The game sorts its lamps into squares of 32 by 32 pixels. Where a side of the rendered picture is no multiple of 32, as with most upscaler settings, it looked for each square's lamps up to half a square too far to the left or up, more so toward the right and lower edge. A lamp that only touched the part left out was missing there, which can show as dark corners on glass.
+- **Fewer black squares in milky glass such as lamp shades and bottles** (every card). What lies behind such glass is blurred, and that blur now multiplies as the console does: a spot too bright for a number drops out there and no longer spreads over a square of the glass. This stops some of these squares, not all: an earlier step can still make such a spot, as on the console. It is a likely cause of lamp shades and bottles going black for a moment, not a proven one.
+- **Less haze on shop windows and glass doors** (`LARP_SWRT_WORLD_HOLD`, on; `0` goes back; cards without ray tracing in use, with normal lighting). Near a doorway or a large window the dirt on the glass was lit as if by open sky from every side, because less than half of what stands around it belongs to the room. It now takes the room's light where there is a room.
+
+### Frame generation
+
+#### Added
+- **FSR frame generation to a frame rate: Auto 30, 40 and 60** (by Ticklect). FSR adds just the pictures it takes to reach that rate, at even steps, as MVFG does. It needs FSR 3.1.6. On cards that run FSR 4's frame generation (RX 9000), and with AMD's own swap chain (`LARP_FSR_FG_PROXY=1`), FSR stays at 2x, and the log says why. **If your settings already say FSR with Auto, that was 2x until now and aims at the frame rate from this version on.** Choose *2x* to have it as before. Auto shows each of the game's own pictures a little later than 2x does, by up to about half a frame of the game. The first time Auto is used the graphics driver makes its shaders, and the game can stand still for a while, as with FSR 2x. FSR 2x itself is not changed.
+
+#### Fixed
+- **MVFG: the game no longer stands still the first time it is used after an update.** Its shaders were compiled in the middle of the game, which took many seconds. They are now made while the game starts, or on the side: until they are ready, which can take a minute or two the first time and longer on small processors, the game goes on without generated pictures (`LARP_MVFG_MAKE_ASIDE`, on; `0` turns it off).
+- **FSR and MVFG: pieces of the black bars no longer appear in the middle of the picture** in cutscenes and with the idle camera (`LARP_FG_BARS`, on; `0` goes back). The generator took the bars for a part of the scene and moved them with it. Not with DLSS, HelixSR or FSR under AMD's own swap chain (`LARP_FSR_FG_PROXY=1`), where nothing changes.
+- **MVFG: less ghosting and breaking up in motion** (Ticklect, #355). In a very fast turn of the camera the player's body and arms smear less. Barriers and fences you pass at speed no longer come apart into dots, and wheels, passing cars and thin wires stay whole more often. The dark last rows at the bottom of the picture are gone. Compared by its author on recorded frames with an RX 5700 XT. A generated picture can take up to about half a millisecond more of the card's time there. `LARP_MVFG_OFF` with `noflick`, `nowide` or `nowheel` turns the parts off.
+- **More of the game's own pictures with MVFG on *Auto 30*, *40* and *60*** (Ticklect, #355). Where the game's rate goes evenly into the target, as 20 into 40 or 30 into 60, one late frame put the game's own pictures out of step for good, and nearly all pictures shown were generated ones. They now come back into step within some frames.
+- **Two frames finished at the same moment no longer upset the pace of the generated pictures** (Ticklect, #355). It then counted as a step of 4 ms, and the next pictures came too soon after each other.
+- **MVFG: car windows and what lies on them hold together better, and light and shadow on the road are steadier** (Ticklect, #323, #355). Dirt and marks on a window move with the glass, not with what is seen through it (`LARP_MVFG_PANES`, on; `0` goes back). Light and shadow on the road are chosen for a small piece of road, not for each pixel (`LARP_MVFG_ROAD`, on; `0` goes back). Both cost a little of the card's time for each generated picture.
+
+### Frame rate
+
+#### Added
+- **The `F10` menu says what its graphics settings do and what they cost** (by Ticklect, #374). The upscaler's modes, frame generation, XeSS and local shadows show about how much of the card's time and memory a value takes, from players' logs of 1.0.16 on cards like yours; what was measured on your own PC goes first and is marked with `*`. Where too little was measured nothing is shown.
+- **Field of view is a slider in degrees**, from 70 to 105 in steps of 5; 80 is the game's own view. Before, it was a percentage from 90% to 130%. A value you had set becomes the nearest step.
+- **`F10` is complete in German, French, Polish, Turkish and Chinese.** The *Keys* tab was in English in these languages.
+- **Real frame cap** (`LARP_REAL_FRAME_CAP`, off; by Ticklect, #346): a second cap on the frames the game itself makes, from 15 to 60 in steps of 1, in `F10` and on the launcher's *Display* page. The lower of the two caps counts, and the frames come at even intervals. At a rate your PC nearly always holds, frame generation runs more evenly and the card has less to do. Loading screens and films outside the game keep the game's own limit. With V-Sync, choose a rate that divides your screen's.
+
+#### Changed
+- **RX 5000: shorter shaders** for glass, see-through clothes, distant trees and reflections (`LARP_KILL_SPLITS` and `LARP_HALF_ADDER`), and for buildings, streets, people and cars (`LARP_ALIKE_READS` and `LARP_LOOP_EXITS`). All are on there; `0` turns each off. The picture is the same. For `LARP_HALF_ADDER` your card is checked at the start, and keeps the longer way if it differs.
+- **NVIDIA and Intel: limits on numbers in shaders take one step in place of several** (`LARP_MAX_SHORT`, on there; `0` goes back). AMD cards had this already. The picture is the same.
+- **Shorter shaders where the game asks whether a number is usable** (`LARP_CLASS_SHORT`, on; `0` goes back; every card). One comparison answers it in place of many steps. The picture is the same.
+- **Without ray tracing the game no longer records work for ray-traced hits that cannot happen** (`LARP_RT_HIT_LOOPS`, on; `0` goes back).
+- **Shaders no longer count what the card can tell them** (`LARP_LANE_SHORT`, on; `0` goes back; every card). Many ask for their place in a group, and took it from a count of the places before it. The picture is the same.
+- **Fewer waits while models load** (`LARP_TEXTURE_STARTS`, on; `0` goes back). The game reads the start of some textures back; LumeGX now keeps those bytes instead of waiting for the card.
+- **Packed signed numbers are read in fewer steps** (`LARP_FIELD_SHORT`, on; `0` goes back; every card). The picture is the same.
+- **A little less work for the processor** while the game draws and loads. Depth-only draws are bound once on cards without mesh shaders (`LARP_MESH_DEPTH_BIND`), and threads wait less for one another when they write to the game's graphics heap (`LARP_FEED_RANGES`). Both are on; `0` turns each off.
+- **The first start after this update takes nearly as long as the very first one.** Most shaders are made again. This happens once. Shaders that take the longest are made first, and where the count stands still for a while it now says that LumeGX is still working: one shader can take over a minute.
+
+### Sound
+
+#### Fixed
+- **A sound that cannot be decoded no longer silences others.** A failure in the decoder could end a thread that decodes many voices, which then stayed silent until the next start. Now only that sound is left out.
+- **The log no longer reports a failed playback device each time the game is closed**, and its line on sound now counts what really came late.
+
+#### Removed
+- `LARP_OPUS_REUSE_STATS`, a count for development.
+
+### Menu and launcher
+
+#### Changed
+- **`F10` lists only what your card can use.** DLSS frame generation and MFG Unlocker are not listed on cards of other makers. On an NVIDIA card that cannot run DLSS frame generation, the menu says what is missing.
+- **`F5` (on-foot keys in vehicles) shows a notice when it switches.** While it is on, `W` and `S` do not drive. The key is now in [Controls](docs/controls-and-input.md).
+- **The option "Light through thin surfaces" is now called "Glass blur"**, which is what it does.
+- **Launcher:** the upscaler's sharpening has every step of `F10`, and *Fullscreen* says that it is a borderless window.
+- **The menu language *Automatic* now follows Windows** (by WikiDu). It gave the `F10` menu English on every PC. If your Windows is in another language that LumeGX has, `F10` is in that language after this update. A language you picked, in the launcher or in `F10`, stays.
+- **On cards with less than 7 GB, the launcher and `F10` say what takes the card's memory:** frame generation, and the upscaler's modes with the largest pictures. The note stands beside the choice. No setting is changed by it.
+- **The launcher says whether ReBAR (Resizable BAR) is in use**, on the Game page under Status, as the last session found it. Where it is not, a line says what it needs: the BIOS and the graphics driver, or on Windows before 24H2 Windows' Developer Mode, with a button to its page. Cards that may not support it, and another program's file beside LumeGX, have their own line. This takes the place of the line about Developer Mode. LumeGX changes nothing in Windows.
+- **After a crash the launcher asks whether to send the logs to the LumeGX team**, in place of a report on GitHub. It asks once for each crash, and only where automated logs are off: *Send this time* sends your logs once (the last sessions, settings and crash notes), *Always send* turns automated logs on, *No* sends nothing. *Do not ask again* ends it, and a switch in *Tools* brings it back.
+- **The logs sent name the DLLs of FSR, DLSS, XeSS and Direct3D that were replaced by another build**, by file name only.
+- ***Report a problem* is now *Save logs as ZIP*.** It makes the zip and shows it, and opens no page.
+
+#### Added
+- **The upscaler's render size can be set freely**, from 33% to 100% in steps of 1: the slider *Render size* under the upscaler's mode, in `F10` and in the launcher. A mode moves the slider to its place, and you can tune it from there; the mode then reads *Custom*. `F10` shows the size in pixels. The game stops for a moment when it takes a new size, as with a new mode: when you let go of the mouse, at Enter, or two seconds after the last press. Before you go back to 1.0.16 choose one of the modes: its launcher does not know other sizes, and turns the upscaler and frame generation off. The modes give the same sizes as before. With HelixSR each new size needs its shaders made once, which takes some seconds.
+- **The launcher says when the shader cache has become large**, and can remove only the shaders this version no longer needs. The next start takes no longer for it.
+
+#### Fixed
+- **Restart game in `F10` waits for the running game to end and for a save being written.** Before, the new game started beside the old one and could not use the store of unpacked game data. If a save is not done in time, the game goes on and says so. If the new game cannot start, a message says why. When the game restarts itself, it now also waits longer for a save.
+- **Launcher: the mouse sensitivity for Darner's mouse and keyboard is a multiple of the default.** Most values were far too fast.
+- **With the upscaler off, F10 shows the size the game really draws.** The game's own upscaler always draws at two thirds of the resolution. The *Render scale* row said 1/1 and the full size, and changed nothing. It is gone; the size now stands beside *Off* in the *Upscaler* row. A value saved for it stays in the settings file.
+- **Focus marks people and things again on a Series S with the upscaler off** (`LARP_OWN_UPSCALER_MASK`, on; `0` goes back). What it marks was never brought to the size of the picture there, so nothing was tinted.
+- **Launcher: a settings file whose saving was interrupted is put right.** The launcher tries to restore the last good file at the next start, and warns before it goes on if it cannot. If a file cannot be saved, the launcher names it, and the file from before stays.
+- **Launcher: PLAY pressed in two windows at the same moment starts the game once**, and the log of the running game stays.
+- **Small faults found and mended by WikiDu:**
+  - **`F10` in Spanish** is complete, and older texts say what the options do now.
+  - **Keys:** a trigger placed on Mouse3 to Mouse5 also works in vehicles. A key changed in `F10` keeps your note behind it in `controls.ini`. The launcher reads that file as the game does, so your own keys are no longer lost where the profile's name was written another way.
+  - **Settings:** cleaning up `settings.ini` no longer removes a good value that stands above a bad one.
+  - **Launcher:** the *Balanced* profile says 60 FPS, which it sets. The list of reports tells graphics cards from processors with a like number. After a crash inside LumeGX itself the launcher shows the reason.
+  - **Downloads:** one that fails now clears its half-written file away, and one that ends before the length its server gave is no longer taken for complete.
+  - **Achievements:** the time played is no longer set to 0 after `sessions.json` was saved in some editors.
+  - **Button pictures:** a copy of one could take the number of another picture in the game's menus.
+
+### Documents
+
+#### Fixed
+- **The guides say what the program does now**, and a switch no longer stands twice in the list with two meanings (by WikiDu). Also by WikiDu: building on Windows no longer downloads Rust during its check and works from any folder, and the log tools read today's logs and hide folder names with spaces.
+- **Screens that are not 16:9** (21:9, 32:9, 16:10) show the game's 16:9 picture with black bars. The list of variables promised a native ultrawide picture, which there is not.
+
+## [1.0.16] - 2026-12-26
+
+### Lighting
+
+#### Changed
+- **Simple lighting: steadier rooms, with less glare from windows** (`LARP_SIMPLE_ROOM`, on; `0` goes back; cards without ray tracing). A room now has one settled light level that a window or a lamp in view hardly moves, so that light hardly builds up any more as you look from window to window, and fewer light spots show on walls. Rooms look a little flatter. Known: a dark room entered from a bright one stays too bright until you are some way into it.
+- **Rooms reflect their own light by night too** (`LARP_NIGHT_REFLECTIONS`, on; `0` goes back). On cards without ray tracing, with our light rays in rooms, reflections that meet nothing on screen showed a dimmed night sky. They now take half the room's light at that place, as they already did by day. Not with Simple lighting.
+- **Our light in rooms takes 7.5 MB less on the graphics card, without ray tracing in use** (`LARP_LIGHT_STORE`, now on; `0` goes back).
+- **The lamps' mean level is not worked out at full night, when nothing takes it** (`LARP_LAMP_REST`, on; `0` goes back). The picture is the same.
+
+#### Fixed
+- **Open water reflects the sky again on cards without ray tracing** (`LARP_WATER_REFLECTIONS`, on; `0` goes back). LumeGX dims reflections there because in rooms they would show the sky, and it dimmed the water with them: too dark by day, black at dusk. Water inside a room stays as it was. The cause was found by Ticklect.
+- **Automatic exposure on cards that run work side by side.** The game clears its brightness figures and fills them again without a wait between; on some cards that could turn the picture white. LumeGX now puts the wait there.
+
+### Stability
+
+#### Added
+- **RX 5000 cards: a guard where many of them were lost at night** (`LARP_SKIN_LIST_BOUND`, on there; `0` turns it off). The card decides by itself how much of the distant windows' glow and of the light under skin it draws, and sometimes that number was senseless. Such a number now draws nothing and is told in the log. This guards against the hang and does not mend its cause. One cause is taken care of below (`LARP_PRESENT_HOLD`); there may be others, so a card can still be lost there. The report then says at which work and with what numbers.
+- **To try: memory of streamed models is used again only when no recorded work can still read it** (`LARP_GEOMETRY_HOLD=1`, off). Against wrong shapes and lost graphics cards; it holds somewhat more video memory.
+
+#### Changed
+- **The report of a lost card names the programs of the mesh work that hung** (`LARP_MESH_BATCH_NAMES`, on; `0` goes back; cards without mesh shaders). Until now they stood in front of it, as work already finished. It also costs the processor a little less.
+
+#### Fixed
+- **A frame waits for the data the game still has to write** (`LARP_PRESENT_HOLD`, on; `0` goes back). When the processor was busy, a picture could be sent off early and drawn from data two frames old: wrong objects for a moment, and senseless numbers that could hang RX 5000 cards. It now waits for its data, for a tenth of a second at most. If the data is not there by then, the picture is still drawn without it, as before.
+- **A possible freeze while the game changes its memory.** Two threads could wait for each other for good.
+- **A possible stop of the game while textures stream in.** The count of the memory in use could fall below zero.
+
+### Frame rate
+
+#### Added
+- **To try: even steps between pictures at the frame-rate cap** (`LARP_FRAME_PACER=1`, off). With *Allow tearing* off, the cap follows the refreshes of your screen, so that pictures do not stand one refresh too long and the next too short. Does nothing while frames are generated.
+
+#### Changed
+- **Less work for the processor in decoding the game's sound** (`LARP_XMA_SIMD`, `LARP_XMA_ACTIVE` and `LARP_XMA_SCRATCH`, all on; `0` turns each off). The sound is the same.
+- **Less work where the picture cuts to another place** (`LARP_SLOT_BOOKS`, on; `0` goes back). The notes LumeGX keeps for each streamed texture are shorter, and textures that are already in place are left alone.
+- **Less work for the processor in each draw** (`LARP_TABLE_FLAT`, on; `0` goes back). The lists of textures and buffers the game fills for a single draw are gone through once, with nothing kept for later. It helps most where much is drawn, as in the city.
+
+#### Fixed
+- **A frame-rate cap picked in the `F10` menu holds at once.** After a change from 30 to 60 the game stayed at 30 until another cap was picked.
+
+### Frame generation
+
+#### Fixed
+- **A crash while changing MVFG's rate in the `F10` menu**, as from 1.1x to auto 60.
+- **The `F10` menu can no longer start LumeGX's frame generation beside OptiScaler's.** It stays off whatever is picked, and the menu says why. Only `LARP_FG_WITH_OPTISCALER=1` allows both.
+
+#### Removed
+- **The frame capture on `F11`**, a tool for development. `F11` can be bound like any other key.
+
+### Start and loading
+
+#### Changed
+- **The game's packed data is unpacked with libdeflate** (`LARP_LIBDEFLATE`, on; `0` goes back), which takes less processor time while the game loads and streams. The data is the same.
+
+#### Fixed
+- **After a graphics driver change LumeGX no longer makes every pipeline again when the driver still has its compiled shaders.** After a real loss they are all made again, as before.
+
+### Controls
+
+#### Fixed
+- **Movement, look and trigger keys in `bindings.ini` count** (Darner's mouse and keyboard). Lines such as `MoveUp = T` or `RT = G` were left out; only those for buttons worked. By Ticklect.
+- **The mouse comes back when a plugin or an overlay has taken it** (`LARP_MOUSE_WATCH`, on; `0` goes back). Windows gives a program's raw mouse motion to one window, the last that asked. LumeGX asked once and never looked again, so a plugin that took it, or let it go, left the camera dead until the next start. LumeGX now looks once a second, and when a click comes without motion data, and takes it back, at most three times in a row. If it stays lost, the camera follows the pointer instead. The log names the window and the file that took it.
+
+## [1.0.15] - 2026-12-26
+
+### Controls
+
+#### Added
+- **To try: keys and mouse in the game's own input system** (`LARP_CONTROLS=native`, off; game version 1.0.2.1 only). The game maps its controls to actions by name, and this version has no key for any; so far LumeGX pressed the buttons of a gamepad for you. With this it adds your keys and mouse buttons to the actions themselves: the game decides which action of a key counts, as it does for a gamepad. The keys come from `keys.ini`, one line an action, read again when you save it. Prompts show the key of the very action and follow the device you used last, also while they are on screen. Not seen in the game yet. See [Controls](docs/controls-and-input.md). The icons that follow the device are based on [larpcity/larp](https://github.com/larpcity/larp).
+
+#### Changed
+- **In vehicles the game waits 1.5 seconds after you last moved the mouse before it turns the camera back** (`vehicle_auto_center = auto`, now the default; game version 1.0.2.1). Before, only its own rules counted. Nothing changes with a gamepad, and a setting in your `controls.ini` stays: with `vehicle_auto_center = 1` the game's own rules alone count, as before. The file may say `1` without your having chosen it, after a reset of the controls in F10 or from the example file; `F10` > Controls > Auto changes it. `F8` or `F10` > Controls changes it while you drive.
+
+#### Fixed
+- **Looking round with the mouse over Windows Remote Desktop.** The mouse then gives places on the screen, not movement, and LumeGX left those out: the camera did not turn, with any of the keyboard and mouse modes. It now turns by their differences, and stops where the pointer stops, at the side of the screen too. The same goes for tablets and virtual machines. **The game has the mouse without a click now**, whenever its window is in front and neither the map nor the F10 menu is open; F6 lets it go. If you play with a controller, it stays free until you press a key or click in the picture. While you play, every mouse's pointer is hidden and kept to the game's window, no longer to one point in its middle; a mouse that moves as usual turns the camera as before. The log says now and then what came of the mouse.
+- **A key you give another action in `controls.ini` no longer turns the camera as well** (`I` `J` `K` `L`).
+
+### Lighting
+
+#### Added
+- **New light in rooms, and by night in the streets near you, on cards without ray tracing** (`LARP_LIGHT_RAYS`, on). LumeGX now follows light rays through the walls, floors and furniture around you, also behind the camera, and the game's own lighting program lights what they meet. So a room's light no longer hangs on where the camera looks, and comes closer to the picture with ray tracing. It needs normal lighting and a card with 8 GB or more; Simple lighting, other cards and ray tracing itself stay as they were. It takes about 140 MB of video memory (125 measured, 16 reckoned) and some time of the graphics card: on an RX 5700 XT 0.4 to 0.8 ms a frame in five scenes, and next to nothing in a furnished house by night (one run each). It was tested on two AMD cards only, an RX 5700 XT and a Radeon AI PRO R9700; if a card cannot run it, LumeGX goes back to the light of before by itself and the log says so. Some rooms are darker than in 1.0.14; in the rooms we compared, the game's own ray tracing is as dark. Still not right: a wall can stay too dark by day until you take a few steps, which ray tracing in the game does as well, and bathrooms can be somewhat too bright by day. **To change it:** choose the lighting in the F10 menu (Simple lighting has no rays), or go back to the light of before with **`LARP_LIGHT_RAYS=0`** in the launcher's **Environment variables** field. See [Lighting](docs/lighting-set.md).
+- **To try: the room in a mirror on cards without ray tracing** (`LARP_MIRROR_ROOM=1`, off). A mirror in a room whose lamp is off was black, because the game lights the picture in it with probes that only rays can fill. While a mirror is in view they now get the light last seen about them. Seen with Simple lighting, by day and by night. Known fault: by day a window pane in the same room can show faint level lines.
+
+#### Fixed
+- **Turning around in a room no longer makes its light swing** (cards without ray tracing, with the new light in rooms). A wall that came into view took the light of the wall beside it and came right only over about a second; it now starts with its own (`LARP_PROBE_FILL_ROOMS=1` goes back). And a lamp that is switched on or off is told by the walls' own light, so that walls you turn to later have the new light sooner (`LARP_SWRT_SWITCH=0` goes back). Known: on a very fast spin small, faint shadows can still show until you stop.
+- **Windows with Simple lighting: the picture opens less in a room by day** (`LARP_SIMPLE_GLARE`, on; `0` leaves it out; cards without ray tracing), and the frames of windows and glass doors are lit as the room. In the game hardly any difference was seen: windows are still too bright by day.
+- **Simple lighting is steadier in rooms, and no longer lets daylight through the edge of what it knows** (cards without ray tracing). Three switches are on with it now, and `0` leaves one out. `LARP_KEPT_REST`: the light kept in the air of a room rests while nothing changes, so that walls no longer slowly grow brighter and darker by themselves. `LARP_KEPT_OWN`: a room seen through a doorway is no longer lit with the light of the room you stand in. `LARP_KEPT_EDGE`: long halls are lit more evenly, as their far end takes much less daylight where what is known of the world ends before a wall does. Known: by day windows can still be too bright; the light settles more slowly after a change; and long halls, and rooms seen for the first time after a load or a cut, can be darker for a while, by night above all. On cards with 8 GB or more, Normal lighting is the better choice.
+- **Lamps and other small bright things no longer flash or wander over grass and walls, and no longer light the next room** (`LARP_PROBE_GLOW_HELD`, on; `0` leaves it out), with Normal and with Simple lighting on cards without ray tracing. A lamp's head, glass or tube now counts in the light around it only for as much room as it fills. A wide neon sign keeps its light, and so does a patch of sun in a room by day.
+- **Old light no longer stays in the bounce light on cards without ray tracing.** After a skip of the game's time by hours a dark room kept the day's light for a while in the simple lighting (a test room was up to 24 times too bright); light kept from before such a skip was blended in again; light that nothing had found for too long never ran out; and trees and buildings at the edge of the sky counted into its mean. Seen in test rooms only, not in the game yet.
+- **Trees far off no longer fade in and out as a grid of dots under FSR and DLSS.** The game's own anti-aliasing is off then, and with it the game gave its shaders the same frame number for every frame, so the dots stood still and could not be blended. The number now counts there too (`LARP_FRAME_NUMBER=0`: as before). It also moves the noise other shaders take from it.
+- **The light of rays that find nothing is taken from the frame before for certain,** and not at times from the one being drawn; and a way that leads straight away from a window no longer counts as one through it.
+- **Hair no longer glows in the shade on cards without ray tracing.** With *Ray-traced sun shadows* above low the game leaves the sun's shadows on people and hair to rays, which an RX 5000 card does not trace: they were missing, and hair in the shade shone orange. On such a card the setting now stays at low, whatever is chosen. Not seen in the game yet.
+- **The clear before the reflections' filter takes the texture that filter reads.** It took the last one its thread had seen, on one run 1,414 times of 2,048 the wrong one, and water lost its reflections for a frame. Not proven in the game at the same place yet.
+
+### Launcher
+
+#### Added
+- **RDNative (experimental driver), for RX 5000 cards only and off until you turn it on.** It takes the place of AMD's Direct3D driver, for this game alone. It is a separate closed-source program, not part of LumeGX and not in its ZIP: **Tools** > **Get it** downloads its latest release from [its own page](https://github.com/SonicRaT/RDNative/releases), checks the SHA-256 and asks whether to turn it on. One switch turns it off again, **Remove** deletes it, and a newer version is only named, never taken by itself. It can crash the game or lose the graphics card, which then needs a restart of the PC; the launcher turns it off after a lost card. The first start with it takes minutes, and more frames are not promised. Tried only on the RX 5700 XT with 8 GB. Its own logs go into the logs' zip. [How to get it, turn it off and remove it](docs/rdnative.md).
+- **The launcher says how old an AMD graphics driver is.** The Game page shows the driver, its date and whether it is recent. With one that is more than a year old the launcher recommends an update at the start, once a week at most, with the version found and the one recommended; `Don't tell me again` ends it, and you can play all the same. It says nothing for laptop cards, whose drivers come from the PC's maker. An update may not solve everything: players' logs do not show that newer drivers lose the graphics card less often.
+
+#### Changed
+- **The old start scripts are gone from the repository** (`play-rx5700xt.cmd`, with its variable `LARP_STREAM_BUDGET`, and `teste-cpu-i3.ps1`). The launcher starts the game, also from a build of your own; the README says how.
+- **The option *Smoother frame generation* is now called *Separate queue for frame generation*,** in the launcher and in the `F10` menu, and its text no longer promises smoother pictures at 60 Hz (`LARP_FG_PRESENT_QUEUE`). When the screen limits the frame rate (60 Hz with 2x, say), the game's frames can come unevenly with it, and it adds input delay. Since 1.0.14 the game's own queue shows even pictures too, so the option is seldom needed. It stays off by default, and your choice is kept.
+
+#### Fixed
+- **A graphics card that is too old is told so.** To owners of a Radeon RX 400 or RX 500, or of some older AMD cards (R7 260, R9 285, R9 290 and R9 Fury among them), the launcher recommended the newest driver, though we know of none for these cards that has what the game needs. It now names the card and says that, as the README does. Other refused cards get the message they had.
+- **The launcher knows the Radeon VII as a card without mesh shaders**, as the RX Vega, and recommends settings for it accordingly.
 - **Home's *Upscaling* list shows both of HelixSR's networks.** With Preset K installed beside Model E the list only said "(HelixSR)", and the choice between them stood on the Quality page alone. Each DLSS mode now has both next to it, and one click picks the mode and the network.
 
 ### F10 menu
@@ -40,6 +293,74 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 #### Added
 - **How much a graphics setting weighs, beside its name.** Three small bars in the list, and at the right a meter: Low, Medium, High, None or Not measured, whether it loads the graphics card, its memory or the processor, and which values are lighter or heavier than the default. It is a guide, not a promise of frames: the ratings come from what the project has measured and from 1691 players' logs of 1.0.14, most of them from RX 5000 cards. Cards that trace rays have their own ratings for lighting, global illumination and reflections, the last two "Not measured" until there are logs from such cards.
 - **What a setting takes of the graphics card's memory, measured on your own PC.** Stand still with F10 open for a few seconds, change a setting and wait about 15 seconds: each value tried then says how many MB more or less it takes than the one set now. The figures are kept in `vram_measured.ini` beside the settings. Settings that go by what is around you (textures, distances, crowds) and those that need a restart have none. Not seen in the game yet.
+
+### Frame rate and frame generation
+
+#### Added
+- **To try: even frame generation with OptiScaler or ReShade beside LumeGX** (`LARP_FG_PLACE_GUESTS=1`, off). Since 1.0.14 the generated pictures come at even steps, but not where another program's `dxgi.dll` or `d3d12.dll` lies beside `larp.exe`. To try, seen even beside OptiScaler 0.9.5 and ReShade 6.9.1 on one RX 5700 XT. The log says at the start which way is used and why.
+- **Frame generation in small steps, and to a frame rate.** With MVFG the *Frame generation* row of the F10 menu is a slider from 1.1x to 4x, and *Auto 30*, *Auto 40* and *Auto 60* add just the pictures it takes to reach that rate: a game at 22 to 28 frames a second is shown at an even 30. The launcher has the same under Quality. The frame-rate cap is best at the rate chosen or under it. DLSS, FSR and XeSS keep their whole steps.
+- **A capture of the last frames, for looking into MVFG's pictures.** With MVFG on, `F11` starts to keep the last 120 frames in memory with the depth, motion and camera it is given; `F11` again writes them to `captures` beside the `bin` folder (some 25 MB a frame at 1920x1080). A recording may go on for longer: of up to 5 minutes before those, half a second of every two is written as it goes, some 7 GB a minute, while 20 GB of the disk stay free (`captures` may be a link to a folder on another disk); below that the picture says so. It keeps fewer where less than 3 GB of memory would stay free. Nothing is sent anywhere, and until the first press nothing is kept.
+
+#### Changed
+- **Never two frame generators at once.** Where OptiScaler is loaded and its `OptiScaler.ini` has it generate frames, LumeGX's own frame generation stays off for that run; the log and the `F10` menu say so. To use LumeGX's all the same, choose "off" there and then a value, or set `LARP_FG_WITH_OPTISCALER=1`. LumeGX knows OptiScaler by what its file says of itself, whatever it is called; under a name LumeGX did not know before, the window-size picture, the even steps and the request for upload heaps on Windows before 24H2 are now off beside it too, as beside its `dxgi.dll`. Tried with OptiScaler 0.9.5's FSR frame generation on one RX 5700 XT. The rule is from Mandy (`4fe1419e7`), the way to find OptiScaler from larpcity/larp.
+- **MVFG makes no pictures while you look through a scope or binoculars** (game version 1.0.2.1; `LARP_MVFG_SCOPE=1` goes back). The cross came out doubled and outlines wobbled, as a scope's cross and lens are not in the depth and motion the game gives. The game's own frames are shown there, clean, but only as many as the game makes. What was wrong there was found and measured by Ticklect (#322).
+- **MVFG frame generation breaks up less in motion.** What stands still is placed by the game's own camera and depth, what neither frame shows is filled from the background beside it, and what moves by itself follows the camera's arc. Fast camera turns tear and flash less, there is less ghosting around the car one drives and the player, shadows on the road drag along less, and passing cars, wires and subtitles smear less. Behind the blades of a helicopter its body has fewer holes (seen on recorded frames only, not in the game yet). Measured on an RX 5700 XT on recorded play, making again every second real frame from its neighbours, which doubles the usual gap: 7.7 % of the pixels clearly wrong in heavy traffic, 13.0 % before; 11.2 % in a lane, 18.4 % before; 11.9 % in traffic at sunset, 13.6 % before; 13.2 % on foot, 13.7 % before; 3.8 % in a long clip at night, 4.5 % before. On a made-up street at a turn of 14 degrees a frame 0.7 %, 7.9 % before. Behind the car one drives at speed, the road it hides in both frames no longer comes out in blocks with pieces of the bumper, and its shadow leaves much less of a second outline behind it (seen on recorded frames only). Trees that pass close by have fewer dots of sky in their leaves, still more than with the generator before. Some single pictures come out worse than before, and hard flicks, leaves, smoke, flashing lights and rotor blades still show faults. It takes some 1 ms more of the card's time a generated frame at 1920x1080, and up to about twice as much as before in the hardest turns. Where the camera does not say what the game's motion vectors say it is not used. Each rule can be turned off (`LARP_MVFG_OFF`).
+
+#### Fixed
+- **Frame generation turned on in F10 with the upscaler off now works.** It makes its pictures from the upscaler's, so with that off it was shown as on and did nothing. The upscaler there was before is turned on with it, and the menu says so.
+- **The frame-rate cap holds after a slow frame too.** The frame after a late one came sooner, to catch up: at a cap of 30 one of 45 ms was followed by one some 14 to 25 ms later, over the cap for that moment. A frame now comes one interval after the last or, if it is late, at once (`LARP_EVEN_PACING=0`: as before). Near the cap, with uneven frames, the average can fall a little.
+- **DLSS, FSR and MVFG frame generation keep their even steps at a low frame rate.** At some 20 to 25 frames a second LumeGX took the ordinary waits for the graphics card for another program holding its presents, and let go of the even placing for a minute, the third time to the end of the run: about half of the pictures then came right behind another. What counts as long now goes by the time between the pictures, and where it does let go it tries again after 2 seconds, then twice as long each time, up to a minute.
+- **Fewer loose specks beside thin things in MVFG's pictures.** Beside a rod or a rail some pixels of the background had its colour. A thin thing the game itself draws dotted stays so (seen on recorded frames only).
+- **A target such as *Auto 30* no longer makes pictures that are nearly the one before again.** About one in fifty was.
+
+### Stability
+
+#### Added
+- **The log says how old the input of a picture is:** every 30 seconds one line with the time from the start of the game's tick, in which it reads the controls, to the present and to the graphics card's end, and how much of it the frame-rate cap slept. Nothing is timed differently for it. The texts of the frame-rate cap and of frame generation now say what each does to the controls: a PC that makes more than 30 frames answers sooner at 60, and with frame generation the controls answer later.
+- **Mods' menus and overlays find the right graphics queue more easily.** Some take the first queue of the graphics card they see for the one that shows the picture; with the wrong one the card is lost (0x887A002B). LumeGX now uses that queue first (`LARP_GRAPHICS_FIRST=0` turns it off). This helps only programs that are there from the start, and has not been seen to prevent a loss yet. The log also names the other programs loaded into the game, those beside `larp.exe` too.
+- **After a lost graphics card the next start tries the way made for that place, on AMD cards.** For three places where cards hang LumeGX has another way of doing the work: uploads on the copy queue, the lit windows far away at night, and on RX 5000 a part of the light. After losses there (one early in the world for the uploads, else two in a row) the next start on that PC takes that way by itself; the log, the crash record and the launcher say so. After ten hours of play without a loss it is tried the usual way again, and a way that did not help is dropped. Nothing changes on a PC that lost no card. Whether these ways end the losses is not known yet. What was learned is in `lost-places.txt` beside `crashes.log`; `LARP_LOSS_LEARNED=0`: never.
+- **The report of a lost graphics card says more, on AMD cards under Windows.** When the card stopped at a memory address, the report now names the places in LumeGX's lists of views that still showed that address, what they belonged to and when they were given back. For this LumeGX reads the address of each block of streamed textures once, when it is first used. It is on for everybody, needs about 2 MB of memory for each large list of views and does nothing in a frame that brings no new block. Checked on an RX 5700 XT and an RX 9000 card. It does not prevent a loss: it is there to find the cause. For an address below 4 GB, where no log so far showed anything of LumeGX or the game, it lists pictures whose entry, read as a buffer's by mistake, could give it. That is a hint, not proof.
+- **The log and the crash record say how long Windows has been up at the game's start,** and Windows' own count of its starts. With that the logs can show whether a restart of the PC after a lost graphics card makes a difference, which is not known yet. Read once at the start, nothing during play.
+- **The record of what the graphics card was doing when it stopped tells five more works apart:** the depth of field, the light kept for our probes, the upscaler and both sharpening passes. Until now a report could only name four of them together. Found in a log by icyFri.
+- **The same record tells the first works of the sky apart,** where an RX 7600 stopped twice, and the report of a memory address says when only the upper half of it is wrong. Until now that read like a wrong number in a list. It helps to find the cause, it is not a cure.
+- **RX 5000 cards: the report of a lost card tells the size of one piece of work** that sets its size on the card itself, where two such cards stopped. It shows whether that size was senseless (`LARP_LOST_SIZES=0` leaves it out).
+- **RX 5000 cards only: a limit on how often the lit windows of distant houses are drawn at night**, so that a wrong count made by the graphics card draws nothing: a precaution at a place where four such cards stopped, not a proven cure (`LARP_WINDOWS_BOUND=0` leaves it out).
+
+#### Changed
+- **`LARP_SMALL_KEEP=1` means something else than in 1.0.14.** There it was a test that never gave small things on the graphics card back; now it keeps them up to a limit, on every card, and only `LARP_SMALL_KEEP=all` is the old test. Found by icyFri.
+- **Shutting Windows down with the game running is no crash any more.** The launcher took such a session for one, and its zip said `stopped`; now it says that Windows ended the session, unless the game had crashed, lost the graphics card or stood still. A kept log no longer guesses that the power went where a line above it tells the reason. Found by icyFri.
+- **A game that froze is called that.** Where the game's window no longer answers and Windows closes it, the launcher says so in plain words, and no longer `exception 0xcfffffff`. Found by icyFri.
+- **A crash for want of a DLL names it.** Where a DLL that is loaded at its first use is missing, or lacks a function, the crash record has the names of both (exceptions 0xc06d007e and 0xc06d007f).
+- **A refused graphics card is told of better.** The log gives its number and its driver's version, and the message names Radeon RX Vega and Radeon VII, which have what the game needs with some drivers at most. Found by icyFri.
+
+#### Fixed
+- **On a full graphics card, changing the upscaler or its quality could leave the game at about 5 frames per second until the next change. That is far rarer now** (`LARP_TARGETS_BELOW_POOL`, on for cards with less than 10 GB; `0`: as before). The memory most of the game's pictures share now comes before the other pictures when Windows decides what stays on the card. (By icyFri.)
+- **After a change of graphics settings on a full card, LumeGX no longer takes slow memory for the card's own.** It checks where Windows put the memory of the game's render targets. On an RX 5700 XT about one bad place in five was called good, as the PC's memory answered hardly at all just then. An answer now counts only if the PC's memory is read about as fast as before on the same PC. And such memory is not made again up to three times any more: that never helped, and took 0.4 to 1.3 seconds (`LARP_POOL_MAKES=3`: as before).
+- **After a lost graphics card, the program of a finished draw is no longer blamed for work behind it, on AMD cards.** The next start translates the program of the draw where the card stopped in a safer form. When it stopped in the upscaler instead, LumeGX noted the last draw before that. Such a note of 1.0.14 and before for one program (`456f02b52910aabc`) is taken out of `no-live-quads-learned.txt` once.
+- **The log names the upscaler's files:** HelixSR's, and those beside AMD's loader, by version, size and the start of their SHA-256. The names alone do not tell, as other programs' files stand in for them. And after a lost card the record tells the copies made for frame generation apart from the upscaler and the sharpening.
+- **On AMD cards with the separate queue for frame generation (`LARP_FG_PRESENT_QUEUE`) the game's window becomes borderless before the first picture.** Otherwise the first pictures go into a window with a frame, and all picture buffers are made again a moment later, in the middle of the load. On one PC with an RX 5700 XT two starts in a row hung there. Until the window has changed, 10 seconds at most, it stays black; the game waits for nothing. Everybody else starts as before. `LARP_BORDERLESS_FIRST=1`: on every card, `0`: never. Not seen in the game yet.
+- **A slow start is no longer taken for a hang.** On a PC with a slow disk and little free memory the game's own watchdog closed it while it still opened its files, before the first picture. The watchdog is now told to wait until the first picture, 3 minutes at most, counted from where the game itself begins (`LARP_SLOW_FRAME_FEED=0` leaves it as before); a start that is really stuck is still closed, after some 3 and a half minutes. Not seen in its own case yet.
+- **A crash is written down even where its report fails.** The first fault now goes into the crash record, with its code and place, before anything that can fail itself; the full report follows. Before, a crash with damaged memory or a full stack could end the game with no record, or with one that named a fault of the report. On for everybody. If the report could not be made, the record says `the report of it failed itself`. Not seen in the game yet. The same holds where Windows itself fails while it looks for what handles the fault: that ended in a record of a full stack, which said nothing of the cause.
+- **The launcher no longer takes a mended fault for a crash.** Where a part of LumeGX fails, gives up its work and the game goes on, no crash record is left.
+- **A click on *NVIDIA shader heap* in the `F10` menu could freeze the game for good.** Windows asks for Administrator rights there, and the game's window waited for itself meanwhile. The question now stands apart from the game: the game goes on, the row says that it waits for Windows, and the menu tells you when the rights were given or refused. Four such freezes are in players' logs of 1.0.14. Not seen in the game yet.
+- **The sun's far shadows in turns did nothing on PCs with 16 processors (threads) or more** (`LARP_CASCADE_TURNS=1`, off): all four distances were drawn in every frame there. Not seen in the game yet.
+
+### Speed
+
+#### Changed
+- **Less work and less waiting in every frame.** Changes that were built for this version and off are now on. `0` turns any of them off, `1` turns it on where it is not by itself; one line of the log (`switches that save time`) says which are on and why the others are not
+  - LumeGX no longer sends to the graphics card what no draw reads: `LARP_PAGES_USED` and `LARP_FED_POOL_NARROW`, on every PC. `LARP_PAGES_EARLY` sends some of the rest sooner, where Resizable BAR is in use
+  - On cards without ray tracing in use the game no longer writes down its ray-tracing scene (`LARP_RT_BOOKS`) where the new light in rooms does not run, as it needs that scene; and our light there does less work (`LARP_LIGHT_MEANS`, `LARP_LIGHT_EXITS`)
+  - On AMD cards without mesh shaders (RX 5000) a checking step no longer holds up the drawing (`LARP_MESH_CLAMP_EARLY`)
+- **The longest render passes are begun early enough not to be waited for** (`LARP_PHASE_ORDER`), on PCs with 12 processor threads or more and cards without ray tracing in use; `0` turns it off. City by night, RX 5700 XT and i5-10600K, rendered at 960x544 for 1920x1080: 29.5 to 25.9 ms a frame. With 8 threads frames were shorter too but came less evenly, so it stays off there; with 32 there was no gain and no harm
+- **Measured with all of these on, `LARP_LIGHT_STORE` too, no ray tracing in use, and without the new light in rooms, which costs 0.4 to 0.8 ms of that again on the RX 5700 XT:** RX 5700 XT with an i5-10600K: 10.5 % more frames in a scripted city run (32.4 to 29.3 ms a frame), and about 11 % more in the prologue's jail, rendered at 1480x832, where the processor is the limit (30.0 to 27.1 ms). Where the graphics card is the limit there is less to gain. Radeon AI PRO R9700 with 32 processor threads at 1664x936, set to run as a card without ray tracing and mesh shaders: 19.9 to 18.8 ms in the city, 20.4 to 19.0 indoors. With ray tracing in use three of them act at most, and that is not measured. **NVIDIA and Intel cards were not measured**
+- **The new light in rooms costs the processor less where it is not needed** (`LARP_RT_BOOKS_HOLD`, on together with `LARP_LIGHT_RAYS`). For that light the game writes down everything around you in every frame. While nothing in view uses it, as outdoors by day, this now rests, with one full look every few seconds, and starts again when a room comes into view. On an RX 5700 XT with an i5-10600K a frame in the city by day is about 1 ms shorter while you stand, and less than that while you move; indoors nothing changes. `LARP_RT_BOOKS_HOLD=0`: as before.
+- **Less of the graphics card's memory in use**, by three settings that are on by default now. Measured on one RX 5700 XT in a scripted city run, one run each way: about 230 MB less as a card of 8 GB; with the new light in rooms on, about 90 MB less by our reckoning
+  - Small buffers the game uploads share graphics memory on every card with memory of its own, no longer only on those with less than 7 GB (`LARP_SHARE_UPLOADED`). Graphics in the processor stay as they were
+  - Small buffers the graphics card writes share it too, on AMD cards with memory of their own (`LARP_SHARE_WRITTEN`). The game's compute work then runs on the main graphics queue. NVIDIA and Intel cards keep the old way for these: they were not measured
+  - Without ray tracing, the buffers of our light are made when they are needed and by the size of the picture, on every card (`LARP_LIGHT_BUFFERS`)
+  - Back to the way of 1.0.14: `LARP_SHARE_WRITTEN=0;LARP_SHARE_UPLOADED=0;LARP_LIGHT_BUFFERS=both` in the launcher's **Environment variables** field; each can be set alone. `play.log` says at the start which are on and why
+- **To try: a smaller store for our light in rooms** (`LARP_LIGHT_STORE=1`, off): 7.5 MB less on the graphics card, for cards without ray tracing in use. The phone's light in a dark room is not checked with it yet
 
 ## [1.0.14] - 2026-12-23
 

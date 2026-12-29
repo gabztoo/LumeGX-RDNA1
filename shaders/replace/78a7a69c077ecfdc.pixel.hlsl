@@ -2,6 +2,7 @@
 // the directional light. The program is tl_pbr_lighting.hlsli with the cloth terms and tl_pbr_sun.hlsli.
 
 #define TL_SHEEN 1
+#define TL_BACK 1
 #define TL_SUN 1
 #include "tl_pbr_lighting.hlsli"
 

@@ -29,6 +29,7 @@ float steady_factor(float l, bool inside, float level_sky, float day) {
 
 #ifdef SIMPLE_LEVELS
 // Four counts of 64 levels a quarter of an EV apart, from 2^-12 on: outside before and after, inside before and after.
+// reach sky in simple_level: SKY_END
 static const uint LEVELS_AT = 4096;
 // Then the surfaces seen, by a hash of the metre of the world and the side they face: the key, bit 0 where it was ever past
 // 14 m, and for each twelfth of a turn the light shown there (how often in the high 10 bits, the sum of `levels_word`).

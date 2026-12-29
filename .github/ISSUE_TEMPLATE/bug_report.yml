@@ -7,16 +7,14 @@ body:
     attributes:
       value: |
         **Obrigado por relatar!** O que mais ajuda é o **zip dos logs** que o LumeGX Launcher gera:
-        - Depois de um crash, o launcher pergunta, na próxima vez que abre, se você quer relatar: aceite, ele gera o zip e mostra no Explorer.
-        - A qualquer hora: **LumeGX Launcher → Ferramentas → Relatar um problema**: ele gera o zip, mostra no Explorer e abre este formulário já com a versão e o PC preenchidos.
+        - **LumeGX Launcher → Ferramentas → Salvar logs em ZIP**: ele gera o zip e mostra no Explorer. Faça isso antes de abrir o jogo de novo.
 
         O zip sai **sem o seu usuário do Windows** e não leva nenhum arquivo do jogo. Mesmo assim, esta página é **pública**: não cole nada pessoal.
 
         ---
 
         **Thanks for reporting!** What helps most is the **logs zip** the LumeGX Launcher makes:
-        - After a crash, the launcher asks the next time it opens whether to report it: say yes, it makes the zip and shows it in Explorer.
-        - Any time: **LumeGX Launcher → Tools → Report a problem**: it makes the zip, shows it in Explorer and opens this form with the version and the PC filled in.
+        - **LumeGX Launcher → Tools → Save logs as ZIP**: it makes the zip and shows it in Explorer. Do this before you start the game again.
 
         The zip leaves out **your Windows user name** and holds no game file. This page is still **public**: paste nothing personal.
   - type: input
@@ -75,8 +73,8 @@ body:
     attributes:
       label: "Zip dos logs / Logs zip"
       description: |
-        Arraste aqui o zip de Ferramentas → Relatar um problema (ou o que o launcher gerou depois do crash).
-        Drag here the zip from Tools → Report a problem (or the one the launcher made after the crash).
+        Arraste aqui o zip de Ferramentas → Salvar logs em ZIP.
+        Drag here the zip from Tools → Save logs as ZIP.
       placeholder: "Arraste o arquivo .zip para cá / Drag the .zip file here"
     validations:
       required: true

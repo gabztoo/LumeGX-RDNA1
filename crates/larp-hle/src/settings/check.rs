@@ -32,7 +32,7 @@ enum Fault {
     Line,
     /// Bytes that are no text.
     Text,
-    /// A key given again further down: the last one counts.
+    /// A key given again further down, with a value its option has: the last such one counts.
     Again,
     /// A `LARP_*` variable this build does not read.
     Variable,
@@ -75,7 +75,7 @@ fn settings_faults(text: &str) -> Vec<Finding> {
                 None if e.value.eq_ignore_ascii_case("default") => continue,
                 None => Fault::Unknown,
                 Some(s) if parse(s, e.value).is_none() => Fault::Value,
-                Some(_) if entries[i + 1..].iter().any(|later| later.key == e.key) => Fault::Again,
+                Some(s) if entries[i + 1..].iter().any(|later| later.key == e.key && parse(s, later.value).is_some()) => Fault::Again,
                 Some(_) => continue,
             }
         };
@@ -170,7 +170,7 @@ pub(super) fn report(settings: &Path, variables: &str) -> Result<String, String>
     }
     let (mut set, mut untested) = (0, 0);
     for s in SETTINGS.iter().filter(|s| !hidden(s.key)) {
-        let last = File::parse(&text).entries().filter(|e| e.key == s.key).last().and_then(|e| parse(s, e.value));
+        let last = File::parse(&text).entries().filter(|e| e.key == s.key).filter_map(|e| parse(s, e.value)).last();
         if matches!(last, Some(Some(_))) {
             set += 1;
             untested += usize::from(s.page == Page::Untested);
@@ -274,6 +274,23 @@ mod tests {
         assert_eq!(verdict(&settings_faults(&"just words\n".repeat(FOREIGN))), "reset");
         let other: String = (0..34).map(|i| format!("other_{i} = 1\n")).collect();
         assert_eq!(verdict(&settings_faults(&other)), "note");
+    }
+
+    /// A run passes over a value the option does not have and keeps the one before it, so that
+    /// is the player's choice: only the bad line goes.
+    #[test]
+    fn a_good_value_above_a_bad_one_of_its_key_stays() {
+        let text = "lod_scale = 0.5\nlod_scale = junk\n";
+        assert_eq!(words(text), [("value", 2)]);
+        assert_eq!(words("lod_scale = 0.5\nlod_scale = junk\nlod_scale = 1\n"), [("again", 1), ("value", 2)]);
+        let dir = folder("in-use");
+        let ini = dir.join("settings.ini");
+        std::fs::write(&ini, text).expect("written");
+        let said = report(&ini, "").expect("a report");
+        assert_eq!(said, "fault\tvalue\tsettings.ini\t2\tlod_scale\tjunk\nset\t1\nuntested\t1\nverdict\tclean");
+        clean(&ini).expect("cleaned");
+        assert_eq!(std::fs::read_to_string(&ini).expect("read"), "lod_scale = 0.5\n");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

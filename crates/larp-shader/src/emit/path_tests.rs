@@ -12,7 +12,7 @@ use super::{TEST_PATH_CONDITIONS, translate};
 mod page_boundary_input;
 use page_boundary_input::boundary_container;
 
-type Runs = Vec<(Vec<u64>, End)>;
+pub(super) type Runs = Vec<(Vec<u64>, End)>;
 type Runner = Box<dyn Fn(&Module) -> Runs>;
 
 thread_local! {
@@ -27,6 +27,15 @@ pub(super) fn made(m: &Module) {
             RUNS.replace(run(m));
         }
     });
+}
+
+/// `run` of the last module `make` writes.
+pub(super) fn of_module(run: impl Fn(&Module) -> Runs + 'static, make: impl FnOnce()) -> Runs {
+    RUNNER.replace(Some(Box::new(run)));
+    RUNS.take();
+    make();
+    RUNNER.replace(None);
+    RUNS.take()
 }
 
 /// `container` translated, and `run` of what came of it.
@@ -440,6 +449,204 @@ fn the_titles_programs_do_the_same_with_their_conditions_reduced() {
     assert!(wrong.is_empty(), "{:#?}", &wrong[..wrong.len().min(20)]);
 }
 
+/// Every program of such a list with one part of `parts` (`TEST_PART`: `car`, `kill`, `alike`) and
+/// as it was: each lane asks the outside for the same in the same order. `--ignored`, as above.
+#[test]
+#[ignore = "needs a list of containers in TEST_PROGRAMS"]
+fn the_titles_programs_do_the_same_with_a_part() {
+    use super::parts::Part;
+    let part = match std::env::var("TEST_PART").as_deref() {
+        Ok("car") => Part::CarExits,
+        Ok("kill") => Part::KillSplits,
+        Ok("alike") => Part::AlikeReads,
+        Ok("walk") => Part::LightWalk,
+        p => panic!("TEST_PART: {p:?}"),
+    };
+    let list = std::fs::read_to_string(std::env::var("TEST_PROGRAMS").expect("TEST_PROGRAMS")).expect("the list");
+    let paths: Vec<&str> = list.lines().filter(|l| !l.trim().is_empty()).collect();
+    let lanes: u64 = std::env::var("TEST_LANES").ok().and_then(|v| v.parse().ok()).unwrap_or(32);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    // (a loop on made-up numbers may go round until its limit)
+    let most: u32 = std::env::var("TEST_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(600);
+    // programs run, lanes compared, lanes stuck, outside operations compared; lanes not killed or
+    // over at once (four operations or more), programs with one
+    let sums = std::sync::Mutex::new([0u64; 6]);
+    let wrong = std::sync::Mutex::new(Vec::new());
+    std::thread::scope(|sc| {
+        for _ in 0..6 {
+            sc.spawn(|| {
+                thread_local!(static LANES: Cell<u64> = const { Cell::new(0) });
+                LANES.set(lanes);
+                super::set_host_amd(true);
+                loop {
+                    let at = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(path) = paths.get(at) else { break };
+                    let bytes = std::fs::read(path).expect("a container");
+                    let run = || -> Runner { Box::new(move |m| (0..LANES.get()).map(|s| m.trace(s * 31 + 7, most, &|_, _| None)).collect()) };
+                    let split = |on: bool| {
+                        super::parts::TEST_PART.set(Some(on.then_some(part)));
+                        let r = runs(&bytes, true, run());
+                        super::parts::TEST_PART.set(None);
+                        r
+                    };
+                    let (a, b) = (split(false), split(true));
+                    let (Some((a, _)), Some((b, _))) = (a, b) else { continue };
+                    let mut s = [1, 0, 0, 0, 0, 0];
+                    for (n, (a, b)) in a.iter().zip(&b).enumerate() {
+                        if a.1 == End::Stuck || b.1 == End::Stuck {
+                            s[2] += 1;
+                        } else {
+                            s[1] += 1;
+                            s[3] += a.0.len() as u64;
+                            s[4] += u64::from(a.0.len() >= 4);
+                            s[5] = u64::from(s[4] > 0);
+                            if a != b {
+                                wrong.lock().unwrap().push(format!("{path} lane {n}: {} and {} operations", a.0.len(), b.0.len()));
+                                break;
+                            }
+                        }
+                    }
+                    let mut all = sums.lock().unwrap();
+                    for (t, s) in all.iter_mut().zip(s) {
+                        *t += s;
+                    }
+                }
+            });
+        }
+    });
+    let wrong = wrong.into_inner().unwrap();
+    eprintln!("programs, lanes compared, lanes stuck, operations, lanes to the end, programs with one: {:?}; different: {}", sums.into_inner().unwrap(), wrong.len());
+    assert!(wrong.is_empty(), "{:#?}", &wrong[..wrong.len().min(20)]);
+}
+
+/// The first-lane reads left out of the programs of such a list (`TEST_PART`: `alike`, `loop`) read
+/// what every lane of a wave holds alike: waves of 16 lanes, each with inputs of its own. (The test
+/// above runs lanes alone, where a first-lane read is always the lane's own value.) `--ignored`.
+#[test]
+#[ignore = "needs a list of containers in TEST_PROGRAMS"]
+fn reads_left_out_are_alike_in_the_lanes_of_a_wave() {
+    use super::bitcode::{lanes::LEFT_OUT, trace::Together};
+    use super::parts::{Part, TEST_PART};
+    let part = if std::env::var("TEST_PART").is_ok_and(|p| p == "loop") { Part::LoopExits } else { Part::AlikeReads };
+    let list = std::fs::read_to_string(std::env::var("TEST_PROGRAMS").expect("TEST_PROGRAMS")).expect("the list");
+    let paths: Vec<&str> = list.lines().filter(|l| !l.trim().is_empty()).collect();
+    let waves: u64 = std::env::var("TEST_LANES").ok().and_then(|v| v.parse().ok()).unwrap_or(8);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    // programs, reads left out, those a lane came to, operands compared with the first lane's
+    let sums = std::sync::Mutex::new([0u64; 3]);
+    let wrong = std::sync::Mutex::new(Vec::new());
+    std::thread::scope(|sc| {
+        for _ in 0..6 {
+            sc.spawn(|| {
+                thread_local!(static SEEN: RefCell<([u64; 3], usize)> = const { RefCell::new(([0; 3], 0)) });
+                super::set_host_amd(true);
+                LEFT_OUT.replace(Some(Box::new(move |m, reads| {
+                    let mut s = ([1, reads.len() as u64, 0], 0);
+                    for wave in 0..waves {
+                        let mut w = Together::looking_at(m, &reads);
+                        for _ in 0..16 {
+                            w.run(m, wave * 977 + 13, 600);
+                        }
+                        s.0[2] += w.compared;
+                        s.1 += w.differ.len();
+                    }
+                    SEEN.set(s);
+                })));
+                while let Some(path) = paths.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                    let bytes = std::fs::read(path).expect("a container");
+                    SEEN.take();
+                    TEST_PART.set(Some(Some(part)));
+                    let _ = translate(&bytes);
+                    TEST_PART.set(None);
+                    let (s, differ) = SEEN.take();
+                    if differ > 0 {
+                        wrong.lock().unwrap().push(format!("{path}: {differ} of {}", s[2]));
+                    }
+                    for (t, s) in sums.lock().unwrap().iter_mut().zip(s) {
+                        *t += s;
+                    }
+                }
+                LEFT_OUT.replace(None);
+            });
+        }
+    });
+    let wrong = wrong.into_inner().unwrap();
+    eprintln!("programs with reads left out, reads, operands compared: {:?}; programs that differ: {}", sums.into_inner().unwrap(), wrong.len());
+    assert!(wrong.is_empty(), "{:#?}", &wrong[..wrong.len().min(20)]);
+}
+
+/// Pixel programs with the lanes past the loop limit sent out by the loop's own exit against
+/// those with a discard for them: every lane that is not discarded does the same
+/// (`TEST_PROGRAMS`, as above).
+#[test]
+#[ignore = "needs a list of containers in TEST_PROGRAMS"]
+fn only_lanes_past_the_limit_leave_a_loop_otherwise() {
+    use super::parts::{Part, TEST_PART};
+    let list = std::fs::read_to_string(std::env::var("TEST_PROGRAMS").expect("TEST_PROGRAMS")).expect("the list");
+    let paths: Vec<&str> = list.lines().filter(|l| !l.trim().is_empty()).collect();
+    let lanes: u64 = std::env::var("TEST_LANES").ok().and_then(|v| v.parse().ok()).unwrap_or(32);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    // programs changed, those left without a discard; lanes alike, discarded before and not now
+    let sums = std::sync::Mutex::new([0u64; 4]);
+    let wrong = std::sync::Mutex::new(Vec::new());
+    std::thread::scope(|sc| {
+        for _ in 0..6 {
+            sc.spawn(|| {
+                thread_local!(static GONE: RefCell<Vec<bool>> = const { RefCell::new(Vec::new()) });
+                thread_local!(static CALLS: Cell<bool> = const { Cell::new(false) });
+                super::set_host_amd(true);
+                while let Some(path) = paths.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                    let bytes = std::fs::read(path).expect("a container");
+                    let both = [false, true].map(|on| {
+                        TEST_PART.set(Some(on.then_some(Part::LoopExits)));
+                        GONE.take();
+                        let run: Runner = Box::new(move |m| {
+                            CALLS.set(m.calls("dx.op.discard"));
+                            GONE.take();
+                            (0..lanes)
+                                .map(|s| {
+                                    GONE.with(|g| g.borrow_mut().push(false));
+                                    m.trace(s * 31 + 7, 600, &|name, _| {
+                                        if name.starts_with("discard") {
+                                            GONE.with(|g| *g.borrow_mut().last_mut().expect("a run") = true);
+                                        }
+                                        None
+                                    })
+                                })
+                                .collect()
+                        });
+                        let r = runs(&bytes, true, run);
+                        TEST_PART.set(None);
+                        r.map(|(r, size)| (r, size, GONE.take(), CALLS.get()))
+                    });
+                    let [Some(a), Some(b)] = both else { continue };
+                    if (a.1, a.3) == (b.1, b.3) && a.0 == b.0 {
+                        continue;
+                    }
+                    let mut s = [1, u64::from(a.3 && !b.3), 0, 0];
+                    for n in 0..a.0.len() {
+                        if a.0[n] == b.0[n] {
+                            s[2] += 1;
+                        } else if a.2[n] {
+                            s[3] += 1;
+                        } else if a.0[n].1 == End::Returned {
+                            wrong.lock().unwrap().push(format!("{path} lane {n}"));
+                            break;
+                        }
+                    }
+                    let mut all = sums.lock().unwrap();
+                    for (t, s) in all.iter_mut().zip(s) {
+                        *t += s;
+                    }
+                }
+            });
+        }
+    });
+    let wrong = wrong.into_inner().unwrap();
+    eprintln!("programs changed, without a discard now; lanes alike, no longer discarded: {:?}; different: {}", sums.into_inner().unwrap(), wrong.len());
+    assert!(wrong.is_empty(), "{:#?}", &wrong[..wrong.len().min(20)]);
+}
+
 /// A mesh program's records with its 16-bit outputs two to a dword give the draw's vertex
 /// shader the same bits for every output of every corner as with a dword each
 /// (`TEST_PROGRAMS`, as above): the group's lanes run one after the other into one
@@ -573,5 +780,137 @@ fn records_with_shared_dwords_draw_the_same() {
         let text: String = rows.iter().map(|r| format!("{}\t{}\t{}\t{}\t{}\n", r.0, r.1, r.2, r.3, r.4)).collect();
         std::fs::write(out, text).expect("the table");
     }
+    assert!(wrong.is_empty(), "{:#?}", &wrong[..wrong.len().min(20)]);
+}
+
+/// `super::lightwalk`'s small program: with `Part::LightWalk` it goes round as often as the title's own
+/// tests say, and never more than the light volume has words and a light's record planes.
+#[test]
+fn a_walk_over_lights_has_the_bounds_of_its_data() {
+    use super::parts::{Part, TEST_PART};
+    thread_local!(static STORED: RefCell<Vec<Vec<u32>>> = const { RefCell::new(Vec::new()) });
+    // (Thread and lane have one number.) It is the last word and the count of planes; a word: that with bits 0 and 2.
+    const INPUTS: [u32; 7] = [0, 1, 6, 11, 12, 20, 31];
+    let mut asm = Asm::default();
+    asm.code.extend([vop1_mov(1, V), vop2(0x1A, 2, 128 + 24, 0), vop2(0x1C, 3, 128 + 5, 0)]);
+    asm.code.extend(super::lightwalk::small_program());
+    asm.code.push(vop1_mov(3, V));
+    asm.store();
+    asm.code.push(0xBF81_0000);
+    let container = boundary_container(&asm.code, 128, 4 << 1, [32, 1, 1]);
+    let run = |on: bool| {
+        TEST_PART.set(Some(on.then_some(Part::LightWalk)));
+        STORED.take();
+        let made = runs(
+            &container,
+            true,
+            Box::new(|m| {
+                let lane = |&x: &u32| {
+                    STORED.with(|s| s.borrow_mut().push(Vec::new()));
+                    m.trace(1, 12 * 33 * 11 + 1, &|name, args| {
+                        if name.starts_with("rawBufferStore") {
+                            STORED.with(|s| s.borrow_mut().last_mut().expect("a run").push(args[3] as u32));
+                        }
+                        (name == "waveGetLaneIndex").then_some(u64::from(x))
+                    })
+                };
+                INPUTS.iter().map(lane).collect()
+            }),
+        );
+        TEST_PART.set(None);
+        let made = made.expect("translated");
+        let all = STORED.take();
+        (made, all[all.len() - INPUTS.len()..].to_vec())
+    };
+    let ((_, long), before) = run(false);
+    let ((ends, short), now) = run(true);
+    assert_ne!(long, short, "the loops were not found");
+    for (n, x) in INPUTS.into_iter().enumerate() {
+        assert!(ends[n].1 == End::Returned, "{x:#x}");
+        assert_eq!(now[n], [super::lightwalk::small_program_gives(x, x << 24, x | 5)], "{x:#x}");
+        assert_eq!(now[n] == before[n], x <= 11, "{x:#x}");
+    }
+}
+
+/// The tiled light's programs of such a list with `Part::LightWalk` (`super::lightwalk`): with every word of
+/// memory all ones a lane still comes to its end, and with counts the data can hold it does what it did.
+/// `--ignored`, as above.
+#[test]
+#[ignore = "needs a list of containers in TEST_PROGRAMS"]
+fn the_walk_over_a_pixels_lights_ends_by_itself() {
+    use super::parts::{Part, TEST_PART};
+    let list = std::fs::read_to_string(std::env::var("TEST_PROGRAMS").expect("TEST_PROGRAMS")).expect("the list");
+    let paths: Vec<&str> = list.lines().filter(|l| !l.trim().is_empty()).collect();
+    // The planes of every light of every word, and some.
+    const ROUNDS: u32 = 12 * 33 * 11 + 100;
+    // Programs; lanes with garbage over in that, before and now; lanes compared with sound counts, operations.
+    let sums = std::sync::Mutex::new([0u64; 5]);
+    let (wrong, without) = (std::sync::Mutex::new(Vec::new()), std::sync::Mutex::new(Vec::new()));
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|sc| {
+        for _ in 0..8 {
+            sc.spawn(|| {
+                super::set_host_amd(true);
+                while let Some(path) = paths.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                    let bytes = std::fs::read(path).expect("a container");
+                    let run = |on: bool, garbage: bool| {
+                        TEST_PART.set(Some(on.then_some(Part::LightWalk)));
+                        let made = runs(
+                            &bytes,
+                            true,
+                            Box::new(move |m| {
+                                (0..16u64)
+                                    .map(|s| {
+                                        m.trace(s * 31 + 7, if garbage { ROUNDS } else { 20_000 }, &|name, args| {
+                                            let slice = args.get(4).copied().unwrap_or(0);
+                                            let h = args.iter().fold(s, |h, &a| h.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ a.rotate_left(17) ^ 5);
+                                            let h = h ^ h >> 29;
+                                            match name {
+                                                // (A cell's first and last word, then the words.)
+                                                "textureLoad.i32" if garbage => Some(if slice == 0 { 0xFFFF_0000 } else { 0xFFFF_FFFF }),
+                                                "textureLoad.i32" if slice == 0 => Some((h % 12) << 16 | (h >> 8) % 4),
+                                                "textureLoad.i32" => Some(1 << (h % 32) | 1 << (h >> 8) % 32),
+                                                // (A light's first dword, planes in its high byte, is read alone and as a float.)
+                                                "rawBufferLoad.i32" | "rawBufferLoad.f32" if garbage => Some(0xFFFF_FFFF),
+                                                "rawBufferLoad.f32" if args.get(3) != Some(&1) => None,
+                                                "rawBufferLoad.i32" | "rawBufferLoad.f32" => Some((h & 0xFF_FFFF) | (h >> 24) % 12 << 24),
+                                                _ => None,
+                                            }
+                                        })
+                                    })
+                                    .collect()
+                            }),
+                        );
+                        TEST_PART.set(None);
+                        made
+                    };
+                    let [Some(old), Some(new)] = [run(false, true), run(true, true)] else { continue };
+                    if old.1 == new.1 {
+                        without.lock().unwrap().push(*path);
+                        continue;
+                    }
+                    let over = |r: &(Runs, usize)| r.0.iter().filter(|l| l.1 == End::Returned).count() as u64;
+                    let mut s = [1, over(&old), over(&new), 0, 0];
+                    if over(&new) != new.0.len() as u64 {
+                        wrong.lock().unwrap().push(format!("{path}: a lane without an end"));
+                    }
+                    let sound = run(false, false).zip(run(true, false));
+                    for (a, b) in sound.iter().flat_map(|(old, new)| old.0.iter().zip(&new.0)) {
+                        s[3] += 1;
+                        s[4] += a.0.len() as u64;
+                        if a != b {
+                            wrong.lock().unwrap().push(format!("{path}: {} and {} operations", a.0.len(), b.0.len()));
+                            break;
+                        }
+                    }
+                    for (t, s) in sums.lock().unwrap().iter_mut().zip(s) {
+                        *t += s;
+                    }
+                }
+            });
+        }
+    });
+    let (sums, wrong, without) = (sums.into_inner().unwrap(), wrong.into_inner().unwrap(), without.into_inner().unwrap());
+    eprintln!("programs, garbage lanes over before, now, sound lanes compared, operations: {sums:?}; not that walk: {without:?}");
     assert!(wrong.is_empty(), "{:#?}", &wrong[..wrong.len().min(20)]);
 }

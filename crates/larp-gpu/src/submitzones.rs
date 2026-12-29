@@ -159,7 +159,7 @@ pub(crate) struct Opened {
 }
 
 fn owns_stage() -> bool {
-    crate::timeline::on() && STAGE_MARK.with(|s| s.borrow().is_none())
+    crate::timeline::marks() && STAGE_MARK.with(|s| s.borrow().is_none())
 }
 
 /// In `place` until the guard goes.
@@ -206,7 +206,7 @@ impl Drop for Opened {
 
 /// The next stage of a submission (or the next part of a place).
 pub(crate) fn to(place: Place) {
-    if crate::timeline::on() {
+    if crate::timeline::marks() {
         let next = crate::timeline::mark(crate::timeline::STAGE, place as u32);
         drop(STAGE_MARK.with(|s| s.borrow_mut().replace(next)));
     }

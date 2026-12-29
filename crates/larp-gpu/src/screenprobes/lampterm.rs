@@ -36,6 +36,12 @@ fn covers((w, h): (u32, u32), width: u32, height: u32) -> bool {
     w >= width / 8 && h >= height / 8
 }
 
+/// The program that binds the list, for the tests that stand for it.
+#[cfg(test)]
+pub(super) const fn tests_list() -> &'static str {
+    LIST
+}
+
 /// Whether the views of a dispatch of `hash` are wanted.
 pub(super) fn watched(hash: &str) -> bool {
     lamp_term() && hash.starts_with(LIST)
@@ -69,6 +75,11 @@ pub(super) struct Inputs {
 fn fresh(slot: &Mutex<Option<(Held, u64)>>) -> Option<Arc<crate::resource::HostTexture>> {
     let kept = slot.lock().unwrap_or_else(|e| e.into_inner());
     kept.as_ref().filter(|(_, at)| crate::frame::current().saturating_sub(*at) <= FRESH)?.0.copy.upgrade()
+}
+
+/// Whether the light list's memory is shared with other textures (for the log).
+pub(super) fn list_pooled() -> bool {
+    fresh(&LIST_SEEN).is_some_and(|l| crate::poolheap::pooled(&l.texture))
 }
 
 /// The level's inputs for a view of `width` x `height`, if its light list was seen.

@@ -9,7 +9,7 @@ use windows::core::PCSTR;
 
 use super::*;
 use crate::hostmem::Pool;
-use crate::list::{detach, host_list, reset_written, test_list_on_card};
+use crate::list::{detach, host_list, reset_written, test_compute_list_on_card, test_list_on_card};
 use crate::object::This;
 
 static SAID: Mutex<Vec<(i32, String)>> = Mutex::new(Vec::new());
@@ -21,9 +21,13 @@ unsafe extern "system" fn message(
     text: PCSTR,
     _: *mut c_void,
 ) {
-    if severity.0 <= D3D12_MESSAGE_SEVERITY_ERROR.0 {
+    if severity.0 <= D3D12_MESSAGE_SEVERITY_WARNING.0 {
         // SAFETY: the layer's text ends in a zero.
         let text = unsafe { text.to_string() }.unwrap_or_default();
+        if severity.0 > D3D12_MESSAGE_SEVERITY_ERROR.0 {
+            eprintln!("debug layer, a warning: {}: {text}", id.0);
+            return;
+        }
         SAID.lock().unwrap_or_else(|e| e.into_inner()).push((id.0, text));
     }
 }
@@ -171,6 +175,59 @@ fn sent_lists_run_whole_while_their_objects_record_on() {
     assert_eq!(said(), []);
 }
 
+/// The lander stands with a flight in hand: the lists that land go back on the thread that submits,
+/// once too many wait, and never those the card has not run.
+#[test]
+#[ignore = "the software device and the debug layer: LARP_WARP=1 LARP_D3D12_DEBUG=1; run alone"]
+fn the_submitting_thread_works_off_what_a_stalled_lander_leaves() {
+    let host = listened();
+    let words = Words::new(host);
+    let titles: Vec<This> = (0..32).map(|_| test_list_on_card()).collect();
+    for &t in &titles {
+        host_list(t).unwrap().close();
+    }
+    let round = |n: usize| {
+        for (i, &t) in titles.iter().enumerate() {
+            record(&words, t, (32 * n + i) % COUNT);
+        }
+        send(host, &titles);
+    };
+    LANDER_HELD.store(true, Ordering::Relaxed);
+    let before = helped();
+    let mut most = 0;
+    for n in 0..80 {
+        round(n);
+        settle_now(WHY_MOST);
+        help_land();
+        most = most.max(lists_out()[1]);
+    }
+    eprintln!("80 submissions of 32 lists with the lander stalled: at most {most} waited; {}", crate::listpool::line());
+    assert!((512..=1100).contains(&most), "{most}");
+    let given = helped() - before;
+    assert!(given >= 80 * 32 - 1100, "{given}");
+    assert!(words.there().iter().all(|&there| there));
+    // What the card has not run is in the air, not in the pile, and stays there.
+    let gate = Gate::shut(host);
+    let [_, landed, ..] = lists_out();
+    for n in 0..4 {
+        round(n);
+        help_land();
+        help_land();
+    }
+    let [flights, left, ..] = lists_out();
+    assert_eq!(flights, 4 * 32);
+    assert!(left <= landed && helped() - before - given <= landed, "{landed} waited, {left} are left");
+    drop(gate);
+    settle_now(WHY_MOST);
+    assert!(!landed_let_go(std::time::Duration::from_millis(50)), "the lander still has a flight in hand");
+    LANDER_HELD.store(false, Ordering::Relaxed);
+    assert!(landed_let_go(std::time::Duration::from_secs(20)));
+    assert_eq!(lists_out()[..2], [0, 0]);
+    // SAFETY: a plain query.
+    unsafe { host.device.GetDeviceRemovedReason() }.expect("the device is still there");
+    assert_eq!(said(), []);
+}
+
 /// A list its submission names twice runs twice from the one object, which goes back after both.
 /// (The debug layer objects to the naming, as D3D12 has no list on the card twice; nothing else.)
 #[test]
@@ -284,4 +341,185 @@ fn the_lists_beside_a_sent_list_run_whole_while_their_objects_record_on() {
         eprintln!("an allocator reset too early: {early:?}, {said:?}");
         assert!(said.iter().any(|(_, text)| text.contains("allocator")), "{said:?}");
     }
+}
+
+/// What a list of [`buffers_go_from_list_to_list_across_the_queues`] writes: its budget's words, added to; arguments, and
+/// how many groups ran by them; and all of it where the CPU reads it.
+const BUFFERS_BACK: &str = "
+    RWByteAddressBuffer budget : register(u0);
+    RWByteAddressBuffer args : register(u1);
+    RWByteAddressBuffer told : register(u2);
+    cbuffer k : register(b0) { uint words; uint mark; uint step; uint at; }
+    [numthreads(1, 1, 1)] void main(uint3 g : SV_GroupID) {
+        uint was;
+        if (step == 0) {
+            for (uint i = 0; i < words; i++) budget.InterlockedAdd(4 * i, mark + i);
+            args.Store3(at, uint3(mark % 7 + 1, 1, 1));
+        } else if (step == 1) {
+            told.InterlockedAdd(4 * words, 1, was);
+        } else {
+            for (uint i = 0; i < words; i++) told.Store(4 * i, budget.Load(4 * i));
+            told.Store3(4 * words + 4, args.Load3(at));
+        }
+    }";
+
+/// Lists that ran hand their indirect budget and argument buffers on, from the graphics queue to the compute queue and
+/// back, by the layer's own sending and landing. The graphics queue stands for [`HELD`] rounds at a time, so that lists wait to
+/// run, holding theirs, while others record: each list finds its words zeroed, its
+/// arguments its own, also where it outgrew its first buffer.
+#[test]
+#[ignore = "a check of the card, or the software device with LARP_WARP=1; the debug layer: LARP_D3D12_DEBUG=1; run alone"]
+fn buffers_go_from_list_to_list_across_the_queues() {
+    use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
+    use windows::core::s;
+    const WORDS: usize = crate::indirect::BUDGET_WORDS;
+    let host = listened();
+    println!("on {}", crate::softdevice::name(&host.device));
+    // SAFETY: plain creations.
+    let (root, pipeline, signature) = unsafe {
+        let uav = |n| D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV,
+            Anonymous: D3D12_ROOT_PARAMETER_0 { Descriptor: D3D12_ROOT_DESCRIPTOR { ShaderRegister: n, RegisterSpace: 0 } },
+            ..Default::default()
+        };
+        let constants = D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+            Anonymous: D3D12_ROOT_PARAMETER_0 { Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: 0, Num32BitValues: 4 } },
+            ..Default::default()
+        };
+        let params = [uav(0), uav(1), uav(2), constants];
+        let desc = D3D12_ROOT_SIGNATURE_DESC { NumParameters: 4, pParameters: params.as_ptr(), ..Default::default() };
+        let mut blob = None;
+        D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None).unwrap();
+        let blob = blob.unwrap();
+        let bytes = std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
+        let root: ID3D12RootSignature = host.device.CreateRootSignature(0, bytes).unwrap();
+        let mut code = None;
+        D3DCompile(BUFFERS_BACK.as_ptr().cast(), BUFFERS_BACK.len(), None, None, None, s!("main"), s!("cs_5_1"), 0, 0, &mut code, None).unwrap();
+        let code = code.unwrap();
+        let mut pso = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::ManuallyDrop::new(Some(root.clone())),
+            CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.GetBufferPointer(), BytecodeLength: code.GetBufferSize() },
+            ..Default::default()
+        };
+        let pipeline: ID3D12PipelineState = host.device.CreateComputePipelineState(&pso).unwrap();
+        std::mem::ManuallyDrop::drop(&mut pso.pRootSignature);
+        let dispatch = D3D12_INDIRECT_ARGUMENT_DESC { Type: D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, ..Default::default() };
+        let desc = D3D12_COMMAND_SIGNATURE_DESC { ByteStride: 12, NumArgumentDescs: 1, pArgumentDescs: &dispatch, NodeMask: 0 };
+        let mut signature: Option<ID3D12CommandSignature> = None;
+        host.device.CreateCommandSignature(&desc, None, &mut signature).unwrap();
+        (root, pipeline, signature.unwrap())
+    };
+    let bytes = 4 * (WORDS as u64 + 4);
+    // (Of the host's queues, the one the title's compute lists run on: the graphics queue where the host has but one for all.)
+    let compute = crate::queues::for_kind(2);
+    println!("the title's compute lists run on the {} queue", crate::queues::name(compute));
+    let titles: Vec<This> = (0..3).map(|n| if n == 1 { test_compute_list_on_card() } else { test_list_on_card() }).collect();
+    titles.iter().for_each(|&t| host_list(t).unwrap().close());
+    let (mut told, mut budgets, mut arguments) = (Vec::new(), std::collections::BTreeSet::new(), std::collections::BTreeSet::new());
+    /// Rounds of three lists each.
+    const HELD: u32 = 40;
+    let (mut gate, mut most) = (None, 0);
+    for round in 0..10 * HELD {
+        gate.get_or_insert_with(|| Gate::shut(host));
+        // Graphics, compute, graphics: three lists of the title's, a submission each.
+        for (n, &t) in titles.iter().enumerate() {
+            let mark = (round * 3 + n as u32 + 1) * 1000;
+            reset_written(t, std::ptr::null(), std::ptr::null());
+            let list = host_list(t).unwrap();
+            let out = host.uav_buffer(Pool::Bind, bytes).unwrap();
+            let back = host.read_back_buffer(Pool::Bind, bytes).unwrap();
+            let budget = list.budget().expect("a budget");
+            // In every fourth round one outgrows its first buffer, which its executions still fetch from.
+            let mut places = vec![list.indirect_slot(256).expect("a place")];
+            // SAFETY: a plain query.
+            let whole = unsafe { places[0].0.GetDesc() }.Width;
+            if round % 4 == 0 && whole < 1 << 20 {
+                places.push(list.indirect_slot(whole).expect("a larger buffer"));
+                assert_ne!(places[0].0.as_raw(), places[1].0.as_raw());
+            }
+            budgets.insert(budget);
+            list.noted_barrier();
+            // SAFETY: an open list; its own buffers, kept by it or here until all has run.
+            unsafe {
+                let l = list.list7();
+                let state = |b: &ID3D12Resource, from, to| l.ResourceBarrier(&[transition(b, from, to)]);
+                let (uav, fetch, src) =
+                    (D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                l.SetComputeRootSignature(&root);
+                l.SetPipelineState(&pipeline);
+                l.SetComputeRootUnorderedAccessView(0, budget);
+                l.SetComputeRootUnorderedAccessView(2, out.GetGPUVirtualAddress());
+                let step = |step: u32, at: u64| {
+                    let k = [WORDS as u32, mark, step, at as u32];
+                    l.SetComputeRoot32BitConstants(3, 4, k.as_ptr().cast(), 0);
+                };
+                let all = D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() };
+                for (args, at) in &places {
+                    arguments.insert(args.GetGPUVirtualAddress());
+                    l.SetComputeRootUnorderedAccessView(1, args.GetGPUVirtualAddress());
+                    step(0, *at);
+                    l.Dispatch(1, 1, 1);
+                    l.ResourceBarrier(&[all.clone()]);
+                }
+                for (args, at) in &places {
+                    state(args, uav, fetch);
+                    // (The program names no arguments in this step; the view stays off the buffer it fetches from.)
+                    l.SetComputeRootUnorderedAccessView(1, budget);
+                    step(1, 0);
+                    l.ExecuteIndirect(&signature, 1, args, *at, None, 0);
+                    state(args, fetch, uav);
+                }
+                l.ResourceBarrier(&[all]);
+                let (args, at) = &places[places.len() - 1];
+                l.SetComputeRootUnorderedAccessView(1, args.GetGPUVirtualAddress());
+                step(2, *at);
+                l.Dispatch(1, 1, 1);
+                state(&out, uav, src);
+                l.CopyBufferRegion(&back, 0, &out, 0, bytes);
+            }
+            list.close();
+            told.push((mark, places.len() as u32, out, back));
+            let (taken, order) = detach(&[t]);
+            host.execute_late(taken, order, if n == 1 { compute } else { crate::queues::GRAPHICS }, [0; 2]);
+        }
+        most = most.max(lists_out()[0]);
+        if round % HELD == HELD - 1 {
+            drop(gate.take());
+            // (Every other time the next lists record while these run.)
+            if round % (2 * HELD) == 2 * HELD - 1 {
+                settle_now(WHY_MOST);
+            }
+        }
+    }
+    drop(gate);
+    settle_now(WHY_MOST);
+    // SAFETY: a plain query.
+    unsafe { host.device.GetDeviceRemovedReason() }.expect("the device is still there");
+    for (mark, places, _, back) in &told {
+        let mut data = std::ptr::null_mut();
+        // SAFETY: a read-back buffer of that size, its list waited for.
+        let words = unsafe {
+            back.Map(0, None, Some(&mut data)).unwrap();
+            let words = std::slice::from_raw_parts(data.cast::<u32>(), WORDS + 4).to_vec();
+            back.Unmap(0, None);
+            words
+        };
+        let groups = mark % 7 + 1;
+        for (i, &word) in words[..WORDS].iter().enumerate() {
+            assert_eq!(word, places * (mark + i as u32), "list {mark}, word {i}: not zeroed, or another's");
+        }
+        assert_eq!(words[WORDS..], [places * groups, groups, 1, 1], "list {mark}: groups that ran, and its arguments");
+    }
+    assert!(most >= 100, "lists waited to run: {most}");
+    println!("{} lists on two queues, {most} in flight at most: {} budgets, {} argument buffers; {}", told.len(), budgets.len(), arguments.len(), crate::budgets::line());
+    if crate::budgets::back() {
+        // (Twice as many as wait may be out: every other time the next record while those run.)
+        assert!(budgets.len() as u64 <= 2 * most + 64 && budgets.len() * 3 < told.len(), "they were handed on");
+    }
+    // (The words copied out for the CPU too are of a buffer that one queue alone writes: message 1047 else.)
+    let said = said();
+    let by_two = said.iter().filter(|(id, _)| *id == 1047).count();
+    println!("debug layer: {by_two} times a buffer written by two queues, {} other errors", said.len() - by_two);
+    assert!(said.is_empty(), "{:?}", &said[..said.len().min(3)]);
 }

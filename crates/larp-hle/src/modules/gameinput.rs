@@ -31,10 +31,13 @@ mod taps;
 mod events;
 mod playstation;
 mod profiles;
+pub(crate) mod positions;
+pub(crate) mod rawmouse;
 mod ps5_trigger;
 mod script;
 mod sdl;
 mod stats;
+mod stickwatch;
 #[cfg(any(windows, test))]
 mod touchpad;
 
@@ -262,9 +265,78 @@ impl PadState {
     }
 }
 
+impl PadState {
+    /// Whether `new` after this is a use of the pad (`crate::nativekeys::counts_as_use`).
+    fn used_for(&self, new: &PadState) -> bool {
+        let axes = |p: &PadState| [p.left_trigger, p.right_trigger, p.left_x, p.left_y, p.right_x, p.right_y];
+        self.buttons != new.buttons || axes(self).iter().zip(axes(new)).any(|(&old, new)| crate::nativekeys::counts_as_use(old, new))
+    }
+}
+
+/// What the first pad does while keys and mouse are the title's own sources: what
+/// [`mouse::native_pad`] says once the title has it paired, and until then what pairs it.
+fn native_pad() -> PadState {
+    use crate::nativekeys::Pairing;
+    let wanted = mouse::native_pad();
+    match crate::nativekeys::pad_pairing(wanted != PadState::default()) {
+        Pairing::Paired => wanted,
+        Pairing::Press => PadState { buttons: RIGHT_STICK, ..PadState::default() },
+        Pairing::Rest => PadState::default(),
+    }
+}
+
+/// Says when a host pad's right stick turns no camera ([`stickwatch`]), natively.
+fn watch_stick(pads: &[Option<PadState>; PADS], blocked: bool) {
+    static WATCH: Mutex<stickwatch::StickWatch> = Mutex::new(stickwatch::StickWatch::new());
+    if !crate::nativekeys::on() {
+        return;
+    }
+    let Some(pad) = pads.iter().flatten().next() else { return };
+    let mut watch = lock(&WATCH);
+    if blocked || crate::mousehook::is_menu_or_paused() || crate::mousehook::is_radial_wheel_active() || crate::mapmouse::is_map_active() {
+        watch.rest();
+        return;
+    }
+    let (asked, turned) = crate::mousehook::looked();
+    let now = crate::mousehook::now_us();
+    match watch.step(pad, turned, now) {
+        Some(stickwatch::News::Dead { clicked }) => tracing::info!(
+            clicked_s = clicked.map(|us| us as f32 / 1e6),
+            title_asks = asked != 0 && now.saturating_sub(asked) < 250_000,
+            seat = ?crate::vehicle::seat(),
+            cinematic = crate::vehicle::is_cinematic_camera_active(),
+            "native keys: the pad's right stick has turned no camera for a second"
+        ),
+        Some(stickwatch::News::Back { after, buttons }) => tracing::info!(
+            after_s = after as f32 / 1e6,
+            pressed = stickwatch::names(buttons),
+            "native keys: the pad's right stick turns the camera again"
+        ),
+        None => {}
+    }
+}
+
 /// A pad of the host's (not the script, not the keyboard) has pressed
 /// something since the start.
 static HOST_PAD_USED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A pad of the host's was used last, not the keyboard or a click.
+static PAD_LAST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn pad_seen(pad: &PadState) {
+    if pad.pressed() {
+        PAD_LAST.store(true, Ordering::Relaxed);
+    }
+}
+
+/// A key or a click of the player's in the window.
+fn keys_used() {
+    PAD_LAST.store(false, Ordering::Relaxed);
+}
+
+pub(crate) fn pad_last() -> bool {
+    PAD_LAST.load(Ordering::Relaxed)
+}
 
 struct PadActivity([AtomicU64; PADS]);
 
@@ -282,7 +354,7 @@ impl PadActivity {
     fn maps_keys(&self, mode: mouse::ControlsMode, ever_used: bool, now: u64) -> bool {
         match mode {
             mouse::ControlsMode::Auto => !self.0.iter().any(|until| now < until.load(Ordering::Relaxed)),
-            mouse::ControlsMode::Mnk => true,
+            mouse::ControlsMode::Mnk | mouse::ControlsMode::Native => true,
             // Preserve the legacy keyboard stand-in in pad mode.
             mouse::ControlsMode::Pad => !ever_used,
         }
@@ -362,6 +434,7 @@ impl Packets {
             self.down[slot] = down;
         }
         ACTIVITY.observe(slot, pad, now());
+        pad_seen(pad);
         if !HOST_PAD_USED.load(Ordering::Relaxed) && pad.pressed() {
             HOST_PAD_USED.store(true, Ordering::Relaxed);
             tracing::debug!(slot, "input: first activity on a host pad");
@@ -825,6 +898,8 @@ struct Slot {
 
 struct State {
     mapped: bool,
+    /// The host's pads at the poll before, for the device in use (`crate::nativekeys`).
+    pads_before: [PadState; PADS],
     taps: [taps::Taps; FALLBACK + 1],
     slots: [Slot; DEVICES],
     callbacks: Vec<Registration>,
@@ -881,6 +956,7 @@ impl Hub {
             source: Mutex::new(source),
             state: Mutex::new(State {
                 mapped: true,
+                pads_before: Default::default(),
                 taps: Default::default(),
                 slots: Default::default(),
                 callbacks: Vec::new(),
@@ -956,7 +1032,12 @@ impl Hub {
                 }
             }
             let typed = Instant::now();
-            let keys = source.keys();
+            // As sources of the title's own the keys come from the window's messages: no poll.
+            let keys = if crate::nativekeys::on() {
+                crate::nativekeys::menu_keys().into_iter().map(|virtual_key| KeyState { virtual_key, ..Default::default() }).collect()
+            } else {
+                source.keys()
+            };
             stats::poll_host(wait, typed.elapsed());
             (pads, keys)
         };
@@ -966,6 +1047,13 @@ impl Hub {
         // Neutralise mapped mouse buttons as well as host keys/pads while
         // the settings overlay or pipeline prewarm owns input.
         let blocked = menu_input(&pads, &keys) || larp_gpu::pipeline::holding_input();
+        crate::nativekeys::block(blocked);
+        crate::nativekeys::tick();
+        let darners = mnk::mouse_captured();
+        // (Darner's looks at the window's state itself, `mnk::poll`.)
+        let free = if mnk::enabled() { (!darners).then_some("let go, a menu, or not in front") } else { mouse::look().map(mouse::Free::why) };
+        positions::say(crate::mousehook::in_world() && free != Some(mouse::Free::Off.why()), free);
+        watch_stick(&pads, blocked);
         let events = self.state().poll(&self.devices, pads, keys, blocked);
         stats::polled();
         self.deliver(events);
@@ -1016,6 +1104,15 @@ impl State {
     ) -> Vec<Event> {
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
+        let native = crate::nativekeys::on();
+        if native {
+            for (before, pad) in self.pads_before.iter_mut().zip(&pads) {
+                let pad = pad.unwrap_or_default();
+                if std::mem::replace(before, pad).used_for(&pad) {
+                    crate::nativekeys::pad_used();
+                }
+            }
+        }
         if blocked {
             pads = pads.map(|p| p.map(|_| PadState::default()));
             keys.clear();
@@ -1030,7 +1127,10 @@ impl State {
         // With Darner's mouse and keyboard on (`mnk`) the keys and the mouse
         // always press the pad, a host pad or not; the built-in mouse and
         // keyboard (`mouse`) then sees no window message and captures nothing.
-        let typed = if mnk::enabled() && !blocked {
+        let typed = if native {
+            // No key presses the pad.
+            if blocked { PadState::default() } else { native_pad() }
+        } else if mnk::enabled() && !blocked {
             mnk::pad(&keys)
         } else if mapped {
             fallback(&keys)
@@ -1039,7 +1139,9 @@ impl State {
         };
         // Every press typed is kept for the title's reads, the mouse taken or not (menus), with
         // either mouse and keyboard.
-        let typing = mapped || mnk::enabled() && !blocked;
+        let typing = !native && (mapped || mnk::enabled() && !blocked);
+        // (Natively only the first pad there is, the player's.)
+        let first = pads.iter().position(Option::is_some).unwrap_or(FALLBACK);
         let fallback = (!any_pad).then(PadState::default);
         for (slot, pad) in pads.into_iter().chain([fallback]).enumerate() {
             // The keyboard also presses every connected pad: hosts list
@@ -1047,11 +1149,15 @@ impl State {
             // interface, a virtual copy of a pad), and with one listed the
             // stand-in is gone, so a title waiting on "its" pad (at its
             // start screen) never heard the keyboard.
+            let typed = if native && slot != first { PadState::default() } else { typed };
             let keys = self.taps[slot].poll(typed, typing && pad.is_some(), now);
             let pad = pad.map(|p| with_keys(p, &keys));
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
-        self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
+        // Natively the title's own read makes the keyboard's readings ([`current_reading`]).
+        if !native || !self.slots[KEYBOARD].connected {
+            self.update(devices, KEYBOARD, Some(Value::Keys(if native { Vec::new() } else { keys })), now, &mut events);
+        }
         events
     }
 
@@ -1182,7 +1288,16 @@ extern "system" fn current_reading(
 ) -> HRESULT {
     let hub = hub(this);
     stats::call(stats::Call::Current, hub.index(device));
+    let native = kind & KEYBOARD_KIND != 0 && (device.is_null() || hub.index(device) == Some(KEYBOARD)) && crate::nativekeys::on();
+    let keys = native.then(|| {
+        let state = |(scan_code, virtual_key)| KeyState { scan_code, virtual_key, ..Default::default() };
+        crate::nativekeys::reading().into_iter().map(state).collect()
+    });
     let mut state = hub.state();
+    if let Some(keys) = keys.filter(|_| state.slots[KEYBOARD].connected) {
+        // (Connected before and after: no event comes of it.)
+        state.update(&hub.devices, KEYBOARD, Some(Value::Keys(keys)), now(), &mut Vec::new());
+    }
     let newest = |i: usize| {
         state.slots[i]
             .history
@@ -1208,6 +1323,14 @@ extern "system" fn current_reading(
         "input: current reading"
     );
     counted(&state, hub.index(device), found, true);
+    if kind & GAMEPAD_KIND != 0 {
+        crate::inputage::read(crate::inputage::Read::Pad);
+    }
+    if let Some(r) = found.filter(|r| r.kind() == GAMEPAD_KIND)
+        && let Some(slot) = hub.index(r.device)
+    {
+        crate::inputage::handed(slot, r.sequence, now().saturating_sub(r.timestamp));
+    }
     let seen = found.and_then(|r| match r.value {
         Value::Pad(p) => Some((hub.index(r.device)?, p)),
         _ => None,
@@ -1848,6 +1971,7 @@ mod host {
             if let Some(&(ps_id, ps_pad)) = self.ps_cache.get(empty_before) {
                 ps_slot(slot, ps_id);
                 ACTIVITY.observe(slot, &ps_pad, now());
+                pad_seen(&ps_pad);
                 return Some(super::profiles::mapped(ps_pad, true));
             }
             ps_slot(slot, u64::MAX);

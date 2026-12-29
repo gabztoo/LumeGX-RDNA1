@@ -5,7 +5,7 @@ import json
 import tempfile
 import unittest
 import zipfile
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 
 from log_report import (anonymise, display_name, frame_stats, main,
@@ -139,6 +139,27 @@ class TestAnonymiseAndIo(unittest.TestCase):
         self.assertEqual(display_name("lumegx-5bbd56dc-2026-12-22-1797957554798.zip"),
                          "lumegx-<id>-2026-12-22-<ts>.zip")
         self.assertEqual(display_name("/home/someone/play.log"), "play.log")
+
+    def test_anonymise_paths_with_spaces(self):
+        for text, expected in (
+                (r"at C:\Users\Some One\My Games\x.log, next", "at <path> next"),
+                (r"'C:\\Users\\Some One\\my play.log'", "'<path>'"),
+                (r"C:\\Users\\Some One\\x.log", "<path>"),
+                (r'"C:\Users\Some One"', '"<path>"'),
+                ("C:/Users/Some One/x.log", "<path>"),
+                (r"\\server\Some One\x.log", "<path>"),
+                ("/home/some one/x.log: gone", "<path>: gone"),
+                ("'/home/some one/my play.log'", "'<path>'"),
+                (r"C:\a.log and D:\b.log", "<path> and <path>"),
+                ("C:\\a.log\nnext line\\x", "<path>\nnext line\\x"),
+                ("https://example.com/a b", "https://example.com/a b")):
+            self.assertEqual(anonymise(text), expected)
+
+    def test_missing_input_does_not_echo_its_path(self):
+        with redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(main(["/home/some one/my play.log"]), 2)
+        self.assertNotIn("one", err.getvalue())
+        self.assertIn("<path>", err.getvalue())
 
     def test_zip_and_frames_via_main(self):
         with tempfile.TemporaryDirectory() as folder:

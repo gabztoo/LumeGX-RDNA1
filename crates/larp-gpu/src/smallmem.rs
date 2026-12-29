@@ -5,7 +5,7 @@
 //! the log tells what lay at the address, who freed it and when, and which buffers lie beside it: a read past
 //! the end of one of those and a read of something freed look the same in the device-removed data alone.
 //!
-//! `LARP_SMALL_KEEP=all`, or `ours`, `libraries`, `buffers`, `textures`: those are never destroyed (a leak,
+//! `LARP_SMALL_KEEP=all` (`1` and `auto` are `crate::smallkeep`'s, for play), or `ours`, `libraries`, `buffers`, `textures`: those are never destroyed (a leak,
 //! for a test run only), so none of their addresses is ever unmapped. It turns the watch on.
 //!
 //! The watch itself can hide such a loss. `LARP_SMALL_WATCH` takes its parts one by one for that, separated by
@@ -47,7 +47,7 @@ impl Keep {
     fn of(text: &str) -> Keep {
         let all = Keep { ours: true, libraries: true, buffers: true, textures: true };
         match text.trim().to_ascii_lowercase().as_str() {
-            "all" | "1" => all,
+            "all" => all,
             "ours" => Keep { libraries: false, ..all },
             "libraries" => Keep { ours: false, ..all },
             "buffers" => Keep { textures: false, ..all },
@@ -129,7 +129,7 @@ fn tell(what: &str, row: &Row) {
 }
 
 /// Whether the creations go through here.
-fn on() -> bool {
+pub(crate) fn on() -> bool {
     parts().hook
 }
 
@@ -363,6 +363,15 @@ fn noted(result: HRESULT, out: *mut *mut c_void) {
     // SAFETY: the creation gave a live object back, which the caller holds.
     let made = unsafe { *out };
     let Some(Ok(resource)) = (unsafe { IUnknown::from_raw_borrowed(&made) }).map(|o| o.cast::<ID3D12Resource>()) else { return };
+    crate::bufferbook::made(&resource, || "one of a library's, or unnamed".to_owned());
+    if let Some(size) = crate::smallkeep::takes(&resource) {
+        // (Asked from here: the frames above this one are counted.)
+        let (by, ours) = asker();
+        crate::smallkeep::keep(resource.clone(), size, &by, ours);
+    }
+    if !parts().hook {
+        return;
+    }
     // SAFETY: plain queries of a live object.
     let desc = unsafe { resource.GetDesc() };
     let buffer = desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER;
@@ -553,10 +562,17 @@ unsafe extern "system" fn create3(
 /// With a switch set, hooks the committed creations in `device`'s method table (as
 /// [`crate::fgcar`] hooks another entry): called while the device is new and no other thread has it.
 pub(crate) fn prepare(device: &ID3D12Device) {
-    if !on() {
+    let keeps = crate::smallkeep::prepare(device);
+    if !on() && !keeps {
         return;
     }
     let hooked = install(device);
+    if keeps {
+        crate::smallkeep::said(hooked);
+    }
+    if !on() {
+        return;
+    }
     tracing::warn!(
         "small card memory is watched (LARP_SMALL_WATCH): {hooked} of 4 kinds of creation; kept for good (LARP_SMALL_KEEP): {:?}",
         keep()
@@ -639,6 +655,7 @@ mod tests {
     /// On WARP: a buffer is noted with its address as it is made and seen to go.
     #[test]
     fn a_small_buffer_is_seen_to_come_and_go() {
+        let _one = crate::softdevice::one();
         use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
         use windows::Win32::Graphics::Dxgi::{Common::DXGI_SAMPLE_DESC, CreateDXGIFactory2, IDXGIAdapter, IDXGIFactory4};
         // SAFETY: plain creations on the software adapter.

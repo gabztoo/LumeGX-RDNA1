@@ -13,6 +13,7 @@
 // In `sky`, past the light kept by place (`screenprobes_kept.hlsli`, whose bytes these are): the head (the grid's origin in the world, the share the trace takes; whether cells are
 // held, the most a cell counts for), then a level a point of the grid (16 bytes), the groups of cells (32), the cells (36:
 // tag, weight, colour; then this frame's sums in fixed point and their count).
+// reach sky in street_find, street_cells, street_levels: SKY_END
 static const uint SL_HEAD = LAMP_AT + 96 + 13664256;
 static const uint SL_LEVELS = SL_HEAD + 32;
 static const uint SL_GROUPS = SL_LEVELS + 1024 * 16;
@@ -95,10 +96,17 @@ void street_cells(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
     int3 world = base + local;
     uint tag = 0x80000000u | (world.x & 1023) | (world.y & 1023) << 10 | (world.z & 1023) << 20;
     uint slot = SL_CELLS + (group * 32 + k) * SL_BYTES;
-    uint2 head = sky.Load2(slot);
-    float3 light = asfloat(sky.Load3(slot + 8));
-    uint4 sum = sky.Load4(slot + 20);
-    float2 state = asfloat(sky.Load2(SL_HEAD + 16));
+    // (By day the cells rest: nothing of them is read.)
+    uint2 head = 0;
+    float3 light = 0;
+    uint4 sum = 0;
+    float2 state = 0;
+    [branch] if (night) {
+        head = sky.Load2(slot);
+        light = asfloat(sky.Load3(slot + 8));
+        sum = sky.Load4(slot + 20);
+        state = asfloat(sky.Load2(SL_HEAD + 16));
+    }
     bool held = state.x == 1 && head.x == tag && asfloat(head.y) > 0 && all(abs(light) < 1e20);
     float weight = held ? asfloat(head.y) * exp2(-steps_now() / SL_LIFE) : 0;
     if (night && sum.w > 0) {
@@ -138,7 +146,11 @@ groupshared float4 sl_group_place[256];
 void street_levels(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)
 {
     float night = sl_on() ? street_night() : 0;
-    float4 a = asfloat(sky.Load4(SL_GROUPS + gi * 32)), b = asfloat(sky.Load4(SL_GROUPS + gi * 32 + 16));
+    float4 a = 0, b = 0;
+    [branch] if (night > 0) {
+        a = asfloat(sky.Load4(SL_GROUPS + gi * 32));
+        b = asfloat(sky.Load4(SL_GROUPS + gi * 32 + 16));
+    }
     sl_group_light[gi] = a;
     sl_group_place[gi] = float4(a.w > 0 ? b.xyz / a.w : 0, b.w);
     GroupMemoryBarrierWithGroupSync();
@@ -170,9 +182,20 @@ void street_levels(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)
     sky.Store2(SL_HEAD + 16, asuint(float2(1, SL_MOST * root * root)));
 }
 
+#ifdef FAR_LIGHT
+// How much of it a place `v` from the camera takes: nothing past the points there are on every side of the camera, wherever it stands in
+// its cell (27 metres over the ground, 10 down). What is far off, or under a plane, else had the light at the edge of the box. Upwards
+// it goes out slower: the fronts over a street are lit from below.
+float street_reaches(float3 v) {
+    return (1 - smoothstep(17, 27, length(v.xy))) * (1 - smoothstep(5, 10, -v.z)) * (1 - smoothstep(5, 15, v.z));
+}
+#endif
 // The level at world point `p` (rgb, the scene's units) and the share the trace takes of it (w; 0 by day).
 float4 street_light(float3 p) {
     float4 head = asfloat(sky.Load4(SL_HEAD));
+#ifdef FAR_LIGHT
+    head.w *= street_reaches(p - eye());
+#endif
     if ((hygiene & HY_STREET) == 0 || !(head.w > 0)) return 0;
     float3 f = clamp((p - head.xyz) / SL_STEP - 0.5, 0, float3(SL_POINTS - 1) - 0.001);
     int3 i = int3(f);

@@ -5,7 +5,7 @@
 //! group writes one record of [`MeshRecordLayout::record_bytes`] at `group * record_bytes` of
 //! the root UAV `u<`[`SLOT_MESH_RECORDS`]`>`:
 //!
-//! - dwords 0 and 1: the vertex and primitive counts the program declared
+//! - dwords 0 and 1: reserved with fixed counts, otherwise the vertex and primitive counts the program declared
 //!   (`SetMeshOutputCounts`), 2 and 3 unused;
 //! - one dword per primitive: its three vertex indices, 10 bits each (a culled
 //!   primitive has all three 0, no area);
@@ -80,6 +80,27 @@ const HEADER_DWORDS: u32 = 4;
 /// Bits of a vertex index in a primitive's dword.
 const INDEX_BITS: u32 = 10;
 
+fn packed_corners() -> bool {
+    static PACKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *PACKED.get_or_init(|| std::env::var("LARP_MESH_COUNTS").is_ok_and(|v| v.trim().eq_ignore_ascii_case("packed")))
+}
+
+/// Test three unsigned ten-bit indices against the same exclusive limit.
+/// A power of two needs only a mask. Otherwise keep each field's high bit
+/// for overflow. The low bits plus the bias cannot carry into the next field.
+fn corner_limit(n: u32) -> Option<(u32, u32, u32)> {
+    const FIELD: u32 = 1 << INDEX_BITS;
+    const HIGH: u32 = FIELD / 2;
+    const EACH: u32 = 1 + FIELD + FIELD * FIELD;
+    if n == 0 || n > HIGH {
+        return None;
+    }
+    if n.is_power_of_two() {
+        return Some((0, 0, (FIELD - n) * EACH));
+    }
+    Some(((HIGH - 1) * EACH, (HIGH - n) * EACH, HIGH * EACH))
+}
+
 /// A quiet NaN: the position of a corner whose triangle is dropped.
 const QNAN: u32 = 0x7FC0_0000;
 
@@ -128,6 +149,16 @@ pub struct MeshRecordLayout {
 }
 
 impl MeshRecordLayout {
+    /// The fixed counts are the same in every lane. Keep their space but skip
+    /// the store and load unless indexed or capped by the host output limit.
+    pub(super) fn fixed_counts(&self) -> bool {
+        use super::container::{MESH_OUTPUT_LIMIT, mesh_output_bytes};
+        static FIXED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        (packed_corners() || *FIXED.get_or_init(|| std::env::var("LARP_MESH_COUNTS").is_ok_and(|v| v.trim().eq_ignore_ascii_case("fixed"))))
+            && !super::lower::mesh_index_list()
+            && mesh_output_bytes(&self.outputs, &self.prims, self.max_vertices, self.max_primitives) <= MESH_OUTPUT_LIMIT
+    }
+
     /// The layout for these output signatures (rows as the console's container has them) and
     /// declared maxima, a plane for each component.
     #[cfg(test)]
@@ -536,18 +567,23 @@ pub(crate) fn records_vs(layout: &MeshRecordLayout, ps_inputs: &[SigElement], re
         let off = s.m.bin(b, Bin::Mul, dword, four);
         s.m.bin(b, Bin::Add, record, off)
     };
-    let counts_at = s.m.i32(layout.counts_at());
-    let counts_at = at_dword(&mut s, entry, counts_at);
-    let counts = load(&mut s, entry, counts_at, 0b11);
-    let within = |s: &mut Shader, v: V, most: u32| {
-        let most = s.m.i32(most);
-        let below = s.m.cmp(entry, pred::IULT, v, most);
-        s.m.select(entry, below, v, most)
+    let (nv, np) = if layout.fixed_counts() {
+        (s.m.i32(layout.max_vertices), s.m.i32(layout.max_primitives))
+    } else {
+        let counts_at = s.m.i32(layout.counts_at());
+        let counts_at = at_dword(&mut s, entry, counts_at);
+        let counts = load(&mut s, entry, counts_at, 0b11);
+        let within = |s: &mut Shader, v: V, most: u32| {
+            let most = s.m.i32(most);
+            let below = s.m.cmp(entry, pred::IULT, v, most);
+            s.m.select(entry, below, v, most)
+        };
+        let nv = word(&mut s, entry, counts, 0);
+        let nv = within(&mut s, nv, layout.max_vertices);
+        let np = word(&mut s, entry, counts, 1);
+        let np = within(&mut s, np, layout.max_primitives);
+        (nv, np)
     };
-    let nv = word(&mut s, entry, counts, 0);
-    let nv = within(&mut s, nv, layout.max_vertices);
-    let np = word(&mut s, entry, counts, 1);
-    let np = within(&mut s, np, layout.max_primitives);
     let three = s.m.i32(3);
     let prim = s.m.bin(entry, Bin::UDiv, vertex, three);
     let corner = s.m.bin(entry, Bin::URem, vertex, three);
@@ -561,29 +597,48 @@ pub(crate) fn records_vs(layout: &MeshRecordLayout, ps_inputs: &[SigElement], re
     let loaded = load(&mut s, check, at, 0b1);
     let packed = word(&mut s, check, loaded, 0);
     let mask = s.m.i32((1 << MeshRecordLayout::index_bits()) - 1);
-    let mut corners = [packed; 3];
     // A culled primitive (all three 0) has no area: dropped here, before its values are read.
     let none = s.m.i32(0);
     let mut ok = s.m.cmp(check, pred::NE, packed, none);
-    for (k, c) in corners.iter_mut().enumerate() {
-        let shifted = if k == 0 {
+    let limit = (packed_corners() && layout.fixed_counts()).then(|| corner_limit(layout.max_vertices)).flatten();
+    let v = if let Some((low, bias, flags)) = limit {
+        let high = if bias == 0 {
             packed
         } else {
-            let by = s.m.i32(MeshRecordLayout::index_bits() * k as u32);
-            s.m.bin(check, Bin::LShr, packed, by)
+            let (low, bias) = (s.m.i32(low), s.m.i32(bias));
+            let values = s.m.bin(check, Bin::And, packed, low);
+            let biased = s.m.bin(check, Bin::Add, values, bias);
+            s.m.bin(check, Bin::Or, packed, biased)
         };
-        *c = s.m.bin(check, Bin::And, shifted, mask);
-        let inside = s.m.cmp(check, pred::IULT, *c, nv);
+        let flags = s.m.i32(flags);
+        let outside = s.m.bin(check, Bin::And, high, flags);
+        let inside = s.m.cmp(check, pred::EQ, outside, none);
         ok = s.m.bin(check, Bin::And, ok, inside);
-    }
-    s.m.terminate(check, Term::CondBr(ok, live, culled));
-
-    // This corner's vertex, and the primitive's own values.
-    let (one, two) = (s.m.i32(1), s.m.i32(2));
-    let is1 = s.m.cmp(live, pred::EQ, corner, one);
-    let is2 = s.m.cmp(live, pred::EQ, corner, two);
-    let v01 = s.m.select(live, is1, corners[1], corners[0]);
-    let v = s.m.select(live, is2, corners[2], v01);
+        s.m.terminate(check, Term::CondBr(ok, live, culled));
+        let bits = s.m.i32(INDEX_BITS);
+        let by = s.m.bin(live, Bin::Mul, corner, bits);
+        let shifted = s.m.bin(live, Bin::LShr, packed, by);
+        s.m.bin(live, Bin::And, shifted, mask)
+    } else {
+        let mut corners = [packed; 3];
+        for (k, c) in corners.iter_mut().enumerate() {
+            let shifted = if k == 0 {
+                packed
+            } else {
+                let by = s.m.i32(MeshRecordLayout::index_bits() * k as u32);
+                s.m.bin(check, Bin::LShr, packed, by)
+            };
+            *c = s.m.bin(check, Bin::And, shifted, mask);
+            let inside = s.m.cmp(check, pred::IULT, *c, nv);
+            ok = s.m.bin(check, Bin::And, ok, inside);
+        }
+        s.m.terminate(check, Term::CondBr(ok, live, culled));
+        let (one, two) = (s.m.i32(1), s.m.i32(2));
+        let is1 = s.m.cmp(live, pred::EQ, corner, one);
+        let is2 = s.m.cmp(live, pred::EQ, corner, two);
+        let v01 = s.m.select(live, is1, corners[1], corners[0]);
+        s.m.select(live, is2, corners[2], v01)
+    };
     let base = |s: &mut Shader, index: V, primitive: bool| {
         let (first, count) = layout.plane(primitive);
         let first = s.m.i32(first);
@@ -986,6 +1041,23 @@ mod tests {
         let with_prims = MeshRecordLayout::new(&out, &prims, 64, 126).unwrap();
         assert!(!with_prims.indexable());
         assert!(mesh_records_vs_indexed(&with_prims, None).is_err());
+    }
+
+    #[test]
+    fn packed_corner_bounds_match_separate_checks() {
+        assert!(corner_limit(0).is_none() && corner_limit(513).is_none());
+        for n in [1, 3, 32, 63, 64, 127, 128, 192, 255, 256, 511, 512] {
+            let (low, bias, flags) = corner_limit(n).unwrap();
+            for k in 0..3 {
+                for index in 0..1024 {
+                    let mut corners = [n - 1; 3];
+                    corners[k] = index;
+                    let word = corners[0] | (corners[1] << 10) | (corners[2] << 20);
+                    let high = word | ((word & low) + bias);
+                    assert_eq!(high & flags == 0, index < n, "n={n}, corner={k}, index={index}");
+                }
+            }
+        }
     }
 
     #[test]

@@ -168,7 +168,12 @@ pub(crate) fn code(
 ) -> windows::core::Result<Vec<u8>> {
     // SAFETY: the callers' names are static strings.
     let (entry, target) = unsafe { (entry.to_string().unwrap_or_default(), target.to_string().unwrap_or_default()) };
-    code_in(folder().as_deref(), compiler(), source, &entry, &target, compile)
+    let made = code_in(folder().as_deref(), compiler(), source, &entry, &target, compile);
+    #[cfg(any(test, feature = "diagnostics"))]
+    if let Ok(code) = &made {
+        crate::rootbounds::compiled(source, &entry, &target, code);
+    }
+    made
 }
 
 /// Each of `entries` of `source` for `target`, side by side ([`many`]).
@@ -221,14 +226,17 @@ pub(crate) fn warm() {
         let Some(host) = crate::host::host() else { return };
         // What a root view with no bytes reads: there before a full card could refuse it.
         crate::shadow::zeros();
+        crate::swrt::early();
         if !warm_on() {
             return;
         }
         let began = Instant::now();
-        let made = [("screen probes", crate::screenprobes::warm(&host.device)), ("ambient fill", crate::ambient::warm(&host.device))];
+        let made = [("overlay", crate::overlay::warm(host)), ("screen probes", crate::screenprobes::warm(&host.device)), ("ambient fill", crate::ambient::warm(&host.device))];
         // Last: the light not drawn, for a choice of it in the `F10` menu.
         crate::lighting::prepare();
-        let made: Vec<&str> = made.iter().filter(|(_, m)| *m).map(|(w, _)| *w).collect();
+        // Behind the light, which is not to wait for it: a present that needs it sooner has it made beside this.
+        let mvfg = ("MVFG", crate::mvfg::warm(&host.device));
+        let made: Vec<&str> = made.iter().chain([&mvfg]).filter(|(_, m)| *m).map(|(w, _)| *w).collect();
         tracing::info!(
             ms = began.elapsed().as_millis() as u64,
             made = ?made,

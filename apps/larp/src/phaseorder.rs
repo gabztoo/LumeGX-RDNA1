@@ -12,17 +12,33 @@
 //! phase whose data is not ready is passed over for the first one that is, where the title's
 //! thread would sleep on it. Two threads at least always keep to the title's order.
 //!
+//! Which phases may leave their turn ([`Moves`]): those read in the title and found to depend on
+//! nothing another phase of the wave writes on the processor. The title has no event that says
+//! "phase X is done"; for the rest only its order speaks, so they keep it.
+//!
+//! The lighting has no counter to wait for, but reads what the jobs of other phases' scans of the
+//! scene fill: the records of instanced meshes, for the main view and the sun's. In the title only
+//! its late turn says that they are done. So a phase without a counter leaves its turn only when
+//! the counters of all the frame's scans are set; the title keeps a list of them ([`Scans`]).
+//!
 //! Only the taking is reordered. The render thread submits the phases' lists in the order it
 //! queued them, whichever was recorded first, so the card runs what it ran before.
 //!
 //! How long a phase takes is what it took in the frames before: the cycles its thread ran in
-//! it, by the phase's number, smoothed. A wrong figure costs time, never a picture.
-//! Off unless `LARP_PHASE_ORDER=1` asks for it.
+//! it, by the phase's number, smoothed. Where the title's threads only write lists down
+//! (`LARP_LIST_THIN`), that is the smaller part: the lists are recorded behind the call, by the
+//! layer's threads, and a phase holds the wave up until that is done. So the cycles those
+//! threads recorded the phase's lists count with it. A wrong figure costs time, never a picture.
+//! `LARP_PHASE_ORDER`: `auto` where nothing is set ([`DEFAULT`]), which goes by how many processors the
+//! process may use ([`AUTO_FROM`], [`AUTO_TO`]); `1`: on, `0`: off. With few the frame is shorter too, but finished
+//! pictures come less evenly. Off in any case on a host that builds ray-tracing
+//! structures: phase 78 builds them, and a list of the lighting recorded before it would be bound
+//! to those of the frame before (`LARP_PHASE_ORDER_RT=1`: there too).
 
-use std::cell::Cell;
-use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::cell::{Cell, OnceCell};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
-use larp_game::subrender::PhaseQueue;
+use larp_game::subrender::{PhaseQueue, Scans};
 
 /// The ring of queued phases has this many places.
 const RING: usize = 128;
@@ -31,12 +47,113 @@ const IN_ORDER: u32 = 2;
 /// A phase shorter than this (cycles, about a millisecond) is left where it is.
 const LONG: u32 = 3_500_000;
 
+/// What holds where `LARP_PHASE_ORDER` is not set.
+const DEFAULT: &str = "auto";
+/// `LARP_PHASE_ORDER=auto` is on for a process that may use this many processors, both included.
+/// With 8 the mean frame was 1.6 ms shorter, but finished pictures came less evenly; with 12 both
+/// were good.
+const AUTO_FROM: usize = 12;
+/// (No upper limit is known.)
+const AUTO_TO: usize = usize::MAX;
+
+/// Which phases may be taken before their turn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Moves {
+    /// The lighting (1), the sun's cascades (23 to 26) and G-buffer phase 69.
+    ///
+    /// What they read on the processor is the frame's own copy, made by the update before the
+    /// render thread takes the frame (the lamps' shadow slots and matrices, by an index turned
+    /// over there), scans of the scene, and the table of the frame's lamps, which the title builds
+    /// under a lock for whoever comes first. The cascades and 69 have the counter of the one scan
+    /// they read. The lighting reads two and has no counter: it keeps its turn until all are done
+    /// ([`may_now`]).
+    /// Not among them, though long: 65 (queued with no counter: only its turn says that its draw
+    /// lists are there), 78 (builds structures), 11 (reads what 17, 27 and 40 write), 15.
+    Read,
+    /// `LARP_PHASE_ORDER=all`: any phase, for comparison.
+    All,
+}
+
+impl Moves {
+    /// What `LARP_PHASE_ORDER` (`value`) asks for in a process that may use `processors`, and why,
+    /// for the log. `None`: the title's order; `Err`: a value not known.
+    fn asked(value: Option<&str>, processors: usize) -> Result<(Option<Moves>, String), String> {
+        let set = value.map(str::trim).filter(|v| !v.is_empty());
+        let word = set.unwrap_or(DEFAULT);
+        let by = if set.is_some() { "as set" } else { "nothing set" };
+        Ok(match word {
+            "0" => (None, format!("LARP_PHASE_ORDER=0, {by}; 1 or auto changes it")),
+            "1" => (Some(Moves::Read), format!("LARP_PHASE_ORDER=1, {by}")),
+            "all" => (Some(Moves::All), format!("LARP_PHASE_ORDER=all, {by}")),
+            "auto" => {
+                let on = (AUTO_FROM..=AUTO_TO).contains(&processors);
+                let to = if AUTO_TO == usize::MAX { String::new() } else { format!(" to {AUTO_TO}") };
+                let why = format!(
+                    "LARP_PHASE_ORDER=auto, {by}: {processors} processors to use, on from {AUTO_FROM}{to}"
+                );
+                (on.then_some(Moves::Read), why)
+            }
+            _ => return Err(word.to_owned()),
+        })
+    }
+
+    fn may(self, phase: usize) -> bool {
+        self == Moves::All || matches!(phase, 1 | 23..=26 | 69)
+    }
+}
+
+static MOVES: std::sync::OnceLock<Moves> = std::sync::OnceLock::new();
+
+/// Whether phases leave their turn on this host: not to be told yet (the title's order), yes, no.
+/// Decided once, at the first phase taken with the graphics device known.
+static HOST: AtomicU32 = AtomicU32::new(UNKNOWN);
+const UNKNOWN: u32 = 0;
+const YES: u32 = 1;
+const NO: u32 = 2;
+
+/// The decision where the host `traces` (builds ray-tracing structures; `None`: not known yet)
+/// and `forced` asks for the order there too.
+fn decide(traces: Option<bool>, forced: bool) -> u32 {
+    match traces {
+        None => UNKNOWN,
+        Some(true) if !forced => NO,
+        Some(_) => YES,
+    }
+}
+
+/// Whether phases may leave their turn on this host.
+fn host_may() -> bool {
+    match HOST.load(Ordering::Relaxed) {
+        UNKNOWN => {}
+        known => return known == YES,
+    }
+    let forced = std::env::var("LARP_PHASE_ORDER_RT").is_ok_and(|v| v.trim() == "1");
+    let traces = larp_gpu::rtbooks::host_traces();
+    let decided = decide(traces, forced);
+    // (Said by the one that decides; another thread cannot decide otherwise.)
+    if decided != UNKNOWN && HOST.swap(decided, Ordering::Relaxed) == UNKNOWN {
+        match (decided, traces) {
+            (NO, _) => tracing::info!(
+                "render phases' order: the title's own: this host builds ray-tracing structures, which the lighting must \
+                 not be recorded ahead of (LARP_PHASE_ORDER_RT=1: all the same)"
+            ),
+            (_, Some(true)) => tracing::warn!(
+                "render phases' order: changed though this host builds ray-tracing structures (LARP_PHASE_ORDER_RT=1)"
+            ),
+            _ => tracing::info!("render phases' order: changed; no ray-tracing structures are built on this host"),
+        }
+    }
+    decided == YES
+}
+
 /// Where the image is; 0 while nothing is placed.
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static QUEUE: std::sync::OnceLock<PhaseQueue> = std::sync::OnceLock::new();
 static THREADS: AtomicU32 = AtomicU32::new(0);
 /// Cycles a phase takes, by its number (0: not known yet).
 static TOOK: [AtomicU32; 256] = [const { AtomicU32::new(0) }; 256];
+/// Of them, the part on the layer's threads that record what the phase wrote down.
+static BEHIND: [AtomicU32; 256] = [const { AtomicU32::new(0) }; 256];
 /// Phases taken before their turn that still run.
 static AHEAD: AtomicU32 = AtomicU32::new(0);
 /// Phases taken; of them for their length, and past one that was not ready.
@@ -44,16 +161,32 @@ static TAKEN: AtomicU64 = AtomicU64::new(0);
 static LONGEST: AtomicU64 = AtomicU64::new(0);
 static PASSED: AtomicU64 = AtomicU64::new(0);
 
+/// Whether the title's code is what [`Scans`] was read from: only then is its list looked at.
+static SCANS_KNOWN: AtomicBool = AtomicBool::new(false);
+/// The phase kept in its turn now because a scan was not done (0: none), and how often one was,
+/// counted once until it runs.
+static HOLDING: AtomicUsize = AtomicUsize::new(0);
+static HELD: AtomicU64 = AtomicU64::new(0);
+/// How often the lighting ran, and how often it was taken before its turn.
+const LIGHTING: usize = 1;
+static LIT: AtomicU64 = AtomicU64::new(0);
+static LIT_EARLY: AtomicU64 = AtomicU64::new(0);
+
 thread_local! {
     /// Whether the phase this thread took was taken before its turn.
     static MINE: Cell<bool> = const { Cell::new(false) };
 }
 
-/// A queued phase: whether its data is ready, and the cycles it takes.
+/// A queued phase: whether its data is ready, whether it may be taken before its turn
+/// ([`Moves`]), and the cycles it takes.
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 struct Queued {
     ready: bool,
+    may: bool,
     took: u32,
+    id: u8,
+    /// It might move, but keeps its turn: it has no counter, and a scan is not done.
+    held: bool,
 }
 
 /// Why a phase is taken.
@@ -63,8 +196,21 @@ enum Pick {
     Next,
     /// Phase `.0` of the wave's rest: begun later, it would end after the others.
     Long(usize),
-    /// Phase `.0`: the first that is ready, the next one is not.
+    /// Phase `.0`: the first that is ready and may, the next one is not ready.
     Ready(usize),
+}
+
+/// Whether all `count` scans of the frame are done. `counter` reads that of one (`None`: it has no
+/// record); a count over `most` is none of the title's.
+fn scans_done(count: usize, most: usize, counter: impl Fn(usize) -> Option<i32>) -> bool {
+    count <= most && (0..count).all(|k| counter(k).is_some_and(|c| c < 0))
+}
+
+/// Whether a phase may leave its turn now, and whether only the scans keep it there. One with a
+/// counter (`waits`) is told ready by that; one without only by the scans.
+fn may_now(may: bool, waits: bool, scans: impl FnOnce() -> bool) -> (bool, bool) {
+    let now = may && (waits || scans());
+    (now, may && !now)
 }
 
 /// Which phase of `wave`, all that is left of it in the title's order, one of `threads`
@@ -81,7 +227,7 @@ fn pick(wave: &[Queued], threads: u32) -> Pick {
     let mut long = 0;
     for (j, q) in wave.iter().enumerate() {
         let holds_up = q.took >= LONG && u64::from(q.took) * u64::from(threads) * 5 / 4 >= left;
-        if q.ready && holds_up && (q.took > wave[long].took || !wave[long].ready) {
+        if q.ready && q.may && holds_up && (q.took > wave[long].took || !wave[long].ready) {
             long = j;
         }
     }
@@ -91,9 +237,24 @@ fn pick(wave: &[Queued], threads: u32) -> Pick {
     if next.ready {
         return Pick::Next;
     }
-    match wave.iter().position(|q| q.ready) {
+    match wave.iter().position(|q| q.ready && q.may) {
         Some(j) => Pick::Ready(j),
         None => Pick::Next,
+    }
+}
+
+/// The phase that would have been taken before its turn if none were [`Queued::held`], where that
+/// is one of those. Leaves `wave` as if none were.
+fn held_back(wave: &mut [Queued], threads: u32) -> Option<usize> {
+    if !wave.iter().any(|q| q.held) {
+        return None;
+    }
+    for q in wave.iter_mut() {
+        q.may |= q.held;
+    }
+    match pick(wave, threads) {
+        Pick::Next => None,
+        Pick::Long(j) | Pick::Ready(j) => wave[j].held.then_some(usize::from(wave[j].id)),
     }
 }
 
@@ -167,7 +328,8 @@ extern "system" fn lock_and_order(mutex: usize) -> usize {
     let locked = lock(mutex);
     MINE.set(false);
     let threads = THREADS.load(Ordering::Relaxed);
-    if !may_leave(AHEAD.load(Ordering::Acquire), threads) {
+    let Some(&moves) = MOVES.get() else { return locked };
+    if !may_leave(AHEAD.load(Ordering::Acquire), threads) || !host_may() {
         return locked;
     }
     // SAFETY: the ring, its places and the phases in it are the lock's, which this thread
@@ -177,34 +339,84 @@ extern "system" fn lock_and_order(mutex: usize) -> usize {
         let read = ((base + q.read) as *const u32).read_volatile() as usize;
         let ring = std::slice::from_raw_parts_mut((base + q.ring) as *mut usize, RING);
         let mut wave = [Queued::default(); RING];
+        // (Looked at once a call, and only where a phase without a counter may move.)
+        let done = OnceCell::new();
+        let scans = || *done.get_or_init(|| title_scans_done(base, &q.scans));
         let n = rest(ring, read, count, &mut wave, |task| {
             let phase = (task as *const usize).read();
             if phase == 0 {
                 return None;
             }
             let data = (phase as *const usize).read();
-            let id = ((phase + q.phase_id) as *const u32).read();
+            let id = ((phase + q.phase_id) as *const u32).read() as usize & 255;
+            let (may, held) = may_now(moves.may(id), data != 0, scans);
             Some(Queued {
+                id: id as u8,
+                may,
+                held,
                 // (The count of those who wait for it, below 0 once it is ready: the title's
                 // thread adds one and sleeps if that is above 0.)
                 ready: data == 0 || (*(data as *const AtomicI32)).load(Ordering::Acquire) < 0,
-                took: TOOK[id as usize & 255].load(Ordering::Relaxed),
+                took: TOOK[id].load(Ordering::Relaxed),
             })
         });
         if n < 2 {
             return locked;
         }
-        let (j, counted) = match pick(&wave[..n], threads) {
+        // (The title's threads alone, also where the layer's record the lists: counted with them,
+        // lighting is begun first of the whole wave, and the card's first lists come later.)
+        let picked = pick(&wave[..n], threads);
+        if let Some(id) = held_back(&mut wave[..n], threads)
+            && HOLDING.swap(id, Ordering::Relaxed) != id
+        {
+            HELD.fetch_add(1, Ordering::Relaxed);
+        }
+        let (j, counted) = match picked {
             Pick::Next => return locked,
             Pick::Long(j) => (j, &LONGEST),
             Pick::Ready(j) => (j, &PASSED),
         };
+        if usize::from(wave[j].id) == LIGHTING {
+            LIT_EARLY.fetch_add(1, Ordering::Relaxed);
+        }
         bring(ring, read, j);
         counted.fetch_add(1, Ordering::Relaxed);
         AHEAD.fetch_add(1, Ordering::AcqRel);
         MINE.set(true);
     }
     locked
+}
+
+/// Whether the title's list says that all the frame's scans are done; never where its code is
+/// not what we know.
+///
+/// # Safety
+/// `base` is the title's image, and the calling thread has the lock of the wave's queue with a
+/// phase of the wave still in it: the list is made before the wave, and anew only after it.
+unsafe fn title_scans_done(base: usize, s: &Scans) -> bool {
+    if !SCANS_KNOWN.load(Ordering::Relaxed) {
+        return false;
+    }
+    // SAFETY: the caller's word; a record in the list lives as long as its phase, the whole run.
+    unsafe {
+        let count = ((base + s.count) as *const u32).read_volatile() as usize;
+        scans_done(count, s.most, |k| {
+            let record = ((base + s.records) as *const usize).add(k).read_volatile();
+            (record != 0).then(|| (*((record + s.counter) as *const AtomicI32)).load(Ordering::Acquire))
+        })
+    }
+}
+
+/// Whether the image at `base` holds the instructions [`Scans`] was read from.
+///
+/// # Safety
+/// The image is mapped there and is the build the table is for.
+unsafe fn scans_fit(base: usize, s: &Scans) -> bool {
+    s.read.iter().chain([&s.bound]).all(|site| {
+        // SAFETY: the caller's word.
+        let there = unsafe { std::slice::from_raw_parts((base + site.rva) as *const u8, site.old.len()) };
+        there == site.old
+    })
 }
 
 /// The cycles this thread has run.
@@ -232,9 +444,20 @@ extern "system" fn run(task: usize, context: usize, second: usize) -> u64 {
     // SAFETY: the function the title's call names.
     let original: extern "system" fn(usize, usize, usize) -> u64 =
         unsafe { std::mem::transmute(base + q.run) };
+    let _ = HOLDING.compare_exchange(id, 0, Ordering::Relaxed, Ordering::Relaxed);
+    if id == LIGHTING {
+        LIT.fetch_add(1, Ordering::Relaxed);
+    }
+    let phase = larp_gpu::phases::begin(id as u32);
     let before = cycles();
     let result = original(task, context, second);
     let took = cycles().saturating_sub(before);
+    drop(phase);
+    // What was recorded of the phase since it last ended: the lists of the frame before, as those
+    // written just now are hardly begun.
+    let behind = larp_gpu::phases::recorded(id);
+    let took = took + behind;
+    BEHIND[id].store(blend(BEHIND[id].load(Ordering::Relaxed), behind), Ordering::Relaxed);
     TOOK[id].store(
         blend(TOOK[id].load(Ordering::Relaxed), took),
         Ordering::Relaxed,
@@ -243,38 +466,80 @@ extern "system" fn run(task: usize, context: usize, second: usize) -> u64 {
         AHEAD.fetch_sub(1, Ordering::AcqRel);
     }
     let taken = TAKEN.fetch_add(1, Ordering::Relaxed) + 1;
+    if matches!(taken, 20_000 | 100_000 | 200_000) || taken % 1_000_000 == 0 {
+        tracing::info!(
+            "render phases' order: of {} lightings {} were begun before their turn; {} times one was held in its turn \
+             because a scan of the scene was not done",
+            LIT.load(Ordering::Relaxed),
+            LIT_EARLY.load(Ordering::Relaxed),
+            HELD.load(Ordering::Relaxed),
+        );
+    }
     if matches!(taken, 20_000 | 200_000) {
-        let mut longest: Vec<(u32, usize)> = TOOK
+        let mut longest: Vec<(u32, usize, u32)> = TOOK
             .iter()
+            .zip(&BEHIND)
             .enumerate()
-            .map(|(id, t)| (t.load(Ordering::Relaxed), id))
+            .map(|(id, (t, b))| (t.load(Ordering::Relaxed), id, b.load(Ordering::Relaxed)))
             .collect();
         longest.sort_unstable_by(|a, b| b.cmp(a));
         longest.truncate(4);
         tracing::info!(
             "render phases' order: of {taken} taken, {} before their turn for their length, {} past one that was not ready; \
-             the longest (million cycles, phase): {:?}",
+             the longest (million cycles, phase, of them on the layer's {} recording threads): {:?}",
             LONGEST.load(Ordering::Relaxed),
             PASSED.load(Ordering::Relaxed),
+            larp_gpu::phases::recorders(),
             longest
                 .iter()
-                .map(|&(t, id)| (t / 1_000_000, id))
+                .map(|&(t, id, b)| (t / 1_000_000, id, b / 1_000_000))
                 .collect::<Vec<_>>(),
         );
     }
     result
 }
 
+/// Whether phases may leave their turn as far as the setting and the title's code go, or why not.
+static STATE: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
+
+/// That, and on this host (`larp_gpu::speedset`).
+pub fn state() -> larp_gpu::speedset::State {
+    const NAME: &str = "LARP_PHASE_ORDER";
+    let placed = STATE.get().cloned().unwrap_or_else(|| Err("not placed".to_owned()));
+    let forced = std::env::var("LARP_PHASE_ORDER_RT").is_ok_and(|v| v.trim() == "1");
+    if forced { (NAME, placed) } else { larp_gpu::speedset::without_rays(NAME, placed) }
+}
+
 /// Has the title's `threads` recording threads in the image at `base` take their phases by
 /// [`pick`]. Call before the title runs.
 pub fn install(q: PhaseQueue, base: usize, threads: usize) {
-    if std::env::var("LARP_PHASE_ORDER").map_or(true, |v| v.trim() != "1") {
-        tracing::info!("render phases' order: the title's own (LARP_PHASE_ORDER=1 changes it)");
+    let value = std::env::var("LARP_PHASE_ORDER").ok();
+    let (moves, why) = match Moves::asked(value.as_deref(), larp_gpu::threadpol::usable_processors()) {
+        Ok(asked) => asked,
+        Err(v) => {
+            tracing::warn!("render phases' order: the title's own; LARP_PHASE_ORDER={v:?} is not known (0, 1, auto or all)");
+            return;
+        }
+    };
+    let Some(moves) = moves else {
+        tracing::info!("render phases' order: the title's own ({why})");
+        let _ = STATE.set(Err(why));
         return;
-    }
+    };
+    MOVES.get_or_init(|| moves);
     THREADS.store(threads as u32, Ordering::Relaxed);
     BASE.store(base, Ordering::Relaxed);
+    larp_gpu::phases::count_recording();
     let q = QUEUE.get_or_init(|| q);
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`.
+    let known = unsafe { scans_fit(base, &q.scans) };
+    SCANS_KNOWN.store(known, Ordering::Relaxed);
+    if !known {
+        tracing::warn!(
+            "render phases' order: the title's list of scans is not where the table says; the lighting is never begun \
+             before its turn"
+        );
+    }
     // The measuring call first: alone it changes nothing.
     for (what, site, hook) in [
         (
@@ -298,7 +563,12 @@ pub fn install(q: PhaseQueue, base: usize, threads: usize) {
             return;
         }
     }
-    tracing::info!("render phases' order: the longest begun in time, {threads} threads");
+    let which = match moves {
+        Moves::Read => "of lighting, sun cascades and phase 69",
+        Moves::All => "of all phases",
+    };
+    tracing::info!("render phases' order: the longest {which} begun in time, {threads} threads ({why})");
+    let _ = STATE.set(Ok(()));
 }
 
 #[cfg(test)]
@@ -309,7 +579,9 @@ mod tests {
         ms.iter()
             .map(|&(ready, ms)| Queued {
                 ready,
+                may: true,
                 took: (ms * 4e6) as u32,
+                ..Default::default()
             })
             .collect()
     }
@@ -348,7 +620,9 @@ mod tests {
             pick(
                 &[Queued {
                     ready: true,
-                    took: 0
+                    may: true,
+                    took: 0,
+                    ..Default::default()
                 }; 9],
                 6
             ),
@@ -367,6 +641,160 @@ mod tests {
             Pick::Ready(2)
         );
         assert_eq!(pick(&wave(&[(false, 0.5), (false, 9.0)]), 6), Pick::Next);
+    }
+
+    #[test]
+    fn a_phase_that_may_not_leave_its_turn_never_does() {
+        let mut w = wave(&[(true, 1.0), (true, 9.0), (true, 6.0), (false, 1.0)]);
+        assert_eq!(pick(&w, 6), Pick::Long(1));
+        w[1].may = false;
+        assert_eq!(pick(&w, 6), Pick::Long(2));
+        w[2].may = false;
+        assert_eq!(pick(&w, 6), Pick::Next);
+        // Nor past one that is not ready: the title's thread waits for that one, as it does.
+        w[0].ready = false;
+        assert_eq!(pick(&w, 6), Pick::Next);
+        w[2].may = true;
+        w[2].took = 1;
+        assert_eq!(pick(&w, 6), Pick::Ready(2));
+        // In its own turn it is taken like any other.
+        assert_eq!(pick(&w[1..], 6), Pick::Next);
+    }
+
+    const DONE: i32 = i32::MIN;
+
+    /// The wave as the queue's hook sees it: each phase's number, counter (`None`: it has none)
+    /// and length, and the counters of the frame's scans.
+    fn told(phases: &[(usize, Option<i32>, f64)], scans: &[i32]) -> Vec<Queued> {
+        phases
+            .iter()
+            .map(|&(id, counter, ms)| {
+                let done = || scans_done(scans.len(), 56, |k| Some(scans[k]));
+                let (may, held) = may_now(Moves::Read.may(id), counter.is_some(), done);
+                Queued {
+                    ready: counter.is_none_or(|c| c < 0),
+                    may,
+                    took: (ms * 4e6) as u32,
+                    id: id as u8,
+                    held,
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_lighting_keeps_its_turn_until_every_scan_is_done() {
+        // The main view's scan runs: its phases wait, and so does lighting, short or long.
+        for ms in [0.2, 14.0] {
+            let mut w = told(&[(66, Some(0), 2.0), (70, Some(0), 2.0), (1, None, ms)], &[0, DONE]);
+            assert_eq!(pick(&w, 6), Pick::Next);
+            assert_eq!(held_back(&mut w, 6), Some(LIGHTING));
+        }
+        // Only the sun's runs (above 0: threads sleep on it), and nothing ahead in the wave waits.
+        let phases = [(66, Some(DONE), 2.0), (70, Some(DONE), 2.0), (1, None, 14.0)];
+        for sun in [0, 3] {
+            let mut w = told(&phases, &[DONE, sun]);
+            assert_eq!(pick(&w, 6), Pick::Next);
+            assert_eq!(held_back(&mut w, 6), Some(LIGHTING));
+        }
+        // All done, also with sleepers that have not gone on yet; and a frame without scans.
+        for scans in [&[DONE, DONE + 2][..], &[]] {
+            let mut w = told(&phases, scans);
+            assert_eq!(pick(&w, 6), Pick::Long(2));
+            assert_eq!(held_back(&mut w, 6), None);
+        }
+        // In its own turn it is taken, scan or no scan, as the title does.
+        let mut w = told(&[(1, None, 14.0), (11, Some(DONE), 2.0)], &[0]);
+        assert_eq!((pick(&w, 6), held_back(&mut w, 6)), (Pick::Next, None));
+        // A cascade has the counter of its own scan and does not ask for the others.
+        let mut w = told(&[(66, Some(0), 2.0), (1, None, 9.0), (25, Some(DONE), 8.0)], &[0, DONE]);
+        assert_eq!(pick(&w, 6), Pick::Long(2));
+        assert_eq!(held_back(&mut w, 6), Some(LIGHTING));
+        // Kept there, but too short to be moved anyway: not counted.
+        let mut w = told(&[(66, Some(DONE), 2.0), (1, None, 0.5)], &[0]);
+        assert_eq!((pick(&w, 6), held_back(&mut w, 6)), (Pick::Next, None));
+    }
+
+    #[test]
+    fn a_list_of_scans_that_makes_no_sense_counts_as_not_done() {
+        assert!(scans_done(56, 56, |_| Some(-1)));
+        assert!(!scans_done(57, 56, |_| Some(-1)));
+        assert!(!scans_done(usize::MAX, 56, |_| unreachable!()));
+        assert!(!scans_done(3, 56, |k| (k != 1).then_some(-1)));
+        assert_eq!(may_now(false, false, || unreachable!()), (false, false));
+        assert_eq!(may_now(true, true, || unreachable!()), (true, false));
+    }
+
+    #[test]
+    fn the_title_s_list_is_read_only_where_its_code_is_the_one_known() {
+        use larp_game::subrender::Site;
+        // The list of two, their records (the counter at +0x20) and some code at +0x40.
+        let mut record = [0i32; 10];
+        record[8] = DONE;
+        let (one, mut two) = (record, record);
+        two[7] = 5;
+        let image: [usize; 9] = [2, one.as_ptr() as usize, two.as_ptr() as usize, 0, 0, 0, 0, 0, 0x0403_0201];
+        let base = image.as_ptr() as usize;
+        let site = |old| Site { rva: 0x40, old };
+        let mut s = Scans {
+            count: 0,
+            records: 8,
+            most: 56,
+            counter: 0x20,
+            read: [site(&[1, 2]), site(&[1, 2, 3]), site(&[1])],
+            bound: site(&[1, 2, 3, 4]),
+        };
+        // SAFETY: all of it lies in the arrays above.
+        unsafe {
+            assert!(!title_scans_done(base, &s), "not looked at before the code was compared");
+            assert!(scans_fit(base, &s));
+            SCANS_KNOWN.store(true, Ordering::Relaxed);
+            assert!(title_scans_done(base, &s));
+            s.counter = 0x1C;
+            assert!(!title_scans_done(base, &s));
+            SCANS_KNOWN.store(false, Ordering::Relaxed);
+            s.bound = site(&[1, 2, 3, 5]);
+            assert!(!scans_fit(base, &s));
+            s.bound = site(&[1]);
+            s.read[1] = site(&[2]);
+            assert!(!scans_fit(base, &s));
+        }
+    }
+
+    #[test]
+    fn what_is_asked_says_which_phases_move() {
+        let asked = |value, processors| Moves::asked(value, processors).map(|a| a.0);
+        for processors in [1, 4, 8, 12, 32] {
+            assert_eq!(asked(Some(" 1 "), processors), Ok(Some(Moves::Read)));
+            assert_eq!(asked(Some("all"), processors), Ok(Some(Moves::All)));
+            assert_eq!(asked(Some("0"), processors), Ok(None));
+            for unset in [None, Some(""), Some(" ")] {
+                assert_eq!(asked(unset, processors), asked(Some(DEFAULT), processors), "{unset:?}");
+            }
+            for unknown in ["2", "on"] {
+                assert_eq!(asked(Some(unknown), processors), Err(unknown.to_owned()));
+            }
+        }
+        let read: Vec<usize> = (0..256).filter(|&id| Moves::Read.may(id)).collect();
+        assert_eq!(read, [1, 23, 24, 25, 26, 69]);
+        assert!((0..256).all(|id| Moves::All.may(id)));
+    }
+
+    #[test]
+    fn auto_goes_by_the_processors_and_says_why() {
+        for (processors, on) in [(1, false), (4, false), (8, false), (11, false), (12, true), (16, true), (32, true)] {
+            let (moves, why) = Moves::asked(Some("auto"), processors).unwrap();
+            assert_eq!(moves, on.then_some(Moves::Read), "{processors}");
+            assert!(why.contains(&format!("{processors} processors")) && why.contains("on from 12"), "{why}");
+        }
+        let why = |value| Moves::asked(value, 12).unwrap().1;
+        assert!(why(Some("0")).contains("as set") && why(None).contains("nothing set"));
+    }
+
+    #[test]
+    fn a_host_that_builds_structures_keeps_the_title_s_order() {
+        assert_eq!([None, Some(false), Some(true)].map(|t| decide(t, false)), [UNKNOWN, YES, NO]);
+        assert_eq!([None, Some(false), Some(true)].map(|t| decide(t, true)), [UNKNOWN, YES, YES]);
     }
 
     #[test]
@@ -422,7 +850,9 @@ mod tests {
     fn known(task: usize) -> Option<Queued> {
         (task != 99).then_some(Queued {
             ready: true,
+            may: true,
             took: 4_000_000,
+            ..Default::default()
         })
     }
 
@@ -496,7 +926,7 @@ mod tests {
                     let took = (some(&mut seed) % 40_000_000) as u32;
                     let waits =
                         (k > 0 && some(&mut seed) % 2 == 0).then(|| some(&mut seed) as usize % k);
-                    (Queued { ready: true, took }, waits)
+                    (Queued { ready: true, may: some(&mut seed) % 4 != 0, took, ..Default::default() }, waits)
                 })
                 .collect();
             let mut left: Vec<usize> = (0..n).collect();

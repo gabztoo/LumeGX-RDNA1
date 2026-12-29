@@ -116,13 +116,32 @@ impl Places {
 
 /// Whether pictures are put among the title's lists (`LARP_FG_PLACE`, on unless
 /// an off word turns it off). Not with another program's `dxgi.dll` or `d3d12.dll`
-/// beside ours: its code would run in the middle of a submission, under its lock.
+/// beside ours, whose code would run in the middle of a submission, under its lock,
+/// unless `LARP_FG_PLACE_GUESTS=1` asks for it. The log says which it is, once, as the
+/// swap chain is made at the latest.
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let asked = crate::fgcar::on_unless_off("LARP_FG_PLACE");
-        crate::uploadheaps::without_proxy(asked, "frame generation: pictures put among the game's lists", "LARP_FG_PLACE")
+        let guests = crate::fgcar::opt_in("LARP_FG_PLACE_GUESTS", std::env::var_os("LARP_FG_PLACE_GUESTS").as_deref());
+        let (on, why) = chosen(crate::fgcar::on_unless_off("LARP_FG_PLACE"), crate::uploadheaps::proxy(), guests);
+        tracing::info!("frame generation, how its pictures are timed: {why}");
+        on
     })
+}
+
+/// [`on`], and why, for the log: `asked` by `LARP_FG_PLACE`, the `proxy` beside us, and whether
+/// `LARP_FG_PLACE_GUESTS` lets them beside one.
+fn chosen(asked: bool, proxy: Option<&str>, guests: bool) -> (bool, String) {
+    const PLACES: &str = "by places among the game's lists";
+    const CLOCK: &str = "by the clock alone, as in 1.0.13";
+    match (asked, proxy) {
+        (false, _) => (false, format!("{CLOCK} (LARP_FG_PLACE turns the places off)")),
+        (true, None) => (true, format!("{PLACES}; no dxgi.dll or d3d12.dll of another program beside LumeGX")),
+        (true, Some(proxy)) if guests => (true, format!("{PLACES}, with the {proxy} of another program beside LumeGX (LARP_FG_PLACE_GUESTS=1)")),
+        (true, Some(proxy)) => {
+            (false, format!("{CLOCK}, as a {proxy} of another program beside LumeGX is loaded (OptiScaler or ReShade, say); LARP_FG_PLACE_GUESTS=1 tries the places all the same"))
+        }
+    }
 }
 
 /// A `Present` at a place that took this long was held by more than Windows. That one
@@ -370,6 +389,23 @@ impl Mark {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn places_beside_another_programs_dll_only_where_asked_for() {
+        for (asked, proxy, guests, on, says) in [
+            (true, None, false, true, "by places"),
+            (true, None, true, true, "no dxgi.dll"),
+            (true, Some("dxgi.dll"), false, false, "as a dxgi.dll of another"),
+            (true, Some("dxgi.dll"), true, true, "LARP_FG_PLACE_GUESTS=1)"),
+            (false, Some("dxgi.dll"), true, false, "LARP_FG_PLACE turns"),
+            (false, None, false, false, "LARP_FG_PLACE turns"),
+        ] {
+            let (is, why) = chosen(asked, proxy, guests);
+            assert_eq!(is, on, "{asked} {proxy:?} {guests}");
+            assert!(why.contains(says), "{why}");
+            assert_eq!(why.contains("by places"), on, "{why}");
+        }
+    }
 
     fn seen(nth: u32, lists: u32, ms: f64) -> (Sent, f64) {
         (Sent { nth, lists, idle: false }, ms)

@@ -44,9 +44,12 @@
 // The rest is the translation as it came: every name is a number of the decompile; the stores (two of three
 // dwords, four texture stores, four atomics) are the translation's.
 //
-// Not established: the cross-lane code after X is the translation's, and its ballots, minimum and sums are
-// each host wave's over its 32 lanes where the console's are over the wave's 64; whether the tile's results
-// then stand for both halves. The translation's read at 0x1ef0 (_6363) runs in every lane, at the address
+// What the tile says as a whole is ours (tile_halves.hlsli): the least of its pixels' widths (_6215), whether all have
+// the same light (_6384), the sum of it and of its square (_6329, _6334) and how many they are are taken over both host
+// waves, as the console's one wave of 64 has them; each half had its own, and thread 0, which writes the tile's result, went by
+// the upper half's alone. What hangs on the least width (_6268) is worked out behind the barrier after that.
+//
+// Not established: the other ballots after X are each host wave's; only thread 0's half uses what they give. The translation's read at 0x1ef0 (_6363) runs in every lane, at the address
 // register's value in the lanes outside the console's exec there, past the group-shared array (in the
 // translation as here); only lane 0's code uses what it reads.
 
@@ -90,6 +93,8 @@ struct SPIRV_Cross_Input
 // Dword 0: the program's own (console LDS dword 0: 0xc4, 0x1ef0, 0x2238, 0x2334); dword 1: the host waves'
 // counter (two host waves of 32 per console wave take their first console lane from it).
 groupshared uint _65[2];
+
+#include "tile_halves.hlsli"
 
 uint spvPackHalf2x16(float2 value)
 {
@@ -1758,9 +1763,37 @@ void comp_main()
     float _6200 = ((_6127 == 0.0f) || (_6194 == 0.0f)) ? 0.0f : _6196;
     float _6205 = ((asuint(_6200) & 2147483647u) == 0u) ? 0.0f : max(0.0f, _6200);
     precise float _6206 = _6205 * _6195;
-    float _6215 = WaveActiveMin(asfloat((((-1000.0f) < _6094) || ((-1000.0f) > _6094)) ? asuint(((_6205 == 0.0f) || (_6195 == 0.0f)) ? 0.0f : _6206) : 1176256512u));
+    const float _6215_own = asfloat((((-1000.0f) < _6094) || ((-1000.0f) > _6094)) ? asuint(((_6205 == 0.0f) || (_6195 == 0.0f)) ? 0.0f : _6206) : 1176256512u);
     uint _6216 = _370 + 84u;
     uint _6217 = _6216 + _6113;
+    uint _6273 = asuint(asfloat(table_lists.Load<uint>((_6159 >> 2u) * 4 + 0)));
+    bool _6275 = (_6273 >> 31u) != 0u;
+    uint _6279 = min((_6275 ? 606783u : _6273), 999999u);
+    uint _6290 = asuint(asfloat(uint3(_1338, _1338, heap_ByteAddressBuffer(_6279).Load<uint>(((min(((_6275 ? (_6273 << 4u) : 0u) + 128u), 2147483584u) >> 2u) + 2u) * 4 + 0))).z);
+    precise float _6293 = asfloat(_2162 ? asuint(clamp(((_2184 == 0.0f) || (_2185 == 0.0f)) ? 0.0f : _2186, 0.0f, 1.0f)) : _2100) + asfloat(_6086);
+    float _6294 = clamp(_6293, 0.0f, 1.0f);
+    uint _6296 = 1u & _6290;
+    float _6301 = asfloat((_6296 == 1u) ? 1097859072u : 1132396544u);
+    uint4 _6303 = WaveActiveBallot(true);
+    uint _6304 = _6303.x;
+    bool _6305 = _204 >= 32u;
+    uint _6306 = _6305 ? 0u : _6304;
+    uint _6307 = _6305 ? _6304 : 0u;
+    uint _6315 = uint(mad(_6294, _6301, 0.5f));
+    precise float _6330 = _6294 * _6294;
+    float _6332 = (_6294 == 0.0f) ? 0.0f : _6330;
+    uint _6333 = asuint(_6332);
+    // (what the tile says as a whole, tile_halves.hlsli: this half's share)
+    tile_half(_204 >> 5u, _6315, 0u, _6294, _6332, _6215_own);
+    uint _6343 = asuint(asfloat(table_lists.Load<uint>((min((((_102 + 64u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
+    uint _6344 = min(_6343, 999999u);
+    uint _6353 = asuint(asfloat(view_shifts.Load<uint>((min((min(_6343, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
+    uint _6355 = (asuint(asfloat(heap_ByteAddressBuffer(_6104).Load<uint>((min(((_6217 < _6113) ? _6216 : _6217), 2147483584u) >> 2u) * 4 + 0))) & 511u) << 3u;
+    uint _6360 = min((((_102 + 160u) >> 5u) << 2u), 2147483584u);
+    GroupMemoryBarrierWithGroupSync();
+    // (both halves: the console's minimum, sums and "all alike" over its one wave of 64)
+    const TileWhole tile = tile_whole();
+    const float _6215 = tile.nearest, _6329 = tile.sum, _6334 = tile.squares;
     uint _6268;
     if ((_191 >> 31u) == 0u)
     {
@@ -1775,42 +1808,13 @@ void comp_main()
     {
         _6268 = 0u;
     }
-    uint _6273 = asuint(asfloat(table_lists.Load<uint>((_6159 >> 2u) * 4 + 0)));
-    bool _6275 = (_6273 >> 31u) != 0u;
-    uint _6279 = min((_6275 ? 606783u : _6273), 999999u);
-    uint _6290 = asuint(asfloat(uint3(_1338, _1338, heap_ByteAddressBuffer(_6279).Load<uint>(((min(((_6275 ? (_6273 << 4u) : 0u) + 128u), 2147483584u) >> 2u) + 2u) * 4 + 0))).z);
-    precise float _6293 = asfloat(_2162 ? asuint(clamp(((_2184 == 0.0f) || (_2185 == 0.0f)) ? 0.0f : _2186, 0.0f, 1.0f)) : _2100) + asfloat(_6086);
-    float _6294 = clamp(_6293, 0.0f, 1.0f);
-    uint _6296 = 1u & _6290;
-    float _6301 = asfloat((_6296 == 1u) ? 1097859072u : 1132396544u);
-    uint4 _6303 = WaveActiveBallot(true);
-    uint _6304 = _6303.x;
-    bool _6305 = _204 >= 32u;
-    uint _6306 = _6305 ? 0u : _6304;
-    uint _6307 = _6305 ? _6304 : 0u;
-    uint _6309 = firstbitlow(_6307);
-    uint _6315 = uint(mad(_6294, _6301, 0.5f));
-    uint _6317 = WaveReadLaneAt(_6315, ((_6306 != 0u) ? firstbitlow(_6306) : ((_6307 == 0u) ? _6309 : (_6309 + 32u))) & 31u);
-    uint4 _6320 = WaveActiveBallot(!(_6317 == _6315));
-    uint _6321 = _6320.x;
-    float _6329 = WaveActiveSum(_6294);
-    precise float _6330 = _6294 * _6294;
-    float _6332 = (_6294 == 0.0f) ? 0.0f : _6330;
-    uint _6333 = asuint(_6332);
-    float _6334 = WaveActiveSum(_6332);
-    uint _6343 = asuint(asfloat(table_lists.Load<uint>((min((((_102 + 64u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-    uint _6344 = min(_6343, 999999u);
-    uint _6353 = asuint(asfloat(view_shifts.Load<uint>((min((min(_6343, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-    uint _6355 = (asuint(asfloat(heap_ByteAddressBuffer(_6104).Load<uint>((min(((_6217 < _6113) ? _6216 : _6217), 2147483584u) >> 2u) * 4 + 0))) & 511u) << 3u;
-    uint _6360 = min((((_102 + 160u) >> 5u) << 2u), 2147483584u);
-    GroupMemoryBarrierWithGroupSync();
     uint _6363 = _65[(_190 ? 0u : _6333) >> 2u];
     uint _6365 = _6355 + _6353;
     uint _6373 = asuint(asfloat(heap_ByteAddressBuffer(_6344).Load<uint>((min(((_6365 < _6353) ? _6355 : _6365), 2147483584u) >> 2u) * 4 + 0)));
     uint _6374 = _6355 + 4u;
     uint _6375 = _6374 + _6353;
     uint _6383 = asuint(asfloat(heap_ByteAddressBuffer(_6344).Load<uint>((min(((_6375 < _6353) ? _6374 : _6375), 2147483584u) >> 2u) * 4 + 0)));
-    bool _6384 = (((countbits(_6305 ? 0u : _6321) + countbits(_6305 ? _6321 : 0u)) != 0u) ? 0u : 1u) == 0u;
+    bool _6384 = !tile.one_level;
     uint _6388 = min((((_102 + 192u) >> 5u) << 2u), 2147483584u);
     bool _6389 = 4294967295u == _6268;
     bool _6390 = 255u < (_190 ? _6363 : _6333);
@@ -1821,7 +1825,7 @@ void comp_main()
     if (_190 ? _6401 : true)
     {
         uint _6520 = _190 ? asuint(heap_RWBuffer_float4(min(asuint(asfloat(table_lists.Load<uint>((_6360 >> 2u) * 4 + 0))), 999999u))[min((_190 ? 3u : _6268), 134217727u)].xxxx.x) : _6080;
-        precise float _6526 = 1.0f / asfloat(_190 ? asuint(float((countbits(_6306) + countbits(_6307)) & 255u)) : _6268);
+        precise float _6526 = 1.0f / asfloat(_190 ? asuint(float(((countbits(_6306) + countbits(_6307)) * TILE_PARTS) & 255u)) : _6268);
         float _6529 = asfloat(_190 ? asuint(_6526) : _6268);
         precise float _6530 = _6334 * _6529;
         bool _6532 = _6529 == 0.0f;

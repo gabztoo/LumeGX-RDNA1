@@ -340,13 +340,16 @@ fn install() {
         }
         let n = COUNT[TOUCHED].fetch_add(1, Relaxed) + 1;
         if n <= 4 || n.is_power_of_two() {
-            tracing::warn!(
-                n,
-                at = format_args!("{at:#x}"),
-                code = format_args!("{:#x}", r.ExceptionAddress as usize),
-                write = what == 1,
-                "streamed memory: an access of a loaded texture's page given back to the system, the page committed again"
-            );
+            // (Not on a thread at its very end, which has no thread-locals for it.)
+            larp_core::tls::with(|| {
+                tracing::warn!(
+                    n,
+                    at = format_args!("{at:#x}"),
+                    code = format_args!("{:#x}", r.ExceptionAddress as usize),
+                    write = what == 1,
+                    "streamed memory: an access of a loaded texture's page given back to the system, the page committed again"
+                );
+            });
         }
         EXCEPTION_CONTINUE_EXECUTION
     }

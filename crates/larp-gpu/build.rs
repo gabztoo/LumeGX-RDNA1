@@ -45,6 +45,7 @@ fn main() {
     }
     passes();
     packing();
+    rays();
     let mut d3d12ma = cc::Build::new();
     d3d12ma
         .cpp(true)
@@ -93,6 +94,60 @@ fn packing() {
     }
 }
 
+/// Our own rays' programs (`src/swrt.hlsl`), into `OUT_DIR`: empty without a dxc.
+fn rays() {
+    for file in ["swrt.hlsl", "swrt_cache.hlsli", "swrt_figure.hlsli", "swrt_catch.hlsli", "swrt_title.hlsli", "swrt_every.hlsli", "swrt_fill.hlsli", "swrt_world.hlsli", "swrt_cloth.hlsli", "swrt_sun.hlsli", "screenprobes.hlsl", "screenprobes_sky.hlsli", "screenprobes_lamps.hlsli", "screenprobes_kept.hlsli"] {
+        println!("cargo:rerun-if-changed=src/{file}");
+    }
+    let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR"));
+    // Those that take a lamp's light a second time, with what the lamps' pictures let through (`LARP_PROBE_LAMP_PICTURES`).
+    const PICTURES: &str = "-DLAMP_PICTURES=1";
+    // For the tests on Windows' software device, whose waves are of 4.
+    const SMALL_WAVES: &str = "-DWaveSize(n)=WaveSize(4)";
+    let plain = ["swrt_room", "swrt_view", "swrt_even", "swrt_rays", "cache_pick", "cache_list", "cache_add", "cache_settle", "cache_sky", "cache_read", "figure_home", "figure_pick", "figure_args", "figure_add", "figure_settle", "figure_join", "figure_read", "catch_first", "catch_sun", "catch_rays", "catch_air", "title_walk", "every_args", "every_walk", "every_take", "every_keep", "fill_walk", "fill_vote", "fill_ask", "fill_sum", "world_clear", "world_walk", "world_settle", "world_end", "world_smoke", "world_mirror", "sun_begin", "sun_pick", "sun_walk", "sun_write", "cloth_pick", "cloth_groups", "cloth_walk", "cloth_take", "cloth_mix"];
+    // The surfaces' picks where what moves reads places in the air (`LARP_SWRT_FIGURE=places`).
+    const PLACES: &str = "-DFIGURE_PLACES=1";
+    // Those that lean on the rooms' mean light, without it (`LARP_SWRT_LIGHT=title`).
+    const TITLE: &str = "-DTITLE_LIGHT=1";
+    // The same with the near street's surfaces (`LARP_SWRT_STREET`).
+    const STREET: &str = "-DSTREET_RAYS=1";
+    // The surfaces' new light with a ray weighed as the title's filter weighs it (`LARP_SWRT_RAY_WEIGHT`).
+    const WEIGHT: &str = "-DRAY_WEIGHT=1";
+    // The pieces' settling where one takes its light whole at its first look after a cut (`LARP_SWRT_SEEN_AGAIN`).
+    const CUT: &str = "-DAFTER_CUT=1";
+    let own = ["swrt_room", "catch_rays", "catch_air"];
+    let all = plain
+        .map(|entry| (entry, "", vec![]))
+        .into_iter()
+        .chain(own.map(|entry| (entry, "_pictures", vec![PICTURES])))
+        .chain([("swrt_room", "_small", vec![SMALL_WAVES]), ("swrt_room", "_pictures_small", vec![SMALL_WAVES, PICTURES])])
+        .chain([("cache_pick", "_places", vec![PLACES]), ("cache_list", "_places", vec![PLACES]), ("title_walk", "_small", vec![SMALL_WAVES]), ("every_walk", "_small", vec![SMALL_WAVES]), ("every_take", "_small", vec![SMALL_WAVES]), ("every_keep", "_small", vec![SMALL_WAVES]), ("fill_walk", "_small", vec![SMALL_WAVES]), ("world_walk", "_small", vec![SMALL_WAVES]), ("cloth_walk", "_small", vec![SMALL_WAVES]), ("sun_walk", "_small", vec![SMALL_WAVES]), ("sun_write", "_small", vec![SMALL_WAVES]), ("cache_sky", "_small", vec![SMALL_WAVES]), ("fill_ask", "_small", vec![SMALL_WAVES]), ("fill_ask", "_street_small", vec![STREET, SMALL_WAVES]), ("swrt_view", "_small", vec![SMALL_WAVES]), ("title_take", "", vec![TITLE]), ("title_take", "_small", vec![SMALL_WAVES, TITLE]), ("cache_add", "_title", vec![TITLE]), ("cache_add", "_title_weight", vec![TITLE, WEIGHT]), ("cache_add", "_street_weight", vec![STREET, TITLE, WEIGHT]), ("cache_settle", "_title", vec![TITLE]), ("figure_add", "_title", vec![TITLE]), ("figure_settle", "_title", vec![TITLE]), ("cache_pick", "_title", vec![TITLE]), ("cache_pick", "_places_title", vec![PLACES, TITLE]), ("cache_read", "_title", vec![TITLE]), ("figure_read", "_title", vec![TITLE]), ("figure_home", "_small", vec![SMALL_WAVES]), ("figure_join", "_small", vec![SMALL_WAVES])])
+        .chain(["catch_rays", "catch_air"].into_iter().flat_map(|entry| [(entry, "_small", vec![SMALL_WAVES]), (entry, "_pictures_small", vec![SMALL_WAVES, PICTURES])]))
+        .chain([("cache_settle", "_title_cut", vec![TITLE, CUT]), ("cache_settle", "_street_cut", vec![STREET, TITLE, CUT])])
+        .chain([("title_walk", "_street", vec![STREET]), ("title_walk", "_street_small", vec![STREET, SMALL_WAVES]), ("title_take", "_street_small", vec![STREET, TITLE, SMALL_WAVES]), ("cache_pick", "_places_street", vec![STREET, TITLE, PLACES]), ("cache_list", "_places_street", vec![STREET, PLACES]), ("cache_read", "_street_own", vec![STREET]), ("fill_walk", "_street", vec![STREET]), ("fill_walk", "_street_small", vec![STREET, SMALL_WAVES]), ("fill_ask", "_street", vec![STREET]), ("world_walk", "_street", vec![STREET]), ("world_walk", "_street_small", vec![STREET, SMALL_WAVES]), ("world_settle", "_street", vec![STREET]), ("world_end", "_street", vec![STREET])])
+        .chain(["title_take", "cache_pick", "cache_list", "cache_add", "cache_settle", "cache_read"].map(|entry| (entry, "_street", vec![STREET, TITLE])));
+    // (By name, for `src/rootbounds.rs`.)
+    let mut built = String::from("/// The programs of `swrt.hlsl`: entry, kind and code.\nstatic BUILT: &[(&str, &str, &[u8])] = &[\n");
+    for (entry, kind, defines) in all {
+        built += &format!("(\"{entry}\", \"{kind}\", include_bytes!(concat!(env!(\"OUT_DIR\"), \"/{entry}{kind}.dxil\"))),\n");
+        let to = out.join(format!("{entry}{kind}.dxil"));
+        let run = Command::new(dxc())
+            .args(["-nologo", "-T", "cs_6_6", "-E", entry, "-HV", "2018", "-O3", "-Qstrip_reflect", "-I", "src"])
+            .args(defines)
+            .args(["src/swrt.hlsl", "-Fo"])
+            .arg(&to)
+            .output();
+        match run {
+            Ok(run) => assert!(run.status.success(), "src/swrt.hlsl:\n{}", String::from_utf8_lossy(&run.stderr)),
+            Err(e) => {
+                write(&to, &[]);
+                println!("cargo:warning=dxc did not start ({e}): our own rays' programs (LARP_SWRT) are left out");
+            }
+        }
+    }
+    write(&out.join("programs.rs"), (built + "];\n").as_bytes());
+}
+
 /// The same search as `apps/larp/build.rs`.
 fn dxc() -> PathBuf {
     if let Some(named) = std::env::var_os("DXC").filter(|d| !d.is_empty()) {
@@ -122,7 +177,7 @@ const SDK: &str = "7539ae8b6568ad29ed78a753404351daf3b5cca7";
 /// Every file the passes read (`dxc -P` lists them), in the SDK's layout, and its blake3 as
 /// the SDK's repository has it (LF; the build checks only this). The SHA-256 of the same
 /// bytes is beside it, to check by hand with `sha256sum` or `Get-FileHash`.
-const FILES: [(&str, &str); 13] = [
+const FILES: [(&str, &str); 19] = [
     // sha256: 30b4f299e48eddaa64d9ad56c259fc13688fa5bc5735475c84d9ae10fd94907c
     (
         "Kits/FidelityFX/api/internal/gpu/ffx_common_types.h",
@@ -188,10 +243,43 @@ const FILES: [(&str, &str); 13] = [
         "Kits/FidelityFX/framegeneration/fsr3/internal/shaders/ffx_frameinterpolation_pass.hlsl",
         "e6ee905289692b0890d14cd5552d954d53dc401c2c071dd2ad010f238cf7e8d1",
     ),
+    // sha256: 0483ed3d215cea3238a4f2b4b320bd86f2444e389b72f8844b5d23c412592dc1
+    (
+        "Kits/FidelityFX/framegeneration/fsr3/include/gpu/frameinterpolation/ffx_frameinterpolation_game_motion_vector_field.h",
+        "38bb2f1ada713ef8e754ff92517a051f4742ba183e4378db45030460d9e50c57",
+    ),
+    // sha256: a88e3c02a913d174f0db13e260c03cac356db1296b8aeef45f5d23432da0faf5
+    (
+        "Kits/FidelityFX/framegeneration/fsr3/include/gpu/frameinterpolation/ffx_frameinterpolation_reconstruct_previous_depth.h",
+        "4b34f1f50bf513d739b10fa8a0fdb2a2a1772f069233d09b01c28be008db8400",
+    ),
+    // sha256: 2fb61ed0264534f254465e69763b190e7ff8953696fe1264c2e3a0b498ff7758
+    (
+        "Kits/FidelityFX/framegeneration/fsr3/include/gpu/frameinterpolation/ffx_frameinterpolation_setup.h",
+        "44ef112fae44f5b236e03e9c8d501910a33b1fd9b77094b3184aa3c2a90f0e8d",
+    ),
+    // sha256: 24f81f154caa8fc5d16e85f88ff95c57e6efc3687cb22cd617b84fc0ceea7be1
+    (
+        "Kits/FidelityFX/framegeneration/fsr3/internal/shaders/ffx_frameinterpolation_game_motion_vector_field_pass.hlsl",
+        "31315b2351472a6a92eb3ca63f67403b4c0be1bfc0a2e9391ea5f64aaa0a448b",
+    ),
+    // sha256: 4d3f1e123777dd54734f469aee71487a9de1cce11da877e2247f6fcbc8e6caab
+    (
+        "Kits/FidelityFX/framegeneration/fsr3/internal/shaders/ffx_frameinterpolation_reconstruct_previous_depth_pass.hlsl",
+        "b253e18d0f5f01a2721c212c2a26b287a5826cdf2bd903b196d32964002a9d7c",
+    ),
+    // sha256: 3fe17accbd59a33209893475c8e3016ca66614e370f09c4eab848a557ac36685
+    (
+        "Kits/FidelityFX/framegeneration/fsr3/internal/shaders/ffx_frameinterpolation_setup_pass.hlsl",
+        "3103bbe0d242337eb70e2b268257fdc28e158d13b2af9b10836431aa4079c643",
+    ),
 ];
 
 /// `patches/<name>.patch`, applied in this order.
 const PATCHES: &[&str] = &["fsr3-edge-fade", "fsr3-car-disocclusion", "fsr3-car-shadow", "fsr3-car-low-fps"];
+
+/// Applied after them to a second copy, which only [`MOMENT_PASSES`] are compiled from.
+const MOMENT_PATCH: &str = "fsr3-any-moment";
 
 /// The command that fetches [`FILES`], with `-Dest` when `dest`.
 fn fetch_command(dest: bool) -> &'static str {
@@ -203,7 +291,8 @@ fn fetch_command(dest: bool) -> &'static str {
 }
 
 /// The folder of the patched sources: the SDK's files, checked against [`FILES`], with
-/// [`PATCHES`] applied, in `target/ffx-fg-v2.4.0/patched`. The files are read from
+/// [`PATCHES`] applied, in `target/ffx-fg-v2.4.0/patched`; and the one with [`MOMENT_PATCH`]
+/// on top, in `moment`. The files are read from
 /// `LARP_FFX_DIR` when it is set (an SDK checkout, or a folder the fetch script filled with
 /// `-Dest`); else from `target/ffx-fg-v2.4.0/stock`, which `tools/fetch-ffx.ps1` fills. The
 /// build never touches the network.
@@ -212,7 +301,7 @@ fn fetch_command(dest: bool) -> &'static str {
 /// on without the fixes. Anything else that fails stops the build: `LARP_FFX_DIR` without
 /// every file, `stock` with only some (a fetch that stopped), a file that doesn't match, a
 /// patch that doesn't apply.
-fn sources() -> Option<PathBuf> {
+fn sources() -> Option<[PathBuf; 2]> {
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
     let patches = repo.join("patches");
     let root = repo.join("target").join("ffx-fg-v2.4.0");
@@ -280,7 +369,7 @@ fn sources() -> Option<PathBuf> {
             (path, crlf(&lf))
         })
         .collect();
-    for name in PATCHES {
+    let apply = |name: &str, files: &mut Vec<(&str, Vec<u8>)>| {
         let from = patches.join(format!("{name}.patch"));
         let text = std::fs::read(&from).unwrap_or_else(|e| panic!("{}: {e}", from.display()));
         let changes = patch::parse(&text).unwrap_or_else(|e| panic!("{name}.patch: {e}"));
@@ -292,12 +381,18 @@ fn sources() -> Option<PathBuf> {
                 .apply(bytes)
                 .unwrap_or_else(|e| panic!("{name}.patch, {}: {e}", change.path));
         }
-    }
-    let patched = root.join("patched");
-    for (path, bytes) in &files {
-        write(&patched.join(path), bytes);
-    }
-    Some(patched)
+    };
+    let keep = |folder: &str, files: &[(&str, Vec<u8>)]| {
+        let patched = root.join(folder);
+        for (path, bytes) in files {
+            write(&patched.join(path), bytes);
+        }
+        patched
+    };
+    PATCHES.iter().for_each(|name| apply(name, &mut files));
+    let patched = keep("patched", &files);
+    apply(MOMENT_PATCH, &mut files);
+    Some([patched, keep("moment", &files)])
 }
 
 /// `bytes` with CRLF as LF: the SDK's repository has its files with LF.
@@ -366,12 +461,26 @@ const PASSES: [(&str, &str, &[&str]); 8] = [
     ("interpolation-no-edge-low-fps.dxil", "pass", &[NO_EDGE, LOW_FPS]),
 ];
 
-/// Compiles [`PASSES`] into `OUT_DIR`. Without the SDK's files ([`sources`]) each is an empty
+/// The same for a picture of any moment between two frames ([`MOMENT_PATCH`]).
+const MOMENT_PASSES: [(&str, &str, &[&str]); 7] = [
+    ("moment-setup.dxil", "setup_pass", &[]),
+    ("moment-depth.dxil", "reconstruct_previous_depth_pass", &[]),
+    ("moment-depth-inverted.dxil", "reconstruct_previous_depth_pass", &[INVERTED]),
+    ("moment-vectors.dxil", "game_motion_vector_field_pass", &[]),
+    ("moment-disocclusion.dxil", "disocclusion_mask_pass", &[]),
+    ("moment-disocclusion-inverted.dxil", "disocclusion_mask_pass", &[INVERTED]),
+    ("moment-interpolation.dxil", "pass", &[NO_EDGE]),
+];
+
+/// The pass put in place of those of AMD's nothing of [`MOMENT_PASSES`] reads (its optical flow).
+const NOTHING: &str = "moment-nothing.dxil";
+
+/// Compiles [`PASSES`] and [`MOMENT_PASSES`] into `OUT_DIR`. Without the SDK's files ([`sources`]) each is an empty
 /// file, which `src/fgcar/swap.rs` reads as "not in this build", and the fixes stay off.
 fn passes() {
     let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR"));
-    let Some(sources) = sources() else {
-        for (name, _, _) in PASSES {
+    let Some([patched, moment]) = sources() else {
+        for name in PASSES.iter().chain(&MOMENT_PASSES).map(|pass| pass.0).chain([NOTHING]) {
             write(&out.join(name), &[]);
         }
         println!(
@@ -382,16 +491,25 @@ fn passes() {
         );
         return;
     };
-    let fsr3 = sources.join("Kits/FidelityFX/framegeneration/fsr3");
+    let nothing = out.join("nothing.hlsl");
+    write(&nothing, b"[numthreads(1, 1, 1)]\nvoid CS() {}\n");
     println!("cargo:rerun-if-env-changed=DXC");
     let compiler = dxc();
     let failed: Vec<String> = std::thread::scope(|scope| {
-        let jobs: Vec<_> = PASSES
-            .iter()
-            .map(|&(name, shader, defines)| {
-                let (fsr3, to, compiler) = (&fsr3, out.join(name), &compiler);
+        let of = |sources: &Path, passes: &[(&'static str, &str, &'static [&'static str])]| -> Vec<_> {
+            let fsr3 = sources.join("Kits/FidelityFX/framegeneration/fsr3");
+            let from = |shader| fsr3.join(format!("internal/shaders/ffx_frameinterpolation_{shader}.hlsl"));
+            passes.iter().map(|&(name, shader, defines)| (name, fsr3.join("include/gpu"), from(shader), defines)).collect()
+        };
+        let mut all = of(&patched, &PASSES);
+        all.extend(of(&moment, &MOMENT_PASSES));
+        all.push((NOTHING, out.clone(), nothing.clone(), &[]));
+        let jobs: Vec<_> = all
+            .into_iter()
+            .map(|(name, include, from, defines)| {
+                let (to, compiler) = (out.join(name), &compiler);
                 scope.spawn(move || {
-                    compile(compiler, fsr3, shader, defines, &to).map_err(|e| format!("{name}: {e}"))
+                    compile(compiler, &include, &from, defines, &to).map_err(|e| format!("{name}: {e}"))
                 })
             })
             .collect();
@@ -408,8 +526,8 @@ fn passes() {
 
 fn compile(
     dxc: &Path,
-    fsr3: &Path,
-    shader: &str,
+    include: &Path,
+    from: &Path,
     defines: &[&str],
     to: &Path,
 ) -> Result<(), String> {
@@ -431,12 +549,10 @@ fn compile(
     }
     let run = command
         .arg("-I")
-        .arg(fsr3.join("include/gpu"))
+        .arg(include)
         .arg("-Fo")
         .arg(to)
-        .arg(fsr3.join(format!(
-            "internal/shaders/ffx_frameinterpolation_{shader}.hlsl"
-        )))
+        .arg(from)
         .output()
         .map_err(|e| {
             format!(

@@ -20,6 +20,9 @@
 //! not seen to draw there) would find last frame's drawing under it in a tile left out. The log
 //! warns, and the next frame's cascades are all drawn, as long as it goes on.
 //!
+//! In a frame without sun shadows (indoors) the title empties the texture itself, in a pass that
+//! stands for the cascades'. Nothing reads them there; the next frame that has them draws all four.
+//!
 //! What it costs in the picture: cars and people in the second to fourth cascade cast the shadow
 //! of the frame before in every other frame, and a cascade's border follows the camera a frame
 //! late.
@@ -66,6 +69,20 @@ enum Why {
 
 const WHYS: usize = 5;
 
+/// Why a frame's cascades were all drawn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(usize)]
+enum Whole {
+    /// The depth texture is not known to keep what is drawn into it.
+    NotKept,
+    /// Something else wrote it.
+    Written,
+    /// It is a new one, or a frame without sun shadows emptied it.
+    Emptied,
+    /// None was held at its place, or none of those was in the texture for that place.
+    Places,
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Held {
     radius: f32,
@@ -98,6 +115,8 @@ struct Turns {
     /// Per cascade: the frame of the place its tile in the depth texture was drawn for.
     in_texture: [u64; CASCADES],
     generation: u32,
+    /// Every cascade is drawn in every frame for now (`larp_gpu::keptatlas::set_turns`).
+    paused: bool,
     /// How often others had written the texture, and what the last frame left out.
     others: u32,
     last_out: u8,
@@ -110,8 +129,12 @@ struct Counts {
     held: u64,
     left_out: u64,
     whys: [u64; WHYS],
-    /// Frames all of whose cascades were drawn.
+    /// Frames any cascade of which was to be drawn; none in a menu or without sun shadows.
+    with_sun: u64,
+    /// Those all of whose cascades were drawn.
     whole: u64,
+    /// Those by why ([`Whole`]).
+    wholes: [u64; 4],
     /// Frames with a cascade left out in which something else wrote the texture.
     written: u64,
 }
@@ -163,7 +186,7 @@ impl Turns {
             self.held[i] = None;
             return None;
         }
-        if !its_turn(i, frame) {
+        if !self.paused && !its_turn(i, frame) {
             match self.hold(i, new, seen) {
                 Ok(at) => {
                     let held = self.held[i].as_mut().expect("held");
@@ -214,7 +237,8 @@ impl Turns {
         }
         let written = others != self.others;
         self.counts.written += u64::from(written && self.last_out != 0);
-        if !kept || written || generation != self.generation {
+        let emptied = generation != self.generation;
+        if !kept || written || emptied {
             (self.generation, self.others) = (generation, others);
             self.in_texture = [0; CASCADES];
         }
@@ -231,7 +255,17 @@ impl Turns {
             }
         }
         self.counts.left_out += u64::from(out.count_ones());
-        self.counts.whole += u64::from(out == 0);
+        self.counts.with_sun += 1;
+        if out == 0 {
+            let why = match (kept, written, emptied) {
+                (false, ..) => Whole::NotKept,
+                (_, true, _) => Whole::Written,
+                (.., true) => Whole::Emptied,
+                _ => Whole::Places,
+            };
+            self.counts.whole += 1;
+            self.counts.wholes[why as usize] += 1;
+        }
         self.plans[slot].left_out = Some(out);
         self.last_out = out;
         out
@@ -241,6 +275,7 @@ impl Turns {
 static TITLE: OnceLock<(Cascades, usize)> = OnceLock::new();
 static TURNS: Mutex<Option<Turns>> = Mutex::new(None);
 static DRAW: AtomicUsize = AtomicUsize::new(0);
+static NO_CASCADES: AtomicUsize = AtomicUsize::new(0);
 
 type Place = extern "system" fn(*mut [f32; 4], *mut [f32; 4], *mut [f32; 4], usize, usize, usize, usize, usize, usize, usize, usize, usize, usize, usize, usize, usize) -> usize;
 
@@ -289,25 +324,29 @@ extern "system" fn placed(
         let [x, y, z, radius] = sphere.read_unaligned();
         let mut turns = TURNS.lock().unwrap_or_else(|e| e.into_inner());
         let turns = turns.get_or_insert_with(Turns::default);
+        turns.paused = larp_gpu::keptatlas::paused();
         if let Some(at) = turns.place(i, slot, Sphere { centre: [x, y, z], radius }, &seen) {
             let [x, y, z] = at.centre;
             sphere.write_unaligned([x, y, z, at.radius]);
             least.write_unaligned([x - at.radius, y - at.radius, z - at.radius, 0.0]);
             most.write_unaligned([x + at.radius, y + at.radius, z + at.radius, 2.0 * at.radius]);
         }
-        if i == 0 && turns.counts.frames.is_multiple_of(1800) {
-            said(&turns.counts);
+        if i == 0 && (turns.counts.frames == 300 || turns.counts.frames.is_multiple_of(1800)) {
+            said(&turns.counts, larp_gpu::keptatlas::known());
         }
     }
     result
 }
 
-fn said(c: &Counts) {
-    let of = |n: u64| n as f64 * 100.0 / c.frames.max(1) as f64;
+fn said(c: &Counts, known: bool) {
+    let of = |n: u64| n as f64 * 100.0 / c.with_sun.max(1) as f64;
     tracing::info!(
-        "sun cascades in turns: {} frames, {:.0} left out in 100 frames (150 at most), {:.1} % of the frames drawn whole; \
-         drawn out of turn: new {}, moved {}, zoom {}, sun {}, placed otherwise {}; written by others {}",
+        "sun cascades in turns: {} frames, {} of them with sun shadows: {:.0} left out in 100 of these (150 at most), {:.1} % of them drawn whole; \
+         drawn out of turn: new {}, moved {}, zoom {}, sun {}, placed otherwise {}; written by others {}; \
+         frames drawn whole because the depth texture is not kept {}{}, others wrote it {}, it was new or emptied {}, no \
+         cascade was held in it {}",
         c.frames,
+        c.with_sun,
         of(c.left_out),
         of(c.whole),
         c.whys[0],
@@ -315,7 +354,12 @@ fn said(c: &Counts) {
         c.whys[2],
         c.whys[3],
         c.whys[4],
-        c.written
+        c.written,
+        c.wholes[Whole::NotKept as usize],
+        if known { "" } else { " (no cascade was seen to be drawn into it)" },
+        c.wholes[Whole::Written as usize],
+        c.wholes[Whole::Emptied as usize],
+        c.wholes[Whole::Places as usize],
     );
 }
 
@@ -353,7 +397,15 @@ extern "system" fn draws(phase: usize, cascade: usize, third: usize) -> usize {
     larp_gpu::keptatlas::drawing(|| original(phase, cascade, third))
 }
 
-/// Puts the two hooks in. Before the title runs.
+/// The title's pass in place of the cascades' in a frame without sun shadows.
+extern "system" fn draws_none(phase: usize, second: usize, third: usize) -> usize {
+    // SAFETY: stored before the detour could be reached; the title's own arguments.
+    let original: extern "system" fn(usize, usize, usize) -> usize =
+        unsafe { std::mem::transmute(NO_CASCADES.load(Ordering::Acquire)) };
+    larp_gpu::keptatlas::no_cascades(|| original(phase, second, third))
+}
+
+/// Puts the hooks in. Before the title runs.
 pub fn install(blake3_hex: &str, base: usize) {
     if !larp_gpu::keptatlas::on() {
         return;
@@ -363,11 +415,13 @@ pub fn install(blake3_hex: &str, base: usize) {
         return;
     };
     let (t, _) = TITLE.get_or_init(|| (*t, base));
-    // The drawing first: alone it leaves nothing out.
+    // The placing last: the others alone leave nothing out.
     // SAFETY: the table is for this exact image (its hash), mapped at `base`; the bytes are
     // compared before they are replaced, and no title code runs yet.
     let done = unsafe {
-        larp_loader::detour(base + t.draw.rva, t.draw.entry, t.draw.rip_relative, draws as *const () as usize, &DRAW)
+        let n = &t.no_cascades;
+        larp_loader::detour(base + n.rva, n.entry, n.rip_relative, draws_none as *const () as usize, &NO_CASCADES)
+            .and_then(|()| larp_loader::detour(base + t.draw.rva, t.draw.entry, t.draw.rip_relative, draws as *const () as usize, &DRAW))
             .and_then(|()| larp_loader::call_site(base + t.places.rva, &t.places.bytes, placed as *const () as usize))
     };
     match done {
@@ -521,6 +575,41 @@ mod tests {
         assert_ne!(t.frame(zoomed).1, 0);
     }
 
+    /// Turned off and on within a run: all drawn from the next placing on, each where the camera has
+    /// it, and turns again after, over what was drawn meanwhile.
+    #[test]
+    fn turns_can_be_paused_within_a_run() {
+        let mut t = Title::new();
+        for _ in 0..6 {
+            t.frame(round(FAR, 0.0));
+        }
+        t.turns.paused = true;
+        for f in 0..5 {
+            let at = round([FAR[0] + 0.3 * f as f32, FAR[1], FAR[2]], 0.0);
+            let (used, out) = t.frame(at);
+            assert_eq!(out, 0, "{f}");
+            for (u, a) in used.iter().zip(at) {
+                assert!((u.centre[0] - a.centre[0]).abs() < 4.0 * a.radius / f32::from(WIDTH) + 0.01, "{u:?} {a:?}");
+            }
+        }
+        t.turns.paused = false;
+        // (each cascade left out stays where it was last drawn, by the pause or since)
+        let there = round([FAR[0] + 1.5, FAR[1], FAR[2]], 0.0);
+        let mut drawn = [None::<Sphere>; CASCADES];
+        for f in 0..6 {
+            let (used, out) = t.frame(there);
+            assert_ne!(out, 0, "{f}");
+            for i in 0..CASCADES {
+                if out & (1 << i) == 0 {
+                    drawn[i] = Some(used[i]);
+                } else if let Some(was) = drawn[i] {
+                    let close = (0.2 * was.radius / f32::from(WIDTH)).max(0.0021);
+                    assert!((0..3).all(|k| (was.centre[k] - used[i].centre[k]).abs() < close), "{f} {i}: {was:?} {:?}", used[i]);
+                }
+            }
+        }
+    }
+
     #[test]
     fn nothing_is_left_out_unless_the_texture_holds_it() {
         let mut t = Title::new();
@@ -567,6 +656,9 @@ mod tests {
         }
         assert_eq!(t.turns.counts.written, 2);
         assert_ne!(t.frame(round(FAR, 0.0)).1, 0);
+        assert_eq!(t.turns.counts.wholes[Whole::Written as usize], 7);
+        assert_eq!(t.turns.counts.with_sun, t.turns.counts.frames);
+        assert_eq!(t.turns.counts.wholes.iter().sum::<u64>(), t.turns.counts.whole);
     }
 
     #[test]

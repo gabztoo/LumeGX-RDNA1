@@ -2,8 +2,9 @@
 //! where they give the console's bits, translated programs use them instead of the long
 //! integer sequence. Runs once, before any program is translated or read from the cache.
 
-use windows::Win32::Foundation::HANDLE;
+use windows::Win32::Foundation::{CloseHandle, E_FAIL, WAIT_OBJECT_0};
 use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
 use windows::core::{Error, Interface, Result};
 
 use larp_shader::emit::half_check::CardHalf;
@@ -23,8 +24,8 @@ pub(crate) fn run(device: &ID3D12Device, queue: &ID3D12CommandQueue) -> (bool, C
     let mut out = [CardHalf::Off; 2];
     let mut math = false;
     for how in [CardHalf::All, CardHalf::Remainder, CardHalf::Normals] {
-        match check(device, queue, how) {
-            Ok((nearest, toward_zero, half_math)) => {
+        match check(device, queue, how, INFINITE) {
+            Ok((nearest, toward_zero, half_math, _)) => {
                 math |= half_math;
                 // (the remainder form is for rounding to nearest only)
                 let toward_zero = toward_zero && how != CardHalf::Remainder;
@@ -44,7 +45,52 @@ pub(crate) fn run(device: &ID3D12Device, queue: &ID3D12CommandQueue) -> (bool, C
     (math, out[0], out[1])
 }
 
-fn check(device: &ID3D12Device, queue: &ID3D12CommandQueue, how: CardHalf) -> Result<(bool, bool, bool)> {
+/// The longest the start waits for [`adder_passes`]: a few milliseconds is usual.
+const ADDER_WAIT_MS: u32 = 2000;
+
+/// Whether the shorter rounding to nearest (`CardHalf::Adder`) gives the console's bits on this card
+/// too, said in one line. The program is as those of [`run`], one thread an input: no loop, no read of
+/// memory, one store within a buffer of its own. A card that does not answer in [`ADDER_WAIT_MS`] is not
+/// waited for: the listed programs keep the longer way, and nothing else hangs on the answer.
+pub(crate) fn adder_passes(device: &ID3D12Device, queue: &ID3D12CommandQueue) -> bool {
+    let passes = adder_checked(device, queue);
+    ADDER.store(1 + u8::from(passes), std::sync::atomic::Ordering::Relaxed);
+    passes
+}
+
+/// What [`adder_passes`] found in this run: 0 for not asked, 1 for no, 2 for yes. The programs' names
+/// follow from it, and one start may answer in time and another not (`pipeline::madelist`).
+static ADDER: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+pub(crate) fn adder_answer() -> u8 {
+    ADDER.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn adder_checked(device: &ID3D12Device, queue: &ID3D12CommandQueue) -> bool {
+    let began = std::time::Instant::now();
+    let result = check(device, queue, CardHalf::Adder, ADDER_WAIT_MS);
+    let ms = began.elapsed().as_secs_f32() * 1000.0;
+    let kept = "the listed programs keep the longer way";
+    match result {
+        Ok((true, ..)) => {
+            tracing::info!("host: halves rounded by the adder have the console's bits, the listed programs take it (LARP_HALF_ADDER, checked in {ms:.1} ms)");
+            true
+        }
+        Ok((.., first)) => {
+            tracing::warn!("host: halves rounded by the adder differ on this card, first at input {first:?}: {kept} (LARP_HALF_ADDER, checked in {ms:.1} ms)");
+            false
+        }
+        Err(e) => {
+            tracing::warn!("host: rounding of halves by the adder could not be checked, {e}: {kept} (LARP_HALF_ADDER, {ms:.1} ms)");
+            false
+        }
+    }
+}
+
+/// Whether each part gives the console's bits (to nearest, toward zero, half math), and the first input
+/// at which rounding to nearest does not. `wait_ms`: how long the card is waited for.
+type Checked = (bool, bool, bool, Option<usize>);
+
+fn check(device: &ID3D12Device, queue: &ID3D12CommandQueue, how: CardHalf, wait_ms: u32) -> Result<Checked> {
     let (program, expected) = larp_shader::emit::half_check::program(how);
     let size = 16 * expected.len() as u64;
     // SAFETY: every object lives until the fence below has passed; the readback is mapped
@@ -88,7 +134,14 @@ fn check(device: &ID3D12Device, queue: &ID3D12CommandQueue, how: CardHalf) -> Re
         list.Close()?;
         queue.ExecuteCommandLists(&[Some(list.cast()?)]);
         queue.Signal(&fence, 1)?;
-        fence.SetEventOnCompletion(1, HANDLE::default())?;
+        let event = CreateEventW(None, false, false, None)?;
+        let waited = fence.SetEventOnCompletion(1, event).map(|()| WaitForSingleObject(event, wait_ms));
+        if !matches!(waited, Ok(w) if w == WAIT_OBJECT_0) {
+            // The card may still be at it: what it works with stays for the rest of the run, the event too.
+            std::mem::forget((root, pso, output, readback, allocator, list, fence));
+            return Err(waited.err().unwrap_or_else(|| Error::new(E_FAIL, "the card did not answer in time")));
+        }
+        let _ = CloseHandle(event);
         device.GetDeviceRemovedReason()?;
         let mut mapped = std::ptr::null_mut();
         readback.Map(0, Some(&D3D12_RANGE { Begin: 0, End: size as usize }), Some(&mut mapped))?;
@@ -98,12 +151,14 @@ fn check(device: &ID3D12Device, queue: &ID3D12CommandQueue, how: CardHalf) -> Re
         let mode_ok = |mask: u32| got.iter().zip(&expected).all(|(g, e)| g[0] & mask == e[0] & mask && g[1] & mask == e[1] & mask);
         let (nearest, toward_zero) = (mode_ok(0xFFFF_0000), mode_ok(0xFFFF));
         let half_math = got.iter().zip(&expected).all(|(g, e)| g[2] == e[2]);
-        if !(nearest && toward_zero && half_math)
+        if how != CardHalf::Adder
+            && !(nearest && toward_zero && half_math)
             && let Some((i, (g, e))) = got.iter().zip(&expected).enumerate().find(|(_, (g, e))| g != e)
         {
             tracing::info!(?how, input = i, got = ?g, expected = ?e, "half conversion check: first difference");
         }
-        Ok((nearest, toward_zero, half_math))
+        let wrong = |(g, e): (&[u32; 3], &[u32; 3])| (g[0] ^ e[0]) & 0xFFFF_0000 != 0 || (g[1] ^ e[1]) & 0xFFFF_0000 != 0;
+        Ok((nearest, toward_zero, half_math, got.iter().zip(&expected).position(wrong)))
     }
 }
 
@@ -157,10 +212,13 @@ mod tests {
             let queue: ID3D12CommandQueue = device
                 .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() })
                 .unwrap();
-            for how in [super::CardHalf::All, super::CardHalf::Remainder, super::CardHalf::Normals] {
-                let r = super::check(&device, &queue, how).unwrap();
-                println!("native halves {native}; {how:?}: nearest, toward zero, half math: {r:?}");
+            for how in [super::CardHalf::All, super::CardHalf::Remainder, super::CardHalf::Normals, super::CardHalf::Adder] {
+                let r = super::check(&device, &queue, how, super::INFINITE).unwrap();
+                println!("native halves {native}; {how:?}: nearest, toward zero, half math, first wrong: {r:?}");
             }
+            // A card that is not waited for: an answer or none, and it goes on working.
+            println!("no wait: {:?}", super::check(&device, &queue, super::CardHalf::Adder, 0));
+            assert!(super::check(&device, &queue, super::CardHalf::Adder, super::ADDER_WAIT_MS).is_ok());
         }
     }
 }

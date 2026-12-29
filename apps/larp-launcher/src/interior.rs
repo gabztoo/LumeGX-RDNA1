@@ -91,6 +91,199 @@ fn monitor(p: &egui::Painter, pt: Pos2, mode: usize, tone: Color32) {
     }
 }
 #[cfg(test)]
+mod small_card_advice {
+    use super::*;
+
+    /// What takes a small card's memory is told of beside its choices, on such a card alone, and nothing is changed.
+    #[test]
+    fn it_is_shown_only_on_a_card_known_to_be_small() {
+        let dir = std::env::temp_dir().join(format!("larp-small-card-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ctx = egui::Context::default();
+        fonts(&ctx);
+        style(&ctx);
+        let mut app = App::new(Root::at(&dir), Some("en".into()), None);
+        app.hw_rx = None;
+        let card = |vram_gb| Hardware { gpu: "AMD Radeon RX 5600 XT".into(), vram_gb, screen_w: 1920, screen_h: 1080, hz: 60, ram_gb: 16., cpu_cores: 8, cpu_threads: 16, card_refused: false, refused: Vec::new(), too_old: None, driver: None };
+        app.s.set("frame_generation", "mvfg 2x");
+        app.s.set("upscaler", "fsr native");
+        for (hw, told) in [(Some(card(6.)), true), (Some(card(4.)), true), (Some(card(8.)), false), (Some(card(0.)), false), (None, false)] {
+            app.hw = hw;
+            let mut texts = Vec::new();
+            for _ in 0..3 {
+                let input = egui::RawInput { screen_rect: Some(area(0., 0., 1200., 4000.)), ..Default::default() };
+                let mut out = ctx.run_ui(input, |ui| app.page_quality(ui));
+                out.textures_delta.clear();
+                texts = out.shapes.into_iter().filter_map(|s| if let egui::Shape::Text(t) = s.shape { Some(t.galley.text().to_owned()) } else { None }).collect();
+            }
+            for key in ["small_card_upscaler", "small_card_framegen"] {
+                assert_eq!(texts.iter().any(|t| t == app.t(key)), told, "{key}, {:?} GB", app.hw.as_ref().map(|h| h.vram_gb));
+            }
+            assert_eq!((app.s.get("frame_generation"), app.s.get("upscaler")), ("mvfg 2x", "fsr native"));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// In every language's own table, not only in English behind it.
+    #[test]
+    fn it_is_there_in_every_language() {
+        for key in ["small_card_upscaler", "small_card_framegen", "rec_small_card"] {
+            let all: std::collections::HashSet<_> = Lang::ALL.iter().map(|&l| text(l, key)).collect();
+            assert_eq!(all.len(), Lang::ALL.len(), "{key}");
+            assert!(!all.contains(key));
+        }
+    }
+}
+
+#[cfg(test)]
+mod rebar_check {
+    use super::*;
+
+    /// Status says how ReBAR stands, with what to do about it above; the button is Developer Mode's alone.
+    #[test]
+    fn it_is_told_in_status_with_what_to_do() {
+        use system::Rebar;
+        let dir = std::env::temp_dir().join(format!("larp-rebar-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ctx = egui::Context::default();
+        fonts(&ctx);
+        style(&ctx);
+        let mut app = App::new(Root::at(&dir), Some("en".into()), None);
+        (app.hw, app.hw_rx) = (None, None);
+        let states = [Rebar::On, Rebar::Unchecked, Rebar::Off, Rebar::DeveloperMode, Rebar::Bios, Rebar::Rx5000, Rebar::OldCard, Rebar::OtherDll("dxgi.dll".into())];
+        for told in states.into_iter().map(Some).chain([None]) {
+            app.rebar = Some((told.clone(), format!("{}\n", app.s.get("extra"))));
+            let mut texts = Vec::new();
+            for _ in 0..3 {
+                let input = egui::RawInput { screen_rect: Some(area(0., 0., 1200., 4000.)), ..Default::default() };
+                let mut out = ctx.run_ui(input, |ui| {
+                    app.rebar_hint(ui);
+                    app.status(ui);
+                });
+                out.textures_delta.clear();
+                texts = out.shapes.into_iter().filter_map(|s| if let egui::Shape::Text(t) = s.shape { Some(t.galley.text().to_owned()) } else { None }).collect();
+            }
+            let shown = |t: &str| texts.iter().any(|x| x == t);
+            assert_eq!(shown(app.t("st_rebar")), told.is_some(), "{told:?}");
+            assert_eq!(shown(app.t("b_open")), told == Some(Rebar::DeveloperMode), "{told:?}");
+            assert_eq!(shown(app.t("rebar_unchecked")), told == Some(Rebar::Unchecked), "{told:?}");
+            if let Some(advice) = told.as_ref().and_then(|t| t.advice(Lang::En)) {
+                assert!(shown(&advice), "{told:?}");
+            }
+            assert_eq!(app.rebar.as_ref().map(|(t, _)| t), Some(&told), "not looked at again");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod cache_line {
+    use super::*;
+    use crate::cachesize::Size;
+
+    const GB: u64 = 1 << 30;
+
+    fn texts(ctx: &egui::Context, app: &mut App, click: Option<Pos2>) -> Vec<(String, Pos2)> {
+        let events = click.map_or(vec![], |pos| {
+            let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+            vec![egui::Event::PointerMoved(pos), button(true), button(false)]
+        });
+        let input = egui::RawInput { screen_rect: Some(area(0., 0., 1200., 4000.)), events, ..Default::default() };
+        let mut out = ctx.run_ui(input, |ui| {
+            app.cache_hint(ui);
+            app.status(ui);
+        });
+        out.textures_delta.clear();
+        out.shapes.into_iter().filter_map(|s| if let egui::Shape::Text(t) = s.shape { Some((t.galley.text().to_owned(), t.pos)) } else { None }).collect()
+    }
+
+    /// The line is there only for a large cache, says what is old, and its button asks: the old ones
+    /// first, all of them only by its own question. No look runs in the window's own thread.
+    #[test]
+    fn a_large_cache_has_a_line_with_a_question_and_nothing_goes_by_itself() {
+        let dir = std::env::temp_dir().join(format!("larp-cache-line-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ctx = egui::Context::default();
+        fonts(&ctx);
+        style(&ctx);
+        let mut app = App::new(Root::at(&dir), Some("en".into()), None);
+        (app.hw, app.hw_rx) = (None, None);
+        app.root.layer = Some(paths::Layer { exe: dir.join("larp.exe"), bin: dir.clone(), replace: None, home: dir.clone() });
+        for (size, line, old) in [
+            (Size { all: 3 * GB, old: GB }, None, true),
+            (Size { all: 9 * GB, old: 0 }, Some("Shader cache: about 9.0 GB"), false),
+            (Size { all: 5 * GB, old: 3 * GB }, Some("Shader cache: about 5.0 GB, of which about 3.0 GB are no longer needed"), true),
+        ] {
+            app.dialogs.clear();
+            app.cache = Some(services::CacheLook { filled: true, size: Some(size), free: None });
+            texts(&ctx, &mut app, None);
+            let shown = texts(&ctx, &mut app, None);
+            assert_eq!(shown.iter().find(|(t, _)| t.contains("GB")).map(|(t, _)| t.as_str()), line);
+            assert!(app.cache_rx.is_none(), "known: not looked at again");
+            let button = shown.iter().find(|(t, _)| t == app.t("b_clear")).map(|&(_, pos)| pos);
+            assert_eq!(button.is_some(), line.is_some());
+            if let Some(pos) = button {
+                texts(&ctx, &mut app, Some(pos + vec2(4., 4.)));
+                assert_eq!(app.dialogs.len(), 1, "the button asks");
+                assert!(app.task.is_none(), "and nothing goes before the answer");
+                app.dialogs.clear();
+            }
+            app.ask_clear();
+            let d = app.dialogs.pop_front().unwrap();
+            if paths::game_running() {
+                continue;
+            }
+            assert_eq!(matches!(d.yes, Then::ClearOld), old);
+            assert_eq!(matches!(d.three, Some((_, Then::AskClear))), old);
+            assert_eq!(matches!(d.yes, Then::ClearCache), !old);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn no_look_goes_on_beside_a_game() {
+        let dir = std::env::temp_dir().join(format!("larp-cache-game-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ctx = egui::Context::default();
+        let mut app = App::new(Root::at(&dir), Some("en".into()), None);
+        app.root.layer = Some(paths::Layer { exe: dir.join("larp.exe"), bin: dir.clone(), replace: None, home: dir.clone() });
+        let stopped = |app: &App| app.cache_stop.load(std::sync::atomic::Ordering::Relaxed);
+        // One found running, and one just started from here.
+        for own in [false, true] {
+            app.forget_cache();
+            (app.game_was_running, app.game_rx) = (false, None);
+            app.look_at_cache(&ctx);
+            assert!(app.cache_rx.is_some() && !stopped(&app), "no game: looked at");
+            let (_game, rx) = channel();
+            if own { app.game_rx = Some(rx) } else { app.game_was_running = true }
+            app.look_at_cache(&ctx);
+            assert!(app.cache_rx.is_none() && stopped(&app), "ended with the game's start");
+            app.look_at_cache(&ctx);
+            assert!(app.cache_rx.is_none(), "and none begun beside it");
+        }
+        // What was known stays shown while it runs.
+        app.cache = Some(services::CacheLook { filled: true, size: None, free: None });
+        app.end_cache_look();
+        app.look_at_cache(&ctx);
+        assert!(app.cache.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn its_words_are_in_every_language() {
+        for key in ["b_clear_all", "b_clear_old", "b_clear_stop", "cache_size", "cache_size_old", "m_clear_old", "m_clear_old_done"] {
+            let all: std::collections::HashSet<_> = Lang::ALL.iter().map(|&l| text(l, key)).collect();
+            // (The two Chinese may share a word, and German and Spanish a number's.)
+            assert!(all.len() >= 8 && !all.contains(key), "{key}: {all:?}");
+        }
+    }
+}
+
+#[cfg(test)]
 mod rate_slider {
     use super::*;
 
@@ -131,6 +324,115 @@ mod rate_slider {
         assert_eq!(app.s.get("frame_generation"), "mvfg 4x", "let go");
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// The real frame cap by the mouse and by the arrow keys: every rate, and off at the start.
+    #[test]
+    fn the_real_frame_cap_takes_every_rate() {
+        let dir = std::env::temp_dir().join(format!("larp-realcap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut app = App::new(Root::at(&dir), Some("en".into()), None);
+        let ctx = egui::Context::default();
+        fonts(&ctx);
+        let mut time = 0.;
+        let mut frame = |app: &mut App, events: Vec<egui::Event>| {
+            time += 0.05;
+            let input = egui::RawInput { time: Some(time), screen_rect: Some(area(0., 0., 800., 200.)), events, ..Default::default() };
+            ctx.run_ui(input, |ui| app.cap_slider(ui, area(20., 20., 708., 64.))).textures_delta.clear();
+        };
+        let button = |x: f32, pressed| egui::Event::PointerButton { pos: pos2(x, 50.), button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        let moved = |x: f32| egui::Event::PointerMoved(pos2(x, 50.));
+        // (A held key comes as presses that repeat.)
+        let key = |key, repeat| egui::Event::Key { key, physical_key: None, pressed: true, repeat, modifiers: Default::default() };
+        frame(&mut app, vec![]);
+        assert_eq!(app.s.get("real_frame_cap"), "off", "drawn, not changed");
+        // The track: from 282 to 702. Held at its start, dragged past its end and back.
+        frame(&mut app, vec![moved(284.)]);
+        frame(&mut app, vec![button(284., true)]);
+        frame(&mut app, vec![moved(790.)]);
+        assert_eq!(app.s.get("real_frame_cap"), "60");
+        frame(&mut app, vec![moved(200.)]);
+        assert_eq!(app.s.get("real_frame_cap"), "off");
+        frame(&mut app, vec![button(200., false)]);
+        frame(&mut app, vec![]);
+        for want in play::REAL_CAPS {
+            frame(&mut app, vec![key(egui::Key::ArrowRight, want > 15)]);
+            assert_eq!(app.s.get("real_frame_cap"), want.to_string());
+        }
+        frame(&mut app, vec![key(egui::Key::ArrowRight, true)]);
+        assert_eq!(app.s.get("real_frame_cap"), "60", "its end");
+        for want in play::REAL_CAPS.rev().skip(1) {
+            frame(&mut app, vec![key(egui::Key::ArrowLeft, true)]);
+            assert_eq!(app.s.get("real_frame_cap"), want.to_string());
+        }
+        frame(&mut app, vec![key(egui::Key::ArrowLeft, true)]);
+        frame(&mut app, vec![key(egui::Key::ArrowLeft, true)]);
+        assert_eq!(app.s.get("real_frame_cap"), "off");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The render size's slider and the upscaler's list are one value: a mode's percentage is the mode by its name, the
+    /// upscaler stays, and with the game's own anti-aliasing there is no slider.
+    #[test]
+    fn the_render_size_is_the_upscalers_mode_or_its_own() {
+        let dir = std::env::temp_dir().join(format!("larp-rendersize-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut app = App::new(Root::at(&dir), Some("en".into()), None);
+        let ctx = egui::Context::default();
+        fonts(&ctx);
+        let mut time = 0.;
+        let mut frame = |app: &mut App, events: Vec<egui::Event>| {
+            time += 0.05;
+            let input = egui::RawInput { time: Some(time), screen_rect: Some(area(0., 0., 800., 200.)), events, ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| app.size_slider(ui));
+            out.textures_delta.clear();
+            out.shapes.iter().filter_map(|s| if let egui::Shape::Text(t) = &s.shape { Some((t.galley.text().to_owned(), t.visual_bounding_rect())) } else { None }).collect::<Vec<_>>()
+        };
+        app.s.set("upscaler", "game taa");
+        assert!(frame(&mut app, vec![]).is_empty());
+        app.s.set("upscaler", "xess quality");
+        let seen = frame(&mut app, vec![]);
+        assert_eq!(app.s.get("upscaler"), "xess quality", "drawn, not changed");
+        assert_eq!(seen.iter().filter(|(t, _)| t == "67%").count(), 2, "its value and its mark: {seen:?}");
+        // Pressed on a mark: the mode of that name.
+        let mark = seen.iter().find(|(t, _)| t == "58%").unwrap().1.center() - vec2(0., 17.);
+        frame(&mut app, vec![egui::Event::PointerMoved(mark)]);
+        for pressed in [true, false] {
+            frame(&mut app, vec![egui::Event::PointerButton { pos: mark, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() }]);
+        }
+        frame(&mut app, vec![]);
+        assert_eq!(app.s.get("upscaler"), "xess balanced");
+        // And tuned from there by the arrows, through every size to both ends.
+        let key = |key| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() };
+        for n in 59..=100 {
+            frame(&mut app, vec![key(egui::Key::ArrowRight)]);
+            assert_eq!(app.s.get("upscaler"), format!("xess {}", crate::profiles::mode_at(n)));
+        }
+        for n in (33..100).rev().chain([33]) {
+            frame(&mut app, vec![key(egui::Key::ArrowLeft)]);
+            assert_eq!(app.s.get("upscaler"), format!("xess {}", crate::profiles::mode_at(n)));
+        }
+        for key in ["render_size", "render_size_note"] {
+            let all: std::collections::HashSet<_> = Lang::ALL.iter().map(|&l| text(l, key)).collect();
+            assert_eq!(all.len(), Lang::ALL.len(), "{key}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+/// What a slider over a row of places is ([`App::track`]).
+struct Track {
+    id: &'static str,
+    /// The keys of its name and of the text beside the mouse.
+    label: &'static str,
+    note: &'static str,
+    glyph: &'static str,
+    /// The last place; the first is 0.
+    end: u32,
+    /// The first place is off.
+    off: bool,
+    /// The places marked under the track, and their names.
+    marks: Vec<(u32, String)>,
 }
 impl App {
     /// The one accent of every settings page.
@@ -215,6 +517,81 @@ impl App {
         if !rate.is_empty() && choice != self.s.get("frame_generation") {
             self.s.set("frame_generation", &choice);
         }
+    }
+    /// The real frame cap: off at the track's start, then every rate from 15 to 60.
+    fn cap_slider(&mut self, ui: &egui::Ui, r: Rect) {
+        const KEY: &str = "real_frame_cap";
+        // Its place on the track, 0 for off.
+        let (first, last) = (*play::REAL_CAPS.start(), *play::REAL_CAPS.end());
+        let was = self.s.get(KEY).parse::<u32>().map_or(0, |n| n.clamp(first, last) - first + 1);
+        let off = self.t("v_off_f");
+        let mut marks = vec![(0, off.to_owned())];
+        marks.extend([20, 30, 40, 50, 60].map(|n| (n - first + 1, n.to_string())));
+        let track = Track { id: "real_cap", label: "real_cap", note: "real_cap_note", glyph: "\u{e9d9}", end: last - first + 1, off: true, marks };
+        let shown = |at| if at == 0 { off.to_owned() } else { format!("{} FPS", first + at - 1) };
+        let at = self.track(ui, r, &track, was, shown);
+        if at != was {
+            self.s.set(KEY, if at == 0 { "off".to_owned() } else { (first + at - 1).to_string() });
+        }
+    }
+    /// The upscaler's render size in percent, the same value as the list over it has: a mode moves the slider, and off
+    /// the modes' marks the list reads custom. Not there with the game's own anti-aliasing.
+    fn size_slider(&mut self, ui: &mut egui::Ui) {
+        let Some((kind, percent)) = self.s.get("upscaler").split_once(' ').and_then(|(kind, mode)| Some((kind.to_owned(), profiles::mode_percent(mode)?))) else {
+            return;
+        };
+        let r = slot(ui, 64.);
+        let (first, last) = (*profiles::PERCENTS.start(), *profiles::PERCENTS.end());
+        let marks = profiles::MODE_PERCENTS.map(|n| (n - first, format!("{n}%"))).to_vec();
+        let track = Track { id: "render_size", label: "render_size", note: "render_size_note", glyph: "\u{e740}", end: last - first, off: false, marks };
+        let at = self.track(ui, r, &track, percent - first, |at| format!("{}%", first + at));
+        if at + first != percent {
+            self.s.set("upscaler", format!("{kind} {}", profiles::mode_at(first + at)));
+        }
+    }
+    /// A slider with a place for every value, `was` the one it has; the one it is moved to. Dragged or pressed with
+    /// the mouse, and one step at a time by the arrow keys, which repeat while held.
+    fn track(&self, ui: &egui::Ui, r: Rect, of: &Track, was: u32, shown: impl Fn(u32) -> String) -> u32 {
+        let tone = self.color();
+        let p = ui.painter();
+        let end = of.end;
+        let mut at = was;
+        let whole = ui.interact(r, ui.scope_id().with(of.id), Sense::hover());
+        panel(p, r, tone, false, whole.contains_pointer());
+        whole.on_hover_text(self.t(of.note));
+        let cy = r.center().y;
+        center(p, pos2(r.left() + 26., cy), of.glyph, icon(15.), tone);
+        let x = r.left() + 50.;
+        fit(p, area(x, cy - 21., 190., 18.), Align2::LEFT_CENTER, self.t(of.label), face("semibold", 12.5), c::SUB());
+        let track = Rect::from_min_max(pos2(x + 212., cy - 7.), pos2(r.right() - 26., cy - 2.));
+        let place = |n: u32| track.left() + track.width() * n as f32 / end as f32;
+        let grab = ui
+            .interact(track.expand2(vec2(12., 18.)), ui.scope_id().with((of.id, "track")), Sense::click_and_drag())
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        if grab.dragged() || grab.clicked() {
+            grab.request_focus();
+            if let Some(to) = grab.interact_pointer_pos() {
+                at = (((to.x - track.left()) / track.width()).clamp(0., 1.) * end as f32).round() as u32;
+            }
+        }
+        if grab.has_focus() {
+            // Else the arrows would go on to the next control.
+            ui.memory_mut(|m| m.set_focus_lock_filter(grab.id, egui::EventFilter { horizontal_arrows: true, ..Default::default() }));
+            let (up, down) = ui.input(|i| (i.num_presses(egui::Key::ArrowRight) as u32, i.num_presses(egui::Key::ArrowLeft) as u32));
+            at = (at + up).saturating_sub(down).min(end);
+        }
+        p.rect_filled(track, 2.5, c::OFF());
+        for (n, name) in &of.marks {
+            center(p, pos2(place(*n), track.bottom() + 15.), name, face("semibold", 11.), if at == *n { c::WHITE } else { c::SUB() });
+        }
+        let lit = at > 0 || !of.off;
+        let knob = pos2(place(at), track.center().y);
+        p.rect_filled(Rect::from_min_max(track.min, pos2(knob.x, track.bottom())), 2.5, tone);
+        let f = ease_hover(&grab).max(if grab.has_focus() { 1. } else { 0. });
+        p.circle_filled(knob, 8. + 1.5 * f, if lit { tone } else { c::OFF() });
+        p.circle_filled(knob, 5.5 + 1.5 * f, if lit { c::WHITE } else { c::SUB() });
+        fit(p, area(x, cy - 2., 190., 24.), Align2::LEFT_CENTER, &shown(at), face("head", 16.), c::WHITE);
+        at
     }
     fn choose(
         &mut self,
@@ -626,8 +1003,23 @@ impl App {
         }
         self.pad(ui);
         self.group(ui, self.t("grp_status"));
-        self.developer_hint(ui);
+        self.rebar_hint(ui);
+        self.cache_hint(ui);
         self.status(ui);
+        if let Some(found) = self.hw.as_ref().and_then(|hw| hw.driver.clone()) {
+            ui.add_space(8.);
+            let word = match found.level {
+                drivers::Level::TooOld => self.t("drv_too_old"),
+                drivers::Level::Old => self.t("drv_old"),
+                drivers::Level::Recent => self.t("drv_recent"),
+                drivers::Level::Unknown => "",
+            };
+            let line = [found.driver.maker.name(), &found.version(), word].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("   ·   ");
+            let row = slot(ui, 65.);
+            if self.action(ui, row, "driver", (self.t("drv_name"), &line), "\u{e7f4}", true) {
+                paths::open(found.driver.maker.page());
+            }
+        }
         self.pad(ui);
         self.group(ui, self.t("console"));
         self.options(
@@ -663,42 +1055,58 @@ impl App {
         let row = slot(ui, 70.);
         self.choose(ui, row, "language", ("game_language", "game_language_note"), "\u{e774}", true);
     }
-    /// A quiet line on Windows before 24H2 with Developer Mode off, and a button to Windows' own
-    /// page for it (see `system::developer_mode_hint`). Takes no room elsewhere.
-    fn developer_hint(&mut self, ui: &mut egui::Ui) {
-        let back = ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(true))));
-        let extra = self.s.get("extra");
-        if back || self.dev_hint.as_ref().is_none_or(|(_, by)| by != extra) {
-            self.dev_hint = Some((system::developer_mode_hint(extra), extra.to_owned()));
-        }
-        if !matches!(self.dev_hint, Some((true, _))) {
-            return;
-        }
-        let button = 84.;
-        let galley = ui.painter().layout(self.t("dev_mode").to_owned(), desc(), c::BANNER_TEXT(), ui.available_width() - 44. - button - 24.);
+    /// A quiet line above Status with what there is to say, and a button where `button` names one:
+    /// whether it was clicked.
+    fn quiet_line(&self, ui: &mut egui::Ui, text: String, button: Option<(&str, &str, f32)>) -> Option<egui::Response> {
+        let wide = button.map_or(0., |b| b.2);
+        let galley = ui.painter().layout(text, desc(), c::BANNER_TEXT(), ui.available_width() - 44. - wide - 24.);
         let r = slot(ui, (galley.size().y + 22.).max(48.));
         let p = ui.painter();
         panel(p, r, self.color(), false, false);
         center(p, pos2(r.left() + 20., r.center().y), "\u{e946}", icon(12.), c::SUB());
         p.galley(pos2(r.left() + 39., r.center().y - galley.size().y / 2.), galley, c::BANNER_TEXT());
-        let open = area(r.right() - button - 7., r.center().y - 17., button, 34.);
-        let res = hit(ui, open, "developer_mode").on_hover_text("ms-settings:developers");
+        let (id, label, wide) = button?;
+        let open = area(r.right() - wide - 7., r.center().y - 17., wide, 34.);
+        let res = hit(ui, open, id);
         p.rect_filled(open, 7., if res.hovered() { c::FIELD_HOVER() } else { c::FIELD() });
-        center(p, open.center(), self.t("b_open"), face("semibold", 13.), c::TEXT());
-        if res.clicked() {
+        center(p, open.center(), label, face("semibold", 13.), c::TEXT());
+        Some(res)
+    }
+    /// A quiet line where the shader cache has become large, with the button that asks what to delete.
+    /// Nothing is deleted by itself. Takes no room elsewhere.
+    fn cache_hint(&mut self, ui: &mut egui::Ui) {
+        self.look_at_cache(ui.ctx());
+        let Some(look) = self.cache.filter(|_| self.task.is_none()) else { return };
+        let Some(size) = look.size.filter(|s| s.worth_a_word(look.free)) else { return };
+        let text = format!("{}: {}", self.t("st_cache"), self.cache_words(&size));
+        if self.quiet_line(ui, text, Some(("clear_cache", self.t("b_clear"), 104.))).is_some_and(|res| res.clicked()) {
+            self.ask_clear();
+        }
+    }
+    /// A quiet line where ReBAR is not in use, with what to do about it; where that is Windows' Developer
+    /// Mode, a button to Windows' own page for it (see `system::rebar`). Takes no room elsewhere.
+    fn rebar_hint(&mut self, ui: &mut egui::Ui) {
+        let back = ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(true))));
+        let extra = self.s.get("extra");
+        // (The card is read on a thread of its own, and may be known only later.)
+        let card = self.hw.as_ref().map_or("", |h| h.gpu.as_str());
+        let by = format!("{extra}\n{card}");
+        if back || self.rebar.as_ref().is_none_or(|(_, was)| *was != by) {
+            let log = self.root.layer.as_ref().and_then(services::log_head);
+            self.rebar = Some((system::rebar(log.as_deref(), extra, card), by));
+        }
+        let Some((Some(rebar), _)) = &self.rebar else { return };
+        let Some(advice) = rebar.advice(self.lang) else { return };
+        let button = (*rebar == system::Rebar::DeveloperMode).then(|| ("developer_mode", self.t("b_open"), 84.));
+        let res = self.quiet_line(ui, advice, button).map(|res| res.on_hover_text("ms-settings:developers"));
+        if res.is_some_and(|res| res.clicked()) {
             paths::open("ms-settings:developers");
         }
     }
     fn status(&mut self, ui: &mut egui::Ui) {
         let layer = self.root.layer.clone();
         let l = layer.as_ref();
-        if self.cache_filled.is_none()
-            && let Some(layer) = l
-        {
-            // The two folders a start fills; the others hold a file or two whatever was compiled.
-            let cache = layer.home.join("cache");
-            self.cache_filled = Some(["shaders", "pipelines"].iter().any(|d| paths::holds_files(&cache.join(d))));
-        }
+        self.look_at_cache(ui.ctx());
         #[derive(Clone, Copy, PartialEq)]
         enum Dot {
             Good,
@@ -875,6 +1283,20 @@ impl App {
                 Some(deps::Set::Xess),
             ));
         }
+        if self.extension_tier().is_some() {
+            rows.push(match l.and_then(|l| rdnative::installed(&l.bin)) {
+                Some(have) => ("rdn_name", Dot::Good, format!("{}  ·  {}", have.version, self.t(if self.s.on("rdnative") { "on" } else { "off" })), self.t("rdn_note").to_owned(), None),
+                None => ("rdn_name", Dot::Offer, self.t("rdn_missing").to_owned(), String::new(), Some(deps::Set::RdNative)),
+            });
+        }
+        if let Some((Some(rebar), _)) = &self.rebar {
+            let (dot, value) = match rebar {
+                system::Rebar::On => (Dot::Good, "on"),
+                system::Rebar::Unchecked => (Dot::Offer, "rebar_unchecked"),
+                _ => (Dot::Offer, "off"),
+            };
+            rows.push(("st_rebar", dot, self.t(value).to_owned(), rebar.advice(self.lang).unwrap_or_default(), None));
+        }
         let dir = self.s.get("game_dir").trim().to_owned();
         let game = match self.game_state() {
             GameExe::Ok => (Dot::Good, self.t("game_ok").to_owned()),
@@ -894,14 +1316,17 @@ impl App {
             ),
         };
         rows.push(("st_game", game.0, game.1, dir, None));
-        match (l, self.cache_filled) {
-            (Some(layer), Some(filled)) => rows.push((
-                "st_cache",
-                Dot::Good,
-                self.t(if filled { "cache_ready" } else { "cache_empty" }).to_owned(),
-                layer.home.join("cache").display().to_string(),
-                None,
-            )),
+        match (l, self.cache) {
+            (Some(layer), look) => {
+                let size = look.and_then(|c| c.size).map(|s| self.cache_words(&s));
+                let value = self.clearing().unwrap_or_else(|| match look {
+                    None => "…".to_owned(),
+                    Some(c) => self.t(if c.filled { "cache_ready" } else { "cache_empty" }).to_owned(),
+                });
+                let place = layer.home.join("cache").display().to_string();
+                let tip = size.map_or_else(|| place.clone(), |size| format!("{size}\n{place}"));
+                rows.push(("st_cache", Dot::Good, value, tip, None));
+            }
             _ => rows.push(("st_cache", Dot::Bad, "-".to_owned(), String::new(), None)),
         }
         let busy = self.task.is_some();
@@ -990,6 +1415,7 @@ impl App {
                         deps::Set::Dlss => paths::DLSS_PAGE,
                         deps::Set::Xess => paths::XESS_PAGE,
                         deps::Set::Helixsr | deps::Set::PresetK | deps::Set::HelixFsr => paths::HELIXSR_PAGE,
+                        deps::Set::RdNative => rdnative::PAGE,
                     };
                     if can && res.clicked() {
                         get = Some(*source);
@@ -1003,6 +1429,7 @@ impl App {
                                 deps::Set::Helixsr if play::helix_fg_missing(l) => "get_it_tip",
                                 deps::Set::Helixsr => "helixsr_tip",
                                 deps::Set::PresetK => "presetk_tip",
+                                deps::Set::RdNative => "rdn_note",
                                 _ => "get_it_tip",
                             })
                         )
@@ -1048,6 +1475,8 @@ impl App {
             if set == deps::Set::Helixsr && play::helix_fg_missing(self.root.layer.as_ref()) {
                 // Nothing is built: a file of a program the player has agreed to already.
                 self.start_task(Work::Deps(vec![set]));
+            } else if set == deps::Set::RdNative {
+                self.get_extension();
             } else if set == deps::Set::Helixsr || set == deps::Set::PresetK {
                 // Someone else's program, NVIDIA's DLL under NVIDIA's license, a long build: asked first.
                 let key = if set == deps::Set::PresetK { "m_presetk" } else { "m_helixsr" };
@@ -1123,6 +1552,9 @@ impl App {
             ],
             self.t("rate_note"),
         );
+        let row = slot(ui, 64.);
+        self.cap_slider(ui, row);
+        self.pad(ui);
         self.group(ui, self.t("exposure"));
         let mut step = (self.s.get("exposure").parse::<f32>().unwrap_or(0.) * 10.).round() as i32;
         let r = slot(ui, 82.);
@@ -1225,6 +1657,16 @@ impl App {
             self.s.set(key, value);
         }
     }
+    /// Whether the card is known to have little memory: what takes some of it is told of beside its choice.
+    fn small_card(&self) -> bool {
+        self.hw.as_ref().is_some_and(|h| h.vram_gb > 0. && h.vram_gb < profiles::SMALL_CARD_GB)
+    }
+
+    /// Whether the game runs with simple lighting where the choice is `value`.
+    pub(crate) fn light_is_simple(&self, value: &str) -> bool {
+        value == "on" || value == "auto" && self.small_card()
+    }
+
     fn page_quality(&mut self, ui: &mut egui::Ui) {
         let fsr = play::has_fsr(self.root.layer.as_ref());
         let host = self.profile_host();
@@ -1289,13 +1731,22 @@ impl App {
             "\u{e9d9}",
             uses_fsr,
         );
-        // Each row only where it does something. Another generator has its rate in its name.
-        if uses_fsr && self.s.get("frame_generation").starts_with("mvfg ") {
+        self.size_slider(ui);
+        if self.small_card() {
+            banner(ui, self.t("small_card_upscaler"), false);
+        }
+        if self.small_card() {
+            banner(ui, self.t("small_card_framegen"), false);
+        }
+        // With frame generation off too, so that it is found; another generator has its rate in its name.
+        if uses_fsr && (self.s.get("frame_generation") == "off" || self.s.get("frame_generation").starts_with("mvfg ")) {
             let row = slot(ui, 64.);
             self.rate_slider(ui, row);
-            if let Some(fps) = self.s.get("frame_generation").strip_prefix("mvfg auto ").map(str::to_owned) {
-                banner(ui, &fmt(self.t("fg_rate_auto"), &[&fps]), false);
-            }
+        }
+        // (Not of FSR's where AMD's DLL runs FSR 4's: a rate kept from another card is 2x there.)
+        let whole = self.hw.as_ref().is_some_and(|hw| crate::system::fsr4_frames(&hw.gpu));
+        if uses_fsr && let Some((by @ ("mvfg" | "fsr"), fps)) = self.s.get("frame_generation").split_once(" auto ") && !(by == "fsr" && whole) {
+            banner(ui, &fmt(self.t("fg_rate_auto"), &[fps]), false);
         }
         if !self.has_rtx && play::helixsr_k_dll(self.root.layer.as_ref()).is_some() {
             if self.s.get("upscaler").starts_with("dlss ") {
@@ -1315,6 +1766,9 @@ impl App {
             if versions {
                 self.choose(ui, cell(row, 1, n), "fsr_version", ("fsr_version", "fsr_version_note"), "\u{e8b1}", true);
             }
+        }
+        if rdnative::on(&self.s, self.root.layer.as_ref()) {
+            banner(ui, self.t("rdn_native"), false);
         }
         if play::helix_fg_refused(&self.s, self.root.layer.as_ref()) {
             banner(ui, self.t("helixsr_fg_refused"), true);
@@ -1342,16 +1796,14 @@ impl App {
                 banner(ui, &fmt(self.t("fg_queue_dxgi"), &[dll]), true);
             }
         }
-        // Simple lighting: the layer ignores it where ray tracing is used.
+        // Simple lighting: with nothing chosen a card with little memory has it.
         let row = slot(ui, 64.);
-        self.switch(
-            ui,
-            cell(row, 0, 2),
-            "simple_light",
-            "simple_light",
-            "simple_light_note",
-            "\u{e706}",
-        );
+        let on = self.light_is_simple(self.s.get("simple_light"));
+        self.switch_value(ui, cell(row, 0, 2), "simple_light", "simple_light", "simple_light_note", "\u{e706}", on);
+        if self.s.get("simple_light") == "off" {
+            let vram = self.hw.as_ref().map(|h| h.vram_gb);
+            self.s.set("simple_light", play::no_simple_light(vram));
+        }
         self.choose(
             ui,
             cell(row, 1, 2),
@@ -1571,6 +2023,67 @@ impl App {
         ui.label(RichText::new(self.t("extra")).font(desc()).color(c::SUB()));
     }
 
+    /// RDNative: its download, then its switch and what else there is to do with it. Nothing on a card it is not offered on.
+    fn extension_group(&mut self, ui: &mut egui::Ui) {
+        let (Some(tier), Some(layer)) = (self.extension_tier(), self.root.layer.clone()) else { return };
+        self.pad(ui);
+        self.group(ui, self.t("rdn_name"));
+        let (checking, free) = (self.extension_rx.is_some(), self.task.is_none() && self.extension_rx.is_none());
+        if let Some(have) = rdnative::installed(&layer.bin) {
+            self.look_for_extension(true);
+            let row = slot(ui, 70.);
+            let was = self.s.on("rdnative");
+            self.switch(ui, cell(row, 0, 2), "rdnative", "rdn_use", "rdn_note", "\u{e950}");
+            if !was && self.s.on("rdnative") {
+                // On with its caution accepted and its check's yes.
+                self.s.set("rdnative", "off");
+                if free {
+                    self.turn_extension_on();
+                }
+            }
+            if self.action(ui, cell(row, 1, 2), "rdn_remove", (self.t("rdn_remove"), self.t("rdn_remove_note")), "\u{e74d}", free) {
+                self.ask(self.t("m_rdn_remove"), Kind::Question, Then::ExtensionRemove);
+            }
+            let row = slot(ui, 65.);
+            let version = format!("RDNative {}", have.version);
+            // (Taken only by a click.)
+            let newer = rdnative::newer(self.s.get("rdnative_newest"), &have).map(str::to_owned);
+            let name = newer.as_ref().map_or_else(|| self.t("rdn_update").to_owned(), |to| fmt(self.t("rdn_update_to"), &[to]));
+            if self.action(ui, cell(row, 0, 2), "rdn_update", (&name, &version), "\u{e895}", free && self.extension_look.is_none()) {
+                if newer.is_some() { self.get_extension() } else { self.look_for_extension(false) }
+            }
+            let licence = rdnative::licence(&layer);
+            if self.action(ui, cell(row, 1, 2), "rdn_licence", (self.t("rdn_licence"), self.t("rdn_licence_note")), "\u{e8a5}", licence.is_some())
+                && let Some(file) = licence
+            {
+                paths::open(&file.display().to_string());
+            }
+            if let Some(to) = newer {
+                banner(ui, &fmt(self.t("rdn_newer"), &[&to, &have.version]), false);
+            }
+        } else {
+            let row = slot(ui, 65.);
+            if self.action(ui, row, "rdn_get", (self.t("get_it"), self.t("rdn_missing")), "\u{e896}", free) {
+                self.get_extension();
+            }
+        }
+        if checking {
+            banner(ui, self.t("rdn_checking"), false);
+        } else if self.extension_busy()
+            && let Some(task) = &self.task
+        {
+            let p = task.progress.lock().map(|p| p.clone()).unwrap_or_default();
+            banner(ui, &format!("… {p}"), false);
+        }
+        banner(ui, self.t(if tier == rdnative::Tier::Tried { "rdn_tried" } else { "rdn_untested" }), tier == rdnative::Tier::Untested);
+        if rdnative::on(&self.s, Some(&layer)) {
+            let own = rdnative::overridden(&self.s);
+            if !own.is_empty() {
+                banner(ui, &fmt(self.t("rdn_vars"), &[&own.join("; ")]), true);
+            }
+        }
+    }
+
     fn extra_field(&mut self, ui: &mut egui::Ui, row: Rect) {
         let marker = self.highlights.find(self.page, "extra");
         let p = ui.painter().clone();
@@ -1651,17 +2164,30 @@ impl App {
             audio.set_intro_volume(intro_gain(&self.s));
         }
     }
+    /// While the cache is being cleared: the files removed so far.
+    fn clearing(&self) -> Option<String> {
+        let t = self.task.as_ref().filter(|t| matches!(t.work, Work::ClearCache | Work::ClearOld))?;
+        let n = t.progress.lock().map(|p| p.clone()).unwrap_or_default();
+        let text = fmt(self.t("b_clearing"), &[if n.is_empty() { "0" } else { &n }]);
+        Some(if matches!(t.work, Work::ClearOld) { format!("{text} {}", self.t("b_clear_stop")) } else { text })
+    }
+
+    /// The cache's size as Status says it.
+    fn cache_words(&self, size: &crate::cachesize::Size) -> String {
+        let [all, old] = [size.all, size.old].map(crate::cachesize::gb);
+        if size.has_old() { fmt(self.t("cache_size_old"), &[&all, &old]) } else { fmt(self.t("cache_size"), &[&all]) }
+    }
+
     fn page_tools(&mut self, ui: &mut egui::Ui) {
+        self.look_at_cache(ui.ctx());
         let layer = self.root.layer.clone();
         let mut act = "";
         let sharing = self.share_rx.is_some();
         let checking = self.check_rx.is_some() || self.check_fix_rx.is_some();
         let busy = self.task.is_some();
-        // While the cache is being cleared: the files removed so far.
-        let clearing = self.task.as_ref().filter(|t| matches!(t.work, Work::ClearCache)).map(|t| {
-            let n = t.progress.lock().map(|p| p.clone()).unwrap_or_default();
-            fmt(self.t("b_clearing"), &[if n.is_empty() { "0" } else { &n }])
-        });
+        let clearing = self.clearing();
+        // (Only the old shaders' removal is stopped by a click: what is left is a whole cache at any time.)
+        let stops = matches!(self.task.as_ref().map(|t| &t.work), Some(Work::ClearOld));
         let items = [
             ("saves", "t_saves", "b_open", "\u{e74e}"),
             ("logs", "t_logs", "b_open", "\u{e8a5}"),
@@ -1679,6 +2205,7 @@ impl App {
             if i == 2 {
                 self.pad(ui);
                 self.update_center(ui);
+                self.extension_group(ui);
                 self.pad(ui);
             }
             if i != 1 {
@@ -1694,7 +2221,7 @@ impl App {
             for (j, &(op, key, button, gl)) in pair.iter().enumerate() {
                 let r = cell(row, j, pair.len());
                 let note = self.t(&format!("{key}_note"));
-                let ready = (i != 2 || !(sharing || checking)) && (op != "cache" || !busy);
+                let ready = (i != 2 || !(sharing || checking)) && (op != "cache" || (!busy && self.cache_rx.is_none()) || stops);
                 let resp = if ready {
                     hit(ui, r, op)
                 } else {
@@ -1755,6 +2282,11 @@ impl App {
             if now != was {
                 self.answer_logs(now);
             }
+            if !now {
+                self.pad(ui);
+                let row = slot(ui, 70.);
+                self.switch(ui, row, "crash_ask", "crash_ask", "crash_ask_note", "\u{e7ba}");
+            }
         }
         if matches!(
             act,
@@ -1772,14 +2304,12 @@ impl App {
                     paths::open(&d.display().to_string());
                 }
             }
-            "zip" => self.report(None),
+            "zip" => self.save_zip(),
             "cache" => {
-                if layer.is_some() {
-                    if paths::game_running() {
-                        self.say(self.t("m_close_game"), Kind::Warning);
-                    } else {
-                        self.ask(self.t("m_clear"), Kind::Question, Then::ClearCache);
-                    }
+                if stops {
+                    self.cache_stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                } else if layer.is_some() {
+                    self.ask_clear();
                 }
             }
             // A game that runs would write its files again.

@@ -24,7 +24,7 @@ use windows::core::GUID;
 /// The texture's private data that holds its number.
 const NUMBER: GUID = GUID::from_u128(0x5c1f_2a37_90d4_4be1_a6c3_77d0_21e8_4f9b);
 
-/// The most textures and lists told of; the oldest go first.
+/// The most textures and lists told of; those nothing was noted of for the longest go first.
 const MOST: usize = 1 << 16;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -48,6 +48,8 @@ impl std::fmt::Display for When {
 
 #[derive(Default)]
 struct Row {
+    /// Its last note's place in [`Book::notes`].
+    noted: u64,
     /// The slot, and when it took something else.
     slot: Option<(u32, When)>,
     /// The list, its submission (0: not known), and when it was reset.
@@ -57,20 +59,30 @@ struct Row {
 
 struct Book {
     rows: BTreeMap<u64, Row>,
+    /// The numbers of [`Book::rows`] by their last note. (By number a texture made long ago lost its row at the next
+    /// note of any other, and the report of a loss said its owner had not let it go.)
+    notes: BTreeMap<u64, u64>,
+    next: u64,
     /// The submission each list went in, until it is reset.
     sent: BTreeMap<u64, u64>,
 }
 
 impl Book {
     const fn new() -> Book {
-        Book { rows: BTreeMap::new(), sent: BTreeMap::new() }
+        Book { rows: BTreeMap::new(), notes: BTreeMap::new(), next: 0, sent: BTreeMap::new() }
     }
 
     fn row(&mut self, number: u64) -> &mut Row {
         while self.rows.len() > MOST {
-            self.rows.pop_first();
+            let Some((_, oldest)) = self.notes.pop_first() else { break };
+            self.rows.remove(&oldest);
         }
-        self.rows.entry(number).or_default()
+        self.next += 1;
+        let row = self.rows.entry(number).or_default();
+        self.notes.remove(&row.noted);
+        row.noted = self.next;
+        self.notes.insert(self.next, number);
+        row
     }
 
     fn sent(&mut self, list: u64, submission: u64) {
@@ -93,18 +105,18 @@ impl Book {
         let row = self.rows.get(&number);
         let slot = match row.and_then(|r| r.slot) {
             Some((slot, when)) => format!("last view slot {slot}, which let it go {when}"),
-            None => "no view slot let it go".to_owned(),
+            None => "no view slot noted".to_owned(),
         };
         let list = match row.and_then(|r| r.list) {
             Some((list, 0, when)) => format!("last list that named it {list:#x}, not submitted, reset {when}"),
             Some((list, submission, when)) => {
                 format!("last list that named it {list:#x} of submission {submission}, reset {when}")
             }
-            None => "no reset list had named it".to_owned(),
+            None => "no reset list noted".to_owned(),
         };
         let owner = match row.and_then(|r| r.let_go) {
             Some(when) => format!("its owner let it go {when}"),
-            None => "its owner was not seen to let it go".to_owned(),
+            None => "its owner's letting go not noted (buffers never are)".to_owned(),
         };
         Some(format!("#{number}: {slot}; {list}; {owner}"))
     }
@@ -142,21 +154,58 @@ pub(crate) fn number(resource: &ID3D12Resource) -> Option<u64> {
     })
 }
 
-/// View slot `slot` takes something else than `old`.
-pub(crate) fn slot_let_go(slot: u32, old: &ID3D12Resource) {
+/// The last view slot that held a texture, kept with the texture while its owner has it: a slot that takes
+/// something else writes it here, not in the book, which hears of it once, from the owner's letting go.
+#[derive(Default)]
+pub(crate) struct LastSlot {
+    /// The slot, and one; 0: none.
+    slot: AtomicU64,
+    when: [AtomicU64; 3],
+    /// The owner has let go: from here on the book is told.
+    over: std::sync::atomic::AtomicBool,
+}
+
+impl LastSlot {
+    /// False: the owner has let go. (One that lets go in the same moment may miss this slot in its report.)
+    fn note(&self, slot: u32, when: When) -> bool {
+        if self.over.load(std::sync::atomic::Ordering::Acquire) {
+            return false;
+        }
+        for (to, n) in self.when.iter().zip([when.frame, when.started, when.finished]) {
+            to.store(n, Relaxed);
+        }
+        self.slot.store(u64::from(slot) + 1, std::sync::atomic::Ordering::Release);
+        true
+    }
+
+    fn end(&self) -> Option<(u32, When)> {
+        self.over.store(true, std::sync::atomic::Ordering::Release);
+        let slot = self.slot.load(std::sync::atomic::Ordering::Acquire).checked_sub(1)?;
+        let [frame, started, finished] = self.when.each_ref().map(|n| n.load(Relaxed));
+        Some((slot as u32, When { frame, started, finished }))
+    }
+}
+
+/// View slot `slot` takes something else than `old`; `last`: the note the texture has with it.
+pub(crate) fn slot_let_go(slot: u32, old: &ID3D12Resource, last: Option<&LastSlot>) {
     if on()
+        && !last.is_some_and(|last| last.note(slot, When::now()))
         && let Some(number) = number_of(old)
     {
         book().row(number).slot = Some((slot, When::now()));
     }
 }
 
-/// `texture`'s owner has no more use for it.
-pub(crate) fn owner_let_go(texture: &ID3D12Resource) {
+/// `texture`'s owner has no more use for it; `last`: its note of the last slot.
+pub(crate) fn owner_let_go(texture: &ID3D12Resource, last: Option<&LastSlot>) {
     if on()
         && let Some(number) = number_of(texture)
     {
-        book().row(number).let_go = Some(When::now());
+        let slot = last.and_then(LastSlot::end);
+        let mut book = book();
+        let row = book.row(number);
+        row.let_go = Some(When::now());
+        row.slot = slot.or(row.slot);
     }
 }
 
@@ -212,10 +261,19 @@ mod tests {
              submissions started 22, finished 20"
         );
         assert!(b.said("texture #8").unwrap().contains("0x9a, not submitted"));
-        assert!(b.said("texture #9").unwrap().starts_with("#9: no view slot let it go; no reset list had named it;"));
+        assert!(b.said("texture #9").unwrap().starts_with("#9: no view slot noted; no reset list noted;"));
         assert_eq!(b.said("a heap"), None);
         assert_eq!(b.said("unnamed"), None);
         assert!(b.sent.is_empty(), "a reset list is forgotten");
+    }
+
+    #[test]
+    fn the_last_slot_is_kept_with_the_texture_until_its_owner_lets_go() {
+        let last = LastSlot::default();
+        assert_eq!(LastSlot::default().end(), None, "in no slot");
+        assert!(last.note(0, at(1)) && last.note(41, at(3)));
+        assert_eq!(last.end(), Some((41, at(3))));
+        assert!(!last.note(42, at(4)), "after its owner the book is told");
     }
 
     #[test]
@@ -227,5 +285,19 @@ mod tests {
         }
         assert!(b.rows.len() <= MOST + 1 && b.sent.len() <= MOST + 1);
         assert!(b.rows.contains_key(&(MOST as u64 + 99)) && !b.rows.contains_key(&0));
+        assert_eq!(b.rows.len(), b.notes.len());
+    }
+
+    #[test]
+    fn a_texture_made_long_ago_is_told_of_too() {
+        let mut b = Book::new();
+        for n in 100..100 + MOST as u64 {
+            b.row(n).let_go = Some(at(n));
+        }
+        b.row(1).let_go = Some(at(7));
+        for n in 0..50 {
+            b.row(1 << 40 | n).let_go = Some(at(n));
+        }
+        assert!(b.said("texture #1").unwrap().contains("let it go in frame 7"));
     }
 }

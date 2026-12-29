@@ -4,6 +4,28 @@ A good report is one zip plus a few lines of context. The zip alone often
 cannot say which LumeGX version made it, what PC it ran on, or where in the
 game the problem happened — those lines are what turn a log into a fix.
 
+## Sending them from the launcher
+
+The launcher can send the logs to the LumeGX team by itself:
+
+- **Automated logs** (off until you say yes, on Home or under **Tools**): after
+  each session.
+- **After a crash**, while automated logs are off, it asks once: **Send this
+  time** (now, and not again), **Always send** (turns automated logs on) or
+  **No**. Nothing is sent without your yes, and nothing if the game has been
+  started again since. If another session ran after the crash, it does not ask. **Do not ask again** ends the
+  question; **Tools → Ask to send the logs after a crash** brings it back.
+
+Sent is the whole zip described below: the last session, the logs kept of up to
+three earlier ones that ended badly, all of `crashes.log` and your settings. With
+it goes a short `about.txt`: the versions of
+LumeGX and the launcher, your graphics card, processor, memory and Windows
+version, how the session ended, and the file names of DLLs of FSR, DLSS, XeSS or
+Direct3D that were replaced by another build. Your Windows user and computer
+names are taken out. Nothing is sent while you play. It is kept for 7 days.
+
+To get help from somebody, on Discord or GitHub, make the zip yourself:
+
 ## The 30-second version
 
 1. **Zip before you relaunch.** In the launcher: **More → Tools → Report a problem**
@@ -24,13 +46,14 @@ game the problem happened — those lines are what turn a log into a fix.
 
 ## What is in the zip
 
-`zip-logs` (and **Report a problem**, which runs it) packs:
+`zip-logs` (and **Save logs as ZIP**, which runs it) packs:
 
 | In the zip | What it tells us |
 |---|---|
 | `logs\play.log` | The last session's main log: settings applied, card memory, warnings, the error at the end |
 | `logs\play-out.log` | The same session's standard output (launcher runs) |
 | any other `logs\*.log` | The logs kept of runs that ended badly (`play-<date>-<time>.log`), and e.g. a debug log, if one was made |
+| `logs\rdnative.log`, `logs\rdnative-lost.log`, `logs\rdnative-check.log` | Only after a session with [RDNative](rdnative.md): its own log, what it noted of a lost graphics card, and the log of its check |
 | `options.ini`, `controls.ini` | Launcher-level options, if present |
 | `data\<title id>\settings.ini` | Your current in-game/F10 settings |
 | `data\<title id>\crashes.log` | Crash history (appended over many sessions, newest last) |
@@ -50,7 +73,7 @@ Not in the zip, so add them yourself when they apply:
   is under **Tools → Updates** ("Installed: v…") and in the `VERSION` file
   in your LumeGX folder. If you built from source, give the commit instead.
 - **F10 settings export** (optional but helpful): **Tools → F10 settings →
-  Export...**, or in game **F10 → Display → Export settings**. Attach the
+  Export...**, or in game **F10 → More → Export settings**. Attach the
   `.ini` it makes. It leaves out folder paths and memory budgets.
 
 Do **not** send game files, your saves, the whole `cache\` folder, or the
@@ -86,7 +109,7 @@ Get-ChildItem -Recurse -File | Select-String -SimpleMatch 'your-username','your-
 No matches is what you want. If something personal slipped through, do not
 post that zip publicly — say so in the report and ask for a private way to
 send it. And never hand-zip the raw log files yourself: that skips the
-stripping entirely. Always use **Report a problem** / `zip-logs`.
+stripping entirely. Always use **Save logs as ZIP** / `zip-logs`.
 
 ## Capturing a crash or "device removed"
 

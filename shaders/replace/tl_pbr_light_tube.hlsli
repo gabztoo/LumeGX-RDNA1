@@ -14,7 +14,7 @@
     float ratio = r2l * rcp(dc2);
     lo_.ld = float3(Lc.x * ilc, Lc.y * ilc, Lc.z * ilc);
     float nlc = mad(N.z, lo_.ld.z, mad(N.x, lo_.ld.x, N.y * lo_.ld.y));
-#ifdef TL_SHEEN
+#ifdef TL_BACK
     float2 lut2 = tex2(ta, 0xc80).SampleLevel(s_clamp_lin, float2(sgn_sqrt_u(nlc), lut_v(ratio)), 0).xy;
     float lutv = lut2.x;
 #else
@@ -53,7 +53,7 @@
     lo_.gate = dI;
     lo_.invls = il2;
     lo_.d2 = dc2;
-#ifdef TL_SHEEN
+#ifdef TL_BACK
     // fuzz: the segment's point nearest the view ray (0x2b10-0x2be4)
     lo_.fa = dI * lut2.y;
     if (fz) {
@@ -67,6 +67,17 @@
         float3 f = float3(mad(kf, ef.x, Pf.x), mad(kf, ef.y, Pf.y), mad(kf, ef.z, Pf.z));
         const float3 lf = f * rsqrt(mad(f.z, f.z, mad(f.x, f.x, f.y * f.y)));
         lo_.vdlf = mad(-Vr.z, lf.z, mad(-Vr.x, lf.x, -Vr.y * lf.y));
+    }
+#endif
+#ifdef TL_SKIN
+    if (lobe2) {
+        float3 rd2 = (lo_.ld - R2) * (aL2 * aL2) + R2;
+        float sR2 = dot(sg, rd2);
+        float t2_ = saturate((sR2 * dot(rd2, AP) - sA) * rcp(s77 * s77 - sR2 * sR2));
+        float3 p2_ = sg * t2_ + AP;
+        float3 e2_ = dot(p2_, rd2) * rd2 - p2_;
+        float3 l2_ = saturate(rsqrt(asfloat(0x38d1b717u) + dot(e2_, e2_)) * s70) * e2_ + p2_;
+        lo_.ls2 = l2_ * rsqrt(asfloat(0x38d1b717u) + dot(l2_, l2_));
     }
 #endif
     if (texA != 0u) {

@@ -63,6 +63,9 @@ static COUNT: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 pub(crate) fn add(at: usize, n: u64) {
     if n != 0 {
         COUNT[at].fetch_add(n, Relaxed);
+        if at == COPY_BYTES {
+            crate::slowframes::sent(crate::slowframes::Sent::Buffers, n);
+        }
     }
 }
 

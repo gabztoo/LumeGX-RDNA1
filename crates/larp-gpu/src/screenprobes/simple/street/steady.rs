@@ -1,5 +1,5 @@
-//! The normal light as it is traced now against the old way ([`Way::Before`]), on Windows' software device: a still camera's
-//! light from frame to frame, the order of the lists, and more probes than they hold.
+//! The normal light on Windows' software device: a still camera's light from frame to frame, the order of the trace's lists,
+//! and more probes than they hold.
 
 use super::rooms::{LAMP, NIGHT, WINDOW, lamp_house};
 use super::*;
@@ -50,18 +50,17 @@ fn still(mut b: Bench, frames: usize) -> Run {
     Run { level, mean: changes(&mean), worst, words: runs.into_iter().map(|r| r.0).collect() }
 }
 
-/// A still room by day and by night for 300 frames: the light is no less steady than the old way's, on the mean and at the
-/// place that changes the most, and as bright.
+/// A still room by day and by night for 300 frames: the order of the trace's lists makes the light no less
+/// steady, on the mean and at the place that changes the most, and as bright.
 #[test]
 #[ignore = "takes minutes: cargo test --release -p larp-gpu --lib -- --ignored --nocapture a_still_room_is_as_steady"]
-fn a_still_room_is_as_steady_as_before() {
+fn a_still_room_is_as_steady_with_the_lists_backwards() {
     let goes: usize = std::env::var("LARP_TEST_GOES").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
     for night in [false, true] {
-        let mut all: Vec<(&str, Vec<Run>)> = vec![("before", vec![]), ("now", vec![]), ("now, the lists backwards", vec![])];
+        let mut all: Vec<(&str, Vec<Run>)> = vec![("now", vec![]), ("now, the lists backwards", vec![])];
         for _ in 0..goes {
             for (what, runs) in &mut all {
                 let b = match *what {
-                    "before" => room(Way::Before, night),
                     "now" => room(Way::Now, night),
                     _ => with_text(room(Way::Now, night), &backwards()),
                 };
@@ -78,44 +77,9 @@ fn a_still_room_is_as_steady_as_before() {
             }
         }
         let of = |i: usize, f: &dyn Fn(&Run) -> f32| all[i].1.iter().map(f).sum::<f32>() / goes as f32;
-        for i in [1, 2] {
-            assert!((of(i, &|r| r.level) / of(0, &|r| r.level) - 1.0).abs() < 0.02, "another level");
-            assert!(of(i, &|r| r.mean[0]) < 1.15 * of(0, &|r| r.mean[0]), "less steady on the mean");
-            assert!(of(i, &|r| r.worst) < 1.15 * of(0, &|r| r.worst), "less steady at the worst place");
-        }
-    }
-}
-
-/// The room by day looked round in, then towards the floor in the sun and away from it: the light settles where the old
-/// way's does. It is not the same from run to run in either (what is kept by place takes the light of whichever group
-/// comes last), so on one processor alone, where the order is one, the two can be compared to the bit.
-#[test]
-#[ignore = "takes minutes: cargo test --release -p larp-gpu --lib -- --ignored --nocapture the_light_settles_where_it_did"]
-fn the_light_settles_where_it_did() {
-    let goes: usize = std::env::var("LARP_TEST_GOES").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
-    let mut all = [Vec::new(), Vec::new()];
-    for _ in 0..goes {
-        for (way, all) in [Way::Before, Way::Now].into_iter().zip(&mut all) {
-            let mut b = room(way, false);
-            for v in normal::VIEWS {
-                let seen = b.look(v.1, v.2);
-                (0..30).for_each(|_| b.go(&seen, false));
-            }
-            let settled = [90.0, -90.0f32, 90.0].map(|yaw| {
-                let seen = b.look([3.6, 0.6, 1.6], yaw);
-                let mean = |b: &mut Bench| (b.go(&seen, false), b.means.iter().sum::<f32>() / PROBES as f32).1;
-                (0..80).for_each(|_| b.go(&seen, false));
-                (0..16).map(|_| mean(&mut b)).sum::<f32>() / 16.0
-            });
-            println!("{way:?}: settled {settled:.5?}");
-            all.push(settled);
-        }
-    }
-    let of = |i: usize, k: usize| all[i].iter().map(|s: &[f32; 3]| s[k]).sum::<f32>() / goes as f32;
-    for k in 0..3 {
-        let share = of(1, k) / of(0, k);
-        println!("look {k}: {share:.4} of the old way's");
-        assert!((share - 1.0).abs() < 0.03, "look {k}: {share:.4} of the old way's light");
+        assert!((of(1, &|r| r.level) / of(0, &|r| r.level) - 1.0).abs() < 0.02, "another level");
+        assert!(of(1, &|r| r.mean[0]) < 1.15 * of(0, &|r| r.mean[0]), "less steady on the mean");
+        assert!(of(1, &|r| r.worst) < 1.15 * of(0, &|r| r.worst), "less steady at the worst place");
     }
 }
 
@@ -175,7 +139,7 @@ fn apart(a: &[u8], b: &[u8]) -> (usize, f32) {
 
 /// The order of the lists, another each frame, changes nothing: read from their other end they give every ray the same
 /// light, and leave the frames to come the same. So does the trace over all probes, taken where there are more than the
-/// lists hold (a picture past 4K), and the old way.
+/// lists hold (a picture past 4K).
 #[test]
 #[ignore = "takes minutes: cargo test --release -p larp-gpu --lib -- --ignored --nocapture the_lists_order_and_length"]
 fn the_lists_order_and_length_do_not_matter() {
@@ -191,11 +155,8 @@ fn the_lists_order_and_length_do_not_matter() {
         let s = state(&mut b, &seen);
         let now = texels(&mut b, &s, 1);
         println!("night {night}: {} probes placed", seen.at.iter().flatten().count());
-        for (what, text) in [("the lists backwards", Some(backwards())), ("more probes than the lists hold", Some(held(1024))), ("the old way", None)] {
-            let mut other = match &text {
-                Some(text) => with_text(room(Way::Now, night), text),
-                None => room(Way::Before, night),
-            };
+        for (what, text) in [("the lists backwards", backwards()), ("more probes than the lists hold", held(1024))] {
+            let mut other = with_text(room(Way::Now, night), &text);
             let off = apart(&now, &texels(&mut other, &s, 1));
             println!("night {night}, {what}: {off:?} texels are others");
             assert!(off.0 == 0 && left(&b) == left(&other), "{what}: another light");
@@ -203,16 +164,15 @@ fn the_lists_order_and_length_do_not_matter() {
     }
 }
 
-/// 132,600 probes, more than the lists hold: each that is placed has its light, the old way's.
+/// 132,600 probes, more than the lists hold: each that is placed has its light.
 #[test]
 #[ignore = "takes minutes: cargo test --release -p larp-gpu --lib -- --ignored --nocapture past_the_lists"]
 fn past_the_lists_every_probe_is_traced() {
     let mut b = room(Way::Now, false);
     let seen = b.look(LOOK.0, LOOK.1);
     let s = state(&mut b, &seen);
-    let (many, before) = (texels(&mut b, &s, 65), texels(&mut room(Way::Before, false), &s, 65));
+    let many = texels(&mut b, &s, 65);
     let lit: Vec<usize> = many.chunks_exact(512).enumerate().filter(|(_, p)| p.iter().any(|x| *x != 0)).map(|(p, _)| p).collect();
-    println!("{} probes with light, the last {}; {:?} texels are others than the old way's", lit.len(), lit[lit.len() - 1], apart(&many, &before));
+    println!("{} probes with light, the last {}", lit.len(), lit[lit.len() - 1]);
     assert!(lit.len() > 400 && lit[lit.len() - 1] > 131_072, "probes without light");
-    assert!(many == before, "another light than the old way's");
 }

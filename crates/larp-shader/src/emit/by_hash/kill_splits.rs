@@ -1,0 +1,43 @@
+// The programs of `parts::Part::KillSplits` (data only, as the other tables here).
+//
+// Lit see-through programs the game was seen to draw, for which AMD's compiler for the RX 5700 XT lets
+// more lanes run at once so, none with more scratch or over 5 % longer. Some 1,100 more would change;
+// those are not measured.
+&[
+    0x0b9a_d6a0_7878_9b24,
+    0x1782_423b_cce0_1588,
+    0x1af4_a50c_7fb4_0c97,
+    0x1c3e_d459_9d08_9240,
+    0x2116_f6c5_214c_354d,
+    0x31d1_01ad_b462_62b6,
+    0x41d8_54e1_f62a_9f0d,
+    0x4c1d_7c40_575a_dd7a,
+    0x4cde_9067_81d9_b043,
+    0x4fb6_58bc_7969_85d3,
+    0x5277_115a_95ef_db8d,
+    0x5392_b014_66c6_d1cf,
+    0x6a3a_8d3f_e52b_4eab,
+    0x7364_4c6a_0b7b_5b35,
+    0x7d90_de4b_7c1b_3cf3,
+    0x8b2c_c3b9_953f_7d3a,
+    0x9131_93ef_9fec_8415,
+    0x91a5_b54d_36e8_407d,
+    0x9a3a_cc60_433b_e38a,
+    0xa5d8_f398_92a6_3276,
+    0xa761_5582_5254_b891,
+    0xaddd_6405_1900_9bb3,
+    0xb33b_72bb_2a0e_920d,
+    0xb342_a04d_ccc0_f56d,
+    0xb4c7_2ce0_fe21_243d,
+    0xc4a2_69f4_eeba_3cac,
+    0xc5d4_ff74_b695_d1f2,
+    0xc6fb_fbbb_4a67_de7b,
+    0xcc6d_ef90_58a4_bc0a,
+    0xd361_48c3_4da5_3e8c,
+    0xdb07_933e_964e_e6d6,
+    0xe75c_91f6_2b03_927e,
+    0xe7bd_d8b0_8128_6a92,
+    0xeec0_31eb_5165_d67c,
+    0xf3e2_c6ac_3a07_042c,
+    0xf6e7_139e_15a9_06d8,
+]

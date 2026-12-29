@@ -30,7 +30,7 @@ const MAX_COPY: usize = 80;
 
 /// Immediate dominators over a graph of `n` nodes from `entry` (Cooper, Harvey and
 /// Kennedy); `usize::MAX` for nodes not reached.
-fn dominators(n: usize, entry: usize, succ: &[Vec<usize>]) -> Vec<usize> {
+pub(super) fn dominators(n: usize, entry: usize, succ: &[Vec<usize>]) -> Vec<usize> {
     let mut seen = vec![false; n];
     let mut post = Vec::with_capacity(n);
     let mut stack = vec![(entry, 0usize)];
@@ -147,12 +147,39 @@ impl Module {
         })
     }
 
+    fn live_bodies(&self) -> impl Iterator<Item = &Vec<u32>> {
+        let reached = self.reached();
+        self.blocks.iter().enumerate().filter(move |&(b, _)| reached[b]).map(|(_, x)| &x.body)
+    }
+
+    /// The instructions of the blocks a lane can reach, joins aside.
+    pub fn live_insts(&self) -> usize {
+        self.live_bodies().map(Vec::len).sum()
+    }
+
+    /// Whether a lane may be killed by what the program works out (a discard on a value: the
+    /// loop limit's is on `true`), in code of `least` instructions or more.
+    pub fn kills_in(&self, least: usize) -> bool {
+        self.live_insts() >= least
+            && self.live_bodies().flatten().any(|&i| match &self.insts[i as usize].op {
+                Op::Call(f, args) => {
+                    self.funcs[*f as usize].name == "dx.op.discard"
+                        && args.get(1).is_some_and(|&c| self.int_value(c).is_none())
+                }
+                _ => false,
+            })
+    }
+
     /// Splits joins that make a branch's region have a second entry (the module doc).
     /// Returns how many blocks were copied.
     pub fn split_joins(&mut self) -> usize {
-        let start = self.insts.len();
         // Copies stop once they would add half the instructions again.
-        let budget = start / 2 + 64;
+        self.split_joins_within(self.insts.len() / 2 + 64)
+    }
+
+    /// [`Self::split_joins`], for `budget` instructions of copies at most.
+    pub fn split_joins_within(&mut self, budget: usize) -> usize {
+        let start = self.insts.len();
         let mut splits = 0;
         while splits < 512 && self.insts.len() - start < budget {
             let Some((x, outside)) = self.find_split() else { break };
@@ -596,13 +623,13 @@ mod tests {
         assert_eq!(preds[j].len(), 2);
     }
 
+    /// Copies stop at the budget; none for none.
     #[test]
-    fn the_switch_reads_off_every_program_or_a_list() {
-        use crate::emit::parse_structured_exits as p;
-        assert!(p("0").is_empty());
-        assert_eq!(p("").len(), 5);
-        assert!(p("").contains(&0x8bbc_bda6_008e_aa37));
-        assert_eq!(p("1"), vec![0]);
-        assert_eq!(p("0a5ecfee6b79e13b, 5cf00dc39042edaf,0a5ecfee6b79e13b"), vec![0x0a5e_cfee_6b79_e13b, 0x5cf0_0dc3_9042_edaf]);
+    fn copies_stop_at_the_budget() {
+        let (mut m, [.., j, _, _], _) = shared_tail();
+        let blocks = m.blocks.len();
+        assert_eq!(m.split_joins_within(0), 0);
+        assert_eq!((m.blocks.len(), m.analyze().1[j].len()), (blocks, 2));
+        assert_eq!(shared_tail().0.split_joins_within(1000), 2);
     }
 }

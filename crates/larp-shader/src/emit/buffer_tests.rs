@@ -146,7 +146,7 @@ fn normalized_quotients_are_nearest_for_every_code() {
 }
 
 #[cfg(windows)]
-mod gpu {
+pub(super) mod gpu {
     use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::*;
@@ -253,7 +253,7 @@ mod gpu {
         build_cs_full(body, heap, [1, 1, 1], false, false, extra_uav, 0, check)
     }
 
-    fn build_cs_full(
+    pub(in crate::emit) fn build_cs_full(
         body: &[u32],
         heap: bool,
         threads: [u32; 3],
@@ -310,7 +310,9 @@ mod gpu {
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
         };
         if let Some(table_offset_dwords) = extra_uav {
-            native.used.push(UsedResource { table_offset_dwords, ..native.used[0] });
+            // (with the top bit: a shader view)
+            let kind = if table_offset_dwords >> 31 != 0 { ResourceType::Srv } else { ResourceType::Uav };
+            native.used.push(UsedResource { kind, table_offset_dwords: table_offset_dwords & !(1 << 31), ..native.used[0] });
         }
         if heap {
             native.layout.push(RootParam {
@@ -373,6 +375,98 @@ mod gpu {
             v.validate(&mut copy).expect("DXIL validation failed");
         }
         shader
+    }
+
+    /// The small program of `lightwalk` on the software device: with garbage for its counts it ends, and with
+    /// no more rounds than its bounds give.
+    #[test]
+    fn a_bounded_walk_over_lights_ends_on_the_software_device() {
+        use super::super::lightwalk::{small_program, small_program_gives};
+        use super::super::parts::{Part, TEST_PART};
+        let _one = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let warp = match device(true) {
+            Ok(host) => host,
+            Err(e) => return eprintln!("WARP: {e}; skipped"),
+        };
+        // (Windows' own has waves of 4; Microsoft's package beside the test has them of 32 too.)
+        if !waves(&warp).contains(&32) {
+            return eprintln!("WARP's waves are {:?} lanes wide, none of 32; skipped", waves(&warp));
+        }
+        TEST_PART.set(Some(Some(Part::LightWalk)));
+        let shader = build_valu_cs(&small_program());
+        TEST_PART.set(None);
+        let few = [0, 1, 5, 11, 12, 200, u32::MAX];
+        let mut cases = Vec::new();
+        for last in few {
+            for planes in [0, 1 << 24, 0x0B12_3456, 0x0C00_0000, u32::MAX] {
+                cases.extend([1, 0x8000_0001, 0x1234_5678, u32::MAX].map(|word| [last, planes, word, 0]));
+            }
+        }
+        let got = run(&warp, &shader, &cases, None).expect("the software device");
+        for (&[last, planes, word, _], got) in cases.iter().zip(got) {
+            assert_eq!(got, small_program_gives(last, planes, word), "{last:#x} {planes:#x} {word:#x}");
+        }
+    }
+
+    /// The console's loop over table offsets, one of a program that lights rays' hits: folded into one access at each lane's
+    /// own offset; with the loops kept (AMD RDNA 1), each pass at the first waiting lane's, and nothing is per lane.
+    #[test]
+    fn a_loop_over_table_offsets_is_folded_or_kept() {
+        use super::super::KEEP_OFFSETS;
+        // s[4:5]: the table; v5: the lane's offset in it. s6 keeps EXEC, s7 the lanes still waiting.
+        let mut words = vec![
+            s_mov_b32(5, 0x80),
+            0xBE86_037E, // s_mov_b32 s6, exec_lo
+            0xBE87_037E, // s_mov_b32 s7, exec_lo
+        ];
+        words.extend_from_slice(&s_load_dwordx4(8, 4));
+        words.extend([
+            0x340A_0085, // v_lshlrev_b32 v5, 5, v0
+            0x7E00_0505, // loop: v_readfirstlane_b32 s0, v5
+            0x7DA4_0A00, // v_cmpx_eq_u32 exec_lo, s0, v5
+            0xF408_0002, 0x0000_0000, // s_load_dwordx4 s[0:3], s[4:5], s0
+            0xE030_0000, 0x8000_0100, // buffer_load_dword v1, s[0:3], 0
+            0xBE87_4707, // s_andn2_wrexec_b32 s7, s7
+            0xBF89_FFF8, // s_cbranch_execnz loop
+            0xBEFE_0306, // s_mov_b32 exec_lo, s6
+        ]);
+        words.extend_from_slice(&buffer_store_dword(1, 8, 0));
+        words.push(S_ENDPGM);
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 8,
+            layout: vec![RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 4, slot: 1 }],
+            used: vec![UsedResource {
+                kind: ResourceType::Uav, root: RootType::Table, table_offset_dwords: 0, lower_bound: 0, stride: 0, dwords: 4, user_data: 4, slot: 1,
+            }],
+            io: StageIo::Cs(ComputeIo { rsrc2: 5 << 1, threads: [32, 1, 1] }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let io = io::raise(&p, &native).expect("io::raise");
+        let c = crate::dxbc::Container { digest: [0; 16], version: (0, 0), size: 0, parts: Vec::new(), raw: &[] };
+        let form = |keep| {
+            KEEP_OFFSETS.set(Some(keep));
+            let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+            let shader = super::super::emit(&c, &native, &p, &st, &io, &res).expect("emit");
+            KEEP_OFFSETS.set(None);
+            if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+                v.validate(&mut shader.dxil.clone()).expect("DXIL validation failed");
+            }
+            (res.waterfall.loads.len(), res.waterfall.compares.len(), shader.dxil)
+        };
+        let (folded, kept) = (form(false), form(true));
+        assert_eq!((folded.0, folded.1), (1, 1));
+        assert_eq!((kept.0, kept.1), (0, 0));
+        assert_ne!(folded.2, kept.2);
+        // Pixel programs are not asked, and a program that has to be folded is.
+        KEEP_OFFSETS.set(Some(true));
+        assert!(resource::keeps_offsets(HwStage::Cs) && !resource::keeps_offsets(HwStage::Ps));
+        assert!(!resource::with_folded_offsets(|| resource::keeps_offsets(HwStage::Cs)));
+        assert!(resource::keeps_offsets(HwStage::Cs));
+        KEEP_OFFSETS.set(None);
     }
 
     /// The user data and the loads that a program reading a root SRV (`s[0:1]`) as `load` says
@@ -448,6 +542,7 @@ mod gpu {
         body.extend(again(20, 0, 12));
         body.push(vop1(0x001, 0, sgpr(23)));
         let shader = build_valu_cs(&body);
+        let _one = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let warp = match device(true) {
             Ok(host) => host,
             Err(why) => return eprintln!("skipped: {why}"),
@@ -486,6 +581,7 @@ mod gpu {
             body.push(vop1(0x001, 0, sgpr(23)));
             build_valu_cs(&body)
         };
+        let _one = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let warp = match device(true) {
             Ok(host) => host,
             Err(why) => return eprintln!("skipped: {why}"),
@@ -535,7 +631,29 @@ mod gpu {
         }
     }
 
-    fn device(warp: bool) -> Result<Host, String> {
+    /// With its part on, three dwords read through a typed view of a table are three elements of a
+    /// view of single dwords, and the host is told the place; without it one element.
+    #[test]
+    fn three_dwords_of_a_typed_view_are_read_one_by_one() {
+        use super::super::parts::{Part, TEST_PART};
+        for on in [false, true] {
+            let mut body = vec![vop1(0x001, 5, 135)]; // element 7
+            let mut descriptor = s_load_dwordx4(12, 4);
+            descriptor[1] |= 480 * 4;
+            body.extend(descriptor);
+            body.extend(mubuf(0x02, 0, 5, 12, true, 0));
+            TEST_PART.set(Some(on.then_some(Part::BoxDwords)));
+            build_cs_with_table_entry(&body, false, Some(480 | 1 << 31), |lowered| {
+                let access = ("dx.op.bufferLoad.f32".to_owned(), [10, 0x409], None);
+                assert_eq!(lowered.typed_buffer_accesses, vec![access; if on { 3 } else { 1 }]);
+                let places = if on { vec![(1, 480 | super::super::BY_DWORDS)] } else { Vec::new() };
+                assert_eq!(lowered.half_views, places);
+            });
+            TEST_PART.set(None);
+        }
+    }
+
+    pub(in crate::emit) fn device(warp: bool) -> Result<Host, String> {
         let err = |e: windows::core::Error| e.message().to_string();
         // SAFETY: plain D3D12/DXGI calls with valid out pointers.
         unsafe {
@@ -571,7 +689,7 @@ mod gpu {
         }
     }
 
-    fn buffer(device: &ID3D12Device, bytes: u64, heap: D3D12_HEAP_TYPE, state: D3D12_RESOURCE_STATES) -> ID3D12Resource {
+    pub(in crate::emit) fn buffer(device: &ID3D12Device, bytes: u64, heap: D3D12_HEAP_TYPE, state: D3D12_RESOURCE_STATES) -> ID3D12Resource {
         let props = D3D12_HEAP_PROPERTIES { Type: heap, ..Default::default() };
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
@@ -595,7 +713,7 @@ mod gpu {
         r.expect("a buffer")
     }
 
-    fn transition(r: &ID3D12Resource, from: D3D12_RESOURCE_STATES, to: D3D12_RESOURCE_STATES) -> D3D12_RESOURCE_BARRIER {
+    pub(in crate::emit) fn transition(r: &ID3D12Resource, from: D3D12_RESOURCE_STATES, to: D3D12_RESOURCE_STATES) -> D3D12_RESOURCE_BARRIER {
         D3D12_RESOURCE_BARRIER {
             Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
             Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
@@ -676,6 +794,7 @@ mod gpu {
     /// meshlet culling needs of its depth pyramid; with a sampler that clamps, the edge's texels.
     #[test]
     fn a_gather_at_a_level_reads_the_border_past_the_edge() {
+        let _one = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let warp = match device(true) {
             Ok(host) => host,
             Err(why) => return eprintln!("skipped: {why}"),
@@ -729,7 +848,7 @@ mod gpu {
     }
 
     /// The lanes a wave of the device may have, least to most.
-    fn waves(host: &Host) -> std::ops::RangeInclusive<u32> {
+    pub(in crate::emit) fn waves(host: &Host) -> std::ops::RangeInclusive<u32> {
         let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
         // SAFETY: a live device and a structure of the feature's type and size.
         unsafe { host.device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, (&raw mut o).cast(), size_of_val(&o) as u32) }

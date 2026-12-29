@@ -178,11 +178,9 @@ fn commit_block(block: usize) -> bool {
 
 /// The kernel is about to read or write `[at, at + len)`, which faults
 /// nowhere: what of it lies in blocks left uncommitted is committed, and what
-/// lies in emptied pages of the streaming arena (`crate::pager::hollow`) or in
-/// a fixed heap of the title's (`crate::heapdemand`).
+/// lies in emptied pages of the streaming arena (`crate::pager::hollow`).
 pub fn touch(at: usize, len: usize) {
     crate::pager::hollow::fill(at, len);
-    crate::heapdemand::touch(at, len);
     if !FIRST_TOUCH.load(Relaxed) || len == 0 {
         return;
     }
@@ -344,12 +342,15 @@ fn install() {
             return EXCEPTION_CONTINUE_SEARCH;
         }
         if COUNTS[2].fetch_add(1, Relaxed) < 8 {
-            tracing::warn!(
-                at = format_args!("{at:#x}"),
-                code = format_args!("{:#x}", r.ExceptionAddress as usize),
-                write = what == 1,
-                "write-combined heap: an access outside a live allocation, its page committed"
-            );
+            // (Not on a thread at its very end, which has no thread-locals for it.)
+            larp_core::tls::with(|| {
+                tracing::warn!(
+                    at = format_args!("{at:#x}"),
+                    code = format_args!("{:#x}", r.ExceptionAddress as usize),
+                    write = what == 1,
+                    "write-combined heap: an access outside a live allocation, its page committed"
+                );
+            });
         }
         EXCEPTION_CONTINUE_EXECUTION
     }

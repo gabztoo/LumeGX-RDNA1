@@ -78,6 +78,7 @@ unsafe extern "C" {
     fn larp_d3d12ma_heaps_held(heaps: *mut c_void, pool: u32, out: *mut *mut c_void, most: u64) -> u64;
     fn larp_d3d12ma_sort(heaps: *mut c_void, pool: u32);
     fn larp_d3d12ma_heap_of(heaps: *mut c_void, texture: *mut c_void, pool: *mut u32) -> u64;
+    fn larp_d3d12ma_place_of(texture: *mut c_void, heap: *mut *mut c_void, offset: *mut u64) -> i32;
     fn larp_d3d12ma_relocate(
         heaps: *mut c_void,
         device: *mut c_void,
@@ -182,6 +183,18 @@ pub(crate) fn ahead() -> [u64; 3] {
     [0, 1, 2].map(|i| AHEAD[i].load(Relaxed))
 }
 
+/// For the card's memory line, where the heaps are [`lean`]: heaps made ahead of need against all made,
+/// and those given back after their rest.
+pub(crate) fn lean_line() -> Option<String> {
+    lean().then(|| {
+        let [ahead, not, gone] = ahead();
+        format!(
+            "streamed textures' heaps kept lean (LARP_TEXHEAP_LEAN): since the start {ahead} made ahead of need, {not} could \
+             not be; {gone} given back after they rested"
+        )
+    })
+}
+
 /// A heap of `pool` was begun: the thread that makes the next ones looks whether one is wanted.
 fn begun(pool: usize) {
     static WANTED: [AtomicBool; 3] = [const { AtomicBool::new(false) }; 3];
@@ -243,8 +256,10 @@ pub(crate) fn let_go(pool: u32, id: u64, placed: u64) -> bool {
     // SAFETY: the allocator is live for the run.
     let gone = unsafe { larp_d3d12ma_let_go(a.0, pool, id, placed) } != 0;
     AHEAD[2].fetch_add(gone.into(), Relaxed);
-    if gone {
-        crate::lastchanges::note(crate::lastchanges::Kind::TextureHeapGone, 0);
+    // (One that stands in the buffers' book notes its end itself, whatever way it goes: `crate::bufferbook::heap`.)
+    if gone && !in_book().heaps.remove(&(pool, id)) {
+        let size = if pool == 2 { LEAN_SMALL_BLOCK } else { block() };
+        crate::lastchanges::note(crate::lastchanges::Kind::TextureHeapGone, size >> 10);
     }
     gone
 }
@@ -355,7 +370,97 @@ pub(crate) fn texture(
     }
     crate::made::at("texture placed in a heap", bytes);
     // SAFETY: a reference the call gave us.
-    Ok((unsafe { ID3D12Resource::from_raw(texture) }, bytes))
+    let texture = unsafe { ID3D12Resource::from_raw(texture) };
+    note_heap(host, &texture);
+    Ok((texture, bytes))
+}
+
+/// What [`note_heap`] keeps: the view heap's slot it makes its views in, and the heaps it told the book of that go back
+/// by [`let_go`], by pool and number.
+struct InBook {
+    slot: Option<u32>,
+    heaps: std::collections::BTreeSet<(u32, u64)>,
+}
+
+static IN_BOOK: std::sync::Mutex<InBook> = std::sync::Mutex::new(InBook { slot: None, heaps: std::collections::BTreeSet::new() });
+
+fn in_book() -> std::sync::MutexGuard<'static, InBook> {
+    IN_BOOK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The heap `texture` lies in is told to the buffers' book once, with its address, for the report of a lost card: these
+/// heaps take no buffer, which would tell it, so it is worked out from the card's address of the first texture whose
+/// view tells one (on AMD's cards, `crate::slotscan`). The view is made in one slot of the title's view heap kept for
+/// this: no object of its own.
+fn note_heap(host: &crate::host::Host, texture: &ID3D12Resource) {
+    use windows::Win32::Graphics::Direct3D12::*;
+    /// Views that told no address, one after the other: on a card whose form is another none is made for long.
+    static UNREAD: AtomicU64 = AtomicU64::new(0);
+    const UNREAD_MOST: u64 = 64;
+    if !crate::host::faults_on() || !crate::slotscan::readable(host) || UNREAD.load(Relaxed) >= UNREAD_MOST {
+        return;
+    }
+    let (mut heap, mut offset) = (std::ptr::null_mut(), 0u64);
+    // SAFETY: a live texture; the out pointers are ours. The heap stands while the texture does.
+    if unsafe { larp_d3d12ma_place_of(texture.as_raw(), &mut heap, &mut offset) } == 0 {
+        return;
+    }
+    // SAFETY: as above: borrowed, no reference taken.
+    let Some(heap) = (unsafe { ID3D12Heap::from_raw_borrowed(&heap) }) else { return };
+    if crate::bufferbook::knows(heap) {
+        return;
+    }
+    // SAFETY: a plain query.
+    let d = unsafe { texture.GetDesc() };
+    let flat = d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.DepthOrArraySize == 1 && d.SampleDesc.Count == 1;
+    let (true, Some(format)) = (flat, plain(d.Format.0)) else { return };
+    let Some(views) = crate::descriptor::picked_host() else { return };
+    let mut told = in_book();
+    // (Another thread may have told of it meanwhile.)
+    if crate::bufferbook::knows(heap) {
+        return;
+    }
+    if told.slot.is_none() {
+        told.slot = views.dynamic(1);
+    }
+    let Some(slot) = told.slot else { return };
+    let at = views.address_by(slot, texture, windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(format));
+    // (A heap lies on 64 KB: anything else is no address, or has bits of the driver's own in it.)
+    if let Some(start) = at.and_then(|at| at.checked_sub(offset)).filter(|start| start.is_multiple_of(1 << 16)) {
+        if let Some(place) = heap_of(texture) {
+            told.heaps.insert(place);
+        }
+        crate::bufferbook::heap(heap, start);
+        crate::host::name(heap, || "heap of streamed textures".to_owned());
+        UNREAD.store(0, Relaxed);
+    } else if UNREAD.fetch_add(1, Relaxed) + 1 == UNREAD_MOST {
+        tracing::info!("streamed textures' heaps: this card's views tell no address, a loss report will not know where they lay");
+    }
+}
+
+/// The format a texture of `format` is seen as for its address; none where no plain view shows it.
+fn plain(format: i32) -> Option<i32> {
+    Some(match format {
+        // Typeless ones as one of their family.
+        1 => 2,
+        9 => 10,
+        15 => 16,
+        27 => 28,
+        33 => 34,
+        48 => 49,
+        60 => 61,
+        70 => 71,
+        73 => 74,
+        76 => 77,
+        79 => 80,
+        82 => 83,
+        90 => 87,
+        94 => 95,
+        97 => 98,
+        // Depth, unknown and what has more than one plane.
+        0 | 19..=22 | 39 | 40 | 44..=47 | 53 | 55 | 100.. => return None,
+        typed => typed,
+    })
 }
 
 /// Whether a texture the host refused may be asked for again now: it may

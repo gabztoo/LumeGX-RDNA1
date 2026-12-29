@@ -70,6 +70,23 @@ std::arch::global_asm!(
     "pop rdi",
     "ret",
     ".seh_endproc",
+    ".p2align 4",
+    ".globl larp_load_in_place",
+    ".def larp_load_in_place; .scl 2; .type 32; .endef",
+    ".seh_proc larp_load_in_place",
+    "larp_load_in_place:",
+    ".seh_endprologue",
+    ".globl larp_load_in_place_at",
+    "larp_load_in_place_at:",
+    "movntdqa xmm0, xmmword ptr [rdx]",
+    "movdqu xmmword ptr [rcx], xmm0",
+    "xor eax, eax",
+    "ret",
+    ".globl larp_load_in_place_fault",
+    "larp_load_in_place_fault:",
+    "mov eax, 1",
+    "ret",
+    ".seh_endproc",
 );
 
 #[cfg(target_arch = "x86_64")]
@@ -80,6 +97,10 @@ unsafe extern "C" {
     /// The copy instruction, and where a fault in it goes on.
     static larp_read_in_place_at: u8;
     static larp_read_in_place_fault: u8;
+    /// Copies the 16 bytes at `src`, on 16, to `dst` by one streaming load (SSE4.1); 0 if done, 1 if the page faulted.
+    fn larp_load_in_place(dst: *mut u32, src: *const u32) -> u32;
+    static larp_load_in_place_at: u8;
+    static larp_load_in_place_fault: u8;
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -98,6 +119,10 @@ fn install() {
                 return EXCEPTION_CONTINUE_SEARCH;
             }
             let context = &mut *(*info).ContextRecord;
+            if context.Rip as usize == std::ptr::addr_of!(larp_load_in_place_at) as usize {
+                context.Rip = std::ptr::addr_of!(larp_load_in_place_fault) as u64;
+                return EXCEPTION_CONTINUE_EXECUTION;
+            }
             if context.Rip as usize != std::ptr::addr_of!(larp_read_in_place_at) as usize {
                 return EXCEPTION_CONTINUE_SEARCH;
             }
@@ -417,6 +442,20 @@ pub(crate) fn copy_known(src: *const u8, dst: *mut u8, len: usize) -> bool {
         let _ = (src, dst, len);
         false
     }
+}
+
+/// The 16 bytes at `at`, any address: none if they cannot be read. By one streaming load where it lies on 16, which reads
+/// memory that the processor does not cache fastest. (The view heaps' memory after a loss, `crate::slotscan`: the
+/// driver's, of a card that is gone.)
+pub(crate) fn load_16(at: usize) -> Option<[u32; 4]> {
+    let mut to = [0u32; 4];
+    #[cfg(target_arch = "x86_64")]
+    if at.is_multiple_of(16) && std::arch::is_x86_feature_detected!("sse4.1") {
+        install();
+        // SAFETY: 16 bytes of ours; a fault reading the source goes to the failure return.
+        return (unsafe { larp_load_in_place(to.as_mut_ptr(), at as *const u32) } == 0).then_some(to);
+    }
+    copy_known(at as *const u8, to.as_mut_ptr().cast(), 16).then_some(to)
 }
 
 /// Copies `len` bytes of title memory at `src` to `dst` in place; false if

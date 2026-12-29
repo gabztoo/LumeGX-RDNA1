@@ -192,6 +192,28 @@ pub struct Waterfall {
     pub loads: Vec<Site>,
 }
 
+thread_local! {
+    static FOLDED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether [`track`] leaves loops over table offsets of a program of `stage` as the console has them
+/// ([`crate::emit::keep_resolve_offsets`]).
+pub(crate) fn keeps_offsets(stage: HwStage) -> bool {
+    stage == HwStage::Cs && !FOLDED.get() && crate::emit::keep_resolve_offsets()
+}
+
+/// `f` with [`keeps_offsets`] false.
+pub(crate) fn with_folded_offsets<R>(f: impl FnOnce() -> R) -> R {
+    struct Back(bool);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            FOLDED.set(self.0);
+        }
+    }
+    let _back = Back(FOLDED.replace(true));
+    f()
+}
+
 /// Traces every descriptor and scalar address of `p`, which runs as
 /// `stage`, to the root parameters in `layout`. Fails on the first one it
 /// cannot trace. `lanes`, `p` as one lane runs it, tells which paths the
@@ -355,7 +377,9 @@ pub fn track(
     }
     // Unproven, an offset read stays the first lane's (one uniform entry),
     // which is what the hardware reads outside a waterfall loop.
-    for (block, (accesses, mut reads, loads)) in offset_at {
+    // So it stays where the loops are kept ([`keeps_offsets`]).
+    let kept = keeps_offsets(stage);
+    for (block, (accesses, mut reads, loads)) in offset_at.into_iter().filter(|_| !kept) {
         reads.sort_unstable();
         reads.dedup();
         if let Ok(proof) = t.waterfall(block, &accesses, &reads) {

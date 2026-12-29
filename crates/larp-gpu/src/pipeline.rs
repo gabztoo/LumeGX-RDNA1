@@ -68,6 +68,13 @@ pub(crate) struct Shader {
     quad: OnceLock<Option<Translated>>,
 }
 
+impl Shader {
+    /// The title's own bytes of it, for a variant of ours (`screenprobes::title`).
+    pub(crate) fn container_bytes(&self) -> kept::Bytes {
+        self.container.bytes()
+    }
+}
+
 impl std::fmt::Debug for Shader {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{} {}", self.stage, self.hash)
@@ -196,7 +203,12 @@ impl Shader {
                         let applied = crate::shader_replace::apply(&self.hash, self.stage, &mut t.host);
                         t.replaced = applied.is_some();
                         if without && applied.is_none() {
-                            done = Err("it does not translate, and its replacement was refused".to_owned());
+                            done = Err(match crate::shader_replace::needs(&self.hash, self.stage) {
+                                Some(needs) => {
+                                    format!("it does not translate, and its replacement is not used: needs {needs}")
+                                }
+                                None => "it does not translate, and its replacement was refused".to_owned(),
+                            });
                         }
                     }
                     Err(_) => crate::shader_replace::untranslated(&self.hash, self.stage),
@@ -474,7 +486,9 @@ fn from_cache(
     let misses = || crate::shader_cache::counts().1;
     let before = misses();
     let (host, facts) = crate::shader_cache::translation(form, container)?;
-    Ok((host, facts, misses() == before))
+    let kept = misses() == before;
+    crate::shaderparts::seen(container, kept);
+    Ok((host, facts, kept))
 }
 
 /// The translation of `container`, or with `quad_masked` its quad mask variant
@@ -604,6 +618,20 @@ pub(crate) fn is_builder(this: This) -> bool {
     !this.is_null() && pipeline(this).builder
 }
 
+/// Whether the title's pipeline `this` is one of the structure builder's, run as the title's own
+/// (`crate::trees`).
+pub(crate) fn builds_trees(this: This) -> bool {
+    !this.is_null() && pipeline(this).builds_trees
+}
+
+/// The hashes of a title pipeline's programs, for the log.
+pub(crate) fn programs(this: This) -> String {
+    if this.is_null() {
+        return "none".to_owned();
+    }
+    pipeline(this).shaders.iter().map(|s| s.hash.as_str()).collect::<Vec<_>>().join(" ")
+}
+
 #[repr(C)]
 struct Pipeline {
     object: Object,
@@ -621,6 +649,8 @@ struct Pipeline {
     quad: OnceLock<Arc<make::Pending>>,
     /// One of the ray-tracing structure builder's ([`of_builder`]): never made nor run.
     builder: bool,
+    /// One of the builder's, made and run ([`builds_trees`]).
+    builds_trees: bool,
     /// Its host pipeline is one the sun's shadow cascades share.
     folded: Option<Box<Folded>>,
 }
@@ -888,7 +918,8 @@ fn hand_out(
     tracing::trace!(?shaders, "pipeline: created");
     let folded = fold(&mut graphics).map(|bias| Box::new(Folded { bias, own: OnceLock::new(), own_quad: OnceLock::new() }));
     let host = make::Pending::new(shaders.clone(), graphics);
-    let builder = of_builder(&shaders);
+    let of_builder = of_builder(&shaders);
+    let builder = of_builder && !larp_shader::emit::lowered_walks();
     // The structure builder's are never made; every other is queued for
     // the workers now, and listed for the next start.
     let host = if builder || shaders.is_empty() {
@@ -907,6 +938,7 @@ fn hand_out(
         host,
         quad,
         builder,
+        builds_trees: of_builder && !builder,
         folded,
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
@@ -1111,6 +1143,7 @@ pub(crate) fn made_since_start() -> [u64; 2] {
 pub(crate) mod blobs;
 mod created;
 pub(crate) mod dynbias;
+pub(crate) mod fullest;
 mod kept;
 pub(crate) mod live;
 mod lost;
@@ -1120,6 +1153,7 @@ mod shipped;
 mod took;
 pub(crate) mod host;
 mod make;
+pub(crate) use make::hit_shading_left_out;
 pub(crate) use make::{CardWaitFeed, card_wait_feeds, lacking, phases_done};
 
 /// Has the blobs' writer append to the lists of the title's creations
@@ -1186,6 +1220,8 @@ pub(crate) fn ours_compute(
     code: &[u8],
 ) -> windows::core::Result<windows::Win32::Graphics::Direct3D12::ID3D12PipelineState> {
     use windows::Win32::Graphics::Direct3D12::*;
+    #[cfg(any(test, feature = "diagnostics"))]
+    let _ours = crate::rootbounds::ours();
     let name = blobs::name("ours compute", root_bytes, &[code], "");
     blobs::pipeline(&name, "compute", |cached| {
         // SAFETY: the description points at live code, our root signature
@@ -1209,6 +1245,12 @@ pub(crate) fn ours_compute(
 /// while the title's threads wait for pipelines it is fed ([`make`]).
 pub fn feed_watchdog_at(at: usize) {
     make::feed_watchdog_at(at);
+}
+
+/// The title's code is about to run: its watchdog is fed until its first picture, for a bounded
+/// time ([`make`]).
+pub fn title_begins() {
+    make::title_begins();
 }
 
 
@@ -1247,6 +1289,7 @@ pub(crate) fn prepare_host() {
 /// (`created::save`).
 pub fn save_pipeline_cache() {
     // The translations still on their way to disk first (3 s at most).
+    crate::shaderparts::said("the process ends");
     crate::shader_cache::drain("the process ends", std::time::Duration::from_secs(3), true);
     blobs::end();
     blobs::save_created();

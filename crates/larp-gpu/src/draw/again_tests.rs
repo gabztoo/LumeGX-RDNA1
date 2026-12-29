@@ -134,6 +134,7 @@ fn drawn(batches: &[&[u32]], again: bool, views: bool) -> Vec<u32> {
                     place_cs: views.then_some(2),
                     place_vs: views.then_some(2),
                     base: None,
+                    fullest: None,
                     src: (args.clone(), 12 * k as u64),
                     count: None,
                     stride: 12,
@@ -143,6 +144,7 @@ fn drawn(batches: &[&[u32]], again: bool, views: bool) -> Vec<u32> {
                     stencil: None,
                     note: None,
                     zones: None,
+                    looked: None,
                 });
                 k += 1;
             }
@@ -172,7 +174,9 @@ fn what_a_batch_has_no_room_for_is_drawn_after_it() {
     let twenty = [20u32; 13];
     let over: [&[u32]; 5] = [&[100, 128, 72, 100, 100], &[80, 80, 80], &twenty, &[128], &[100, 28]];
     let fits: [&[u32]; 4] = [&[100, 90], &[60], &[30, 20], &[120, 80]];
-    for views in [true, false] {
+    // Each way with the clamps after the wait and before it (`LARP_MESH_CLAMP_EARLY`).
+    for (views, early) in [(true, false), (false, false), (true, true), (false, true)] {
+        crate::meshrecords::TEST_EARLY.store(early, std::sync::atomic::Ordering::Relaxed);
         let whole = |batches: &[&[u32]]| batches.concat().iter().map(|g| g * 3).collect::<Vec<u32>>();
         assert_eq!(drawn(&fits, false, views), whole(&fits), "views {views}: fits");
         assert_eq!(drawn(&fits, true, views), whole(&fits), "views {views}: fits, again on");
@@ -182,4 +186,5 @@ fn what_a_batch_has_no_room_for_is_drawn_after_it() {
         assert!(without.iter().zip(whole(&over)).all(|(&n, w)| n == w || n == 0), "views {views}: {without:?}");
         assert!(without.contains(&0), "views {views}: {without:?}");
     }
+    crate::meshrecords::TEST_EARLY.store(false, std::sync::atomic::Ordering::Relaxed);
 }

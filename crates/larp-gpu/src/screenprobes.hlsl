@@ -78,13 +78,21 @@ float3 sun_held(float3 c, float most) {
     float l = dot(c, float3(0.2126, 0.7152, 0.0722));
     return l > most ? c * (most / l) : c;
 }
+// How far a program goes in a root buffer (`crate::rootbounds`, which holds it to what is bound): at the buffer's own line, or by
+// program where it goes elsewhere in it and for every program of another file that writes.
+// reach words in fill: count * 4 + (width != 0 ? 4 : 0)
+// reach words in trace: (hygiene & (HY_FILTER1 | HY_FILTER2)) != 0 ? probes * 512 : 0
+// reach words in trace_groups: 36
+// reach words in filter: probes * 512
+// reach words in reflect_exits: ((width + 1) / 2) * ((height + 1) / 2) * 4
+// reach sky in trace_frame, trace_lists: SKY_END
 RWByteAddressBuffer words : register(u0);
 RWTexture2D<uint> image : register(u1);
 RWTexture2D<float4> history : register(u2);
-RWByteAddressBuffer records : register(u3);
-RWByteAddressBuffer means : register(u4);
-RWByteAddressBuffer flags : register(u5);
-RWByteAddressBuffer sky : register(u6);
+RWByteAddressBuffer records : register(u3); // reach for all: probes * 12
+RWByteAddressBuffer means : register(u4); // reach: probes * 4
+RWByteAddressBuffer flags : register(u5); // reach: probes * 2
+RWByteAddressBuffer sky : register(u6); // reach: SKY_END
 Texture2D<float> depth : register(t0);
 Texture2D<uint2> stencil : register(t1);
 // The player's figure (stencil bits 0 and 6 without 1). With the sky term or the openings (the set's sky term,
@@ -92,16 +100,24 @@ Texture2D<uint2> stencil : register(t1);
 // cell of the occupancy grid and counts in no kept mean, so the figure walking in front of a door or a window
 // neither shades the room nor sets its level.
 bool figure_of(uint g) { return (g4_word & 3u) != 0 && (g & 0x43u) == 0x41u; }
+#ifdef BODY_PASS
+// A vehicle and, where they shade too, a person, by the title's stencil classes.
+#ifdef BODY_PASS_PEOPLE
+bool body_of_formula(uint g) { return (g & 7u) == 2u || (g & 3u) == 1u; }
+#else
+bool body_of_formula(uint g) { return (g & 7u) == 2u; }
+#endif
+#endif
 bool figure_at(int2 at) { return has_stencil != 0 && figure_of(stencil[at].g); }
-ByteAddressBuffer camera : register(t2);
-ByteAddressBuffer k_now : register(t3);
-ByteAddressBuffer k_before : register(t4);
+ByteAddressBuffer camera : register(t2); // reach: 76
+ByteAddressBuffer k_now : register(t3); // reach: 16
+ByteAddressBuffer k_before : register(t4); // reach: 4
 Texture2D<float4> colour : register(t5);
 // The title's lamps this frame (512 bytes each) and their colours (16 bytes each), for the lamps' level.
-ByteAddressBuffer lamps : register(t6);
-ByteAddressBuffer lamp_colours : register(t7);
+ByteAddressBuffer lamps : register(t6); // reach: (lamps_held != 0 ? lamps_held : 384) * 512
+ByteAddressBuffer lamp_colours : register(t7); // reach: 384 * 16
 // The title's frame constants: the camera's world position at byte 944.
-ByteAddressBuffer globals : register(t8);
+ByteAddressBuffer globals : register(t8); // reach: 956
 float3 eye() { return asfloat(globals.Load3(944)); }
 float3 un_e5(uint w) { return float3(w & 511, (w >> 9) & 511, (w >> 18) & 511) * exp2(float(w >> 27) - 24); }
 // The loop's break (HY_LOOP): the G-buffer's colour (an sRGB view: linear) and the diffuse light the title's
@@ -260,6 +276,23 @@ float3 project(float3x3 inv, float3 p, float2 size) {
     float2 ndc = v.xy / v.z;
     return float3((ndc.x + 1) * 0.5 * size.x - 0.5, (1 - ndc.y) * 0.5 * size.y - 0.5, v.z);
 }
+// The same for a place whose pixel is read: cut off to whole numbers it is to name a pixel. A pixel's middle is a whole number in `project`,
+// so what is cut off is the pixel up and to the left for half of all places, half a pixel off on average. With PIXEL_NEAREST
+// (`LARP_PROBE_PIXEL_NEAREST`, off) it is counted from the pixel's corner, and the pixel is the one the place lies in.
+#ifdef PIXEL_NEAREST
+static const float PIXEL_OFF = 0;
+static const float PIXEL_LAST = 0.001;      // how far before the picture's end the last place in it is
+#else
+static const float PIXEL_OFF = 0.5;
+static const float PIXEL_LAST = 1;
+#endif
+float3 project_on(float3x3 inv, float3 p, float2 size) {
+    float3 q = project(inv, p, size);
+#ifdef PIXEL_NEAREST
+    q.xy += 0.5;
+#endif
+    return q;
+}
 
 // Last frame's view (HY_REPROJECT), at byte 128 of `sky`: the ray basis's rows (36 bytes), the camera's world
 // position (12), the render size (8), then 1 at byte 184 once written. The kept colour's alpha holds last
@@ -315,8 +348,8 @@ int2 kept_texel(int2 c, float d, float zl, float3x3 r, float2 size, View last, o
     bool far = !(d > 0);
     // A surface: its place from last frame's camera. The sky: its direction, the same from anywhere.
     float3 p = far ? mul(r, float3(ndc_of(c, size), 1)) : position(r, c, zl, size) + last.moved;
-    float3 q = project(last.inv, p, last.size);
-    if (!(q.z > 0.01) || any(q.xy < 0) || any(q.xy > last.size - 1)) return int2(-1, -1);
+    float3 q = project_on(last.inv, p, last.size);
+    if (!(q.z > 0.01) || any(q.xy < 0) || any(q.xy > last.size - PIXEL_LAST)) return int2(-1, -1);
     int2 h = min(int2(q.xy * 0.5), top);
     kept = history[h];
     if (far) return kept.a == 0 ? h : int2(-1, -1);
@@ -367,8 +400,10 @@ void sky_mean(uint3 tid : SV_GroupThreadID)
             uint2 h = uint2((i % 64) * hw / 64 + 2, (i / 64) * hh / 64 + 2);
             if (h.x < hw && h.y < hh) {
                 uint2 at = min(h * 2, uint2(width - 1, height - 1));
-                if (depth[at] == 0) {
-                    s += float4(sun_held(history[h].rgb, sky_most), 1);
+                // (The colour is last frame's: what was no sky then, by the depth kept with it, is none now either.)
+                float4 was = history[h];
+                if (depth[at] == 0 && ((hygiene & HY_REPROJECT) == 0 || was.a == 0)) {
+                    s += float4(sun_held(was.rgb, sky_most), 1);
                 }
             }
         }
@@ -625,6 +660,8 @@ View frame_view() {
 // The light kept by its place in the world (`screenprobes_kept.hlsli`, pasted at the end): what a ray takes where it
 // reaches nothing on screen, inside and by night outside, whatever the camera looks at (HY_KEPT: it is kept).
 static const uint HY_KEPT = 1u << 27;
+// Our own rays light the rooms in this frame, and no trace looks at their probes.
+static const uint HY_ROOMS_OURS = 1u << 18;
 float kept_night();
 void air_about(uint gi, uint p, bool wanted, float3 surface, float3 n);
 void air_face(uint gi, bool inside);
@@ -633,6 +670,7 @@ float3 air_round();
 float3 air_half(float3 n);
 bool air_known();
 void air_told(uint p, bool active, bool inside);
+void air_told_of(uint p, uint3 w);
 #endif
 #ifdef STREET_LIGHT
 // The street's light by place (`screenprobes_street.hlsli`, pasted at the end): its level at a world point (rgb, the
@@ -677,6 +715,8 @@ void trace_lists(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
 #ifdef KEPT_LIGHT
     // The other traces say what air their probe has.
     if ((hygiene & HY_KEPT) != 0 && kind == KIND_STREET) air_told(p, false, false);
+    // (The rooms' may have none in this frame: then what they said last would stay, of another room perhaps.)
+    [branch] if ((hygiene & (HY_KEPT | HY_ROOMS_OURS)) == (HY_KEPT | HY_ROOMS_OURS) && kind == KIND_ROOM) air_told_of(p, records.Load3(p * 12));
 #endif
     if (!active || probes > LISTED) return;
     uint n;
@@ -701,6 +741,16 @@ static const uint TRACE_KIND = KIND_NIGHT;
 static const uint TRACE_KIND = KIND_ROOM;
 #endif
 
+#ifdef FAR_LIGHT
+static const float FAR_REACH = 0.4;
+static const float FAR_REACH_LEAST = 20;
+static const float FAR_REACH_MOST = 80;
+// How far behind what is seen something is taken to stand (metres): a house, a bridge's deck.
+static const float FAR_DEEP = 40;
+// About a place far off: how wide what the picture shows there is looked at (metres).
+static const float FAR_ABOUT = 12;
+groupshared float4 far_about[64];
+#endif
 // A group a probe of the kind's list, a thread a texel: the ray along the texel's direction marched against the depth.
 [numthreads(8, 8, 1)]
 void trace(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_GroupIndex)
@@ -709,12 +759,12 @@ void trace(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_Gr
     uint nth = probe_of(gid);
     uint p = probes;
     [branch] if (probes > LISTED) {
-        uint2 at = nth < probes ? records.Load2(nth * 12) : uint2(0, asuint(-1.0));
+        uint2 at = nth < probes ? records.Load2(min(nth, probes - 1) * 12) : uint2(0, asuint(-1.0));
         if (asfloat(at.y) >= 0 && kind_of(at.x) == TRACE_KIND) p = nth;
     } else if (nth < sky.Load(LISTS_AT + TRACE_KIND * 4)) {
         p = sky.Load(LIST_AT + (TRACE_KIND == KIND_ROOM ? nth : probes - 1 - nth) * 4);
     }
-    uint3 w = p < probes ? records.Load3(p * 12) : uint3(0, asuint(-1.0), 0);
+    uint3 w = p < probes ? records.Load3(min(p, probes - 1) * 12) : uint3(0, asuint(-1.0), 0);
     float z = asfloat(w.y);
     bool active = z >= 0;
     float2 size = render_size();
@@ -724,6 +774,10 @@ void trace(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_Gr
     float3 n = unpack_normal(w.z);
     // HY_JITTER: the ray drawn at a place within its texel's cell, another each frame and probe.
     float3 dir = texel_direction_at(float2(tid.xy) + ray_offset(p), n);
+#ifdef FAR_LIGHT
+    // (Far off the ways stay as they are from frame to frame: no piece of ours evens them out there, and a lamp's bright spot came and went.)
+    if (TRACE_KIND != KIND_ROOM && z > 16) dir = texel_direction_at(float2(tid.xy) + lerp(ray_offset(p), 0.5, smoothstep(16, 28, z)), n);
+#endif
     float3 origin = position(r, pixel, z, size) + n * (0.02 + 0.004 * z);
     // This frame's exposure's inverse, read once.
     float inv_k_now = asfloat(k_now.Load(4));
@@ -758,6 +812,9 @@ void trace(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_Gr
     // The steps at which it may have (a bit each).
     uint over = 0;
     const bool inside = TRACE_KIND == KIND_ROOM;
+#ifdef FAR_LIGHT
+    float3 place = position(r, pixel, z, size);
+#endif
 #ifdef KEPT_LIGHT
     // The light of the air about the probe (this frame's units) and the share of it taken: whole inside, by night outside.
     float kept_share = TRACE_KIND != KIND_STREET && active && (hygiene & HY_KEPT) != 0 && inv_k_now > 0 && inv_k_now < 1e20 ? (inside ? 1 : kept_night()) : 0;
@@ -771,10 +828,63 @@ void trace(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_Gr
     // The street's surfaces farther off than the air looks, by night; past the air (14 m) they alone.
     float4 street = kept_share > 0 && !inside ? street_light(eye() + position(r, pixel, z, size)) : 0;
     street.rgb *= street.w * inv_k_now;
+#ifndef FAR_LIGHT
     if (street.w > 0 && !air_known()) { kept_room = street.rgb; kept_way = street.rgb; }
+#endif
+#endif
+#ifdef FAR_LIGHT
+    // Where the air knows nothing the street's own light, for its share; for the rest the held mean near the camera, and none past the
+    // air's places: it is no light of a place far off, and what no surface answers there has the sky and the ground of the hour.
+    [branch] if (!inside && kept_share > 0 && !air_known()) {
+        float3 off = abs(place) * float3(1, 1, 2);
+        float held = 1 - smoothstep(9, 13, max(off.x, max(off.y, off.z)));
+#ifdef STREET_LIGHT
+        held *= 1 - street.w;
+        kept_room = held * kept_room + street.rgb;
+        kept_way = held * kept_way + street.rgb;
+#else
+        kept_room *= held;
+        kept_way *= held;
+#endif
+    }
+#endif
+#ifdef STREET_LIGHT
     if (dot(street.rgb, LUMA) > dot(kept_room, LUMA)) kept_room = street.rgb;
 #endif
     float kept_level = dot(kept_room, LUMA);
+#endif
+#ifdef FAR_LIGHT
+    // The mean light of the surfaces the picture shows about a place far off, less our own: what stands there and cannot be seen has it.
+    // (By night from where the air's places end already, for as much of it as the street's light by place does not know.)
+    float far_share = active && !inside ? smoothstep(16, 28, length(place)) : 0;
+#ifdef KEPT_LIGHT
+#ifndef STREET_LIGHT
+    const float4 street = 0;
+#endif
+    if (active && !inside) far_share = max(far_share, kept_share * (1 - street.w) * smoothstep(9, 13, max(max(abs(place.x), abs(place.y)), 2 * abs(place.z))));
+#endif
+    far_about[gi] = 0;
+    [branch] if (far_share > 0 && use_history) {
+        float turn = 2.39996323 * gi;
+        int2 c = int2(pixel + float2(cos(turn), sin(turn)) * sqrt((gi + 0.5) / 64) * FAR_ABOUT / z * 0.5 * size.x / max(length(mul(r, float3(1, 0, 0))), 1e-3));
+        float d = all(c >= 0) && all(c < int2(size)) ? depth[c] : 0;
+        if (d > 0) {
+            float zs = lin_depth(d);
+            float3 v = position(r, c, zs, size) - place;
+            float4 kept;
+            int2 kt = dot(v, v) < 4 * FAR_ABOUT * FAR_ABOUT ? kept_texel(c, d, zs, r, size, before, kept) : int2(-1, -1);
+            if (kt.x >= 0) {
+                float3 l = scrubbed(kept_light(kept.rgb, kt, (hygiene & HY_LOOP) != 0 ? albedo[c].rgb : 0, loop_share) * scale);
+                far_about[gi] = float4(l, 1) / (1 + dot(v, v) / (FAR_ABOUT * FAR_ABOUT));
+            }
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+    for (uint fs = 32; fs > 0; fs >>= 1) {
+        if (gi < fs) far_about[gi] += far_about[gi + fs];
+        GroupMemoryBarrierWithGroupSync();
+    }
+    float3 far_level = far_about[0].w > 0 ? far_about[0].rgb / far_about[0].w : 0;
 #endif
     // The loop's break, whole inside as outside: a hit reads last frame's light less our own that came round, so
     // surfaces lit only by our probes cannot hold a room at a dark fixed point of their own.
@@ -793,6 +903,14 @@ void trace(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_Gr
         floor_light = kept_room;
     }
 #endif
+#ifdef FAR_LIGHT
+    // Far off what a surface sends back of the light about it: that of the place, and the hour's sky and ground.
+    [branch] if (far_share > 0) {
+        floor_on = (hygiene & (HY_LOOP | HY_LAMP_ALBEDO)) != 0;
+        float3 hour = (g4_flags & G4_CUBE) != 0 && inv_k_now > 0 && inv_k_now < 1e20 ? 0.5 * inv_k_now * (cube.ground + cube_held(float3(0, 0, 1), cube.sky)) : 0;
+        floor_light = max(floor_light, far_share * 0.5 * (far_level + hour));
+    }
+#endif
     // Where the ray stopped on a surface (reached or rejected) and how far along it (FAR_T: it reached nothing).
     float hit_t = FAR_T;
     int2 stop_at = 0;
@@ -802,16 +920,27 @@ void trace(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_Gr
     // waited for its own.
     float4 ahead = 0;
     uint4 ahead_g = 0;
+#ifdef FAR_LIGHT
+    // Far off, where neither our rays nor the grid come, a way outside is followed in the picture for longer: from 15 metres on
+    // for FAR_REACH of the distance. And one that goes on behind what stands there is no way to the sky.
+    float reach_here = inside ? reach : max(lerp(reach, FAR_REACH_LEAST, far_share), min(FAR_REACH * z, FAR_REACH_MOST));
+    bool behind = false, lost = false;
+#else
+    const float reach_here = reach;
+#endif
     for (uint i = 1; i <= (active ? steps : 0); i++) {
         float f = float(i) / steps;
-        float t = reach * f * f + 0.03;
-        float3 q = project(inv, origin + dir * t, size);
-        if (q.z <= 0.05 || any(q.xy < 0) || any(q.xy > size - 1)) break;
+        float t = reach_here * f * f + 0.03;
+        float3 q = project_on(inv, origin + dir * t, size);
+#ifdef FAR_LIGHT
+        lost = q.z <= 0.05 || any(q.xy < 0) || any(q.xy > size - PIXEL_LAST);
+#endif
+        if (q.z <= 0.05 || any(q.xy < 0) || any(q.xy > size - PIXEL_LAST)) break;
         uint lane = (i - 1) & 3;
         [branch] if (lane == 0) {
             [unroll] for (uint m = 0; m < 4; m++) {
                 float fm = float(i + m) / steps;
-                int2 at = int2(clamp(project(inv, origin + dir * (reach * fm * fm + 0.03), size).xy, 0, size - 1));
+                int2 at = int2(clamp(project_on(inv, origin + dir * (reach_here * fm * fm + 0.03), size).xy, 0, size - PIXEL_LAST));
                 ahead[m] = depth[at];
                 if (inside) ahead_g[m] = stencil[at].g;
             }
@@ -833,6 +962,12 @@ void trace(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_Gr
         float thick = max(0.15, (t - last) * 1.5 + 0.02 * zs);
         bool meets = q.z > zs + 0.01 && q.z < zs + thick;
         [branch] if (meets) meets = inside ? !figure_of(g) : !figure_at(int2(q.xy));
+#ifdef BODY_PASS
+        // What throws its shade by formula is not met here as well (`screenprobes_bodies.hlsl`), but by its own surfaces.
+        [branch] if (meets && has_stencil != 0) {
+            if (body_of_formula(stencil[int2(q.xy)].g) && !body_of_formula(stencil[pixel].g)) meets = false;
+        }
+#endif
         [branch] if (meets) {
             // (HY_REPROJECT: a surface last frame did not show there counts as reaching nothing)
             float4 kept;
@@ -849,9 +984,16 @@ void trace(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_Gr
             if (kept_share > 0 && floor_on) light += scrubbed(saturate(a) * floor_light);
             else
 #endif
+#ifdef FAR_LIGHT
+            if (far_share > 0 && floor_on) light += scrubbed(saturate(a) * floor_light);
+            else
+#endif
             if (floor_on) light = max(light, scrubbed(saturate(a) * floor_light));
             break;
         }
+#ifdef FAR_LIGHT
+        if (far_share > 0 && q.z >= zs + thick && q.z < zs + FAR_DEEP && zs > 0.5 * z) behind = true;
+#endif
 #ifdef CAR_SHADE
         // Behind the side of a vehicle the camera sees: the vehicle is there (ground outside only).
         [branch] if (!inside && n.z > CAR_GROUND && q.z > zs + 0.01 && q.z < zs + CAR_DEPTH) {
@@ -870,7 +1012,7 @@ void trace(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_Gr
         uint nth = firstbithigh(over);
         over &= ~(1u << nth);
         float f = float(nth + 1) / steps;
-        float3 q = project(inv, origin + dir * (reach * f * f + 0.03), size);
+        float3 q = project_on(inv, origin + dir * (reach * f * f + 0.03), size);
         sky_at = int2(q.xy);
         sky_crossed = exit_frame == 0 || through(q.z, frame_depth(sky_at, hi, exit_deep != 0 ? 6 : 3, q.z, depth[sky_at] > 0));
     }
@@ -900,6 +1042,9 @@ void trace(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_Gr
     logs[gi] = float4((hit || capped_exit) ? float2(log2(max(lum, 1e-4)), 1) : 0, local_on ? float2(local_log, 1) : 0);
     if (inside) openings_begin(gi);
     if (gi == 0) probe_albedo = active && !inside && (g4_flags & G4_SKY) != 0 ? local_albedo(pixel) : 0;
+#ifdef SKYWARD
+    if (gi == 0) up_room = active && !inside && by_a_room(pixel, z, size) ? 1 : 0;
+#endif
     GroupMemoryBarrierWithGroupSync();
     for (uint a = 32; a > 0; a >>= 1) {
         if (active && gi < a) logs[gi] += logs[gi + a];
@@ -939,6 +1084,13 @@ void trace(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_Gr
     uint way = active && !inside && !hit ? occ_way(origin, n, dir) : OCC_WAY_BLOCKED;
     ways[gi] = active && !inside ? float2(!hit && !rejected && way == OCC_WAY_OPEN ? 1 : 0, hit || rejected || way == OCC_WAY_BLOCKED ? 1 : 0) : 0;
 #endif
+#ifdef FAR_LIGHT
+    // (Past the grid a way is known by the picture: it met something or went behind it, or it came to its end over nothing.)
+    if (far_share == 1) ways[gi] = hit || rejected || behind ? float2(0, 1) : float2(lost ? 0 : 1, 0);
+#endif
+#ifdef SKYWARD
+    up_way(gi, active && !inside && up_room == 0, ways[gi], dir.z, up_clear);
+#endif
     GroupMemoryBarrierWithGroupSync();
     for (uint b = 32; b > 0; b >>= 1) {
         if (active && gi < b) {
@@ -950,6 +1102,10 @@ void trace(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_Gr
     float4 own = hits[0];
     float settled = ways[0].x + ways[0].y;
     float p_open = settled > 0 ? ways[0].x / settled : 0.5;
+#ifdef SKYWARD
+    if (gi == 0 && active && !inside && up_tells(p) && (hygiene & HY_HOLD) == 0) skyward_told();
+    [branch] if (active && !inside && way == OCC_WAY_UNSEEN && up_room == 0 && dir.z > 0) p_open = skyward(dir.z, 8);
+#endif
     float3 hit_mean = own.w > 0 ? own.rgb / own.w : 0;
     // HY_REJECT_FILL: a rejected hit, and outside a hit with no kept colour, takes the brighter of the probe's valid
     // hits' mean and the surface's colour times its level.
@@ -1042,8 +1198,8 @@ void trace(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_Gr
             light = hit_mean;
         } else if (dir.z > -0.05) {
             light = sky_mean;
-            float3 far = project(inv, dir, size);
-            if (use_history && far.z > 0 && all(far.xy >= 0) && all(far.xy <= size - 1) && depth[int2(far.xy)] == 0) {
+            float3 far = project_on(inv, dir, size);
+            if (use_history && far.z > 0 && all(far.xy >= 0) && all(far.xy <= size - PIXEL_LAST) && depth[int2(far.xy)] == 0) {
                 float4 kept_far;
                 int2 kf = kept_texel(int2(far.xy), 0, 0, r, size, before, kept_far);
                 if (kf.x >= 0) light = sun_held(kept_far.rgb * scale, sky_most);
@@ -1068,6 +1224,17 @@ void trace(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_Gr
         } else
 #endif
         if (!exited && !inside) light = lamp_term_miss(light, inside, own, inv_k, ground_level);
+#ifdef FAR_LIGHT
+        // Far off behind something there is what stands there, not the sky; and where the picture ends, as often as it is for the other ways.
+        // (The steeper the likelier it is the sky all the same. What the grid knows of the way it has told by day already.)
+        if (far_share > 0) {
+            float unsure = (1 - p_open) * (1 - smoothstep(0.3, 0.7, dir.z)), taken = behind ? 1 : lost ? unsure : 0;
+#ifdef KEPT_LIGHT
+            taken = max(taken, kept_share * (way == OCC_WAY_BLOCKED ? 1 : way == OCC_WAY_UNSEEN ? unsure : 0));
+#endif
+            light = lerp(light, max(far_level, cube.ground * probe_albedo * inv_k), far_share * taken);
+        }
+#endif
     }
     light = scrubbed(light);
     // With the filter, the texel's light and its ray's distance (negative: a rejected hit) go to `words` for it,
@@ -1144,7 +1311,7 @@ float near_texel(uint i, uint gi, float3 dir, float3 x, float own_t, out float3 
 void filter(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
 {
     uint p = probe_of(gid);
-    uint3 w = p < probes ? records.Load3(p * 12) : uint3(0, asuint(-1.0), 0);
+    uint3 w = p < probes ? records.Load3(min(p, probes - 1) * 12) : uint3(0, asuint(-1.0), 0);
     float z = asfloat(w.y);
     // No return before the group's barriers: an inactive probe's threads write nothing.
     bool active = z >= 0;
@@ -1188,7 +1355,9 @@ void filter(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
     }
     GroupMemoryBarrierWithGroupSync();
     float3 dir = texel_direction(uint2(gi & 7, gi >> 3), n);
-    uint2 own = active ? words.Load2((p * 64 + gi) * 8) : 0;
+    // (A choice, `?:`, would read whatever it says: the last row's groups past the last probe, past the buffer's end.)
+    uint2 own = 0;
+    [branch] if (active) own = words.Load2((p * 64 + gi) * 8);
     float own_t = asfloat(own.y);
     float total = own_t < 0 ? 0.25 : 1;
     float3 own_light = un_e5(own.x);
@@ -1196,26 +1365,35 @@ void filter(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
     uint found = near_count;
     // HY_FIREFLY, inside a room: no sample counts for more than FIREFLY_K x the texel's robust mean (the fourth power of
     // the weighted mean of the samples' fourth roots, the texel's own among them), where its neighbours weigh 1 or more.
-    float most = 1e30;
-    if ((hygiene & HY_FIREFLY) != 0 && inside) {
-        float roots = total * pow(max(dot(own_light, LUMA), 0), 0.25);
-        float near_weight = 0;
-        for (uint j = 0; j < found; j++) {
-            float3 l;
-            float wt = near_texel(j, gi, dir, x, own_t, l);
-            roots += wt * pow(max(dot(l, LUMA), 0), 0.25);
-            near_weight += wt;
-        }
-        float robust = pow(roots / (total + near_weight), 4);
-        if (near_weight >= 1 && robust > 0) most = FIREFLY_K * robust;
-    }
-    float3 sum = sun_held(own_light, most) * total;
-    for (uint i = 0; i < found; i++) {
+    // (The sum with nothing held is taken beside that mean, in the one look; only where a sample is over the limit are they looked at again.)
+    bool held = (hygiene & HY_FIREFLY) != 0 && inside;
+    float3 sum = own_light * total;
+    float all = total, roots = 0, near_weight = 0, brightest = dot(own_light, LUMA);
+    if (held) roots = total * pow(max(brightest, 0), 0.25);
+    for (uint j = 0; j < found; j++) {
         float3 l;
-        float wt = near_texel(i, gi, dir, x, own_t, l);
-        sum += wt * sun_held(l, most);
-        total += wt;
+        float wt = near_texel(j, gi, dir, x, own_t, l);
+        sum += wt * l;
+        all += wt;
+        [branch] if (held && wt > 0) {
+            float bright = dot(l, LUMA);
+            roots += wt * pow(max(bright, 0), 0.25);
+            near_weight += wt;
+            brightest = max(brightest, bright);
+        }
     }
+    [branch] if (held && near_weight >= 1) {
+        float robust = pow(roots / (total + near_weight), 4), most = FIREFLY_K * robust;
+        [branch] if (robust > 0 && brightest > most) {
+            sum = sun_held(own_light, most) * total;
+            for (uint i = 0; i < found; i++) {
+                float3 l;
+                float wt = near_texel(i, gi, dir, x, own_t, l);
+                sum += wt * sun_held(l, most);
+            }
+        }
+    }
+    total = all;
     float3 light = sum / total;
     uint2 at_image;
     if (active && atlas_at(p, uint2(gi & 7, gi >> 3), at_image)) image[at_image] = e5(light);
@@ -1262,13 +1440,13 @@ void reflect_exits(uint3 id : SV_DispatchThreadID)
         for (uint i = 1; i <= 32; i++) {
             float f = float(i) / 32;
             float t = 12 * f * f + 0.03;
-            float3 q = project(inv, origin + dir * t, size);
-            if (q.z <= 0.05 || any(q.xy < 0) || any(q.xy > size - 1)) break;
+            float3 q = project_on(inv, origin + dir * t, size);
+            if (q.z <= 0.05 || any(q.xy < 0) || any(q.xy > size - PIXEL_LAST)) break;
             uint lane = (i - 1) & 3;
             [branch] if (lane == 0) {
                 [unroll] for (uint m = 0; m < 4; m++) {
                     float fm = float(i + m) / 32;
-                    int2 at = int2(clamp(project(inv, origin + dir * (12 * fm * fm + 0.03), size).xy, 0, size - 1));
+                    int2 at = int2(clamp(project_on(inv, origin + dir * (12 * fm * fm + 0.03), size).xy, 0, size - PIXEL_LAST));
                     ahead[m] = depth[at];
                     ahead_g[m] = stencil[at].g;
                 }
@@ -1291,7 +1469,7 @@ void reflect_exits(uint3 id : SV_DispatchThreadID)
             uint nth = firstbithigh(over);
             over &= ~(1u << nth);
             float f = float(nth + 1) / 32;
-            float3 q = project(inv, origin + dir * (12 * f * f + 0.03), size);
+            float3 q = project_on(inv, origin + dir * (12 * f * f + 0.03), size);
             int2 at = int2(q.xy);
             float frame = frame_depth(at, hi, 6, q.z, depth[at] > 0);
             leaves = frame > 0 && q.z >= 1.1 * frame ? 1 : 0;

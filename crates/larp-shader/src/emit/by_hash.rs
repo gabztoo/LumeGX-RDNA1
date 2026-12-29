@@ -52,6 +52,23 @@ pub(crate) struct Code {
 /// The table.
 pub(crate) const CODE: &[Code] = include!("by_hash/code.rs");
 
+/// Those that hold only where our rays' hits are lit by the title's programs (`LARP_SWRT_LIGHT=title`): without it these programs
+/// are the title's to the byte, and keep the translations they had.
+const TITLE_LIGHT_CODE: &[Code] = include!("by_hash/title_light.rs");
+
+/// Those for our rays' ends in the title's world probes (`LARP_SWRT_WORLD=1` with it).
+const TITLE_WORLD_CODE: &[Code] = include!("by_hash/title_world.rs");
+
+/// Whether they hold: the host says it once, before anything is translated ([`set_title_light`]). Bit 0 the first, bit 1 the second.
+static TITLE_LIGHT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+/// The title's programs light our rays' hits in this run, and (`world`) those rays end in its world probes.
+pub fn set_title_light(light: bool, world: bool) {
+    TITLE_LIGHT.store(u8::from(light) | u8::from(light && world) << 1, std::sync::atomic::Ordering::Release);
+}
+fn titles_of(said: u8) -> [&'static [Code]; 2] {
+    [if said & 1 != 0 { TITLE_LIGHT_CODE } else { &[] }, if said & 2 != 0 { TITLE_WORLD_CODE } else { &[] }]
+}
+
 /// The replacement of CS_DefragHeap_ComputeRelocations' scan (0xcc..0x5dc), for the two builds
 /// of the program in [`CODE`]: see the comment of the first.
 const DEFRAG_SCAN: &[u32] = include!("by_hash/defrag_scan.rs");
@@ -66,7 +83,10 @@ fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
 
 /// [`code_rules`] of the code whose length and key are `(len, fnv)`.
 fn code_rules_of((len, fnv): (usize, u64)) -> impl Iterator<Item = &'static Code> {
+    let [titles, world] = titles_of(TITLE_LIGHT.load(std::sync::atomic::Ordering::Acquire));
     CODE.iter()
+        .chain(titles)
+        .chain(world)
         .filter(|r| r.every_host || super::host_uses_wave32())
         .filter(move |r| r.len == len && r.fnv == fnv)
 }
@@ -95,10 +115,201 @@ pub(super) fn point_rounded_of(h: u64) -> bool {
     h == CASCADE_POINT_HASH && cascade_point()
 }
 
+thread_local! {
+    /// See [`with_own_hits`].
+    static OWN_HITS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with the program of [`OWN_HITS_CODE`] taking its rays' starts, ways and hits from records of ours
+/// ([`super::translate_own_hits`]).
+pub(super) fn with_own_hits<R>(f: impl FnOnce() -> R) -> R {
+    crate::setting::with(&OWN_HITS, true, f)
+}
+
+/// Whether `code` is the program [`with_own_hits`] is for.
+pub(super) fn takes_own_hits(code: &[u8]) -> bool {
+    OWN_HITS_CODE.iter().any(|r| r.len == code.len() && r.fnv == code_key(code))
+}
+
+/// The program that lights the hits of the title's irradiance cache (`CS_IrradianceCache_Shade`, a53a7977fe762268), so
+/// that it lights any ray's hit: see the entries.
+const OWN_HITS_CODE: &[Code] = include!("by_hash/own_hits.rs");
+
+/// Those that hold only with [`super::parts::Part::RoomCells`] on for the program.
+pub(super) const ROOM_CELLS: u64 = 0x39f0_e9ae_b156_a61c;
+pub(super) const ROOM_CELLS_CODE: &[Code] = include!("by_hash/room_cells.rs");
+
+/// Those that hold only with [`super::parts::Part::GatherHalf`]: the two forms of CS_FinalGather in use.
+pub(super) const GATHER_HALF: &[u64] = &[0x2dc3_64df_5d32_78b8, 0x940c_2635_dc13_12f4];
+pub(super) const GATHER_HALF_CODE: &[Code] = include!("by_hash/gather_half.rs");
+
+/// Those that hold only with [`super::parts::Part::GridHalf`]: CS_GatherAlphaVBuffer_WithFar and CS_ShadeAlpha.
+pub(super) const GRID_HALF: &[u64] = &[0x36f0_4a4e_d0ad_1d9b, 0xb80c_d30e_37e3_fa05];
+pub(super) const GRID_HALF_CODE: &[Code] = include!("by_hash/grid_half.rs");
+
+/// The one that holds only with [`super::parts::Part::LampHold`]: CS_ScreenProbes_RadianceSpatialFilter.
+pub(super) const LAMP_HOLD: u64 = 0x8cb2_7ccf_2d50_c606;
+pub(super) const LAMP_HOLD_CODE: &[Code] = include!("by_hash/lamp_hold.rs");
+
+/// A program that walks the title's ray structures, and where each of its walks holds the count of its steps against the title's
+/// limit of 65,535.
+#[derive(Debug)]
+struct RaySteps {
+    hash: u64,
+    len: usize,
+    fnv: u64,
+    /// Whether its rays are the reflections'.
+    reflections: bool,
+    /// Each check: where, the title's word there, the register of the count.
+    checks: &'static [(usize, u32, u8)],
+    /// Where a ray's count, copied, is held against the limit once more behind the walks: the title takes a ray that was cut
+    /// short for one that met something where it stood.
+    cut: &'static [(usize, u32)],
+}
+
+const RAY_STEPS: &[RaySteps] = include!("by_hash/ray_steps.rs");
+
+/// `LARP_RAY_STEPS`, and for the reflections `LARP_REFLECTION_STEPS`: after how many steps a walk through the title's ray
+/// structures ends, in place of the title's 65,535: as the title ends one there. A pass of few rays lasts as long as its longest
+/// walk. 0, the title's limit, where it is not set or no number; 64 at most, what a check has room for ([`RaySteps::behind`]).
+fn ray_steps(reflections: bool) -> u32 {
+    static ASKED: std::sync::OnceLock<[u32; 2]> = std::sync::OnceLock::new();
+    ASKED.get_or_init(|| ["LARP_RAY_STEPS", "LARP_REFLECTION_STEPS"].map(|name| ray_steps_of(std::env::var(name).ok().as_deref())))[usize::from(reflections)]
+}
+
+fn ray_steps_of(value: Option<&str>) -> u32 {
+    value.and_then(|v| v.trim().parse::<u32>().ok()).filter(|v| *v > 0).map_or(0, |v| v.clamp(16, 64))
+}
+
+impl RaySteps {
+    /// The check in place of `title`, a compare of the count in `s<count>` with the limit, in whichever of the title's forms:
+    /// the same answer for the limit `most`.
+    fn check(title: u32, count: u8, most: u32) -> Option<u32> {
+        let below = match title >> 16 {
+            // count < 0xffff; limit > count; count != -1
+            w if w >> 7 == 0xB680 >> 7 => true,
+            0xBF08 | 0xBF07 => true,
+            // count > 0xfffe; limit <= count; count == -1
+            w if w >> 7 == 0xB580 >> 7 => false,
+            0xBF0B | 0xBF06 => false,
+            _ => return None,
+        };
+        // s_cmpk_lt_u32, s_cmpk_ge_u32
+        Some(if below { 0xB680_0000 } else { 0xB600_0000 } | u32::from(count) << 16 | most)
+    }
+
+    /// The words in place of `title` and the one behind it, a compare of a copied count with the limit: the literal 0xfffe below
+    /// it, or the limit in a register at most it.
+    fn behind(title: u32, next: u32, most: u32) -> Option<[u32; 2]> {
+        match (title >> 17, title & 0x1FF) {
+            (0x3EC1, 0xFF) if next == 0xFFFE => Some([title, most - 1]),
+            // (128 on: the whole numbers from 0 to 64)
+            (0x3EC3, 0..=105) if most <= 64 => Some([title & !0x1FF | 128 + most, next]),
+            _ => None,
+        }
+    }
+
+    fn put(&self, code: &mut [u8], most: u32) {
+        let word = |code: &[u8], at: usize| u32::from_le_bytes([code[at], code[at + 1], code[at + 2], code[at + 3]]);
+        for &(at, title) in self.cut {
+            let words = if word(code, at) == title { Self::behind(title, word(code, at + 4), most) } else { None };
+            for (k, w) in words.into_iter().flatten().enumerate() {
+                code[at + 4 * k..][..4].copy_from_slice(&w.to_le_bytes());
+            }
+        }
+        for &(at, title, count) in self.checks {
+            if let Some(word) = Self::check(title, count, most).filter(|_| code[at..at + 4] == title.to_le_bytes()) {
+                code[at..at + 4].copy_from_slice(&word.to_le_bytes());
+            }
+        }
+    }
+}
+
+/// Where a program of the fog and cloud march (`CS_Gather_Classified_*`) settles the length of its next step.
+#[derive(Debug)]
+struct FogStep {
+    hash: u64,
+    len: usize,
+    fnv: u64,
+    at: usize,
+    step: u8,
+    distance: u8,
+}
+
+const FOG_STEPS: &[FogStep] = include!("by_hash/fog_steps.rs");
+
+/// The title's least step, 0.1, by its bits.
+pub(super) const FOG_LEAST_STEP: u32 = 0x3dcc_cccd;
+
+/// Whether the instruction at `offset` of the program being translated is a step made longer ([`FogStep::longer`]).
+pub(super) fn fog_step_at(offset: usize) -> bool {
+    fog_steps() != 0 && FOG_STEPS.iter().any(|e| e.at == offset && e.hash == current_hash())
+}
+
+/// `LARP_FOG_STEPS`: by how many thousandths of the distance walked each step of the fog and cloud march is longer; 0, the
+/// title's own steps, where it is not set or no number. In dense haze the title's march goes on in steps of some metres to
+/// the horizon, thousands of them from a place inside a fog volume that fills the picture.
+pub fn fog_steps() -> u32 {
+    static ASKED: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| fog_steps_of(std::env::var("LARP_FOG_STEPS").ok().as_deref()))
+}
+
+fn fog_steps_of(value: Option<&str>) -> u32 {
+    value.and_then(|v| v.trim().parse::<u32>().ok()).map_or(0, |v| v.min(500))
+}
+
+impl FogStep {
+    /// `v_max_f32 vS, 0.1, vS`, the title's.
+    fn title(&self) -> [u32; 2] {
+        let s = u32::from(self.step);
+        [0x10 << 25 | s << 17 | s << 9 | 0xff, FOG_LEAST_STEP]
+    }
+
+    /// `v_fmamk_f32 vS, vD, k, vS`: the step and k times the distance walked. The lowering keeps the title's 0.1 there
+    /// ([`fog_step_at`]), for the step comes to nothing or less where the map of the next occupied slice is empty, and there
+    /// is no room for a second instruction: k times the distance, and the title's step of 0.1 or more.
+    fn longer(&self, thousandths: u32) -> [u32; 2] {
+        let (s, d) = (u32::from(self.step), u32::from(self.distance));
+        [0x2c << 25 | s << 17 | s << 9 | (0x100 + d), (thousandths as f32 / 1000.0).to_bits()]
+    }
+
+    fn put(&self, code: &mut [u8], thousandths: u32) {
+        let at = |k: usize| self.at + 4 * k..self.at + 4 * k + 4;
+        if (0..2).all(|k| code[at(k)] == self.title()[k].to_le_bytes()) {
+            for (k, word) in self.longer(thousandths).into_iter().enumerate() {
+                code[at(k)].copy_from_slice(&word.to_le_bytes());
+            }
+        }
+    }
+}
+
 /// `code` (a program's GFX10 code as stored) with what [`CODE`] replaces in that program on
 /// this host.
 pub(crate) fn replace_code(code: &mut [u8]) {
-    let rules: Vec<&Code> = code_rules(code).collect();
+    let mut rules: Vec<&Code> = code_rules(code).collect();
+    if OWN_HITS.get() {
+        let key = (code.len(), code_key(code));
+        rules.extend(OWN_HITS_CODE.iter().filter(|r| (r.len, r.fnv) == key));
+    }
+    // (the program's hash is not known here: its code names it)
+    for list in super::parts::codes_on() {
+        if list.iter().any(|r| r.len == code.len()) {
+            let key = (code.len(), code_key(code));
+            rules.extend(list.iter().filter(|r| (r.len, r.fnv) == key));
+        }
+    }
+    if fog_steps() != 0 && FOG_STEPS.iter().any(|e| e.len == code.len()) {
+        let key = code_key(code);
+        if let Some(e) = FOG_STEPS.iter().find(|e| (e.len, e.fnv) == (code.len(), key)) {
+            e.put(code, fog_steps());
+        }
+    }
+    if RAY_STEPS.iter().any(|e| e.len == code.len() && ray_steps(e.reflections) != 0) {
+        let key = code_key(code);
+        if let Some(e) = RAY_STEPS.iter().find(|e| (e.len, e.fnv) == (code.len(), key)) {
+            e.put(code, ray_steps(e.reflections));
+        }
+    }
     for rule in rules {
         let words = rule.words.iter().copied().chain(std::iter::repeat(S_NOP));
         for (at, word) in (rule.from..rule.to).step_by(4).zip(words) {
@@ -114,6 +325,9 @@ pub fn code_key(bytes: &[u8]) -> u64 {
         (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
     })
 }
+
+/// LoadInstances of the console's structure builder. Its last instance load is at byte 0x164.
+pub(super) const LOAD_INSTANCES: (usize, u64) = (100_800, 0x31bb_34c4_9087_29a2);
 
 /// The shared memory of a program whose replaced code ([`CODE`], for every host) keeps more there than its header
 /// allocates: the same key as [`Code`]'s, then the bytes.
@@ -397,6 +611,65 @@ const STATED_WAVE64: &[u64] = include!("by_hash/stated_wave64.rs");
 /// them lost the card. Why these: with the entries.
 const FIRE_LISTS: &[u64] = include!("by_hash/fire_lists.rs");
 
+/// The programs of the far scenery's lists, with the byte offset of an instruction
+/// ([`Lowering::meets_before`]). On a host whose widest waves are 32 lanes the two halves of such a
+/// group meet where group memory hands a value on, but without order for the buffers: the last
+/// group of a batch could read counts that lack another's adds. And the half that comes later could
+/// read a count the other has already replaced, and mark entries that should be drawn. So their
+/// meetings order the views too, and they meet once more between the marks and the counts. A host
+/// with waves of 64 runs the group as the console does and gets nothing. Only with
+/// [`far_trees_meet`].
+///
+/// The first of the two was found by manupa14 and larp (50e7f89c7), the second by larp (ef8cd8579).
+const FAR_TREES: &[(u64, u32)] = include!("by_hash/far_trees.rs");
+
+/// CS_CollapseHistogramSlices64, how finely the water's surface is cut up: 32 threads add up 64
+/// slices in six steps, each from what other threads stored in the step before. The console's one
+/// wave waits there for its stores alone (`s_waitcnt_vscnt`, with no `s_barrier`), which the
+/// translation leaves out ([`crate::ir`]). The group meets with its views ordered before the
+/// instructions behind these waits. Only with [`water_sums_meet`].
+///
+/// What such a wait stands for was found by larp (ef8cd8579) and Mandy (7260e9967).
+const WATER_SUMS: (u64, &[u32]) = (0x6d3b_a582_b26a_ca9e, &[0x78, 0xD0, 0x128, 0x180, 0x1D8]);
+
+/// `LARP_FAR_TREES_MEET=1`: [`FAR_TREES`]. Off by default.
+fn far_trees_meet() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_MEETS.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_FAR_TREES_MEET").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// `LARP_WATER_SUMS_MEET=1`: [`WATER_SUMS`]. Off by default.
+fn water_sums_meet() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_MEETS.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_WATER_SUMS_MEET").is_ok_and(|v| v.trim() == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: both switches above, whatever the variables say.
+    pub(super) static TEST_MEETS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// For tests on this thread: the details of any program.
+    pub(super) static TEST_LOWERING: std::cell::Cell<Option<Lowering>> = const { std::cell::Cell::new(None) };
+}
+
+/// Where the group of program `h` meets besides the title's barriers, and whether every meeting of
+/// it orders the views ([`Lowering::meets_before`], [`Lowering::meetings_order_views`]).
+/// `widest_32`: the host's widest waves are 32 lanes.
+fn meetings_of(h: u64, far_trees: bool, water_sums: bool, widest_32: bool) -> (&'static [u32], bool) {
+    if let Some(e) = FAR_TREES.iter().find(|e| far_trees && widest_32 && e.0 == h) {
+        return (std::slice::from_ref(&e.1), true);
+    }
+    (if water_sums && h == WATER_SUMS.0 { WATER_SUMS.1 } else { &[] }, false)
+}
+
 /// The lowering details switched on for one program. The default switches nothing on.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Lowering {
@@ -428,14 +701,26 @@ pub(super) struct Lowering {
     pub fire_lists: bool,
     /// Table view containing a scalar unsigned UAV: user-data index and table dword.
     pub uint_buffer: Option<(u8, u32)>,
+    /// The byte offsets of instructions before which the whole group waits with its views in order,
+    /// where every thread is shown to come by once (`lower::Lower::meeting_places`); elsewhere the
+    /// views are fenced and nobody waits.
+    pub meets_before: &'static [u32],
+    /// The meetings of two host waves that are one console wave order the views too.
+    pub meetings_order_views: bool,
 }
 
 /// The lowering details of the program in `c`.
 pub(super) fn lowering(c: &Container) -> Lowering {
+    #[cfg(test)]
+    if let Some(l) = TEST_LOWERING.get() {
+        return l;
+    }
     lowering_of(hash(c))
 }
 
 fn lowering_of(h: u64) -> Lowering {
+    let (meets_before, meetings_order_views) =
+        meetings_of(h, far_trees_meet(), water_sums_meet(), super::lower::host_widest_32());
     Lowering {
         alike: ALIKE.contains(&h),
         halves: HALF_WAVE_LDS.contains(&h),
@@ -453,6 +738,8 @@ fn lowering_of(h: u64) -> Lowering {
         // The shadow and raster classifiers access packed tile flags through R32_UINT.
         uint_buffer: matches!(h, 0x9991e29feaa26e3e | 0x67353810417f6c19 | 0x4e9b58cc637d9272)
             .then_some((4, 480)),
+        meets_before,
+        meetings_order_views,
     }
 }
 
@@ -474,6 +761,8 @@ thread_local! {
             stated_wave64: false,
             fire_lists: false,
             uint_buffer: None,
+            meets_before: &[],
+            meetings_order_views: false,
         }) };
 }
 
@@ -508,6 +797,57 @@ pub(super) fn current_lowering() -> Lowering {
 /// (d3e5b737ea7cc150), whose APPROXIMATE local-waves form also leaves early-outs out, chose
 /// another form with it and stays as it was.
 pub(super) const STRIPPED_GONE: &[u64] = include!("by_hash/stripped_gone.rs");
+
+/// Pixel programs for waves of 32 that take their lane's number (`super::lower::lanes_in_halves`).
+/// The lowering looks at the program and not at this list, which gives those programs a key of
+/// their own. Sorted.
+const HALF_LANES: &[u64] = include!("by_hash/half_lanes.rs");
+
+/// Programs that round to halves so often that the shorter way shows ([`super::half_adder_of`]).
+/// Sorted.
+const HALF_ADDER: &[u64] = include!("by_hash/half_adder.rs");
+
+/// Programs that test what kind of number a value is ([`super::class_short_of`]). Sorted.
+const CLASS_TESTS: &[u64] = include!("by_hash/class_tests.rs");
+
+/// Programs that take their lane's number ([`super::lane_short_of`]). Sorted.
+const LANE_NUMBERS: &[u64] = include!("by_hash/lane_numbers.rs");
+
+/// Programs with a signed bit field at a fixed place ([`super::field_short_of`]). Sorted.
+const SIGNED_FIELDS: &[u64] = include!("by_hash/signed_fields.rs");
+
+/// Programs that take a maximum or minimum with a constant other than 0 ([`super::max_short_of`]). Sorted.
+const MAX_CONSTANTS: &[u64] = include!("by_hash/max_constants.rs");
+
+/// Looked up by halving.
+const fn sorted(list: &[u64]) {
+    let mut i = 1;
+    while i < list.len() {
+        assert!(list[i - 1] < list[i]);
+        i += 1;
+    }
+}
+const _: () = (sorted(HALF_ADDER), sorted(HALF_LANES), sorted(CLASS_TESTS), sorted(LANE_NUMBERS), sorted(SIGNED_FIELDS), sorted(MAX_CONSTANTS)).0;
+
+pub(super) fn half_adder_listed(h: u64) -> bool {
+    HALF_ADDER.binary_search(&h).is_ok()
+}
+
+pub(super) fn class_test_listed(h: u64) -> bool {
+    CLASS_TESTS.binary_search(&h).is_ok()
+}
+
+pub(super) fn lane_number_listed(h: u64) -> bool {
+    LANE_NUMBERS.binary_search(&h).is_ok()
+}
+
+pub(super) fn signed_field_listed(h: u64) -> bool {
+    SIGNED_FIELDS.binary_search(&h).is_ok()
+}
+
+pub(super) fn max_constant_listed(h: u64) -> bool {
+    MAX_CONSTANTS.binary_search(&h).is_ok()
+}
 
 /// Whether the program in `c` is one of [`STRIPPED_GONE`].
 pub(super) fn stripped_gone(c: &Container) -> bool {
@@ -568,6 +908,11 @@ pub fn rules_for_code(container: &[u8], code: Option<(usize, u64)>) -> [u8; 32] 
     let h = hash(&c);
     let mut f = Feed(blake3::Hasher::new());
     let mut any = false;
+    if code == Some(LOAD_INSTANCES) {
+        f.u64(32);
+        f.u64(3);
+        any = true;
+    }
     // [`CODE`], by the code of the program `translate` builds from
     // (`NativeProgram::patched_code`), on this host
     for rule in code.into_iter().flat_map(code_rules_of) {
@@ -601,6 +946,88 @@ pub fn rules_for_code(container: &[u8], code: Option<(usize, u64)>) -> [u8; 32] 
         });
         any = true;
     }
+    // the parts on trial (`super::parts`), where one is on for the program
+    if let Some(part) = super::parts::part_of(h) {
+        f.u64(20);
+        f.u64(part as u64);
+        if let Some(code) = part.code() {
+            f.list(code, |f, rule| {
+                let Code { len, fnv, from, to, words, every_host } = rule;
+                f.usize(*len);
+                f.u64(*fnv);
+                f.usize(*from);
+                f.usize(*to);
+                f.list(words, |f, &w| f.u64(u64::from(w)));
+                f.bool(*every_host);
+            });
+        }
+        any = true;
+    }
+    // quad reads past a kill (`LARP_QUAD_GONE`), where it is on for the program
+    if super::quad_gone_own(h) {
+        f.u64(21);
+        any = true;
+    }
+    // halves rounded by the adder ([`super::half_adder_of`])
+    if super::half_adder_of(h) {
+        f.u64(22);
+        any = true;
+    }
+    // lane numbers within 32 on a host of wider waves ([`HALF_LANES`])
+    if super::lower::lanes_in_halves() && HALF_LANES.binary_search(&h).is_ok() {
+        f.u64(23);
+        any = true;
+    }
+    // tests of a number's kind by its bits ([`super::class_short_of`])
+    if super::class_short_of(h) {
+        f.u64(24);
+        any = true;
+    }
+    // lane numbers without counting bits ([`super::lane_short_of`])
+    if super::lane_short_of(h) {
+        f.u64(25);
+        any = true;
+    }
+    // signed bit fields by two shifts ([`super::field_short_of`])
+    if super::field_short_of(h) {
+        f.u64(26);
+        any = true;
+    }
+    // maxima and minima with a constant ([`super::max_short_of`])
+    if super::max_short_of(h) {
+        f.u64(27);
+        any = true;
+    }
+    // longer steps of the fog's march ([`fog_steps`])
+    if let Some(e) = FOG_STEPS.iter().find(|e| e.hash == h).filter(|_| fog_steps() != 0) {
+        f.u64(28);
+        f.usize(e.at);
+        for word in e.longer(fog_steps()) {
+            f.u32(word);
+        }
+        any = true;
+    }
+    // a count test made once ([`super::lower::folds_count_test`])
+    if super::lower::folds_count_test(h) {
+        f.u64(29);
+        any = true;
+    }
+    // the nodes of the title's structures read past the directory ([`super::lower::node_walks`])
+    if super::lower::node_walks(h) {
+        f.u64(30);
+        any = true;
+    }
+    // loads by address that stand together ([`super::lower::loads_together`])
+    if super::lower::loads_together(h) {
+        f.u64(31);
+        any = true;
+    }
+    // the walks' limit of steps ([`ray_steps`])
+    if let Some(e) = RAY_STEPS.iter().find(|e| e.hash == h && ray_steps(e.reflections) != 0) {
+        f.u64(32);
+        f.u32(ray_steps(e.reflections));
+        any = true;
+    }
     // [`WHOLE`]
     if let Some(rule) = rule_of(h) {
         f.u64(3);
@@ -618,7 +1045,8 @@ pub fn rules_for_code(container: &[u8], code: Option<(usize, u64)>) -> [u8; 32] 
     if l != Lowering::default() {
         let Lowering {
             alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds, cube_array,
-            legacy_zero, kept_loops, stated_wave64, fire_lists, uint_buffer,
+            legacy_zero, kept_loops, stated_wave64, fire_lists, uint_buffer, meets_before,
+            meetings_order_views,
         } = l;
         f.u64(4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
@@ -654,6 +1082,11 @@ pub fn rules_for_code(container: &[u8], code: Option<(usize, u64)>) -> [u8; 32] 
         }
         if fire_lists {
             f.u64(15);
+        }
+        if !meets_before.is_empty() || meetings_order_views {
+            f.u64(16);
+            f.bool(meetings_order_views);
+            f.list(meets_before, |f, &at| f.u32(at));
         }
         any = true;
     }
@@ -735,6 +1168,12 @@ mod reflection_tests;
 mod water_fog_tests;
 
 #[cfg(test)]
+mod light_tile_tests;
+
+#[cfg(test)]
+mod milky_glass_tests;
+
+#[cfg(test)]
 mod cascade_tests {
     use super::*;
 
@@ -800,7 +1239,7 @@ mod picture_rules_tests {
             assert!(!LEGACY_ZERO[..i].contains(&h), "{h:016x} twice");
             assert!(lowering_of(h).legacy_zero);
         }
-        assert_eq!(LEGACY_ZERO.len(), 23);
+        assert_eq!(LEGACY_ZERO.len(), 26);
         assert_eq!(lowering_of(0), super::Lowering::default());
     }
 
@@ -848,5 +1287,138 @@ mod picture_rules_tests {
             }
         }
         assert_eq!(code_rules_of((7428, 0x7c6d_ae8c_1b0c_607b)).count(), 0);
+    }
+
+    /// With LARP_OWN_HITS the container of the title's program: what its variant binds beside the title's, on each kind of host.
+    #[test]
+    #[ignore = "needs the title's program: LARP_OWN_HITS=<file> cargo test -p larp-shader --lib -- --ignored the_variant_binds"]
+    fn the_variant_binds_what_the_title_does() {
+        use crate::emit::{binds_within, translate, translate_own_hits};
+        let container = std::fs::read(std::env::var("LARP_OWN_HITS").expect("LARP_OWN_HITS")).expect("the file");
+        for (wave, amd, rdna2, rdna1) in [(64, false, false, false), (32, false, false, false), (64, true, false, false), (64, true, true, false), (32, true, true, false), (64, true, false, true), (32, true, false, true)] {
+            crate::emit::set_host_max_wave(wave);
+            crate::emit::set_host_amd(amd);
+            crate::emit::set_host_rdna2(rdna2);
+            crate::emit::set_host_rdna1(rdna1);
+            // (As a card of the first RDNA is taken: no halves of its own, no rays.)
+            crate::emit::set_host_native_half(!rdna1);
+            crate::emit::set_host_ray_queries(!rdna1);
+            let (own, title) = (translate_own_hits(&container).expect("the variant"), translate(&container).expect("the title's"));
+            for (whose, h) in [("ours ", &own), ("title", &title)] {
+                println!("{wave} {amd} {rdna2} {whose}: user {:?}\n  cbvs {:?} srvs {:?} uavs {:?} indexed {:?} samplers {} halves {:?} slots {:?}",
+                    h.user_data, h.root_cbvs, h.root_srvs, h.root_uavs, h.root_indexed_views, h.samplers.len(), h.half_views, h.slot_views);
+            }
+            let ours: Vec<(u8, u32)> = [0, 3, 7, 12, 13].map(|e| (1, e)).to_vec();
+            println!("{:?}", binds_within(&own, &title, &ours));
+            assert_eq!(own.samplers, title.samplers);
+            binds_within(&own, &title, &ours).expect("within the title's");
+        }
+    }
+}
+
+#[cfg(test)]
+mod fog_steps_tests {
+    use super::*;
+
+    /// The words are what they are meant to be, for each program, and only the title's instruction is replaced.
+    #[test]
+    fn a_step_of_the_fog_is_longer_by_a_share_of_the_distance() {
+        assert_eq!(FOG_STEPS.len(), 32);
+        assert!(FOG_STEPS.is_sorted_by_key(|e| e.hash));
+        for e in FOG_STEPS {
+            let text = |w: [u32; 2]| {
+                let bytes: Vec<u8> = w.into_iter().chain([0xBF81_0000]).flat_map(u32::to_le_bytes).collect();
+                crate::gfx10::decode(&bytes).unwrap()[0].text(false)
+            };
+            let (s, d) = (e.step, e.distance);
+            assert_eq!(text(e.title()).trim(), format!("v_max_f32 v{s}, lit(0x3dcccccd), v{s}"));
+            assert_eq!(text(e.longer(20)).trim(), format!("v_fmamk_f32 v{s}, v{d}, lit(0x3ca3d70a), v{s}"));
+            let mut code = vec![0u8; e.len];
+            e.put(&mut code, 20);
+            assert!(code.iter().all(|&b| b == 0));
+            for (k, w) in e.title().into_iter().enumerate() {
+                code[e.at + 4 * k..][..4].copy_from_slice(&w.to_le_bytes());
+            }
+            e.put(&mut code, 20);
+            assert_eq!(code[e.at..e.at + 4], e.longer(20)[0].to_le_bytes());
+        }
+        assert_eq!([None, Some(""), Some("0"), Some("20"), Some(" 7 "), Some("9999"), Some("x")].map(fog_steps_of), [0, 0, 0, 20, 7, 500, 0]);
+    }
+}
+
+#[cfg(test)]
+mod ray_steps_tests {
+    use super::*;
+
+    fn text(word: u32) -> String {
+        let bytes: Vec<u8> = [word, 0xBF81_0000].into_iter().flat_map(u32::to_le_bytes).collect();
+        crate::gfx10::decode(&bytes).unwrap()[0].text(false).trim().to_owned()
+    }
+
+    /// What the compare `line` says of the count `n` in `s<count>`, every other register the title's limit.
+    fn says(line: &str, count: u8, n: u32) -> bool {
+        let (name, rest) = line.split_once(' ').unwrap();
+        let value = |a: &str| match a.trim() {
+            a if a == format!("s{count}") => n,
+            a if a.starts_with('s') => 0xffff,
+            "-1" => u32::MAX,
+            a => a.strip_prefix("0x").map_or_else(|| a.parse().unwrap(), |h| u32::from_str_radix(h, 16).unwrap()),
+        };
+        let (a, b) = rest.split_once(',').unwrap();
+        let (a, b) = (value(a), value(b));
+        match name.trim_start_matches("s_cmpk_").trim_start_matches("s_cmp_") {
+            "lt_u32" => a < b,
+            "gt_u32" => a > b,
+            "le_u32" => a <= b,
+            "ge_u32" => a >= b,
+            "eq_u32" => a == b,
+            "lg_u32" => a != b,
+            other => panic!("{other}"),
+        }
+    }
+
+    /// Each check answers below the new limit as the title's does below its own, and at the limit as the title's at the end.
+    #[test]
+    fn a_walk_ends_at_the_new_limit_as_the_titles_does_at_its_own() {
+        assert!(RAY_STEPS.is_sorted_by_key(|e| e.hash));
+        for e in RAY_STEPS {
+            assert!(e.checks.is_sorted() && e.checks.iter().all(|c| c.0 + 4 <= e.len));
+            for &(at, title, count) in e.checks {
+                let (old, new) = (text(title), text(RaySteps::check(title, count, 48).unwrap()));
+                let end = if old.ends_with("-1") { u32::MAX } else { 0xffff };
+                assert_ne!(says(&old, count, 1), says(&old, count, end), "{old}");
+                for n in [1, 2, 47] {
+                    assert_eq!(says(&new, count, n), says(&old, count, 1), "{:016x} {at:#x} {old} / {new}", e.hash);
+                }
+                for n in [48, 49] {
+                    assert_eq!(says(&new, count, n), says(&old, count, end), "{:016x} {at:#x} {old} / {new}", e.hash);
+                }
+            }
+            // Behind the walks: cut short from the same count on, and the register is that of the copy.
+            for &(_, title) in e.cut {
+                let line = |words: [u32; 2]| {
+                    let bytes: Vec<u8> = words.into_iter().chain([0xBF80_0000, 0xBF81_0000]).flat_map(u32::to_le_bytes).collect();
+                    crate::gfx10::decode(&bytes).unwrap()[0].text(false).trim().to_owned()
+                };
+                let next = if title & 0x1FF == 0xFF { 0xFFFE } else { 0xBF80_0000 };
+                let (old, new) = (line([title, next]), line(RaySteps::behind(title, next, 48).unwrap()));
+                let count = old.rsplit(' ').next().unwrap();
+                let wanted = if next == 0xFFFE { format!("v_cmp_lt_u32 vcc_lo, 47, {count}") } else { format!("v_cmp_le_u32 vcc_lo, 48, {count}") };
+                assert_eq!(new.replace("lit(0x0000002f)", "47"), wanted, "{old}");
+            }
+            let mut code = vec![0u8; e.len];
+            e.put(&mut code, 48);
+            assert!(code.iter().all(|&b| b == 0));
+        }
+        assert_eq!([None, Some(""), Some("0"), Some(" 48 "), Some("3"), Some("99999"), Some("x")].map(ray_steps_of), [0, 0, 0, 48, 16, 64, 0]);
+    }
+
+    /// The history of a light probe's direction is moved by its excess, a small part at most, where the title moves it all the way.
+    #[test]
+    fn a_lamps_light_is_let_go_in_parts() {
+        let [rule] = LAMP_HOLD_CODE else { panic!("one rule") };
+        assert_eq!((rule.words.len(), rule.to - rule.from), (2, 12));
+        let bytes: Vec<u8> = rule.words.iter().copied().chain([0xBF81_0000]).flat_map(u32::to_le_bytes).collect();
+        assert_eq!(crate::gfx10::decode(&bytes).unwrap()[0].text(false).trim(), "v_med3_f32 v9, v9, 0, 0.15915494");
     }
 }

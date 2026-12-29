@@ -8,33 +8,11 @@
 //! probes than the lists hold each program goes over all of them and takes those of its kind.
 //!
 //! What a probe is given does not hang on its place in a list, which is another each frame: all it writes is its own.
-//!
-//! `LARP_LIGHT_LEAN=0`, for one version, to compare: the pass's programs from the texts as they were before all that
-//! (`whole/`), one trace over every probe, the history fill and the light store's fill over everything, and the surfaces'
-//! means as they were (`crate::ambient`).
 use super::*;
 use windows::core::s;
 
 /// The probes the lists hold (the shader's `LISTED`): enough for 4K with tiles of 8 pixels, 129,600.
-const LISTED: u64 = 131_072;
-/// The define of the texts as they were.
-pub(super) const WHOLE: &str = "TRACE_WHOLE";
-const WHOLE_LINE: &str = "#define TRACE_WHOLE 1\r\n";
-
-fn asked_whole(v: Option<&str>) -> bool {
-    v.is_some_and(|v| matches!(v.trim(), "0" | "off"))
-}
-/// Whether the light is traced the old way (`LARP_LIGHT_LEAN=0`).
-pub(crate) fn whole() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = asked_whole(std::env::var("LARP_LIGHT_LEAN").ok().as_deref());
-        if on {
-            tracing::info!("screen probes: one trace over every probe, the history and light store fills over everything, the old means (LARP_LIGHT_LEAN=0)");
-        }
-        on
-    })
-}
+pub(super) const LISTED: u64 = 131_072;
 /// The record's bytes (`trace_frame`), then 16 for each of up to 256 openings (`trace_planes`), then how many probes of
 /// each kind there are and the places of them (`trace_lists`).
 pub(super) const BYTES: u64 = 256 + 256 * 16 + 16 + LISTED * 4;
@@ -42,12 +20,6 @@ pub(super) const BYTES: u64 = 256 + 256 * 16 + 16 + LISTED * 4;
 const BEFORE: [(windows::core::PCSTR, u32); 2] = [(s!("trace_frame"), 1), (s!("trace_planes"), 256 / 64)];
 /// What makes the text's trace that of a kind: rooms, outside, outside by night.
 pub(super) const KINDS: [&str; 3] = ["", "#define TRACE_STREET 1\r\n", "#define TRACE_NIGHT 1\r\n"];
-
-enum By {
-    Lists(Box<Lists>),
-    /// One program over every probe.
-    Whole(ID3D12PipelineState),
-}
 
 struct Lists {
     before: [ID3D12PipelineState; 2],
@@ -57,7 +29,7 @@ struct Lists {
 }
 
 pub(super) struct Traced {
-    by: By,
+    by: Lists,
     /// The three dispatches over the lists.
     pub(super) args: ID3D12Resource,
     pub(super) dispatch: ID3D12CommandSignature,
@@ -66,8 +38,7 @@ pub(super) struct Traced {
 impl Traced {
     /// With the programs of the pass's `text`.
     pub(super) fn new(device: &ID3D12Device, root: &ID3D12RootSignature, root_bytes: &[u8], text: &str) -> windows::core::Result<Traced> {
-        let by = if text.contains(WHOLE_LINE) { By::Whole(Traced::one(device, root, root_bytes, text)?) } else { By::Lists(Box::new(Traced::lists(device, root, root_bytes, text)?)) };
-        Ok(Traced { by, args: buffer(device, 256)?, dispatch: histfill::dispatches(device)? })
+        Ok(Traced { by: Traced::lists(device, root, root_bytes, text)?, args: buffer_for(device, "the trace's dispatches", 256)?, dispatch: histfill::dispatches(device)? })
     }
 
     fn one(device: &ID3D12Device, root: &ID3D12RootSignature, root_bytes: &[u8], text: &str) -> windows::core::Result<ID3D12PipelineState> {
@@ -87,23 +58,12 @@ impl Traced {
     }
 
     /// The trace of `probes` probes. Its views are bound (`words` what lies at u0), and what they hold was waited for; the
-    /// caller waits for the trace.
+    /// caller waits for the trace. `left`: so many of the kinds are left to who writes them behind it, rooms first.
     ///
     /// # Safety
     /// An open list with our heap, root signature and live resources bound.
-    pub(super) unsafe fn record(&self, l: &ID3D12GraphicsCommandList, list7: &ID3D12GraphicsCommandList7, probes: u64, words: u64, wait: impl Fn()) {
-        let by = match &self.by {
-            By::Lists(by) => by,
-            By::Whole(pipe) => {
-                let (x, y) = probe_groups(probes);
-                // SAFETY: as the function's.
-                unsafe {
-                    l.SetPipelineState(pipe);
-                    l.Dispatch(x, y, 1);
-                }
-                return;
-            }
-        };
+    pub(super) unsafe fn record(&self, l: &ID3D12GraphicsCommandList, list7: &ID3D12GraphicsCommandList7, probes: u64, words: u64, left: usize, wait: impl Fn(), pick: impl Fn()) {
+        let by = &self.by;
         if probes > LISTED {
             static SAID: std::sync::Once = std::sync::Once::new();
             SAID.call_once(|| tracing::info!(probes, most = LISTED, "screen probes: more probes than the trace's lists hold; each kind's trace goes over all"));
@@ -118,13 +78,15 @@ impl Traced {
             l.SetPipelineState(&by.lists);
             l.Dispatch(probes.div_ceil(64) as u32, 1, 1);
             wait();
+            // (Our own rays' surfaces take their turns: fewer of the rooms' probes.)
+            pick();
             histfill::use_list(list7, &self.args, false);
             l.SetComputeRootUnorderedAccessView(P_WORDS, self.args.GetGPUVirtualAddress());
             l.SetPipelineState(&by.groups);
             l.Dispatch(1, 1, 1);
             histfill::use_list(list7, &self.args, true);
             l.SetComputeRootUnorderedAccessView(P_WORDS, words);
-            for (k, pipe) in by.traces.iter().enumerate() {
+            for (k, pipe) in by.traces.iter().enumerate().skip(left) {
                 l.SetPipelineState(pipe);
                 l.ExecuteIndirect(&self.dispatch, 1, &self.args, k as u64 * 12, None, 0);
             }
@@ -143,17 +105,6 @@ pub(super) mod tests {
         let lists = (card.pso(text, s!("trace_lists")), [0, 0, 1]);
         let traces = KINDS.map(|kind| (card.pso(&format!("{kind}{text}"), s!("trace")), [0, 0, 1]));
         before.into_iter().chain([lists]).chain(traces).collect()
-    }
-
-    #[test]
-    fn the_old_way_is_asked_for() {
-        assert!(asked_whole(Some("0")) && asked_whole(Some(" off ")));
-        assert!(!asked_whole(None) && !asked_whole(Some("1")) && !asked_whole(Some("")));
-        let whole = source_with(true, false, &[WHOLE, "OCC_OWN", "OCC_START", "OCC_THIN", "OCC_NO_BODIES", "KEPT_LIGHT", "STREET_LIGHT", "CAR_SHADE", "WORLD_CACHE"]);
-        assert!(whole.contains(WHOLE_LINE) && !whole.contains("void trace_lists("));
-        for entry in [s!("trace"), s!("place"), s!("filter"), s!("reflect_exits"), s!("cache_room"), s!("cache_fill"), s!("kept_find")] {
-            crate::host::compile(&whole, entry, s!("cs_5_1")).expect("the old text compiles");
-        }
     }
 
     /// Its words lie past all else in the sky's buffer.

@@ -1,12 +1,12 @@
 # FidelityFX frame-interpolation patches
 
 `crates/larp-gpu/build.rs` compiles the passes `src/fgcar/swap.rs` puts in
-place of AMD's from thirteen files of the
+place of AMD's from nineteen files of the
 [FidelityFX SDK](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK)
 v2.4.0 (commit `7539ae8b6568ad29ed78a753404351daf3b5cca7`), with the
 `fsr3-*.patch` files here applied in the order of `PATCHES` in `build.rs`.
 The SDK's files are MIT-licensed by AMD (the notice is in `NOTICE`); none of
-them is in this repository. The patches are from
+them is in this repository. The first four patches are from
 [larpcity/larp](https://github.com/larpcity/larp) (c0ldpiston;
 GPL-3.0-or-later).
 
@@ -14,6 +14,12 @@ GPL-3.0-or-later).
 `build.rs` defines only for the `*-low-fps.dxil` permutations
 (`LARP_FG_CAR_LOW_FPS`, off unless set): the other passes compile as the
 patches before it leave them.
+
+`fsr3-any-moment.patch` is not in `PATCHES`: it is applied after them to a second
+copy, `target/ffx-fg-v2.4.0/moment/`, from which only the `moment-*.dxil`
+passes are compiled. They make FSR's frames for Auto 30, 40 and 60, which stand at
+any moment between two frames of the game instead of the middle. FSR's 2x is
+compiled from `patched/` as before, byte for byte.
 
 ## Where the files come from
 
@@ -78,6 +84,8 @@ git apply --whitespace=nowarn ../../../patches/<name>.patch
 mv ../new.patch ../../../patches/<name>.patch
 ```
 
+For `fsr3-any-moment.patch` apply all of `PATCHES` before it.
+
 The next build applies every patch again, so a later patch that no longer
 fits the changed one stops it; redo that one the same way. The applier is
 byte-exact on the hunks' lines (the `diff`/`index`/`---`/`+++`/`@@` lines may
@@ -88,7 +96,10 @@ nearest place after that where all its lines match, as `git apply` does;
 there is no fuzz.
 
 Tested with dxc 1.8.2502.11 (Windows SDK 10.0.26100.0), whose builds are
-byte for byte the DXIL tested in game; another dxc may emit other bytes.
+byte for byte the DXIL tested in game; another dxc may emit other bytes. The
+`moment-*.dxil` passes were tested with dxc 1.9.0.5402. The dxc 1.6 of the
+Windows SDK 10.0.22621.0 cannot build any of them (`DXIL container does not
+contain the given part`): name a newer one in `DXC`.
 
 ## Trying the passes without the game
 

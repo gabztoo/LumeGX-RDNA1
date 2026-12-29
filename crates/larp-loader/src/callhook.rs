@@ -201,6 +201,47 @@ pub unsafe fn patch_bytes(at: usize, expected: &[u8], new: &[u8]) -> Result<()> 
     unsafe { write_code(at, new) }
 }
 
+/// The code [`zero_when`] calls: ZF as `cmp dword [count], 0` leaves it, or set where the byte at `flag`
+/// is not 0. No register changes.
+fn zero_code(at: usize, flag: usize, count: usize) -> Result<Vec<u8>> {
+    let mut c = vec![0x50, 0x48, 0xB8]; // push rax; mov rax, flag
+    c.extend((flag as u64).to_le_bytes());
+    c.extend([0x80, 0x38, 0x00, 0x58]); // cmp byte [rax], 0; pop rax
+    c.extend([0x75, 0x08]); // jne over the next two
+    c.extend([0x83, 0x3D]); // cmp dword [rip + count], 0; ret
+    c.extend(rel32(at + c.len() + 5, count)?);
+    c.extend([0x00, 0xC3]);
+    c.extend([0x39, 0xC0, 0xC3]); // cmp eax, eax; ret
+    Ok(c)
+}
+
+/// Turns the `cmp dword [rip + count], 0` at `at`, whose 7 bytes must be `expected`, into the same
+/// question that is also answered "0" while `flag` is not 0. Refuses (and changes nothing) if the
+/// bytes differ.
+///
+/// # Safety
+/// `at` is mapped title code that no thread runs yet, in a function that makes calls (a return
+/// address has room below its stack), and of the flags only ZF is read behind it.
+pub unsafe fn zero_when(at: usize, expected: &[u8; 7], flag: &'static std::sync::atomic::AtomicU8) -> Result<()> {
+    let [0x83, 0x3D, a, b, c, d, 0x00] = *expected else { bail!("{expected:02x?} compares no dword with 0") };
+    let count = (at as i64 + 7 + i64::from(i32::from_le_bytes([a, b, c, d]))) as usize;
+    // SAFETY: the caller's mapped code.
+    let found = unsafe { std::slice::from_raw_parts(at as *const u8, 7) };
+    if found != expected {
+        bail!("bytes at {at:#x} are {found:02x?}, expected {expected:02x?}");
+    }
+    // (the page's address is known only once it is there: the code is made for it, then written)
+    let thunk = place(at, &[0xCC])?;
+    let code = zero_code(thunk, flag.as_ptr() as usize, count)?;
+    // SAFETY: our page, which nothing runs yet.
+    unsafe { write_code(thunk, &code)? };
+    let mut call = vec![0xE8];
+    call.extend(rel32(at + 5, thunk)?);
+    call.extend([0x66, 0x90]);
+    // SAFETY: the caller's promise.
+    unsafe { write_code(at, &call) }
+}
+
 /// The address of a stub that calls `after` (see the module); one per
 /// routine, made once.
 pub fn after_stub(after: After) -> Result<usize> {
@@ -269,6 +310,34 @@ mod tests {
         // SAFETY: our page.
         unsafe { VirtualProtect(page as _, 4096, PAGE_EXECUTE_READ, &mut old) };
         page as usize
+    }
+
+    #[test]
+    fn a_question_for_zero_is_answered_by_the_count_or_the_flag() {
+        use std::sync::atomic::AtomicU8;
+        static FLAG: AtomicU8 = AtomicU8::new(0);
+        // mov rax, rcx; cmp dword [rip + count], 0; jz over; lea rax, [rax + 1]; ret   (the count at +64)
+        let mut code = vec![0x48, 0x89, 0xC8, 0x83, 0x3D, 54, 0, 0, 0, 0x00, 0x74, 0x04, 0x48, 0x8D, 0x40, 0x01, 0xC3];
+        code.resize(64, 0xCC);
+        code.extend(3u32.to_le_bytes());
+        let probe = code_page(record as *const () as usize, &code);
+        let expected: [u8; 7] = code[3..10].try_into().unwrap();
+        // SAFETY: our page, not running.
+        assert!(unsafe { zero_when(probe + 3, &[0x83, 0x3D, 55, 0, 0, 0, 0], &FLAG) }.is_err());
+        // SAFETY: as above.
+        assert!(unsafe { zero_when(probe + 3, &[0x83, 0x3C, 54, 0, 0, 0, 0], &FLAG) }.is_err());
+        // SAFETY: as above.
+        unsafe { zero_when(probe + 3, &expected, &FLAG) }.unwrap();
+        // SAFETY: our executable page, a routine of one argument.
+        let f: extern "C" fn(u64) -> u64 = unsafe { std::mem::transmute(probe) };
+        // SAFETY: our page, not running.
+        let count = |n: u32| unsafe { write_code(probe + 64, &n.to_le_bytes()) }.unwrap();
+        for (n, flag, more) in [(3, 0, 1), (0, 0, 0), (3, 1, 0), (0, 1, 0), (u32::MAX, 0, 1)] {
+            count(n);
+            FLAG.store(flag, Ordering::Relaxed);
+            // (the argument went through rax: it is as it was)
+            assert_eq!(f(0x1234_5678_9ABC), 0x1234_5678_9ABC + more, "{n} {flag}");
+        }
     }
 
     #[test]

@@ -20,6 +20,10 @@ pub enum CardHalf {
     /// To nearest even: the card's conversion toward zero, rounded up by its remainder (a
     /// card whose round-to-nearest conversion is not the console's).
     Remainder,
+    /// To nearest even: rounded by the card's adder first, so that its conversion is exact
+    /// ([`Shader::half_by_adder`]). Only checked with this; a translation takes it by
+    /// [`super::half_adder`].
+    Adder,
 }
 
 impl Shader {
@@ -31,6 +35,9 @@ impl Shader {
         let m = self.m.i32(0x7FFF_FFFF);
         let a = self.m.bin(block, Bin::And, x, m);
         let f = self.m.cast(block, Cast::Bitcast, a, self.t.f32);
+        if !rtz && (how == CardHalf::Adder || how == CardHalf::Remainder && super::half_adder()) {
+            return self.half_by_adder(block, x, a, f);
+        }
         let mut bits = if !rtz && how == CardHalf::Remainder {
             self.half_by_remainder(block, a, f)
         } else if rtz {
@@ -88,6 +95,37 @@ impl Shader {
         let past = self.m.bin(block, Bin::And, past, finite);
         let inf = self.m.i32(0x7C00);
         self.m.select(block, past, inf, r)
+    }
+
+    /// `x` (bits; its magnitude `a`, and that as a float `f`) to nearest even in half the steps of
+    /// [`Self::half_by_remainder`]: a power of two is added and taken away again whose last bit is
+    /// the last bit of the half (of the least normal half for smaller ones), so the adder, which
+    /// rounds to nearest even, leaves a value a half holds exactly. Up by 2^112 and down again
+    /// makes 65536 and more infinity and changes nothing else. A NaN keeps its payload on the way.
+    /// The sign goes back on before the conversion, which is then of a half's own value and keeps it
+    /// (the check has a negative zero and NaN among its inputs).
+    /// [`rounded_by_adder`] is the same in numbers, compared with [`reference`] for every input.
+    fn half_by_adder(&mut self, block: usize, x: V, a: V, f: V) -> V {
+        let (i32t, f32t) = (self.t.i32, self.t.f32);
+        let mask = self.m.i32(0x7F80_0000);
+        let e = self.m.bin(block, Bin::And, a, mask);
+        let (lo, hi) = (self.m.i32(ADDER_EXPONENTS[0]), self.m.i32(ADDER_EXPONENTS[1]));
+        let e = self.op(block, "binary.i32", Attr::ReadNone, i32t, 39, &[e, lo]);
+        let e = self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[e, hi]);
+        let k = self.m.i32(13 << 23);
+        let e = self.m.bin(block, Bin::Add, e, k);
+        let big = self.m.cast(block, Cast::Bitcast, e, f32t);
+        let r = self.m.bin(block, Bin::Add, f, big);
+        let r = self.m.bin(block, Bin::Sub, r, big);
+        let (up, down) = (self.m.f32(ADDER_SCALE[0]), self.m.f32(ADDER_SCALE[1]));
+        let r = self.m.bin(block, Bin::Mul, r, up);
+        let r = self.m.bin(block, Bin::Mul, r, down);
+        let r = self.m.cast(block, Cast::Bitcast, r, i32t);
+        let top = self.m.i32(0x8000_0000);
+        let sign = self.m.bin(block, Bin::And, x, top);
+        let r = self.m.bin(block, Bin::Or, r, sign);
+        let r = self.m.cast(block, Cast::Bitcast, r, f32t);
+        self.op(block, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[r])
     }
 
     /// The subnormal half (or zero) of the magnitude `a` (bits, below the smallest normal
@@ -157,6 +195,19 @@ pub fn reference(x: u32, rtz: bool) -> u16 {
         if n >= 0x7C00 { if rtz { 0x7BFF } else { 0x7C00 } } else { n }
     };
     r as u16 | sign
+}
+
+/// The exponents (in place) the adder's power of two follows: those of the normal halves.
+const ADDER_EXPONENTS: [u32; 2] = [113 << 23, 142 << 23];
+/// 2^112 and 2^-112.
+const ADDER_SCALE: [u32; 2] = [(127 + 112) << 23, (127 - 112) << 23];
+
+/// `Shader::half_by_adder` in numbers: the f32 (bits) the magnitude `a` is before the conversion.
+#[cfg(test)]
+fn rounded_by_adder(a: u32) -> u32 {
+    let big = f32::from_bits((a & 0x7F80_0000).clamp(ADDER_EXPONENTS[0], ADDER_EXPONENTS[1]) + (13 << 23));
+    let r = std::hint::black_box(f32::from_bits(a) + big) - big;
+    (std::hint::black_box(r * f32::from_bits(ADDER_SCALE[0])) * f32::from_bits(ADDER_SCALE[1])).to_bits()
 }
 
 /// A half's value as an f32 (exact; a NaN keeps its payload). Built from bits and exact
@@ -299,10 +350,78 @@ mod tests {
         }
     }
 
+    /// The adder's rounding against the console's for all 2^31 magnitudes, NaN payloads included
+    /// (the sign is taken off before either and put back after): what goes into the conversion is a half's own value,
+    /// so it does not matter how the card's conversion rounds. Subnormal inputs also as a card
+    /// that flushes them has them.
+    #[test]
+    fn the_adder_rounds_every_input_as_the_console() {
+        let threads = std::thread::available_parallelism().map_or(4, |n| n.get().min(16)) as u64;
+        std::thread::scope(|s| {
+            for t in 0..threads {
+                s.spawn(move || {
+                    for a in ((t << 31) / threads) as u32..(((t + 1) << 31) / threads) as u32 {
+                        let half = reference(a, false);
+                        let mut want = widen(half).to_bits();
+                        if a > 0x7F80_0000 {
+                            // (a NaN's payload goes through whole, quieted)
+                            want = a | 0x40_0000;
+                            assert_eq!(half, 0x7E00 | (want >> 13 & 0x3FF) as u16);
+                        }
+                        assert_eq!(rounded_by_adder(a), want, "{a:#x}");
+                        if a < 0x80_0000 {
+                            assert_eq!(rounded_by_adder(0), want, "{a:#x} flushed");
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    /// The steps written into a program give what the numbers give, and its conversion the half.
+    #[test]
+    fn the_written_steps_are_the_numbers() {
+        use super::super::bitcode::trace::End;
+        for x in inputs() {
+            let mut s = Shader::new(false);
+            let c = s.entry;
+            let zero = s.m.i32(0);
+            let v = s.op(c, "groupId.i32", Attr::ReadNone, s.t.i32, 94, &[zero]);
+            let h = s.half_by_card(c, v, false, CardHalf::Adder);
+            let out = s.root_uav_handle(0);
+            let (undef, mask, align, void) = (s.m.undef(s.t.i32), s.m.i8(1), s.m.i32(4), s.t.void);
+            s.op(c, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[out, zero, undef, h, undef, undef, undef, mask, align]);
+            s.m.terminate(c, Term::Ret);
+            let seen = std::cell::Cell::new(None);
+            let (_, end) = s.m.trace(1, 4, &|name, args| {
+                let name = name.strip_prefix("dx.op.").unwrap_or(name);
+                if name.starts_with("groupId") {
+                    Some(u64::from(x))
+                } else if name.starts_with("binary.i32") {
+                    // (the greater of the two for the low bound; the lesser for the high one and the store's place)
+                    Some(if args[1] as u32 == ADDER_EXPONENTS[0] { args[0].max(args[1]) } else { args[0].min(args[1]) })
+                } else if name.starts_with("legacyF32ToF16") {
+                    let f = *args.last().expect("its operand") as u32;
+                    assert_eq!(f, rounded_by_adder(x & 0x7FFF_FFFF) | x & 0x8000_0000, "{x:#x}");
+                    Some(u64::from(reference(f, true)))
+                } else if name.starts_with("rawBufferStore") {
+                    seen.set(Some(args[3] as u32));
+                    None
+                } else {
+                    None
+                }
+            });
+            assert_eq!(end, End::Returned);
+            assert_eq!(seen.get(), Some(u32::from(reference(x, false))), "{x:#x}");
+        }
+    }
+
     #[test]
     fn the_check_program_builds() {
-        let (dxil, expected) = program(CardHalf::Normals);
-        assert!(!dxil.is_empty());
-        assert_eq!(expected.len(), inputs().len());
+        for how in [CardHalf::Normals, CardHalf::Adder] {
+            let (dxil, expected) = program(how);
+            assert!(!dxil.is_empty());
+            assert_eq!(expected.len(), inputs().len());
+        }
     }
 }

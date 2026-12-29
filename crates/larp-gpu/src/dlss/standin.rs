@@ -268,6 +268,7 @@ mod tests {
     /// as the same ramp over twice as many, moved by the jitter, with nothing from beyond them.
     #[test]
     fn the_colour_fills_the_output() {
+        let _one = crate::softdevice::one();
         const SIDE: u32 = 16;
         const OUT: u32 = 32;
         const PITCH: usize = 256;

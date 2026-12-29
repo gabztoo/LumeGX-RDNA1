@@ -78,28 +78,32 @@ Match the **`+0x...`** offset after `dll` to the table below:
 
 ### `+0x3e42541` — Crashes a Few Seconds After the Title Screen
 - **Registers:** `rcx = 0x1f31873945e`, `rsi = 0xf98c39ca2f0cd62a`, `rdi = 0x29db39a8e9fc1f17`
-- **Exact Cause:** Your game folder is missing **`data\ttdb\graphics\ttdb_graphics.ttpf`** (exact size **`34,411,776` bytes**). Certain repacks/downloads only have `ttdb_peds.ttpf`, `ttdb_props.ttpf`, and `textures_loose.ttpf` inside `data\ttdb\` with no `graphics\` subfolder. When the game looks up a graphics texture database key while entering the world, it hits this exact breakpoint.
-- **Fix:** Check `<game_dir>\data\ttdb\graphics\ttdb_graphics.ttpf`. Restore/recheck that file from a complete game package, and verify `Larp\game-dir.txt` points to the complete game directory.
+- **Exact Cause:** Your game folder is missing **`data\ttdb\graphics\ttdb_graphics.ttpf`** (exact size **`34,411,776` bytes**).
+- **Fix:** Check that `Larp\game-dir.txt` points to the correct game folder. If the file is missing, restore it from your own backup.
 
 ### `+0x247af2d` — Crashes Immediately at Startup (`System Init, Frame 0`) After Changing Resolution
-- **Exact Cause:** Changing `resolution` in `Larp\data\7952987A\settings.ini` or the `F10` menu away from the console preset's native output size (`3840x2160` on `series-x.cmd`, `1920x1080` on `series-s.cmd`) — such as forcing `2560x1440` or `1920x1080` on Series X, or forcing an ultrawide size — causes the engine's UI render-target pool check to assert at `+0x247af2d`.
+- **Exact Cause:** On older builds, changing `resolution` in `Larp\data\7952987A\settings.ini` or the `F10` menu away from the console preset's native output size (`3840x2160` on `series-x.cmd`, `1920x1080` on `series-s.cmd`) — such as `2560x1440` or `1920x1080` on Series X — made the engine's UI render-target pool check assert at `+0x247af2d`. LumeGX now sizes that pool for the chosen output (`play-out.log` says `UI memory pool adjusted to ...`), so the sizes `F10` offers (`3840x2160`, `2560x1440`, `1920x1080`, `1664x936`, `1280x720`) can be used on either console.
 - **Fix:**
-  1. Open `Larp\data\7952987A\settings.ini` and **delete the `resolution = ...` line** so the game boots cleanly again.
-  2. Keep Output Resolution at default (`3840x2160` on Series X, `1920x1080` on Series S) and use **`Upscaler Scale`** in the `F10` menu (`DLSS Quality` / `Balanced` / `Performance`) to adjust internal rendering resolution!
+  1. Update LumeGX. If it still happens, open `Larp\data\7952987A\settings.ini` and **delete the `resolution = ...` line** so the game boots cleanly again.
+  2. To change only the internal rendering resolution, leave the output resolution alone and use **Upscaler quality** in the `F10` menu (`quality` / `balanced` / `performance`).
   3. For **21:9 / 32:9 Ultrawide**, install the [VI-Ultrawide](https://github.com/outcome/VI-Ultrawide) mod rather than editing `settings.ini` alone.
 
 ### `+0x2219650` — Crashes During Boot Screens on Series S
 - **Registers:** `rdx = rdi = 0x882000`, `r8 = rsi = 0x10000`
-- **Exact Cause:** Series S mode does not support native `1920x1080` DLAA (`upscaler_scale = 1.0`).
-- **Fix:** Open `Larp\data\7952987A\settings.ini` and change `upscaler_scale` to `quality` (`0.67`) or `performance` (`0.5`), or use `series-x.cmd`.
+- **Exact Cause:** Series S mode does not support native `1920x1080` DLAA (`upscaler_mode = native`).
+- **Fix:** Open `Larp\data\7952987A\settings.ini` and change `upscaler_mode` to `quality` (67% per side) or `performance` (50%), or use `series-x.cmd`.
 
 ### `+0x2237178` or `+0x2237320` — Crashes Within 1 Second (`System Init, Frame 0`)
 - **Exact Cause:** Package mount failure — `appdata0.rpf` is missing, corrupted, renamed (e.g. `appdata0 (1).rpf`), or `game_scarlett_master.exe` is in a parent folder above the `.rpf` files.
 - **Fix:** Keep `game_scarlett_master.exe` in the exact same directory as `appdata0.rpf` and the other `.rpf` archives, and re-run `configure.cmd`.
 
-### `+0x1ce6e13` or `+0x29defb1` — Crashes During Boot or 1–4 Minutes Into Loading Screen
-- **Exact Cause:** Truncated or zero-filled `.rpf` files (often `pack\story000_restofworld\story000_restofworld.rpf` or `levels.rpf` from a paused/resumed torrent download that still shows the right file size).
-- **Fix:** Run a **Force Recheck** in your torrent client on the game folder to repair corrupted blocks.
+### `+0x1ce6e13` — Crashes Within Seconds of the Start (`System Init, Frame 0`)
+- **Exact Cause:** The game opens a list of its archives at its start and stops itself if one of them cannot be used: it is missing, cut short, damaged, or another program (a download that still runs, a virus scanner) holds it. From 1.0.17 the crash record says which archive was opened last (`game archive opened last`) and which one Windows would not open, and why (`game archive not opened`).
+- **Fix:** Compare the game's folder with a complete copy, or let the program it came with check the files, and close programs that may be using them.
+
+### `+0x29defb1` — Crashes 1–4 Minutes Into the Loading Screen
+- **Exact Cause:** A truncated or partially zero-filled `.rpf` archive, often `pack\story000_restofworld\story000_restofworld.rpf` or `levels.rpf`. A file with zero-filled blocks can still have the expected size.
+- **Fix:** Compare the affected archive with a known-good backup of the same game version. Restore the archive if the contents differ.
 
 ### `+0x4dcbc9d` — Crashes About 15 Seconds After Launch (`Frame: 82`)
 - **Registers:** `rax = 0x17fb0`, `rbx = 0x50`, `rsi = r8 = 0x6c0`
@@ -109,7 +113,7 @@ Match the **`+0x...`** offset after `dll` to the table below:
 ### `+0x4da6315` — Crashes Mid-Game While the World Streams In
 - **Registers:** `r11 = 0x50000000`, a small `rdx = rdi` (e.g. `0x5003`)
 - **Exact Cause:** A damaged block in one of the big game archives. Just before the crash `play.log` has a line like `dstorage: request failed: zlib ... offset=18222034960 source_size=174460 destination_size=262144 ... hr=0x8007000d`: the compressed bytes the game read there do not unpack. The game then builds a model from them and stops at its own check of the model's internal pointers (`+0x4da6315`; one pointed nowhere). Seen on an RX 5700 XT (LumeGX-RDNA1 #14) with a damaged **`levels.rpf`**; the same block of a good copy unpacks to exactly the size asked. Newer builds name the file on that line (`file=...`) and say the file is most likely damaged.
-- **Fix:** Run a **Force Recheck** in your torrent client on the game folder, or copy the named archive again from a complete game package. `levels.rpf` is `76,155,065,056` bytes. To check only the block from the example above (Data Version `930.048.020`), in PowerShell:
+- **Fix:** Restore the archive named in `play.log` from a known-good backup of the same game version. `levels.rpf` is `76,155,065,056` bytes. To check only the block from the example above (Data Version `930.048.020`), in PowerShell:
   ```powershell
   $p = 'C:\path\to\game\levels.rpf'
   $f = [IO.File]::OpenRead($p); $f.Position = 18222034960
@@ -125,7 +129,7 @@ Match the **`+0x...`** offset after `dll` to the table below:
 
 ### `+0x581528d` — Crashes at Every Load of a Save
 - **Exact Cause:** The game found its list of vehicles in an archive but could not load it: one of the `.rpf` archives is damaged or cut short.
-- **Fix:** Run a **Force Recheck** on the game folder. The launcher compares the archives' sizes when you press PLAY and names one that is too short.
+- **Fix:** Press PLAY to check archive sizes. If the launcher reports a short file, restore it from your backup of the same game version.
 
 ### `0x887E0003` — Crashes at the Start or When the Graphics Device Is Made
 - **Exact Cause:** Not a game address: Windows' answer when `bin\D3D12\D3D12Core.dll` is missing or is not the version LumeGX asks for (it is often lost when only `bin\larp.exe` is copied, or removed by an antivirus).
@@ -137,6 +141,7 @@ Match the **`+0x...`** offset after `dll` to the table below:
 
 ### `0xC00000FD`, `0xC0000374` or `0xC0000409` — Ends Without an Address in the Game
 - **What they are:** a full stack, a damaged heap, and a program's own emergency stop. Newer builds write a record for the first two, and the launcher takes the third from Windows' event log. A line `another program's file: ...` in the record names a mod or overlay the crash happened in: take it out or close that program first.
+- **`the report of it failed itself`** at the end of a record: LumeGX's own report of the crash could not be made on that thread, mostly because its memory was damaged. The record's second line is still the first fault, the one to look at.
 
 ### `+0x2215c35` or `+0x23cf683` — Freeze for 30 Seconds Followed by Crash
 - **Exact Cause:** The title's 30-second hang watchdog fired because the main loop stalled (usually heavy first-time shader compilation or disk I/O stall).
@@ -159,7 +164,7 @@ Match the **`+0x...`** offset after `dll` to the table below:
 - **Windows Defender Flagging `larp.exe` / `larp.zip`:**
   - False positive: `larp.exe` is an unsigned Rust compatibility layer that maps and patches an Xbox PE executable in memory, which triggers generic heuristic detections. Full GPL-3.0 source is in this repository if you prefer to audit and run `cargo build --release -p larp` yourself.
 - **GTX 10-Series (Pascal, e.g., GTX 1080 Ti) / Older GPUs Without DXR or Mesh Shaders:**
-  - The game heavily uses DirectX 12 Ultimate features (Shader Model 6.6, hardware ray tracing / DXR, tiled resources). Cards without DXR / SM 6.6 (GTX 10-series, GTX 16-series) are not supported by Larp's GPU layer.
+  - The game heavily uses DirectX 12 Ultimate features (Shader Model 6.6, hardware ray tracing / DXR, tiled resources). LumeGX has stand-ins for mesh shaders, barycentrics and ray tracing, made for and tested on the RX 5000 series ([README](../README.md#amd-radeon-rx-5000-rdna-1)). GTX cards take the same path, but we have no GTX 10 card to try it on, so expect problems there.
 - **Linux / Proton (`vkd3d-proton`):**
   - Larp targets Windows 10/11 x64 D3D12 + NGX directly. For Linux/Proton, **Darner** currently includes dedicated Wine/Proton `/dev/shm` memory and compiler workarounds.
 
@@ -169,12 +174,12 @@ Match the **`+0x...`** offset after `dll` to the table below:
 
 If your issue isn't solved above, bundle your logs safely in one click (this **automatically strips your Windows username** from all paths!):
 
-1. Open **PowerShell** or **Command Prompt** and run:
+1. In the launcher: **Tools → Save logs as ZIP**. Or open **PowerShell** or **Command Prompt** and run:
    ```powershell
    & "C:\path\to\Larp\bin\larp.exe" zip-logs
    ```
 2. Find the generated `larp-logs-<timestamp>.zip` inside **`Larp\logs\`**.
-3. Open a new issue at **[github.com/gamingwithhomie/larp/issues](https://github.com/gamingwithhomie/larp/issues)** and attach:
+3. Open a new issue at **[github.com/gabztoo/LumeGX-RDNA1/issues](https://github.com/gabztoo/LumeGX-RDNA1/issues)** and attach:
    - The `larp-logs-*.zip` file
    - Your **GPU model + VRAM**, **driver version**, **CPU**, and **RAM**
-   - Whether you launched **`series-s.cmd`** or **`series-x.cmd`**
+   - Whether you launched **`series-s.cmd`**, **`series-x.cmd`** or the **LumeGX Launcher**

@@ -189,6 +189,7 @@ fn create(device: &windows::Win32::Graphics::Direct3D12::ID3D12Device) -> Result
         riid: *const GUID,
         out: *mut *mut c_void,
     ) -> HRESULT;
+    crate::uploadheaps::maker_left_alone()?;
     // SAFETY: queries already-loaded AMD D3D12 user-mode driver DLL.
     let module = unsafe { GetModuleHandleA(s!("amdxc64.dll")) }
         .map_err(|_| "amdxc64.dll not loaded".to_owned())?;

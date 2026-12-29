@@ -37,10 +37,16 @@
 //!   writable view of memory its read-only views lie in (one of the whole
 //!   graphics heap, where its constants are).
 //!
+//! - [`ALIKE`]: a first-lane read of a value every lane holds alike gives
+//!   the value (`bitcode::lanes` has the proof and what it refuses).
+//!
 //! Which passes run is `emit::shader_opt()` (`LARP_SHADER_OPT`), part of
 //! the translation and so of the shader cache's key.
 
 use std::hash::{Hash, Hasher};
+
+#[path = "count_test.rs"]
+mod count_test;
 
 use super::{
     Attr, Bin, Cast, Const, Func, FxHashMap, FxHasher, Inst, MdDef, Module, Op, Term, Ty, TypeDef,
@@ -66,6 +72,9 @@ pub const FIXED: u32 = 64;
 /// half has a lane where every lane is in EXEC (`lower.rs`,
 /// `v_readfirstlane_b32`).
 pub const FIRST: u32 = 32;
+/// First-lane reads of what every lane holds alike, left out: for some programs, so not one of
+/// [`ALL`] (`emit::alike_reads_left_out`).
+pub const ALIKE: u32 = 128;
 /// The passes over the module.
 pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED;
 /// Every pass.
@@ -382,7 +391,7 @@ fn signed(bits: u32, x: u64) -> i64 {
 }
 
 /// What `v` stands for after the replacements so far.
-fn resolve(repl: &[Option<V>], mut v: V) -> V {
+pub(super) fn resolve(repl: &[Option<V>], mut v: V) -> V {
     while let V::Inst(i) = v {
         match repl[i as usize] {
             Some(r) => v = r,
@@ -393,7 +402,7 @@ fn resolve(repl: &[Option<V>], mut v: V) -> V {
 }
 
 /// Replaces every value `op` reads by `f` of it.
-fn map_operands(op: &mut Op, mut f: impl FnMut(V) -> V) {
+pub(super) fn map_operands(op: &mut Op, mut f: impl FnMut(V) -> V) {
     match op {
         Op::Bin(_, a, b) | Op::Cmp(_, a, b) | Op::Store(a, b) | Op::AtomicRmw(_, a, b) => {
             *a = f(*a);
@@ -460,12 +469,20 @@ impl Module {
     /// the condition where `plain_branches` ([`Module::branch_on_plain_conditions`]).
     fn optimise_for(&mut self, passes: u32, plain_branches: bool) {
         let plain_branches = plain_branches && passes & FOLD != 0;
+        // First: what the reads kept apart is then one value for the rounds.
+        if passes & ALIKE != 0 {
+            self.read_alike_directly();
+        }
         if passes & (FOLD | REUSE | FACTS | LOADS | FIXED) != 0 {
             // Values merged in one round can make two joins the same in
             // the next (a loop's registers that only go round), and a
             // branch that goes one way leaves blocks with one way in.
             for _ in 0..4 {
                 let mut changed = self.merge(passes);
+                // (`prune` takes the branch away)
+                if passes & FACTS != 0 && crate::emit::lower::folds_count_test_here() {
+                    changed |= self.fold_count_test();
+                }
                 if passes & FOLD != 0 {
                     changed |= self.prune();
                 }
@@ -973,7 +990,7 @@ impl Module {
     /// (`amdxc64`) crashes where it shares the loads' uniform one. It crashes the same way where
     /// the two handles share one index value, so [`Self::merge`] keeps their indices apart, also
     /// where each is a join or a sum that comes to the same value.
-    fn heap_index_kinds(&self) -> Vec<u8> {
+    pub(super) fn heap_index_kinds(&self) -> Vec<u8> {
         let mut kinds = vec![0; self.insts.len()];
         for inst in &self.insts {
             // createHandleFromHeap(opcode, index, samplerHeap, nonUniformIndex)
@@ -1537,13 +1554,15 @@ impl Module {
             .enumerate()
             .map(|(i, f)| (f.name.clone(), i as u32))
             .collect();
-        // Instructions that left their block keep a stale number: nothing
-        // reads them again.
+        // An instruction that left its block may call one that is gone: it calls nothing
+        // now, as a second clean-up looks at every instruction there is.
         for inst in &mut self.insts {
-            if let Op::Call(f, _) = &mut inst.op
-                && used[*f as usize]
-            {
-                *f = new[*f as usize];
+            if let Op::Call(f, args) = &mut inst.op {
+                if used[*f as usize] {
+                    *f = new[*f as usize];
+                } else {
+                    (*f, *args) = (0, Vec::new());
+                }
             }
         }
         for md in &mut self.mds {

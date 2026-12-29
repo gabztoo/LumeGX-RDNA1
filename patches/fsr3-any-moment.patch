@@ -1,0 +1,470 @@
+LumeGX: the frame interpolation passes for a picture of any moment between two frames (Auto 30, 40 and 60
+with FSR, crates/larp-gpu/src/fsrfg.rs), on top of the four patches before it. The moment and the camera's way
+since the frame before come in constants (callbacks_hlsl.h, MomentT and LarpFarther); things move in even steps
+in the world, not on the screen; of two at one place the one nearer at the moment is
+in front (the road just behind the car was still under it: it tore the bumper off); the optical flow is left out; a fast turn is no cut. The screen's edges are AMD's own
+(without its fade): carrying the ground on past them drew seams there.
+What has left the screen may still hide the earlier sample there: this frame's is taken where the two differ
+much. The car's shadow is taken from both frames where neither shows the road, not from the blur; and without a
+mark of the car, road that would be looked up on it is not.
+Applied by crates/larp-gpu/build.rs to a copy of the sources of its own, for its own passes: the others compile as
+without it.
+
+diff --git a/Kits/FidelityFX/framegeneration/fsr3/include/gpu/frameinterpolation/ffx_frameinterpolation.h b/Kits/FidelityFX/framegeneration/fsr3/include/gpu/frameinterpolation/ffx_frameinterpolation.h
+index dbdb191..8952eae 100644
+--- a/Kits/FidelityFX/framegeneration/fsr3/include/gpu/frameinterpolation/ffx_frameinterpolation.h
++++ b/Kits/FidelityFX/framegeneration/fsr3/include/gpu/frameinterpolation/ffx_frameinterpolation.h
+@@ -185,7 +185,7 @@ FfxFloat32 LarpZoom()
+ // on moves, so the two real frames' samples along the road's vector land on
+ // either side of the shadow's edge, and blended they draw the edge twice.
+ // Where the two samples disagree, this pixel leans toward the real frames
+-// where this spot of the shadow is in each (with the zoom, half of it either
++// where this spot of the shadow is in each (with the zoom, its share either
+ // way, from the screen's middle): by how far apart the samples are (a share of
+ // the brighter, from Agree to Apart), and by fZone, which fades out toward the
+ // zone's edge. Road the two frames agree on is left moving as it is.
+@@ -205,11 +205,11 @@ FfxFloat32 LarpDisagreement(FfxFloat32x3 a, FfxFloat32x3 b)
+ // UV, as an offset from fUv for SampleTextureBilinear.
+ void LarpShadowOffsets(FfxUInt32x2 iPxPos, out FfxFloat32x2 fToPrevious, out FfxFloat32x2 fToCurrent)
+ {
+-    const FfxFloat32 fHalf = sqrt(LarpZoom());
++    const FfxFloat32 fZoom = LarpZoom();
+     const FfxFloat32x2 fMiddle = FfxFloat32x2(ColorRectBase()) + 0.5f * FfxFloat32x2(ColorRectSize());
+     const FfxFloat32x2 fFromMiddle = FfxFloat32x2(iPxPos) + 0.5f - fMiddle;
+-    fToPrevious = fFromMiddle * (1.0f / fHalf - 1.0f) / FfxFloat32x2(DisplaySize());
+-    fToCurrent  = fFromMiddle * (fHalf - 1.0f) / FfxFloat32x2(DisplaySize());
++    fToPrevious = fFromMiddle * (ffxPow(fZoom, -MomentT()) - 1.0f) / FfxFloat32x2(DisplaySize());
++    fToCurrent  = fFromMiddle * (ffxPow(fZoom, 1.0f - MomentT()) - 1.0f) / FfxFloat32x2(DisplaySize());
+ }
+ 
+ // How far the shade changed between a and b, as a share of the brighter: 0 up
+@@ -276,7 +276,7 @@ void LarpShadowSide(FfxFloat32x3 fHerePrev, FfxFloat32x3 fHereCurr, FfxFloat32x3
+         : 0.0f;
+     fInterpolatedColor = ffxLerp(fInterpolatedColor, fHere, ffxMax(LarpDisagreement(fPrev, fCurr), fMissed) * fZone);
+ #else
+-    fInterpolatedColor = ffxLerp(fInterpolatedColor, 0.5f * (fHerePrev + fHereCurr), LarpDisagreement(fPrev, fCurr) * fZone);
++    fInterpolatedColor = ffxLerp(fInterpolatedColor, ffxLerp(fHerePrev, fHereCurr, MomentT()), LarpDisagreement(fPrev, fCurr) * fZone);
+ #endif
+ }
+ 
+@@ -317,10 +317,6 @@ void computeInterpolatedColor(FfxUInt32x2 iPxPos, out FfxFloat32x3 fInterpolated
+     LarpFillGameMvInward(fUvInUpscalerOutputSpace, gameMv);
+ #endif
+ 
+-    // OF is done on the back buffers which already have black bars
+-    VectorFieldEntry ofMv;
+-    SampleOpticalFlowMotionVectorField(fUvInScreenSpace, ofMv);
+-
+     const FfxFloat32x2 fPxCenter = FfxFloat32x2(iPxPos) + 0.5f;
+     const FfxFloat32x2 fRectMin = FfxFloat32x2(InterpolationRectBase());
+     const FfxFloat32x2 fRectMax = fRectMin + InterpolationRectSize();
+@@ -341,13 +337,8 @@ void computeInterpolatedColor(FfxUInt32x2 iPxPos, out FfxFloat32x3 fInterpolated
+     }
+ 
+ 
+-    InterpolationSourceColor fPrevColorGame = SampleTextureBilinear(false, fUvInScreenSpace, +gameMv.fMotionVector * fUvLetterBoxScale, DisplaySize()); // Get in previous frame buffer, the color of interpolated pixel
+-    InterpolationSourceColor fCurrColorGame = SampleTextureBilinear(true, fUvInScreenSpace, -gameMv.fMotionVector * fUvLetterBoxScale, DisplaySize()); // Get color in current framebuffer, of color of interpolated pixel
+-
+-    InterpolationSourceColor fPrevColorOF = SampleTextureBilinear(false, fUvInScreenSpace, +ofMv.fMotionVector * fUvLetterBoxScale, DisplaySize());
+-    InterpolationSourceColor fCurrColorOF = SampleTextureBilinear(true, fUvInScreenSpace, -ofMv.fMotionVector * fUvLetterBoxScale, DisplaySize());
+-
+-    FfxFloat32 fDisoccludedFactor = 0.0f;
++    InterpolationSourceColor fPrevColorGame = SampleTextureBilinear(false, fUvInScreenSpace, +gameMv.fMotionVector * gameMv.fToPrevious * fUvLetterBoxScale, DisplaySize()); // Get in previous frame buffer, the color of interpolated pixel
++    InterpolationSourceColor fCurrColorGame = SampleTextureBilinear(true, fUvInScreenSpace, -gameMv.fMotionVector * gameMv.fToCurrent * fUvLetterBoxScale, DisplaySize()); // Get color in current framebuffer, of color of interpolated pixel
+ 
+     // Disocclusion logic
+     {
+@@ -357,12 +348,11 @@ void computeInterpolatedColor(FfxUInt32x2 iPxPos, out FfxFloat32x3 fInterpolated
+         // Inpaint in bi-directional disocclusion areas
+         updateInPaintingWeight(fInPaintingWeight, FfxFloat32(length(fDisocclusionFactor) <= FFX_FRAMEINTERPOLATION_EPSILON));
+ 
+-        FfxFloat32 t = 0.5f;
+-        t += 0.5f * (1 - (fDisocclusionFactor.x));
+-        t -= 0.5f * (1 - (fDisocclusionFactor.y));
++        FfxFloat32 t = MomentT();
++        t += (1.0f - MomentT()) * (1 - (fDisocclusionFactor.x));
++        t -= MomentT() * (1 - (fDisocclusionFactor.y));
+         // Say if fDisocclusionFactor.x is 1 and fDisocclusionFactor.y = 0, then t will be 0. fInterpolatedColor will be entirely from fPrevColorGame 
+         fInterpolatedColor = ffxLerp(fPrevColorGame.fRaw, fCurrColorGame.fRaw, ffxSaturate(t));
+-        fDisoccludedFactor = ffxSaturate(1 - ffxMin(fDisocclusionFactor.x, fDisocclusionFactor.y));
+ 
+         if (fPrevColorGame.fBilinearWeightSum == 0.0f)
+         {
+@@ -376,56 +366,25 @@ void computeInterpolatedColor(FfxUInt32x2 iPxPos, out FfxFloat32x3 fInterpolated
+         {
+             fInPaintingWeight = 1.0f;
+         }
++        // Preserve the current-color share when a later pass applies inpainting.
++        // LARP: the colour itself fades after the car's shadow below.
++        fInPaintingWeight *= 1.0f - fEdgeFade;
+     }
+ 
+-    {
+-
+-        FfxFloat32 ofT = 0.5f;
+-
+-        if (fPrevColorOF.fBilinearWeightSum > 0 && fCurrColorOF.fBilinearWeightSum > 0)
+-        {
+-            ofT = 0.5f;
+-        }
+-        else if (fPrevColorOF.fBilinearWeightSum > 0)
+-        {
+-            ofT = 0;
+-        } else {
+-            ofT = 1;
+-        }
+-
+-        FfxFloat32x3 ofColor = ffxLerp(fPrevColorOF.fRaw, fCurrColorOF.fRaw, ofT);
+-
+-        FfxFloat32 fOF_Sim = NormalizedDot3(fPrevColorOF.fRaw, fCurrColorOF.fRaw);
+-        FfxFloat32 fGame_Sim = NormalizedDot3(fPrevColorGame.fRaw, fCurrColorGame.fRaw);
+-
+-        fGame_Sim = ffxLerp(ffxMax(FFX_FRAMEINTERPOLATION_EPSILON, fGame_Sim), 1.0f, ffxSaturate(fDisoccludedFactor));
+-        FfxFloat32 fGameMvBias = ffxPow(ffxSaturate(fGame_Sim / ffxMax(FFX_FRAMEINTERPOLATION_EPSILON, fOF_Sim)), 1.0f);
+-
+-        const FfxFloat32 fFrameIndexFactor = FfxFloat32(FrameIndexSinceLastReset() < 10);
+-        fGameMvBias = ffxLerp(fGameMvBias, 1.0f, fFrameIndexFactor);
+-
+-        fGameMvBias = ffxSaturate(fGameMvBias);
+-        const FfxFloat32 fOFEdgeFade = fGameMvBias < 1.0f
+-            ? ComputeGenerationEdgeFade(fRectMarginPx, ofMv.fMotionVector * ColorRectSize())
+-            : 0.0f;
+-        if (fEdgeFade > 0.0f || fOFEdgeFade > 0.0f)
+-        {
+-            const FfxFloat32x3 fCurrentColor = LoadCurrentBackbuffer(iPxPos).rgb;
+-            ofColor = ffxLerp(ofColor, fCurrentColor, fOFEdgeFade);
+-            fInterpolatedColor = ffxLerp(ofColor, fInterpolatedColor, fGameMvBias);
+-            if (fEdgeFade > 0.0f)
+-            {
+-                // Preserve the current-color share when a later pass applies inpainting.
+-                // LARP: the colour itself fades after the car's shadow below.
+-                fInPaintingWeight *= 1.0f - fEdgeFade;
+-            }
+-        }
+-        else
+-        {
+-            fInterpolatedColor = ffxLerp(ofColor, fInterpolatedColor, fGameMvBias);
+-        }
+-    }
+-
++    // LARP: a surface that left the screen may still hide the previous
++    // sample of a primary vector. Trust the warped current sample there.
++    if (gameMv.bPrimary && fLarpShadowZone == 0 && fLarpCarHold == 0 && fCurrColorGame.fBilinearWeightSum > 0)
++    {
++        float2 edge = abs(fUvInUpscalerOutputSpace - gameMv.fMotionVector * gameMv.fToCurrent - 0.5);
++        float w = smoothstep(0.32, 0.46, max(edge.x, edge.y)) * smoothstep(0.5, 2.5, deltaTime);
++        float3 d = abs(fPrevColorGame.fRaw - fCurrColorGame.fRaw);
++        w *= smoothstep(0.08, 0.3, max(d.r, max(d.g, d.b)));
++        fInterpolatedColor = lerp(fInterpolatedColor, fCurrColorGame.fRaw, w);
++        fInPaintingWeight *= 1 - w;
++    }
++
++    // LARP: the optical flow is left out: it is not worth its time here, and its passes run once for a frame, so
++    // they would stand between two pictures of one pair.
+     // LARP: next to the player's car: with a sample of each real frame along
+     // the game's vector, the one on this pixel's side of the shadow; with one
+     // (the car hid the other), this pixel's own where the sample is off the
+@@ -444,6 +403,16 @@ void computeInterpolatedColor(FfxUInt32x2 iPxPos, out FfxFloat32x3 fInterpolated
+     }
+     if (fLarpShadowZone > 0.0f)
+     {
++        // LARP: if neither warped sample is visible, the colour pyramid
++        // bleeds the bumper into the road. Recover the shadow where the
++        // zoom-aligned blend is dark, easing into the normal fill.
++        if (fInPaintingWeight > 0.0f)
++        {
++            const FfxFloat32x3 spot = ffxLerp(fHerePrev.fRaw, fHereCurr.fRaw, MomentT());
++            const FfxFloat32 weight = 1.0f - smoothstep(0.20f, 0.55f, dot(spot, LarpLuma));
++            fInterpolatedColor = spot;
++            fInPaintingWeight *= 1.0f - fLarpShadowZone * weight;
++        }
+         // Validity eases next to the car: each frame counts by its share, and
+         // the cases blend by those shares, so no line falls where a share
+         // crosses a step.
+@@ -482,7 +451,7 @@ void computeInterpolatedColor(FfxUInt32x2 iPxPos, out FfxFloat32x3 fInterpolated
+     {
+         const FfxFloat32x3 fHere = fHerePrev.fBilinearWeightSum <= 0.0f ? fHereCurr.fRaw
+             : fHereCurr.fBilinearWeightSum <= 0.0f ? fHerePrev.fRaw
+-            : 0.5f * (fHerePrev.fRaw + fHereCurr.fRaw);
++            : ffxLerp(fHerePrev.fRaw, fHereCurr.fRaw, MomentT());
+         fInterpolatedColor = ffxLerp(fInterpolatedColor, fHere, fLarpCarHold);
+     }
+ 
+diff --git a/Kits/FidelityFX/framegeneration/fsr3/include/gpu/frameinterpolation/ffx_frameinterpolation_callbacks_hlsl.h b/Kits/FidelityFX/framegeneration/fsr3/include/gpu/frameinterpolation/ffx_frameinterpolation_callbacks_hlsl.h
+index 15f2532..84d96b9 100644
+--- a/Kits/FidelityFX/framegeneration/fsr3/include/gpu/frameinterpolation/ffx_frameinterpolation_callbacks_hlsl.h
++++ b/Kits/FidelityFX/framegeneration/fsr3/include/gpu/frameinterpolation/ffx_frameinterpolation_callbacks_hlsl.h
+@@ -86,6 +86,46 @@
+         FfxInt32x2      _pad2;
+     }
+ 
++    // LARP: what the layer tells the passes for a picture of any moment (fsrfg.rs, Told), in constants that go through
++    // AMD's code as they are. frameTimeDelta, which no pass of AMD's reads: how far the camera went forward since the
++    // frame before, in metres. The last 12 bits of three others (a two thousandth of each): of the near and the far
++    // plane's distance, how much farther a thing was before for its place across and up the screen, from the turn; of
++    // the brightest luminance, which alone is given anew for each picture, the moment made, 0 (the frame before) to 1.
++    FfxFloat32 MomentT()
++    {
++        return FfxFloat32(asuint(minMaxLuminance.y) & 0xfffu) / 4096.0f;
++    }
++    // How many times as far from the camera what is at fUv in this frame, fMeters away, was in the frame before.
++    FfxFloat32 LarpFarther(FfxFloat32x2 fUv, FfxFloat32 fMeters)
++    {
++        const FfxFloat32x2 fTurn = (FfxFloat32x2(asuint(cameraNear) & 0xfffu, asuint(cameraFar) & 0xfffu) - 2048.0f) / 2048.0f;
++        const FfxFloat32x2 fSine = fTurn / fDeviceToViewDepth.zw;
++        const FfxFloat32 fStraight = sqrt(saturate(1.0f - dot(fSine, fSine)));
++        return clamp(dot(fTurn, fUv * FfxFloat32x2(2.0f, -2.0f) + FfxFloat32x2(-1.0f, 1.0f)) + deltaTime / max(fMeters, 0.1f) + fStraight, 0.25f, 4.0f);
++    }
++    // The same of a thing that went fMotion (to the frame before): what goes with the camera, the player's car, was as far
++    // away then. That is what moved much less than what stands still there.
++    FfxFloat32 LarpFarther(FfxFloat32x2 fUv, FfxFloat32 fMeters, FfxFloat32x2 fMotion)
++    {
++        const FfxFloat32 fThen = LarpFarther(fUv, fMeters);
++        const FfxFloat32x2 fTurn = (FfxFloat32x2(asuint(cameraNear) & 0xfffu, asuint(cameraFar) & 0xfffu) - 2048.0f) / 2048.0f;
++        const FfxFloat32x2 fNdc = fUv * FfxFloat32x2(2.0f, -2.0f) + FfxFloat32x2(-1.0f, 1.0f);
++        const FfxFloat32x2 fStill = ((fNdc - fTurn / (fDeviceToViewDepth.zw * fDeviceToViewDepth.zw)) / fThen - fNdc) * FfxFloat32x2(0.5f, -0.5f);
++        const FfxFloat32 fWent = length(fMotion * FfxFloat32x2(1.0f, 0.5625f)), fWay = length(fStill * FfxFloat32x2(1.0f, 0.5625f));
++        return lerp(1.0f, fThen, saturate(4.0f * (fWent + 0.0005f) / (fWay + 0.0005f) - 1.0f));
++    }
++    // The share of its way on the screen a thing has gone at the moment: even steps in the world are not even on the screen.
++    FfxFloat32 LarpAlong(FfxFloat32 fFarther)
++    {
++        const FfxFloat32 t = MomentT();
++        return t / ((1.0f - t) * fFarther + t);
++    }
++    // How many times as far away as now it is at the moment.
++    FfxFloat32 LarpThen(FfxFloat32 fFarther)
++    {
++        return lerp(fFarther, 1.0f, MomentT());
++    }
++
+     const FfxFloat32x2 Jitter()
+     {
+         return fJitter;
+diff --git a/Kits/FidelityFX/framegeneration/fsr3/include/gpu/frameinterpolation/ffx_frameinterpolation_common.h b/Kits/FidelityFX/framegeneration/fsr3/include/gpu/frameinterpolation/ffx_frameinterpolation_common.h
+index b4dfcd4..b210deb 100644
+--- a/Kits/FidelityFX/framegeneration/fsr3/include/gpu/frameinterpolation/ffx_frameinterpolation_common.h
++++ b/Kits/FidelityFX/framegeneration/fsr3/include/gpu/frameinterpolation/ffx_frameinterpolation_common.h
+@@ -240,6 +240,9 @@ struct VectorFieldEntry
+     FfxFloat32   fVelocity;
+     FfxBoolean   bNegOutside;
+     FfxBoolean   bPosOutside;
++    FfxFloat32   fToPrevious; // LARP: LarpWays
++    FfxFloat32   fToCurrent;
++    FfxFloat32   fFartherThen; // how many times as far as in this frame it is at the moment
+ };
+ 
+ VectorFieldEntry NewVectorFieldEntry()
+@@ -255,6 +258,9 @@ VectorFieldEntry NewVectorFieldEntry()
+     vfe.fVelocity = 0.0;
+     vfe.bNegOutside = false;
+     vfe.bPosOutside = false;
++    vfe.fToPrevious = 1.0f;
++    vfe.fToCurrent = 1.0f;
++    vfe.fFartherThen = 1.0f;
+     return vfe;
+ }
+ 
+@@ -294,6 +300,9 @@ void UnpackVectorFieldEntries(FfxUInt32x2 packed, out VectorFieldEntry vfElement
+     vfElement.fMotionVector.x = ffxUnpackF32(packed.x).x;
+     vfElement.fMotionVector.y = ffxUnpackF32(packed.y).x;
+     vfElement.bInPainted      = false;
++    vfElement.fToPrevious     = 1.0f;
++    vfElement.fToCurrent      = 1.0f;
++    vfElement.fFartherThen    = 1.0f;
+ }
+ 
+ // 
+@@ -337,6 +346,23 @@ FfxFloat32x4 ComputeMvInpaintingLevel(FfxFloat32x2 fUv, const FfxInt32 iMipLevel
+     defined(FFX_FRAMEINTERPOLATION_BIND_SRV_GAME_MOTION_VECTOR_FIELD_X) && \
+     defined(FFX_FRAMEINTERPOLATION_BIND_SRV_GAME_MOTION_VECTOR_FIELD_Y)
+ 
++// LARP: the way from a place of the picture made to either frame, in halves of the motion there (LarpAlong): the
++// field's priority tells how far away the thing is.
++void LarpWays(FfxFloat32x2 fUv, inout VectorFieldEntry vfElement)
++{
++    const FfxFloat32 fMeters = ffxPow(1.0f / clamp(vfElement.uHighPriorityFactor, 0.001f, 0.999f) - 1.0f, 1.0f / 0.33f);
++    FfxFloat32 fAlong = MomentT();
++    // (The field has how far it is at the moment.)
++    for (FfxInt32 i = 0; i < 3; ++i)
++    {
++        const FfxFloat32 fFarther = LarpFarther(fUv - 2.0f * (1.0f - fAlong) * vfElement.fMotionVector, fMeters / vfElement.fFartherThen, 2.0f * vfElement.fMotionVector);
++        vfElement.fFartherThen   = LarpThen(fFarther);
++        fAlong                   = LarpAlong(fFarther);
++    }
++    vfElement.fToPrevious = 2.0f * fAlong;
++    vfElement.fToCurrent  = 2.0f * (1.0f - fAlong);
++}
++
+ void LoadInpaintedGameFieldMv(FfxFloat32x2 fUv, out VectorFieldEntry vfElement)
+ {    
+     FfxInt32x2 iPxSample = FfxInt32x2(fUv * RenderSize());
+@@ -361,9 +387,10 @@ void LoadInpaintedGameFieldMv(FfxFloat32x2 fUv, out VectorFieldEntry vfElement)
+         vfElement.uLowPriorityFactor    = fInPaintedVector.w;
+         vfElement.bInPainted            = true;
+     }
++    LarpWays(fUv, vfElement);
+ 
+-    vfElement.bNegOutside = !IsUvInside(fUv - vfElement.fMotionVector);
+-    vfElement.bPosOutside = !IsUvInside(fUv + vfElement.fMotionVector);
++    vfElement.bNegOutside = !IsUvInside(fUv - vfElement.fMotionVector * vfElement.fToCurrent);
++    vfElement.bPosOutside = !IsUvInside(fUv + vfElement.fMotionVector * vfElement.fToPrevious);
+     vfElement.fVelocity   = length(vfElement.fMotionVector);
+ }
+ 
+@@ -395,8 +422,10 @@ void LarpFillGameMvBelow(FfxFloat32x2 fUv, inout VectorFieldEntry vfElement)
+         if (below.bValid)
+         {
+             vfElement.fMotionVector = below.fMotionVector;
+-            vfElement.bNegOutside   = !IsUvInside(fUv - vfElement.fMotionVector);
+-            vfElement.bPosOutside   = !IsUvInside(fUv + vfElement.fMotionVector);
++            vfElement.uHighPriorityFactor = below.uHighPriorityFactor;
++            LarpWays(fUv, vfElement);
++            vfElement.bNegOutside   = !IsUvInside(fUv - vfElement.fMotionVector * vfElement.fToCurrent);
++            vfElement.bPosOutside   = !IsUvInside(fUv + vfElement.fMotionVector * vfElement.fToPrevious);
+             vfElement.fVelocity     = length(vfElement.fMotionVector);
+             return;
+         }
+diff --git a/Kits/FidelityFX/framegeneration/fsr3/include/gpu/frameinterpolation/ffx_frameinterpolation_disocclusion_mask.h b/Kits/FidelityFX/framegeneration/fsr3/include/gpu/frameinterpolation/ffx_frameinterpolation_disocclusion_mask.h
+index 560b0c2..f45ab86 100644
+--- a/Kits/FidelityFX/framegeneration/fsr3/include/gpu/frameinterpolation/ffx_frameinterpolation_disocclusion_mask.h
++++ b/Kits/FidelityFX/framegeneration/fsr3/include/gpu/frameinterpolation/ffx_frameinterpolation_disocclusion_mask.h
+@@ -207,6 +207,14 @@ FfxFloat32 LarpCarAt(FfxFloat32x2 fUv, FfxUInt32 iChannel)
+ }
+ #endif
+ 
++// LARP: a primary vector nearly stationary on screen.
++FfxBoolean LarpSteadyAt(FfxFloat32x2 fUv)
++{
++    VectorFieldEntry v;
++    UnpackVectorFieldEntries(LoadGameFieldMv(FfxInt32x2(fUv * RenderSize())), v);
++    return v.bPrimary && dot(v.fMotionVector, v.fMotionVector) < 0.000225f;
++}
++
+ // LARP: the mask as our interpolation pass reads it (patches/fsr3-car-shadow.patch):
+ // each channel n / 255, n = 16 * validity (0 to 15) + a weight in the low
+ // nibble (1 to 14; 0 or 15 none): in x the shadow zone's, in y the car hold's
+@@ -240,18 +248,21 @@ void computeDisocclusionMask(FfxInt32x2 iPxPos)
+     LarpFillGameMvInward(fDepthUv, gameMv);
+ #endif
+ 
+-    const FfxFloat32 fDepthClipInterpolatedToPrevious   = 1.0f - ComputeDepthClip(0, fDepthUv + gameMv.fMotionVector, fDilatedDepth);
+-    const FfxFloat32 fDepthClipInterpolatedToCurrent    = 1.0f - ComputeDepthClip(1, fDepthUv - gameMv.fMotionVector, fDilatedDepth);
++    // LARP: as deep as it is in this frame. (Not as it was in the one before: AMD's test is so fine that the road hid itself.)
++    const FfxFloat32x4 fToView = DeviceToViewSpaceTransformFactors();
++    const FfxFloat32 fDepthNow = fDilatedDepth > 0.0f ? saturate(fToView[0] + (fDilatedDepth - fToView[0]) * gameMv.fFartherThen) : fDilatedDepth;
++    const FfxFloat32 fDepthClipInterpolatedToPrevious   = 1.0f - ComputeDepthClip(0, fDepthUv + gameMv.fMotionVector * gameMv.fToPrevious, fDepthNow);
++    const FfxFloat32 fDepthClipInterpolatedToCurrent    = 1.0f - ComputeDepthClip(1, fDepthUv - gameMv.fMotionVector * gameMv.fToCurrent, fDepthNow);
+     FfxFloat32x2 fDisocclusionMask = FfxFloat32x2(fDepthClipInterpolatedToPrevious, fDepthClipInterpolatedToCurrent);
+ 
+     fDisocclusionMask = FfxFloat32x2(FFX_GREATER_THAN_EQUAL(fDisocclusionMask, ffxBroadcast2(FFX_FRAMEINTERPOLATION_EPSILON)));
+ 
+     // Avoid false disocclusion if primary game vector pointer outside screen area
+     const FfxFloat32x2 fSrcMotionVector   = gameMv.fMotionVector * 2.0f;
+-    const FfxInt32x2   iSamplePosPrevious = FfxInt32x2((fDepthUv + fSrcMotionVector) * RenderSize());
++    const FfxInt32x2   iSamplePosPrevious = FfxInt32x2((fDepthUv + fSrcMotionVector * gameMv.fToPrevious) * RenderSize());
+     fDisocclusionMask.x = ffxSaturate(fDisocclusionMask.x + FfxFloat32(!IsOnScreen(iSamplePosPrevious, RenderSize())));
+ 
+-    const FfxInt32x2 iSamplePosCurrent = FfxInt32x2((fDepthUv - fSrcMotionVector) * RenderSize());
++    const FfxInt32x2 iSamplePosCurrent = FfxInt32x2((fDepthUv - fSrcMotionVector * gameMv.fToCurrent) * RenderSize());
+     fDisocclusionMask.y = ffxSaturate(fDisocclusionMask.y + FfxFloat32(!IsOnScreen(iSamplePosCurrent, RenderSize())));
+ #if defined(LARP_LOW_FPS) && LARP_LOW_FPS
+     // LARP_FG_CAR_LOW_FPS: the interpolated frame's depth is splatted from the
+@@ -286,8 +297,8 @@ void computeDisocclusionMask(FfxInt32x2 iPxPos)
+     // is interpolated as AMD's pass does it.
+     if (all(GetDistortionFieldSize() == RenderSize()))
+     {
+-        const FfxFloat32 fPreviousCar = gameMv.bPosOutside ? 0.0f : LarpCarAt(fDepthUv + gameMv.fMotionVector, 1);
+-        const FfxFloat32 fCurrentCar  = gameMv.bNegOutside ? 0.0f : LarpCarAt(fDepthUv - gameMv.fMotionVector, 0);
++        const FfxFloat32 fPreviousCar = gameMv.bPosOutside ? 0.0f : LarpCarAt(fDepthUv + gameMv.fMotionVector * gameMv.fToPrevious, 1);
++        const FfxFloat32 fCurrentCar  = gameMv.bNegOutside ? 0.0f : LarpCarAt(fDepthUv - gameMv.fMotionVector * gameMv.fToCurrent, 0);
+         // The car's hold: where this pixel is the car in both real frames but
+         // a lookup leaves it, the vector is wrong, not the pixel. The vector
+         // field keeps the nearest of the pixels it moves here, and the fast
+@@ -313,6 +324,16 @@ void computeDisocclusionMask(FfxInt32x2 iPxPos)
+         // mark) keeps the shadow where it is on screen.
+         fZone = LarpShadowZoneAt(iPxPos);
+     }
++    // LARP: some turns have no car field. A fast road lookup onto a
++    // nearly fixed foreground object sees the car instead. Require forward
++    // travel and a broad stationary centre before rejecting that lookup.
++    else if (deltaTime > 0.5f && abs(fDepthUv.x - 0.5f) < 0.29f && fDepthUv.y > 0.5f
++        && all(fDisocclusionMask > 0.0f) && gameMv.fVelocity > 0.06f && !gameMv.bPosOutside && !gameMv.bNegOutside
++        && LarpSteadyAt(FfxFloat32x2(0.45f, 0.7f)) && LarpSteadyAt(FfxFloat32x2(0.55f, 0.7f))
++        && LarpSteadyAt(fDepthUv + gameMv.fMotionVector * gameMv.fToPrevious))
++    {
++        fDisocclusionMask = FfxFloat32x2(0.0f, 1.0f);
++    }
+ #endif
+     fDisocclusionMask = FfxFloat32x2(LarpMaskValue(fDisocclusionMask.x, fZone), LarpMaskValue(fDisocclusionMask.y, fHold));
+ #if defined(FFX_FRAMEINTERPOLATION_BIND_SRV_DISTORTION_FIELD)
+diff --git a/Kits/FidelityFX/framegeneration/fsr3/include/gpu/frameinterpolation/ffx_frameinterpolation_game_motion_vector_field.h b/Kits/FidelityFX/framegeneration/fsr3/include/gpu/frameinterpolation/ffx_frameinterpolation_game_motion_vector_field.h
+index da5ead0..b3bfe54 100644
+--- a/Kits/FidelityFX/framegeneration/fsr3/include/gpu/frameinterpolation/ffx_frameinterpolation_game_motion_vector_field.h
++++ b/Kits/FidelityFX/framegeneration/fsr3/include/gpu/frameinterpolation/ffx_frameinterpolation_game_motion_vector_field.h
+@@ -46,10 +46,12 @@ void computeGameFieldMvs(FfxInt32x2 iPxPos)
+     const FfxFloat32 fDepthSample = LoadDilatedDepth(iPxPos + iDistortionPixelOffset);
+     const FfxFloat32x2 fGameMotionVector = LoadDilatedMotionVector(iPxPos + iDistortionPixelOffset);
+     const FfxFloat32x2 fMotionVectorHalf = fGameMotionVector * 0.5f;
+-    const FfxFloat32x2 fInterpolatedLocationUv = fUvInScreenSpace + fMotionVectorHalf;
+-
+     const FfxFloat32 fViewSpaceDepth = ConvertFromDeviceDepthToViewSpace(fDepthSample);
+-    const FfxUInt32 uHighPriorityFactorPrimary = getPriorityFactorFromViewSpaceDepth(fViewSpaceDepth);
++    const FfxFloat32 fLarpFarther = LarpFarther(fUvInScreenSpace, fViewSpaceDepth, fGameMotionVector);
++    const FfxFloat32 fLarpToCurrent = 2.0f * (1.0f - LarpAlong(fLarpFarther));
++    const FfxFloat32x2 fInterpolatedLocationUv = fUvInScreenSpace + fMotionVectorHalf * fLarpToCurrent;
++
++    const FfxUInt32 uHighPriorityFactorPrimary = getPriorityFactorFromViewSpaceDepth(fViewSpaceDepth * LarpThen(fLarpFarther)); // LARP: as far as it is at the moment: the road behind the car was under it
+ 
+     // pixel position in current frame + Game Motion Vector -> pixel position in previous frame
+     FfxFloat32x3 prevBackbufferCol = SamplePreviousBackbuffer(fUvInInterpolationRect+ fGameMotionVector * fUvLetterBoxScale).xyz; //returns color of current frame's pixel in previous frame buffer
+@@ -79,14 +81,14 @@ void computeGameFieldMvs(FfxInt32x2 iPxPos)
+ 
+     // Update secondary vectors
+     // Main purpose of secondary vectors is to improve quality of inpainted vectors
+-    const FfxBoolean bWriteSecondaryVectors = length(fMotionVectorHalf * RenderSize()) > FFX_FRAMEINTERPOLATION_EPSILON;
++    const FfxBoolean bWriteSecondaryVectors = length(fMotionVectorHalf * fLarpToCurrent * RenderSize()) > FFX_FRAMEINTERPOLATION_EPSILON;
+     if (bWriteSecondaryVectors)
+     {
+         FfxBoolean bWriteSecondary = true;
+         FfxUInt32 uNumPrimaryHits = 0;
+         const FfxFloat32 fSecondaryStepScale = length(1.0f / RenderSize());
+         const FfxFloat32x2 fStepMv = normalize(fGameMotionVector);
+-        const FfxFloat32 fBreakDist = ffxMin(length(fMotionVectorHalf), length(FfxFloat32x2(0.5f, 0.5f)));
++        const FfxFloat32 fBreakDist = ffxMin(length(fMotionVectorHalf * fLarpToCurrent), length(FfxFloat32x2(0.5f, 0.5f)));
+ 
+         for (FfxFloat32 fMvScale = fSecondaryStepScale; fMvScale <= fBreakDist && bWriteSecondary; fMvScale += fSecondaryStepScale)
+         {
+diff --git a/Kits/FidelityFX/framegeneration/fsr3/include/gpu/frameinterpolation/ffx_frameinterpolation_reconstruct_previous_depth.h b/Kits/FidelityFX/framegeneration/fsr3/include/gpu/frameinterpolation/ffx_frameinterpolation_reconstruct_previous_depth.h
+index 77ea636..f546024 100644
+--- a/Kits/FidelityFX/framegeneration/fsr3/include/gpu/frameinterpolation/ffx_frameinterpolation_reconstruct_previous_depth.h
++++ b/Kits/FidelityFX/framegeneration/fsr3/include/gpu/frameinterpolation/ffx_frameinterpolation_reconstruct_previous_depth.h
+@@ -57,7 +57,14 @@ void reconstructPreviousDepth(FfxInt32x2 iPxPos)
+     FfxFloat32x2 fMotionVector = LoadDilatedMotionVector(iPxPos + iDistortionPixelOffset);
+     FfxFloat32   fDilatedDepth = LoadDilatedDepth(iPxPos + iDistortionPixelOffset);
+ 
+-    ReconstructPrevDepth(iPxPos, 1, fDilatedDepth, fMotionVector * 0.5f, RenderSize());
++    // LARP: as deep as it is at the moment (the sky stays).
++    const FfxFloat32 fFarther = LarpFarther(fUv, ConvertFromDeviceDepthToViewSpace(fDilatedDepth), fMotionVector);
++    const FfxFloat32x4 fToView = DeviceToViewSpaceTransformFactors();
++    if (fDilatedDepth > 0.0f)
++    {
++        fDilatedDepth = saturate(fToView[0] + (fDilatedDepth - fToView[0]) / LarpThen(fFarther));
++    }
++    ReconstructPrevDepth(iPxPos, 1, fDilatedDepth, fMotionVector * (1.0f - LarpAlong(fFarther)), RenderSize());
+ }
+ 
+ #endif // FFX_FRAMEINTERPOLATION_RECONSTRUCT_PREVIOUS_DEPTH_H
+diff --git a/Kits/FidelityFX/framegeneration/fsr3/include/gpu/frameinterpolation/ffx_frameinterpolation_setup.h b/Kits/FidelityFX/framegeneration/fsr3/include/gpu/frameinterpolation/ffx_frameinterpolation_setup.h
+index 7322264..b8834a1 100644
+--- a/Kits/FidelityFX/framegeneration/fsr3/include/gpu/frameinterpolation/ffx_frameinterpolation_setup.h
++++ b/Kits/FidelityFX/framegeneration/fsr3/include/gpu/frameinterpolation/ffx_frameinterpolation_setup.h
+@@ -29,7 +29,7 @@ void setupFrameinterpolationResources(FfxInt32x2 iPxPos)
+     StoreCounter(COUNTER_SPD, 0);
+     if (all(FFX_EQUAL(iPxPos, FfxInt32x2(0, 0))))
+     {
+-        if(Reset() || HasSceneChanged()) {
++        if(Reset()) { // LARP: a fast turn is no cut; the layer says when there is one
+             StoreCounter(COUNTER_FRAME_INDEX_SINCE_LAST_RESET, 0);
+         } else {
+             FfxUInt32 counter = RWLoadCounter(COUNTER_FRAME_INDEX_SINCE_LAST_RESET);

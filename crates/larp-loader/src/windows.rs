@@ -6,12 +6,15 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use larp_pe::{ImageInfo, ImportSymbol};
 use windows_sys::Win32::Foundation::{FreeLibrary, HMODULE};
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW};
-use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
+use windows_sys::Win32::System::Diagnostics::Debug::WriteProcessMemory;
+use windows_sys::Win32::System::Memory::{PAGE_READWRITE, PAGE_WRITECOPY, VirtualProtect, VirtualQuery};
+use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
 use crate::thunks::{ImportSite, ThunkBlock, UnimplementedPolicy};
 use crate::{
@@ -190,6 +193,89 @@ fn write_if_changed(path: &Path, bytes: &[u8]) -> Result<()> {
     std::fs::write(&tmp, bytes).with_context(|| format!("writing {}", tmp.display()))?;
     std::fs::rename(&tmp, path).with_context(|| format!("renaming to {}", path.display()))?;
     Ok(())
+}
+
+/// How long the slots of a table are tried again, all together, from the first that could not be written.
+const SLOT_WAIT: Duration = Duration::from_secs(2);
+/// After so many refusals in a row, the page open each time, a slot is written plainly.
+const SLOT_REFUSALS: u32 = 8;
+
+/// Has Windows write `value` at `at`: an error where that cannot be written, and never a fault.
+///
+/// # Safety
+/// `at` is the caller's to write, if it can be written.
+unsafe fn windows_writes(at: usize, value: u64) -> std::io::Result<()> {
+    let mut written = 0;
+    // SAFETY: the caller's 8 bytes, and ours.
+    let done = unsafe { WriteProcessMemory(GetCurrentProcess(), at as *const c_void, (&raw const value).cast(), 8, &mut written) };
+    if done != 0 && written == 8 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
+}
+
+/// Whether `error` of [`windows_writes`] at `at` is of the call itself, refused by something on the PC: it does not say that
+/// the page was closed (`ERROR_NOACCESS`, `ERROR_PARTIAL_COPY`), and that is open.
+fn refused(error: &std::io::Error, at: usize) -> bool {
+    // SAFETY: plain data, and a query about the page.
+    let info = unsafe {
+        let mut info: windows_sys::Win32::System::Memory::MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+        VirtualQuery(at as *const c_void, &mut info, size_of_val(&info));
+        info
+    };
+    !matches!(error.raw_os_error(), Some(998 | 299)) && matches!(info.Protect, PAGE_READWRITE | PAGE_WRITECOPY)
+}
+
+/// Writes `value` in the pointer slot at `at` and gives its page its protection back, written or not; how many tries it
+/// took. Another thread (a mod's, with a hook of its own in the same table) may set the page's protection
+/// between two calls of ours, and a plain write then faults and ends the game: Windows writes the slot,
+/// which says so instead, and the page is opened again. Where the call itself is [`refused`], [`SLOT_REFUSALS`] times in
+/// a row, a plain write does it, as before 1.0.17; those tries take nothing of the time. `write`: [`windows_writes`]. `until`: when that ends for all slots of the table, set by the first
+/// that could not be written.
+///
+/// # Safety
+/// `at` is a pointer slot of an image whose code does not run yet.
+unsafe fn put_in_slot(
+    at: usize, value: u64, until: &mut Option<Instant>, write: unsafe fn(usize, u64) -> std::io::Result<()>,
+) -> std::io::Result<u32> {
+    let mut kept = None;
+    let (mut n, mut refusals) = (0, 0);
+    let put = loop {
+        n += 1;
+        let mut old = 0;
+        // SAFETY: the caller's slot.
+        if unsafe { VirtualProtect(at as *const c_void, 8, PAGE_READWRITE, &mut old) } == 0 {
+            break Err(std::io::Error::last_os_error());
+        }
+        // (The page's own is what it had at the first try.)
+        kept.get_or_insert(old);
+        // SAFETY: as above.
+        let Err(error) = (unsafe { write(at, value) }) else { break Ok(n) };
+        if refused(&error, at) {
+            refusals += 1;
+            if refusals < SLOT_REFUSALS {
+                std::thread::yield_now();
+                continue;
+            }
+            // SAFETY: the slot, whose page is open.
+            unsafe { (at as *mut u64).write_volatile(value) };
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| tracing::warn!("imports: something on this PC refuses Windows' call that writes a slot ({error}): written plainly (said once)"));
+            break Ok(n);
+        }
+        refusals = 0;
+        let now = Instant::now();
+        if now >= *until.get_or_insert(now + SLOT_WAIT) {
+            break Err(error);
+        }
+        std::thread::yield_now();
+    };
+    if let Some(kept) = kept {
+        let mut ignored = 0;
+        // SAFETY: the protection the page had.
+        if unsafe { VirtualProtect(at as *const c_void, 8, kept, &mut ignored) } == 0 {
+            let error = std::io::Error::last_os_error();
+            tracing::warn!("imports: the page of the slot at {at:#x} could not be given its protection {kept:#x} back and may stay writable: {error}");
+        }
+    }
+    put
 }
 
 impl LoadedImage {
@@ -378,21 +464,30 @@ impl LoadedImage {
     /// Protects and restores each slot on its own: import tables can sit in
     /// sections with different protections (delay-load tables in `.didat`).
     fn write_slots(&self, slots: &[(u32, usize)]) -> Result<()> {
+        let mut again = 0;
+        let mut first = None;
+        let mut until = None;
         for &(rva, address) in slots {
-            let slot = (self.base() + rva as usize) as *mut u64;
-            let mut old = 0;
-            // SAFETY: the parser only yields slots inside the image.
-            if unsafe { VirtualProtect(slot as *const c_void, 8, PAGE_READWRITE, &mut old) } == 0 {
-                bail!(
-                    "VirtualProtect(IAT slot {rva:#x}) failed: {}",
-                    std::io::Error::last_os_error()
-                );
+            // SAFETY: the parser only yields slots inside the image, 8-byte aligned by the PE format.
+            let tries = unsafe { put_in_slot(self.base() + rva as usize, address as u64, &mut until, windows_writes) }.with_context(|| {
+                format!(
+                    "the table of the functions the game calls could not be written (slot {rva:#x}). Another program may keep it \
+                     closed: try without mods, overlays and tools that hook games, and see whether your virus scanner blocks LumeGX"
+                )
+            })?;
+            if tries > 1 {
+                again += tries - 1;
+                first.get_or_insert((rva, tries));
             }
-            // SAFETY: inside the image, now writable, 8-byte aligned by the PE format.
-            unsafe { slot.write_volatile(address as u64) };
-            let mut ignored = 0;
-            // SAFETY: restoring the protection we just changed.
-            unsafe { VirtualProtect(slot as *const c_void, 8, old, &mut ignored) };
+        }
+        if let Some((rva, tries)) = first {
+            tracing::warn!(
+                again,
+                slot = format_args!("{rva:#x}"),
+                page = format_args!("{:#x}", (self.base() + rva as usize) & !0xFFF),
+                tries,
+                "imports: a page of the import table was made read-only while it was written (another thread changes it as well): written again"
+            );
         }
         Ok(())
     }
@@ -543,15 +638,127 @@ pub enum SlotError {
 }
 
 unsafe fn write_slot(slot: *mut usize, rva: u32, value: usize) -> Result<(), SlotError> {
-    let mut old = 0;
-    if unsafe { VirtualProtect(slot as *const c_void, 8, PAGE_READWRITE, &mut old) } == 0 {
-        return Err(SlotError::Unwritable {
-            rva,
-            error: std::io::Error::last_os_error(),
+    // SAFETY: the caller's.
+    let put = unsafe { put_in_slot(slot as usize, value as u64, &mut None, windows_writes) };
+    put.map(|_| ()).map_err(|error| SlotError::Unwritable { rva, error })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READONLY, VirtualAlloc};
+
+    /// A thread that makes the page read-only all the while, as one that hooks the same table: a slot is written, or
+    /// Windows' error says why not, and it is never a fault.
+    #[test]
+    fn a_slot_is_written_while_another_thread_protects_its_page() {
+        struct Stop<'a>(&'a AtomicBool);
+        impl Drop for Stop<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Relaxed);
+            }
+        }
+        // SAFETY: a page of the test's own, never given back.
+        let page = unsafe { VirtualAlloc(std::ptr::null(), 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_READONLY) } as usize;
+        assert_ne!(page, 0);
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            // (Also where this thread panics: the scope waits for the other.)
+            let _stop = Stop(&stop);
+            s.spawn(|| {
+                while !stop.load(Relaxed) {
+                    let mut old = 0;
+                    // SAFETY: the page above.
+                    unsafe { VirtualProtect(page as *const c_void, 8, PAGE_READONLY, &mut old) };
+                }
+            });
+            let until = Instant::now() + Duration::from_secs(5);
+            for i in 0..20_000usize {
+                if Instant::now() >= until {
+                    break;
+                }
+                let at = page + i % 512 * 8;
+                // SAFETY: a slot of that page, readable whatever its protection.
+                unsafe {
+                    put_in_slot(at, i as u64, &mut None, windows_writes).unwrap_or_else(|e| panic!("slot {i}: {e}"));
+                    assert_eq!((at as *const u64).read_volatile(), i as u64);
+                    // With no time left: at the first try, or not at all.
+                    match put_in_slot(at, !(i as u64), &mut Some(Instant::now()), windows_writes) {
+                        Ok(tries) => assert!(tries == 1 && (at as *const u64).read_volatile() == !(i as u64), "{i}: {tries}"),
+                        Err(e) => assert!(e.raw_os_error().is_some() && (at as *const u64).read_volatile() == i as u64, "{i}: {e}"),
+                    }
+                }
+            }
         });
     }
-    unsafe { slot.write_volatile(value) };
-    let mut ignored = 0;
-    unsafe { VirtualProtect(slot as *const c_void, 8, old, &mut ignored) };
-    Ok(())
+
+    /// The call that is refused though the page is open: written plainly. A page that was closed: tried to the end of the time,
+    /// then an error, with nothing written. Neither changes the page's protection.
+    #[test]
+    fn a_refused_call_is_told_from_a_closed_page() {
+        unsafe fn no(_: usize, _: u64) -> std::io::Result<()> {
+            Err(std::io::Error::from_raw_os_error(5))
+        }
+        unsafe fn no_once(at: usize, value: u64) -> std::io::Result<()> {
+            static ASKED: AtomicBool = AtomicBool::new(false);
+            // SAFETY: the caller's.
+            if ASKED.swap(true, Relaxed) { unsafe { windows_writes(at, value) } } else { Err(std::io::Error::from_raw_os_error(5)) }
+        }
+        unsafe fn no_but_the_eighth(_: usize, _: u64) -> std::io::Result<()> {
+            static ASKED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let eighth = ASKED.fetch_add(1, Relaxed) + 1 == SLOT_REFUSALS;
+            Err(std::io::Error::from_raw_os_error(if eighth { 998 } else { 5 }))
+        }
+        unsafe fn closed(_: usize, _: u64) -> std::io::Result<()> {
+            Err(std::io::Error::from_raw_os_error(998))
+        }
+        // SAFETY: a page of the test's own, readable all the while; plain data.
+        unsafe {
+            let page = VirtualAlloc(std::ptr::null(), 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_READONLY) as usize;
+            let protection = || {
+                let mut info: windows_sys::Win32::System::Memory::MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+                VirtualQuery(page as *const c_void, &mut info, size_of_val(&info));
+                info.Protect
+            };
+            let slot = || (page as *const u64).read_volatile();
+            // (With no time left: these tries take none.)
+            let mut until = Some(Instant::now());
+            assert_eq!(put_in_slot(page, 7, &mut until, no).expect("written plainly"), SLOT_REFUSALS);
+            assert_eq!((slot(), protection()), (7, PAGE_READONLY));
+            let mut until = None;
+            assert_eq!(put_in_slot(page, 6, &mut until, no_once).expect("by Windows"), 2);
+            assert_eq!((slot(), protection(), until), (6, PAGE_READONLY, None));
+            // Seven refusals, a closed page, and the count begins anew.
+            assert_eq!(put_in_slot(page, 7, &mut None, no_but_the_eighth).expect("written plainly"), 2 * SLOT_REFUSALS);
+            assert_eq!((slot(), protection()), (7, PAGE_READONLY));
+            let began = Instant::now();
+            let error = put_in_slot(page, 8, &mut Some(began + Duration::from_millis(50)), closed).expect_err("closed");
+            assert!(error.raw_os_error() == Some(998) && began.elapsed() >= Duration::from_millis(50), "{error}");
+            assert_eq!((slot(), protection()), (7, PAGE_READONLY));
+            // What Windows itself says of a closed page, and a refusal where the page is closed too, are no refusal of the call.
+            let error = windows_writes(page, 9).expect_err("read-only");
+            assert!(!refused(&error, page), "{error:?}");
+            assert!(!refused(&no(page, 9).unwrap_err(), page));
+            let mut old = 0;
+            VirtualProtect(page as *const c_void, 8, PAGE_READWRITE, &mut old);
+            assert!(!refused(&error, page) && refused(&no(page, 9).unwrap_err(), page), "{error:?}");
+            // Where the page cannot be opened either: an error.
+            assert!(put_in_slot(0x1000, 7, &mut None, no).is_err());
+        }
+    }
+
+    #[test]
+    fn a_slot_written_keeps_its_pages_protection() {
+        // SAFETY: a page of the test's own; plain data.
+        unsafe {
+            let page = VirtualAlloc(std::ptr::null(), 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_READONLY) as usize;
+            assert_eq!(put_in_slot(page + 8, 7, &mut None, windows_writes).expect("written"), 1);
+            let mut info: windows_sys::Win32::System::Memory::MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+            VirtualQuery(page as *const c_void, &mut info, size_of_val(&info));
+            assert_eq!(info.Protect, PAGE_READONLY);
+            let nothing = put_in_slot(0x1000, 7, &mut None, windows_writes);
+            assert!(nothing.is_err_and(|e| e.raw_os_error().is_some()), "nothing there");
+        }
+    }
 }

@@ -159,6 +159,10 @@ fn said(result: u32) -> String {
 /// made earlier.
 pub(crate) fn enable() {
     let Some(folder) = folder() else { return };
+    if let Err(why) = crate::uploadheaps::maker_left_alone() {
+        tracing::warn!("Aftermath: {why}; off");
+        return;
+    }
     if let Err(error) = std::fs::create_dir_all(folder) {
         tracing::warn!(folder = %folder.display(), %error, "Aftermath: the dumps' folder cannot be made; off");
         return;

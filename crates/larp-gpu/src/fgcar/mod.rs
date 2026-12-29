@@ -18,6 +18,9 @@
 //!   edge interpolated instead of a flat line (`patches/fsr3-car-low-fps.patch`).
 //!   Only with the car fix.
 //!
+//! And the passes for a picture of any moment between two frames, which frame generation
+//! to a frame rate needs ([`crate::fsrfg`], [`crate::fgrate`]; `patches/fsr3-any-moment.patch`).
+//!
 //! Only the generators whose passes [`swap`] knows by checksum (FSR 3.1.6); any
 //! other version, FSR 4's network among them, runs as AMD made it.
 //!
@@ -26,8 +29,10 @@
 
 #[cfg(test)]
 mod card;
+pub(crate) mod edge;
 pub(crate) mod mask;
 pub(crate) mod swap;
+pub(crate) mod turn;
 
 use std::ffi::OsStr;
 use std::sync::OnceLock;
@@ -72,15 +77,50 @@ pub(crate) fn wanted() -> swap::Wanted {
         }
         return swap::Wanted::default();
     }
-    swap::Wanted { car: on(), edge: edge_on(), low_fps: low_fps() }
+    swap::Wanted { car: on(), edge: edge_on(), low_fps: low_fps(), moment: false }
 }
 
-/// Hooks the new host `device` for the fixes that are on, before any other
-/// thread has it. With every fix off, or no folder of AMD's runtime named
-/// (`LARP_FSR_PATH`), it is left alone.
+/// Whether the programs of [`turn`] and [`edge`] are there, or could not be made. If not, a thread of ours is at it, and
+/// the pictures go without the two meanwhile: compiled in the present, they would hold the game up. The thread only
+/// compiles and makes pipelines; it touches no list and no queue. Where it could not run or did not come through, the
+/// two are left out for the run.
+pub(crate) fn moment_ready() -> bool {
+    static ASIDE: crate::fgaside::Aside<(), ()> = crate::fgaside::Aside::new();
+    static FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    use std::sync::atomic::Ordering::Relaxed;
+    if turn::settled() && edge::settled() {
+        return true;
+    }
+    if FAILED.load(Relaxed) {
+        return false;
+    }
+    let asked = ASIDE.ask((), || {
+        // Below the title's threads, as `crate::ours::warm`: nothing waits for these.
+        // SAFETY: a plain call on our own thread.
+        unsafe {
+            use windows::Win32::System::Threading::*;
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        }
+        let device = &crate::host::host()?.device;
+        // (A failure is kept, and told where they are used.)
+        let _ = (turn::shared(device), edge::shared(device));
+        tracing::info!("FSR frame generation to a frame rate: the programs for flicks and the picture's edges are made");
+        Some(())
+    });
+    if asked == crate::fgaside::Asked::Done(None) {
+        FAILED.store(true, Relaxed);
+        tracing::warn!("FSR frame generation to a frame rate: the programs for flicks and the picture's edges could not be made; it goes on without them");
+    }
+    turn::settled() && edge::settled()
+}
+
+/// Hooks the new host `device` for the fixes that are on and for pictures of any
+/// moment ([`crate::fsrfg::any_moment`]), before any other thread has it. In a build
+/// without our passes, or with no folder of AMD's runtime named (`LARP_FSR_PATH`), it
+/// is left alone.
 pub(crate) fn prepare(device: &ID3D12Device) {
     let runtime = std::env::var("LARP_FSR_PATH").is_ok_and(|folder| !folder.trim().is_empty());
-    if runtime && wanted().any() {
+    if runtime && (wanted().any() || swap::built()) {
         swap::install(device);
     }
 }

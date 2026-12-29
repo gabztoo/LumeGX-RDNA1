@@ -13,15 +13,19 @@
 //! there); `--updated` (the window, opened again by an update); `--get-deps` (no window: the DLLs a new folder is offered, fetched and checked).
 #![windows_subsystem = "windows"]
 
+mod cachesize;
 mod community;
 mod gear;
+mod keptcopy;
 mod lab;
 mod notes;
 mod deps;
+mod drivers;
 mod gamefiles;
 mod paths;
 mod play;
 mod profiles;
+mod rdnative;
 mod services;
 mod support;
 mod settings; mod settings_check;
@@ -50,6 +54,8 @@ fn main() -> eframe::Result<()> {
     // was found above may be half of each version.
     let waited = std::time::Instant::now();
     drop(recovery::hold(&root.dir, std::time::Duration::from_secs(20)));
+    // A settings file whose writing was cut short: the good one back, before anything reads it.
+    keptcopy::mend(&keptcopy::places());
     let recovered = recovery::recover(&root.dir);
     if recovered.is_some() || waited.elapsed().as_millis() > 90 {
         root = paths::Root::find();
@@ -65,6 +71,10 @@ fn main() -> eframe::Result<()> {
     }
     if args.iter().any(|a| a == steam::REOPEN) {
         std::process::exit(steam::reopen());
+    }
+    // What a run cut short left beside `larp.exe` (the PC went down): before anything is started from there.
+    if let Some(layer) = &root.layer {
+        rdnative::after_run(layer, rdnative::data().as_deref());
     }
     let play_first = args.iter().any(|a| a == steam::PLAY);
     if play_first && let Some(code) = play_now(&root) {
@@ -83,6 +93,7 @@ fn main() -> eframe::Result<()> {
         centered: true,
         ..Default::default()
     };
+    let left = root.layer.clone();
     let closed = eframe::run_native(
         "LumeGX",
         options,
@@ -98,6 +109,9 @@ fn main() -> eframe::Result<()> {
             Ok(Box::new(app))
         }),
     );
+    if let Some(layer) = &left {
+        rdnative::stop(&layer.bin);
+    }
     waiter::leave();
     closed
 }
@@ -139,7 +153,7 @@ fn play_now(root: &paths::Root) -> Option<i32> {
     play::sync_from_game(&mut s, Some(layer));
     let ready = paths::game_exe(s.get("game_dir")) == paths::GameExe::Ok
         && !paths::graphics_textures_bad(s.get("game_dir"))
-        && !gamefiles::asks(&gamefiles::bad(s.get("game_dir")), s.get("files_seen"))
+        && !gamefiles::asks(&gamefiles::bad(s.get("game_dir")), s.get("files_seen"), services::stopped_for_a_file(Some(layer)), s.get("files_stop"))
         && play::has_agility(Some(layer))
         && std::env::current_exe().is_ok_and(|me| recovery::two_releases(root, &me).is_none())
         && !paths::game_running()
@@ -147,7 +161,15 @@ fn play_now(root: &paths::Root) -> Option<i32> {
     if !ready {
         return None;
     }
-    let game = play::start(&mut s, layer);
+    // Its check before every start: whatever it has to say needs the window.
+    if rdnative::on(&s, Some(layer))
+        && (rdnative::loss(&s, layer).is_some() || rdnative::check(layer, rdnative::Ask::Start).map_or(true, |c| c.verdict == rdnative::Verdict::No))
+    {
+        rdnative::put_away(&layer.bin);
+        return None;
+    }
+    // (Where the game's files cannot be written the window says so first.)
+    let game = play::start(&mut s, layer, play::Go::default());
     // What the game's files hold now is kept with the choices.
     let _ = play::keep(&mut s, &mut on_disk, &root.ini());
     let game = std::cell::RefCell::new(game.ok()?);
@@ -160,6 +182,7 @@ fn play_now(root: &paths::Root) -> Option<i32> {
         let (logs, id) = (layer.home.join("logs"), game.borrow().id());
         larp_core::runlog::process_ended(&logs, id, code);
         services::record_from_windows(&logs, paths::title_id(s.get("game_dir")).as_deref(), id, code);
+        rdnative::after_run(layer, rdnative::data().as_deref());
     }
     Some(code.unwrap_or(1))
 }

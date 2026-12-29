@@ -15,6 +15,9 @@
 //!         stick <l|r> <x> <y>     -1 to 1, up positive; held until the
 //!                                 next; 0 0 hands it back to the host
 //!         trigger <l|r> <v>       0 to 1; 0 hands it back to the host
+//!         turns <on|off>          with LARP_CASCADE_TURNS=1: the sun's far
+//!                                 shadows in turns, or all in every frame
+//!         light <normal|simple>   the lighting chosen, as in the settings menu
 //! ```
 //!
 //! Buttons: A, B, X, Y, MENU, VIEW, UP, DOWN, LEFT, RIGHT, LEFT_SHOULDER,
@@ -63,6 +66,14 @@ enum What {
     /// Left (0) or right (1), x, y.
     Stick(usize, f32, f32),
     Trigger(usize, f32),
+    /// `larp_gpu::keptatlas::set_turns`.
+    Turns(bool),
+    /// Our own rays, for comparing within one run (`larp_gpu::swrt::live`).
+    Rays(&'static str),
+    /// Where what moves has their light from (`larp_gpu::swrtfigure::live`).
+    Figure(&'static str),
+    /// The light chosen, as in the settings menu (`larp_gpu::lighting::ask`).
+    Light(larp_gpu::lighting::Light),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -87,6 +98,10 @@ impl fmt::Display for What {
             What::Up(b) => write!(f, "up {}", button_name(b)),
             What::Stick(s, x, y) => write!(f, "stick {} {x} {y}", side_name(s)),
             What::Trigger(s, v) => write!(f, "trigger {} {v}", side_name(s)),
+            What::Turns(on) => write!(f, "turns {}", if on { "on" } else { "off" }),
+            What::Rays(m) => write!(f, "rays {m}"),
+            What::Figure(m) => write!(f, "figure {m}"),
+            What::Light(light) => write!(f, "light {light:?}"),
         }
     }
 }
@@ -148,7 +163,13 @@ fn what(words: &[&str]) -> Result<What, String> {
         ["up", b] => What::Up(button(b)?),
         ["stick", s, x, y] => What::Stick(side(s)?, level(x, -1.0)?, level(y, -1.0)?),
         ["trigger", s, v] => What::Trigger(side(s)?, level(v, 0.0)?),
-        _ => return Err("not a step (press, down, up, stick, trigger)".into()),
+        ["turns", "on"] => What::Turns(true),
+        ["turns", "off"] => What::Turns(false),
+        ["rays", m] => What::Rays(larp_gpu::swrt::live_of(m).map(|_| &*String::from(*m).leak()).ok_or_else(|| format!("`{m}`: rays are off, cache, sky or away, with settings of the fill after commas"))?),
+        ["figure", m] => What::Figure(larp_gpu::swrtfigure::live_of(m).map(|_| &*String::from(*m).leak()).ok_or_else(|| format!("`{m}`: what moves has its light from own, places or mean"))?),
+        ["light", "normal"] => What::Light(larp_gpu::lighting::Light::Normal),
+        ["light", "simple"] => What::Light(larp_gpu::lighting::Light::Simple),
+        _ => return Err("not a step (press, down, up, stick, trigger, turns, rays, figure, light)".into()),
     })
 }
 
@@ -173,6 +194,13 @@ mod parse_tests {
     use super::{What, When, X, parse};
     use std::time::Duration;
 
+    #[test]
+    fn the_light_is_chosen_by_a_step() {
+        let steps = parse("60s light simple\n75s light normal\n").expect("the script is read");
+        assert_eq!(steps.iter().map(|s| s.what).collect::<Vec<_>>(), [What::Light(larp_gpu::lighting::Light::Simple), What::Light(larp_gpu::lighting::Light::Normal)]);
+        assert!(parse("60s light bright").is_err());
+    }
+
     /// PowerShell 5's `-Encoding UTF8` and Notepad's "UTF-8 with BOM" start the file
     /// with a byte order mark; the first step is still read.
     #[test]
@@ -182,6 +210,14 @@ mod parse_tests {
         assert_eq!(steps[0].when, When::Seconds(Duration::from_secs(1)));
         assert_eq!(steps[0].what, What::Press(X, Duration::from_millis(150)));
         assert_eq!(steps[1].when, When::Frame(10));
+        let turns = parse("5s turns off\n9s turns on\n").expect("the script is read");
+        assert_eq!(turns.iter().map(|s| s.what).collect::<Vec<_>>(), [What::Turns(false), What::Turns(true)]);
+        assert!(parse("5s turns\n").is_err());
+        let steps = parse("60.5s rays off\n1s rays sky").expect("the script is read");
+        assert_eq!((steps[0].what, steps[1].what), (What::Rays("off"), What::Rays("sky")));
+        assert!(parse("1s rays on").is_err() && parse("1s rays cache,share=8,probes=640").is_ok());
+        assert_eq!(parse("2s figure places").expect("the script is read")[0].what, What::Figure("places"));
+        assert!(parse("2s figure some").is_err());
         // A bad line is still named by its number.
         assert_eq!(parse("\u{FEFF}1s press X\nnope\n").unwrap_err().0, 2);
     }
@@ -249,6 +285,16 @@ impl Scripted {
                 }
                 What::Stick(s, x, y) => self.sticks[s] = (x != 0.0 || y != 0.0).then_some((x, y)),
                 What::Trigger(s, v) => self.triggers[s] = (v != 0.0).then_some(v),
+                What::Turns(on) if larp_gpu::keptatlas::set_turns(on) => {
+                    tracing::info!("sun cascades: {}", if on { "the far ones in turns again" } else { "all drawn in every frame for now" });
+                }
+                What::Turns(_) => tracing::warn!("input script: `turns` does nothing without LARP_CASCADE_TURNS=1"),
+                What::Rays(m) => larp_gpu::swrt::live(m),
+                What::Figure(m) => larp_gpu::swrtfigure::live(m),
+                What::Light(light) => {
+                    tracing::info!("lighting: {light:?} from now on (a step of the pad script)");
+                    larp_gpu::lighting::ask(light);
+                }
             }
         }
     }
@@ -278,7 +324,10 @@ impl Source for Scripted {
             return host;
         }
         self.advance();
-        Some(self.over(host.unwrap_or_default()))
+        let pad = self.over(host.unwrap_or_default());
+        #[cfg(not(test))]
+        super::pad_seen(&pad);
+        Some(pad)
     }
     fn keys(&mut self) -> Vec<super::KeyState> {
         self.host.keys()

@@ -219,7 +219,7 @@ pub(crate) fn shown_out(host: &crate::host::Host) {
 }
 
 /// Whether `fence` comes to `value` within `most`.
-fn reached(fence: &ID3D12Fence, value: u64, most: std::time::Duration) -> bool {
+pub(crate) fn reached(fence: &ID3D12Fence, value: u64, most: std::time::Duration) -> bool {
     let start = std::time::Instant::now();
     // SAFETY: our fence. (A removed device reads as reached: what comes next then fails and says so.)
     while unsafe { fence.GetCompletedValue() } < value {

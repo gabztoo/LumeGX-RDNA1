@@ -244,7 +244,8 @@ impl HeroScene {
                 let shown = size * scale;
                 let want = rect.center() - vec2(focus.x * shown.x, focus.y * shown.y);
                 let min = rect.max - shown;
-                let origin = pos2(want.x.clamp(min.x, rect.min.x), want.y.clamp(min.y, rect.min.y));
+                // (Not `clamp`, which panics where rounding leaves the art a hair short of the rect.)
+                let origin = want.max(min).min(rect.min);
                 Placement { origin, scale, ref_scale: scale * iw / size.x }
             }
         }
@@ -655,4 +656,25 @@ pub(crate) fn h_gradient(painter: &Painter, r: Rect, stops: &[(f32, Color32)]) {
         }
     }
     painter.add(mesh);
+}
+
+#[cfg(all(test, feature = "embed-assets"))]
+mod tests {
+    use super::*;
+
+    /// The art covers exactly one side of the rect, where rounding may leave it a hair short.
+    #[test]
+    fn cover_places_the_art_in_a_rect_of_any_size() {
+        let mut scene = HeroScene::coast().unwrap();
+        scene.framing = Framing::Cover { focus: vec2(0.5, 0.5) };
+        for w in 1..2000 {
+            for h in [240.0, 447.0, 1080.0] {
+                let rect = Rect::from_min_size(pos2(13.3, 7.7), vec2(w as f32 * 1.1, h));
+                let p = scene.placement(rect);
+                let end = p.to_screen(scene.assets.size());
+                assert!(p.origin.x <= rect.min.x + 0.01 && p.origin.y <= rect.min.y + 0.01, "{rect:?}");
+                assert!(end.x >= rect.max.x - 0.01 && end.y >= rect.max.y - 0.01, "{rect:?}");
+            }
+        }
+    }
 }

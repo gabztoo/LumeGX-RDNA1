@@ -205,7 +205,10 @@ fn readback(device: &ID3D12Device) -> Option<ID3D12Resource> {
         )
     };
     result.map_err(|e| tracing::warn!(error = %e, "screen probes: the terms' log readback could not be made")).ok()?;
-    made.inspect(|b| crate::host::name_kind(b, || "screen probes: the terms' log readback".to_owned()))
+    made.inspect(|b| {
+        crate::bufferbook::made(b, String::new);
+        crate::host::name_kind(b, || "screen probes: the terms' log readback".to_owned());
+    })
 }
 
 /// The line of the words `w` (a copy of a second ago).

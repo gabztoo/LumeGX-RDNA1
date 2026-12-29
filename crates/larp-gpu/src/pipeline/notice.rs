@@ -22,6 +22,9 @@
 //! A third, in the title's menu before it loads a world, tells that little of Windows' memory was
 //! left as the run began ([`AtStart`]): the time at which closing a program still helps the load.
 //! Once a start, and not where the launcher has told of it ([`TOLD`]).
+//!
+//! And what a key of the layer's has just switched ([`tell`]), for [`TELLS`]: the player asked for it,
+//! so it goes before the pipelines' and is shown whatever `shader_notice` says.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
@@ -108,6 +111,22 @@ impl Need {
     }
 }
 
+/// How long [`tell`]'s lines stay.
+const TELLS: u64 = 4_000;
+/// The lines last given to [`tell`], and when (ms).
+static KEY: Mutex<Option<(&'static [&'static str], u64)>> = Mutex::new(None);
+
+/// Shows the lines of these message keys for some seconds, in place of those of a call before.
+pub fn tell(lines: &'static [&'static str]) {
+    *KEY.lock().unwrap_or_else(|e| e.into_inner()) = Some((lines, clock() / 1000));
+}
+
+/// What is told at `now` (ms) of `last`, which goes once its time is over.
+fn told_now(last: &mut Option<(&'static [&'static str], u64)>, now: u64) -> Option<Said> {
+    last.take_if(|(_, at)| now.saturating_sub(*at) >= TELLS);
+    last.map(|(lines, _)| Said::Key(lines))
+}
+
 static NEED: Need = Need::new();
 /// Draws left out for a pipeline not made, so far.
 static LEFT_OUT: AtomicU64 = AtomicU64::new(0);
@@ -192,6 +211,8 @@ enum Said {
     Behind(u64),
     /// Little of Windows' memory was left at the start.
     LittleLeft,
+    /// What a key switched ([`tell`]).
+    Key(&'static [&'static str]),
 }
 
 /// Little of it is left as the run begins under this much commit. In players' logs two of three
@@ -513,6 +534,9 @@ pub(super) fn look(playing: bool, menu: bool, waiting: u64) {
             said = Some(Said::LittleLeft);
         }
     }
+    if let Some(key) = told_now(&mut KEY.lock().unwrap_or_else(|e| e.into_inner()), clock() / 1000).filter(|_| !tells) {
+        said = Some(key);
+    }
     if said != *shown {
         match &said {
             Some(said) => crate::overlay::show_notice(panel(said)),
@@ -565,6 +589,7 @@ fn panel(said: &Said) -> Panel {
             (first, second)
         }
         Said::LittleLeft => return lines_panel(&MEMORY_LOW, |key| text(key).to_owned()),
+        Said::Key(lines) => return lines_panel(lines, |key| text(key).to_owned()),
         Said::Behind(count) => (format("overlay.shaders_background", &[&thousands(count)]), None),
     };
     let row = |text: String, tone| Row { band: Band::Plain, spans: vec![Span { column: 0, text, tone }] };
@@ -743,12 +768,24 @@ mod tests {
         for (language, _) in larp_core::i18n::languages() {
             let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../locales/{language}.json"));
             let file = std::fs::read_to_string(&file).unwrap();
-            for key in MEMORY.into_iter().chain(MEMORY_LOW) {
+            for key in MEMORY.into_iter().chain(MEMORY_LOW).chain(["controls.on_foot.on", "controls.on_foot.on_hint", "controls.on_foot.off"]) {
                 let line = file.lines().find_map(|l| l.trim().strip_prefix(&format!("\"{key}\": \""))).unwrap_or_else(|| panic!("{language}: {key}"));
                 let text = line.trim_end_matches(',').trim_end_matches('"');
                 assert!(larp_core::i18n::display_width(text) <= COLUMNS.into(), "{language}: {text}");
             }
         }
+    }
+
+    #[test]
+    fn what_a_key_switched_is_told_for_four_seconds_the_last_one_only() {
+        const ON: &[&str] = &["controls.on_foot.on"];
+        const OFF: &[&str] = &["controls.on_foot.off"];
+        let mut last = Some((ON, 1_000));
+        assert_eq!(told_now(&mut last, 1_000), Some(Said::Key(ON)));
+        assert_eq!(told_now(&mut last, 4_999), Some(Said::Key(ON)));
+        last = Some((OFF, 4_999));
+        assert_eq!(told_now(&mut last, 5_100), Some(Said::Key(OFF)));
+        assert_eq!((told_now(&mut last, 9_000), last), (None, None));
     }
 
     const NEVER: (u64, u64) = (u64::MAX, u64::MAX);

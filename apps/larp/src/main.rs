@@ -21,12 +21,19 @@ mod nvprofile;
 mod phaseorder;
 mod pieces;
 mod record_sets;
+mod hairbox;
+mod hitloops;
+mod rtbooks;
+mod lampmaps;
 mod run;
+mod session_end;
 mod shader;
 mod stuck;
 mod stuckjoin;
 mod subrender;
 mod translate;
+mod updatewaits;
+mod title_lock;
 mod wait_pools;
 mod ziplogs;
 
@@ -76,7 +83,7 @@ static HEAP: larp_gpu::Insisting<larp_gpu::Tallied<larp_gpu::Counting<mimalloc::
     about = "Run an Xbox Series title natively on Windows"
 )]
 struct Cli {
-    /// Display language (e.g. en, de, fr, pl, tr, zh-CN, zh-TW, auto).
+    /// Display language (en, de, es, fr, pl, pt-BR, tr, zh-CN, zh-TW, or auto).
     #[arg(long, global = true, value_name = "TAG")]
     lang: Option<String>,
     #[command(subcommand)]
@@ -189,8 +196,9 @@ enum Command {
         #[command(subcommand)]
         action: SettingsAction,
     },
-    /// Print the graphics card a run uses: its name, its memory in MiB and its
-    /// vendor, a tab between them (the launcher reads it).
+    /// Print the graphics card a run uses: its name, its memory in MiB, its
+    /// vendor and whether it traces rays, a tab between them (the launcher
+    /// reads it, and a run that has to know its card before its device).
     #[cfg(windows)]
     Adapter,
     /// Inspect or set NVIDIA's shader heap (driver setting `0x001ABC0F`) to
@@ -356,7 +364,10 @@ fn main() -> Result<()> {
                 card_budget,
                 &title_args,
             )
-            .inspect_err(|_| larp_core::runlog::did_not_start())
+            .inspect_err(|e| {
+                larp_core::runlog::did_not_start();
+                larp_hle::modules::lifecycle::not_started(&format!("{e:#}"));
+            })
         }
         Command::Config => show_config(),
         Command::ZipLogs => ziplogs::run(),
@@ -375,8 +386,8 @@ fn main() -> Result<()> {
         }
         #[cfg(windows)]
         Command::Adapter => {
-            let card = larp_gpu::host_adapter()?;
-            println!("{}\t{}\t{:#06x}", card.name, card.memory_mb, card.vendor);
+            let (card, traces) = larp_gpu::host_adapter()?;
+            println!("{}", larp_gpu::twolights::adapter_line(&card, traces));
             Ok(())
         }
         #[cfg(windows)]

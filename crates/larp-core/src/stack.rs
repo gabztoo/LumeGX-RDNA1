@@ -10,10 +10,12 @@ pub const TAKEN: usize = 256 << 10;
 
 /// What stays free below it: the guard pages and the room kept for the report
 /// of an overflow.
+#[cfg(windows)]
 const MARGIN: usize = 64 << 10;
 
 /// With less commit left than this nothing is taken: the refusal it is against
 /// would come here.
+#[cfg(windows)]
 const LEAST_LEFT: u64 = 64 << 20;
 
 /// Called first by a thread of ours that lives as long as the game does: its

@@ -176,6 +176,14 @@ impl<'a> Lower<'a> {
         halves
     }
 
+    /// The table place of `src`, a shader view the format load `name` reads three dwords of, in a
+    /// program that reads it a dword at a time ([`super::super::parts::Part::BoxDwords`]).
+    pub(super) fn place_by_dwords(&self, src: &Source, name: &str, uav: bool) -> Option<(u8, u32)> {
+        use super::super::parts::{Part, here};
+        (name == "buffer_load_format_xyz" && !uav && here() == Some(Part::BoxDwords))
+            .then(|| self.table_place(src))?
+    }
+
     /// The place `src`, read by `inst`, moves halves through, if it is one
     /// of [`Self::places_read_as_halves`] and `inst` moves halves.
     pub(super) fn half_place(&self, src: &Source, inst: &Inst) -> Option<(u8, u32)> {

@@ -352,18 +352,47 @@ static WRITING: std::sync::RwLock<()> = std::sync::RwLock::new(());
 /// Before the process ends: waits up to `most` for the saves being written, and lets no
 /// other begin. False where one is still not done; the version before it then stays.
 pub(crate) fn settle(most: std::time::Duration) -> bool {
+    hold(most).map(std::mem::forget).is_some()
+}
+
+/// No save is being written and none begins while this lives; let go, saves go on.
+pub(crate) type Hold = std::sync::RwLockWriteGuard<'static, ()>;
+
+/// Waits up to `most` for the saves asked for to be on the disk, and holds back others. `None`
+/// where one is still not done: nothing is held then.
+pub(crate) fn hold(most: std::time::Duration) -> Option<Hold> {
+    hold_of(&UNWRITTEN, &WRITING, most)
+}
+
+fn hold_of<'a>(
+    unwritten: &AtomicUsize,
+    writing: &'a std::sync::RwLock<()>,
+    most: std::time::Duration,
+) -> Option<std::sync::RwLockWriteGuard<'a, ()>> {
     let start = std::time::Instant::now();
-    while UNWRITTEN.load(Ordering::Acquire) > 0 {
-        if start.elapsed() >= most {
-            return false;
+    loop {
+        while unwritten.load(Ordering::Acquire) > 0 {
+            if start.elapsed() >= most {
+                return None;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        std::thread::sleep(std::time::Duration::from_millis(5));
+        let held = settled(writing, most.saturating_sub(start.elapsed()))?;
+        // One asked for between the look and the lock has still to be written.
+        if unwritten.load(Ordering::Acquire) == 0 {
+            return Some(held);
+        }
     }
-    settled(&WRITING, most.saturating_sub(start.elapsed())).map(std::mem::forget).is_some()
 }
 
 /// Changes to the saves that were asked for and are not on the disk yet ([`on_our_thread`]).
 static UNWRITTEN: AtomicUsize = AtomicUsize::new(0);
+
+/// For tests in a process of their own: a save that is asked for and never written.
+#[cfg(test)]
+pub(crate) fn one_unwritten() {
+    std::mem::forget(Unwritten::new());
+}
 
 /// One of [`UNWRITTEN`], from the title's call until its work is over or refused.
 struct Unwritten;
@@ -1187,6 +1216,26 @@ mod tests {
     use super::patiently;
     use std::io::Error;
     use std::time::Duration;
+
+    /// A restart takes the saves only once all asked for are written, gives up in time where one is
+    /// not, and lets them go on where the new process could not be started.
+    #[test]
+    fn saves_are_held_only_once_they_are_done_and_can_be_let_go() {
+        use std::sync::RwLock;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (unwritten, writing) = (AtomicUsize::new(1), RwLock::new(()));
+        let short = Duration::from_millis(30);
+        assert!(super::hold_of(&unwritten, &writing, short).is_none(), "one is asked for");
+        assert!(writing.try_read().is_ok(), "nothing is held then");
+        unwritten.store(0, Ordering::Release);
+        let one = writing.read().unwrap();
+        assert!(super::hold_of(&unwritten, &writing, short).is_none(), "one is being written");
+        drop(one);
+        let held = super::hold_of(&unwritten, &writing, short).expect("all are done");
+        assert!(writing.try_read().is_err(), "none begins");
+        drop(held);
+        assert!(writing.try_read().is_ok());
+    }
 
     /// A save asked for while the disk is busy: the title's call returns at once (it holds the
     /// lock its update thread needs), the call is pending, saves land in the order asked, and

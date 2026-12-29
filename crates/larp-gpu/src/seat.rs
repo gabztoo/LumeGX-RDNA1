@@ -3,8 +3,9 @@
 //! The heap the title's targets lie in ([`crate::poolheap`]) is made again at
 //! the title's frame reset, right after the old one went. Where it is larger
 //! than what went and the card is full, it finds no room and is placed in the
-//! PC's memory: the system moves nothing else out for it. Nothing says so:
-//! the use counts it as the card's, and is even under the budget. Every pass
+//! PC's memory: the system moves nothing else out for it. The use does not say
+//! so ([`crate::demoted`] asks what was moved, for the log): it counts it as
+//! the card's, and is even under the budget. Every pass
 //! over the targets then goes through the bus (12 to 16 GB/s inside such a
 //! heap against 400 on an RDNA 4 card; 280 ms a frame against 42 in play on
 //! an RDNA 1 card of 8 GB), and it stays so until something else gives up as
@@ -24,9 +25,11 @@
 //!   priority the system also brings back by itself, in 3 to 5 s;
 //! - **asked, not assumed** ([`Probe`]): the card copies some MB out of the
 //!   new heap and times it against a buffer of its own memory and one of the
-//!   PC's. A heap in the PC's memory is made once more, while nothing lies in
-//!   it yet, with the streamed textures evicted if they were not. An earlier
-//!   placement's heap is taken again only if it is not there ([`keeps`]). Where the two known ones are read alike, the check is blind: it
+//!   PC's. A heap in the PC's memory is kept and said: made again, with the
+//!   streamed textures evicted, it lay there again in each of 37 cases on an
+//!   RX 5700 XT, for a pause of 0.4 to 1.3 s ([`makes_most`]). An earlier
+//!   placement's heap is taken again only if it is not there ([`keeps`]). Where the two known ones are read alike,
+//!   or the PC's far below what it was read at before ([`Bus`]), the check is blind: it
 //!   says so, and nothing is made again or moved on its word;
 //! - **looked at after** ([`Watch`]): once a second for a minute, by the
 //!   frames' times against those before the reset, on a card nearly full.
@@ -364,9 +367,11 @@ struct State {
     read: Vec<Seat>,
     probe: Option<Probe>,
     watch: Watch,
+    /// When it is said where the pool lies in play ([`said_in_play`]).
+    in_play: Option<Instant>,
 }
 
-static STATE: Mutex<State> = Mutex::new(State { pool: Vec::new(), read: Vec::new(), probe: None, watch: Watch::NEW });
+static STATE: Mutex<State> = Mutex::new(State { pool: Vec::new(), read: Vec::new(), probe: None, watch: Watch::NEW, in_play: None });
 
 impl State {
     /// The pool's heaps go, waited for up to `most` where the probe's list reads them; one that has
@@ -398,16 +403,65 @@ pub(crate) fn pool_goes() {
     let mut state = lock(&STATE);
     state.let_pool_go(Duration::from_secs(1));
     state.watch.reset(Instant::now());
+    state.in_play = asks_in_play(crate::poolheap::targets_below_pool(), crate::heaps::small()).then(|| Instant::now() + IN_PLAY);
 }
 
-/// The times a heap found in the PC's memory is made in all.
-const MAKES: u32 = 3;
+/// When after a frame reset the pool is asked about in play: past the looks of [`Watch`].
+const IN_PLAY: Duration = Duration::from_secs(62);
+
+/// Whether it is: a test's, on the small cards with `LARP_TARGETS_BELOW_POOL` set, to either value.
+fn asks_in_play(below: Option<bool>, small: bool) -> bool {
+    small && below.is_some()
+}
+
+/// One line, a minute after a frame reset: where the pool lies then, the frames' times and the memory in
+/// use. The pool may not be read while lists use it, so the queues are run dry first: one long frame.
+/// Where is what timed copies say ([`Probe`]), never Windows' count of what is in use: on a full RX 5700 XT
+/// that called all of it the card's while a third of the textures were read at the bus's speed. Of the other
+/// render targets nothing can be said: a texture in use cannot be read so without knowing its state.
+/// On the presenting thread, no list being handed over by it.
+fn said_in_play(host: &Host) {
+    let start = Instant::now();
+    crate::host::settle_for_fence();
+    let gate = GATE.write().unwrap_or_else(|e| e.into_inner());
+    let mut state = lock(&STATE);
+    let State { pool, probe, watch, .. } = &mut *state;
+    let Some(probe) = probe.as_mut().filter(|_| !pool.is_empty()) else { return };
+    let (at, rates) = if drain(host, DRAIN) { (place(probe.ask_awake(pool)), probe.rates()) } else { ("memory not asked about, the card was busy", String::new()) };
+    drop(gate);
+    let [own, shared] = host.video_memory_groups().unwrap_or_default();
+    tracing::info!(
+        "alias pool: {:.0} s after the title's frame reset its {} MB lie in {at}{rates}; frames of {:.1} ms, {:.1} before the reset; by Windows' count, which does not \
+         tell where memory lies, {} MB in use of a budget of {} MB and {} MB of the PC's; the other render targets are not \
+         asked about; asked in {} ms \
+         (LARP_TARGETS_BELOW_POOL)",
+        watch.since(Instant::now()),
+        pool.iter().map(|s| bytes(std::slice::from_ref(&s.heap))).sum::<u64>() / MB,
+        watch.median(),
+        watch.before,
+        own[1] / MB,
+        own[0] / MB,
+        shared[1] / MB,
+        start.elapsed().as_millis(),
+    );
+}
+
+/// The times a heap found in the PC's memory is made in all: once. `LARP_POOL_MAKES`, 1 to 3: for a test
+/// (3: as in 1.0.12 to 1.0.14).
+fn makes_most() -> u32 {
+    static MOST: OnceLock<u32> = OnceLock::new();
+    *MOST.get_or_init(|| makes_of(std::env::var("LARP_POOL_MAKES").ok().as_deref()))
+}
+
+fn makes_of(asked: Option<&str>) -> u32 {
+    asked.and_then(|v| v.trim().parse().ok()).filter(|n| (1..=3).contains(n)).unwrap_or(1)
+}
 
 /// A heap of `desc` for the pool, ranked above the rest ([`crate::poolheap::stay_on_card`]) with
 /// `high` and seen to be in the card's memory: some ms of the card's time.
 pub(crate) fn make(host: &Host, desc: &D3D12_HEAP_DESC, high: bool) -> windows::core::Result<ID3D12Heap> {
     if on(host) {
-        return make_seated(host, desc, high, true, &crate::texheap::movable_heaps);
+        return make_seated(host, desc, high, true, makes_most(), &crate::texheap::movable_heaps);
     }
     let heap = create(host, desc)?;
     if high {
@@ -420,16 +474,18 @@ fn create(host: &Host, desc: &D3D12_HEAP_DESC) -> windows::core::Result<ID3D12He
     let mut heap: Option<ID3D12Heap> = None;
     // SAFETY: plain creation.
     unsafe { host.device.CreateHeap(desc, &mut heap) }?;
+    crate::lastchanges::note(crate::lastchanges::Kind::OtherHeapMade, desc.SizeInBytes >> 10);
     heap.ok_or_else(windows::core::Error::empty)
 }
 
-/// [`make`]: the first heap `ranked` before it is placed (the later ones always are), `movable` what
-/// may be evicted for a second.
+/// [`make`]: the first heap `ranked` before it is placed (the later ones always are), made `most` times
+/// at the most, `movable` what may be evicted for a second.
 fn make_seated(
     host: &Host,
     desc: &D3D12_HEAP_DESC,
     high: bool,
     ranked: bool,
+    most: u32,
     movable: &dyn Fn() -> Vec<ID3D12Heap>,
 ) -> windows::core::Result<ID3D12Heap> {
     let start = Instant::now();
@@ -452,7 +508,7 @@ fn make_seated(
         let heap = if ranked || makes > 1 { placed_ranked() } else { create(host, desc).map(rank) };
         let seat = Seat::new(host, heap.or_else(|_| create(host, desc).map(rank))?);
         let (at, rates) = asked_about(host, &seat);
-        if at != Some(false) || makes == MAKES {
+        if at != Some(false) || makes >= most {
             break (seat, at, rates);
         }
         // (Nothing lies in it yet.)
@@ -537,6 +593,15 @@ pub(crate) fn frame(us: u32) {
     let state = &mut *held;
     state.let_read_go();
     state.watch.frame(us);
+    if state.in_play.is_some_and(|at| now >= at) {
+        state.in_play = None;
+        // (With the state let go: a settle waits for threads that may want it.)
+        drop(held);
+        if let Some(host) = crate::host::host().filter(|h| on(h)) {
+            said_in_play(host);
+        }
+        return;
+    }
     if !state.watch.due(now) || state.pool.is_empty() {
         if !kept() && state.watch.next.is_none() && state.probe.as_ref().is_some_and(|p| p.wait(Duration::ZERO)) {
             state.probe = None;
@@ -768,6 +833,9 @@ struct Probe {
     ticks: f64,
     /// The last answer in bytes a second: the card's memory, the PC's, the slowest heap.
     last: [f64; 3],
+    bus: Bus,
+    /// Why the last answer tells nothing.
+    blind: Option<&'static str>,
 }
 // SAFETY: D3D12 objects are free-threaded, and the state's lock is held to use them.
 unsafe impl Send for Probe {}
@@ -790,6 +858,36 @@ const AWAKE: Duration = Duration::from_millis(100);
 /// copies are no faster than the bus).
 fn lies(rate: f64, own: f64, pcs: f64) -> Option<bool> {
     (own > pcs * 3.0).then(|| rate * rate > own * pcs)
+}
+
+/// The best the PC's memory was read at in this run, in bytes a second; 0: never yet.
+///
+/// Right after a heap was placed on a full card the PC's memory was read at next to nothing for a list or
+/// so (nine times on an RX 5700 XT, whose bus gives 13 to 14 GB/s), and the card's own at a tenth of
+/// its speed. Between those two [`lies`] takes any heap for the card's: all nine were read at 11
+/// GB/s, the bus's speed. So an answer counts only where the PC's memory is read as fast as this
+/// PC reads it. No fixed limit does: a card on four lanes of PCIe 3 never sees 4 GB/s.
+#[derive(Clone, Copy, Default)]
+struct Bus(f64);
+
+const ALIKE: &str = "the two known ones are read alike";
+const UNKNOWN: &str = "how fast this PC's memory is read is not known yet";
+const STALLED: &str = "the PC's memory is read at less than half of what it was before";
+
+impl Bus {
+    /// [`lies`], with why not where it is blind. The first answer of a run counts for the bus alone.
+    fn lies(&mut self, rate: f64, own: f64, pcs: f64) -> Result<bool, &'static str> {
+        let on_card = lies(rate, own, pcs).ok_or(ALIKE)?;
+        let best = self.0;
+        self.0 = best.max(pcs);
+        if best == 0.0 {
+            Err(UNKNOWN)
+        } else if pcs * 2.0 < best {
+            Err(STALLED)
+        } else {
+            Ok(on_card)
+        }
+    }
 }
 
 impl Probe {
@@ -816,6 +914,7 @@ impl Probe {
             // SAFETY: plain creation.
             unsafe { d.CreateCommittedResource(&heap, flags, &desc, state, None, &mut made) }?;
             let made = made.ok_or_else(windows::core::Error::empty)?;
+            crate::bufferbook::made(&made, String::new);
             crate::host::name_kind(&made, || format!("alias pool check, {size} bytes"));
             Ok(made)
         };
@@ -847,6 +946,8 @@ impl Probe {
                 Ok(Probe {
                     ticks: queue.GetTimestampFrequency()? as f64,
                     last: [0.0; 3],
+                    bus: Bus::default(),
+                    blind: Some(UNKNOWN),
                     queue,
                     allocator,
                     list,
@@ -939,7 +1040,7 @@ impl Probe {
     /// The last answer's figures, for a line.
     fn rates(&self) -> String {
         let [own, pcs, heap] = self.last.map(|r| r / 1e9);
-        let blind = if lies(heap, own, pcs).is_none() { ": cannot tell, the two known ones are read alike" } else { "" };
+        let blind = self.blind.map_or(String::new(), |why| format!(": cannot tell, {why}"));
         format!(", read at {heap:.0} GB/s, the card's memory at {own:.0}, the PC's at {pcs:.0}{blind}")
     }
 
@@ -962,7 +1063,9 @@ impl Probe {
         };
         let heap = (KNOWN..KNOWN + heaps).map(|n| rate(n, SAMPLES)).fold(f64::MAX, f64::min);
         self.last = [rate(1, SAMPLES), rate(0, PCS_SAMPLES), heap];
-        lies(heap, self.last[0], self.last[1])
+        let on_card = self.bus.lies(heap, self.last[0], self.last[1]);
+        self.blind = on_card.err();
+        on_card.ok()
     }
 
     /// [`Probe::send`] and its answer, waited for.
@@ -973,15 +1076,25 @@ impl Probe {
         self.done()
     }
 
-    /// [`Probe::ask`], again for up to [`AWAKE`] while the check is blind. The PC's memory is an answer
+    /// [`Probe::ask`], again for up to [`AWAKE`] while the check is blind, and once at the least: the
+    /// first list on a full card can take that long by itself. The PC's memory is an answer
     /// only three times in a row: one read is slow now and then as the card's clocks change.
     fn ask_awake(&mut self, pool: &[Seat]) -> Option<bool> {
         let start = Instant::now();
-        let mut slow = 0;
+        let (mut slow, mut asked, mut seen) = (0, 0, 0.0f64);
         loop {
             let at = self.ask(pool);
+            asked += 1;
+            seen = seen.max(self.last[1]);
             slow = if at == Some(false) { slow + 1 } else { 0 };
-            if at == Some(true) || slow == 3 || start.elapsed() > AWAKE || pool.iter().all(|s| s.over.is_none()) {
+            if at == Some(true) || slow == 3 || pool.iter().all(|s| s.over.is_none()) {
+                return at;
+            }
+            if asked > 1 && start.elapsed() > AWAKE {
+                if self.blind == Some(STALLED) {
+                    // (A bus that stays slower does not leave the check blind for good.)
+                    self.bus = Bus(seen);
+                }
                 return at;
             }
         }
@@ -991,6 +1104,13 @@ impl Probe {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_pool_is_asked_about_in_play_in_a_test_alone() {
+        assert!(IN_PLAY > LOOK_FOR);
+        assert!([Some(false), Some(true)].into_iter().all(|below| asks_in_play(below, true) && !asks_in_play(below, false)));
+        assert!(!asks_in_play(None, true));
+    }
 
     #[test]
     fn room_is_made_only_on_a_card_nearly_full() {
@@ -1057,6 +1177,51 @@ mod tests {
         assert_eq!(lies(16e9, 17e9, 14e9), None);
         assert_eq!(lies(3e9, 17e9, 14e9), None);
         assert_eq!(lies(f64::MAX, 0.0, 0.0), None);
+    }
+
+    /// On a full RX 5700 XT, nine times in the logs: the heap at 11 GB/s, the card's memory at 15 to 36, the PC's near 0.
+    #[test]
+    fn a_bus_that_stands_still_does_not_make_a_heap_the_cards() {
+        // What was said of it, and what is.
+        assert_eq!(lies(11e9, 22e9, 0.3e9), Some(true));
+        let mut bus = Bus(14e9);
+        for own in [15e9, 17e9, 18e9, 22e9, 36e9] {
+            assert_eq!(bus.lies(11e9, own, 0.3e9), Err(STALLED));
+            // (The bus is back, the card's clocks not yet.)
+            assert_eq!(bus.lies(11e9, own, 14e9), Err(ALIKE));
+        }
+        assert_eq!(bus.lies(13e9, 200e9, 14e9), Ok(false));
+        // As a run's first answer, with nothing to hold it against: asked again.
+        let mut bus = Bus::default();
+        assert_eq!(bus.lies(11e9, 22e9, 0.3e9), Err(UNKNOWN));
+        assert_eq!(bus.lies(13e9, 200e9, 14e9), Ok(false));
+        assert_eq!(bus.lies(11e9, 22e9, 0.3e9), Err(STALLED));
+    }
+
+    #[test]
+    fn every_bus_is_held_against_itself() {
+        // An RX 5700 XT behind PCIe 3 x16, its clocks down and up; the last with the PC's memory a little slow.
+        let mut bus = Bus::default();
+        assert_eq!(bus.lies(139e9, 143e9, 13e9), Err(UNKNOWN));
+        for (heap, own, pcs) in [(141e9, 46e9, 14e9), (108e9, 49e9, 13e9), (199e9, 202e9, 13e9), (142e9, 47e9, 8e9)] {
+            assert_eq!(bus.lies(heap, own, pcs), Ok(true));
+        }
+        assert_eq!(bus.lies(12e9, 109e9, 14e9), Ok(false));
+        // Four lanes of PCIe 3, and a card of a quarter of that one's memory speed: its clocks up and down.
+        let mut bus = Bus::default();
+        assert_eq!(bus.lies(45e9, 45e9, 3.3e9), Err(UNKNOWN));
+        for (heap, own, on_card) in [(45e9, 45e9, true), (3.2e9, 45e9, false), (30e9, 13e9, true), (3.2e9, 13e9, false)] {
+            assert_eq!(bus.lies(heap, own, 3.4e9), Ok(on_card));
+        }
+        // Two known ones read alike say nothing of the bus.
+        let mut bus = Bus::default();
+        assert_eq!(bus.lies(16e9, 17e9, 14e9), Err(ALIKE));
+        assert_eq!(bus.0, 0.0);
+    }
+
+    #[test]
+    fn a_heap_is_made_once_unless_a_test_asks_for_more() {
+        assert_eq!([None, Some(""), Some("0"), Some("4"), Some("x"), Some("1"), Some(" 3 ")].map(makes_of), [1, 1, 1, 1, 1, 1, 3]);
     }
 
     #[test]
@@ -1205,7 +1370,7 @@ mod card_tests {
         // SAFETY: a live queue and fence.
         unsafe { probe.queue.Wait(&gate, 1) }.unwrap();
         let mut state =
-            State { pool: vec![Seat::new(host, heap(host, 16))], read: Vec::new(), probe: Some(probe), watch: Watch::NEW };
+            State { pool: vec![Seat::new(host, heap(host, 16))], read: Vec::new(), probe: Some(probe), watch: Watch::NEW, in_play: None };
         let State { pool, probe, .. } = &mut state;
         probe.as_mut().unwrap().send(pool);
         state.let_pool_go(Duration::from_millis(1));
@@ -1302,7 +1467,7 @@ mod card_tests {
                     if way == "seat" {
                         assert!(send_away(&host.device, cold[..8].to_vec()));
                     }
-                    let heap = make_seated(host, &desc(mb), true, way != "again", &|| {
+                    let heap = make_seated(host, &desc(mb), true, way != "again", 3, &|| {
                         firsts.set(firsts.get() + 1);
                         cold[..8].to_vec()
                     });
@@ -1331,6 +1496,136 @@ mod card_tests {
         }
         eprintln!("{} first heaps lay in the PC's memory and were made again", firsts.get());
         assert_eq!(bad, 0);
+    }
+
+    /// The check's list has run: only then may what it reads go. Where it has not after 30 s the test ends
+    /// here, with nothing let go by us (no value of ours is dropped by an exit).
+    fn has_run(probe: &Probe) {
+        if !probe.wait(Duration::from_secs(30)) {
+            eprintln!("the check's list has not run after 30 s: the test ends, FAILED, with all its memory left as it is");
+            std::process::exit(1);
+        }
+    }
+
+    /// Whether a test may fill a card of this budget and `dedicated` bytes (a large card's budget is small while
+    /// others use it): a small one alone. On 32 GB it would take as much of the PC's commit.
+    fn may_be_filled(budget: u64, dedicated: u64) -> bool {
+        budget != 0 && budget.max(dedicated) < crate::cardmem::SMALL_CARD
+    }
+
+    #[test]
+    fn only_a_small_card_is_filled() {
+        let gb = |budget: u64, dedicated: u64| may_be_filled(budget << 30, dedicated << 30);
+        assert!(gb(5, 6) && gb(7, 8) && gb(7, 0));
+        assert!(!gb(0, 8) && !gb(10, 0) && !gb(31, 32) && !gb(7, 32));
+    }
+
+    /// The title's reset among other render targets, without the title: `parts` times a heap of 32 MB of
+    /// rank `targets`, as those have memory of their own, and one of 64 MB that Windows may move, so that the first
+    /// lie scattered with no more than 64 MB between two. A pool goes, one of the other size of `sizes` is
+    /// made as in the game with the movable heaps evicted, all is used, `rounds` times. Those not on the card at their
+    /// first make, and those not there in the end.
+    fn made_among(host: &Host, targets: D3D12_RESIDENCY_PRIORITY, parts: usize, sizes: [u64; 2], rounds: usize) -> (u32, u32) {
+        let mut probe = Probe::new(host).unwrap();
+        let mut make = |mb: u64, evicted: &[ID3D12Heap]| {
+            let again = std::cell::Cell::new(0);
+            let heap = make_seated(host, &desc(mb), true, true, 3, &|| {
+                again.set(again.get() + 1);
+                evicted.to_vec()
+            });
+            let mut state = lock(&STATE);
+            state.probe.iter().for_each(has_run);
+            state.pool.clear();
+            (Seat::new(host, heap.unwrap()), again.get())
+        };
+        let (mut pool, _) = make(sizes[0], &[]);
+        let (mut all, mut cold) = (Vec::new(), Vec::new());
+        for _ in 0..parts {
+            let target = heap(host, 32);
+            crate::poolheap::rank(host, &target, targets);
+            all.push(Seat::new(host, target));
+            cold.push(heap(host, 64));
+            all.push(Seat::new(host, cold[cold.len() - 1].clone()));
+        }
+        // (As much as a reset in play evicts, or all there is.)
+        let evicted = &cold[..cold.len().min(22)];
+        let (mut first, mut bad) = (0, 0);
+        for round in 0..rounds {
+            // All of it is read, as frames do: memory never used takes no room on the card.
+            all.chunks(HEAPS).for_each(|c| {
+                probe.ask(c);
+            });
+            probe.ask(std::slice::from_ref(&pool));
+            has_run(&probe);
+            drop(pool);
+            assert!(send_away(&host.device, evicted.to_vec()));
+            let mb = sizes[(round + 1) % 2];
+            let (made, again) = make(mb, evicted);
+            pool = made;
+            drop(entering());
+            let at = probe.ask_awake(std::slice::from_ref(&pool));
+            has_run(&probe);
+            eprintln!("{round}: {mb} MB, made again: {}, in the end on the card: {at:?}{}", again != 0, probe.rates());
+            first += u32::from(again != 0);
+            bad += u32::from(at != Some(true));
+        }
+        // SAFETY: a plain query.
+        assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+        (first, bad)
+    }
+
+    /// [`made_among`] on a full card, a third of it render targets outside the pool. `SEAT_TARGETS`: `high`, their
+    /// rank below the pool (`LARP_TARGETS_BELOW_POOL=1`), which must find every pool on the card at its
+    /// first make; `maximum`, ranked as the pool (`0`), which is expected to fail. After icyFri's test.
+    #[test]
+    #[ignore = "fills the card's memory for some seconds, and as much of the PC's commit: not on a PC in use"]
+    fn a_pool_finds_room_among_scattered_targets_on_a_full_card() {
+        let host = crate::host::host().expect("a host device");
+        let targets = match std::env::var("SEAT_TARGETS").as_deref() {
+            Ok("maximum") => D3D12_RESIDENCY_PRIORITY_MAXIMUM,
+            Ok("high") | Err(_) => D3D12_RESIDENCY_PRIORITY_HIGH,
+            Ok(other) => panic!("SEAT_TARGETS is high or maximum, not {other}"),
+        };
+        let set = |name: &str, or: i64| std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(or);
+        let [budget, used, ..] = host.video_memory_groups().unwrap()[0];
+        let dedicated = host.caps.dedicated_memory;
+        assert!(
+            may_be_filled(budget, dedicated),
+            "refused: a card of {} MB with a budget of {} MB, and this fills it: only under 10 GiB",
+            dedicated / MB,
+            budget / MB
+        );
+        let sizes = [1078, 1138];
+        let room = budget.saturating_add_signed(set("SEAT_OVER", 300) * MB as i64).saturating_sub(used + sizes[0] * MB);
+        let needs = room + 3000 * MB;
+        // (Not a pass: nothing was tested.)
+        assert!(crate::commitmem::left() >= needs, "refused: {} MB of commit left, {} MB wanted", crate::commitmem::left() / MB, needs / MB);
+        let parts = (room / (96 * MB)) as usize;
+        eprintln!("{parts} render targets of 32 MB at rank {:#x} in a budget of {} MB", targets.0, budget / MB);
+        assert_eq!(made_among(host, targets, parts, sizes, set("SEAT_ROUNDS", 12) as usize), (0, 0));
+    }
+
+    /// The same steps small, on the software device: that they run and lose no device. (Where memory lies
+    /// it cannot tell.)
+    #[test]
+    #[ignore = "the software device: LARP_WARP=1; run alone"]
+    fn pools_are_made_among_targets_of_either_rank() {
+        let _one = crate::softdevice::one();
+        assert_eq!(std::env::var("LARP_WARP").as_deref(), Ok("1"));
+        let host = crate::host::host().expect("a host device");
+        for targets in [D3D12_RESIDENCY_PRIORITY_HIGH, D3D12_RESIDENCY_PRIORITY_MAXIMUM] {
+            made_among(host, targets, 3, [48, 56], 4);
+        }
+        // The line of a minute after a reset, with a pool there and with none.
+        let seat = Seat::new(host, heap(host, 48));
+        lock(&STATE).pool.push(seat);
+        lock(&STATE).probe = Probe::new(host);
+        said_in_play(host);
+        lock(&STATE).pool.clear();
+        said_in_play(host);
+        assert!(!ANY_AWAY.load(Ordering::Acquire));
+        // SAFETY: a plain query.
+        assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
     }
 
     /// The check's own objects let go as soon as its last list has run, as they were a minute after a

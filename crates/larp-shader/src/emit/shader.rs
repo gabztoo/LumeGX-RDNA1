@@ -87,6 +87,11 @@ pub const SLOT_SHIFTS: u8 = 253;
 /// first frames. No raw read goes through such a slot, so no offset takes it.
 pub const SHIFT_STRUCTURE: u32 = 0x80;
 
+/// With `LARP_RT_LOWERED=1` the [`SLOT_SHIFTS`] dword of a slot that shows a structure is the
+/// structure's title address in units of these bytes, what a program that picks the view from the
+/// heap walks from. Such a dword is never below this number and a view's shift always is.
+pub const STRUCTURE_UNIT: u32 = 256;
+
 /// `t<SLOT_TABLES>` in [`ROOT_CBV_SPACE`] is a raw buffer of host view
 /// slots the host binds for the stage: a view table's user-data dword is
 /// the byte offset of the table's list there times 8, and the descriptor at
@@ -182,14 +187,19 @@ pub fn loop_report_read(d: [u32; 4]) -> Option<(u64, u32)> {
 ///   the user-data dword of kind [`USER_MEMORY_BASE`]; slot `base` itself
 ///   reads zeros and drops writes;
 /// - the root UAV `u<SLOT_FAULTS>` takes the page numbers of accesses that
-///   found no copy ([`MEMORY_FAULTS`] dwords, dword 0 a sink), which the
+///   found no copy ([`MEMORY_FAULTS`] dwords, followed by five for instance rejections), which the
 ///   host reads afterwards to make those copies for the frames to come.
 pub const SLOT_MEMORY: u8 = 254;
 /// See [`SLOT_MEMORY`].
 pub const SLOT_FAULTS: u8 = 253;
 /// Entries of the [`SLOT_MEMORY`] directory: title addresses below 128 GiB.
 pub const MEMORY_PAGES: u32 = 1 << 21;
-/// Dwords of the [`SLOT_FAULTS`] buffer.
+/// The directory's entries that say where the two parts of title memory with structures lie (first page, pages), at
+/// addresses the title has nothing at; the last entry stays empty.
+pub const MEMORY_PARTS: u32 = MEMORY_PAGES - 3;
+/// Behind the copies' views, from [`USER_MEMORY_BASE`]'s slot on: a raw view of each of those parts, whole.
+pub const MEMORY_PART_VIEWS: u32 = 1024;
+/// Dwords for page notes at the start of the [`SLOT_FAULTS`] buffer.
 pub const MEMORY_FAULTS: u32 = 4096;
 /// `RootType::Other` code of a user-data dword the host computes: the view
 /// heap slot of the memory copies' views ([`SLOT_MEMORY`]).
@@ -216,12 +226,20 @@ pub const USER_VIEW_BIAS: u32 = 0x103;
 /// other memory of the title's, a host card's meet none and it is lost. Asked for by programs
 /// that read such a view at a computed offset ([`Shader::root_ends`]).
 pub const USER_VIEW_END: u32 = 0x10A;
+/// `RootType::Other` code of a user-data dword the host computes, asked for by the ray-tracing
+/// structure builder's programs with `LARP_RT_LOWERED=1` in place of root UAV `slot`: the view
+/// heap slot of a raw unordered access view of the whole host copy the root view's address lies
+/// in. [`USER_VIEW_BIAS`] is then the address's byte in that view.
+pub const USER_ROOT_VIEW: u32 = 0x10D;
 /// `RootType::Other` code of a user-data dword the host sets: the number of
 /// the first thread group in x. The console dispatches any number of groups
 /// in one dimension; the host at most 65,535, so a larger dispatch runs in
 /// parts, each with the groups before it here. Asked for by compute programs
 /// that are told the x number alone (the one-dimensional ones).
 pub const USER_GROUP_BASE: u32 = 0x104;
+/// Number of live x threads in one dispatch of a structure builder's program that is dispatched by
+/// a number of threads; 0 in one by groups.
+pub const USER_BOX_THREADS: u32 = 0x10E;
 /// `RootType::Other` code of a user-data dword the host sets: the pixels of
 /// a 2 x 2 quad the draw enables (the title's quad sample mask), bit
 /// `(x & 1) | (y & 1) << 1` for the pixel at window position (x, y). Asked
@@ -813,10 +831,10 @@ impl Shader {
     }
 
     pub fn annotate(&mut self, block: usize, h: V, props0: u32, props1: u32) -> V {
-        #[cfg(test)]
-        record(|| format!("handle {props0:#x} {props1:#x}"));
         // (bit 12: a UAV; bit 14: globally coherent)
         let coherent = if self.coherent_views && props0 & 0x1000 != 0 { 0x4000 } else { 0 };
+        #[cfg(test)]
+        record(|| format!("handle {:#x} {props1:#x}", props0 | coherent));
         let p = [self.m.i32(props0 | coherent), self.m.i32(props1)];
         let p = self.m.aggregate(self.t.props, &p);
         self.op(
@@ -980,7 +998,10 @@ impl Shader {
         // The clean-up, before anything is declared about the code: a
         // feature whose last use it removed must not be declared (the
         // validator compares the flags with what the code uses).
-        let passes = super::shader_opt() & super::bitcode::opt::MODULE;
+        let mut passes = super::shader_opt() & super::bitcode::opt::MODULE;
+        if passes != 0 && super::alike_reads_left_out() {
+            passes |= super::bitcode::opt::ALIKE;
+        }
         // Joins a branch's region shares with code outside it get their own copies
         // (`bitcode::joins`), on the cleaned module, which is cleaned again after.
         if super::structured_exits_here() {
@@ -988,6 +1009,13 @@ impl Shader {
                 self.m.optimise(passes);
             }
             self.m.split_joins();
+        } else if self.pixel && passes != 0 && super::kill_splits() {
+            // The big programs with a kill of their own: a wave more on the card.
+            self.m.optimise(passes);
+            if self.m.kills_in(super::KILL_SPLITS_FROM) {
+                let budget = self.m.live_insts() / 20;
+                self.m.split_joins_within(budget);
+            }
         }
         if passes != 0 {
             self.m.optimise(passes);

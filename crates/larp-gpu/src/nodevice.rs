@@ -74,7 +74,7 @@ fn words(refused: &[(String, String)], failed: Option<&str>, runtime: &str, can:
     let old = runtime.ends_with(OURS) && cards.iter().any(|c| c.ends_with("enhanced barriers"));
     let old = match (old, can) {
         (true, true) => ". This card can run it: update its driver (AMD Software: Adrenalin Edition)",
-        (true, false) => ". Radeon RX 5000 and newer can run it, RX 400/500 cannot; for a newer card, update its driver",
+        (true, false) => ". Radeon RX 5000 and newer can run it, RX Vega and Radeon VII with some drivers; for RX 400/500 we know of no driver that does. Try the newest for your card",
         _ => "",
     };
     format!("LumeGX cannot use this PC's graphics. {}. {runtime}{old}", cards.join("; "))
@@ -116,8 +116,62 @@ fn runtime_words(used: Option<(&Path, String)>, packaged: &Path, there: Option<S
     }
 }
 
+/// The texts under `keys` in a file's version resource (`ProductName`, say), by its first
+/// language, else by the usual ones. The file may be anybody's and say anything: no length or place it
+/// gives is trusted ([`piece`]), and a resource over [`MOST_VERSION`] is not read.
+pub(crate) fn version_texts<const N: usize>(file: &Path, keys: [&str; N]) -> [Option<String>; N] {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW};
+    let wide: Vec<u16> = file.as_os_str().encode_wide().chain([0]).collect();
+    // SAFETY: a NUL-ended path; a buffer of the size asked for, aligned for what is read from it;
+    // the pointers returned lie in it, with the length told, and are read while it lives.
+    unsafe {
+        let size = GetFileVersionInfoSizeW(wide.as_ptr(), std::ptr::null_mut());
+        if size == 0 || size > MOST_VERSION {
+            return [const { None }; N];
+        }
+        let mut data = vec![0u64; (size as usize).div_ceil(8)];
+        if GetFileVersionInfoW(wide.as_ptr(), 0, size, data.as_mut_ptr().cast()) == 0 {
+            return [const { None }; N];
+        }
+        let bytes = std::slice::from_raw_parts(data.as_ptr().cast::<u8>(), size as usize);
+        // What the resource has under `what`: `unit` bytes for each of the length it gives.
+        let ask = |what: &str, unit: usize| {
+            let what: Vec<u16> = what.encode_utf16().chain([0]).collect();
+            let (mut at, mut len) = (std::ptr::null_mut(), 0u32);
+            let found = VerQueryValueW(data.as_ptr().cast(), what.as_ptr(), &mut at, &mut len) != 0;
+            piece(bytes, (at as usize).wrapping_sub(bytes.as_ptr() as usize), if found { (len as usize).saturating_mul(unit) } else { 0 })
+        };
+        let first = match ask(r"\VarFileInfo\Translation", 1) {
+            &[a, b, c, d, ..] => Some([u16::from_le_bytes([a, b]), u16::from_le_bytes([c, d])]),
+            _ => None,
+        };
+        let pages: Vec<[u16; 2]> = first.into_iter().chain([[0x409, 0x4b0], [0x409, 0x4e4], [0, 0x4b0]]).collect();
+        keys.map(|key| {
+            pages.iter().find_map(|[language, page]| {
+                text_in(ask(&format!(r"\StringFileInfo\{language:04x}{page:04x}\{key}"), 2))
+            })
+        })
+    }
+}
+
+/// A version resource takes some KB; one of more than this is not read.
+const MOST_VERSION: u32 = 1 << 20;
+
+/// `len` bytes of `data` from `at` on, as far as they are there; none where `at` lies outside.
+fn piece(data: &[u8], at: usize, len: usize) -> &[u8] {
+    let rest = data.get(at..).unwrap_or_default();
+    &rest[..len.min(rest.len())]
+}
+
+/// The UTF-16 text at the start of `bytes`, up to its NUL or their end; `None`: an empty one.
+fn text_in(bytes: &[u8]) -> Option<String> {
+    let units: Vec<u16> = bytes.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).take_while(|&u| u != 0).collect();
+    Some(String::from_utf16_lossy(&units).trim().to_owned()).filter(|t| !t.is_empty())
+}
+
 /// The version in a file's version resource.
-fn file_version(file: &Path) -> Option<String> {
+pub(crate) fn file_version(file: &Path) -> Option<String> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::{
         GetFileVersionInfoSizeW, GetFileVersionInfoW, VS_FIXEDFILEINFO, VerQueryValueW,
@@ -154,6 +208,55 @@ mod tests {
     use windows::Win32::Foundation::E_OUTOFMEMORY;
     use windows::Win32::Graphics::Dxgi::DXGI_ERROR_UNSUPPORTED;
     use windows::core::Error;
+
+    #[test]
+    fn a_length_or_place_a_file_makes_up_stays_inside_what_was_read() {
+        let data: Vec<u8> = "OptiScaler\0after".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        for len in [22, 40, data.len(), data.len() + 1, 1 << 40, usize::MAX] {
+            assert_eq!(text_in(piece(&data, 0, len)).as_deref(), Some("OptiScaler"), "{len}");
+        }
+        // No NUL before the end, half a character at it, and places at the end and outside.
+        assert_eq!(text_in(piece(&data, 22, usize::MAX)).as_deref(), Some("after"));
+        assert_eq!(text_in(piece(&data, 22, 5)).as_deref(), Some("af"));
+        for at in [data.len(), data.len() + 1, usize::MAX, 0usize.wrapping_sub(8)] {
+            assert_eq!(piece(&data, at, usize::MAX), b"", "{at}");
+        }
+        assert_eq!((text_in(b""), text_in(b"\0\0"), text_in(piece(&data, 0, 0))), (None, None, None));
+    }
+
+    #[test]
+    fn a_cut_or_huge_or_spoiled_file_gives_no_text_or_its_own() {
+        let system = Path::new(&std::env::var_os("SystemRoot").unwrap()).join(r"System32\version.dll");
+        let whole = std::fs::read(&system).unwrap();
+        let keys = ["ProductName", "OriginalFilename"];
+        let own = version_texts(&system, keys);
+        assert!(own[0].is_some(), "{own:?}");
+        let folder = std::env::temp_dir().join(format!("larp-version-texts-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("a.dll");
+        for part in [0, 1, 64, 512, 4096, whole.len() / 2, whole.len() - whole.len() / 8] {
+            std::fs::write(&file, &whole[..part]).unwrap();
+            let said = version_texts(&file, keys);
+            assert!(said.iter().zip(&own).all(|(said, own)| said.is_none() || said == own), "{part}: {said:?}");
+        }
+        // 256 MB of nothing behind it.
+        std::fs::write(&file, &whole).unwrap();
+        std::fs::OpenOptions::new().write(true).open(&file).unwrap().set_len(256 << 20).unwrap();
+        assert_eq!(version_texts(&file, keys), own);
+        // The lengths in its resource spoiled, each in turn: the block of a text begins with its length and its value's.
+        let name: Vec<u8> = "ProductName\0".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let at = whole.windows(name.len()).rposition(|w| w == name).expect("its text") - 6;
+        for spoiled in [at, at + 2] {
+            for value in [0u16, 1, 0x7fff, 0xffff] {
+                let mut bytes = whole.clone();
+                bytes[spoiled..spoiled + 2].copy_from_slice(&value.to_le_bytes());
+                std::fs::write(&file, &bytes).unwrap();
+                let said = version_texts(&file, keys);
+                assert!(said.iter().flatten().all(|t| t.len() < 4096), "{said:?}");
+            }
+        }
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
 
     const PACKAGED: &str = r"C:\Users\someone\LumeGX\bin\D3D12\D3D12Core.dll";
 
@@ -200,7 +303,7 @@ mod tests {
         let ours = Some((Path::new(PACKAGED), "1.620.2.0".to_owned()));
         let runtime = runtime_words(ours, Path::new(PACKAGED), Some("1.620.2.0".into()));
         let line = words(&[("Radeon RX 590 Series".into(), "no D3D12 enhanced barriers".into())], None, &runtime, false);
-        assert!(line.ends_with("Radeon RX 5000 and newer can run it, RX 400/500 cannot; for a newer card, update its driver"), "{line}");
+        assert!(line.ends_with("RX Vega and Radeon VII with some drivers; for RX 400/500 we know of no driver that does. Try the newest for your card"), "{line}");
         assert!(line.len() + 7 <= 300, "{}", line.len());
         // One of a generation that has them: its driver is too old.
         let line = words(&[("AMD Radeon RX 5700 XT".into(), "no D3D12 enhanced barriers".into())], None, &runtime, true);

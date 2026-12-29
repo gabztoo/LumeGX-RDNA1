@@ -4,6 +4,9 @@
 // an occupancy grid of the world about the camera, and the openings' list.
 // Its constants (`cbuffer G4`) are declared at the head of screenprobes.hlsl.
 // The occupancy grid's side in cells (a power of two) and a cell's size in metres (`crate::screenprobes::sky`).
+// reach sky in trace_planes, occ_scroll, occ_carve, occ_solid: SKY_END
+// reach words in car_shade: count + CAR_HEAD + tiles * 8
+// reach words in reflection_fill: (g4_flags & G4_EXITS) != 0 ? (g4_exits & 0xffff) * (g4_exits >> 16) * 4 : 0
 static const uint occ_cells = 64;
 static const float occ_cell = 0.5;
 // the set's sky term: a ray that reaches nothing on screen takes the sky cube that way where the occupancy grid lets
@@ -18,13 +21,20 @@ static const uint G4_OCC = 8;
 // The occupancy grid: occ_cells^3 words, a cell's slot its world index wrapped (as `grid`'s), 0 never seen, 1 seen
 // empty (a camera ray crossed it), 2 seen solid (a surface the depth showed in it). Its window's origin (a cell index)
 // is at byte occ_cells^3 * 4, then 1 once set. Never light: only what is where.
-RWByteAddressBuffer occ : register(u8);
+RWByteAddressBuffer occ : register(u8); // reach: by its view
 // The room's openings: 64 bytes each, four float4s, a corner's world position each (`crate::portals::Portal::record`).
-ByteAddressBuffer portals : register(t12);
+ByteAddressBuffer portals : register(t12); // reach: by its view
 
 static const uint OCC_UNSEEN = 0;
 static const uint OCC_EMPTY = 1;
 static const uint OCC_SOLID = 2;
+#ifdef BODY_PASS
+// Where a body with a shade of its own stands (`known` in `screenprobes_bodies.hlsl`; 3 and 4): as empty outside, in rooms as
+// never seen, so that none opens a wall.
+#define OCC_NOT_SEEN(w) ((w) == OCC_UNSEEN || (w) > OCC_SOLID)
+#else
+#define OCC_NOT_SEEN(w) ((w) == OCC_UNSEEN)
+#endif
 uint occ_origin_at() { return occ_cells * occ_cells * occ_cells * 4; }
 int3 occ_origin() { return int3(floor(eye() / occ_cell)) - int(occ_cells / 2); }
 int occ_at(int3 c, int3 origin) {
@@ -184,7 +194,7 @@ bool occ_open(float3 o, float3 n, float3 d, bool inside) {
             ws[m] = occ.Load(max(cells[m], 0));
         }
         // The first of the four that settles it (1: open, 2: blocked).
-        uint4 said = cells < 0 ? 1 : (ws == OCC_SOLID || (ws == OCC_UNSEEN && inside) ? 2 : 0);
+        uint4 said = cells < 0 ? 1 : (ws == OCC_SOLID || (OCC_NOT_SEEN(ws) && inside) ? 2 : 0);
         uint first = said.x != 0 ? said.x : (said.y != 0 ? said.y : (said.z != 0 ? said.z : said.w));
         if (first != 0) return first == 1;
     }
@@ -197,6 +207,84 @@ bool occ_open(float3 o, float3 n, float3 d, bool inside) {
 static const uint OCC_WAY_OPEN = 0;
 static const uint OCC_WAY_BLOCKED = 1;
 static const uint OCC_WAY_UNSEEN = 2;
+#ifdef SKYWARD
+// By day outside a way whose end no camera has seen took the share of the probe's ways that are open among those known. Those are the
+// level ones: between houses they are blocked, and what is over the houses is seldom looked at, so the ground there had a third to a
+// tenth of its daylight. With this it goes by the ways known that are as steep as it or more, and where the probe has few of them by
+// those of all probes in view, by how steep they are: under a roof or a crown the camera sees ahead of it they are blocked. For
+// that a way that was seen empty up to a roof's height counts as open. (UP_AT: for each of four steepnesses this frame's open ways and all, then
+// 1 and the share of those open, 0 where nothing is known.)
+static const uint UP_AT = 2752;
+static const float UP_ROOF = 3.2;
+static const float UP_ALIKE = 0.1;
+groupshared float up_known[64];     // how steep and 2, below nothing where it is blocked; 0: not known, or not asked
+groupshared float2 up_told[64];     // how steep, -1 where not asked, and how high it was seen empty (metres)
+groupshared uint up_room;           // whether the probe is by a room (`by_a_room`), looked at once
+#ifndef UP_STEP
+#define UP_STEP(i) i                // the threads that have a way each
+#define UP_COUNT 64
+#endif
+// Before a barrier: a thread's way.
+void up_way(uint gi, bool asked, float2 known, float up, float clear) {
+    up_known[gi] = !asked ? 0 : known.x > 0 ? up + 2 : known.y > 0 ? -(up + 2) : 0;
+    up_told[gi] = float2(asked ? up : -1, clear);
+}
+static float up_clear;              // that of the last way walked
+// Whether a surface outside has one of a room beside it (within UP_ROOM metres in the picture): a door's frame, a window's. It goes by the share of
+// all its ways as before, and tells nothing: its light goes into the room.
+static const float UP_ROOM = 0.5;
+bool by_a_room(int2 pixel, float z, float2 size) {
+    if (has_stencil == 0) return false;
+    float wide = UP_ROOM / max(z, 0.1) * 0.5 * size.x / max(length(mul(basis(), float3(1, 0, 0))), 1e-3);
+    uint any_ = 0;
+    [unroll] for (uint i = 0; i < 4; i++) {
+        int2 by = pixel + int2(round((i < 2 ? float2(1, 0) : float2(0, 1)) * (i % 2 == 0 ? wide : -wide)));
+        any_ |= stencil[clamp(by, 0, int2(size) - 1)].g & stencil_bits;
+    }
+    return any_ != 0;
+}
+uint up_band(float up) { return min(uint(max(up, 0) * 4), 3); }
+// The share of the probe's ways as steep as `up` that are open, the one of the last frame counting for `n` of them. (Counted in whole
+// numbers, not summed one by one: the share differs by rounding alone, under a millionth, far less than is stored or shown.)
+float skyward(float up, float n) {
+    float least = up - UP_ALIKE + 2;
+    // (Those open, and above 16 bits all there are.)
+    uint counted = 0;
+    for (uint i = 0; i < UP_COUNT; i++) {
+        float w = up_known[UP_STEP(i)];
+        if (abs(w) >= least) counted += w > 0 ? 0x10001 : 0x10000;
+    }
+    float share = asfloat(sky.Load(UP_AT + 32 + up_band(up) * 4));
+    return (n * (share > 0 ? share - 1 : 1) + (counted & 0xffff)) / (n + (counted >> 16));
+}
+// One probe in four tells its ways: enough to know the shares by, and all of them adding to the same few words held the card up.
+bool up_tells(uint p) { return (p & 3) == 0; }
+// Once a group, after the ways are there: its ways into this frame's count.
+void skyward_told() {
+    uint2 n[4] = { uint2(0, 0), uint2(0, 0), uint2(0, 0), uint2(0, 0) };
+    for (uint i = 0; i < UP_COUNT; i++) {
+        float2 w = up_told[UP_STEP(i)];
+        float known = up_known[UP_STEP(i)];
+        if (!(w.x > 0)) continue;
+        bool open = known > 0 || (known == 0 && w.y > UP_ROOF);
+        uint k = up_band(w.x);
+        [unroll] for (uint b = 0; b < 4; b++) if (b == k && (open || known < 0)) n[b] += uint2(open ? 1 : 0, 1);
+    }
+    [unroll] for (uint k = 0; k < 4; k++) if (n[k].y != 0) {
+        sky.InterlockedAdd(UP_AT + k * 8, n[k].x);
+        sky.InterlockedAdd(UP_AT + k * 8 + 4, n[k].y);
+    }
+}
+// Once a frame, before the probes: the shares of the ways of the frame before.
+void skyward_settled(bool anew) {
+    for (uint k = 0; k < 4; k++) {
+        uint2 n = sky.Load2(UP_AT + k * 8);
+        float was = asfloat(sky.Load(UP_AT + 32 + k * 4)), now = 1 + n.x / float(max(n.y, 1));
+        if (n.y >= 32) sky.Store(UP_AT + 32 + k * 4, asuint(was > 0 && !anew ? lerp(was, now, eased(0.2)) : now));
+        sky.Store2(UP_AT + k * 8, uint2(0, 0));
+    }
+}
+#endif
 #ifdef OCC_OWN
 // Whether the solid cell c holds only the surface the ray starts on (at o from the camera e, normal n), and so does not
 // block it (`LARP_PROBE_OCC_OWN`): some of the cell lies under that surface's plane, or less than OCC_OWN_CLEAR above it,
@@ -218,6 +306,9 @@ uint occ_way_from(float3 e, float3 o, float3 n, float3 d) {
     int3 origin = int3(floor(e / occ_cell)) - int(occ_cells / 2);
     float3 from = e + o + n * (0.5 * occ_cell);
     uint way = OCC_WAY_OPEN;
+#ifdef SKYWARD
+    up_clear = 16 * d.z;
+#endif
     int4 cells = 0;
     uint4 ws = 0;
     [loop] for (uint i = 0; i < 16; i++) {
@@ -237,6 +328,9 @@ uint occ_way_from(float3 e, float3 o, float3 n, float3 d) {
         }
 #endif
         if (w == OCC_SOLID) return OCC_WAY_BLOCKED;
+#ifdef SKYWARD
+        if (w == OCC_UNSEEN && way == OCC_WAY_OPEN) up_clear = (occ_cell * (0.7 + 1.1 * i) + 0.03 * i * i) * d.z;
+#endif
         if (w == OCC_UNSEEN) way = OCC_WAY_UNSEEN;
     }
     return way;
@@ -563,8 +657,8 @@ static const uint CAR_STEPS = 8;
 bool behind_vehicle(float3x3 inv, float3 o, float3 d, float2 size) {
     [loop] for (uint i = 1; i <= CAR_STEPS; i++) {
         float f = float(i) / CAR_STEPS;
-        float3 q = project(inv, o + d * (CAR_REACH * f * sqrt(f) + 0.03), size);
-        if (q.z <= 0.05 || any(q.xy < 0) || any(q.xy > size - 1)) return false;
+        float3 q = project_on(inv, o + d * (CAR_REACH * f * sqrt(f) + 0.03), size);
+        if (q.z <= 0.05 || any(q.xy < 0) || any(q.xy > size - PIXEL_LAST)) return false;
         float s = depth[int2(q.xy)];
         if (s <= 0) continue;
         float zs = lin_depth(s);
@@ -678,7 +772,7 @@ float3 sky_term(float3 light, bool inside, float3 o, float3 n, float3 d, float a
 // the reflections' fill: the reflections' misses inside a room take the probes' light (the resolved diffuse light at
 // the pixel, times refl_share, at most 1) in place of the scaled sky, by daylight only: the gate goes from 0 at a sky
 // level (8 x the cube 30 degrees up, the scene's units) of 50 to 1 at 400, so rooms by night, lit by their lamps, keep
-// the scaled sky. Read in `reflection_fill`'s own pass (`crate::probesky`).
+// the scaled sky unless G4_REFL_NIGHT is set. Read in `reflection_fill`'s own pass (`crate::probesky`).
 float daylight_gate() {
     float l = cube_level_at(0.5);
     return l > 0 ? saturate(log2(l / 50) / 3) : 0;
@@ -686,6 +780,8 @@ float daylight_gate() {
 // The reflections' exits are bound (u0, cells across and down in g4_exits): where the mirror ray leaves the room the
 // reflection keeps the sky.
 static const uint G4_EXITS = 16;
+// The fill is whole at any hour (`LARP_NIGHT_REFLECTIONS`, while our own rays light the rooms: their light is right by night too).
+static const uint G4_REFL_NIGHT = 32;
 // A thread a texel of the reflections (u2, as the title's ray misses wrote them, scaled): inside a room (the stencil's
 // interior bit), by daylight, the probes' resolved diffuse light there (t10) times refl_share in place of the scaled sky.
 [numthreads(8, 8, 1)]
@@ -701,7 +797,8 @@ void reflection_fill(uint3 id : SV_DispatchThreadID)
     if (sw == 0) return;
     float2 uv = (float2(id.xy) + 0.5) / float2(w, h);
     if ((stencil[min(uint2(uv * float2(sw, sh)), uint2(sw, sh) - 1)].g & stencil_bits) == 0) return;
-    float gate = daylight_gate();
+    float gate = 1;
+    [branch] if ((g4_flags & G4_REFL_NIGHT) == 0) gate = daylight_gate();
     if (!(gate > 0)) return;
     uint rw, rh;
     resolved.GetDimensions(rw, rh);

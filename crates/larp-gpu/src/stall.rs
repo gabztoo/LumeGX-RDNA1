@@ -78,6 +78,7 @@ pub(crate) enum Making {
     Submission,
     Upscaler,
     FrameGeneration,
+    Pipeline,
 }
 
 /// Calls of title threads that got something done ([`title_call`], [`progress`]).
@@ -106,8 +107,21 @@ pub(crate) fn title_call(what: Making) -> TitleCall {
 
 /// Whether a title thread is in a [`title_call`] now, waiting for nothing of ours.
 fn in_title_call() -> bool {
+    making_now().is_some()
+}
+
+/// What such a thread makes ([`Making`]).
+fn making_now() -> Option<&'static str> {
     let taken = (TAKEN.load(Relaxed) as usize).min(SLOTS);
-    SLOT[..taken].iter().any(|s| s.what.load(Relaxed) == Doing::HostCall as u32)
+    let slot = SLOT[..taken].iter().find(|s| s.what.load(Relaxed) == Doing::HostCall as u32)?;
+    Some(match slot.arg.load(Relaxed) {
+        1 => "a resource",
+        2 => "a submission",
+        3 => "an upscaler",
+        4 => "a frame generator",
+        5 => "a pipeline of ours",
+        _ => "something of the card's",
+    })
 }
 
 /// A frame that is slow and not stuck: the title's watchdog is fed for it (`crate::pipeline`).
@@ -163,11 +177,99 @@ impl SlowFrame {
             tracing::warn!(
                 frame,
                 in_a_call_of_the_drivers = in_call,
+                making = making_now().unwrap_or("-"),
                 "title's watchdog: fed for a frame that is slow and goes on, {} s at most",
                 Self::MOST.as_secs()
             );
         }
         feeds
+    }
+}
+
+/// The title's start, until its first picture: the watchdog is fed for it, for [`Self::MOST`].
+///
+/// The title's watchdog counts from the title's first moments, while the title still opens its
+/// archives and makes its device. From a slow disk with little free memory that alone took more than
+/// the watchdog's 30 s, and the run ended before anything of the card's was made: nothing told
+/// [`SlowFrame`] that it went on. It is counted from where the title's code begins, not from our own
+/// setup, which took more than ten minutes once on such a PC. A start that hangs is ended by the
+/// watchdog after it, with the record of any other end; past [`Self::LATE`] the log has every thread's
+/// stack, as the watch for stalls ([`start`]) begins with the first frame only.
+pub(crate) struct TitleStart {
+    begun: Option<std::time::Instant>,
+    said: Began,
+}
+
+/// What a look at the title's start found new ([`TitleStart::look`]), in the order they come.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Began {
+    /// Nothing.
+    Not,
+    /// The title's code runs.
+    Title,
+    /// No picture for [`TitleStart::LATE`].
+    Late,
+    /// None for [`TitleStart::MOST`]: the watchdog is no longer fed for it.
+    GivenUp,
+    /// The first picture, so many seconds after the title's code began.
+    Picture(u64),
+}
+
+impl TitleStart {
+    const LATE: std::time::Duration = std::time::Duration::from_secs(30);
+    const MOST: std::time::Duration = std::time::Duration::from_secs(180);
+
+    pub(crate) fn new() -> TitleStart {
+        TitleStart { begun: None, said: Began::Not }
+    }
+
+    /// A look at `now`: what is new, each once, and whether the watchdog is fed for the start.
+    /// `runs`: whether the title's code does; `pictures`: how many it has presented.
+    pub(crate) fn look(&mut self, now: std::time::Instant, runs: bool, pictures: u64) -> (Began, bool) {
+        if !runs || matches!(self.said, Began::Picture(_)) {
+            return (Began::Not, false);
+        }
+        let since = now.duration_since(*self.begun.get_or_insert(now));
+        let at = match since {
+            _ if self.said == Began::Not => Began::Title,
+            _ if pictures != 0 => Began::Picture(since.as_secs()),
+            _ if since >= Self::MOST => Began::GivenUp,
+            _ if since >= Self::LATE => Began::Late,
+            _ => Began::Title,
+        };
+        let new = at > self.said;
+        self.said = self.said.max(at);
+        (if new { at } else { Began::Not }, pictures == 0 && since < Self::MOST)
+    }
+}
+
+/// Says what is `new` of the title's start; `fed`: how often its watchdog was fed for it, twice a second.
+/// The stacks are written by a thread of their own: whoever feeds the watchdog goes on.
+pub(crate) fn say_start(new: Began, fed: u64) {
+    match new {
+        Began::Not | Began::Title => {}
+        Began::Late => {
+            tracing::warn!(
+                fed,
+                "title's start: no picture for {} s since the title's code began; every thread's stack follows, once",
+                TitleStart::LATE.as_secs()
+            );
+            if let Some(&dump) = STACKS.get() {
+                let _ = std::thread::Builder::new().name("larp-start-stacks".into()).spawn(dump);
+            }
+        }
+        Began::GivenUp => tracing::warn!(
+            fed,
+            "title's start: no picture for {} s; its watchdog is no longer fed for it and ends a start that hangs",
+            TitleStart::MOST.as_secs()
+        ),
+        Began::Picture(s) => tracing::info!(
+            s,
+            watchdog_fed = fed != 0,
+            fed,
+            slow = s >= TitleStart::LATE.as_secs(),
+            "title's start: the first picture (s: seconds since the title's code began; fed: times its watchdog was told to wait)"
+        ),
     }
 }
 
@@ -273,6 +375,8 @@ fn slot() -> Option<&'static Slot> {
 /// What [`doing`] returns: puts the slot back as it was when dropped.
 pub(crate) struct Noted {
     before: Option<(u32, u64, u64)>,
+    /// With `crate::slowframes`: when it began, what it is.
+    timed: Option<(u64, Doing, u64)>,
     /// The profiler's zone of it (`larp_tracy`).
     #[allow(dead_code)]
     zone: larp_tracy::Zone,
@@ -305,6 +409,10 @@ fn zone(what: Doing) -> larp_tracy::Zone {
 
 impl Drop for Noted {
     fn drop(&mut self) {
+        if let Some((began, what, arg)) = self.timed {
+            let resource = what == Doing::HostCall && arg == Making::Resource as u64;
+            crate::slowframes::waited(what as u32, crate::timeline::now().saturating_sub(began), resource);
+        }
         if let (Some((what, arg, since)), Some(s)) = (self.before, slot()) {
             s.what.store(what, Relaxed);
             s.arg.store(arg, Relaxed);
@@ -318,8 +426,9 @@ impl Drop for Noted {
 /// line, the time from [`COARSE`].
 pub(crate) fn doing(what: Doing, arg: u64) -> Noted {
     let zone = zone(what);
+    let timed = (crate::slowframes::on() && !matches!(what, Doing::Nothing | Doing::Idle)).then(|| (crate::timeline::now(), what, arg));
     let Some(s) = slot() else {
-        return Noted { before: None, zone };
+        return Noted { before: None, timed, zone };
     };
     #[cfg(feature = "diagnostics")]
     s.counts[0].store(s.counts[0].load(Relaxed) + 1, Relaxed);
@@ -327,7 +436,7 @@ pub(crate) fn doing(what: Doing, arg: u64) -> Noted {
     s.arg.store(arg, Relaxed);
     s.since.store(coarse(), Relaxed);
     s.what.store(what as u32, Relaxed);
-    Noted { before: Some(before), zone }
+    Noted { before: Some(before), timed, zone }
 }
 
 /// Diagnostics: notes made ([`doing`]) and locks taken ([`took`]) since
@@ -545,6 +654,9 @@ pub(crate) fn start() {
                             "stall: frame {frame} went on after about {} ms (every thread's stack took {wrote_ms} ms to write)",
                             WENT_ON.lasted(since_ms, now_ms())
                         );
+                    } else if said > 0 {
+                        // (`larp_core::runlog` reads this and the line it answers.)
+                        tracing::warn!("stall: frame {frame} went on after about {} ms", since.elapsed().as_millis());
                     }
                     if let Some(threads) = at_pipeline.take() {
                         tracing::info!(
@@ -556,16 +668,21 @@ pub(crate) fn start() {
                     }
                     short.look(0, short_ms(), now_ms(), 0);
                     card_asked = 0;
+                    crate::lostlook::look(0);
                     (frame, since, said) = (now, std::time::Instant::now(), 0);
                     since_ms = now_ms();
                     continue;
                 }
                 let quiet = since.elapsed().as_millis() as u64;
+                if quiet >= 1_000 {
+                    crate::slowframes::early();
+                }
                 if quiet >= 100
                     && let Some(look) = LOOK.get()
                 {
                     look(quiet);
                 }
+                crate::lostlook::look(quiet);
                 // With every thread in a call of the driver's no wait of ours finds a lost card.
                 if crate::lastword::asks(quiet, &mut card_asked) {
                     crate::lastword::ask(quiet);
@@ -872,6 +989,28 @@ mod slow_frame_tests {
         assert!(longest_unfed(60, |_| (5, false)) >= 30, "nothing moves");
         assert!(longest_unfed(60, |ms| (ms.min(15_000) / 500, false)) >= 30, "work that ran dry");
         assert!(longest_unfed(300, |ms| (ms, true)) >= 30, "an end to it");
+    }
+
+    #[test]
+    fn the_titles_start_is_fed_until_its_first_picture_and_not_for_ever() {
+        use super::{Began, TitleStart};
+        let start = Instant::now();
+        let at = |s: u64| start + Duration::from_secs(s);
+        let mut title = TitleStart::new();
+        assert_eq!(title.look(at(0), false, 0), (Began::Not, false), "our own setup");
+        assert_eq!(title.look(at(700), true, 0), (Began::Title, true), "counted from the title's code");
+        assert_eq!(title.look(at(729), true, 0), (Began::Not, true));
+        assert_eq!(title.look(at(730), true, 0), (Began::Late, true));
+        assert_eq!(title.look(at(731), true, 0), (Began::Not, true), "told once");
+        assert_eq!(title.look(at(879), true, 0), (Began::Not, true));
+        assert_eq!(title.look(at(880), true, 0), (Began::GivenUp, false), "a start that hangs is the watchdog's");
+        assert_eq!(title.look(at(881), true, 0), (Began::Not, false));
+        assert_eq!(title.look(at(890), true, 1), (Began::Picture(190), false), "it came after all");
+        assert_eq!(title.look(at(891), true, 2), (Began::Not, false), "told once");
+        let mut title = TitleStart::new();
+        title.look(at(0), true, 0);
+        assert_eq!(title.look(at(5), true, 1), (Began::Picture(5), false), "a usual start: no stacks");
+        assert_eq!(title.look(at(300), true, 9), (Began::Not, false));
     }
 
     #[test]

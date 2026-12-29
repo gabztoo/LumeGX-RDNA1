@@ -200,6 +200,20 @@ impl Card {
     /// (median of [`TIMED`] generations after it, back to back; the mark and
     /// AMD's passes), and the context's memory.
     fn generated(&self, display: [u32; 2], render: [u32; 2], fixes: Wanted, other: Shade) -> (Vec<u8>, f64, u64) {
+        let (mut shown, ms, memory) = self.generated_at(display, render, fixes, other, &|_| &[]);
+        (shown.remove(0), ms, memory)
+    }
+
+    /// [`Card::generated`] with the moments of each frame's pictures, for a context for any moment; the pictures
+    /// of the last pair, or the one in the middle where it is not one.
+    fn generated_at(
+        &self,
+        display: [u32; 2],
+        render: [u32; 2],
+        fixes: Wanted,
+        other: Shade,
+        moments: &dyn Fn(usize) -> &'static [f32],
+    ) -> (Vec<Vec<u8>>, f64, u64) {
         const COLOUR: DXGI_FORMAT = DXGI_FORMAT_R8G8B8A8_UNORM;
         let read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
         let dest = D3D12_RESOURCE_STATE_COPY_DEST;
@@ -208,12 +222,12 @@ impl Card {
                 .expect("a context");
         println!("version {} swapped {:?}", context.provider, context.patched);
         assert!(context.provider.starts_with("3.1"), "LARP_FSR_FG_VERSION=3.1 is for this test");
-        assert_eq!(context.patched.car(), fixes.car);
+        assert_eq!((context.patched.car(), context.any_moment()), (fixes.car, fixes.moment));
         let mut mask = context.patched.car().then(|| super::mask::Mask::new(render).expect("a mask"));
         let uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-        let output = texture(display, COLOUR, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, uav);
+        let outputs: Vec<_> = (0..moments(5).len().max(1)).map(|_| texture(display, COLOUR, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, uav)).collect();
         let bytes = pitch(display[0], 4) * display[1] as usize;
-        let back = buffer(&self.device, bytes as u64, D3D12_HEAP_TYPE_READBACK);
+        let backs: Vec<_> = outputs.iter().map(|_| buffer(&self.device, bytes as u64, D3D12_HEAP_TYPE_READBACK)).collect();
         // The inputs, the same at every frame but the picture.
         let at = |i: u32, n: u32, whole: f32| (i as f32 + 0.5) / n as f32 * whole;
         let (deep_pitch, motion_pitch, stencil_pitch) = (pitch(render[0], 4), pitch(render[0], 8), pitch(render[0], 1));
@@ -279,6 +293,7 @@ impl Card {
                         depth_inverted: true,
                         reset: frame == 0,
                         fov: 0.8,
+                        spreads: if fixes.moment { super::mask::SPREADS_MOMENT } else { super::mask::SPREADS },
                     };
                     let (field, held) = mask.record(list, &inputs).expect("the mark");
                     table = Some(held);
@@ -289,7 +304,9 @@ impl Card {
                     depth: &depth,
                     vectors: &vectors,
                     picture,
-                    output: &output,
+                    outputs: &outputs,
+                    phases: moments(frame.min(5)),
+                    way: [0.0; 3],
                     size: display,
                     format: COLOUR,
                     render,
@@ -311,17 +328,20 @@ impl Card {
                 unsafe {
                     list.EndQuery(&self.stamps, D3D12_QUERY_TYPE_TIMESTAMP, 1);
                     list.ResolveQueryData(&self.stamps, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, &self.stamp_back, 0);
-                    list.ResourceBarrier(&[transition(&output, uav, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
                 }
-                copy(list, &output, 0, &back, COLOUR, display, 4, false);
-                // SAFETY: as above.
-                unsafe { list.ResourceBarrier(&[transition(&output, D3D12_RESOURCE_STATE_COPY_SOURCE, uav)]) };
+                for (output, back) in outputs.iter().zip(&backs) {
+                    // SAFETY: as above.
+                    unsafe { list.ResourceBarrier(&[transition(output, uav, D3D12_RESOURCE_STATE_COPY_SOURCE)]) };
+                    copy(list, output, 0, back, COLOUR, display, 4, false);
+                    // SAFETY: as above.
+                    unsafe { list.ResourceBarrier(&[transition(output, D3D12_RESOURCE_STATE_COPY_SOURCE, uav)]) };
+                }
             });
             let stamps = read_back(&self.stamp_back, 16);
             let tick = |i: usize| u64::from_le_bytes(stamps[i * 8..][..8].try_into().unwrap());
             times.push((tick(1) - tick(0)) as f64 / frequency * 1000.0);
             if frame == 5 {
-                shown = read_back(&back, bytes);
+                shown = backs.iter().map(|back| read_back(back, bytes)).collect();
             }
         }
         let mut last = times.split_off(6);
@@ -381,7 +401,7 @@ fn the_car_and_its_shadow_stay_put() {
     assert!(super::swap::built(), "built without the FidelityFX SDK's files");
     println!("{}", crate::ffx::prepare().expect("AMD's runtime"));
     let card = Card::new();
-    let fixes = |car, edge, low_fps| Wanted { car, edge, low_fps };
+    let fixes = |car, edge, low_fps| Wanted { car, edge, low_fps, moment: false };
     let sizes = [([1280, 720], [1280, 720]), ([2560, 1440], [1706, 960]), ([3840, 2160], [1920, 1080])];
     let scenes = [Shade::None, Shade::Edge(612.0), Shade::Edge(640.0), Shade::Edge(660.0), Shade::Leaves];
     for (other, (display, render)) in scenes.into_iter().flat_map(|other| sizes.map(|size| (other, size))) {
@@ -414,5 +434,155 @@ fn the_car_and_its_shadow_stay_put() {
         // With the edge just under the car the shade hides its shadow from AMD's passes too.
         assert!(other == Shade::Edge(612.0) || apart(&fixed, &truth, display, below) < 0.25 * apart(&stock, &truth, display, below));
         assert!(apart(&fixed, &truth, display, road) <= apart(&stock, &truth, display, road) + 0.5);
+    }
+}
+
+/// A picture of any moment is as near the true one of its moment as FSR's of the middle with both fixes is
+/// to its own; another picture of the same pair before it, or none of the pair before, changes nothing of it.
+/// Prints the card's time and AMD's memory.
+#[test]
+#[ignore = "needs AMD's runtime (LARP_FSR_PATH) with LARP_FSR_FG_VERSION=3.1, a card, and the SDK files at the build"]
+fn a_picture_of_any_moment_shows_that_moment() {
+    assert!(super::swap::built(), "built without the FidelityFX SDK's files");
+    println!("{}", crate::ffx::prepare().expect("AMD's runtime"));
+    let card = Card::new();
+    let two = Wanted { car: true, edge: true, low_fps: false, moment: false };
+    let any = Wanted { car: true, edge: false, low_fps: false, moment: true };
+    let places = [
+        ("round the car's lower half", [SHADOW[0] - 20.0, SHADOW[1] - 40.0, SHADOW[2] + 20.0, SHADOW[3] + 40.0]),
+        ("the car", CAR),
+        ("open road", [40.0, 200.0, 400.0, 500.0]),
+    ];
+    for (other, (display, render)) in
+        [Shade::None, Shade::Edge(640.0), Shade::Leaves].into_iter().flat_map(|other| [([1280, 720], [1280, 720]), ([1920, 1080], [1280, 720])].map(|size| (other, size)))
+    {
+        let off = |picture: &[u8], t: f32| {
+            let truth = picture_at(display, 4.0 + t, other);
+            places.map(|(_, r)| apart(picture, &truth, display, r))
+        };
+        let (middle, ms, memory) = card.generated(display, render, two, other);
+        let least = off(&middle, 0.5);
+        println!("{other:?}, {display:?} from {render:?}: 2x {ms:.2} ms, {} MB, off by {least:.2?}", memory >> 20);
+        let at = |moments: &dyn Fn(usize) -> &'static [f32]| card.generated_at(display, render, any, other, moments);
+        let mut alone = Vec::new();
+        for one in [&[0.25f32][..], &[0.5], &[0.8]] {
+            let (mut shown, ms, memory) = at(&|_| one);
+            let got = off(&shown[0], one[0]);
+            println!("  at {one:?}: {ms:.2} ms, {} MB, off by {got:.2?}", memory >> 20);
+            for ((name, _), (got, least)) in places.iter().zip(got.iter().zip(least)) {
+                assert!(*got < 1.3 * least + 1.0, "{name} at {one:?}: {got:.2} against {least:.2}");
+            }
+            alone.push(shown.remove(0));
+        }
+        let (both, ms, memory) = at(&|_| &[0.25, 0.8]);
+        println!("  two pictures: {ms:.2} ms, {} MB", memory >> 20);
+        assert!(both[0] == alone[0], "the first of two is not the one alone");
+        assert!(both[1] == alone[2], "the second of two is not the one alone");
+        let (skipped, ..) = at(&|frame| if frame == 4 { &[] } else { &[0.5] });
+        assert!(skipped[0] == alone[1], "after a pair without a picture: off by {:.3?}", places.map(|(_, r)| apart(&skipped[0], &alone[1], display, r)));
+    }
+}
+
+/// Driving 1.5 m a frame at a wall, 5 m off in the frame before: halfway its outer sixth is only in that frame, and
+/// FSR's picture (grey here) takes it from there (red); the rest stays as FSR made it. No runtime is needed.
+#[test]
+#[ignore = "needs a card"]
+fn what_left_the_picture_is_taken_from_the_frame_before() {
+    const COLOUR: DXGI_FORMAT = DXGI_FORMAT_R8G8B8A8_UNORM;
+    let card = Card::new();
+    let (read, dest, uav) =
+        (D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    let camera = |metres: f32| {
+        let mut m: [[f32; 4]; 4] = std::array::from_fn(|i| std::array::from_fn(|j| f32::from(i == j)));
+        m[2][3] = metres / 0.05;
+        m
+    };
+    for (display, render) in [([1920u32, 1080u32], [1920u32, 1080u32]), ([1920, 1080], [1280, 720])] {
+        let grey = |rgb: [u8; 3], state| {
+            let made = texture(display, COLOUR, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, dest);
+            let up = card.filled(&[rgb[0], rgb[1], rgb[2], 255].repeat(pitch(display[0], 4) / 4 * display[1] as usize));
+            card.run(&mut |list| {
+                copy(list, &made, 0, &up, COLOUR, display, 4, true);
+                // SAFETY: an open list.
+                unsafe { list.ResourceBarrier(&[transition(&made, dest, state)]) };
+            });
+            made
+        };
+        // The wall `off` metres away, and where it was in the picture before.
+        let wall = |off: f32| {
+            let depth = texture(render, DXGI_FORMAT_R32G8X24_TYPELESS, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, dest);
+            let vectors = texture(render, DXGI_FORMAT_R32G32_FLOAT, D3D12_RESOURCE_FLAG_NONE, dest);
+            let (deep_pitch, motion_pitch, rows) = (pitch(render[0], 4), pitch(render[0], 8), render[1] as usize);
+            let deep = card.filled(&(0.05 / off).to_le_bytes().repeat(deep_pitch / 4 * rows));
+            let mut motion = vec![0u8; motion_pitch * rows];
+            for y in 0..rows {
+                for x in 0..render[0] as usize {
+                    for (k, at) in [x, y].into_iter().enumerate() {
+                        let by = (at as f32 + 0.5 - render[k] as f32 / 2.0) * (off / (off + 1.5) - 1.0);
+                        motion[y * motion_pitch + x * 8 + k * 4..][..4].copy_from_slice(&by.to_le_bytes());
+                    }
+                }
+            }
+            let motion = card.filled(&motion);
+            card.run(&mut |list| {
+                copy(list, &depth, 0, &deep, DXGI_FORMAT_R32_TYPELESS, render, 4, true);
+                copy(list, &vectors, 0, &motion, DXGI_FORMAT_R32G32_FLOAT, render, 8, true);
+                // SAFETY: an open list.
+                unsafe { list.ResourceBarrier(&[transition(&depth, dest, read), transition(&vectors, dest, read)]) };
+            });
+            (depth, vectors)
+        };
+        let outputs = [grey([128; 3], uav), grey([128; 3], uav)];
+        let frames = [(wall(5.0), grey([255, 0, 0], read)), (wall(3.5), grey([0, 0, 255], read))];
+        let bytes = pitch(display[0], 4) * display[1] as usize;
+        let back = buffer(&card.device, bytes as u64, D3D12_HEAP_TYPE_READBACK);
+        let mut edge = None;
+        for (k, ((depth, vectors), picture)) in frames.iter().enumerate() {
+            let mut old = super::edge::Old::default();
+            let start = std::time::Instant::now();
+            card.run(&mut |list| {
+                let f = super::edge::Inputs {
+                    depth,
+                    vectors,
+                    picture,
+                    outputs: &outputs,
+                    phases: if k == 0 { &[] } else { &[0.5, 0.5] },
+                    field: None,
+                    size: display,
+                    render,
+                    vectors_size: render,
+                    vectors_scale: [1.0, 1.0],
+                    planes: [10000.0, 0.05],
+                    depth_inverted: true,
+                    reset: false,
+                    camera: [camera(1.5), camera(-1.5)],
+                };
+                super::edge::record(&mut edge, &mut old, list, &f).expect("the edges");
+                if k == 1 {
+                    // SAFETY: an open list.
+                    unsafe { list.ResourceBarrier(&[transition(&outputs[1], uav, D3D12_RESOURCE_STATE_COPY_SOURCE)]) };
+                    copy(list, &outputs[1], 0, &back, COLOUR, display, 4, false);
+                }
+            });
+            println!("{display:?} from {render:?}, frame {k}: {:?}", start.elapsed());
+        }
+        let mut shown = vec![0u8; bytes];
+        let mut p = std::ptr::null_mut();
+        // SAFETY: a readback buffer of that many bytes, whose copy has run.
+        unsafe {
+            back.Map(0, None, Some(&mut p)).unwrap();
+            std::ptr::copy_nonoverlapping(p.cast::<u8>(), shown.as_mut_ptr(), bytes);
+            back.Unmap(0, None);
+        }
+        let row = display[1] as usize / 2 * pitch(display[0], 4);
+        for side in [-1.0f32, 1.0] {
+            let at = |part: f32| &shown[row + ((1.0 + side * part) * display[0] as f32 / 2.0) as usize * 4..][..3];
+            for k in 0..80 {
+                assert_eq!(at(k as f32 / 100.0), [128; 3], "{k}% to the side {side}");
+            }
+            for k in 86..99 {
+                assert_eq!(at(k as f32 / 100.0), [255, 0, 0], "{k}% to the side {side}");
+            }
+        }
     }
 }

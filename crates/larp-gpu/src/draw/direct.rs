@@ -22,6 +22,8 @@ pub(super) struct OnState {
     held: (u64, Vec<u32>),
     persistent: crate::host::FastMap<u32, (Arc<Pub>, Duties)>,
     scratch: td::Scratch,
+    /// `super::flat`'s: a table's entries, and those the list resolves for itself with their records.
+    pub(super) flat_scratch: (Vec<u32>, Vec<(u32, [u64; 4])>),
 }
 
 impl OnState {
@@ -35,8 +37,24 @@ impl OnState {
 /// A root slot's part: the published list of its table's fill, and the list's work for it.
 #[derive(Default)]
 pub(super) struct OnSlot {
-    pub(super) published: Option<Arc<Pub>>,
+    published: Option<Arc<Pub>>,
     duties: Duties,
+    /// With `LARP_TABLE_FLAT` in place of both.
+    pub(super) flat: super::flat::Flat,
+}
+
+impl OnSlot {
+    /// The root slot has another table, or its table was filled anew.
+    pub(super) fn refilled(&mut self) {
+        self.published = None;
+        self.flat.forget();
+    }
+
+    /// The list ended.
+    pub(super) fn reuse(&mut self) {
+        (self.published, self.duties) = Default::default();
+        self.flat.reuse();
+    }
 }
 
 /// Where a bind reads a table, if through its published list: offset in words, length.
@@ -172,9 +190,35 @@ impl td::Binding for Publishing<'_, '_> {
     }
 }
 
+/// `lists`' entry `i`, found once and used where it lies: its list if `current`, else one `made`
+/// anew, with the work kept for the one before. None is left where none can be made.
+fn kept<P, D: Default>(
+    lists: &mut crate::host::FastMap<u32, (P, D)>,
+    i: u32,
+    current: impl FnOnce(&P) -> bool,
+    made: impl FnOnce() -> Result<P, Why>,
+) -> Result<&mut (P, D), Why> {
+    use std::collections::hash_map::Entry;
+    match lists.entry(i) {
+        Entry::Occupied(mut e) => {
+            if !current(&e.get().0) {
+                match made() {
+                    Ok(p) => e.get_mut().0 = p,
+                    Err(why) => {
+                        e.remove();
+                        return Err(why);
+                    }
+                }
+            }
+            Ok(e.into_mut())
+        }
+        Entry::Vacant(e) => Ok(e.insert((made()?, D::default()))),
+    }
+}
+
 impl State {
     /// The host list's hold of `span`'s page, once per host list.
-    fn direct_hold(&mut self, list: &HostList, span: &crate::tablespans::Span) -> bool {
+    pub(super) fn direct_hold(&mut self, list: &HostList, span: &crate::tablespans::Span) -> bool {
         let id = list.id();
         let held = &mut self.direct.held;
         if held.0 != id {
@@ -233,7 +277,34 @@ impl State {
             return Err(Why::Halves);
         }
         self.arena_view(heap_key, host).ok_or(Why::Room)?;
+        if let Described::Persistent(i) = described {
+            // Selected as current only under the table's mark whole: the count the list was
+            // read under, and no copy into the table under way (`Pub::current`); else the
+            // published one is asked for, which publishes coherently or sends this bind to
+            // the builder (`tabledirect::persistent`), before any of the bind's work.
+            // A copy that begins after this: the bind goes on with the selected list, whose
+            // work reads the records it was made from (`Pub::records`), not the table's
+            // bytes, so its words and its work agree; the next bind finds the mark moved.
+            let mark = tablefill::mark(i);
+            // (The lists are out of the state while one is bound: nothing of a bind asks for them.)
+            let mut lists = std::mem::take(&mut self.direct.persistent);
+            let of = kept(&mut lists, i, |p| p.current(mark, now.moved, table, heap_key), || td::persistent(i, table, heap, now.moved));
+            let bound = of.and_then(|(p, duties)| {
+                let bound = self.direct_bind(list, host, heap, heap_key, (table, first), p, duties, (plan, table_plan), reads, now);
+                if bound.is_err() {
+                    // (Begun anew at the next bind.)
+                    duties.key = Default::default();
+                }
+                bound
+            });
+            self.direct.persistent = lists;
+            return bound;
+        }
         let (p, mut duties) = match described {
+            Described::Transient(layout) if td::flat() => {
+                let of = super::flat::Of { list, host, heap, heap_key, table, first, layout };
+                return self.flat_table(&of, (compute, slot), (plan, table_plan), reads, now);
+            }
             Described::Transient(layout) => {
                 let at = &mut self.table_slots[usize::from(compute)][usize::from(slot)].direct;
                 let duties = std::mem::take(&mut at.duties);
@@ -272,36 +343,15 @@ impl State {
                     }
                 }
             }
-            Described::Persistent(i) => {
-                // Selected as current only under the table's mark whole: the count the list was
-                // read under, and no copy into the table under way (`Pub::current`); else the
-                // published one is asked for, which publishes coherently or sends this bind to
-                // the builder (`tabledirect::persistent`), before any of the bind's work.
-                // A copy that begins after this: the bind goes on with the selected list, whose
-                // work reads the records it was made from (`Pub::records`), not the table's
-                // bytes, so its words and its work agree; the next bind finds the mark moved.
-                let mark = tablefill::mark(i);
-                match self.direct.persistent.remove(&i) {
-                    Some((p, d)) if p.current(mark, now.moved, table, heap_key) => (p, d),
-                    other => (td::persistent(i, table, heap, now.moved)?, other.map(|o| o.1).unwrap_or_default()),
-                }
-            }
-            Described::None => return Err(Why::NoList),
+            Described::Persistent(_) | Described::None => return Err(Why::NoList),
         };
         let bound = self.direct_bind(list, host, heap, heap_key, (table, first), &p, &mut duties, (plan, table_plan), reads, now);
         if bound.is_err() {
             // (Begun anew at the next bind.)
             duties.key = Default::default();
         }
-        match described {
-            Described::Persistent(i) => {
-                self.direct.persistent.insert(i, (p, duties));
-            }
-            _ => {
-                let at = &mut self.table_slots[usize::from(compute)][usize::from(slot)].direct;
-                (at.published, at.duties) = (Some(p), duties);
-            }
-        }
+        let at = &mut self.table_slots[usize::from(compute)][usize::from(slot)].direct;
+        (at.published, at.duties) = (Some(p), duties);
         bound
     }
 
@@ -340,5 +390,80 @@ impl State {
         let bound = td::bind(&mut doing, p, duties, key, counts, reading, &mut scratch);
         self.direct.scratch = scratch;
         Ok((bound?, len))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    type Lists = crate::host::FastMap<u32, (u64, Vec<u32>)>;
+
+    /// As it was: out of the map and into it again, each bind.
+    fn moved(lists: &mut Lists, i: u32, current: impl FnOnce(&u64) -> bool, made: impl FnOnce() -> Result<u64, Why>) -> Result<(u64, Vec<u32>), Why> {
+        match lists.remove(&i) {
+            Some((p, d)) if current(&p) => Ok((p, d)),
+            other => Ok((made()?, other.map(|o| o.1).unwrap_or_default())),
+        }
+    }
+
+    /// Any order of binds, changed tables and lists that cannot be made leaves the same lists with the
+    /// same work as when each was moved out and in.
+    #[test]
+    fn a_list_kept_in_place_is_the_one_moved_out_and_in() {
+        let (mut old, mut new) = (Lists::default(), Lists::default());
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let (mut refused, mut stood) = (0, 0);
+        for step in 0..20_000u32 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            let (i, now, fails) = ((seed % 37) as u32, seed >> 8 & 3, seed >> 16 & 7 == 0);
+            let made = || if fails { Err(Why::Written) } else { Ok(now) };
+            let a = moved(&mut old, i, |p| *p == now, made).map(|(p, mut d)| {
+                stood += u32::from(!d.is_empty());
+                d.push(step);
+                old.insert(i, (p, d.clone()));
+                (p, d)
+            });
+            let b = kept(&mut new, i, |p| *p == now, made).map(|(p, d)| {
+                d.push(step);
+                (*p, d.clone())
+            });
+            refused += u32::from(a.is_err());
+            assert_eq!((a.ok(), &old), (b.ok(), &new), "step {step}");
+        }
+        assert!(refused > 100 && stood > 1000);
+    }
+
+    /// The price of finding a list with its work, both ways, in turns.
+    #[test]
+    #[ignore = "a bench: prints times"]
+    fn what_a_list_kept_in_place_saves() {
+        type Real = crate::host::FastMap<u32, (Arc<u64>, Duties)>;
+        const BINDS: u32 = 2_000_000;
+        let mut lists: Real = (0..200).map(|i| (i * 7, (Arc::new(1), Duties::default()))).collect();
+        for _ in 0..4 {
+            let began = std::time::Instant::now();
+            for n in 0..BINDS {
+                let i = n % 200 * 7;
+                let (p, mut d) = lists.remove(&i).unwrap();
+                d.offset = std::hint::black_box(n);
+                lists.insert(i, (p, d));
+            }
+            let moved = began.elapsed();
+            let began = std::time::Instant::now();
+            let mut state = std::hint::black_box(std::mem::take(&mut lists));
+            for n in 0..BINDS {
+                let mut out = std::mem::take(&mut state);
+                let (_, d) = kept(&mut out, n % 200 * 7, |p| **p == 1, || Err(Why::Written)).ok().unwrap();
+                d.offset = std::hint::black_box(n);
+                state = std::hint::black_box(out);
+            }
+            let here = began.elapsed();
+            lists = state;
+            let each = |t: std::time::Duration| t.as_nanos() as f64 / f64::from(BINDS);
+            println!("a persistent table's list, ns a bind: moved out and in {:.1}, in place {:.1}", each(moved), each(here));
+        }
     }
 }

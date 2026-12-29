@@ -1,5 +1,7 @@
 # Plano de desempenho para o i3-10105 e a RX 5700 XT
 
+> O script `teste-cpu-i3.ps1`, que os comandos abaixo usam, foi removido na 1.0.15; ele está no histórico do repositório.
+
 > Desde a 1.0.11, os modos `CompararEnvio`, `CompararAntiLag` e `CompararObjetos` do script não existem mais, porque as variáveis que eles usavam saíram do programa. Os resultados abaixo ficam como registro.
 
 11/12/2026 · Base de análise `lumegx-rdna1` em `e03a059e` · Series S · 1080p
@@ -154,7 +156,7 @@ A quantidade de desenhos variou até 5% em apenas quatro pares. Neles, o tempo p
 
 Das 68 janelas, nenhuma atingiu 20 FPS. A fila gráfica ficou em até 50 ms em 43 delas. Nos trechos de 3.500 a 5.499 desenhos, a fila excedeu 50 ms em apenas 1 de 30 janelas. Com 7.000 ou mais desenhos, excedeu em 22 de 27. A primeira faixa é a mais útil para avaliar a influência da CPU. A segunda ainda exige trabalho na GPU.
 
-**Teste de prioridade no i3.** O [script](../teste-cpu-i3.ps1) usa a política `frame` já disponível no [executável isolado](../crates/larp-gpu/src/threadpol.rs). O modo `CompararPrioridade` alterna entre a prioridade original e o mínimo acima do normal nas threads de atualização, renderização, gravação e envio do processo. A política preserva prioridades originalmente superiores. Não reduz a prioridade do áudio nem dos trabalhadores de armazenamento. O reuso e a omissão de estado ficam fixos nos dois modos, com envio experimental e agrupamento desligados. Para usar o mesmo perfil sem alternância, há o modo `Estado`. O modo `Reusar` deixa a omissão de estado desligada.
+**Teste de prioridade no i3.** O script usa a política `frame` já disponível no [executável isolado](../crates/larp-gpu/src/threadpol.rs). O modo `CompararPrioridade` alterna entre a prioridade original e o mínimo acima do normal nas threads de atualização, renderização, gravação e envio do processo. A política preserva prioridades originalmente superiores. Não reduz a prioridade do áudio nem dos trabalhadores de armazenamento. O reuso e a omissão de estado ficam fixos nos dois modos, com envio experimental e agrupamento desligados. Para usar o mesmo perfil sem alternância, há o modo `Estado`. O modo `Reusar` deixa a omissão de estado desligada.
 
 ```powershell
 .\teste-cpu-i3.ps1 -Modo CompararPrioridade -Diagnostico GPU -Lod 0.5 -Qualidade Balanced -Iluminacao Interiores
@@ -346,7 +348,7 @@ Comparar primeiro o mesmo trecho com `--de` e `--ate`, incluindo também as amos
 
 ## Primeira versão de teste para o i3-10105, RX 5700 XT e 16 GB
 
-O [script de teste](../teste-cpu-i3.ps1) usa `target\cpu-i3\release\larp.exe` em todas as variantes. As otimizações são independentes e vêm desligadas. O executável e o INI do launcher habitual ficam intactos. O modo de verificação executa apenas `larp config`. Para recompilar essa versão na raiz do repositório, usar os comandos abaixo.
+O script de teste usa `target\cpu-i3\release\larp.exe` em todas as variantes. As otimizações são independentes e vêm desligadas. O executável e o INI do launcher habitual ficam intactos. O modo de verificação executa apenas `larp config`. Para recompilar essa versão na raiz do repositório, usar os comandos abaixo.
 
 ```powershell
 $env:LARP_DXC_JOBS = '2'

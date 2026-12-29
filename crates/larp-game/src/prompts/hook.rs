@@ -11,13 +11,13 @@
 use std::cell::OnceCell;
 use std::ffi::{CString, c_char, c_void};
 use std::mem::offset_of;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
 use larp_formats::gfx;
 use larp_loader::{LoadedImage, SlotError};
 
-use super::{HookOffsets, Refusal, Style, font::Fonts};
+use super::{HookOffsets, Refusal, Style, font::Fonts, live, live_movie};
 
 /// The size of the buffer a string's text is read into: text of 511 bytes
 /// and its NUL at most.
@@ -117,6 +117,39 @@ fn warn_once(warning: Warning) {
 struct Drawn {
     original: Box<[u8]>,
     redrawn: &'static [u8],
+    /// The pairs there were when it was drawn ([`live`]).
+    pairs: usize,
+}
+
+/// What the live prompts ([`live`]) need: how a pad's icons look (`None`
+/// for the title's own), and the keys an icon of the title's shows when the
+/// title does not say for which action it asks.
+struct Live {
+    pad: Option<Style>,
+    keys_of_icon: fn(u32) -> Vec<String>,
+}
+
+static LIVE: OnceLock<Live> = OnceLock::new();
+
+/// The most times the icon movie is drawn anew for new pairs.
+const MOST_LIVE: usize = 24;
+
+/// Whether the prompts are live and there are pairs a movie drawn with
+/// `pairs` of them does not have.
+fn outdated(pairs: usize) -> bool {
+    LIVE.get().is_some() && live::count() > pairs
+}
+
+/// Registers the pairs of the title's icons as such, each with the keys of
+/// its pad control, and returns how many pairs there are then.
+fn pairs_of_icons(live: &Live) -> usize {
+    for &(number, _) in super::ICONS {
+        let keys = (live.keys_of_icon)(number);
+        if !keys.is_empty() {
+            live::pair(number, &keys);
+        }
+    }
+    live::count()
 }
 
 /// Where the store keeps a movie we have a redrawn copy of.
@@ -172,6 +205,36 @@ pub unsafe fn install(
     offsets: HookOffsets,
     style: Style,
 ) -> Result<(), Refused> {
+    // SAFETY: the caller's.
+    unsafe { place(image, offsets, style, None) }
+}
+
+/// As [`install`], with prompts that follow the device in use ([`live`]):
+/// `pad` is the look of a pad's icons, `keys_of_icon` the keys an icon of
+/// the title's shows when it is asked for without its action.
+///
+/// # Safety
+///
+/// As [`install`].
+pub unsafe fn install_live(
+    image: &LoadedImage,
+    offsets: HookOffsets,
+    pad: Option<Style>,
+    keys_of_icon: fn(u32) -> Vec<String>,
+) -> Result<(), Refused> {
+    // SAFETY: the caller's.
+    unsafe { place(image, offsets, Style::KeyCaps, Some(Live { pad, keys_of_icon })) }
+}
+
+/// # Safety
+///
+/// As [`install`].
+unsafe fn place(
+    image: &LoadedImage,
+    offsets: HookOffsets,
+    style: Style,
+    live: Option<Live>,
+) -> Result<(), Refused> {
     let assign_string = image.code_address(offsets.string_assign.0)?;
     let slot = offsets.movie_address_builder.0;
     // SAFETY: no title thread runs, per the caller.
@@ -193,6 +256,20 @@ pub unsafe fn install(
         }
     };
     TITLE.set(title).map_err(|_| Refused::AlreadyPlaced)?;
+    if let Some(live) = live {
+        LIVE.set(live).map_err(|_| Refused::AlreadyPlaced)?;
+        let lookup: ClassLookup = class_lookup;
+        let placed = image.code_address(offsets.class_lookup.0).map_err(|e| e.to_string()).and_then(|at| {
+            // SAFETY: the start of the lookup in the build the offsets
+            // belong to, checked against its first bytes; no title thread
+            // runs, per the caller.
+            unsafe { larp_loader::detour(at, offsets.class_lookup_entry, &[], lookup as usize, &CLASS_LOOKUP) }
+                .map_err(|e| e.to_string())
+        });
+        if let Err(error) = placed {
+            tracing::warn!(%error, "prompts: the pad's pictures only: the class lookup is not hooked");
+        }
+    }
     STYLE.set(style).map_err(|_| Refused::AlreadyPlaced)?;
     let hook: BuildAddress = movie_address;
     // SAFETY: no title thread runs, per the caller.
@@ -309,10 +386,14 @@ unsafe fn copy_of(memory: &InMemory) -> Option<Box<[u8]>> {
 /// `None` when it is not the icon movie or cannot be drawn; an icon movie
 /// that cannot be drawn is remembered, and not tried again.
 fn redrawn(original: Box<[u8]>) -> Option<&'static [u8]> {
+    let live = LIVE.get();
+    let pairs = live.map_or(0, pairs_of_icons);
     let drawn_before = |kept: &Kept| {
-        kept.drawn
-            .iter()
-            .find(|drawn| drawn.original == original)
+        let known = || kept.drawn.iter().filter(|drawn| drawn.original == original);
+        // (Past the most drawings the newest stands.)
+        known()
+            .find(|drawn| drawn.pairs >= pairs)
+            .or_else(|| known().next_back().filter(|_| kept.drawn.len() >= MOST_LIVE))
             .map(|drawn| drawn.redrawn)
     };
     {
@@ -323,7 +404,7 @@ fn redrawn(original: Box<[u8]>) -> Option<&'static [u8]> {
         if kept.refused.contains(&original) {
             return None;
         }
-        if kept.drawn.len() >= MOST_DRAWN {
+        if kept.drawn.len() >= if live.is_some() { MOST_LIVE } else { MOST_DRAWN } {
             drop(kept);
             warn_once(Warning::TooManyMovies);
             return None;
@@ -332,7 +413,17 @@ fn redrawn(original: Box<[u8]>) -> Option<&'static [u8]> {
     let fonts = OnceCell::new();
     let glyph = |character| fonts.get_or_init(Fonts::open).glyph(character);
     let style = STYLE.get().copied().unwrap_or(Style::KeyCaps);
-    let warning = match style.redraw(&original, &glyph) {
+    let made = match live {
+        Some(l) => live_movie::draw(&original, l.pad, &live::all(), &glyph).map(|(movie, served)| {
+            tracing::info!(
+                bytes = movie.len(),
+                "prompts: {served} of {pairs} icons for keys and pad drawn into the icon movie"
+            );
+            movie
+        }),
+        None => style.redraw(&original, &glyph),
+    };
+    let warning = match made {
         Ok(drawn) => {
             let drawn = drawn.into_boxed_slice();
             let mut kept = kept();
@@ -340,9 +431,10 @@ fn redrawn(original: Box<[u8]>) -> Option<&'static [u8]> {
                 return Some(redrawn);
             }
             let redrawn: &'static [u8] = Box::leak(drawn);
-            kept.drawn.push(Drawn { original, redrawn });
+            kept.drawn.push(Drawn { original, redrawn, pairs });
             drop(kept);
             match style {
+                _ if live.is_some() => {}
                 Style::KeyCaps => tracing::info!(
                     bytes = redrawn.len(),
                     "prompts: key caps drawn into the icon movie"
@@ -403,9 +495,26 @@ fn served(memory: &InMemory) -> Option<&'static [u8]> {
         .map(|stored| stored.redrawn)
 }
 
+/// The movie to serve in place of the copy `movie`: a new one when there are
+/// pairs of icons since it was drawn.
+fn renewed(memory: &InMemory, movie: &'static [u8]) -> &'static [u8] {
+    let original = {
+        let kept = kept();
+        let drawn = kept.drawn.iter().find(|drawn| std::ptr::eq(drawn.redrawn, movie));
+        drawn.filter(|drawn| outdated(drawn.pairs)).map(|drawn| drawn.original.clone())
+    };
+    let Some(new) = original.and_then(redrawn) else {
+        return movie;
+    };
+    if let Some(stored) = kept().stored.iter_mut().find(|stored| stored.tag == memory.tag) {
+        stored.redrawn = new;
+    }
+    new
+}
+
 /// Answers a movie that loads the icon movie by name with our copy.
 fn serve(title: &Title, out: *mut UiString, name: UiString, memory: &InMemory) {
-    let Some(movie) = served(memory) else {
+    let Some(movie) = served(memory).map(|movie| renewed(memory, movie)) else {
         return;
     };
     // SAFETY: the name in the caller's record, owned by the caller.
@@ -419,6 +528,9 @@ fn serve(title: &Title, out: *mut UiString, name: UiString, memory: &InMemory) {
     unsafe { (title.assign_string)(out, text.as_ptr()) };
     if !SERVED.swap(true, Ordering::Relaxed) {
         match STYLE.get().copied().unwrap_or(Style::KeyCaps) {
+            _ if LIVE.get().is_some() => {
+                tracing::info!("prompts: the title loads the icon movie that follows the device in use");
+            }
             Style::KeyCaps => {
                 tracing::info!("prompts: the title loads the icon movie with key caps");
             }
@@ -465,6 +577,101 @@ extern "system" fn movie_address(this: *mut c_void, out: *mut UiString, location
     }
 }
 
+/// The UI runtime's lookup of a class by its name, as it was.
+static CLASS_LOOKUP: AtomicUsize = AtomicUsize::new(0);
+
+type ClassLookup = unsafe extern "system" fn(usize, usize, *mut u32, *const u8, u32);
+
+// The lookup's hook, its answer's layout and the look for the probe are from
+// larpcity/larp (crates/larp-game/src/prompts/hook.rs, 27ca307b;
+// GPL-3.0-or-later).
+
+/// A UI runtime value, as the lookup answers: its kind in the low 5 bits of
+/// the first word, an object's pointer at +0x10.
+const VALUE_KIND_MASK: u32 = 0x1F;
+const VALUE_OBJECT: u32 = 0xC;
+const VALUE_OBJECT_OFFSET_WORDS: usize = 4;
+
+/// Whether the lookup's answer at `out` is a class it found: an object with
+/// a pointer.
+///
+/// # Safety
+/// `out` points at a value of at least `VALUE_OBJECT_OFFSET_WORDS + 2` words.
+unsafe fn holds_object(out: *const u32) -> bool {
+    // SAFETY: the caller's.
+    unsafe {
+        *out & VALUE_KIND_MASK == VALUE_OBJECT
+            && out.add(VALUE_OBJECT_OFFSET_WORDS).cast::<usize>().read_unaligned() != 0
+    }
+}
+
+/// `name`, for as long as the process: the runtime may keep what it is given.
+fn kept_name(name: Vec<u8>) -> &'static [u8] {
+    static NAMES: Mutex<std::collections::BTreeSet<&'static [u8]>> = Mutex::new(std::collections::BTreeSet::new());
+    let mut names = NAMES.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(&known) = names.get(name.as_slice()) {
+        return known;
+    }
+    let name: &'static [u8] = Box::leak(name.into_boxed_slice());
+    names.insert(name);
+    name
+}
+
+/// The classes to look up in place of `name`, the first one there is: for
+/// the probe the marker of the look in use; for an icon of the title's the
+/// pair of it with its pad control's keys; for a pair the movie does not
+/// have, one drawn before it was known, the same with the pair's icon.
+fn instead(name: &[u8], keys_of_icon: impl Fn(u32) -> Vec<String>) -> Vec<Vec<u8>> {
+    if name == live_movie::LOOK_PROBE {
+        return vec![live_movie::LOOK_MARKERS[usize::from(live::keys_in_use())].to_vec()];
+    }
+    let number = name
+        .strip_prefix(live_movie::ICON_CLASS)
+        .and_then(|digits| std::str::from_utf8(digits).ok()?.parse::<u32>().ok());
+    let Some(number) = number else {
+        return Vec::new();
+    };
+    let class = |number| live_movie::class(live_movie::ICON_CLASS, number);
+    let of_icon = |icon: u32| {
+        let keys = keys_of_icon(icon);
+        (!keys.is_empty()).then(|| class(live::pair(icon, &keys)))
+    };
+    match live::of(number) {
+        Some(pair) => [Some(class(number)), of_icon(pair.pad), (pair.pad != 0).then(|| class(pair.pad))]
+            .into_iter()
+            .flatten()
+            .collect(),
+        None => of_icon(number).into_iter().collect(),
+    }
+}
+
+/// In place of the UI runtime's `ApplicationDomain.getDefinition(name)`.
+unsafe extern "system" fn class_lookup(vm: usize, domain: usize, out: *mut u32, name: *const u8, len: u32) {
+    // SAFETY: the function as it was, same signature.
+    let original: ClassLookup = unsafe { std::mem::transmute(CLASS_LOOKUP.load(Ordering::Acquire)) };
+    if let Some(live) = LIVE.get()
+        && !out.is_null()
+        && !name.is_null()
+        && (1..=256).contains(&len)
+    {
+        // SAFETY: the caller's string, `len` bytes long, alive for the call.
+        let asked = unsafe { std::slice::from_raw_parts(name, len as usize) };
+        for class in instead(asked, live.keys_of_icon) {
+            let class = kept_name(class);
+            // SAFETY: the title's arguments, with a name of ours; `out` is
+            // not null, and holds the answer after.
+            unsafe {
+                original(vm, domain, out, class.as_ptr(), class.len() as u32);
+                if holds_object(out) {
+                    return;
+                }
+            }
+        }
+    }
+    // SAFETY: the title's own call.
+    unsafe { original(vm, domain, out, name, len) }
+}
+
 #[cfg(test)]
 mod tests {
     use std::ffi::{CStr, c_char, c_void};
@@ -489,6 +696,25 @@ mod tests {
 
     fn string(block: &[u64]) -> UiString {
         UiString(block.as_ptr().addr())
+    }
+
+    #[test]
+    fn an_icon_is_looked_up_with_its_keys_and_a_pair_falls_back_to_its_icon() {
+        use super::{instead, live, live_movie};
+        let keys_of = |icon: u32| if icon == 32 { vec!["Space".to_owned()] } else { Vec::new() };
+        let class = |n: u32| format!("platform_xbsx.input_icons.Main_Button_{n}").into_bytes();
+        let own = live::pair(32, &["Space".to_owned()]);
+        let other = live::pair(32, &["X".to_owned()]);
+        let key = live::pair(0, &["X".to_owned()]);
+        assert_eq!(instead(&class(32), keys_of), [class(own)]);
+        assert_eq!(instead(&class(33), keys_of), Vec::<Vec<u8>>::new(), "no key: the title's own");
+        assert_eq!(instead(&class(other), keys_of), [class(other), class(own), class(32)]);
+        assert_eq!(instead(&class(key), keys_of), [class(key)]);
+        assert_eq!(instead(b"rockstar.input_icons.InputIconV2", keys_of), Vec::<Vec<u8>>::new());
+        live::use_keys(false);
+        assert_eq!(instead(live_movie::LOOK_PROBE, keys_of), [live_movie::LOOK_MARKERS[0]]);
+        live::use_keys(true);
+        assert_eq!(instead(live_movie::LOOK_PROBE, keys_of), [live_movie::LOOK_MARKERS[1]]);
     }
 
     #[test]

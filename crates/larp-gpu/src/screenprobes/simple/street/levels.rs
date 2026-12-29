@@ -36,7 +36,7 @@ fn street(more: Option<(V3, f32)>, lamp: f32) -> Scene {
     Scene { lamp: Some(([-1.0, 6.5, 4.5], lamp)), lamps: more.into_iter().collect(), ..scene() }
 }
 /// The time before which nothing kept is read (`KEPT_CLOCK` + 4): moves when a light was switched.
-fn dropped_at(b: &Bench) -> u32 {
+pub(super) fn dropped_at(b: &Bench) -> u32 {
     let w = b.card.read(&b.sky, 2048 + 56, 4);
     u32::from_le_bytes([w[0], w[1], w[2], w[3]])
 }

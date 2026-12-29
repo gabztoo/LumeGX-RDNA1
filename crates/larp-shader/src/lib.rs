@@ -78,6 +78,7 @@ pub const SWITCHES: &[&str] = &[
     "LARP_MESH_RECORDS_HALVES",
     "LARP_MESH_RECORDS_INDEXED",
     "LARP_PS_NONUNIFORM_FIRST_LANE",
+    "LARP_KEEP_RESOLVE_OFFSETS",
     "LARP_EMPTY_WALKS",
     "LARP_PATH_CONDITIONS",
     "LARP_PS_VIEW_CLAMP",
@@ -187,15 +188,22 @@ mod switches_tests {
     const RESOLVED_IN_HOST_VALUES: &[&str] = &[
         "LARP_AMD_BRANCHES", "LARP_AMD_NATIVE_FLOAT", "LARP_BARYCENTRICS", "LARP_COHERENT_SWAPS",
         "LARP_GROUP_FENCES", "LARP_HALF_CONVERT",
-        "LARP_LEGACY_MUL_PLAIN", "LARP_LOAD_X4", "LARP_NATIVE_HALF", "LARP_NEST_LIMIT", "LARP_NO_LIVE_QUADS",
-        "LARP_RAW_UNCLAMPED", "LARP_RAY_QUERIES", "LARP_ROOT_END", "LARP_SAME_LOADS", "LARP_SHIFT_SIGN_TEST",
+        "LARP_LEGACY_MUL_PLAIN", "LARP_LOAD_X4", "LARP_NATIVE_HALF", "LARP_NEST_LIMIT", "LARP_NODE_READS", "LARP_NO_LIVE_QUADS",
+        "LARP_RAW_UNCLAMPED", "LARP_RAY_QUERIES", "LARP_ROOT_END", "LARP_RT_LOWERED", "LARP_SAME_LOADS", "LARP_SHIFT_SIGN_TEST",
         "LARP_STRUCTURED_EXITS", "LARP_TRIM_GUARDS",
+    ];
+    /// Switches keyed by program (`emit::parts` and `emit::quad_gone_own`, through `emit::rules_for`).
+    const KEYED_BY_PROGRAM: &[&str] = &[
+        "LARP_ALIKE_READS", "LARP_BOX_DWORDS", "LARP_CAR_EXITS", "LARP_FAR_TREES_MEET", "LARP_KILL_SPLITS", "LARP_LIGHT_WALK", "LARP_LIGHT_WALKS", "LARP_LOOP_EXITS",
+        "LARP_CLASS_SHORT", "LARP_LANE_SHORT", "LARP_FIELD_SHORT", "LARP_MAX_SHORT", "LARP_HALF_ADDER", "LARP_HALF_LANES", "LARP_QUAD_GONE", "LARP_WATER_SUMS_MEET",
+        "LARP_ROOM_CELLS", "LARP_FOG_STEPS", "LARP_GATHER_HALF", "LARP_LIGHT_HALF", "LARP_FOLD_COUNT_TEST", "LARP_NODE_WALKS", "LARP_LOADS_TOGETHER", "LARP_GRID_HALF",
+        "LARP_LAMP_HOLD", "LARP_RAY_STEPS", "LARP_REFLECTION_STEPS",
     ];
     /// Names that do not change a translation's output: test/host
     /// selection and diagnostics, and the build-time source digest.
     const NOT_TRANSLATION_OUTPUT: &[&str] = &[
-        "LARP_D3D12_DEBUG", "LARP_DXIL", "LARP_HOST_ADAPTER", "LARP_SHADER_SOURCES",
-        "LARP_SHADER_SOURCE_FILES", "LARP_TEST_GBV", "LARP_WARP",
+        "LARP_D3D12_DEBUG", "LARP_DXIL", "LARP_HOST_ADAPTER", "LARP_OWN_HITS", "LARP_SHADER_CORPUS", "LARP_SHADER_SOURCES",
+        "LARP_SHADER_SOURCE_FILES", "LARP_TEST_GBV", "LARP_TEST_NEEDS_PROGRAMS", "LARP_WARP",
     ];
     fn larp_names(dir: &std::path::Path, out: &mut std::collections::BTreeSet<String>) {
         for entry in std::fs::read_dir(dir).unwrap() {
@@ -230,6 +238,7 @@ mod switches_tests {
             assert!(
                 super::SWITCHES.contains(&name.as_str())
                     || RESOLVED_IN_HOST_VALUES.contains(&name.as_str())
+                    || KEYED_BY_PROGRAM.contains(&name.as_str())
                     || NOT_TRANSLATION_OUTPUT.contains(&name.as_str()),
                 "{name} is read by the translator but not in the shader-cache key"
             );

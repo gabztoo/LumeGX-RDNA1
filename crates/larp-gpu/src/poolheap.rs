@@ -171,7 +171,8 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES, D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES, D3D12_HEAP_FLAG_NONE,
     D3D12_HEAP_FLAGS, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER,
     D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
-    D3D12_RESOURCE_HEAP_TIER_2, ID3D12Heap, ID3D12Resource,
+    D3D12_RESIDENCY_PRIORITY, D3D12_RESIDENCY_PRIORITY_HIGH, D3D12_RESIDENCY_PRIORITY_MAXIMUM, D3D12_RESOURCE_HEAP_TIER_2,
+    ID3D12Heap, ID3D12Resource,
 };
 
 const PAGE: usize = 64 << 10;
@@ -1083,12 +1084,14 @@ pub(crate) fn pool_reserved() {
     let held = ended().take().map_or_else(Vec::new, |e| e.held);
     let placement = crate::regions::pool_placements();
     if placement > 1 {
+        crate::bufferbook::reset(&held);
         crate::ownheap::reset_begins();
         crate::seat::pool_goes();
     }
-    crate::keptatlas::KEPT.gone();
+    crate::keptatlas::pool_gone();
     pool_let_go(placement, held);
     if placement > 1 {
+        crate::smallkeep::reset();
         crate::ownheap::reset_let_go();
     }
 }
@@ -1779,7 +1782,7 @@ fn lay_out(
         packing::keep_apart(&mut shares, &alone);
         for one in ones.iter().zip(&alone).filter(|(_, alone)| **alone).map(|(one, _)| one) {
             tracing::info!(
-                "alias pool: the sun cascades' depth texture, {}x{}, shares its {} MB with nothing (LARP_CASCADE_TURNS)",
+                "alias pool: a depth texture of the sun cascades' shape, {}x{}, shares its {} MB with nothing (LARP_CASCADE_TURNS)",
                 one.desc.Width,
                 one.desc.Height,
                 one.size >> 20
@@ -1954,8 +1957,65 @@ pub(crate) fn alias_pool_high() -> bool {
 /// moves to the PC's memory when the card is past its budget, and brought back if it is there.
 /// (At `D3D12_RESIDENCY_PRIORITY_HIGH`, as before, a pool once there stayed: `crate::seat`.)
 pub(crate) fn stay_on_card(host: &crate::host::Host, object: &impl windows::core::Interface) {
-    use windows::Win32::Graphics::Direct3D12::{D3D12_RESIDENCY_PRIORITY_HIGH, D3D12_RESIDENCY_PRIORITY_MAXIMUM};
-    rank(host, object, if crate::seat::asked() { D3D12_RESIDENCY_PRIORITY_MAXIMUM } else { D3D12_RESIDENCY_PRIORITY_HIGH });
+    rank(host, object, rank_of_pool(crate::seat::asked()));
+}
+
+fn rank_of_pool(seated: bool) -> D3D12_RESIDENCY_PRIORITY {
+    if seated { D3D12_RESIDENCY_PRIORITY_MAXIMUM } else { D3D12_RESIDENCY_PRIORITY_HIGH }
+}
+
+/// `LARP_TARGETS_BELOW_POOL`, where it is set: whether the textures the card writes that lie in memory of
+/// their own rank below the pool, on the cards on which they are ranked at all (`crate::heaps::small`).
+/// Unset they do ([`below_pool`]); what is set by hand has the pool asked about in play too (`crate::seat`).
+pub(crate) fn targets_below_pool() -> Option<bool> {
+    static BELOW: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    *BELOW.get_or_init(|| below_of(std::env::var("LARP_TARGETS_BELOW_POOL").ok().as_deref()))
+}
+
+fn below_of(asked: Option<&str>) -> Option<bool> {
+    match asked?.trim() {
+        "1" | "on" => Some(true),
+        "0" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+/// Whether they do, by [`targets_below_pool`]: unless `0` is asked for. Ranked as the pool, as in 1.0.14, they
+/// are in its way when it is made anew on a full card, and it lands in the PC's memory: held to 6 GB, an RX 5700 XT
+/// had 22 of its 118 pools made in play there or taken for the card's wrongly, and none of 63 ranked above them.
+fn below_pool(asked: Option<bool>) -> bool {
+    asked.unwrap_or(true)
+}
+
+/// The rank of the other textures the card writes ([`below_pool`]).
+pub(crate) fn rank_of_targets() -> D3D12_RESIDENCY_PRIORITY {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    let below = below_pool(targets_below_pool());
+    SAID.call_once(|| {
+        tracing::info!(
+            "card memory: render targets outside the shared pool rank {} it (LARP_TARGETS_BELOW_POOL={})",
+            if below { "below" } else { "as high as" },
+            u8::from(below)
+        );
+    });
+    rank_beside_pool(below, crate::seat::asked())
+}
+
+fn rank_beside_pool(below: bool, seated: bool) -> D3D12_RESIDENCY_PRIORITY {
+    if below { D3D12_RESIDENCY_PRIORITY_HIGH } else { rank_of_pool(seated) }
+}
+
+#[test]
+fn targets_rank_below_the_pool_unless_asked_not_to() {
+    let below = |v| below_pool(below_of(v));
+    assert_eq!([None, Some(""), Some("x"), Some("1"), Some(" on ")].map(below), [true; 5]);
+    assert_eq!([Some("0"), Some(" off ")].map(below), [false; 2]);
+    // By itself it does not have the pool asked about in play: a long frame.
+    assert_eq!([None, Some(""), Some("0"), Some("1")].map(|v| below_of(v).is_some()), [false, false, true, true]);
+    assert_eq!(rank_beside_pool(false, true), rank_of_pool(true));
+    assert!(rank_beside_pool(true, true).0 < rank_of_pool(true).0);
+    // Without the seat the pool is no higher than they are, either way.
+    assert_eq!([false, true].map(|below| rank_beside_pool(below, false)), [rank_of_pool(false); 2]);
 }
 
 pub(crate) fn rank(

@@ -554,8 +554,11 @@ fn queue(ops: impl IntoIterator<Item = Op>) {
 
 mod held;
 pub(crate) use held::take;
+mod limit;
+pub(crate) use limit::took;
 mod owed;
 pub(crate) use owed::owed;
+mod starts;
 
 /// The record of `handle`, or the premise its use breaks: not of a
 /// handle's shape or never handed out ([`UNKNOWN`]), released ([`STALE`]).
@@ -2085,6 +2088,8 @@ struct Loading {
     had_object: bool,
     /// Its bytes wait for upload memory ([`owed`]): its texture holds nothing.
     owed: bool,
+    /// The first bytes of its memory as they were placed ([`starts`]).
+    start: starts::Start,
 }
 
 /// A loaded handle's upload memory, kept until its upload is on the queue.
@@ -2144,7 +2149,7 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
         next_change: 0,
         cpu_slices: BTreeMap::new(),
         cpu_image: None,
-        loaded: Some(Box::new(Loading { field: false, told: false, objects: 0, unsent: None, sent: false, had_object: false, owed: false })),
+        loaded: Some(Box::new(Loading { field: false, told: false, objects: 0, unsent: None, sent: false, had_object: false, owed: false, start: starts::Start::default() })),
     };
     let mut ops = Vec::new();
     let mut refused = false;
@@ -2154,6 +2159,9 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
             // gave the card as its memory: committed and readable, written
             // by the storage read before the place.
             let bytes = unsafe { std::slice::from_raw_parts(l.memory as *const u8, l.size as usize) };
+            if let Some(loading) = record.loaded.as_mut() {
+                loading.start = starts::of(shape.layout().desc.width, bytes);
+            }
             let mips = shape.layout().desc.mips;
             let d = detile(shape, hosted, (0, mips), 0, bytes, false, None, LOADED_BYTES, false);
             make_here(hosted, d.upload.is_some());
@@ -2545,14 +2553,20 @@ pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
 /// The first `len` bytes of loaded handle `handle`'s memory as the title
 /// placed them (fewer where the texture is smaller), for title code that
 /// reads a texture's memory itself, with no layout object (`apps/larp`
-/// `mips.rs` `rows_from_memory`): the plain images ([`level_image`]) of the
-/// levels that begin there, each put back by the layout the bytes came in
+/// `mips.rs` `rows_from_memory`): those kept since the place ([`starts`]).
+/// Where they do not reach, the plain images ([`level_image`]) of the
+/// levels that begin there, which this thread waits for the card to give,
+/// each put back by the layout the bytes came in
 /// (`larp_formats::texture::Layout::tile`). What the layout leaves
 /// between levels is zero. None, with the premise said: not a live loaded
 /// handle, a level's image not to be had, a layout with no address for an
 /// element.
 pub fn memory_start(handle: u64, len: usize) -> Option<Vec<u8>> {
+    if let Some(kept) = with_mips(|m| starts::kept(m, handle, len)) {
+        return Some(kept);
+    }
     let _zone = larp_tracy::zone!("mips: a loaded texture's memory rebuilt");
+    let _waited = starts::Waited::begins();
     let layout = with_mips(|m| match record(m, handle) {
         Ok(r) if r.loaded.is_some() => r.shown.as_ref().map(|(_, shape, _)| shape.layout().clone()),
         _ => None,
@@ -2974,6 +2988,7 @@ pub(crate) fn line(frames: f64) {
     }
     #[cfg(not(feature = "diagnostics"))]
     let _ = frames;
+    starts::line();
     // Said when a count moved since the line last said them: the counts
     // only rise, so their sum tells.
     static SAID: AtomicU64 = AtomicU64::new(0);

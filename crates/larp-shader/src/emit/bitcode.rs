@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 
 mod joins;
+pub(super) mod lanes;
 pub mod opt;
 mod pairs;
 #[cfg(test)]

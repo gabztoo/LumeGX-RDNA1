@@ -20,8 +20,9 @@ use std::sync::{Mutex, OnceLock};
 const BACK_AFTER_MS: u64 = 10_000;
 
 /// As much as a generator takes with our pictures for it: 265 MB at 1080p and 430 at 4K
-/// with FSR 2x, 630 with MVFG 4x at 4K, by the ignored test below (NVIDIA's not measured).
-const TAKES: u64 = 640 << 20;
+/// with FSR 2x, 630 with MVFG 4x at 4K, by the ignored test below (NVIDIA's not measured). FSR to 60 frames
+/// at 4K comes to about 660 by the sizes of its textures.
+const TAKES: u64 = 768 << 20;
 
 const DEFAULT_MB: u64 = crate::commitmem::CRITICAL_UNDER >> 20;
 
@@ -120,15 +121,15 @@ mod tests {
     #[test]
     fn off_under_the_least_and_back_only_after_a_while_with_what_it_takes_over_that() {
         let l = Limits::of(None).unwrap();
-        assert_eq!(l, Limits { least: 1024 * MB, enough: 1664 * MB });
+        assert_eq!(l, Limits { least: 1024 * MB, enough: 1792 * MB });
         let mut w = Watch::default();
         assert!(!w.step(l, 1024 * MB, 0), "just enough");
         assert!(w.step(l, 1023 * MB, 1));
         // What it gave back when it went off does not bring it on again.
         assert!(w.step(l, 1600 * MB, 20_000));
-        assert!(w.step(l, 1664 * MB, 30_000));
+        assert!(w.step(l, 1792 * MB, 30_000));
         assert!(w.step(l, 0, 35_000), "a failed reading changes nothing");
-        assert!(w.step(l, 1663 * MB, 39_000), "the wait starts again");
+        assert!(w.step(l, 1791 * MB, 39_000), "the wait starts again");
         assert!(w.step(l, 3000 * MB, 40_000));
         assert!(w.step(l, 3000 * MB, 49_999));
         assert!(!w.step(l, 3000 * MB, 50_000));
@@ -138,7 +139,7 @@ mod tests {
     #[test]
     fn the_variable_moves_the_limit_or_ends_it() {
         assert_eq!(Limits::of(Some(" 0 ")), None);
-        assert_eq!(Limits::of(Some("512")), Some(Limits { least: 512 * MB, enough: 1152 * MB }));
+        assert_eq!(Limits::of(Some("512")), Some(Limits { least: 512 * MB, enough: 1280 * MB }));
         assert_eq!(Limits::of(Some("x")), Limits::of(None));
     }
 
@@ -174,7 +175,7 @@ mod tests {
                 drop(pictures);
             }
             let before = now();
-            let fsr = crate::fsrfg::Context::make(size, format, render, 0);
+            let fsr = crate::fsrfg::Context::make(size, format, render, 0, false);
             taken.push(now() - before);
             let told = fsr.as_ref().map(|_| ()).map_err(String::clone);
             drop(fsr);

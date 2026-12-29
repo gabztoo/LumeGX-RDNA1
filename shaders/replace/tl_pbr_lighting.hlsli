@@ -16,6 +16,10 @@
 
 #include "view_heap_layout.hlsli"
 
+#if defined(TL_SHEEN) || defined(TL_SKIN) || defined(TL_HAIR)
+#define TL_LEAN 1 // values are made or read again where used rather than kept through the light loop
+#endif
+
 cbuffer UserData : register(b0, space0) { uint4 ud[3]; };
 
 ByteAddressBuffer t_lists  : register(t252, space1);
@@ -155,9 +159,12 @@ struct LightOut {
     float3 ta;      // projector colour (v76..v78)
     float3 tbd;     // second texture, diffuse sample (v87..v89)
     float3 tbs;     // second texture, specular sample (v80..v82)
-#ifdef TL_SHEEN
+#ifdef TL_BACK
     float  fa;      // fuzz attenuation (the area table's second channel)
     float  vdlf;    // -V . fuzz direction
+#endif
+#ifdef TL_SKIN
+    float3 ls2;     // the second highlight's specular direction
 #endif
 };
 
@@ -211,6 +218,144 @@ Cloth cloth(uint ta, int3 xy)
         c.w42 = mad(asfloat(0xbf19999au), b, 1.0f);
     }
     return c;
+}
+#endif
+
+#ifdef TL_TRANS
+// How much light comes through (0x4f0-0x50c, 0x7cc of the see-through program): 0xbc0 .w, of material 27 its upper
+// four bits only, less where the mask (0xfa0 .y) covers it.
+struct Back { float w42, g43, s44; };
+Back back_terms(float u)
+{
+    Back c;
+    float b = saturate(u + u);
+    float q = asfloat(0x3e4ccccdu) * u;
+    c.s44 = 0.0f;
+    if (q > 0.0f) {
+        float e = exp2(rcp(max(asfloat(0x38d1b717u), q)) * mad(b * b, asfloat(0x3dbb208eu), asfloat(0xbdc4f9d9u)));
+        c.s44 = (0.25f * e) * mad(e, e, 3.0f);
+    }
+    c.g43 = asfloat(0x3f666666u) * saturate((u + -0.5f) * 2.0f);
+    c.w42 = mad(asfloat(0xbf19999au), b, 1.0f);
+    return c;
+}
+#endif
+
+#ifdef TL_SKIN
+#define A_SKIN 0x5a0u   // raw, 48-byte rows: the skin's profiles (its colour's place +0x20, how far light goes +0x10, how thick +0x24)
+
+// The profile and the pore shade of the pixel (0x500-0x6b8): the profile's number is the lower seven bits of
+// 0x13c0 .x. Where neither its top bit nor the picture's own bit (0x1a0) is set, 0xfa0 .xy holds a second
+// normal instead of the pore shade.
+struct Skin { uint prof; bool two; uint b30; };
+Skin skin_bits(uint ta, float fx, float fy, float w, float g13x, float gfax)
+{
+    Skin s;
+    const uint u = uint(255.0f * g13x), i = uint(mad(w, fy, fx));
+    Buffer<float4> bits = ResourceDescriptorHeap[view_slot(ta, 0x1a0u)];
+    s.prof = u & 127u;
+    s.b30 = uint(255.0f * gfax);
+    s.two = ((u & 128u) | (asuint(bits.Load(i >> 5).x) & (1u << (i & 31u)))) == 0u;
+    return s;
+}
+
+// How much of the second highlight there is, of a person's material (0x6bc-0x72c).
+float skin_tone(uint ta, uint stencil, uint matid)
+{
+    if ((stencil & 3u) != 1u || matid == 0xffffu) return 0.0f;
+    const uint r1c = ld1(raw_view(ta, A_MATIDX), matid * 48u + 28u) >> 16;
+    const uint r164 = ld1(raw_view(ta, 0x040u), r1c * 416u + 356u);
+    return ldf(raw_view(ta, 0x1e0u), r164 * 60u + 52u);
+}
+
+// How much light of each colour comes through from behind (0x548-0x578, 0xf60-0x1038); xy.z is a mip that is 0.
+float3 skin_scatter(uint ta, int3 xy)
+{
+    const float2 g13 = tex2(ta, 0x13c0).Load(xy, int2(0, 0)).xw;
+    const uint row = (uint(255.0f * g13.x) & 127u) * 48u;
+    const Raw pr = raw_view(ta, A_SKIN);
+    const float3 far = asfloat(0x3a83126fu) * asfloat(ld4(pr, row + 16u).xyz);
+    if (!(far.x > 0.0f || far.y > 0.0f || far.z > 0.0f)) return 0.0f;
+    const float3 pt = asfloat(ld4(pr, row + 36u).xyz);
+    const float pw = pt.x == 0.0f ? 1.0f : exp2(pt.x * log2(1.0f - g13.y)); // 0 times anything is 0
+    const float th = asfloat(0xbef6384fu) * mad(pt.z - pt.y, pw, pt.y);
+    const float3 q = exp2(th * rcp(max(asfloat(0x38d1b717u), far)));
+    return (0.25f * q) * mad(q, q, 3.0f);
+}
+
+// One highlight (0x46f4-0x486c, 0x4898-0x49c4).
+float3 skin_lobe(float a, float lam, float nv, float nls, float nhs, float lhs, float rsrc, float3 F0, float f90, out float fc)
+{
+    float a2 = a * a;
+    float dterm = a * rcp(mad(nhs * a, nhs * a, mad(-nhs, nhs, 1.0f)));
+    dterm = dterm * dterm;
+    float pa = mad(mad(mad(a, asfloat(0x3f3bc212u), asfloat(0xc02784cbu)), a, asfloat(0x403168f1u)), a, asfloat(0xbe4fa051u));
+    float pn = mad(mad(nls, asfloat(0x4090924fu), asfloat(0xc15b4140u)), nls, asfloat(0x417e370du));
+    pn = mad(mad(pn, nls, asfloat(0xc111d1a2u)), nls, asfloat(0x404615a0u));
+    float ms = rcp(mad(((asfloat(0xbfbacd9fu) * a) * pa) * nls, pn, 1.0f)) + -1.0f;
+    float lamLs = sqrt(mad(nls * nls, mad(-a, a, 1.0f), a2));
+    float visv = rcp(mad(lamLs, nv, nls * lam)) * 0.5f;
+    float lhe = (asfloat(0x3a83126fu) + lhs) * a2;
+    lhe = lhe * rcp(mad(0.25f * rsrc, mad(3.0f, a, rsrc), lhe));
+    float omlh = 1.0f - lhs;
+    float o2 = omlh * omlh;
+    fc = (o2 * o2) * omlh;
+    return (((((dterm * (KPI * nls)) * visv) * lhe)) * mad(fc, f90 - F0, F0)) * mad(ms, F0, 1.0f);
+}
+#endif
+
+#ifdef TL_HAIR
+// A strand as the lights see it: its direction, the surface's normal; the view along,
+// across and around it; what its colour keeps (C) and what its first face throws back (R).
+struct Strand { float3 T, N, C; float sV, bV, nV, phi, R, back; };
+
+float3 across(float3 T, float3 N)
+{
+    const float3 c = float3(mad(T.y, N.z, -(T.z * N.y)), mad(T.z, N.x, -(T.x * N.z)), mad(T.x, N.y, -(T.y * N.x)));
+    return c * rsqrt(mad(c.z, c.z, mad(c.x, c.x, c.y * c.y)));
+}
+
+// The hair's lobes (0x3d18-0x40b4 of the hair program): thrown back, let through and thrown back inside, by the
+// title's tables along (0xd60) and around (0x760) the strand.
+void hair_lobe(uint ta, Strand s, float3 Ls, float rL, out float cphi, out float3 body, out float edge1)
+{
+    const float sL = mad(s.T.z, Ls.z, mad(s.T.x, Ls.x, s.T.y * Ls.y));
+    const float nL = mad(s.N.z, Ls.z, mad(s.N.x, Ls.x, s.N.y * Ls.y));
+    const float3 B = across(s.T, s.N);
+    const float bL = mad(B.z, Ls.z, mad(B.x, Ls.x, B.y * Ls.y));
+    cphi = clamp(mad(bL, s.bV, nL * s.nV) * rsqrt(max(asfloat(0x34000000u), mad(s.nV, s.nV, s.bV * s.bV) * mad(nL, nL, bL * bL))), -1.0f, 1.0f);
+    const float2 uvm = saturate(float2(mad(sL, 0.5f, 0.5f), mad(s.sV, 0.5f, 0.5f)));
+    float rm = 1.0f - rL;
+    rm = mad(0.75f, rL - rm, rm);
+    float rp = 1.0f - rm;
+    rp = mad(0.75f, rm - rp, rp);
+    Texture3D<float4> along = ResourceDescriptorHeap[view_slot(ta, 0xd60u)];
+    Texture3D<float4> around = ResourceDescriptorHeap[view_slot(ta, 0x760u)];
+    const float4 m0 = along.SampleLevel(s_clamp_lin, float3(uvm, rm), 0);
+    const float4 m1 = along.SampleLevel(s_clamp_lin, float3(uvm, rL), 0);
+    const float4 m2 = along.SampleLevel(s_clamp_lin, float3(uvm, rp), 0);
+    const float ax = saturate((s.sV * s.sV) * abs(s.sV)), az = saturate(mad(s.phi, 0.5f, 0.5f)), ay = saturate(mad(cphi, 0.5f, 0.5f));
+    const float3 n0 = around.SampleLevel(s_clamp_lin, float3(ax, mad(ay, asfloat(0x3ef7df7eu), asfloat(0x3f041041u)), az), 0).xyz;
+    const float3 n1 = around.SampleLevel(s_clamp_lin, float3(ax, asfloat(0x3ef7df7eu) * ay, az), 0).xyz;
+    const float cL = sqrt(saturate(mad(-sL, sL, 1.0f)));
+
+    const float third = asfloat(0x3eaa7efau), i2p = 0.15915494f;
+    const float n0x = mad(third, mad(asfloat(0x3ea2f983u), cL, -n0.x), n0.x);
+    const float n0z = mad(0.25f, cL - n0.z, n0.z);
+    const float n1y = mad(third, n0.y - n1.y, n1.y);
+    const float n1z = mad(0.25f, n0z - n1.z, n1.z);
+    const float n1x = mad(third, n0x - n1.x, n1.x);
+    // what each colour keeps: once through (tt), reflected once inside (tr), and more often (tm)
+    const float tr1 = 1.0f - s.R;
+    const float3 rc = s.R * s.C;
+    const float3 tt = (tr1 * tr1) * s.C;
+    const float3 tr = rc * tt;
+    const float3 tm = (rc * tr) * rcp(max(asfloat(0x38d1b717u), 1.0f - rc));
+    const float3 th = tt * s.back;
+    const float3 deep = ((((th * th) * (i2p * cL) + (i2p * s.R) * m2.x) + (i2p * m2.z) * tr) + (i2p * m2.w) * tm) + (i2p * m2.y) * tt;
+    const float3 mid = ((((m0.z * n0z) * tr + (n0x * s.R) * m0.x) + (i2p * m0.w) * tm) + (m0.y * n0.y) * tt);
+    body = ((((i2p * m1.w) * tm + (n1y * m1.y) * tt) + (n1z * m1.z) * tr) + (th * th) * deep) + mid * th;
+    edge1 = (m1.x * s.R) * n1x;
 }
 #endif
 
@@ -271,6 +416,30 @@ float3 water_sigma(uint ta, uint tb, float3 P)
 #include "tl_pbr_glint.hlsli"
 #endif
 
+// The light that water throws up (0x1470-0x1588): added to `dacc`, `wz` above the water's own level.
+float3 water_light(uint ta, uint tb, float3 N, float wz, float causA, float3 dacc)
+{
+    if (causA > 0.0f) {
+        float u = exp2(0.25f * log2(asfloat(0x3903126fu) * wz));
+        Texture1D<float4> t153 = ResourceDescriptorHeap[view_slot(ta, 0x1320)];
+        float3 lut = t153.SampleLevel(s_clamp_lin, u, 0).xyz;
+        Raw sun = raw_view(ta, A_SUNCB);
+        float s2 = ldf(sun, 0x54);
+        Raw vw = raw_view(tb, B_VIEW);
+        float4 v110 = ldf4(vw, 0x110), v12c = ldf4(vw, 0x12c);
+        float c = KPI * causA;
+        float tz = v110.z - (v110.z + v110.z);
+        float dl = saturate(mad(-tz, N.z, mad(-v110.x, N.x, -v110.y * N.y)));
+        float om = 1.0f - abs(0.0f - tz);
+        c = c * dl;
+        float o2 = om * om;
+        o2 = o2 * o2;
+        c = (asfloat(0x3ca3d70au) + (asfloat(0x3f7ae148u) * om) * o2) * c;
+        dacc = mad(float3((s2 * v12c.x) * lut.x, (s2 * v12c.y) * lut.y, (s2 * v12c.z) * lut.z), c, dacc);
+    }
+    return dacc;
+}
+
 PSOut tl_main(float4 frag)
 {
     const uint ta = ud[2].x;
@@ -286,10 +455,13 @@ PSOut tl_main(float4 frag)
     Raw fr = raw_view(ta, A_FRAME);
     uint2 dim61 = ld2(fr, 0x384);
     uint flags = ld1(fr, 0x70c);
-#ifdef TL_SHEEN
+#ifdef TL_SKIN
+    float4 gfa = tex2(ta, 0xfa0).Load(xy);
+    float2 g125 = gfa.zw;
+#elif defined(TL_SHEEN)
     float3 gfa = tex2(ta, 0xfa0).Load(xy).yzw;
     float2 g125 = gfa.yz;
-#elif defined(TL_GLINT)
+#elif defined(TL_GLINT) || defined(TL_TRANS) || defined(TL_SKIN) || defined(TL_HAIR)
     float3 gfa = tex2(ta, 0xfa0).Load(xy).yzw;
     float2 g125 = gfa.yz;
 #else
@@ -299,7 +471,7 @@ PSOut tl_main(float4 frag)
 #ifdef TL_SHEEN
     float4 c94w = tex2(ta, 0xbc0).Load(xy);
     float3 c94 = c94w.xyz;
-#elif defined(TL_GLINT)
+#elif defined(TL_GLINT) || defined(TL_TRANS) || defined(TL_SKIN) || defined(TL_HAIR)
     float4 c94w = tex2(ta, 0xbc0).Load(xy);
     float3 c94 = c94w.xyz;
 #else
@@ -383,8 +555,18 @@ PSOut tl_main(float4 frag)
     float pwx = P.x - wc.x, pwy = P.y - wc.y;
 
     // ---- subsurface profile, roughness, view (0x740-0x9a0) ----
-#ifndef TL_SHEEN
+#ifndef TL_LEAN
     float3 sss = sss_profile(ta, g73);
+#endif
+#ifdef TL_TRANS
+    float through = c94w.w;
+    if ((uint(255.0f * g73.w) & 31u) == 27u) through = float((uint(255.0f * c94w.w) >> 4) & 15u) * asfloat(0x3d888889u);
+    through = saturate(through * (1.0f - gfa.x));
+    const bool fz = through > 0.0f;
+    if (fz) {
+        const Back bk = back_terms(through);
+        if (bk.s44 > 0.0f) sss = sss * bk.w42; // (the lights' share alone uses it)
+    }
 #endif
 #ifdef TL_SHEEN
     // ---- cloth: sheen colour, roughness, fuzz (0x7c4-0x960, 0x974-0xa1c) ----
@@ -403,9 +585,34 @@ PSOut tl_main(float4 frag)
     }
     float rr = mad(sgl - rough0, smask, rough0);
 #else
+#if defined(TL_SKIN) || defined(TL_HAIR)
+    float rr = rough0;
+#else
     float4 f634 = ldf4(fr, 0x634);
     float rr = saturate(rough0 + f634.x);
     rr = mad(f634.z, f634.y - rr, rr);
+#endif
+#endif
+#ifdef TL_SKIN
+    // ---- the skin's second normal and roughness (0x500-0x764) ----
+    const float4 g13 = tex2(ta, 0x13c0).Load(xy);
+    const Skin sk = skin_bits(ta, fx, fy, c44.x, g13.x, gfa.x);
+    float3 N2 = N;
+    if (sk.two && (sk.b30 & 128u) == 0u) {
+        const float ga = mad(asfloat(0x3c810204u), float(sk.b30), -1.0f);
+        const float gb = mad(asfloat(0x3c810204u), float(uint(255.0f * gfa.y)), -1.0f);
+        float3 n = float3((ga + gb) * 0.5f, (ga - gb) * 0.5f, 0.0f);
+        n.z = (1.0f - abs(n.x)) - abs(n.y);
+        n *= rsqrt(dot(n, n));
+        const float sg = N.z >= 0.0f ? 1.0f : -1.0f;
+        const float t = rcp(sg + N.z);
+        const float sx = sg * N.x, ty = t * N.y, xy_ = ty * N.x;
+        N2 = float3(mad(mad(sx * N.x, t, -1.0f), n.x, mad(xy_, n.y, n.z * N.x)),
+                    mad(n.x * sg, xy_, mad(mad(ty, N.y, -sg), n.y, n.z * N.y)),
+                    mad(n.z, N.z, mad(n.x, sx, n.y * N.y)));
+    }
+    const float rough2 = g13.y;
+    const float mix2 = inmask ? 0.0f : skin_tone(ta, stencil, matid) * (1.0f - c94w.w);
 #endif
 #ifdef TL_GLINT
     // ---- glint state (0x510-0x5b4, 0xab0-0x1b94) ----
@@ -434,6 +641,47 @@ PSOut tl_main(float4 frag)
     float2 lc1d8 = asfloat(ld2(lcb, 0x1d8));
     m41 = max(m41, tex2(ta, 0x1400).Load(xy).x);
 
+#ifdef TL_HAIR
+    // ---- the strand: its normal, its direction, what its colour keeps (0x4cc-0x648, 0x878-0xc24) ----
+    // 0x13c0 .x holds the smaller part of the strand's direction in the surface, .y which part that is and the
+    // signs (bits 4 to 6), .zw the hair's own normal.
+    float3 Nh, T_h;
+    {
+        const float4 g13 = tex2(ta, 0x13c0).Load(xy);
+        const uint u = uint(255.0f * g13.y);
+        float2 o = mad(g13.zw, 2.0f, -1.0f);
+        const float oz2 = (1.0f - abs(o.x)) - abs(o.y), t2 = saturate(-oz2);
+        o += float2(o.x >= 0.0f ? -t2 : t2, o.y >= 0.0f ? -t2 : t2);
+        Nh = float3(o, oz2) * rsqrt(mad(oz2, oz2, mad(o.x, o.x, o.y * o.y)));
+        const float a = asfloat(0x3f3504f3u) * g13.x, b = sqrt(saturate(mad(-a, a, 1.0f)));
+        const bool sw = ((u >> 4) & 1u) == 1u;
+        float ca = sw ? a : b, sa_ = sw ? b : a;
+        if (((u >> 5) & 1u) == 1u) sa_ = -sa_;
+        if (((u >> 6) & 1u) == 1u) ca = -ca;
+        const float sg = N.z >= 0.0f ? 1.0f : -1.0f;
+        const float t = rcp(sg + N.z), sx = sg * N.x, ty = t * N.y, xy_ = ty * N.x;
+        T_h = float3(mad(xy_, ca, mad(sx * N.x, t, -1.0f) * sa_), mad(mad(ty, N.y, -sg), ca, (sa_ * sg) * xy_), mad(ca, N.y, sa_ * sx));
+    }
+    const float3 Nd = (stencil & 7u) == 5u ? N : Nh;
+    const float sV = mad(-Vr.z, T_h.z, mad(-Vr.x, T_h.x, -(Vr.y * T_h.y)));
+    const float3 B_h = across(T_h, N);
+    const float bV = mad(-Vr.z, B_h.z, mad(-Vr.x, B_h.x, -(Vr.y * B_h.y)));
+    const float nV = nvneg;
+    const float phiV = clamp(bV * rsqrt(max(asfloat(0x34000000u), mad(-sV, sV, 1.0f))), -1.0f, 1.0f);
+    const float hairK = c94w.w;
+    float hairR;
+    float3 hairC;
+    {
+        const float3 l = tex2(ta, 0x960).SampleLevel(s_clamp_lin, float2(saturate(sV * sV), 0.5f), 0).xyw;
+        hairR = mad(l.y - l.x, wdepth > 0.0f ? 1.0f : 0.0f, l.x);
+        const float3 lg2 = log2(max(asfloat(0x33d6bf95u), g73.xyz));
+        hairC = exp2((asfloat(0x3d43fe7du) * (lg2 * lg2)) * -l.z);
+    }
+    const float hairBack = mad(asfloat(0x3cda740eu), float(uint(255.0f * tex2(ta, 0x13c0).Load(xy).y) & 15u), 0.5f);
+    Strand strand;
+    strand.T = T_h; strand.N = N; strand.C = hairC; strand.R = hairR; strand.back = hairBack;
+    strand.sV = sV; strand.bV = bV; strand.nV = nV; strand.phi = phiV;
+#endif
     // ---- caustics (0xa88-0x146c) ----
     float causA = 0.0f, causB = 0.0f;
     if (!(lc1d8.y <= 0.0f && lc1d8.x <= 0.0f)) {
@@ -505,30 +753,23 @@ PSOut tl_main(float4 frag)
     }
 
     // ---- caustic light (0x1470-0x1588) ----
+#ifdef TL_HAIR
+    float3 dacc = 0.0f, sacc = 0.0f;
+    float tacc = 0.0f;
+    float3 hsun = 0.0f; // the sun's share, laid on the hair's colour with the lights'
+#else
     float3 dacc = 0.0f, tacc = 0.0f, sacc = 0.0f; // tacc is scaled by sss once after the loop
+#endif
 #ifdef TL_SUN
     #include "tl_pbr_sun.hlsli"
 #endif
-    if (causA > 0.0f) {
-        float wz = P.z - wc.z;
-        float u = exp2(0.25f * log2(asfloat(0x3903126fu) * wz));
-        Texture1D<float4> t153 = ResourceDescriptorHeap[view_slot(ta, 0x1320)];
-        float3 lut = t153.SampleLevel(s_clamp_lin, u, 0).xyz;
-        Raw sun = raw_view(ta, A_SUNCB);
-        float s2 = ldf(sun, 0x54);
-        Raw vw = raw_view(tb, B_VIEW);
-        float4 v110 = ldf4(vw, 0x110), v12c = ldf4(vw, 0x12c);
-        float c = KPI * causA;
-        float tz = v110.z - (v110.z + v110.z);
-        float dl = saturate(mad(-tz, N.z, mad(-v110.x, N.x, -v110.y * N.y)));
-        float om = 1.0f - abs(0.0f - tz);
-        c = c * dl;
-        float o2 = om * om;
-        o2 = o2 * o2;
-        c = (asfloat(0x3ca3d70au) + (asfloat(0x3f7ae148u) * om) * o2) * c;
-        dacc = mad(float3((s2 * v12c.x) * lut.x, (s2 * v12c.y) * lut.y, (s2 * v12c.z) * lut.z), c, dacc);
-    }
+#ifndef TL_HAIR // (hair's comes after the light loop)
+    dacc = water_light(ta, tb, N, P.z - wc.z, causA, dacc);
+#endif
 
+#ifdef TL_HAIR
+    dacc = hsun;
+#endif
     // ---- clustered lights (0x158c-0x39fc) ----
     Raw lr = raw_view(ta, A_LIGHTS);
     Texture3D<uint4> tcl = ResourceDescriptorHeap[view_slot(tb, B_CLUSTERS)];
@@ -557,7 +798,7 @@ PSOut tl_main(float4 frag)
 
     // ---- image-based terms (0x3a00-0x3cdc) ----
     // Values the loop does not read are loaded again here rather than kept through it.
-#ifdef TL_SHEEN
+#ifdef TL_LEAN
     const int3 xq = int3(int(0.5f + fx), int(0.5f + fy), 0); // x and y are not kept through the loop
 #else
     const int3 xq = xy;
@@ -565,7 +806,7 @@ PSOut tl_main(float4 frag)
     g73 = tex2(ta, 0x920).Load(xq, int2(0, 0));
     g125 = tex2(ta, 0xfa0).Load(xq, int2(0, 0)).zw;
     const uint matid2 = (uint(255.0f * g125.y) << 8) | uint(255.0f * g125.x);
-#ifdef TL_SHEEN
+#ifdef TL_LEAN
     {
         // ta >> 31 is 0: the camera terms are read and made again here rather than kept through the loop
         const float4 c2cq = ldf4(cam, 0x2cu + ((ta >> 31) << 4));
@@ -579,7 +820,13 @@ PSOut tl_main(float4 frag)
     Raw ex = raw_view(ta, A_EXPO);
     float2 expo = asfloat(ld2(ex, 0));
     float2 uvh = float2(c4c.x * (0.5f + fx), c4c.y * (0.5f + fy));
+#ifdef TL_SKIN
+    float3 sss = sss_profile(ta, g73);
+    float3 lut = tex2(ta, 0x1080).SampleLevel(s_clamp_tri, float2(nv, mad(skin_tone(ta, stencil, matid2), tex2(ta, 0x13c0).Load(xq, int2(0, 0)).y - rr, rr)), 0).xyz;
+    lut.z = 1.0f; // (skin is a plain Lambert surface)
+#else
     float3 lut = tex2(ta, 0x1080).SampleLevel(s_clamp_tri, float2(nv, rr), 0).xyz;
+#endif
     float3 gi = tex2(ta, 0x720).SampleLevel(s_clamp_point, uvh, 0).xyz;
     float3 sp = tex2(ta, 0xfc0).SampleLevel(s_clamp_lin, uvh, 0).xyz;
     float3 fdiff = f90 - F0;
@@ -608,6 +855,56 @@ PSOut tl_main(float4 frag)
     float3 amb = (expo.x * (((1.0f - espc) * lut.z) * sp)) * sbase;
     float3 env = mad(dfgB * shc, gg2, ((mad(il_, F0, 1.0f) * espc) * gg) * sbase);
 #else
+#ifdef TL_HAIR
+    float3 amb, env;
+    float edge;
+    {
+        // The hair's rim against what lies behind it, from the depths around (0xca8-0xfd0); its strength is the
+        // lower four bits of 0x13c0 .y.
+        const float2 wh = asfloat(ld2(cam, 0x44u));
+        const int2 lim = int2(wh) - 1;
+        const float at0 = abs(tex2(ta, 0xf80).Load(xq, int2(0, 0)).x);
+        Texture2D<float4> tdh = tex2(ta, 0xdc0);
+        const float wa = asfloat(0x3e56a461u), wb = asfloat(0x3ec0d22cu), wc_ = asfloat(0x3f2d37e1u);
+        static const int off[4] = { -2, -1, 1, 2 };
+        const float4 wo = float4(wa, wb, wb, wa), wi_ = float4(wb, wc_, wc_, wb);
+        float sum = 0.0f;
+        [unroll] for (uint j = 0u; j < 4u; ++j) {
+            const float4 w4_ = (j == 0u || j == 3u) ? wo : wi_;
+            [unroll] for (uint i = 0u; i < 4u; ++i)
+                sum += at0 >= tdh.Load(int3(max(min(xq.xy + int2(off[i], off[j]), lim), 0), 0)).x ? w4_[i] : 0.0f;
+        }
+        const uint u = uint(255.0f * tex2(ta, 0x13c0).Load(xq, int2(0, 0)).y);
+        edge = sqrt(saturate(asfloat(0x3e1c2652u) * sum) * (asfloat(0x3d888889u) * float(u & 15u)));
+    }
+    {
+        const float k = inmask ? asfloat(0x3bbf35bau) : asfloat(0x3d3e4dd8u);
+        const float f0 = max(0.5f, saturate(asfloat(0x41ac3006u) * F0.x)) * k, f9 = saturate(asfloat(0x42460000u) * k);
+        const float2 lh = tex2(ta, 0x1080).SampleLevel(s_clamp_tri, float2(nv, mad(rough0, 0.5f, 0.5f)), 0).xy;
+        const float al = max(asfloat(0x3a83126fu), rough0 * rough0);
+        float occ = mad(al, asfloat(0x3f266667u), asfloat(0x3f0ccccdu));
+        occ = mad(mad(al, asfloat(0x3e23d708u), asfloat(0x3fb33333u)) - occ, al, occ);
+        occ = mad(edge, asfloat(0x3fb33334u), asfloat(0x3e99999au)) * occ;
+        const float e = occ * mad(lh.x, f9 - f0, lh.y * f0);
+        const float thick = mad(-0.5f, (1.0f - hairR) + sqrt(saturate(mad(-sV, sV, 1.0f))), 1.0f);
+        const float g0x = tex2(ta, 0x1240).Load(xq, int2(0, 0)).x;
+        const float dk = mad(exp2((asfloat(0xc0e6d4cau) * g0x) * thick), asfloat(0x3f2e833eu), asfloat(0x3ea2f983u))
+                       * mad(edge, asfloat(0x3f68f5c3u), asfloat(0x3e47ae15u));
+        float3 gg = expo.x * gi;
+        const float glum = mad(asfloat(0x3d93a92au), gg.z, mad(asfloat(0x3e59999au), gg.x, asfloat(0x3f372474u) * gg.y));
+        gg = mad(mad(gi, -expo.x, glum), desat, gg);
+        amb = expo.x * ((dk * (1.0f - e)) * sp);
+        env = (e * mad(rcp(lh.y) + -1.0f, f0, 1.0f)) * gg;
+        // what the lights gave comes back through the hair's own colour (0x1c38-0x1c50, 0x3ef0-0x409c)
+        Texture3D<float4> many = ResourceDescriptorHeap[view_slot(ta, 0x9c0u)];
+        const float3 mc = float3(many.SampleLevel(s_clamp_lin, float3(g73.x, hairBack, rough0), 0).x,
+                                 many.SampleLevel(s_clamp_lin, float3(g73.y, hairBack, rough0), 0).x,
+                                 many.SampleLevel(s_clamp_lin, float3(g73.z, hairBack, rough0), 0).x);
+        dacc = dacc * (mc * rcp(max(asfloat(0x358637bdu), g73.xyz)));
+        dacc = water_light(ta, tb, Nd, P.z - wc.z, causA, dacc);
+    }
+    float3 sss = sss_profile(ta, g73) * (1.0f - hairR);
+#else
     float3 gg = expo.x * gi;
     float glum = mad(asfloat(0x3d93a92au), gg.z, mad(asfloat(0x3e59999au), gg.x, asfloat(0x3f372474u) * gg.y));
     float3 tdif = mad(-lut.x, fdiff, mad(-lut.y, F0, 1.0f)) * lut.z;
@@ -617,13 +914,19 @@ PSOut tl_main(float4 frag)
     gg = mad(gd, desat, gg);
     float3 env = (mad(il_, F0, 1.0f) * espc) * gg;
 #endif
+#endif
     uint fogsel = (stencil & 3u) == 1u ? 1u : 0u;
     if (!inmask) fogsel |= (ld1(mb, mat_row(ta, matid2) * 32u + 4u) >> 1) & 1u;
     if (fogsel != 0u) {
         Raw fg = raw_view(ta, A_FOG);
         float4 f90_ = ldf4(fg, 0x90), fa4 = ldf4(fg, 0xa4), f00 = ldf4(fg, 0);
         float f18 = ldf(fg, 0x18);
+#ifdef TL_HAIR
+        const float3 N = Nd;
+        float pw = exp2(f90_.w * log2(saturate(1.0f - clamp(mad(-Vr.z, N.z, mad(-Vr.x, N.x, -(Vr.y * N.y))), asfloat(0x38d1b717u), 1.0f))));
+#else
         float pw = exp2(f90_.w * log2(saturate(1.0f - nv)));
+#endif
         float tt3 = saturate(lin * rcp(f90_.x));
         float nz = saturate(fa4.z + N.z);
         tt3 = mad(f90_.z - f90_.y, tt3, f90_.y);
@@ -633,10 +936,17 @@ PSOut tl_main(float4 frag)
         amb = mad(kf, amb, amb);
         env = mad(kf, env, env);
     }
+#ifdef TL_SKIN
+    const Skin skq = skin_bits(ta, fx, fy, ldf(cam, 0x44), tex2(ta, 0x13c0).Load(xq, int2(0, 0)).x, tex2(ta, 0xfa0).Load(xq, int2(0, 0)).x);
+    const float pores = skq.two ? 1.0f : float(skq.b30 & 63u) * asfloat(0x3c820821u);
+    amb = pores * amb;
+    env = exp2(0.25f * log2(pores)) * env;
+#endif
     Raw ssr = raw_view(ta, A_SSRCB);
     float s14 = ldf(ssr, 0x228);
     float3 dsum = mad(amb, causB, amb + dacc);
     float3 ssum = env + sacc;
+#ifndef TL_HAIR // (hair has no such cone)
     if (!((stencil & 7u) == 6u || s14 <= 0.0f)) {
         float2 dimB = float2(ld2(lcb, 0x210));
         uint2 tc = uint2(dimB.x * uvh.x, dimB.y * uvh.y);
@@ -651,7 +961,7 @@ PSOut tl_main(float4 frag)
             bd *= rsqrt(mad(bd.z, bd.z, mad(bd.x, bd.x, bd.y * bd.y)));
             float rmx = max(asfloat(0x3dcccccdu), rr);
             float dd_ = rmx - bl;
-#ifdef TL_SHEEN
+#ifdef TL_LEAN
             const float vinvq = asfloat(asuint(vinv) | (asuint(0.5f + fx) >> 31));
             const float3 Vq = float3(vinvq * r0, vinvq * r1, vinvq * r2);
             const float dvnq = 2.0f * mad(Vq.z, N.z, mad(Vq.x, N.x, Vq.y * N.y));
@@ -672,6 +982,7 @@ PSOut tl_main(float4 frag)
             ssum = k8 * ssum;
         }
     }
+#endif
     float3 outc = ssum + sss * tacc;
     if (!inmask) {
         float s4_ = ldf(lcb, 0x1ec);
@@ -697,6 +1008,13 @@ PSOut tl_main(float4 frag)
 
     // ---- output (0x40b0-0x41e0) ----
     float l40 = ldf(lcb, 0x40);
+#ifdef TL_SKIN
+    // The light under the skin leaves without the skin's colour, which is laid on later (0x5184-0x52bc).
+    if (skq.prof != 0u) {
+        const uint how = ld1(raw_view(ta, A_SKIN), skq.prof * 48u + 32u);
+        dsum = dsum * (how == 2u ? sqrt(g73.xyz) : how == 1u ? (float3)1.0f : g73.xyz);
+    }
+#endif
     float dl2 = mad(asfloat(0x3d93a92au), dsum.z, mad(asfloat(0x3e59999au), dsum.x, asfloat(0x3f372474u) * dsum.y));
     float3 so = expo.y * outc;
     dsum = mad(dl2 - dsum, desat, dsum);
@@ -706,6 +1024,8 @@ PSOut tl_main(float4 frag)
     rt0.x = mad(expo.y, outc.x, Dd.x * g73.x);
     rt0.y = mad(expo.y, outc.y, Dd.y * g73.y);
     rt0.z = mad(expo.y, outc.z, Dd.z * g73.z);
+#elif defined(TL_SKIN)
+    rt0.xyz = skq.prof != 0u ? so : mad(Dd, g73.xyz, so);
 #else
     rt0.x = mad(Dd.x, g73.x, so.x);
     rt0.y = mad(Dd.y, g73.y, so.y);
@@ -717,5 +1037,8 @@ PSOut tl_main(float4 frag)
     PSOut o;
     o.rt0 = rt0;
     o.rt1 = ((hy << 7) & 0x3ff000u) | ((hx << 17) & 0xffc00000u) | ((hz >> 3) & 0xffcu);
+#ifdef TL_SKIN
+    o.rt1 |= skq.prof != 0u ? 1u : 0u;
+#endif
     return o;
 }

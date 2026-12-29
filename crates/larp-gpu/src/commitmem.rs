@@ -162,12 +162,21 @@ pub(crate) fn refused() -> bool {
 static SHORT: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 /// Memory of `size` bytes was refused: noted where it was for want of commit, and not of the
-/// card's memory. Allocates nothing.
+/// card's memory; for a crash record too. Allocates nothing.
 pub(crate) fn note_short(size: u64) {
+    note_ask(size, true);
+}
+
+/// [`note_short`]; not `refused`: the ask was not made, to leave the driver its part, and no crash
+/// record says that Windows refused it.
+pub(crate) fn note_ask(size: u64, refused: bool) {
     if let Some([left, limit, _]) = read_system()
         && crate::shortmem::lacks_commit(size, left)
     {
         noted_short(left, limit);
+        if refused {
+            larp_core::refused::memory(size, left);
+        }
     }
 }
 

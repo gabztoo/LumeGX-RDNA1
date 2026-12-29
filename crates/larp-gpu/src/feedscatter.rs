@@ -151,9 +151,9 @@ fn push_run(table: &mut Vec<[u32; 4]>, run: Copy) {
 /// one dword commute). Sources are read by dwords, a byte at a time.
 pub(crate) const SCATTER: &str = r#"
 cbuffer Batch : register(b0) { uint first; };
-StructuredBuffer<uint4> runs : register(t0);
-StructuredBuffer<uint> src : register(t1);
-RWStructuredBuffer<uint> dst : register(u0);
+StructuredBuffer<uint4> runs : register(t0); // reach: (first + group_x) * 16
+StructuredBuffer<uint> src : register(t1); // reach: by its records
+RWStructuredBuffer<uint> dst : register(u0); // reach: by its records
 
 uint src_byte(uint s) { return (src[s >> 2] >> ((s & 3) * 8)) & 0xFF; }
 
@@ -255,6 +255,8 @@ fn make_pipe() -> windows::core::Result<Pipe> {
     // SAFETY: the blob's own bytes; a live root signature.
     let pso = unsafe {
         let bytes = std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
+        #[cfg(any(test, feature = "diagnostics"))]
+        crate::rootbounds::compiled(SCATTER, "main", "cs_5_1", bytes);
         host.device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
             pRootSignature: std::mem::transmute_copy(&root),
             CS: D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() },

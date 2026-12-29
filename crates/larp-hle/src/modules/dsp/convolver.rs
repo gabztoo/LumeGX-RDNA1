@@ -495,6 +495,10 @@ impl Work {
 /// and of those the ones a sound thread was at; since the last [`take_parts`].
 static PARTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
+/// Parts a sound thread failed at. After [`FAILURES_MOST`] the title's thread computes them all.
+static FAILURES: AtomicU64 = AtomicU64::new(0);
+const FAILURES_MOST: u64 = 8;
+
 fn count(i: usize, n: u64) {
     PARTS[i].fetch_add(n, Ordering::Relaxed);
 }
@@ -517,14 +521,26 @@ impl Part {
             return;
         };
         let started = Instant::now();
-        #[cfg(target_arch = "x86_64")]
-        // SAFETY: the processor has both.
-        let done = if fast() { unsafe { work.sum_up_avx2() } } else { work.sum_up::<false>() };
-        #[cfg(not(target_arch = "x86_64"))]
-        let done = work.sum_up::<false>();
-        if done {
-            count(0, 1);
-            count(1, started.elapsed().as_nanos() as u64);
+        // A failure ends this part alone, not the thread with all its voices: the part's products
+        // are still there, and the title's thread sums them.
+        let done = larp_core::caught::run(|| {
+            #[cfg(target_arch = "x86_64")]
+            if fast() {
+                // SAFETY: the processor has both.
+                return unsafe { work.sum_up_avx2() };
+            }
+            work.sum_up::<false>()
+        });
+        match done {
+            Ok(true) => {
+                count(0, 1);
+                count(1, started.elapsed().as_nanos() as u64);
+            }
+            Ok(false) => {}
+            Err(said) => {
+                crate::modules::sound::say_failure("an echo computed ahead", 0, &said);
+                FAILURES.fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
 
@@ -696,7 +712,7 @@ impl Convolver {
             output.fill(0.0);
         }
         work.fill(self.head, &self.ring, &self.heard, &self.response);
-        let worth = work.pairs.len() >= WORTH;
+        let worth = work.pairs.len() >= WORTH && FAILURES.load(Ordering::Relaxed) < FAILURES_MOST;
         drop(work);
         if worth {
             ahead.handed = !part.queued.enter() || ahead.pool.echo(part);

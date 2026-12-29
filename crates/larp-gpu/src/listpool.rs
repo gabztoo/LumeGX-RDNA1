@@ -104,12 +104,17 @@ pub(crate) fn line() -> String {
     let hosts = crate::host::ALIVE[0].load(Relaxed);
     let kept = crate::list::idle_lists() as u64;
     let when = if early() { "sent" } else { "landed" };
+    let [help, free] = crate::host::help_longest();
     format!(
         "command list objects (given back when {when}): {alive} alive, {idle} idle, {recording} recording, {} recorded and \
          to be sent or in flight; the layer's own beside them {ahead} for sends ahead and {copies} of the copy queue. Host \
          lists {hosts}: {kept} idle, {flights} in flight, {landed} landed and not given back yet, {} with the title's lists \
-         or the layer's",
+         or the layer's; since the start {} given back by the submitting thread (LARP_LAND_HELP; the longest call {help:.1} ms), \
+         {free:.1} ms the longest that lists' scratch memory took to free, on any thread, and {} draws and dispatches \
+         left out for want of a descriptor slot",
         alive.saturating_sub(idle + recording),
         hosts.saturating_sub(kept + flights + landed),
+        crate::host::helped(),
+        crate::slotsout::left(),
     )
 }

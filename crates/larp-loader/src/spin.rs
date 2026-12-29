@@ -577,6 +577,7 @@ mod threads {
             let mut c = Aligned(unsafe { std::mem::zeroed() });
             c.0.ContextFlags = CONTEXT_FULL_AMD64;
             let mut spin = None;
+            let Some(held) = crate::stacks::may_suspend() else { continue };
             // SAFETY: suspends, reads, perhaps changes and resumes a thread that is not this one.
             // Nothing here waits for a lock it may hold: `judge` allocates, but only for a thread
             // that stands in the title's own code, in none of the heap's.
@@ -596,6 +597,7 @@ mod threads {
                 }
                 ResumeThread(t.0);
             }
+            drop(held);
             if let Some(spin) = spin {
                 found.push((*id, crate::stacks::name_of(t.0), spin));
             }

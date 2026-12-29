@@ -20,13 +20,14 @@
 //! frame itself, the distances of detail among it, stays that of its own view.
 //!
 //! The call is redirected before the title runs, as the layer's other hooks
-//! are. At 100% the routine returns at once and nothing of the title's is
+//! are. At the title's own width the routine returns at once and nothing of the title's is
 //! read or changed. `LARP_FIELD_OF_VIEW=off` leaves the redirection out, as
 //! does another build of the title; the option has no row then ([`left_out`]).
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
+use larp_game::settings::OWN_VIEW;
 use larp_loader::callhook::{self, Regs};
 
 /// The first 16 hex digits of build 1.0.2.1's BLAKE3 hash.
@@ -37,8 +38,8 @@ const VIEWPORT_FROM_FRAME: usize = 0x0087_4e80;
 /// The vertical field of view in a camera's frame, degrees (`f32`).
 const FRAME_FOV: u64 = 0x50;
 
-/// The title's normal view on foot, vertical degrees: 79 across at 16:9,
-/// which the option's percentages are of.
+/// The title's normal view on foot, vertical degrees: 78.7 across at 16:9,
+/// which the option's step [`OWN_VIEW`] stands for.
 const NORMAL: f32 = 49.55;
 /// From here down the title aims or looks through a scope (33 and less):
 /// its view is left alone. Between here and [`FULL`] the change grows from
@@ -48,7 +49,7 @@ const FULL: f32 = 44.0;
 /// The title's own limits of a camera's field of view, degrees.
 const TITLES: std::ops::RangeInclusive<f32> = 1.0..=130.0;
 
-/// The option's value, `f32` bits.
+/// The width of the view as a part of the title's, `f32` bits.
 static CHOSEN: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
 /// Whether the view last seen in play was one to change: held while a menu
 /// or the map is up.
@@ -64,10 +65,37 @@ thread_local! {
     static UNDER_WAY: RefCell<Vec<(u64, u64, f32)>> = const { RefCell::new(Vec::new()) };
 }
 
-/// The option's value (`crate::settings`): the width of the view as a part
-/// of the title's, 1 (or `None`) its own.
-pub fn set(value: Option<f32>) {
-    CHOSEN.store(value.unwrap_or(1.0).to_bits(), Ordering::Release);
+/// The option's value (`crate::settings`): the width of the view on foot,
+/// degrees across at 16:9; [`OWN_VIEW`] (or `None`) the title's own.
+pub fn set(degrees: Option<f32>) {
+    CHOSEN.store(degrees.map_or(1.0, part).to_bits(), Ordering::Release);
+}
+
+/// The title's normal view on foot, degrees across at 16:9.
+fn normal_across() -> f32 {
+    2.0 * ((NORMAL.to_radians() / 2.0).tan() * 16.0 / 9.0).atan().to_degrees()
+}
+
+/// What part of the title's own width `degrees` are.
+fn part(degrees: f32) -> f32 {
+    if degrees == OWN_VIEW as f32 { 1.0 } else { degrees / normal_across() }
+}
+
+/// A width as versions before 1.0.17 had it, a part of the title's (`115%` or
+/// `1.15`, from 90% to 130%), in degrees; `None` for any other text.
+pub(crate) fn of_part(text: &str) -> Option<f64> {
+    let text = text.trim();
+    let part = match text.strip_suffix('%') {
+        Some(n) => n.trim().parse::<f64>().ok()? / 100.0,
+        None => text.parse::<f64>().ok()?,
+    };
+    (0.9..=1.3).contains(&part).then(|| if part == 1.0 { OWN_VIEW } else { part * f64::from(normal_across()) })
+}
+
+/// The value of `LARP_FIELD_OF_VIEW`: degrees from 70 to 105, or a part.
+pub(crate) fn degrees(text: &str) -> Option<f64> {
+    let whole = || text.trim().parse::<f64>().ok().filter(|v| (70.0..=105.0).contains(v));
+    whole().or_else(|| of_part(text))
 }
 
 fn chosen() -> f32 {
@@ -196,7 +224,17 @@ mod tests {
 
     fn choices() -> impl Iterator<Item = f32> {
         let setting = SETTINGS.iter().find(|s| s.target == Target::FieldOfView).expect("the option");
-        setting.choices.iter().map(|c| c.value as f32)
+        setting.choices.iter().map(|c| part(c.value as f32))
+    }
+
+    #[test]
+    fn a_width_is_degrees_and_an_older_part_still_counts() {
+        assert_eq!((part(80.0), of_part("100%"), of_part("1"), of_part("1.0")), (1.0, Some(80.0), Some(80.0), Some(80.0)));
+        assert!((of_part("130%").unwrap() - 102.3).abs() < 0.1);
+        assert_eq!((degrees("70"), degrees(" 92.5 "), degrees("105"), degrees("100%")), (Some(70.0), Some(92.5), Some(105.0), Some(80.0)));
+        for text in ["69", "106", "80%", "131%", "0", "NaN", "wide", ""] {
+            assert_eq!(degrees(text), None, "{text}");
+        }
     }
 
     #[test]
@@ -252,7 +290,7 @@ mod tests {
         assert!(is_off(" OFF ") && !is_off("100%") && !is_off("0.9"));
     }
 
-    /// At 100% the routine does not even look at the registers.
+    /// At the title's own width the routine does not even look at the registers.
     #[test]
     fn at_100_percent_the_routine_touches_nothing() {
         assert_eq!(chosen(), 1.0);

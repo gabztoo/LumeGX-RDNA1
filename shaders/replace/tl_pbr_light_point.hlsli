@@ -3,7 +3,7 @@
     float u = sgn_sqrt_u(NL);
     float ratio = r2l * rcp(d2);
     float cTn = mad(-T.z, Ln.z, -mad(T.x, Ln.x, T.y * Ln.y));
-#ifdef TL_SHEEN
+#ifdef TL_BACK
     float2 lut2 = tex2(ta, 0xc80).SampleLevel(s_clamp_lin, float2(u, lut_v(ratio)), 0).xy;
     float lutv = lut2.x;
 #else
@@ -26,7 +26,7 @@
     lo_.df = dI * lutv;
     lo_.gate = dI;
     lo_.invls = il2;
-#ifdef TL_SHEEN
+#ifdef TL_BACK
     // fuzz: the sphere's point nearest the view ray (0x3020-0x3098)
     lo_.fa = dI * lut2.y;
     if (fz) {
@@ -36,6 +36,14 @@
         float3 f = float3(mad(kf, ef.x, Lv.x), mad(kf, ef.y, Lv.y), mad(kf, ef.z, Lv.z));
         const float3 lf = f * rsqrt(mad(f.z, f.z, mad(f.x, f.x, f.y * f.y)));
         lo_.vdlf = mad(-Vr.z, lf.z, mad(-Vr.x, lf.x, -Vr.y * lf.y));
+    }
+#endif
+#ifdef TL_SKIN
+    if (lobe2) {
+        float LR2 = mad(Lv.z, R2.z, mad(Lv.x, R2.x, Lv.y * R2.y));
+        float3 e2_ = LR2 * R2 - Lv;
+        float3 l2_ = saturate(rsqrt(dot(e2_, e2_)) * s70) * e2_ + Lv;
+        lo_.ls2 = l2_ * rsqrt(dot(l2_, l2_));
     }
 #endif
     if (texA != 0u) {

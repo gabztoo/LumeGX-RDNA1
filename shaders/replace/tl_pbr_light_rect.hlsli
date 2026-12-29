@@ -80,7 +80,7 @@ if (dDL < -0.0f) {
     float d82 = mad(a81, f78, mad(a85, f89, a82 * f88));
     float d63 = mad(f78, e68, mad(f89, e74, f88 * e63));
     float om = (((acos_neg(d80) + asfloat(0xc0c90fdbu)) + acos_neg(d77)) + acos_neg(d82)) + acos_neg(d63);
-#ifdef TL_SHEEN
+#ifdef TL_BACK
     // the corner dots are kept raw; their parts in front of and behind the surface are taken here
     float csum = ((saturate(r1) + saturate(r3)) + saturate(r0)) + saturate(r2_);
     const float fsum = ((saturate(-r1) + saturate(-r3)) + saturate(-r0)) + saturate(-r2_);
@@ -91,7 +91,7 @@ if (dDL < -0.0f) {
     float dI = (inten0 * A) * max(0.0f, om);
     lo_.df = (asfloat(0x3d22f983u) * dI) * csum;
     lo_.gate = dI;
-#ifdef TL_SHEEN
+#ifdef TL_BACK
     // fuzz: the corners behind the surface (0x3750-0x39c4)
     lo_.fa = (asfloat(0x3da2f983u) * dI) * fsum;
 #endif
@@ -111,7 +111,7 @@ if (dDL < -0.0f) {
     float cl = saturate(mad(D.z, -lo_.ls.z, -mad(D.x, lo_.ls.x, D.y * lo_.ls.y)));
     lo_.sa = ((iq * iq) * A) * cl;
     lo_.invls = iq;
-#ifdef TL_SHEEN
+#ifdef TL_BACK
     // fuzz: the rectangle's point nearest the view ray (0x39d8-0x3aa8)
     if (fz) {
         float fd = saturate(mad(mad(D.z, Vr.z, mad(D.x, Vr.x, D.y * Vr.y)), asfloat(0x3f8ccccdu), asfloat(0x3e4ccccdu))) + asfloat(0x3a83126fu);
@@ -123,6 +123,15 @@ if (dDL < -0.0f) {
         float3 f = float3(mad(Bv.x, fw, mad(T.x, fu, Lv.x)), mad(Bv.y, fw, mad(T.y, fu, Lv.y)), mad(Bv.z, fw, mad(T.z, fu, Lv.z)));
         const float3 lf = f * rsqrt(mad(f.z, f.z, mad(f.x, f.x, f.y * f.y)));
         lo_.vdlf = mad(-Vr.z, lf.z, mad(-Vr.x, lf.x, -Vr.y * lf.y));
+    }
+#endif
+#ifdef TL_SKIN
+    if (lobe2) {
+        float d2_ = asfloat(0x3a83126fu) + saturate(dot(D, R2));
+        float3 r2p = R2 - D * d2_;
+        float3 h2_ = r2p * (dDL * rcp(dot(D, r2p))) + (P - C);
+        float3 l2_ = Bv * med3(dot(Bv, h2_), nh, s77) + (T * med3(dot(T, h2_), nw, s70) + Lv);
+        lo_.ls2 = l2_ * rsqrt(asfloat(0x358637bdu) + dot(l2_, l2_));
     }
 #endif
     if (texA != 0u) {

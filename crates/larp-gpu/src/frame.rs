@@ -14,7 +14,13 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use windows::Win32::Graphics::Dxgi::{DXGI_FRAME_STATISTICS, IDXGISwapChain3};
+
 use crate::object::{HRESULT, S_FALSE, S_OK, This};
+
+mod pace;
+use pace::{Pace, Said, Screen};
+pub mod real;
 
 /// What a wait returns when its time is up first.
 const TIMEOUT: HRESULT = S_FALSE;
@@ -28,7 +34,7 @@ const SIXTIETH: Duration = Duration::from_micros(16_667);
 struct Clock {
     start: Instant,
     interval: Duration,
-    /// The interval the title asked for, before its frame-rate cap ([`floor`]).
+    /// The interval the title asked for, before its frame-rate cap ([`paced`]).
     asked: Duration,
     /// The tick number at `start` (ticks go on across interval changes).
     first: u64,
@@ -38,8 +44,10 @@ static CLOCK: Mutex<Option<Clock>> = Mutex::new(None);
 /// The title's frame-rate cap (its settings' `video.frameRateLimit`), 0 while not known or none.
 static RATE: AtomicU32 = AtomicU32::new(0);
 static FRAME: AtomicU64 = AtomicU64::new(0);
-/// When the last blocking wait for each kind of event ended, for even pacing ([`even_pacing`]).
-static ENDED: Mutex<[Option<Instant>; 3]> = Mutex::new([None; 3]);
+/// The title's blocking waits by kind of event, for even pacing ([`even_pacing`]).
+static PACER: Mutex<Option<Pacer>> = Mutex::new(None);
+/// The flip event's kind: the title waits for it before each present.
+const FLIP: u32 = 2;
 
 /// The title's blocking waits end at least one interval apart, never sooner to catch up
 /// (see [`wait`]). `LARP_EVEN_PACING=0` turns it off. (After Zelbrad/VIda-LARP 6426a77.)
@@ -54,29 +62,164 @@ fn even_pacing() -> bool {
     })
 }
 
-/// When the next wait may end: one interval after the last one's `ended`, or `now` where that
-/// has passed.
-fn even_end(ended: Option<Instant>, now: Instant, interval: Duration) -> Instant {
-    ended.map_or(now, |at| (at + interval).max(now))
+struct Pacer {
+    waits: [Pace; 3],
+    screen: Screen,
+    /// When the last blocking flip wait began, and how long after such a one the card was done
+    /// with the picture (`None`: not known).
+    began: Option<Instant>,
+    lag: Option<Duration>,
+    /// Asked of the swap chain until it proves slow.
+    asks: crate::shown::Asks,
+    /// Since the last line: when that was, frames, those held over the cap, and for how long.
+    line: Option<Instant>,
+    frames: u32,
+    held: (u32, Duration),
 }
 
-/// What a wait that ended `now` is taken to have ended at: the time it was `due`, where it is
-/// only the sleep that ran a little over (that does not add up), else now.
-fn even_ended(due: Instant, now: Instant) -> Instant {
-    if now.saturating_duration_since(due) < Duration::from_millis(2) { due } else { now }
+/// `LARP_FRAME_PACER=1`: the two rules of [`pace`] beside the cap. Off by default.
+fn pacer_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::fgcar::opt_in("LARP_FRAME_PACER", std::env::var_os("LARP_FRAME_PACER").as_deref()) && even_pacing();
+        if on {
+            tracing::info!("frame pacer: on (LARP_FRAME_PACER)");
+        }
+        on
+    })
+}
+
+/// Generated pictures are spaced by who makes them: the pacer stands aside.
+fn generating() -> bool {
+    crate::dlssfg::running().is_some() || crate::xefg::presents() || crate::fsrfg::proxy() || crate::optiscaler::holds()
+}
+
+fn pacer<T>(ask: impl FnOnce(&mut Pacer) -> T) -> T {
+    let mut pacer = PACER.lock().unwrap_or_else(|e| e.into_inner());
+    ask(pacer.get_or_insert_with(|| Pacer {
+        waits: Default::default(),
+        screen: Screen::new(),
+        began: None,
+        lag: None,
+        asks: Default::default(),
+        line: None,
+        frames: 0,
+        held: (0, Duration::ZERO),
+    }))
+}
+
+impl Pacer {
+    /// When the blocking wait for `kind` that begins `now` may end, by the cap's `interval`.
+    fn due(&mut self, kind: u32, now: Instant, interval: Duration, paced: bool) -> Instant {
+        let wait = &mut self.waits[slot(kind)];
+        if !paced {
+            if kind == FLIP {
+                (self.began, self.lag) = (None, None);
+            }
+            return wait.due(now, interval, None);
+        }
+        self.began = Some(now);
+        let tied = self.screen.whole(interval).map_or(interval, |(_, whole)| whole);
+        let end = wait.due(now, tied, Some(self.lag.unwrap_or(Duration::MAX)));
+        self.frames += 1;
+        if wait.held() {
+            self.held = (self.held.0 + 1, self.held.1 + (end - now));
+        }
+        end
+    }
+
+    /// Every half minute what it did.
+    fn line(&mut self, now: Instant, interval: Duration) {
+        if now.saturating_duration_since(*self.line.get_or_insert(now)) < Duration::from_secs(30) {
+            return;
+        }
+        let ms = |d: Duration| d.as_secs_f64() * 1e3;
+        tracing::info!(
+            "frame pacer: {} frames, {} held {:.1} ms on average; the card done {:.1} ms after a frame's wait began; {}; \
+             {} pictures stood too long or too short, the phase moved {} times",
+            self.frames,
+            self.held.0,
+            ms(self.held.1) / f64::from(self.held.0.max(1)),
+            self.lag.map_or(0.0, ms),
+            self.screen.whole(interval).map_or("not tied to the screen".to_owned(), |(n, whole)| format!(
+                "tied to the screen, {n} refreshes a frame, {:.3} ms",
+                ms(whole)
+            )),
+            self.screen.uneven,
+            self.screen.moves,
+        );
+        (self.line, self.frames, self.held) = (Some(now), 0, (0, Duration::ZERO));
+        (self.screen.uneven, self.screen.moves) = (0, 0);
+    }
+}
+
+/// When the wait before the present being made began, for [`card_done`]; `None` without the pacer.
+pub(crate) fn wait_began() -> Option<Instant> {
+    if pacer_on() { pacer(|p| p.began) } else { None }
+}
+
+/// The card is done with the picture whose wait began at `began`.
+pub(crate) fn card_done(began: Instant) {
+    let lag = began.elapsed();
+    pacer(|p| p.lag = Some(lag));
+}
+
+/// A picture of the title's own was presented by `chain`: what that says of the screen.
+pub(crate) fn presented(chain: &IDXGISwapChain3) {
+    crate::cachehalf::each_frame();
+    if !pacer_on() {
+        return;
+    }
+    // (By what the wait before it went by: the title's clock alone where the real frame cap does not hold.)
+    let interval = if real::holds() { flip_interval() } else { clock_interval() };
+    let now = Instant::now();
+    pacer(|p| {
+        p.line(now, interval);
+        if p.asks.over || crate::tearing::presents() || generating() {
+            p.screen.forget();
+            return;
+        }
+        let mut said = DXGI_FRAME_STATISTICS::default();
+        // (The call alone: not the lock, nor the line above.)
+        let asked = Instant::now();
+        // SAFETY: our swap chain and a local to write; the call waits for nothing.
+        let told = unsafe { chain.GetFrameStatistics(&mut said) }.is_ok() && said.SyncQPCTime != 0;
+        let took = asked.elapsed();
+        if p.asks.asked(took, true).is_some() {
+            tracing::info!("frame pacer: the swap chain is slow to say what is on the screen, so it is not asked again");
+        }
+        if !told {
+            return;
+        }
+        let said = Said {
+            picture: said.PresentCount,
+            shown: said.PresentRefreshCount,
+            refresh: said.SyncRefreshCount,
+            at_us: said.SyncQPCTime as f64 / crate::shown::counter_ticks_a_us(),
+        };
+        let wait = &mut p.waits[slot(FLIP)];
+        let each = p.screen.whole(interval).filter(|_| wait.steady()).map(|(each, _)| each);
+        let later = p.screen.said(said, each);
+        wait.later(later);
+    });
 }
 
 fn clock() -> std::sync::MutexGuard<'static, Option<Clock>> {
     CLOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// The interval for one the title asked for under a cap of `rate` frames a second: never shorter
-/// than the cap's own frame. The title counts in whole refreshes of the display, so on the 60 Hz
-/// one it is given a cap of 40 comes out as one refresh, 16.7 ms (it takes three of a 120 Hz
-/// one's). The least step of its game clock is still 1/40 s, so its frames must not come faster.
-fn floor(asked: Duration, rate: u32) -> Duration {
+/// The interval for one the title asked for under a cap of `rate` frames a second: up to 60 the
+/// cap's own frame, whatever was asked. The title asks wrongly in two cases. It counts in whole
+/// refreshes of the display, so on the 60 Hz one it is given a cap of 40 comes out as one refresh,
+/// 16.7 ms, while the least step of its game clock is 1/40 s. And after a change of the cap it asks
+/// for the interval of the cap before, and stays there: each present carries the rate its frame
+/// began with and the refreshes a frame as they are now (255: to be worked out), so the first one
+/// after the change works them out from the old rate and keeps them (0x140cd746f, 0x14247ab10).
+/// From 30 to 60 it stayed at 33.3 ms until another cap was picked.
+fn paced(asked: Duration, rate: u32) -> Duration {
     match rate {
         0 | 1000.. => asked,
+        1..=60 => Duration::from_micros(u64::from((1_000_000 + rate / 2) / rate)),
         r => asked.max(Duration::from_micros(1_000_000 / u64::from(r))),
     }
 }
@@ -92,15 +235,15 @@ pub fn set_rate(rate: u32) {
     }
 }
 
-/// The cap in frames a second, for the log (0: not told yet).
+/// The cap in frames a second, for the log (0: not told yet): the lower of the title's and [`real`]'s.
 pub(crate) fn cap() -> u32 {
-    RATE.load(Ordering::Relaxed)
+    real::lower(RATE.load(Ordering::Relaxed))
 }
 
 /// Starts the clock anew at the interval for `asked`, after the last tick handed out.
 fn restart(asked: Duration) {
     let rate = RATE.load(Ordering::Relaxed);
-    let interval = floor(asked, rate);
+    let interval = paced(asked, rate);
     tracing::info!(?interval, ?asked, cap = rate, "frame interval: asked by the title");
     let first = LAST.iter().map(|t| t.load(Ordering::Relaxed)).max().unwrap_or(0);
     *clock() = Some(Clock { start: Instant::now(), interval, asked, first });
@@ -128,6 +271,11 @@ fn clock_interval() -> Duration {
     clock().as_ref().map_or(SIXTIETH, |c| c.interval)
 }
 
+/// The interval between two presents: the clock's, or that of the real frame cap ([`real`]) where it is longer.
+fn flip_interval() -> Duration {
+    real::over(clock_interval())
+}
+
 /// Device method: events are scheduled at every tick.
 pub(crate) extern "system" fn schedule(
     _: This,
@@ -137,6 +285,12 @@ pub(crate) extern "system" fn schedule(
     _flags: u32,
 ) -> HRESULT {
     S_OK
+}
+
+/// A frame begins in a test, which waits for none.
+#[cfg(test)]
+pub(crate) fn pass_for_test() {
+    FRAME.fetch_add(1, Ordering::Relaxed);
 }
 
 /// Frames begun so far (frame waits that ended).
@@ -163,7 +317,7 @@ fn next_tick(kind: u32) -> (u64, Duration) {
     let mut clock = clock();
     let c = clock.get_or_insert_with(|| Clock {
         start: Instant::now(),
-        interval: floor(SIXTIETH, RATE.load(Ordering::Relaxed)),
+        interval: paced(SIXTIETH, RATE.load(Ordering::Relaxed)),
         asked: SIXTIETH,
         first: 0,
     });
@@ -195,9 +349,11 @@ pub(crate) extern "system" fn wait(
     let _zones = crate::submitzones::enter(crate::submitzones::Place::FrameWait);
     let origin = kind == ORIGIN;
     let (mut tick, mut wait) = next_tick(kind);
-    let limit = Duration::from_millis(u64::from(timeout_ms));
+    let mut limit = Duration::from_millis(u64::from(timeout_ms));
+    // (Looked at once: a change of the cap meanwhile counts from the next wait.)
+    let each = clock_interval();
     // A poll: its time is up before the clock's next tick can come.
-    let _timed = crate::framewaits::call(if limit < clock_interval() {
+    let _timed = crate::framewaits::call(if limit < each {
         crate::framewaits::Call::EventPoll
     } else {
         crate::framewaits::Call::EventWait
@@ -208,7 +364,9 @@ pub(crate) extern "system" fn wait(
     // 730 ms frame (one run: "2.0 frame waits sleeping 16.8 ms"). Polls (a
     // time-out shorter than a tick) answer as before.
     // (The title polls the origin and blocks on the flip before each present: that one paces it.)
-    let even = even_pacing() && limit >= clock_interval();
+    // (The real frame cap is held here too, whatever the pacing.)
+    let capped = kind == FLIP && real::holds();
+    let even = (even_pacing() || capped) && limit >= each;
     let mut due = None;
     if even {
         // Even pacing: this wait ends one interval after the last one, or at once if it is
@@ -216,9 +374,21 @@ pub(crate) extern "system" fn wait(
         // to catch up (presents 14 ms apart after 45 ms ones at a 33 ms cap): over the
         // player's cap for that moment, and a judder with frame generation.
         let now = Instant::now();
-        let end = even_end(ENDED.lock().unwrap_or_else(|e| e.into_inner())[slot(kind)], now, clock_interval());
+        let interval = if capped { real::over(each) } else { each };
+        let paced = kind == FLIP && pacer_on() && !generating();
+        let mut end = pacer(|p| p.due(kind, now, interval, paced));
+        if paced && end - now > limit {
+            // (The title's own time-out goes before a hold.)
+            // Keep the absolute deadline when the cap allows a longer wait.
+            end = end.min(now + if capped { limit.max(interval) } else { limit });
+        }
         due = Some(end);
         wait = end - now;
+        if capped {
+            // The title's time-out is for its own cap.
+            limit = limit.max(wait);
+            real::waited(wait, interval);
+        }
     } else if limit >= wait
         && tick > last(kind).load(Ordering::Relaxed) + 1
     {
@@ -226,6 +396,9 @@ pub(crate) extern "system" fn wait(
         wait = Duration::ZERO;
     }
     crate::framewaits::slept(wait.min(limit).as_micros() as u64);
+    if !origin {
+        crate::inputage::slept(wait.min(limit).as_micros() as u64);
+    }
     crate::stutter::add(crate::stutter::Work::Pacing, wait.min(limit).as_micros() as u64);
     let hr = if wait > limit {
         std::thread::sleep(limit);
@@ -234,7 +407,7 @@ pub(crate) extern "system" fn wait(
         std::thread::sleep(wait);
         last(kind).fetch_max(tick, Ordering::Relaxed);
         if let Some(due) = due {
-            ENDED.lock().unwrap_or_else(|e| e.into_inner())[slot(kind)] = Some(even_ended(due, Instant::now()));
+            pacer(|p| p.waits[slot(kind)].ended(due, Instant::now()));
         }
         S_OK
     };
@@ -257,6 +430,7 @@ pub(crate) extern "system" fn wait(
         crate::firsttargets::frame();
         crate::stall::start();
         crate::reflex::submit_begin();
+        crate::inputage::submit_begins();
         if !token.is_null() {
             // SAFETY: checked non-null; the title passes its token.
             unsafe { token.write(frame) };
@@ -299,14 +473,14 @@ mod tests {
     fn presents(work: &[u64]) -> Vec<f64> {
         let interval = Duration::from_micros(33_333);
         let mut now = Instant::now();
-        let (mut ended, mut before) = (None, now);
+        let (mut pace, mut before) = (Pace::default(), now);
         let mut steps = Vec::new();
         for &work in work {
             now += Duration::from_millis(work);
-            let due = even_end(ended, now, interval);
+            let due = pace.due(now, interval, None);
             // The sleep runs a little over.
             now = if due > now { due + Duration::from_micros(400) } else { now };
-            ended = Some(even_ended(due, now));
+            pace.ended(due, now);
             steps.push((now - before).as_secs_f64() * 1e3);
             before = now;
         }
@@ -331,12 +505,21 @@ mod tests {
     fn a_cap_the_display_cannot_divide_is_kept() {
         let sixtieth = Duration::from_micros(16_667);
         let two = Duration::from_micros(33_333);
-        assert_eq!(floor(sixtieth, 40), Duration::from_micros(25_000));
+        assert_eq!(paced(sixtieth, 40), Duration::from_micros(25_000));
         // What the title gets right itself stays as it asked.
-        assert_eq!(floor(sixtieth, 60), sixtieth);
-        assert_eq!(floor(two, 30), two);
+        assert_eq!(paced(sixtieth, 60), sixtieth);
+        assert_eq!(paced(two, 30), two);
         // No cap known, or none.
-        assert_eq!(floor(sixtieth, 0), sixtieth);
-        assert_eq!(floor(sixtieth, 1000), sixtieth);
+        assert_eq!(paced(sixtieth, 0), sixtieth);
+        assert_eq!(paced(sixtieth, 1000), sixtieth);
+    }
+
+    /// What the title asked for after each pick in the F10 menu, as a run's log has it: the interval of the cap before.
+    #[test]
+    fn a_picked_cap_holds_though_the_title_asks_for_the_one_before() {
+        let (one, two) = (Duration::from_micros(16_667), Duration::from_micros(33_333));
+        for (rate, asked, interval) in [(60, two, one), (30, one, two), (40, two, Duration::from_micros(25_000)), (60, one, one)] {
+            assert_eq!(paced(asked, rate), interval, "{rate}");
+        }
     }
 }

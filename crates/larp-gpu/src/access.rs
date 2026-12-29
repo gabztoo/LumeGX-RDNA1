@@ -383,6 +383,20 @@ pub(crate) struct Local {
 /// last one to land there by its hash).
 const LOCAL_PLACES: usize = 256;
 
+#[cfg(test)]
+thread_local! {
+    /// [`local_places`] for the calling thread, for a test.
+    pub(crate) static PLACES_FOR_TEST: std::cell::Cell<usize> = const { std::cell::Cell::new(LOCAL_PLACES) };
+}
+
+#[inline]
+fn local_places() -> usize {
+    #[cfg(test)]
+    return PLACES_FOR_TEST.get();
+    #[cfg(not(test))]
+    LOCAL_PLACES
+}
+
 /// A list-local group: a member set, its masks and the list's record of
 /// what it did for it. Its vectors are kept for the next set at the place.
 #[derive(Default)]
@@ -481,9 +495,9 @@ impl Groups {
                 .wrapping_mul(0x9e37_79b9_7f4a_7c15);
         }
         if self.local.is_empty() {
-            self.local.resize_with(LOCAL_PLACES, LocalGroup::default);
+            self.local.resize_with(local_places(), LocalGroup::default);
         }
-        let at = (hash >> 32) as usize % LOCAL_PLACES;
+        let at = (hash >> 32) as usize % local_places();
         let g = &mut self.local[at];
         if g.serial != 0 && g.hash == hash && g.scope == scope && g.key == members {
             return (Local { at: at as u32, serial: g.serial }, true);

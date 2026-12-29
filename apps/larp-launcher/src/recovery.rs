@@ -66,6 +66,23 @@ pub fn hold(dir: &Path, wait: Duration) -> Result<Option<fs::File>> {
         return Ok(None);
     }
     let Ok(file) = fs::OpenOptions::new().create(true).truncate(false).write(true).open(store.join("files.lock")) else { return Ok(None) };
+    wait_for(file, wait, "LumeGX is being updated")
+}
+
+/// Held while the game of the folder `dir` is being started, from the last look whether it runs until
+/// it does: of two windows or shortcuts that start it at once, the second looks when the first one's
+/// game is there. Windows lets go of it when the launcher ends, however it ends. None where the file
+/// cannot be made: the start goes on without it, as before. An error where another window has it for
+/// longer than `wait`.
+pub fn hold_start(dir: &Path, wait: Duration) -> Result<Option<fs::File>> {
+    let cache = dir.join("cache");
+    let _ = fs::create_dir_all(&cache);
+    let Ok(file) = fs::OpenOptions::new().create(true).truncate(false).write(true).open(cache.join("start.lock")) else { return Ok(None) };
+    wait_for(file, wait, "another window is starting the game")
+}
+
+/// `file` locked, once whoever has it lets go; an error that says `what` after `wait`.
+fn wait_for(file: fs::File, wait: Duration, what: &'static str) -> Result<Option<fs::File>> {
     let until = Instant::now() + wait;
     loop {
         match file.try_lock() {
@@ -73,7 +90,7 @@ pub fn hold(dir: &Path, wait: Duration) -> Result<Option<fs::File>> {
             Err(fs::TryLockError::WouldBlock) => {}
             Err(_) => return Ok(None),
         }
-        ensure!(Instant::now() < until, "LumeGX is being updated");
+        ensure!(Instant::now() < until, what);
         std::thread::sleep(Duration::from_millis(100));
     }
 }
@@ -206,7 +223,7 @@ fn players(rel: &str) -> bool {
 /// What the launcher fetches into `bin`: a release may bring it, over nothing that is there.
 fn fetched(rel: &str) -> bool {
     let rel = rel.to_ascii_lowercase();
-    ["bin/d3d12", "bin/fsr", "bin/dlss", "bin/xess"].contains(&rel.as_str()) || rel.starts_with("bin/helixsr")
+    ["bin/d3d12", "bin/fsr", "bin/dlss", "bin/xess", "bin/rdnative"].contains(&rel.as_str()) || rel.starts_with("bin/helixsr")
 }
 
 /// What a package has at its top and in `bin` besides [`FILES`], which a later release may.
@@ -360,6 +377,8 @@ fn port(
     interrupt: Option<usize>,
 ) -> Result<()> {
     validate(src, version)?;
+    // Another version may know nothing of these DLLs beside `larp.exe`: none is left for it.
+    ensure!(root.layer.as_ref().is_none_or(|l| crate::rdnative::put_away(&l.bin)), "RDNative · d3d12.dll");
     // A damaged folder is what an update puts right; there is then no version to go back to.
     let whole = validate(&root.dir, &root.version).is_ok();
     fs::create_dir_all(root.dir.join("bin"))?;
@@ -738,6 +757,30 @@ mod recovery_tests {
         ] {
             assert_eq!(fs::read_to_string(dir.join(f))?, "local")
         }
+        Ok(())
+    }
+    #[test]
+    fn no_version_is_left_with_the_driver_extensions_dlls() -> Result<()> {
+        let t = Sandbox::new()?;
+        let dir = t.package("installed", "1.0.7")?;
+        let next = t.package("update", "1.0.8")?;
+        let bin = dir.join("bin");
+        crate::rdnative::tests::installed_with(&bin, "cmd");
+        let left = || {
+            crate::rdnative::place(&bin).unwrap();
+            crate::rdnative::release(&bin);
+            assert!(bin.join("d3d12.dll").is_file());
+        };
+        let gone = || crate::rdnative::DLLS.iter().all(|dll| !bin.join(dll).exists());
+        // To a newer one, then back.
+        left();
+        port(&Root::at(&dir), &next, "1.0.8", &t.0.join("step1"), None)?;
+        assert!(gone());
+        left();
+        let root = Root::at(&dir);
+        let backup = previous(&root, false).unwrap().restore.unwrap();
+        port(&root, &backup, "1.0.7", &t.0.join("step2"), None)?;
+        assert!(gone() && crate::rdnative::installed(&bin).is_some(), "the download stays where nothing loads it");
         Ok(())
     }
     #[test]

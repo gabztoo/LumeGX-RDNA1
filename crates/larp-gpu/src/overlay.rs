@@ -779,6 +779,11 @@ fn picture(
 
 pub(crate) use copy::record;
 
+/// Makes the pipelines the pictures are drawn with ([`crate::ours::warm`]): whether one could be.
+pub(crate) fn warm(host: &crate::host::Host) -> bool {
+    blend::warm(host)
+}
+
 /// A painted picture blended over the back buffer by each pixel's alpha:
 /// one triangle whose pixel shader reads the picture from a
 /// buffer (after Darner's see-through pass, host/overlay.rs).
@@ -795,7 +800,7 @@ mod blend {
     const SOURCE: &str = r#"
 #define RS "RootConstants(num32BitConstants=8, b0), SRV(t0)"
 cbuffer Set : register(b0) { uint left; uint top; uint pitch; uint linear_light; uint wide; uint high; uint pq; float paper_white; };
-ByteAddressBuffer picture : register(t0);
+ByteAddressBuffer picture : register(t0); // reach: pitch * high
 static const float PQ_M1 = 0.1593017578125, PQ_M2 = 78.84375;
 static const float PQ_C1 = 0.8359375, PQ_C2 = 18.8515625, PQ_C3 = 18.6875;
 static const float3x3 BT709_TO_BT2020 = {
@@ -841,6 +846,8 @@ float4 shade(float4 at : SV_Position) : SV_Target {
 
     fn pass(host: &Host) -> Option<&'static Pass> {
         static PASS: OnceLock<Option<Pass>> = OnceLock::new();
+        // (Two programs read or compiled here, or waited for while [`warm`] does it: noted as in [`pipeline`].)
+        let _call = crate::stall::title_call(crate::stall::Making::Pipeline);
         PASS.get_or_init(|| {
             let made = || -> windows::core::Result<Pass> {
                 let vs = crate::host::compile(SOURCE, s!("corner"), s!("vs_5_1"))?;
@@ -855,6 +862,9 @@ float4 shade(float4 at : SV_Position) : SV_Target {
     }
 
     fn pipeline(host: &Host, pass: &Pass, format: DXGI_FORMAT) -> Option<ID3D12PipelineState> {
+        // (The thread that presents stood here for half a minute on a player's PC, whose disk was behind by minutes. The
+        // title's watchdog waits for what is made here, or being made by [`warm`].)
+        let _call = crate::stall::title_call(crate::stall::Making::Pipeline);
         let mut made = pass.made.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((_, p)) = made.iter().find(|m| m.0 == format.0) {
             return p.clone();
@@ -902,9 +912,24 @@ float4 shade(float4 at : SV_Position) : SV_Target {
         p
     }
 
+    /// Whether the pipeline for `format` is there, without making it.
+    #[cfg(test)]
+    pub(super) fn made(host: &Host, format: DXGI_FORMAT) -> bool {
+        pass(host).is_some_and(|p| p.made.lock().unwrap().iter().any(|m| m.0 == format.0 && m.1.is_some()))
+    }
+
     fn takes(format: DXGI_FORMAT) -> bool {
         [DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT]
             .contains(&format)
+    }
+
+    /// The pipelines for the formats a back buffer mostly has, made ahead of the first picture shown
+    /// (`crate::ours::warm`): a notice may come when the PC is too short of memory to compile.
+    pub(super) fn warm(host: &Host) -> bool {
+        let Some(pass) = pass(host) else { return false };
+        [DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT]
+            .iter()
+            .fold(false, |any, &f| pipeline(host, pass, f).is_some() || any)
     }
 
     /// Whether a picture can be blended over a back buffer of `format`.
@@ -1289,6 +1314,20 @@ mod tests {
     fn meter(with_generated: Option<f64>) -> Panel {
         let times: VecDeque<f32> = (0..200).map(|i| if i % 40 == 0 { 38.0 } else { 6.9 + (i % 7) as f32 * 0.3 }).collect();
         perf::compact(&times, with_generated, Some(cpu::row(Some(37), &[20, 45, 71, 12, 96, 30], 6)), Some(97), 0)
+    }
+
+    /// What a notice is drawn with is there before the first one is shown.
+    #[test]
+    #[ignore = "needs a card"]
+    fn the_pictures_pipelines_are_made_ahead() {
+        let host = crate::host::host().expect("a host");
+        assert!(warm(host));
+        for format in [
+            windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM,
+            windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R10G10B10A2_UNORM,
+        ] {
+            assert!(blend::made(host, format), "{format:?}");
+        }
     }
 
     /// The meter is small at every output: at the scale each height asks of

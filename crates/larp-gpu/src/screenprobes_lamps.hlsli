@@ -14,6 +14,7 @@
 //
 // Not evaluated: the projector textures (texA +0x30, texB +0x4c) are bindless in the title's heap, which this
 // pass does not bind; a lamp with one counts at PROJECTOR_SHARE (the title's measured mean for these assets).
+// With LAMP_PICTURES a pass before this one (screenprobes_lamppics.hlsl) has measured each lamp's own.
 // The sphere's lookup table (A+0xc80) is replaced by the analytic sphere form factor, and the diffuse lobe by its
 // mean (DIFFUSE).
 
@@ -44,6 +45,10 @@ static const uint LAMP_AT = 256 + 64 * 64 * 16;
 static const uint OPEN_AT = LAMP_AT + 48;
 static const uint OPEN_SUMS = LAMP_AT + 64;
 static const float OPEN_UNIT = 1024;
+// Where what is kept from frame to frame ends (`SKY_BYTES` in `screenprobes.rs`); behind it, where they are asked for, lies what the
+// lamps' pictures let through.
+static const uint SKY_END = 14578320;
+// reach sky in lamp_level: SKY_END + (defined(LAMP_PICTURES) ? 384 * 32 : 0)
 static const uint LAMP_SAMPLES = 1024;
 // The title's diffuse lobe (1/pi)(1 - 0.3378 a) e2 (1 - F) at its mean: a = 0.25, e2 = 1, F = 0.05.
 static const float DIFFUSE = 0.2766;
@@ -121,6 +126,24 @@ uint lamp_list_word(uint2 tile, uint slice) {
     return (hygiene & HY_LAMP_VOLUME) != 0 ? lamp_list_volume[uint3(tile, slice)] : lamp_list[uint3(tile, slice)];
 }
 
+#ifdef LAMP_PICTURES
+// What the pictures of each lamp let through, behind the trace's lists in `sky`: 32 bytes a lamp, the mean of its
+// projector's picture (rgb) and the frame it was measured in, then the same of its emitter's at the strength it has in
+// diffuse light. Of another frame than this one (`value`) it is not read: the lamps change places.
+static const uint PICTURES_AT = 14578320;
+// Of lamp `i`, record at `at`, at the square of its distance `d2`: near the lamp the projector's picture fades to white.
+float3 lamp_picture(uint i, uint at, float d2) {
+    bool has = (lamps.Load(at + 0x30) & 0xffffff) != 0;
+    float3 passes = has ? PROJECTOR_SHARE : 1;
+    uint4 a = sky.Load4(PICTURES_AT + i * 32);
+    [branch] if (a.w == value) {
+        float fade = saturate(lamp_half(at, 0x34) * d2 + asfloat(lamps.Load(at + 0x64)));
+        passes = (has ? lerp(asfloat(a.rgb), 1, fade) : 1) * asfloat(sky.Load3(PICTURES_AT + i * 32 + 16));
+    }
+    return passes;
+}
+#endif
+
 // The title's diffuse light of lamp record `i` at camera-relative `p` with normal `n` (the scene's units, before
 // the G-buffer's colour), unshadowed.
 float3 lamp_light(uint i, float3 p, float3 n, bool inside) {
@@ -158,6 +181,9 @@ float3 lamp_light(uint i, float3 p, float3 n, bool inside) {
     float3 D = unit_or_z(lamp_half3(at, 20));
     uint type = bits >> 30;
     float df = 0;
+#ifdef LAMP_PICTURES
+    float lit_d2 = d2;
+#endif
     if (type == 0) {
         float ratio = r2l / d2;
         float win = saturate(1 - (f0c * d2) * (f0c * d2));
@@ -185,6 +211,9 @@ float3 lamp_light(uint i, float3 p, float3 n, bool inside) {
         float tt = saturate(dot(p - a0, sg) / max(len * len, 1e-12));
         float3 Lc = a0 + tt * sg - p;
         float dc2 = max(dot(Lc, Lc), 1e-8);
+#ifdef LAMP_PICTURES
+        lit_d2 = dc2;
+#endif
         float ratio = r2l / dc2;
         float win = saturate(1 - (f0c * dc2) * (f0c * dc2));
         float fc = saturate(lamp_half(at, 0x3c) * dc2 + asfloat(lamps.Load(at + 0x38)));
@@ -210,7 +239,11 @@ float3 lamp_light(uint i, float3 p, float3 n, bool inside) {
             + saturate(dot(n, normalize(c3))) + 4 * saturate(dot(n, Ln));
         df = (1 / (8 * 3.14159265)) * inten0 * A * om * cs;
     }
+#ifdef LAMP_PICTURES
+    float3 tex = lamp_picture(i, at, lit_d2);
+#else
     float tex = (lamps.Load(at + 0x30) & 0xffffff) != 0 ? PROJECTOR_SHARE : 1;
+#endif
     float3 e = max(col.rgb, 0) * col.w * max(df, 0) * vis * tex * DIFFUSE;
     return all(abs(e) < 1e30) ? e : 0;
 }
@@ -235,6 +268,9 @@ float3 lamps_at(float3 p, float3 n, bool inside, int2 pixel) {
     return sum;
 }
 
+#ifdef KEPT_LIGHT
+float street_night();
+#endif
 groupshared float4 lamp_in[256];
 groupshared float4 lamp_out[256];
 groupshared float2 lamp_rho[256];
@@ -246,6 +282,20 @@ void lamp_level(uint3 tid : SV_GroupThreadID)
 {
     // (Off: no probe is read. The way out is behind the group's barriers: Windows' software device cannot leave before.)
     uint rounds = room_level_on() ? LAMP_SAMPLES / 256 : 0;
+#if defined(LAMP_REST) && defined(KEPT_LIGHT) && !defined(CAR_SHADE)
+    // At full night the trace takes nothing of the outside's level (`kept_night` is 1), and the probes inside are left out below: no
+    // probe is read. The level ages as with none in view, and is taken whole again in the first frame that needs it. By this frame's sky:
+    // `kept_night` is not worked out yet. (With the vehicles' shade, a ray that ends on a vehicle takes the level by night too.)
+    bool rest = (hygiene & (1u << 27)) != 0 && (g4_flags & 4u) != 0 && street_night() >= 1;
+#else
+    const bool rest = false;
+#endif
+#ifdef KEPT_LIGHT
+    // Where the light kept by place serves the rooms no probe inside is counted, and nothing of theirs is added up.
+    bool of_rooms = (hygiene & (1u << 27)) == 0;
+#else
+    const bool of_rooms = true;
+#endif
     float2 size = render_size();
     float3x3 r = basis();
     int2 hi = int2(size) - 1;
@@ -256,8 +306,8 @@ void lamp_level(uint3 tid : SV_GroupThreadID)
     float4 seen[LAMP_SAMPLES / 256];
     for (uint k = 0; k < LAMP_SAMPLES / 256; k++) {
         seen[k] = float4(0, 0, 0, -1);
-        if (k >= rounds) continue;
-        uint p = (tid.x + 256 * k) * stride + ((hygiene & HY_STEADY) != 0 ? 0 : (value * 7919u + tid.x * 13u) % stride);
+        if (k >= rounds || rest) continue;
+        uint p = (tid.x + 256 * k) * max(probes, LAMP_SAMPLES) / LAMP_SAMPLES + ((hygiene & HY_STEADY) != 0 ? 0 : (value * 7919u + tid.x * 13u) % stride);
         if (p >= probes) continue;
         uint3 w = records.Load3(p * 12);
         float z = asfloat(w.y);
@@ -269,11 +319,12 @@ void lamp_level(uint3 tid : SV_GroupThreadID)
         bool inside = (st & stencil_bits) != 0;
 #ifdef KEPT_LIGHT
         // (Inside the light kept by place serves.)
-        if (inside && (hygiene & (1u << 27)) != 0) continue;
+        if (inside && !of_rooms) continue;
 #endif
         float3 n = unpack_normal(w.z);
         float3 pos = position(r, pixel, z, size);
-        float3 e = lamp_term_on() ? lamps_at(pos, n, inside, pixel) : 0;
+        float3 e = 0;
+        [branch] if (lamp_term_on()) e = lamps_at(pos, n, inside, pixel);
         float a = (hygiene & HY_LAMP_ALBEDO) != 0 ? dot(saturate(albedo[pixel].rgb), LUMA) : 0;
         if (inside) { si += float4(e, 1); rho.x += a; }
         else { so += float4(e, 1); rho.y += a; }
@@ -282,14 +333,15 @@ void lamp_level(uint3 tid : SV_GroupThreadID)
     if ((hygiene & HY_LAMP_OUTLIER) != 0) {
         // Twice: the mean of each side, then each probe's light capped at K times it, from the capped values again.
         [unroll] for (uint again = 0; again < 2; again++) {
-            lamp_in[tid.x] = si;
+            if (of_rooms) lamp_in[tid.x] = si;
             lamp_out[tid.x] = so;
             GroupMemoryBarrierWithGroupSync();
             for (uint h = 128; h > 0; h >>= 1) {
-                if (tid.x < h) { lamp_in[tid.x] += lamp_in[tid.x + h]; lamp_out[tid.x] += lamp_out[tid.x + h]; }
+                if (of_rooms && tid.x < h) lamp_in[tid.x] += lamp_in[tid.x + h];
+                if (tid.x < h) lamp_out[tid.x] += lamp_out[tid.x + h];
                 GroupMemoryBarrierWithGroupSync();
             }
-            float2 most = LAMP_OUTLIER_K * float2(dot(lamp_in[0].rgb, LUMA) / max(lamp_in[0].w, 1), dot(lamp_out[0].rgb, LUMA) / max(lamp_out[0].w, 1));
+            float2 most = LAMP_OUTLIER_K * float2(of_rooms ? dot(lamp_in[0].rgb, LUMA) / max(lamp_in[0].w, 1) : 0, dot(lamp_out[0].rgb, LUMA) / max(lamp_out[0].w, 1));
             GroupMemoryBarrierWithGroupSync();
             si.rgb = 0;
             so.rgb = 0;
@@ -303,12 +355,13 @@ void lamp_level(uint3 tid : SV_GroupThreadID)
             }
         }
     }
-    lamp_in[tid.x] = si;
+    if (of_rooms) lamp_in[tid.x] = si;
     lamp_out[tid.x] = so;
     lamp_rho[tid.x] = rho;
     GroupMemoryBarrierWithGroupSync();
     for (uint s = 128; s > 0; s >>= 1) {
-        if (tid.x < s) { lamp_in[tid.x] += lamp_in[tid.x + s]; lamp_out[tid.x] += lamp_out[tid.x + s]; lamp_rho[tid.x] += lamp_rho[tid.x + s]; }
+        if (of_rooms && tid.x < s) lamp_in[tid.x] += lamp_in[tid.x + s];
+        if (tid.x < s) { lamp_out[tid.x] += lamp_out[tid.x + s]; lamp_rho[tid.x] += lamp_rho[tid.x + s]; }
         GroupMemoryBarrierWithGroupSync();
     }
     if (tid.x != 0 || rounds == 0) return;
@@ -317,7 +370,7 @@ void lamp_level(uint3 tid : SV_GroupThreadID)
     bool fresh = (hygiene & (HY_RESET | HY_ROBUST)) == (HY_RESET | HY_ROBUST);
     bool2 refreshed = false;
     [unroll] for (uint o = 0; o < 2; o++) {
-        float4 sum = o == 0 ? lamp_in[0] : lamp_out[0];
+        float4 sum = o == 0 ? (of_rooms ? lamp_in[0] : 0) : lamp_out[0];
         float rho_sum = o == 0 ? lamp_rho[0].x : lamp_rho[0].y;
         uint b = LAMP_AT + 16 * o;
         float4 old = asfloat(sky.Load4(b));
@@ -371,9 +424,6 @@ void lamp_level(uint3 tid : SV_GroupThreadID)
 // to them): inside, the room's bounce level BOUNCE x rho / (1 - rho) x the lamps' mean light, plus, with the
 // openings, OPEN_FILL x theirs (`ground`: the cube's ground level, the scene's units) (`own`, the probe's hits,
 // is not used); outside, one bounce of the outside lamps (rho x their mean light). `light` stays where it is brighter.
-#ifdef TRACE_WHOLE
-#define lamp_level_miss lamp_term_miss
-#endif
 float3 lamp_level_miss(float3 light, bool inside, float4 own, float inv_k, float ground) {
     if (!(inside ? room_level_on() : lamp_term_on()) || !(inv_k > 0 && inv_k < 1e20)) return light;
     float4 m = asfloat(sky.Load4(LAMP_AT + (inside ? 0 : 16)));
@@ -391,10 +441,8 @@ float3 lamp_level_miss(float3 light, bool inside, float4 own, float inv_k, float
     float3 level = ((inside ? k_bounce() * m.w / (1 - m.w) : m.w) * m.rgb + fill) * inv_k;
     return dot(light, LUMA) >= dot(level, LUMA) ? light : level;
 }
-#ifndef TRACE_WHOLE
 // The same for the trace: the level is the frame's, worked out once ([`frame_level`], 0 with none).
 float3 lamp_term_miss(float3 light, bool inside, float4 own, float inv_k, float ground) {
     float3 level = frame_level(inside);
     return dot(light, LUMA) >= dot(level, LUMA) ? light : level;
 }
-#endif

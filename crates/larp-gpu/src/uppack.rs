@@ -4,12 +4,10 @@
 //!
 //! The title keeps some thousands of these objects, most of a few KB, and
 //! D3D12 places a buffer on 64 KiB alone. Two ways:
-//! - **on lines of its own** (`LARP_SHARE_UPLOADED=0`, and the default on
-//!   cards of 7 GB or more): each
-//!   copy a buffer placed in a heap of 256 KiB, its bytes at the start;
+//! - **on lines of its own** (`LARP_SHARE_UPLOADED=0`, and the default without
+//!   card memory of its own, as graphics in the processor): each copy a buffer placed in a heap of 256 KiB, its bytes at the start;
 //! - **parts of one buffer** (`LARP_SHARE_UPLOADED=1`, and the default on
-//!   smaller cards): a buffer of 4 MiB
-//!   for many, each copy's bytes `Copy::base` bytes in, behind those of the
+//!   cards with memory of their own): a buffer of 4 MiB for many, each copy's bytes `Copy::base` bytes in, behind those of the
 //!   copy before it. Never with `LARP_ROOT_END=0` (see *Past the end*).
 //!
 //! **One buffer, not one each over the same line.** Until 23 December 2026
@@ -49,7 +47,11 @@
 //! the lists only read. A program found to write such a copy takes its object
 //! out of the class ([`shader_writes`]); from then on, before the list with
 //! that write is sent, the bytes of shared copies go up on the graphics queue
-//! (`crate::host` `on_graphics`), behind all that both queues run.
+//! (`crate::host` `on_graphics`), behind all that both queues run. That list
+//! may read other parts of the buffer, which a buffer with a resource state
+//! forbids: with `LARP_PARTS_STATELESS=1` it is made without one
+//! (`crate::host` `parts_buffer`), and only barriers over all memory order it.
+//! Off, as no run seen so far has a program that writes one.
 //!
 //! **Used again.** A copy holds its place: on lines of its own by private
 //! data the host releases when it destroys the buffer; as a part by a
@@ -160,32 +162,39 @@ pub(crate) fn enabled() -> bool {
     })
 }
 
-/// Whether packed copies are parts of one buffer (`LARP_SHARE_UPLOADED`: `auto`, on a card of under
-/// 7 GB of its own; `1`, on any; `0`). Never where root buffers have no end (`LARP_ROOT_END=0`): a
-/// read past a copy would find a neighbour.
+/// Whether packed copies are parts of one buffer (`LARP_SHARE_UPLOADED`): by the card, once ([`chosen`]).
 fn shares() -> bool {
+    SHARES.on(|| chosen(None).on)
+}
+
+pub(crate) static SHARES: crate::memsaves::Choice = crate::memsaves::Choice::new();
+
+/// `LARP_SHARE_UPLOADED`: `auto`, on cards with memory of their own; `1`, on any; `0`. Never where root buffers have no
+/// end (`LARP_ROOT_END=0`): a read past a copy would find a neighbour. `caps`: none where the card is not known yet.
+pub(crate) fn chosen(caps: Option<&crate::caps::Caps>) -> crate::caps::Resolved {
+    chosen_for(Switch::from_env_or("LARP_SHARE_UPLOADED", Switch::Auto), caps, larp_shader::emit::root_end())
+}
+
+/// `LARP_PARTS_STATELESS=1` (off): the shared buffers are made without a resource state (*One writer*).
+/// (Those of `crate::ownedslab` and `crate::budgets` always are.)
+pub(crate) fn stateless() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let small = crate::host::host().is_some_and(crate::cardmem::small_card);
-        let root_end = larp_shader::emit::root_end();
-        let on = shares_for(Switch::from_env_or("LARP_SHARE_UPLOADED", Switch::Auto), small, root_end);
-        let why = match (root_end, small) {
-            (false, _) => "never with LARP_ROOT_END=0",
-            (_, true) => "a card of under 7 GB of its own memory",
-            _ => "a card of 7 GB of its own memory or more, or one that does not tell",
-        };
-        crate::caps::said("small uploaded copies as parts of one buffer (LARP_SHARE_UPLOADED)", "LARP_SHARE_UPLOADED", on, why);
+        let on = std::env::var("LARP_PARTS_STATELESS").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!("uploaded copies: the buffers they are parts of have no resource state (LARP_PARTS_STATELESS)");
+        }
         on
     })
 }
 
-fn shares_for(asked: Switch, small: bool, root_end: bool) -> bool {
-    root_end
-        && match asked {
-            Switch::Auto => small,
-            Switch::On => true,
-            Switch::Off => false,
-        }
+fn chosen_for(asked: Switch, caps: Option<&crate::caps::Caps>, root_end: bool) -> crate::caps::Resolved {
+    let auto = match caps {
+        None => (false, "the card is not known"),
+        Some(caps) if crate::memsaves::own_memory(caps) => (true, "a card with memory of its own"),
+        Some(_) => (false, "no card memory of its own, or it does not tell"),
+    };
+    crate::memsaves::choose("LARP_SHARE_UPLOADED", asked, auto, (!root_end).then_some("LARP_ROOT_END=0"))
 }
 
 /// Since the start: binds of parts as root constants (views with no end; no program reads one),
@@ -197,6 +206,11 @@ static LINES: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn root_constants() {
     APART[0].fetch_add(1, Relaxed);
+}
+
+/// How many since the start, those of `crate::ownedslab`'s parts among them.
+pub(crate) fn read_as_root_constants() -> u64 {
+    APART[0].load(Relaxed)
 }
 
 pub(crate) fn detour() {
@@ -476,7 +490,11 @@ pub(crate) fn part(len: u64, zeroed: bool) -> Option<Copy> {
     // (Zeroed by the host, as a heap is.)
     let make = || {
         let may = crate::shortmem::may_ask(crate::shortmem::Of::Card, SHARED);
-        let buffer = may.then(|| crate::host::host()?.uav_buffer(crate::hostmem::Pool::Copies, SHARED)).flatten()?;
+        let whole = || {
+            let (host, pool) = (crate::host::host()?, crate::hostmem::Pool::Copies);
+            if stateless() { host.parts_buffer(pool, SHARED) } else { host.uav_buffer(pool, SHARED) }
+        };
+        let buffer = may.then(whole).flatten()?;
         crate::host::name(&buffer, || "uploaded copies, parts of one buffer".to_owned());
         Some(buffer)
     };
@@ -514,6 +532,7 @@ fn heap_desc() -> D3D12_HEAP_DESC {
 fn make(host: &crate::host::Host) -> Option<ID3D12Heap> {
     let desc = heap_desc();
     let mut heap: Option<ID3D12Heap> = None;
+    let _made = crate::slowframes::making();
     // SAFETY: plain creation.
     let made = unsafe { host.device.CreateHeap(&desc, &mut heap) };
     let Some(heap) = made.as_ref().ok().and(heap) else {

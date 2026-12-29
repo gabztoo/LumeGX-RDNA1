@@ -13,8 +13,7 @@ use std::sync::{
 pub(super) fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = !cfg!(feature = "diagnostics")
-            && crate::perf_flags::speed_on("LARP_TABLE_PUBLISHED");
+        let on = crate::perf_flags::speed_on_listless("LARP_TABLE_PUBLISHED");
         if on {
             tracing::info!("transient tables: consume published slots (LARP_TABLE_PUBLISHED)");
         }

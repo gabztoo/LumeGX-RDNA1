@@ -1,4 +1,8 @@
-# Lighting without ray tracing
+# The earlier light without ray tracing
+
+Since 1.0.17 there are [two lights](environment-variables.md#the-two-lights) to choose from: the game's own ray-traced light,
+also on cards without ray tracing, and a simple one. This page is about the light LumeGX had before. It still runs with
+`LARP_RT_LOWERED=0`, and with a build of the game LumeGX does not know `LARP_RT_LOWERED` for.
 
 On a card without ray tracing (RX 5000 series and older), or with the title's ray tracing turned off
 (`LARP_RAY_QUERIES=0`), the title's screen probes get no light from their rays, and rooms, windows and covered streets
@@ -11,8 +15,9 @@ already has:
 
 Light is worked out again each frame; only geometry is kept between frames.
 
-The set is on by default and acts only without ray queries. With ray tracing on, the title's own ray-traced light is
-used and the set does nothing.
+No value of the `lighting` setting chooses the set any more (see [the two lights](environment-variables.md#the-two-lights)):
+one is the title's own ray-traced light, also on a card without ray tracing, `simple` a flat fill. The set, and simple
+lighting as this page describes it, are what runs with `LARP_RT_LOWERED=0` and `LARP_SIMPLE_FLAT=0` set by hand.
 
 ## Switches
 
@@ -26,7 +31,7 @@ used and the set does nothing.
 | `LARP_PROBE_OPENING_PLANE=0` | on | An opening covered at its own plane (a curtain, a blind, a shut door: most of 3 x 3 points over its face solid in the occupancy grid) gives no light. `LARP_PROBE_OPENING_LOG=1` logs each opening's points. |
 | `LARP_PROBE_WORLD_CACHE` | on (`0` or `off` leaves it out) | One light store for our probes' rays and the phone's screen (below). Off, the phone's screen has no correction at all. `LARP_PROBE_WORLD_CACHE_LOG=1` logs what it holds and answered once a second. |
 | `LARP_LIGHT_SCORE=1` | off | Once a second the room's light as numbers in the log, ray tracing on or off (below). |
-| `LARP_SCREEN_PROBES_LIGHT=simple` | `normal` | Simple lighting in place of the trace and the rest of the set but the sky term (below); also the `F10` `lighting` row. |
+| `LARP_SCREEN_PROBES_LIGHT=simple` | `normal` | Simple lighting in place of the trace and the rest of the set but the sky term (below, with `LARP_SIMPLE_FLAT=0`; without that a flat fill). The `F10` `lighting` row chooses it too. |
 
 The set is made of these parts:
 - the probe pass's hygiene: cut reset, kept means expiring, sun clamp, non-finite scrub, true
@@ -94,13 +99,14 @@ the light settles below what the hits and openings give over 1 minus that colour
 The store's SH is the title's cache's units, the scene's radiance / 8; our probes' light is x 1/k, so a cell takes ours
 x k / 8.
 
-## Simple lighting (`LARP_SCREEN_PROBES_LIGHT=simple`, off)
+## Simple lighting without the flat fill (`LARP_SCREEN_PROBES_LIGHT=simple`, `LARP_SIMPLE_FLAT=0`)
 
 In place of the trace and the rest of the set. Diffuse light only. The `F10` menu's **Lighting** row and the
-launcher's **Simple lighting** switch choose it, both through `lighting` in the game's `settings.ini`; the variable goes
-before them and fixes the row (with ray queries none of them does anything).
+launcher's **Simple lighting** switch choose simple lighting, both through `lighting` in the game's `settings.ini`, and
+that is the flat fill; the variable goes before them and fixes the row.
 
-The row changes the light while the game runs. Each light has its own programs and buffers, all made at the start, the
+The row takes effect at the next start. The light itself can change while the game runs, for tests
+(`LARP_LIGHT_TURNS`). Each light has its own programs and buffers, all made at the start, the
 chosen one's first; a choice made before the other's are ready waits for them under the shader notice. At the first trace
 after a change what the light kept (rooms, places, sky, light store) is zeroed and the trace starts as after a camera cut,
 so it settles over the next frames. The occupancy grid holds places only and is shared. The light not drawn holds some 14
@@ -117,13 +123,20 @@ to 26 MB of graphics memory.
   before the wall, every way ended in it, a dark patch of the cell's shape.) Past 14 m a probe takes the mean.
   Every frame a pixel of each 16 x 16 on screen puts last frame's colour of its surface into that surface's place: a
   cell of the occupancy grid (0.5 m) and the side it faces, so the two sides of a wall are apart. A place keeps its light
-  while it is off screen, for two minutes. The player's figure, people and vehicles are not kept, and a small bright
-  thing (a lamp's bulb, a sign) counts for little of its cell. Outside, what glows counts for no more than a lit surface,
+  while it is off screen, for two minutes. The player's figure, people and vehicles are not kept, and a small
+  thing that glows (a lamp's bulb, head or tube) counts as the surface about it, a wide one with its light
+  (`LARP_PROBE_GLOW_HELD=0` leaves that out). In simple light what glows outside counts for no more than a lit surface,
   whatever its size (`LARP_SIMPLE_SIGNS=0` leaves that out). A
   direction whose end no camera has seen takes half of what lies beyond one of the room's openings where it goes through
   one (so a window behind the camera since the start lights the room), else the mean of the place's others and of the probes; one that is open takes the sky outside, and what lies beyond the window
   inside. A probe takes 0.9 of what is kept, so its own light coming round cannot grow. Between day and night outside, the
   two ways are blended by the cube's sky level, as the reflections' fill is.
+- **A room has one settled level** (`LARP_SIMPLE_ROOM`, on; `0` leaves it out): a probe in a room takes it, and of its own
+  difference from it only a third (as a power). The level is where the light about all probes in rooms settles, each held
+  within a factor of two, kept for eight ways the camera faces, so a window or a lamp in view hardly moves it. It stands in
+  for the mean of the places above. On the way into a darker room the ways of the bright one stop counting after a metre or
+  so, and a way nothing has shown for long goes (`LARP_SIMPLE_ROOM_LEFT=0`: they are let go by distance only, and the dark
+  room can be too bright for its first metres).
 - **A lamp switched off (or on)**: where most of the surfaces in view change clearly from one frame to the next (by a fifth
   on the mean, of which each counts for 30 % at most), and stay so for four ticks of 1/30 s, what is kept off screen from
   before is no longer read. A light on a part of the view (a car's headlights, a sign on a wall) is no switch, and of
@@ -134,6 +147,39 @@ the store takes the probes' light on screen inside a room, keeps it off screen, 
 phone's screen) their W every frame as above. The store's answer to rays that reach nothing on screen belongs to the
 trace and is not used: simple lighting has no rays. The light it keeps by place is a buffer of its own (13.7 MB), made only
 with it.
+
+## Our own rays in rooms (`LARP_LIGHT_RAYS`, on; `0` leaves them out)
+
+The set's rays see only what is on screen. Those of a room that reach nothing there are followed through
+the game's walls, floors and furniture within 24 m of the camera, also behind it. The light of a room then hangs less on
+where the camera looks, and flickers less by night. What they meet is lit by the game's own program, with its lamps, its sun and its
+sky. By night the same is done for the street within 16 m of the camera.
+
+**Which cards**
+
+| Card | by default (`LARP_SWRT=auto`) | `LARP_SWRT=1` |
+|---|---|---|
+| Ray tracing in use | off, nothing changes | the same |
+| 8 GB and more, waves of 32 lanes (RX 5000 and later) | on, about 140 MB of video memory, 64 of them for the game's surroundings | the same |
+| Less than 7,000 MB | off | on if there is room for the 64 MB, which such cards seldom have |
+| No waves of 32 lanes (RX 400, RX 500, Vega) | off | off |
+
+**Good to know**
+- It was tested on two AMD cards only (RX 5700 XT, Radeon AI PRO R9700). Where a graphics driver refuses one of the programs that
+  light what the rays meet, the rays are left out for the run, rooms are lit as without them, and the log says why.
+- It needs normal lighting; under Simple lighting (F10) it does nothing. `LARP_LIGHT_RAYS=0` leaves it out altogether.
+- The rays start once all that stands within 4 m of the camera has been read in; until then rooms are lit as without them.
+- People, animals and vehicles stop no ray. Window panes let the rays through, curtains and bedding stop them, and by day light up
+  with the sun behind them. Leaves may stop too many.
+- `LARP_RT_BOOKS` (on) has no effect beside it: the rays need what that switch leaves out. `LARP_RT_BOOKS_NEAR=1` (to try) leaves out
+  only what is too far for them.
+- The 64 MB are taken when a picture first asks for the rays, and only where at least 256 MB of the card's budget stay free
+  beside them. A full card is asked again each second, after thirty refusals every ten seconds; until it has room the
+  light is as without the rays, and the log says why.
+- If the memory or the programs cannot be had, the log says `software rays: left out from here on` and why, and the game goes
+  on with the light as without it.
+- A change of the switch needs a restart. The other `LARP_SWRT_` switches in `environment-variables.md` are for comparing and
+  measuring.
 
 ## The light score (`LARP_LIGHT_SCORE=1`, off)
 

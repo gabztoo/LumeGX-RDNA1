@@ -4,6 +4,7 @@
 
 use std::ffi::c_void;
 use std::fmt::Write as _;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use windows_sys::Wdk::System::Threading::{
     NtQueryInformationThread, ThreadBasicInformation, ThreadQuerySetWin32StartAddress,
@@ -67,12 +68,64 @@ struct BasicInfo {
 #[repr(C, align(16))]
 struct Aligned(CONTEXT);
 
-/// Prints every other thread's stack to stderr. Each thread is suspended
+/// A flag one thread holds at a time, until this is dropped.
+pub(crate) struct Held(&'static AtomicBool);
+
+impl Held {
+    /// Without waiting: `None` where another thread holds it.
+    fn try_take(flag: &'static AtomicBool) -> Option<Held> {
+        flag.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).ok().map(|_| Held(flag))
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+/// Held by whoever has a thread suspended.
+static SUSPENDS: AtomicBool = AtomicBool::new(false);
+
+/// To be held from before a thread is suspended until it is resumed, by everyone here who suspends one:
+/// two threads that suspend each other at the same moment both stand for good. Whoever holds it is
+/// suspended by nobody, so it is free again after one read of a stack; a thread that is suspended
+/// while it waits for it holds nothing. `None` after some 200 ms: that thread is then left out.
+pub(crate) fn may_suspend() -> Option<Held> {
+    taken(&SUSPENDS, 100)
+}
+
+/// `flag`, after `tries` waits of 1 ms or more at the most.
+fn taken(flag: &'static AtomicBool, tries: u32) -> Option<Held> {
+    for _ in 0..tries {
+        if let Some(held) = Held::try_take(flag) {
+            return Some(held);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    Held::try_take(flag)
+}
+
+/// Prints every other thread's stack to stderr, unless another thread does so now: one line then. Each thread is suspended
 /// only while its context is read and unwound into a buffer allocated
 /// beforehand (it may hold the heap lock).
 pub fn dump_stacks() {
+    static DUMPS: AtomicBool = AtomicBool::new(false);
+    let Some(_one) = Held::try_take(&DUMPS) else {
+        eprintln!("larp: stacks: another thread writes them now, not written twice");
+        return;
+    };
     let ids = other_threads();
     eprintln!("larp: stacks of {} threads", ids.len());
+    each(ids, |_| true, |text| eprint!("{text}"));
+}
+
+/// The stacks of the other threads of these names, each given to `said` as [`dump_stacks`] writes it.
+pub(crate) fn stacks_of(names: &[&str], said: impl FnMut(&str)) {
+    each(other_threads(), |name| names.contains(&name), said);
+}
+
+fn each(ids: Vec<u32>, wanted: impl Fn(&str) -> bool, mut said: impl FnMut(&str)) {
     for id in ids {
         // SAFETY: opens a thread of our own process.
         let thread = unsafe {
@@ -85,18 +138,23 @@ pub fn dump_stacks() {
         if thread.is_null() {
             continue;
         }
+        let name = name_of(thread);
+        if !wanted(&name) {
+            // SAFETY: we opened it.
+            unsafe { CloseHandle(thread) };
+            continue;
+        }
         let (frames, (priority, base)) = frames_of(thread);
         // (One write a thread: the log is a pipe or a file without a buffer, and every piece of a
         // line would be a write of its own, with the title's threads waiting for the same lock.)
         let mut text = format!(
-            "  thread {id} \"{}\" start {} priority {priority} (base {base})\n",
-            name_of(thread),
+            "  thread {id} \"{name}\" start {} priority {priority} (base {base})\n",
             locate(start_of(thread))
         );
         for (i, pc) in frames.into_iter().enumerate() {
             let _ = writeln!(text, "    #{i:<2} {}", locate(pc as usize));
         }
-        eprint!("{text}");
+        said(&text);
         // SAFETY: we opened it.
         unsafe { CloseHandle(thread) };
     }
@@ -165,7 +223,9 @@ pub fn waiting_in(at: &[usize]) -> Vec<Waiting> {
         // SAFETY: as in `frames_of`: nothing between suspend and resume allocates or takes a lock;
         // the kernel reads no further than there is memory.
         unsafe {
-            if SuspendThread(thread) != u32::MAX {
+            if let Some(_held) = may_suspend()
+                && SuspendThread(thread) != u32::MAX
+            {
                 if GetThreadContext(thread, &mut context.0) != 0 {
                     // (What is left of the stack may be less: at the least up to the page's end.)
                     let rsp = context.0.Rsp as usize;
@@ -242,6 +302,7 @@ pub(crate) fn frames_of(thread: HANDLE) -> (Vec<u64>, (i32, i32)) {
     COPY.with(|copy| {
         let mut copy = copy.borrow_mut();
         let mut got = None;
+        let Some(held) = may_suspend() else { return };
         // SAFETY: suspends, reads and resumes a thread that is not this one;
         // nothing between suspend and resume allocates or takes a lock the
         // thread could hold.
@@ -266,6 +327,7 @@ pub(crate) fn frames_of(thread: HANDLE) -> (Vec<u64>, (i32, i32)) {
             }
             ResumeThread(thread);
         }
+        drop(held);
         if let Some(len) = got {
             copy[len..].fill(0);
             unwind_copy(context.0, &copy, len, &mut frames);
@@ -274,7 +336,7 @@ pub(crate) fn frames_of(thread: HANDLE) -> (Vec<u64>, (i32, i32)) {
     (frames, (info.priority, info.base_priority))
 }
 
-fn start_of(thread: HANDLE) -> usize {
+pub(crate) fn start_of(thread: HANDLE) -> usize {
     let mut start = 0usize;
     // SAFETY: writes one pointer-sized start address.
     unsafe {
@@ -300,5 +362,52 @@ pub(crate) fn name_of(thread: HANDLE) -> String {
         let text = String::from_utf16_lossy(std::slice::from_raw_parts(name, len));
         LocalFree(name.cast::<c_void>());
         text
+    }
+}
+
+#[cfg(test)]
+mod held_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn a_flag_is_one_threads_at_a_time_and_not_waited_for_for_ever() {
+        static FLAG: AtomicBool = AtomicBool::new(false);
+        let first = Held::try_take(&FLAG).expect("free");
+        assert!(Held::try_take(&FLAG).is_none(), "a second dump is left out");
+        assert!(std::thread::spawn(|| taken(&FLAG, 3).is_none()).join().unwrap(), "an end to the wait");
+        let waits = std::thread::spawn(|| taken(&FLAG, 5000).is_some());
+        std::thread::sleep(Duration::from_millis(20));
+        drop(first);
+        assert!(waits.join().unwrap(), "free again");
+        assert!(Held::try_take(&FLAG).is_some());
+    }
+
+    /// Two threads that read each other's stacks as fast as they can: without [`may_suspend`] they can
+    /// stop each other for good.
+    #[test]
+    fn two_threads_that_read_each_others_stacks_go_on() {
+        let (done, both) = std::sync::mpsc::channel();
+        let (to_a, a_hears) = std::sync::mpsc::channel::<u32>();
+        let (to_b, b_hears) = std::sync::mpsc::channel::<u32>();
+        for (to, hears) in [(to_b, a_hears), (to_a, b_hears)] {
+            let done = done.clone();
+            std::thread::spawn(move || {
+                // SAFETY: no arguments.
+                to.send(unsafe { GetCurrentThreadId() }).unwrap();
+                let id = hears.recv().unwrap();
+                // SAFETY: a thread of this process.
+                let other = unsafe { OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, 0, id) };
+                let read = (0..2000).filter(|_| !frames_of(other).0.is_empty()).count();
+                // SAFETY: we opened it.
+                unsafe { CloseHandle(other) };
+                done.send(read).unwrap();
+                // (The other may still read this one.)
+                std::thread::sleep(Duration::from_secs(20));
+            });
+        }
+        for _ in 0..2 {
+            assert!(both.recv_timeout(Duration::from_secs(20)).expect("they stand") > 0, "none was read");
+        }
     }
 }

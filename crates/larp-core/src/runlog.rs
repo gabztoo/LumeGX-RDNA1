@@ -40,7 +40,11 @@ const ENDED: &str = "run: ended";
 const RECORD: &str = "run: a crash record was written";
 /// The launcher's own words of a game's end ([`process_ended`], [`ended_by_launcher`]).
 const PROCESS: &str = "run: the game's process ";
-/// Added to a kept log that has neither end mark nor crash record.
+/// How such a line ends where the launcher ended the game itself.
+const BY_LAUNCHER: &str = "was ended by the launcher, as the player asked";
+/// How a line begins that the launcher took from Windows' event log ([`said_by_windows`]).
+const BY_WINDOWS: &str = "run: larp: ended by Windows: ";
+/// Added to a kept log that has neither end mark nor crash record, and nothing that tells why.
 const CUT: &str = "run: this log has no end mark and no crash record: the game was killed, the power went, or Windows or the driver went down";
 
 /// `seconds` since 1970 as `YYYYMMDD-HHMMSS`, in UTC: a run's name. Such
@@ -157,8 +161,39 @@ pub fn did_not_start() {
 /// Marks that a crash record of this run was written. For a crash handler:
 /// one write of a fixed text.
 pub fn record_written() {
+    mark(record_noted());
+}
+
+/// [`record_written`], its line to be written by the caller, who can count on nothing here any more.
+pub fn record_noted() -> &'static str {
     RECORDED.store(true, Ordering::SeqCst);
-    mark("run: a crash record was written\n");
+    "run: a crash record was written\n"
+}
+
+/// What a run says as Windows ends the session it runs in; the process is gone moments later, with no end mark.
+pub const SESSION: &str = "window: Windows ends the session (shut down, restarted or signed out)";
+
+/// The words of the stall watch (`larp_gpu::stall`) where no frame begins for seconds, and where one did again.
+const STALLED: &str = "stall: no frame begun for ";
+const WENT_ON: &str = " went on after about ";
+
+/// How much of a log's end [`session_ended`] needs: every thread's stack may stand behind a stall's line,
+/// three times a run.
+pub const SESSION_TAIL: usize = 2 << 20;
+
+/// Whether the end of a play log, `tail`, shows a run that Windows ended with its session. Not one that
+/// wrote a crash record or lost the card, nor one whose frames stood still by then and did not go on: that
+/// is how it ended, whatever Windows did after it. (What stands still once the session ends is no fault.)
+pub fn session_ended(tail: &str) -> bool {
+    let run = tail.lines().rev().take_while(|l| !l.starts_with(STARTED));
+    let (mut ended, mut failed, mut went_on) = (false, false, false);
+    for line in run {
+        ended |= line.contains(SESSION);
+        went_on |= line.contains("stall: ") && line.contains(WENT_ON);
+        failed |= ended && !went_on && line.contains(STALLED);
+        failed |= line.starts_with(RECORD) || line.starts_with(BY_WINDOWS) || line.starts_with("larp: ") || line.contains("host GPU device removed");
+    }
+    ended && !failed
 }
 
 /// Whether `line` of a play log is one of the marks above, not something the
@@ -193,7 +228,7 @@ pub fn said_by_windows(logs: &Path, words: &str) {
 
 /// The launcher ended the game's process `id`, as the player asked.
 pub fn ended_by_launcher(logs: &Path, id: u32) {
-    note(logs, &format!("{PROCESS}{id} was ended by the launcher, as the player asked"));
+    note(logs, &format!("{PROCESS}{id} {BY_LAUNCHER}"));
 }
 
 /// `line` after what `logs\play.log` holds; a log that is not there is not made.
@@ -219,15 +254,17 @@ enum Ending {
     Recorded,
     /// Neither.
     Cut,
+    /// Neither, and lines after it tell why: the launcher ended it, or what Windows wrote of its end.
+    Told,
 }
 
 fn read(log: &[u8]) -> Read {
-    let (mut run, mut open, mut recorded) = (None, false, false);
+    let (mut run, mut open, mut recorded, mut told) = (None, false, false, false);
     // For the logs of builds without marks: what they say as they end.
     let (mut closed, mut last): (bool, &[u8]) = (false, b"");
     for line in log.split(|&b| b == b'\n') {
         if let Some(rest) = line.strip_prefix(STARTED.as_bytes()) {
-            open = true;
+            (open, told) = (true, false);
             let name = rest.split(|&b| b == b',').next().and_then(|n| std::str::from_utf8(n).ok());
             run = run.or(name.map(str::trim).filter(|n| valid(n)).map(str::to_owned));
         } else if line.starts_with(ENDED.as_bytes()) {
@@ -235,6 +272,8 @@ fn read(log: &[u8]) -> Read {
             closed = true;
         } else if line.starts_with(RECORD.as_bytes()) {
             recorded = true;
+        } else if line.starts_with(PROCESS.as_bytes()) && has(line, BY_LAUNCHER.as_bytes()) || line.starts_with(BY_WINDOWS.as_bytes()) {
+            told = true;
         } else if run.is_none() {
             closed |= has(line, b"title: ending (") || has(line, b"process exit: ");
         }
@@ -242,10 +281,12 @@ fn read(log: &[u8]) -> Read {
             last = line;
         }
     }
-    let in_order = !open && (closed || last.is_empty() || last.starts_with(b"Error: "));
+    let tail = String::from_utf8_lossy(&log[log.len().saturating_sub(SESSION_TAIL)..]);
+    let in_order = !open && (closed || last.is_empty() || last.starts_with(b"Error: ")) || session_ended(&tail);
     let ending = match (recorded, in_order) {
         (true, _) => Ending::Recorded,
         (false, true) => Ending::InOrder,
+        (false, false) if told => Ending::Told,
         (false, false) => Ending::Cut,
     };
     Read { run, ending }
@@ -403,6 +444,68 @@ mod tests {
             assert_eq!(said.lines().filter(|l| is_mark(l) && is_end(l)).count(), 2 + usize::from(text.contains("run: ended")));
             assert_eq!(keep_if_bad(&logs.0).is_some(), kept, "{text}");
         }
+    }
+
+    /// Lines as players' logs have them.
+    #[test]
+    fn a_log_whose_end_is_told_is_kept_without_a_guess() {
+        let logs = Logs::new("told");
+        let file = logs.0.join("play.log");
+        let kept = || {
+            keep_if_bad(&logs.0).expect("kept");
+            std::fs::read_to_string(logs.0.join("play-20261222-084348.log")).unwrap()
+        };
+        std::fs::write(&file, START).unwrap();
+        ended_by_launcher(&logs.0, 19212);
+        process_ended(&logs.0, 19212, Some(1));
+        let said = kept();
+        assert!(said.contains("run: the game's process 19212 was ended by the launcher, as the player asked\n") && !said.contains(CUT), "{said}");
+        std::fs::write(&file, START).unwrap();
+        process_ended(&logs.0, 32340, Some(-1_073_741_819));
+        said_by_windows(&logs.0, "larp: ended by Windows: exception 0xc0000005 at mgv_voice.asi+0x13d3");
+        assert!(!kept().contains(CUT));
+        // Windows wrote nothing of it, or only the code is known: the guess stays.
+        std::fs::write(&file, START).unwrap();
+        process_ended(&logs.0, 32340, Some(1));
+        assert!(kept().trim_end().ends_with(CUT));
+        // The game started itself again after it: nothing is told of the second.
+        std::fs::write(&file, format!("{START}run: the game's process 7 {BY_LAUNCHER}\n{START}")).unwrap();
+        assert!(kept().trim_end().ends_with(CUT));
+    }
+
+    #[test]
+    fn a_session_ended_by_windows_is_an_end_in_order() {
+        let logs = Logs::new("session");
+        let session = "2026-12-24T19:50:59.187053Z  INFO larp_hle::modules::lifecycle: window: Windows ends the session (shut down, restarted or signed out)\n";
+        assert_eq!(logs.play(&format!("{START}{session}")), None);
+        assert_eq!(logs.play(&format!("{START}{session}  INFO a line of another thread\n")), None);
+        // A crash or a lost card is how it ended, before or after that line.
+        let lost = "2026-12-24T19:50:58.1Z ERROR larp_gpu::host: host GPU device removed after 3 submissions\n";
+        for bad in [format!("{lost}{session}"), format!("{session}{lost}"), format!("run: a crash record was written\n{session}")] {
+            assert!(!session_ended(&format!("{START}{bad}")), "{bad}");
+            assert!(logs.play(&format!("{START}{bad}")).is_some(), "{bad}");
+        }
+        assert!(!session_ended(START) && !session_ended(&format!("{START}{session}{START}")), "of the last run alone");
+    }
+
+    #[test]
+    fn a_picture_that_stood_still_as_the_session_ended_is_no_end_in_order() {
+        let logs = Logs::new("still");
+        let warn = |said: &str| format!("\u{1b}[2m2026-12-24T19:50:40.1Z\u{1b}[0m \u{1b}[33m WARN\u{1b}[0m \u{1b}[2mlarp_gpu::stall\u{1b}[0m\u{1b}[2m:\u{1b}[0m {said}\n");
+        let session = warn(SESSION);
+        let still = warn("stall: no frame begun for 5 s (frame 812); nothing submitted") + &warn("stall: no frame begun for 7 s (frame 812); nothing submitted");
+        let on = warn("stall: frame 812 went on after about 9100 ms");
+        // Behind the stall every thread's stack, and the player shuts the PC down.
+        let stacks = "  #0  larp.exe+0x1234\n".repeat(20_000);
+        let stood = format!("{START}{still}{stacks}{session}");
+        assert!(!session_ended(&stood) && logs.play(&stood).is_some());
+        // Frames went on after it.
+        let played = format!("{START}{still}{stacks}{on}{session}");
+        assert!(session_ended(&played) && logs.play(&played).is_none());
+        // Of two the last one counts.
+        assert!(!session_ended(&format!("{START}{still}{on}{still}{session}")));
+        // As the session ends no frame begins any more.
+        assert!(session_ended(&format!("{START}{session}{still}")));
     }
 
     #[test]

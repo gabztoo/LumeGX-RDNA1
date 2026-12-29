@@ -18,7 +18,8 @@
 //!   back quickly the rest is passed over again. A start that made them all and finds as much
 //!   lost at the next one has a cache too small for them, and does not do it again.
 //! - The driver's version is kept beside the blobs ([`FILE`]) with what is known of it. Another
-//!   version is no verdict while the handful can tell; where they cannot, it has lost them.
+//!   version is no verdict: the handful tell, fewer than usual if there are no more. Where none
+//!   says anything, or as many were compiled as were there, it has lost them.
 //!
 //! (To look at a few at the start is larp-amd's idea, 5414ec2.)
 //!
@@ -148,11 +149,13 @@ impl Watch {
         true
     }
 
-    /// None is tried any more: with another driver all are made again unless they said something.
-    /// ([`Watch::again`] ends that if it kept them.)
+    /// None is tried any more: with another driver the few there were decide, and all are made
+    /// again unless more of them were there than compiled. (Even one that took a second before
+    /// and is there at once was kept.) [`Watch::again`] ends it if the driver has them after all.
     fn tried_all(&mut self) {
         if self.verdict == Verdict::Open && self.changed {
-            self.verdict = Verdict::Lost;
+            let [had, anew] = self.tried;
+            self.verdict = if had > anew { Verdict::Fine } else { Verdict::Lost };
         }
     }
 
@@ -437,6 +440,21 @@ mod tests {
         };
         let of = [end("b", Some(kept("a", true))), end("a", Some(kept("a", false))), end("b", None)];
         assert_eq!(of, [Verdict::Lost, Verdict::Open, Verdict::Open]);
+    }
+
+    /// Fewer than [`AGREE`] could be tried after a driver change.
+    #[test]
+    fn after_a_driver_change_the_few_tried_decide() {
+        let end = |tried: &[u64]| {
+            let mut watch = Watch::new("b".into(), Some(kept("a", false)));
+            assert!(!tried.iter().any(|&took| watch.tried(1000, ms(took))));
+            watch.tried_all();
+            watch.verdict
+        };
+        // It has them: one found at once, none compiled; or the first alone was slow.
+        assert_eq!([end(&[3]), end(&[3, 5]), end(&[400, 3, 5])], [Verdict::Fine; 3]);
+        // A loss, or nothing that speaks against one.
+        assert_eq!([end(&[]), end(&[900]), end(&[900, 3]), end(&[900, 3, 900])], [Verdict::Lost; 4]);
     }
 
     /// A start with the driver's cache there, its first creations slow: 47 of 140 over 50 ms, with

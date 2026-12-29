@@ -21,26 +21,24 @@
 //! - for the interface ([`INTERFACE`], by the mark of who asked, as for scripts: the phone's,
 //!   the menus' and the HUD's movies and the texture dictionaries they show) what a menu may
 //!   take (`menu_ceiling`): a screen that is asked for does not open without them, and the
-//!   menu's own loan does not know the phone. Its movies ([`SCREENS`]) from their second try
-//!   on, whoever asked;
+//!   menu's own loan does not know the phone. The world's collision ([`COLLISION`]) the same, from
+//!   its second try on, whoever asked;
 //! - for any other refused for [`LATE`], the same less [`KEPT`], which stays for the movies
 //!   and scripts: clothes, models and the base of textures come late, not after half a minute.
 //!   The title is told of a full pool with such a loan, as if the load were still refused;
-//! - for all others what the card has free under its target, less [`RESERVE`]; for texture
-//!   dictionaries ([`TEXTURES`]) also what is free in the streamed textures' heaps, which are
-//!   on the card already (`cardmem::texture_room`). Geometry does not go there;
+//! - for all others what the card has free under its target, less [`RESERVE`] (with
+//!   `LARP_POOL_LINES` down to `cardmem::LOADS_LEAVE` under its budget); for props
+//!   ([`PROPS`]) also what is free in the streamed textures' heaps, which are on the card already
+//!   (`cardmem::texture_room`);
 //! - with no room on the card at most [`GIVE_WAY`] past the lowered budget, and
 //!   only while the textures hold more than half their share ([`Bound`]).
-//!
-//! What only the processor reads is in the title's count of the pool too, though it takes nothing
-//! of the card, by which the budget was lowered: a load of nothing else is lent for on top of all
-//! this ([`processors`]).
 //!
 //! The budget raised is the use itself, so no texture gains detail from a loan,
 //! and it comes down with the use at every release (`Locked::settle`). The title
 //! is told that the pool is full, which is what starts its thinning of textures,
 //! only while they hold more than what they are to keep: it also throws out
-//! objects of the world while it is told so.
+//! objects of the world while it is told so, unless `LARP_POOL_TELL_LOADS` has
+//! only the textures told ([`super::limit`]).
 //!
 //! The loader holds a bounded number of loads, and the refused ones keep their
 //! places: once they fill it the title hands no new request over, a script's
@@ -59,7 +57,10 @@
 use super::*;
 use std::sync::Condvar;
 
+mod clips;
+pub(super) mod held;
 pub(super) mod processors;
+mod totals;
 use std::time::{Duration, Instant};
 
 /// The sources the title gives requests of its scripts and of cutscenes: the
@@ -69,10 +70,20 @@ const SCRIPTS: std::ops::RangeInclusive<u16> = 40..=43;
 /// own too. (A movie waits in the title until all it depends on is with the loader, so letting only
 /// the movie past a full loader would not let it in.)
 const INTERFACE: std::ops::RangeInclusive<u16> = 44..=45;
-/// The store of the interface's movies, by the title's name for it.
-const SCREENS: &str = "ScaleformStore";
-/// The store of texture dictionaries.
-const TEXTURES: &str = "TxdStore";
+/// The sources of requests for animations and animation scenes, in one lane too: a character stands
+/// still until they are in. For the log ([`clips`]): they are lent for as any other.
+const ANIMATIONS: std::ops::RangeInclusive<u16> = 16..=17;
+/// Two kinds of load are lent for more freely than others whoever asks, by the title's names for their
+/// stores: the world's collision goes as the interface's loads do and past a full loader, and props that
+/// move or break (signs, bins, fences) have the free room of the textures' heaps to go by as well.
+///
+/// Their geometry does not go into those heaps. They are given it because it is what they had since
+/// 1.0.13: it was meant for texture dictionaries, and the interface's loan for its movies, but each number
+/// was taken for the store before its own ([`range_of`]). Without that room props waited a second and more
+/// by the hundred in a drive with a tight pool, where none had waited for long; dictionaries and movies
+/// hardly wait at all. A loan makes no room, it only says who waits: do not move one without a drive.
+const COLLISION: &str = "StaticBounds";
+const PROPS: &str = "FragmentStore";
 /// The sources the title knows, and one more for any other.
 const SOURCES: usize = 48;
 /// How many loads' numbers are remembered as needed: the loader makes further
@@ -98,6 +109,9 @@ const SPARE: u32 = 64;
 /// Left of the card's room by a load that is no script's: what was handed out
 /// is on the card only some frames later, and others take from the room too.
 const RESERVE: u64 = 256 << 20;
+/// With `LARP_POOL_LINES`, the least they leave under the target: where the target's margin alone
+/// is as much as they are to leave.
+const RESERVE_LINES: u64 = 32 << 20;
 /// The most such loads pass the lowered budget by where the card has no room.
 const GIVE_WAY: u64 = 128 << 20;
 /// Such a load refused for this long is lent for up to [`late_ceiling`].
@@ -112,7 +126,7 @@ const NAP: Duration = Duration::from_millis(1);
 pub(super) enum Who {
     /// A script's or a cutscene's.
     Script,
-    /// The interface's ([`INTERFACE`], [`SCREENS`]).
+    /// The interface's ([`INTERFACE`]), and collision ([`COLLISION`]).
     Screen,
     /// Anyone else's.
     Other,
@@ -141,8 +155,8 @@ thread_local! {
 #[derive(Clone, Copy, Debug)]
 pub struct Stores {
     /// The table of the numbers' ranges (a pointer to entries of 16 bytes,
-    /// rising: the store, its first number at +8, its index at +12) and how many
-    /// there are (two bytes).
+    /// rising: the store, the number its range ends before at +8, its index at +12) and
+    /// how many there are (two bytes).
     pub ranges: usize,
     pub count: usize,
     /// The bytes of texture detail in use, by category ([`CATEGORIES`] of eight).
@@ -158,6 +172,95 @@ pub fn install(stores: Stores) {
 
 /// The sum of the lowered category budgets: the texture detail's share of the pool.
 pub(super) static SHARE: AtomicU64 = AtomicU64::new(0);
+/// `LARP_POOL_LINES=1`: loads fill the pool until `cardmem::LOADS_LEAVE` is free under the card's
+/// budget, one line for all sizes of card, in place of the target's margin and [`RESERVE`] on top
+/// of each other. Off unless `1` or `on`.
+///
+/// What a look shows is lent at once and not held against the pool later: loads take the card's
+/// memory for a small part of what they add to the pool, and what is past the bound goes with the
+/// title's own releases.
+///
+/// Not while the texture limit goes by the card's room ([`limit::by_room`]): said once.
+pub(super) fn lines() -> bool {
+    if !lines_asked() {
+        return false;
+    }
+    static SAID: [std::sync::Once; 2] = [const { std::sync::Once::new() }; 2];
+    let off = limit::by_room();
+    SAID[usize::from(off)].call_once(|| {
+        if off {
+            tracing::warn!(
+                "streamed memory: LARP_POOL_LINES=1 does nothing while the texture limit goes by the card's room \
+                 (LARP_TEXTURE_LIMIT=auto): that limit would stay low with it (said once)"
+            );
+        } else {
+            tracing::info!(
+                "streamed memory: loads fill the pool until {} MB are free under the card's budget (LARP_POOL_LINES=1)",
+                crate::cardmem::LOADS_LEAVE >> 20
+            );
+        }
+    });
+    !off
+}
+
+fn lines_asked() -> bool {
+    #[cfg(test)]
+    {
+        tests::LINES.get()
+    }
+    #[cfg(not(test))]
+    {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| {
+            std::env::var("LARP_POOL_LINES").is_ok_and(|v| v.trim() == "1" || v.trim().eq_ignore_ascii_case("on"))
+        })
+    }
+}
+
+/// What loads leave free of the card's room under its target, whose margin under the budget is `margin`.
+fn leaves(lines: bool, margin: u64) -> u64 {
+    if lines { crate::cardmem::LOADS_LEAVE.saturating_sub(margin).max(RESERVE_LINES) } else { RESERVE }
+}
+
+/// Of the minute, with [`lines`]: loans that [`RESERVE`] would not have let in, how far past its
+/// bound they took the pool at the most, seconds, and of these with less than 448, 224 and 0 MB
+/// free under the card's budget ([`second`]).
+static MINUTE: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+/// A second with the card's use and target: with [`lines`] what the rule is judged by, once a minute.
+pub(super) fn second(card: Option<(u64, u64)>) {
+    totals::second();
+    if !lines() || LOWERED.load(Relaxed) == 0 {
+        return;
+    }
+    let Some((used, target)) = card else { return };
+    let budget = target + crate::cardmem::margin();
+    let free = budget.saturating_sub(used);
+    let below = [true, free < crate::cardmem::LOADS_LEAVE, free < 224 << 20, free == 0];
+    for (count, below) in MINUTE[2..].iter().zip(below) {
+        count.fetch_add(below.into(), Relaxed);
+    }
+    if MINUTE[2].load(Relaxed) < 60 {
+        return;
+    }
+    let [loans, most, seconds, under_line, under_224, over] = std::array::from_fn(|i| MINUTE[i].swap(0, Relaxed));
+    let t = title();
+    tracing::info!(
+        loans,
+        past_old_bound_mb = most >> 20,
+        pool_mb = t.used() >> 20,
+        budget_mb = t.budget() >> 20,
+        detail_mb = detail() >> 20,
+        card_free_mb = free >> 20,
+        seconds,
+        under_448 = under_line,
+        under_224,
+        over_budget = over,
+        "streamed memory: the last minute by the card's lines (LARP_POOL_LINES=1; loans: those the bound without it would have \
+         refused, past_old_bound_mb: the most the pool stood past it; the seconds with less free under the card's budget)"
+    );
+}
+
 /// What the card has room for ([`by_room`]), for textures too, and the look it is from. Written
 /// under the title's lock.
 static BY_ROOM: AtomicU64 = AtomicU64::new(0);
@@ -208,18 +311,14 @@ fn by_room(used: u64) -> ([u64; 2], u64) {
     if BY_ROOM_LOOK.load(Relaxed) == look {
         return ([BY_ROOM.load(Relaxed), BY_HEAPS.load(Relaxed)], look);
     }
-    let to = |room: Option<u64>| room.map_or(0, |r| used.saturating_add(r).saturating_sub(RESERVE));
+    let to = |room: Option<u64>, leaves| room.map_or(0, |r| used.saturating_add(r).saturating_sub(leaves));
     let (of, textures) = crate::cardmem::texture_room();
-    ([to(room), to(if of == look { textures } else { room })], look)
+    ([to(room, leaves(lines(), crate::cardmem::margin())), to(if of == look { textures } else { room }, RESERVE)], look)
 }
 
-/// The lowered budget as loads and the title go by it: with what is lent for the processor's part
-/// ([`processors`]), so that what the card reads has the room it had without that; 0: none lowered.
+/// The lowered budget as loads and the title go by it; 0: none lowered.
 pub(super) fn lowered() -> u64 {
-    match LOWERED.load(Relaxed) {
-        0 => 0,
-        l => l + processors::lent().min(OWN.load(Relaxed).saturating_sub(l)),
-    }
+    LOWERED.load(Relaxed)
 }
 
 /// By the card's own room alone.
@@ -234,10 +333,10 @@ fn ceiling(used: u64) -> u64 {
     if IN_HEAPS.get() { own.max(by_room(used).0[1].min(OWN.load(Relaxed)) & !0xFFFF) } else { own }
 }
 
-/// Whether a load of the store `store` goes into the free space of the textures' heaps, and there
+/// Whether a load of the store `store` may go by the free space of the textures' heaps, and there
 /// is some to count.
 fn in_heaps(store: u8) -> bool {
-    crate::cardmem::texture_room().1 > crate::cardmem::room().1 && is_textures(store)
+    crate::cardmem::texture_room().1 > crate::cardmem::room().1 && is_prop(store)
 }
 
 /// Tries refused, by source, since they were last said ([`refused_by_source`]).
@@ -262,7 +361,7 @@ struct Wait {
     said: bool,
     /// The store its number is of ([`Stores::ranges`]).
     store: u8,
-    /// What it was refused by, where that is known.
+    /// What it was refused by, where that is known and held through the whole try ([`load`]).
     cause: Option<Cause>,
 }
 
@@ -271,6 +370,9 @@ struct Wait {
 enum Cause {
     /// The pool's budget, by its [`stamp`].
     Budget([u64; 4]),
+    /// The same, but at that stamp the load would fit: it is tried once more, and only a second
+    /// refusal there is remembered.
+    Passing([u64; 4]),
     /// Windows' memory: so many bytes were to be committed. It holds for as long as they would not
     /// be asked for, or are held back after a refusal (`crate::shortmem`).
     Commit(u64),
@@ -301,6 +403,8 @@ struct Known {
     loans: u64,
     most: u64,
     said: Option<Instant>,
+    /// Loads asked for that the loader had no place for.
+    held: held::Held,
 }
 
 static KNOWN: OnceLock<Mutex<Known>> = OnceLock::new();
@@ -314,6 +418,7 @@ fn known() -> std::sync::MutexGuard<'static, Known> {
             loans: 0,
             most: 0,
             said: None,
+            held: Default::default(),
         })
     };
     KNOWN.get_or_init(new).lock().unwrap_or_else(|e| e.into_inner())
@@ -391,6 +496,18 @@ fn stamp(who: Option<Who>, heaps: bool) -> [u64; 4] {
     [t.used(), t.budget(), crate::cardmem::room().0, how]
 }
 
+/// Whether a hand-out of `asked` bytes for the load this thread is at fits as the pool is at this
+/// moment, read without the title's lock: under its budget, or under what may be lent for that load.
+fn fits_now(t: &Title, asked: u64) -> bool {
+    let Some(need) = t.used().checked_add(asked) else { return false };
+    if limit::active(t).is_some() {
+        // (What is free under the budget is the textures' then.)
+        return need <= limit::load_cap(t);
+    }
+    let lent = if t.streaming_pause() { CEILING.load(Relaxed) & !0xFFFF } else { limit::load_cap(t) };
+    need <= t.budget().max(lent)
+}
+
 /// What the arena's pages for the load this thread is at count as where Windows is short of memory
 /// (`crate::shortmem`).
 pub(super) fn arena() -> crate::shortmem::Of {
@@ -426,6 +543,14 @@ pub(super) fn refused_here() {
 /// refused. The result is `run`'s, 0 for refused. A load that would be refused
 /// as before ([`Cause`]) is, without it.
 ///
+/// A refusal for the budget is remembered only where the [`stamp`] is the same before the try and
+/// after it. Another thread may give memory back between the refusal and the end of the try, and the
+/// stamp of then is one the load was never refused at: it would be left out though it fits. (Not the
+/// stamp of the refusal itself: `run` gives back what the load had by then, which would look like room
+/// at every pass.) Where another load had the room for that moment alone, the stamp is the same and the
+/// load would fit now ([`fits_now`]): it is tried again, once for each stamp. What was given back and
+/// taken again within one try leaves the pool as full as it was.
+///
 /// # Safety
 /// `map` is the load's resource map, alive for the call, as for [`alloc_map`].
 pub unsafe fn load(id: u32, source: u16, map: *mut u8, run: impl FnOnce() -> u8) -> u8 {
@@ -434,16 +559,17 @@ pub unsafe fn load(id: u32, source: u16, map: *mut u8, run: impl FnOnce() -> u8)
     let mode = if lowered { mode() } else { Lent::Nobody };
     let (script, who, was, heaps, waited_for, waits) = {
         let mut k = known();
+        k.held.tried(id);
         let marked = if source == 0 || is_marked(source) { needed(&mut k, id, source) } else { None };
         let waited_for =
-            marked.is_some() || k.waits.get(&id).is_some_and(|w| w.late(Instant::now()) || is_screen(w.store));
+            marked.is_some() || k.waits.get(&id).is_some_and(|w| w.late(Instant::now()) || is_collision(w.store));
         let script = marked.filter(|s| SCRIPTS.contains(s) && mode != Lent::Nobody);
         let who = match (mode, script) {
             (Lent::Nobody, _) | (Lent::Scripts, None) => None,
             (_, Some(_)) => Some(Who::Script),
             (Lent::All, None) if marked.is_some() => Some(Who::Screen),
             // (By the wait: its store is looked up once, as the first try is refused.)
-            (Lent::All, None) if k.waits.get(&id).is_some_and(|w| is_screen(w.store)) => Some(Who::Screen),
+            (Lent::All, None) if k.waits.get(&id).is_some_and(|w| is_collision(w.store)) => Some(Who::Screen),
             (Lent::All, None) if k.waits.get(&id).is_some_and(|w| w.late(Instant::now())) => Some(Who::Late),
             (Lent::All, None) => Some(Who::Other),
         };
@@ -451,11 +577,13 @@ pub unsafe fn load(id: u32, source: u16, map: *mut u8, run: impl FnOnce() -> u8)
         let heaps = matches!(who, Some(Who::Screen | Who::Other | Who::Late)) && w.is_some_and(|w| in_heaps(w.store));
         (script, who, w.and_then(|w| w.cause), heaps, waited_for, w.is_some())
     };
+    let before = (mode != Lent::Nobody).then(|| stamp(who, heaps));
     let same = match was {
-        Some(Cause::Budget(was)) => mode != Lent::Nobody && was == stamp(who, heaps),
+        Some(Cause::Budget(was)) => before == Some(was),
         Some(Cause::Commit(bytes)) => !crate::shortmem::worth_asking(arena_of(waited_for), bytes),
-        None => false,
+        Some(Cause::Passing(_)) | None => false,
     };
+    let mut fits = false;
     let (ran, left_out) = PASS.get();
     let done = if same {
         PASS.set((ran, left_out + 1));
@@ -476,22 +604,26 @@ pub unsafe fn load(id: u32, source: u16, map: *mut u8, run: impl FnOnce() -> u8)
         LOADING.set(who);
         IN_HEAPS.set(heaps);
         WAITED_FOR.set(waited_for);
-        // SAFETY: by the contract.
-        processors::load_begins(mode == Lent::All, unsafe { map.add(1).read() } == 0);
         let done = run();
-        processors::load_ends();
+        // SAFETY: by the contract. (As the load it is, whose bound that is.)
+        fits = done == 0 && REFUSED_HERE.get() && fits_now(title(), unsafe { estimate(map) });
         WAITED_FOR.set(false);
         LOADING.set(None);
         IN_HEAPS.set(false);
         done
     };
+    let by_budget = done == 0 && if same { matches!(was, Some(Cause::Budget(_))) } else { REFUSED_HERE.get() };
     let cause = match (done, same) {
         (0, true) => was,
-        (0, false) if REFUSED_HERE.get() => Some(Cause::Budget(stamp(who, heaps))),
+        (0, false) if by_budget => before.filter(|&b| b == stamp(who, heaps)).map(|b| match was {
+            Some(Cause::Passing(was)) if was == b => Cause::Budget(b),
+            _ if fits => Cause::Passing(b),
+            _ => Cause::Budget(b),
+        }),
         (0, false) if SHORT_HERE.get() != 0 => Some(Cause::Commit(SHORT_HERE.get())),
         _ => None,
     };
-    if done == 0 && matches!(cause, Some(Cause::Budget(_))) {
+    if by_budget {
         // SAFETY: by the contract.
         pressure::load_refused(id, unsafe { estimate(map) });
     }
@@ -501,7 +633,7 @@ pub unsafe fn load(id: u32, source: u16, map: *mut u8, run: impl FnOnce() -> u8)
     if done == 0 {
         TRIES.fetch_add(1, Relaxed);
         REFUSED[usize::from(source).min(SOURCES - 1)].fetch_add(1, Relaxed);
-        if matches!(who, Some(Who::Script | Who::Screen | Who::Late)) && matches!(cause, Some(Cause::Budget(_))) {
+        if by_budget && matches!(who, Some(Who::Script | Who::Screen | Who::Late)) {
             limit::long_refused();
         }
     }
@@ -516,10 +648,12 @@ fn waited(id: u32, script: Option<u16>, done: bool, cause: Option<Cause>, now: I
     let mut k = known();
     if done {
         let Some(w) = k.waits.remove(&id) else { return };
+        totals::goes_on(&w, now, true);
         let long = now.duration_since(w.since);
         let kind = k.kinds.entry(w.store).or_default();
         kind.longest = kind.longest.max(long);
         drop(k);
+        clips::had_memory(id, long);
         if w.said {
             tracing::info!(
                 source = script,
@@ -533,9 +667,11 @@ fn waited(id: u32, script: Option<u16>, done: bool, cause: Option<Cause>, now: I
     if k.waits.get(&id).is_none_or(|w| now.duration_since(w.tried) >= GONE) {
         let store = store_of(id);
         k.kinds.entry(store).or_default().waited += 1;
+        totals::begins(store);
         k.waits.insert(id, Wait { since: now, tried: now, said: false, store, cause: None });
     }
     let Some(w) = k.waits.get_mut(&id) else { return };
+    totals::goes_on(w, now, false);
     w.tried = now;
     w.cause = cause;
     let Some(source) = script else { return };
@@ -561,12 +697,17 @@ fn waited(id: u32, script: Option<u16>, done: bool, cause: Option<Cause>, now: I
 /// Bytes at `at`, or `None` where they cannot be read: for the log, of what the title may be
 /// changing.
 pub(super) fn peek<const N: usize>(at: usize) -> Option<[u8; N]> {
-    use windows_sys::Win32::System::{Diagnostics::Debug::ReadProcessMemory, Threading::GetCurrentProcess};
     let mut to = [0u8; N];
-    let mut done = 0;
-    // SAFETY: the kernel copies at most `N` bytes into `to` and fails on what is not mapped.
-    let ok = unsafe { ReadProcessMemory(GetCurrentProcess(), at as *const _, to.as_mut_ptr().cast(), N, &mut done) };
-    (ok != 0 && done == N).then_some(to)
+    peek_into(at, &mut to).then_some(to)
+}
+
+/// [`peek`] of as many bytes as `to` has; whether they were read.
+fn peek_into(at: usize, to: &mut [u8]) -> bool {
+    use windows_sys::Win32::System::{Diagnostics::Debug::ReadProcessMemory, Threading::GetCurrentProcess};
+    let (n, mut done) = (to.len(), 0);
+    // SAFETY: the kernel copies at most `n` bytes into `to` and fails on what is not mapped.
+    let ok = unsafe { ReadProcessMemory(GetCurrentProcess(), at as *const _, to.as_mut_ptr().cast(), n, &mut done) };
+    ok != 0 && done == n
 }
 
 /// The most ranges looked through (the title has some fifty).
@@ -574,16 +715,16 @@ const RANGES: usize = 256;
 /// The index said for a number of no store.
 const NO_STORE: u8 = u8::MAX;
 
-/// The entries of the title's table of ranges: store, first number, index.
+/// The entries of the title's table of ranges: store, the number its range ends before, index.
 fn ranges() -> Vec<(u64, u32, u8)> {
     let read = || {
         let s = STORES.get()?;
-        let first = u64::from_le_bytes(peek(s.ranges)?) as usize;
+        let at = u64::from_le_bytes(peek(s.ranges)?) as usize;
         let count = usize::from(u16::from_le_bytes(peek(s.count)?)).min(RANGES);
         let entry = |i: usize| {
-            let e = peek::<16>(first + 16 * i)?;
-            let (store, number) = (e[..8].try_into().ok()?, e[8..12].try_into().ok()?);
-            Some((u64::from_le_bytes(store), u32::from_le_bytes(number), e[12]))
+            let e = peek::<16>(at + 16 * i)?;
+            let (store, end) = (e[..8].try_into().ok()?, e[8..12].try_into().ok()?);
+            Some((u64::from_le_bytes(store), u32::from_le_bytes(end), e[12]))
         };
         (0..count).map(entry).collect::<Option<Vec<_>>>()
     };
@@ -599,7 +740,13 @@ fn store_of(id: u32) -> u8 {
     if table.is_empty() {
         *table = ranges();
     }
-    table.iter().take_while(|&&(_, first, _)| first <= id).last().map_or(NO_STORE, |&(.., index)| index)
+    range_of(&table, id).map_or(NO_STORE, |&(.., index)| index)
+}
+
+/// The range the number `id` is in: the first that ends past it, as the title looks it up. (The table
+/// holds first number and count together. Up to 1.0.16 it was read as where each range starts.)
+fn range_of(table: &[(u64, u32, u8)], id: u32) -> Option<&(u64, u32, u8)> {
+    table.iter().find(|&&(_, end, _)| id < end)
 }
 
 /// The name of the store the number `id` is of, for the log.
@@ -608,16 +755,21 @@ pub(super) fn store_name(id: u32) -> String {
     ranges().iter().find(|r| r.2 == store).and_then(|r| name_at(r.0)).unwrap_or_else(|| format!("store {store}"))
 }
 
-/// Whether the store of index `store` is [`SCREENS`].
-fn is_screen(store: u8) -> bool {
-    static INDEX: OnceLock<u8> = OnceLock::new();
-    is_store(store, SCREENS, &INDEX)
+/// The name of the store of index `store`, for the log.
+fn index_name(store: u8) -> String {
+    ranges().iter().find(|r| r.2 == store).and_then(|r| name_at(r.0)).unwrap_or_else(|| format!("store{store}"))
 }
 
-/// Whether the store of index `store` is [`TEXTURES`].
-fn is_textures(store: u8) -> bool {
+/// Whether the store of index `store` is [`COLLISION`].
+fn is_collision(store: u8) -> bool {
     static INDEX: OnceLock<u8> = OnceLock::new();
-    is_store(store, TEXTURES, &INDEX)
+    is_store(store, COLLISION, &INDEX)
+}
+
+/// Whether the store of index `store` is [`PROPS`].
+fn is_prop(store: u8) -> bool {
+    static INDEX: OnceLock<u8> = OnceLock::new();
+    is_store(store, PROPS, &INDEX)
 }
 
 /// Whether the store of index `store` is the one named `name`, whose index is kept in `known`.
@@ -753,23 +905,14 @@ pub(super) fn only_late(used: u64, to: u64) -> bool {
 
 /// Whether a hand-out of `asked` bytes on this thread is for a load that may be
 /// lent for and fits under its bound (module comment): the budget to raise the
-/// pool's to, the use with it and nothing more; and how much of that is lent for the
-/// processor's part ([`processors`]).
-pub(super) fn lends(used: u64, asked: u64) -> Option<(u64, u64)> {
+/// pool's to, the use with it and nothing more.
+pub(super) fn lends(used: u64, asked: u64) -> Option<u64> {
     let most = cap(used)?;
     if LOWERED.load(Relaxed) == 0 {
         return None;
     }
     let to = used.checked_add(asked)?.checked_add(0xFFFF)? & !0xFFFF;
-    // What waited long asks for this before its own bound, past which the title is told to make room.
-    let plain = if LOADING.get() == Some(Who::Late) { ceiling(used) } else { most };
-    if to > plain && to <= OWN.load(Relaxed) {
-        let more = (to - plain).min(asked.checked_add(0xFFFF)? & !0xFFFF);
-        if processors::may_lend(more) {
-            return Some((to, more));
-        }
-    }
-    (to <= most).then_some((to, 0))
+    (to <= most).then_some(to)
 }
 
 impl Locked {
@@ -781,14 +924,23 @@ impl Locked {
     pub(super) fn lend_needed(&self, asked: u64) -> bool {
         let used = self.used();
         hold_look(used);
-        let Some((to, processors)) = lends(used, asked) else { return false };
+        let Some(to) = lends(used, asked) else { return false };
         self.set_budget(to.max(self.budget()));
-        processors::lend(processors);
-        // (For what takes nothing of the card no texture and no object is to go.)
-        if processors == 0
-            && (bound(used).takes_back(to, detail(), SHARE.load(Relaxed)) || only_late(used, to))
-        {
+        if lines() && LOADING.get() == Some(Who::Other) {
+            // (The same look's bound without them.)
+            let less = RESERVE.saturating_sub(leaves(true, crate::cardmem::margin()));
+            let room = by_room(used).0[0].saturating_sub(less);
+            let old = Bound::of(room, detail(), SHARE.load(Relaxed), LOWERED.load(Relaxed), OWN.load(Relaxed));
+            let past = to.saturating_sub(old.ceiling);
+            if past != 0 {
+                MINUTE[0].fetch_add(1, Relaxed);
+                MINUTE[1].fetch_max(past, Relaxed);
+            }
+        }
+        if only_late(used, to) {
             self.starve();
+        } else if bound(used).takes_back(to, detail(), SHARE.load(Relaxed)) {
+            self.starve_for_detail();
         }
         LOANS.fetch_add(1, Relaxed);
         OPEN.fetch_or(LENT, Relaxed);
@@ -803,7 +955,6 @@ impl Locked {
             OPEN.fetch_or(SAID, Relaxed);
             tracing::info!(
                 loans,
-                processors_lent_mb = processors::lent() >> 20,
                 let_past = LET_PAST.swap(0, Relaxed),
                 detail_mb = detail() >> 20,
                 share_mb = SHARE.load(Relaxed) >> 20,
@@ -862,6 +1013,18 @@ const REQUEST_SOURCE: usize = 8;
 /// # Safety
 /// `manager` is the title's request manager, and this its thread that issues.
 pub unsafe fn before_issue(manager: *mut u8) -> Option<(u32, u32)> {
+    // SAFETY: the manager's fields, by the contract.
+    let word = |at: usize| unsafe { manager.add(at).cast::<u32>().read_unaligned() };
+    let bound = if matches!(word(MODE), 1 | 2) { IN_FLIGHT_MOST } else { IN_FLIGHT };
+    let loads = word(LOADS);
+    // SAFETY: by the contract.
+    unsafe {
+        let now = Instant::now();
+        if loads >= bound {
+            held::before_issue(manager, now);
+        }
+        clips::before_issue(manager, loads >= bound, now);
+    }
     if LOWERED.load(Relaxed) == 0 || mode() == Lent::Nobody {
         return None;
     }
@@ -869,10 +1032,6 @@ pub unsafe fn before_issue(manager: *mut u8) -> Option<(u32, u32)> {
     if TRIES_SEEN.swap(tries, Relaxed) == tries {
         return None;
     }
-    // SAFETY: the manager's fields, by the contract.
-    let word = |at: usize| unsafe { manager.add(at).cast::<u32>().read_unaligned() };
-    let bound = if matches!(word(MODE), 1 | 2) { IN_FLIGHT_MOST } else { IN_FLIGHT };
-    let loads = word(LOADS);
     let most = (bound + PAST).min(IN_FLIGHT_MOST - SPARE);
     if loads < bound || loads >= most {
         return None;
@@ -930,7 +1089,7 @@ unsafe fn keep_needed(manager: *mut u8) -> u32 {
                 let source = from.add(REQUEST_SOURCE).cast::<u16>().read_unaligned();
                 if SCRIPTS.contains(&source)
                     || screens
-                        && (INTERFACE.contains(&source) || is_screen(store_of(from.cast::<u32>().read_unaligned())))
+                        && (INTERFACE.contains(&source) || is_collision(store_of(from.cast::<u32>().read_unaligned())))
                 {
                     if to != r {
                         std::ptr::copy_nonoverlapping(from, requests.add(to * REQUEST), REQUEST);
@@ -951,6 +1110,8 @@ pub(super) mod tests {
     use super::*;
 
     thread_local! {
+        /// [`lines`], for the test's thread.
+        pub(in super::super) static LINES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         pub(super) static WHOSE: std::cell::Cell<Lent> = const { std::cell::Cell::new(Lent::All) };
     }
 
@@ -980,14 +1141,14 @@ pub(super) mod tests {
     pub(in super::super) fn set_detail(bytes: u64) {
         let table = T_TABLE.get_or_init(|| {
             let mut e = Vec::new();
-            for (name, first, index) in [
-                (TEXTURES, 0u32, 3u32),
-                ("ExternalAllocationsStore", 100, 1),
-                ("ClipStore", 1000, 7),
-                (SCREENS, 5000, 9),
+            for (name, end, index) in [
+                (PROPS, 100u32, 3u32),
+                ("ExternalAllocationsStore", 1000, 1),
+                ("ClipStore", 5000, 7),
+                (COLLISION, 6000, 9),
             ] {
                 e.extend_from_slice(&store(name).to_le_bytes());
-                e.extend_from_slice(&first.to_le_bytes());
+                e.extend_from_slice(&end.to_le_bytes());
                 e.extend_from_slice(&index.to_le_bytes());
             }
             let at = e.as_ptr() as usize;
@@ -1009,10 +1170,14 @@ pub(super) mod tests {
         k.waits.clear();
         k.kinds.clear();
         (k.loans, k.most, k.said) = (0, 0, None);
+        k.held = Default::default();
+        drop(k);
+        clips::clear();
+        held::clear();
     }
 
     /// The pool full at its lowered budget, nothing known from another test.
-    fn full() -> std::sync::MutexGuard<'static, ()> {
+    pub(super) fn full() -> std::sync::MutexGuard<'static, ()> {
         let serial = title_of_statics(LOWER, LOWER);
         forget();
         // No room on the card and no texture detail: nothing but a script's load is lent for.
@@ -1144,10 +1309,10 @@ pub(super) mod tests {
         assert_eq!(title().budget(), LOWER);
     }
 
-    /// The interface's movies, whoever asks for them, may take what a menu may, from the second
+    /// The world's collision, whoever asks for it, may take what a menu may, from the second
     /// try on; nothing else does.
     #[test]
-    fn a_screens_load_is_lent_for_as_in_a_menu() {
+    fn collision_is_lent_for_as_in_a_menu() {
         let _serial = full();
         assert!(!try_load(5001, 6, 4 * MIB), "the first try finds its store");
         assert!(try_load(5001, 6, 4 * MIB));
@@ -1161,12 +1326,12 @@ pub(super) mod tests {
         assert!(!try_load(5004, 6, MIB) && !try_load(5004, 6, MIB));
     }
 
-    /// What the interface asks for beside its movies (a dictionary here) is lent for as they are,
+    /// What the interface asks for (another kind of load here) is lent for as in a menu,
     /// at once, with the further records of that load; the same store is not for anyone else.
     #[test]
-    fn the_interfaces_textures_are_lent_for_as_its_movies() {
+    fn what_the_interface_asks_for_is_lent_for_at_once() {
         let _serial = full();
-        assert!(!try_load(5, 2, 4 * MIB) && !try_load(5, 2, 4 * MIB), "a dictionary of the world");
+        assert!(!try_load(5, 2, 4 * MIB) && !try_load(5, 2, 4 * MIB), "the same kind for the world");
         assert!(try_load(6, 44, 4 * MIB) && try_load(6, 0, 4 * MIB));
         assert_eq!((title().budget(), title().used()), (LOWER + 8 * MIB, LOWER + 8 * MIB), "nothing for textures");
         assert!(!try_load(7, 44, 377 * MIB) && try_load(8, 45, 376 * MIB), "to a menu's bound");
@@ -1265,10 +1430,10 @@ pub(super) mod tests {
         assert!(try_load(1007, 6, 50 * MIB) && !told());
     }
 
-    /// What is free in the textures' heaps lets in texture dictionaries and nothing else, less the
-    /// reserve; geometry, scripts' bounds and the thinning go by the card's own room as before.
+    /// What is free in the textures' heaps lets in props and nothing else, less the
+    /// reserve; other loads, scripts' bounds and the thinning go by the card's own room as before.
     #[test]
-    fn free_space_of_the_textures_heaps_is_lent_to_texture_dictionaries_alone() {
+    fn free_space_of_the_textures_heaps_is_lent_to_props_alone() {
         let _serial = full();
         let target = 6000 * MIB;
         crate::cardmem::set_card(target, target, 400 * MIB);
@@ -1278,7 +1443,7 @@ pub(super) mod tests {
         for id in [101, 1001, 5001] {
             assert!(!try_load(id, 6, 45 * MIB), "{id}");
         }
-        assert!(!try_load(1001, 6, MIB) && !try_load(1001, 6, MIB), "no geometry");
+        assert!(!try_load(1001, 6, MIB) && !try_load(1001, 6, MIB), "no other kind");
         assert!(!try_load(2, 6, 45 * MIB) && !try_load(2, 6, 45 * MIB), "400 less the reserve");
         assert!(!try_load(3, 6, 44 * MIB) && try_load(3, 6, 44 * MIB));
         // In the holes: the card's use is the same, the space is less, and so there is no more.
@@ -1297,10 +1462,10 @@ pub(super) mod tests {
         assert!(!try_load(6, 6, 256 * MIB) && try_load(6, 6, 256 * MIB));
     }
 
-    /// The textures are thinned for a dictionary let into their heaps' space as on a card without
+    /// The textures are thinned for a prop let in by their heaps' space as on a card without
     /// room, and a late one within that space tells the title of nothing more.
     #[test]
-    fn a_dictionary_in_the_heaps_space_does_not_spare_the_detail() {
+    fn a_prop_let_in_by_the_heaps_space_does_not_spare_the_detail() {
         let _serial = full();
         let told = || {
             let t = Locked::take();
@@ -1381,7 +1546,7 @@ pub(super) mod tests {
         let (runs, page) = (std::cell::Cell::new(0), PAGE as u64);
         assert!(!load_from_arena(1001, 6, 2 * page, &runs), "no script's, not late");
         assert!(load_from_arena(2, 40, 2 * page, &runs), "a script's");
-        assert!(!load_from_arena(5001, 6, 2 * page, &runs) && load_from_arena(5001, 6, 2 * page, &runs), "a screen's");
+        assert!(!load_from_arena(5001, 6, 2 * page, &runs) && load_from_arena(5001, 6, 2 * page, &runs), "collision");
         age(1001, LATE);
         assert!(load_from_arena(1001, 6, 2 * page, &runs), "a late one's");
         crate::commitmem::left_for_test(None);
@@ -1592,6 +1757,59 @@ pub(super) mod tests {
         assert!(!try_load(7, 10, PAGE as u64));
     }
 
+    /// With the lines loads stop with the same free under the budget of any card, where the margin
+    /// and the reserve on top of each other left 678 MB and more; never less than the margin.
+    #[test]
+    fn with_the_lines_loads_leave_448_mb_of_the_budget() {
+        for budget in [5200 * MIB, 6750 * MIB, 9300 * MIB, 16000 * MIB] {
+            let margin = (budget / 16).max(256 * MIB);
+            assert_eq!(leaves(false, margin), 256 * MIB);
+            assert_eq!(margin + leaves(true, margin), (448 * MIB).max(margin + 32 * MIB));
+        }
+        let _serial = full();
+        let target = 6000 * MIB;
+        let (margin, free) = (400 * MIB, 600 * MIB);
+        for on in [false, true] {
+            LINES.set(on);
+            crate::cardmem::set_card(target + margin - free, target, 0);
+            assert_eq!(crate::cardmem::margin(), margin);
+            let fits = if on { free - 448 * MIB } else { 0 };
+            assert!(on == try_load(1, 10, 152 * MIB) && !try_load(2, 10, PAGE as u64), "{on}");
+            assert_eq!(title().used(), LOWER + fits);
+        }
+        // Not with a texture limit by the card's room: the loan is refused as without the lines.
+        limit::set_by_room(true);
+        assert!(!lines() && !try_load(1, 10, PAGE as u64));
+        limit::set_by_room(false);
+        assert!(lines());
+        // The next look has less than the line: what was lent stays, nothing more is, and it goes with the use.
+        crate::cardmem::set_card(target + margin - 100 * MIB, target, 0);
+        assert!(!try_load(3, 10, PAGE as u64));
+        assert_eq!((title().budget(), title().used()), (LOWER + 152 * MIB, LOWER + 152 * MIB));
+        give_back(152 * MIB);
+        assert_eq!(title().budget(), LOWER);
+        // What it is judged by: one loan, that far past the bound without the lines.
+        assert_eq!([0, 1].map(|i| MINUTE[i].swap(0, Relaxed)), [1, 152 * MIB]);
+        LINES.set(false);
+    }
+
+    /// What the minute's line says of the card.
+    #[test]
+    fn the_seconds_under_each_line_are_counted() {
+        let _serial = full();
+        LINES.set(true);
+        crate::cardmem::set_card(6000 * MIB, 6000 * MIB, 0);
+        MINUTE[2..].iter().for_each(|n| n.store(0, Relaxed));
+        for free in [500, 400, 200, 0] {
+            second(Some((6400 * MIB - free * MIB, 6000 * MIB)));
+        }
+        second(None);
+        assert_eq!([2, 3, 4, 5].map(|i| MINUTE[i].swap(0, Relaxed)), [4, 3, 2, 1]);
+        LINES.set(false);
+        second(Some((0, 6000 * MIB)));
+        assert_eq!(MINUTE[2].load(Relaxed), 0);
+    }
+
     /// With no room on the card the textures give way, down to half their share, and a load
     /// passes the lowered budget by a bounded part of that.
     #[test]
@@ -1713,6 +1931,171 @@ pub(super) mod tests {
         assert_eq!(refused_by_source(), "10:13", "all are tries");
     }
 
+    /// A try of the load `id` for `size` bytes that the pool refuses, with `meanwhile` done by another
+    /// thread before it is over; whether it was tried at all.
+    fn refused_try(id: u32, size: u64, meanwhile: impl FnOnce()) -> bool {
+        let mut map = map_of(&[size]);
+        let mut ran = false;
+        let run = || {
+            ran = true;
+            refused_here();
+            meanwhile();
+            0
+        };
+        // SAFETY: a map of the title's shape, the test's own for the call.
+        assert_eq!(unsafe { load(id, 10, map.as_mut_ptr(), run) }, 0);
+        ran
+    }
+
+    /// Memory given back between a load's refusal and the end of its try is room it was never refused
+    /// at: the next pass tries it. With none given back it is left out as ever.
+    #[test]
+    fn room_made_while_a_load_was_refused_is_seen_at_the_next_pass() {
+        let _serial = full();
+        assert!(refused_try(1001, 8 * MIB, || ()));
+        assert!(!refused_try(1001, 8 * MIB, || ()), "nothing changed");
+        assert!(refused_try(1002, 8 * MIB, || give_back(8 * MIB)));
+        assert!(try_load(1002, 10, 8 * MIB), "it fits");
+        assert_eq!(title().used(), LOWER);
+
+        // The same for one that waited long, at the end of what such a load may take.
+        for id in [1003, 1004] {
+            assert!(!try_load(id, 6, 128 * MIB));
+            age(id, LATE);
+            assert!(try_load(id, 6, 128 * MIB));
+        }
+        assert!(refused_try(1005, 8 * MIB, || ()));
+        age(1005, LATE);
+        assert!(refused_try(1005, 8 * MIB, || give_back(8 * MIB)));
+        assert!(try_load(1005, 10, 8 * MIB));
+        assert_eq!(title().used(), late_ceiling(LOWER));
+    }
+
+    /// Another load has the room while this one is tried, and gives it back before the try is over: the
+    /// numbers are as before, but the load fits, under the budget and under what a late one may take.
+    #[test]
+    fn room_another_load_had_for_a_moment_is_seen_at_the_next_pass() {
+        let _serial = full();
+        let other = || {
+            take_and_lend(8 * MIB);
+            give_back(8 * MIB);
+        };
+        give_back(8 * MIB);
+        assert!(refused_try(1001, 8 * MIB, other));
+        assert!(try_load(1001, 10, 8 * MIB), "it fits");
+
+        for (id, size) in [(1003, 128 * MIB), (1004, 120 * MIB)] {
+            assert!(!try_load(id, 6, size));
+            age(id, LATE);
+            assert!(try_load(id, 6, size));
+        }
+        assert!(refused_try(1005, 8 * MIB, || ()));
+        age(1005, LATE);
+        assert!(refused_try(1005, 8 * MIB, other));
+        assert!(try_load(1005, 10, 8 * MIB), "it fits under a late one's bound");
+        assert_eq!(title().used(), late_ceiling(LOWER));
+    }
+
+    /// One that is refused all the same where it seems to fit is tried twice and then left out, until
+    /// something changes.
+    #[test]
+    fn what_seems_to_fit_is_tried_twice_and_no_more() {
+        let _serial = full();
+        give_back(8 * MIB);
+        let tries = |n| (0..n).filter(|_| refused_try(1001, 8 * MIB, || ())).count();
+        assert_eq!(tries(100), 2);
+        crate::cardmem::set_room(Some(0));
+        assert_eq!(tries(100), 2);
+        // Full again: once, as ever.
+        take_and_lend(8 * MIB);
+        assert_eq!(tries(100), 1);
+    }
+
+    /// Another load's hand-out of `size` bytes, lent for where it does not fit.
+    fn take_and_lend(size: u64) {
+        let t = Locked::take();
+        t.set_used(t.used() + size);
+        t.set_budget(t.budget().max(t.used()));
+    }
+
+    /// Given back and taken again within one try, the pool is as full as it was: the load is left out,
+    /// until the next look at the card at the latest.
+    #[test]
+    fn what_was_given_back_and_taken_again_is_no_room() {
+        let _serial = full();
+        let other = || {
+            give_back(8 * MIB);
+            assert!(try_other(8 * MIB));
+        };
+        assert!(refused_try(1001, 8 * MIB, other));
+        assert!(!refused_try(1001, 8 * MIB, || ()));
+        crate::cardmem::set_room(Some(0));
+        assert!(refused_try(1001, 8 * MIB, || ()));
+    }
+
+    /// Another thread's hand-out of `size` bytes: true where it fits under the budget as it is.
+    fn try_other(size: u64) -> bool {
+        let t = Locked::take();
+        let fits = t.used() + size <= t.budget();
+        if fits {
+            t.set_used(t.used() + size);
+        }
+        t.settle();
+        fits
+    }
+
+    /// Tries in a full pool whose use changes now and then, as counted, and as they were with the stamp
+    /// taken after each try alone: more only by the changes that fell into a try, and none in a pool
+    /// that stands still.
+    #[test]
+    fn remembering_less_brings_no_storm_of_tries() {
+        const LOADS: u32 = 40;
+        const PASSES: u32 = 500;
+        // In a thousand: changes between two passes, and while a load is tried (or would be).
+        for (between, within) in [(0, 0), (100, 0), (100, 2), (500, 10), (1000, 50)] {
+            let _serial = full();
+            let mut seed = 0x2545_f491_4f6c_dd1du64;
+            let mut below = move |n: u64| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                seed % n
+            };
+            let use_is = |pages: u64| {
+                let t = Locked::take();
+                t.set_used(LOWER - pages * PAGE as u64);
+                t.settle();
+            };
+            let mut after: Vec<Option<[u64; 4]>> = vec![None; LOADS as usize];
+            let (mut tries, mut tries_before, mut in_tries) = (0u32, 0, 0);
+            for _ in 0..PASSES {
+                if below(1000) < between {
+                    use_is(below(100));
+                }
+                for id in 0..LOADS {
+                    let change = (below(1000) < within).then(|| below(100));
+                    let now = stamp(Some(Who::Other), false);
+                    let tried_before = after[id as usize] != Some(now);
+                    let ran = refused_try(1001 + id, 64 * MIB, || change.into_iter().for_each(use_is));
+                    if let Some(to) = change.filter(|_| !ran) {
+                        use_is(to);
+                    }
+                    if tried_before {
+                        after[id as usize] = Some(stamp(Some(Who::Other), false));
+                    }
+                    tries += u32::from(ran);
+                    tries_before += u32::from(tried_before);
+                    in_tries += u32::from(ran && change.is_some());
+                }
+            }
+            println!("{between} between, {within} within: {tries} tries, {tries_before} before, of {}", LOADS * PASSES);
+            assert!(tries <= tries_before + in_tries, "{tries} tries, {tries_before} before, {in_tries} changes in them");
+            if (between, within) == (0, 0) {
+                assert_eq!((tries, tries_before), (LOADS, LOADS), "once each");
+            }
+        }
+    }
+
     #[test]
     fn a_pass_with_nothing_to_try_waits_for_a_release() {
         let _serial = full();
@@ -1734,6 +2117,69 @@ pub(super) mod tests {
         wake();
     }
 
+    /// The title gives each store the numbers after the one before, and its table holds first number and
+    /// count together. For every number the loans are those of 1.0.13 to 1.0.16, which read the table
+    /// as where the ranges start and gave them to the stores named here second: only the names differ.
+    #[test]
+    fn read_right_every_number_has_the_loans_it_had() {
+        // Of the title's stores in its order: those about the ones that matter, two of them empty.
+        let stores = [
+            ("Archive", 40),
+            ("ExternalAllocationsStore", 7),
+            ("DwdStore", 90),
+            ("DrawableStore", 300),
+            ("TxdStore", 25),
+            ("FragmentStore", 120),
+            ("fwDummyStore", 0),
+            ("ClipStore", 80),
+            ("RigStore", 3),
+            ("ScaleformStore", 12),
+            ("StaticBounds", 200),
+            ("ScriptStore", 9),
+            ("NavMeshes", 0),
+        ];
+        let (mut table, mut end) = (Vec::new(), 0);
+        for (i, (_, count)) in stores.iter().enumerate() {
+            end += count;
+            table.push((i as u64, end, i as u8));
+        }
+        let mut of = Vec::new();
+        for (name, count) in stores {
+            of.extend(std::iter::repeat_n(name, count as usize));
+        }
+        let mut lent = [0; 2];
+        for id in 0..end + 10 {
+            let name = range_of(&table, id).map(|r| stores[r.0 as usize].0);
+            assert_eq!(name, of.get(id as usize).copied(), "{id}");
+            let was = table.iter().take_while(|r| r.1 <= id).last().map(|r| stores[r.0 as usize].0);
+            assert_eq!(name == Some(PROPS), was == Some("TxdStore"), "the heaps' room of {id}");
+            assert_eq!(name == Some(COLLISION), was == Some("ScaleformStore"), "the interface's loan of {id}");
+            lent[0] += u32::from(name == Some(PROPS));
+            lent[1] += u32::from(name == Some(COLLISION));
+        }
+        assert_eq!(lent, [120, 200]);
+    }
+
+    /// Whoever asks, by every source: scripts and the interface at the first try, then collision, and
+    /// props by the heaps' room; no other kind.
+    #[test]
+    fn by_every_source_the_same_kinds_are_lent_for() {
+        for source in (0..=SOURCES as u16).chain([900]) {
+            let _serial = full();
+            let marked = is_marked(source);
+            let kinds = [(1, PROPS), (101, "dictionaries"), (1001, "clips"), (5001, COLLISION), (6001, "none")];
+            for (id, kind) in kinds {
+                crate::cardmem::set_room(Some(0));
+                assert_eq!(try_load(id, source, MIB), marked, "{source}, {kind}");
+                assert_eq!(try_load(id, source, MIB), marked || kind == COLLISION, "{source}, {kind} again");
+                crate::cardmem::set_card(6000 * MIB, 6000 * MIB, 400 * MIB);
+                let by_heaps = marked || kind == COLLISION || kind == PROPS;
+                let came_in = try_load(id + 1, source, MIB) || try_load(id + 1, source, MIB);
+                assert_eq!(came_in, by_heaps, "{source}, {kind} by the heaps");
+            }
+        }
+    }
+
     #[test]
     fn waits_are_told_by_the_kind_of_load() {
         let _serial = full();
@@ -1744,9 +2190,9 @@ pub(super) mod tests {
         }
         give_back(MIB);
         assert!(try_load(7, 10, MIB));
-        assert_eq!(waited_by_kind(), "TxdStore 2/0.0/1, ExternalAllocationsStore 1/0.0/1, ClipStore 1/0.0/1");
+        assert_eq!(waited_by_kind(), "FragmentStore 2/0.0/1, ExternalAllocationsStore 1/0.0/1, ClipStore 1/0.0/1");
         // The ones still waiting are told again, no new ones.
-        assert_eq!(waited_by_kind(), "ExternalAllocationsStore 0/0.0/1, TxdStore 0/0.0/1, ClipStore 0/0.0/1");
+        assert_eq!(waited_by_kind(), "ExternalAllocationsStore 0/0.0/1, FragmentStore 0/0.0/1, ClipStore 0/0.0/1");
         assert_eq!(peek::<8>(8), None, "what is not mapped is not read");
     }
 
@@ -1763,14 +2209,14 @@ pub(super) mod tests {
     }
 
     /// A request manager with a list a thread, each of the requests' sources.
-    struct Manager {
+    pub(super) struct Manager {
         at: Vec<u8>,
         lists: Vec<u8>,
         requests: Vec<Vec<u8>>,
     }
 
     impl Manager {
-        fn new(mode: u32, loads: u32, lists: &[&[u16]]) -> Manager {
+        pub(in super::super) fn new(mode: u32, loads: u32, lists: &[&[u16]]) -> Manager {
             let mut m = Manager { at: vec![0; LIST_AT + 8], lists: vec![0; LIST_SIZE * lists.len()], requests: Vec::new() };
             for (i, sources) in lists.iter().enumerate() {
                 let mut r = Vec::new();
@@ -1800,7 +2246,7 @@ pub(super) mod tests {
             (0..n as usize).map(|r| u32::from_le_bytes(self.requests[i][r * REQUEST..][..4].try_into().unwrap())).collect()
         }
         /// An issue after a refusal, the count as the title sees it in it.
-        fn issue(&mut self) -> u32 {
+        pub(in super::super) fn issue(&mut self) -> u32 {
             TRIES.fetch_add(1, Relaxed);
             // SAFETY: a manager of the title's shape, the test's own.
             unsafe {

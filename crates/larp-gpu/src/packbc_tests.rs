@@ -67,9 +67,7 @@ fn unpacked(words: &[u32], bc3: bool) -> Texels {
 /// Packs `texels` with the compute program `code` on the software device, bound as the layer binds the
 /// title's: the lists of view slots, a sampler, the heap.
 fn packed(code: &[u8], texels: &Texels, bc3: bool, srgb: bool) -> Vec<u32> {
-    // One at a time: the software device does not take two of these at once.
-    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let _one = crate::softdevice::one();
     // SAFETY: plain calls on objects made here, one list, waited for before anything it names goes.
     unsafe {
         let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).expect("a factory");

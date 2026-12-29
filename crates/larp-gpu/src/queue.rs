@@ -196,6 +196,96 @@ fn stands_at_value(stands: bool) {
     }
 }
 
+/// The longest a present is held for a memory value ([`release_held_at_present`]):
+/// three frames at 30 a second. Longer than the title's job is ever late but
+/// for a wait nothing will meet, and then no longer than a hitch.
+const HOLD_MOST: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// After so many presents in a row that were held to the end for the same
+/// place and in vain, none is held for it until a wait there is met.
+const HOLD_MISSES: u32 = 3;
+
+/// `LARP_PRESENT_HOLD` (on; `0`: a present runs what the queues hold at
+/// once, a memory value there or not).
+fn presents_hold() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::perf_flags::speed_on("LARP_PRESENT_HOLD"))
+}
+
+/// Presents held in vain in a row ([`HOLD_MISSES`]), and the address of the
+/// value they were held for.
+struct Misses(std::sync::atomic::AtomicU32, std::sync::atomic::AtomicUsize);
+
+static MISSES: Misses = Misses(std::sync::atomic::AtomicU32::new(0), std::sync::atomic::AtomicUsize::new(0));
+
+impl Misses {
+    /// Whether a present is held for a value at `place`.
+    fn may_hold(&self, place: usize) -> bool {
+        self.0.load(Ordering::Relaxed) < HOLD_MISSES || self.1.load(Ordering::Relaxed) != place
+    }
+
+    /// A present was held to the end for a value at `place`, in vain.
+    fn missed(&self, place: usize) {
+        if self.1.swap(place, Ordering::Relaxed) != place {
+            self.0.store(0, Ordering::Relaxed);
+        }
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// A wait for a value at `place` was met.
+    fn met(&self, place: usize) {
+        if self.0.load(Ordering::Relaxed) != 0 && self.1.load(Ordering::Relaxed) == place {
+            self.0.store(0, Ordering::Relaxed);
+        }
+    }
+}
+
+/// What the presents did about unmet memory values, over the run: presents
+/// held, microseconds of it, the longest, presents held in vain, waits
+/// passed unmet.
+static HOLDS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// A line each minute in which [`HOLDS`] changed.
+fn say_holds() {
+    static SAID: std::sync::Mutex<Option<(std::time::Instant, [u64; 5])>> = std::sync::Mutex::new(None);
+    let now = HOLDS.each_ref().map(|h| h.load(Ordering::Relaxed));
+    if now[0] == 0 && now[4] == 0 {
+        return;
+    }
+    let mut said = lock(&SAID);
+    let (at, before) = said.get_or_insert_with(|| (std::time::Instant::now(), [0; 5]));
+    if *before == now || at.elapsed() < std::time::Duration::from_secs(60) {
+        return;
+    }
+    let ms = |us: u64| us as f64 / 1000.0;
+    tracing::info!(
+        "queues: presents held until the frame's data was written: {} in the last minutes, {:.1} ms of it; in the run {}, \
+         {:.1} ms, the longest {:.1}; held in vain {}, waits passed unmet {}",
+        now[0] - before[0],
+        ms(now[1] - before[1]),
+        now[0],
+        ms(now[1]),
+        ms(now[2]),
+        now[3],
+        now[4]
+    );
+    *said = Some((std::time::Instant::now(), now));
+}
+
+/// The memory value a queue stands at, if one does. With [`RELEASING`] held,
+/// after a pass: no queue is freed.
+fn stood_at() -> Option<crate::list::ValueWait> {
+    let queues = lock(&WAITING).clone();
+    queues.into_iter().find_map(|q| {
+        // SAFETY: a live queue: one is freed only with `RELEASING` held, which the caller holds ([`release`]).
+        let held = lock(unsafe { &(*(q as *const Queue)).held });
+        match held.first() {
+            Some(Held::Value(wait)) => Some(*wait),
+            _ => None,
+        }
+    })
+}
+
 fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -221,7 +311,8 @@ fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 // dispatches, wait, draws"), so two lists each waited for a write behind
 // the other's wait and only the present moved them, in the wrong order.
 //
-// A present runs what queues still hold: a wait is not kept across frames.
+// A present waits a while for the memory values queues stand at, then runs
+// what they still hold: a wait is not kept across frames.
 
 /// A submission to a queue whose lists are cut at their waits.
 /// The lists before the first one that waits run at once if the queue
@@ -371,6 +462,9 @@ fn drain_held(all: bool) {
                 match held.remove(0) {
                     Held::Wait(..) => {}
                     Held::Value(wait) => {
+                        if met.is_some() {
+                            MISSES.met(wait.place().0);
+                        }
                         // The part behind the wait goes behind the write
                         // that meets it, on whichever host queue.
                         if let Some(after) = met
@@ -383,11 +477,13 @@ fn drain_held(all: bool) {
                         // Passed at a present without being met: what the
                         // queue stood at.
                         if all && met.is_none() {
-                            static SEEN: AtomicU64 = AtomicU64::new(0);
-                            if SEEN.fetch_add(1, Ordering::Relaxed) < 16 {
+                            let passed = HOLDS[4].fetch_add(1, Ordering::Relaxed) + 1;
+                            if passed <= 16 || passed.is_power_of_two() {
                                 tracing::warn!(
+                                    passed,
                                     queue = format_args!("{q:#x}"),
                                     ?wait,
+                                    now = ?wait.now(),
                                     "queues: a wait for a memory value was not met at a present; the queue runs on"
                                 );
                             }
@@ -509,18 +605,57 @@ pub(crate) fn release_held(all: bool, by: Releaser) {
     }
 }
 
-/// At a present: runs the normal pass (when `late`) and then the forced pass
-/// under a single `RELEASING` guard so a ready producer is always submitted
-/// before any consumer is forced past an unmet wait.
-fn release_held_at_present(late: bool) {
+/// At a present: runs what is free, holds the present while a queue stands
+/// at a memory value that is not there ([`present`] says why), and then runs
+/// the rest, whatever it waits for. A last normal pass and the forced one
+/// are under a single `RELEASING` guard, so a ready producer is always
+/// submitted before any consumer is forced past an unmet wait.
+///
+/// The hold ends with the value, or after `most` in all, however many values
+/// come one after the other and whatever other queues do meanwhile. Nothing
+/// is locked while it sleeps: the title's threads submit and write data
+/// back, and the value's watcher and the landings run their passes. A lost
+/// card is not waited for.
+fn release_held_at_present(late: bool, most: Option<std::time::Duration>) {
+    say_holds();
     if lock(&WAITING).is_empty() {
         return;
     }
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Release);
-    let guard = releasing(Releaser::Present);
-    RECHECK.store(false, Ordering::SeqCst);
-    if late {
-        drain_held(false);
+    let mut began: Option<std::time::Instant> = None;
+    let guard = loop {
+        let guard = releasing(Releaser::Present);
+        RECHECK.store(false, Ordering::SeqCst);
+        if late || most.is_some() {
+            drain_held(false);
+        }
+        let Some((most, wait)) = most.and_then(|m| Some((m, stood_at()?))) else { break guard };
+        let place = wait.place().0;
+        match began {
+            Some(began) if began.elapsed() >= most => {
+                HOLDS[3].fetch_add(1, Ordering::Relaxed);
+                MISSES.missed(place);
+                break guard;
+            }
+            Some(_) => {}
+            None if !MISSES.may_hold(place) || crate::host::is_lost() => break guard,
+            None => began = Some(std::time::Instant::now()),
+        }
+        drop(guard);
+        std::thread::sleep(VALUE_WATCH);
+    };
+    if let Some(began) = began {
+        let us = began.elapsed().as_micros() as u64;
+        let held = HOLDS[0].fetch_add(1, Ordering::Relaxed) + 1;
+        HOLDS[1].fetch_add(us, Ordering::Relaxed);
+        let longest = HOLDS[2].fetch_max(us, Ordering::Relaxed) < us;
+        if held <= 8 || held.is_power_of_two() || longest {
+            tracing::info!(
+                held,
+                ms = format_args!("{:.1}", us as f64 / 1000.0),
+                "queues: a present was held for a memory value its frame's lists wait for (LARP_PRESENT_HOLD=0 turns it off)"
+            );
+        }
     }
     drain_held(true);
     drop(guard);
@@ -746,6 +881,8 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         );
         if !this.is_null() {
             submit_cut(this, lists, call);
+            // (No queue's lock is held here, nor `RELEASING`.)
+            crate::host::help_land();
             return;
         }
         if call != 0 {
@@ -1050,25 +1187,25 @@ extern "system" fn present(
     // queue holds runs in its own order before anything is forced. Both the
     // normal pass and the forced pass execute under one `RELEASING` guard.
     //
-    // shortcut: what a queue still holds at a present runs now, whatever
-    // its fence or memory value: a wait is not kept across frames.
-    //
     // On the console the queue that stands at a wait stays there, and the
     // present, posted behind it on the same queue, waits with it. The one
-    // wait the title leaves to time is its CPU gate:
-    // the frame's
-    // graphics lists wait on the GPU for the gate word, which a write-back
-    // job stores, and nothing on the title's CPU waits for that job before
-    // the present of the same frame is posted. So only time orders the
-    // gate's store before the present; on the console the present simply
-    // runs once the queue has passed the gate. Serving that faithfully
-    // means a present held in the queue behind the wait and made by another
-    // thread once the queue reaches it. The layer instead runs, at the
-    // present, everything a queue still holds, the wait passed unmet. A
-    // run's log shows when it happens: "a wait for a memory value was not
-    // met at a present" (each wait passed so, the first 16) and "a queue
-    // still held a submission at a present" (once).
-    release_held_at_present(crate::host::late());
+    // wait the title leaves to time is its CPU gate: the frame's graphics
+    // lists wait on the GPU for the gate word, which a job stores once it
+    // has written the frame's data back, and nothing on the title's CPU
+    // waits for that job before the present of the same frame is posted. A
+    // list that passes the gate early reads what lay in the frame's heaps
+    // two frames before: counts of draws among it. So the present is held
+    // here, for [`HOLD_MOST`] at most, until the word is there
+    // (`LARP_PRESENT_HOLD`). That job needs nothing of this thread: it runs
+    // on the title's job threads and takes no lock held here.
+    //
+    // shortcut: this thread is held, where the console's goes on and only
+    // its queue stands; and what a queue holds after that time runs,
+    // whatever its fence or memory value: a wait is not kept across frames.
+    // A run's log shows when it happens: "a wait for a memory value was not
+    // met at a present" (the first 16 waits passed so, then at each power
+    // of two) and "a queue still held a submission at a present" (once).
+    release_held_at_present(crate::host::late(), presents_hold().then_some(HOLD_MOST));
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
     if cfg!(feature = "diagnostics") && frame.is_power_of_two() {
         let (draws, dispatches) = crate::list::take_counts();
@@ -1125,6 +1262,7 @@ extern "system" fn present(
             })
             .collect();
         let reflex = crate::reflex::present_begin();
+        crate::inputage::presented();
         let shown = if crate::draw::FIRST_PICTURE.presented() {
             tracing::info!(frame, "present: the world's first picture, a white one, is left out; the loading screen stands");
             // (a copy for frame generation is not left for the next present)
@@ -1257,6 +1395,7 @@ mod tests {
     /// (those behind one landing): a queue whose value was among them goes on.
     #[test]
     fn a_queue_goes_on_after_a_value_its_fence_had_for_a_moment() {
+        let _one = lock(&PRESENTS);
         let (q, waited, behind) = (queue_made(), made(), made());
         assert_eq!(wait(q, waited, 10), S_OK);
         assert_eq!(signal(q, behind, 1), S_OK);
@@ -1294,6 +1433,7 @@ mod tests {
     /// of: it lives until the queue is done with it, or is freed itself.
     #[test]
     fn what_a_queue_holds_keeps_its_fences() {
+        let _one = lock(&PRESENTS);
         let (q, waited, behind) = (queue_made(), made(), made());
         assert_eq!(wait(q, waited, 1), S_OK);
         assert_eq!(signal(q, behind, 1), S_OK);
@@ -1307,5 +1447,85 @@ mod tests {
         assert_eq!((references(waited), references(behind)), (2, 2));
         assert_eq!(release(q), 0);
         assert_eq!((references(waited), references(behind)), (1, 1));
+    }
+
+    /// A queue that stands at a wait for `word` to reach `value`, with a
+    /// signal of `behind` after it.
+    fn stands_at(word: &AtomicU64, value: u64, behind: This) -> This {
+        let q = queue_made();
+        lock(&queue(q).held).extend([
+            Held::Value(crate::list::ValueWait::at_least_for_test(word.as_ptr() as u64, value)),
+            Held::Signal(crate::fence::FenceRef::new(behind), 1),
+        ]);
+        lock(&WAITING).push(q as usize);
+        q
+    }
+
+    /// The tests here that hold something in a queue run one after the other: a present runs every queue of the process on.
+    static PRESENTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// A present is held until the value is stored by a thread that itself
+    /// needs a pass of the queues first, and nothing is passed unmet.
+    #[test]
+    fn a_present_waits_for_the_value_a_queue_stands_at() {
+        let _one = lock(&PRESENTS);
+        let (word, behind) = (AtomicU64::new(4), made());
+        let q = stands_at(&word, 5, behind);
+        let before = HOLDS[4].load(Ordering::Relaxed);
+        std::thread::scope(|s| {
+            let fence = behind as usize;
+            let word = &word;
+            s.spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                // Neither the queues' pass nor their list is locked by the held present.
+                drop(releasing(Releaser::Fence));
+                assert_eq!(crate::fence::value(fence as This), 0, "the present did not run on");
+                word.store(5, Ordering::Release);
+            });
+            release_held_at_present(true, Some(std::time::Duration::from_secs(20)));
+        });
+        assert_eq!(crate::fence::value(behind), 1);
+        assert_eq!(HOLDS[4].load(Ordering::Relaxed), before);
+        assert_eq!(release(q), 0);
+    }
+
+    /// A value that never comes holds a present for the time given and no
+    /// longer, then the queue runs on; after three such the presents go at
+    /// once, until a wait at that place is met.
+    #[test]
+    fn a_value_that_never_comes_holds_three_presents() {
+        let _one = lock(&PRESENTS);
+        let word = AtomicU64::new(0);
+        let most = std::time::Duration::from_millis(5);
+        let present = |value, met: bool| {
+            let behind = made();
+            let q = stands_at(&word, value, behind);
+            let (vain, passed) = (HOLDS[3].load(Ordering::Relaxed), HOLDS[4].load(Ordering::Relaxed));
+            release_held_at_present(true, Some(most));
+            assert_eq!(crate::fence::value(behind), 1, "the queue ran on");
+            assert_eq!(HOLDS[4].load(Ordering::Relaxed) - passed, u64::from(!met));
+            assert_eq!(release(q), 0);
+            HOLDS[3].load(Ordering::Relaxed) - vain
+        };
+        assert_eq!([present(1, false), present(2, false), present(3, false)], [1, 1, 1]);
+        assert_eq!([present(4, false), present(5, false)], [0, 0], "not held any more");
+        word.store(6, Ordering::Relaxed);
+        assert_eq!(present(6, true), 0);
+        assert_eq!(present(7, false), 1, "held again after one was met");
+        MISSES.met(word.as_ptr() as usize);
+    }
+
+    /// Turned off, a present runs a queue on at once, as before.
+    #[test]
+    fn without_the_hold_a_present_passes_the_wait() {
+        let _one = lock(&PRESENTS);
+        let (word, behind) = (AtomicU64::new(0), made());
+        let q = stands_at(&word, 1, behind);
+        let before = HOLDS.each_ref().map(|h| h.load(Ordering::Relaxed));
+        release_held_at_present(true, None);
+        let after = HOLDS.each_ref().map(|h| h.load(Ordering::Relaxed));
+        assert_eq!(crate::fence::value(behind), 1);
+        assert_eq!((after[0] - before[0], after[4] - before[4]), (0, 1));
+        assert_eq!(release(q), 0);
     }
 }

@@ -1,7 +1,7 @@
 //! Optional companion of the frame timeline. CPU times use the timeline clock. Only the
 //! gap payloads use GPU ticks. See docs/plano-fps-i3-10105-rx5700xt.md for the schema.
 
-use std::io::{BufWriter, Write};
+use std::io::Write;
 use std::sync::{Arc, Mutex, OnceLock};
 
 #[inline]
@@ -187,8 +187,7 @@ pub(super) fn window() {
     }) else {
         return;
     };
-    let mut file = file.lock().unwrap_or_else(|e| e.into_inner());
-    let mut out = BufWriter::new(&mut *file);
+    let mut out = Vec::new();
     for loss in batches.iter().filter_map(|b| b.lost.as_ref()) {
         tracing::warn!(
             tid = loss.tid,
@@ -198,8 +197,15 @@ pub(super) fn window() {
     }
     let result = batches
         .iter()
-        .try_for_each(|batch| write_rows(&mut out, batch));
-    if let Err(e) = result.and_then(|()| out.flush()) {
+        .try_for_each(|batch| write_rows(&mut out, batch))
+        .and_then(|()| {
+            static ROOM: Mutex<super::Room> = Mutex::new(super::Room::new());
+            if ROOM.lock().unwrap_or_else(|e| e.into_inner()).take(out.len(), "the file of links") {
+                file.lock().unwrap_or_else(|e| e.into_inner()).write_all(&out)?;
+            }
+            Ok(())
+        });
+    if let Err(e) = result {
         tracing::warn!("cannot write CPU and GPU list links: {e}");
     }
 }

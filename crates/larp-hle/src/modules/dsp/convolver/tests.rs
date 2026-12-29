@@ -351,3 +351,18 @@ fn time_of_a_command() {
         println!("{partitions:3} partitions, us: whole | ahead, no thread | ahead: {line}{}", take_parts());
     }
 }
+
+/// A part a sound thread fails at stays whole for the title's thread, and its lock free.
+#[test]
+fn a_part_that_fails_is_left_for_the_title() {
+    let part = Part::default();
+    {
+        let mut work = part.work.lock().unwrap();
+        work.response = Response::of(&[0.5; 4 * PARTITION]);
+        // A partition the response does not have.
+        work.pairs.push((Arc::default(), 1000));
+    }
+    part.work();
+    assert!(!part.work.is_poisoned());
+    assert_eq!(part.free().expect("nobody is at it").pairs.len(), 1);
+}

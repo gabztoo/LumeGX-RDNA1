@@ -9,8 +9,10 @@
 use std::sync::Mutex;
 
 use super::State;
+use super::file::inline_comment;
 use super::menu;
 use crate::modules::gameinput::mouse;
+use crate::modules::lifecycle::NotRestarted;
 
 /// Where a start option is kept.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -50,7 +52,7 @@ pub(super) fn listed(s: &State, i: usize) -> Vec<usize> {
     (0..o.values.len()).filter(|&j| j == now || offers(o.key, o.values[j].0, card)).collect()
 }
 
-/// Smoother frame generation, which is told of as it is turned on.
+/// The separate queue for frame generation, which is told of as it is turned on.
 pub(super) const FG_QUEUE: &str = "fg_present_queue";
 
 /// Every start option, by its key in `LAYOUT` (`+key`).
@@ -58,7 +60,7 @@ pub(super) const STARTS: &[Start] = &[
     Start {
         key: "vehicle_auto_center",
         store: Store::Controls,
-        values: &[("1", "menu.choice.on"), ("auto", "menu.choice.auto"), ("0", "menu.choice.off")],
+        values: &[("auto", "menu.choice.auto"), ("1", "menu.choice.on"), ("0", "menu.choice.off")],
         first: Some("LARP_VEHICLE_AUTO_CENTER"),
     },
     Start {
@@ -87,7 +89,7 @@ pub(super) const STARTS: &[Start] = &[
         values: &[("auto", "menu.choice.auto"), ("1", "menu.choice.on"), ("0", "menu.choice.off")],
         first: Some("LARP_DS_TRIGGERS"),
     },
-    Start { key: "mfg_unlocker", store: Store::Menu, values: OFF_ON, first: Some("LARP_MFG_UNLOCKER") },
+    Start { key: MFG_UNLOCKER, store: Store::Menu, values: OFF_ON, first: Some("LARP_MFG_UNLOCKER") },
     // The graphics card's own queue for the pictures of frame generation (`larp_gpu`'s
     // `presentqueue`): off, as the card was lost with it on some PCs.
     Start { key: FG_QUEUE, store: Store::Menu, values: OFF_ON, first: Some("LARP_FG_PRESENT_QUEUE") },
@@ -114,6 +116,23 @@ pub(super) const STARTS: &[Start] = &[
         first: Some("--card-budget"),
     },
 ];
+
+/// NVIDIA's MFG Unlocker: nothing for another maker's card.
+pub(super) const MFG_UNLOCKER: &str = "mfg_unlocker";
+
+/// Whether the game runs on an NVIDIA card (asked of Windows once).
+#[cfg(not(test))]
+pub(super) fn nvidia() -> bool {
+    static IS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *IS.get_or_init(larp_gpu::nvidia_card)
+}
+
+#[cfg(test)]
+thread_local!(pub(super) static NVIDIA: std::cell::Cell<bool> = const { std::cell::Cell::new(true) });
+#[cfg(test)]
+pub(super) fn nvidia() -> bool {
+    NVIDIA.get()
+}
 
 pub(super) fn start(key: &str) -> Option<usize> {
     STARTS.iter().position(|s| s.key == key)
@@ -169,7 +188,10 @@ fn set_controls_value_at(path: &std::path::Path, key: &str, to: &str) -> std::io
             if k.is_some_and(|k| k.trim_start_matches('\u{FEFF}').eq_ignore_ascii_case(key)) {
                 found = true;
                 let bom = if l.starts_with('\u{FEFF}') { "\u{FEFF}" } else { "" };
-                format!("{bom}{key} = {to}")
+                match inline_comment(l) {
+                    Some(comment) => format!("{bom}{key} = {to} {comment}"),
+                    None => format!("{bom}{key} = {to}"),
+                }
             } else {
                 l.to_owned()
             }
@@ -277,25 +299,24 @@ pub(super) fn keep(s: &mut State, i: usize, to: usize) -> Result<(), String> {
 
 /// Starts larp again with the same command line and ends this run. The
 /// variables `larp run` set from the menu's file are left out, so the new
-/// run reads that file again. False if the new run could not be started.
-pub(super) fn restart() -> bool {
-    let Ok(exe) = std::env::current_exe() else { return false };
+/// run reads that file again. The new run waits for this one to be gone, and this one goes only once
+/// no save is being written. Returns the note to show where the game goes on instead.
+pub(super) fn restart() -> &'static str {
+    let Ok(exe) = std::env::current_exe() else { return "look.restart.failed" };
     let mut cmd = std::process::Command::new(exe);
     cmd.args(std::env::args_os().skip(1));
     for var in SET_BY_MENU.lock().unwrap_or_else(|e| e.into_inner()).iter() {
         cmd.env_remove(var);
     }
-    match cmd.spawn() {
-        Ok(_) => {
-            // At once: the new run marks its start in the same log.
-            larp_core::runlog::ended();
-            println!("settings       menu: restarting");
-            crate::modules::gameinput::shutdown();
-            std::process::exit(0);
+    println!("settings       menu: restarting");
+    match crate::modules::lifecycle::restart(cmd) {
+        NotRestarted::Saving => {
+            println!("settings       menu: not restarted, a save is still being written");
+            "look.restart.saving"
         }
-        Err(e) => {
+        NotRestarted::Failed(e) => {
             println!("settings       menu: restart not started ({e})");
-            false
+            "look.restart.failed"
         }
     }
 }
@@ -326,6 +347,16 @@ fn heap_line(read: Option<Option<u32>>) -> Option<String> {
     })
 }
 
+// In a test by its own thread, as the row is there or not by it.
+#[cfg(test)]
+thread_local!(pub(super) static HEAP_READ: std::cell::Cell<Option<Option<u32>>> = const { std::cell::Cell::new(None) });
+
+#[cfg(test)]
+pub(super) fn heap() -> Option<Option<u32>> {
+    HEAP_READ.get()
+}
+
+#[cfg(not(test))]
 pub(super) fn heap() -> Option<Option<u32>> {
     *HEAP.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -340,21 +371,78 @@ pub(super) fn asked() -> Option<u32> {
     *ASKED.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-#[link(name = "shell32")]
-unsafe extern "system" {
-    fn ShellExecuteW(
-        hwnd: *mut std::ffi::c_void,
-        verb: *const u16,
-        file: *const u16,
-        params: *const u16,
-        dir: *const u16,
-        show: i32,
-    ) -> isize;
+/// The menu's request for Administrator rights: one at a time.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub(super) enum Request {
+    #[default]
+    None,
+    /// Windows asks the player now, for this size.
+    Open(u32),
+    /// The size, and whether the rights were given.
+    Answered(u32, bool),
 }
 
-/// Runs `larp nv-profile --mb <mb>` as Administrator (Windows asks first)
-/// for larp.exe and the title's executable. True if it was started.
-pub(super) fn set_heap(mb: u32) -> bool {
+fn locked(request: &Mutex<Request>) -> std::sync::MutexGuard<'_, Request> {
+    request.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Whether Windows asks the player now.
+pub(super) fn heap_waits(s: &State) -> bool {
+    matches!(*locked(&s.menu.heap_request), Request::Open(_))
+}
+
+/// The player's answer to Windows, once: the size, and whether the rights were given.
+pub(super) fn take_heap_answer(s: &State) -> Option<(u32, bool)> {
+    let mut now = locked(&s.menu.heap_request);
+    let Request::Answered(mb, given) = *now else { return None };
+    *now = Request::None;
+    if given {
+        *ASKED.lock().unwrap_or_else(|e| e.into_inner()) = Some(mb);
+    }
+    Some((mb, given))
+}
+
+/// Asks for the heap's size `mb` on a thread of its own, and gives the menu's note for it.
+/// The caller holds the settings' lock, and may be the window's thread: Windows handles that
+/// thread's messages inside the call, the window's procedure then wanted the lock its own
+/// thread held, and the game stood for good (1.0.14). While a request is open there is no other.
+pub(super) fn ask_heap(s: &State, mb: u32) -> &'static str {
+    #[cfg(not(test))]
+    return ask_heap_by(s, mb, set_heap);
+    // Never Windows' question in a test.
+    #[cfg(test)]
+    ask_heap_by(s, mb, |_, _| STAND_IN.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|by| by()))
+}
+
+fn ask_heap_by(s: &State, mb: u32, set: impl FnOnce(u32, isize) -> bool + Send + 'static) -> &'static str {
+    const WAITS: &str = "look.heap.waiting";
+    {
+        let mut now = locked(&s.menu.heap_request);
+        if *now != Request::None {
+            return WAITS;
+        }
+        *now = Request::Open(mb);
+    }
+    // Found here, as the menu was just used in it: Windows shows its question in front of it,
+    // where a request of no window can stay on the taskbar, under a borderless picture.
+    let owner = super::share::game_window();
+    let request = s.menu.heap_request.clone();
+    let made = std::thread::Builder::new().name("larp-heap-rights".into()).spawn(move || {
+        let given = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| set(mb, owner))).unwrap_or(false);
+        *locked(&request) = Request::Answered(mb, given);
+    });
+    if made.is_err() {
+        *locked(&s.menu.heap_request) = Request::None;
+        return "look.heap.refused";
+    }
+    WAITS
+}
+
+/// Runs `larp nv-profile --mb <mb>` as Administrator (Windows asks first, for the window
+/// `owner`) for larp.exe and the title's executable. True if it was started. As
+/// [`run_elevated`]: on a thread of its own only, with no lock held.
+#[cfg_attr(test, allow(dead_code))]
+fn set_heap(mb: u32, owner: isize) -> bool {
     let Ok(exe) = std::env::current_exe() else { return false };
     let mut params = format!("nv-profile --mb {mb}");
     // `larp run <title exe> ...`: the title's executable by its name.
@@ -363,21 +451,159 @@ pub(super) fn set_heap(mb: u32) -> bool {
     {
         params.push_str(&format!(" --exe \"{title}\""));
     }
-    let wide = |t: &str| t.encode_utf16().chain([0]).collect::<Vec<u16>>();
-    let (verb, file, params) = (wide("runas"), wide(&exe.to_string_lossy()), wide(&params));
-    // SAFETY: zero-ended strings that live through the call; no window.
-    let r = unsafe { ShellExecuteW(std::ptr::null_mut(), verb.as_ptr(), file.as_ptr(), params.as_ptr(), std::ptr::null(), 0) };
-    let started = r > 32;
-    if started {
-        *ASKED.lock().unwrap_or_else(|e| e.into_inner()) = Some(mb);
-    }
-    println!("settings       menu: shader heap {mb} MiB {}", if started { "asked as Administrator" } else { "not asked (refused)" });
-    started
+    // Before the call: a question that is lost, or a game that stands in it, is seen by it.
+    println!("settings       menu: shader heap {mb} MiB: Windows asks for Administrator rights");
+    let answer = run_elevated(&exe, &params, owner);
+    println!("settings       menu: shader heap {mb} MiB {}", answer_line(answer));
+    answer.is_ok()
 }
+
+/// What the log says of Windows' answer: declined by the player, or failed and why.
+fn answer_line(answer: Result<(), u32>) -> String {
+    match answer {
+        Ok(()) => "asked as Administrator".to_owned(),
+        Err(windows_sys::Win32::Foundation::ERROR_CANCELLED) => "not asked: declined (Windows error 1223)".to_owned(),
+        Err(code) => format!("not asked: failed (Windows error {code})"),
+    }
+}
+
+/// Starts `exe` with `params` as Administrator, with no window of its own; Windows asks the
+/// player first, for the window `owner` (0: none). Windows' error code if it was not started.
+/// It stands until the player has answered, and handles its thread's messages meanwhile.
+fn run_elevated(exe: &std::path::Path, params: &str, owner: isize) -> Result<(), u32> {
+    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+    use windows_sys::Win32::Foundation::GetLastError;
+    use windows_sys::Win32::UI::Shell::{SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecuteExW};
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
+    let wide = |t: &str| t.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    let (verb, file, params) = (wide("runas"), wide(&exe.to_string_lossy()), wide(params));
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+        // All of it done at the return, as the thread ends right after; and no box of Windows'
+        // own over the game where it fails. (Its question comes all the same.)
+        fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
+        hwnd: owner as *mut _,
+        lpVerb: verb.as_ptr(),
+        lpFile: file.as_ptr(),
+        lpParameters: params.as_ptr(),
+        nShow: SW_HIDE,
+        ..Default::default()
+    };
+    // SAFETY: zero-ended strings that live through the call, a window or none; COM (which the
+    // shell may use) on this thread, left again where it was entered.
+    unsafe {
+        let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        // (The code before anything else can change it.)
+        let answer = if ShellExecuteExW(&mut info) != 0 { Ok(()) } else { Err(GetLastError()) };
+        if com.is_ok() {
+            CoUninitialize();
+        }
+        answer
+    }
+}
+
+/// What stands in for [`set_heap`] in a test of the rows.
+#[cfg(test)]
+pub(super) static STAND_IN: Mutex<Option<fn() -> bool>> = Mutex::new(None);
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Windows' real question, by hand: a click in a small window whose procedure takes the
+    /// settings' lock at each message, as the game's does, and asks with that lock held. It
+    /// starts `whoami.exe`, which changes nothing, in place of `larp nv-profile`. Answer No,
+    /// then Yes. Run it alone, from a terminal that is not an Administrator's:
+    /// `cargo test --release -p larp-hle --lib -- --ignored --exact --nocapture settings::extra::tests::windows_question_by_hand`
+    #[test]
+    #[ignore = "opens Windows' question for Administrator rights: by hand only"]
+    fn windows_question_by_hand() {
+        use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+        use std::time::{Duration, Instant};
+        use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+        use windows_sys::Win32::UI::Shell::IsUserAnAdmin;
+        use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+        static CLICKED: AtomicBool = AtomicBool::new(false);
+        static OWNER: AtomicIsize = AtomicIsize::new(0);
+
+        extern "system" fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+            {
+                let held = crate::settings::state();
+                if message == wm::WM_LBUTTONDOWN
+                    && let Some(s) = held.as_ref()
+                    && !heap_waits(s)
+                {
+                    ask_heap_by(s, 1024, |_, owner| {
+                        OWNER.store(owner, Ordering::SeqCst);
+                        let windows = std::env::var_os("SystemRoot").expect("Windows' folder");
+                        run_elevated(&std::path::Path::new(&windows).join("System32").join("whoami.exe"), "", owner).is_ok()
+                    });
+                    CLICKED.store(true, Ordering::SeqCst);
+                }
+            }
+            // SAFETY: the window's own message.
+            unsafe { wm::DefWindowProcW(hwnd, message, wparam, lparam) }
+        }
+
+        // SAFETY: a plain query.
+        assert!(unsafe { IsUserAnAdmin() } == 0, "this terminal has Administrator rights, so Windows would not ask: use a plain one");
+        let wide = |t: &str| t.encode_utf16().chain([0]).collect::<Vec<u16>>();
+        *crate::settings::state() = Some(crate::settings::test_state());
+        let (class, title) = (wide("larp-heap-question"), wide("LumeGX test"));
+        // SAFETY: a class and two windows of this thread, from strings that live through the calls.
+        let (window, label) = unsafe {
+            let made = wm::RegisterClassW(&wm::WNDCLASSW {
+                lpfnWndProc: Some(procedure),
+                lpszClassName: class.as_ptr(),
+                hCursor: wm::LoadCursorW(std::ptr::null_mut(), wm::IDC_ARROW),
+                ..Default::default()
+            });
+            assert!(made != 0);
+            let none = std::ptr::null_mut();
+            let look = wm::WS_OVERLAPPED | wm::WS_CAPTION | wm::WS_VISIBLE;
+            let window = wm::CreateWindowExW(0, class.as_ptr(), title.as_ptr(), look, 200, 200, 560, 200, none, none, none, std::ptr::null());
+            assert!(!window.is_null());
+            // (A click on the label is the window's.)
+            let label = wm::CreateWindowExW(0, wide("STATIC").as_ptr(), title.as_ptr(), wm::WS_CHILD | wm::WS_VISIBLE, 20, 20, 500, 110, window, none, none, std::ptr::null());
+            wm::SetTimer(window, 1, 50, None);
+            (window, label)
+        };
+        let mut given = Vec::new();
+        for (n, answer) in ["No", "Yes"].into_iter().enumerate() {
+            let say = format!("Step {} of 2: click in this window with the mouse. Windows then asks for Administrator rights for whoami.exe: answer {answer}.", n + 1);
+            println!("{say}");
+            CLICKED.store(false, Ordering::SeqCst);
+            // SAFETY: the label's text, on its thread, with no lock held.
+            unsafe { wm::SetWindowTextW(label, wide(&say).as_ptr()) };
+            let (from, mut last, mut longest) = (Instant::now(), Instant::now(), Duration::ZERO);
+            let answered = loop {
+                assert!(from.elapsed() < Duration::from_secs(300), "no answer within five minutes");
+                let mut m = wm::MSG::default();
+                // SAFETY: this thread's messages, given to their windows.
+                unsafe {
+                    wm::GetMessageW(&mut m, std::ptr::null_mut(), 0, 0);
+                    wm::DispatchMessageW(&m);
+                }
+                if CLICKED.load(Ordering::SeqCst) {
+                    longest = longest.max(last.elapsed());
+                }
+                last = Instant::now();
+                if let Some((_, given)) = crate::settings::state().as_ref().and_then(take_heap_answer) {
+                    break given;
+                }
+            };
+            let named = OWNER.load(Ordering::SeqCst) == window as isize;
+            println!("  Windows' answer: {}. The window was named: {named}. Its thread's longest wait: {} ms.", if answered { "Yes" } else { "No" }, longest.as_millis());
+            assert!(named, "the question was not asked for the window clicked");
+            assert!(longest < Duration::from_secs(2), "the window's thread stood");
+            given.push(answered);
+        }
+        // SAFETY: this thread's window.
+        unsafe { wm::DestroyWindow(window) };
+        *crate::settings::state() = None;
+        assert_eq!(given, [false, true], "answered otherwise than asked for: run it again");
+        println!("Good: refused and given both came back, and the window went on meanwhile.");
+    }
 
     /// The heap's size reaches the log at the start (#2925), and nothing is
     /// said without an NVIDIA driver.
@@ -389,6 +615,14 @@ mod tests {
             Some("shader heap: 512 MiB, the driver's default (`larp nv-profile` raises it)")
         );
         assert_eq!(heap_line(Some(Some(2048))).as_deref(), Some("shader heap: 2048 MiB, from the driver profile"));
+    }
+
+    /// The log tells a player's No from a call that failed.
+    #[test]
+    fn a_declined_question_is_told_from_a_failed_one() {
+        assert_eq!(answer_line(Ok(())), "asked as Administrator");
+        assert_eq!(answer_line(Err(1223)), "not asked: declined (Windows error 1223)");
+        assert_eq!(answer_line(Err(2)), "not asked: failed (Windows error 2)");
     }
 
     /// A start option toggled in a UTF-16 controls.ini (PowerShell 5's `>`)
@@ -445,6 +679,19 @@ mod tests {
         assert_eq!(after, "\u{FEFF}sensitivity = 3\r\njump = E\r\n");
     }
 
+    /// The player's note behind a value stays, as in settings.ini.
+    #[test]
+    fn a_toggle_keeps_the_comment_of_its_line() {
+        let dir = std::env::temp_dir().join(format!("larp-extra-note-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a scratch folder");
+        let path = dir.join("controls.ini");
+        std::fs::write(&path, "invert_y = 0 ; as in the old game\r\njump = E\r\n").expect("the file written");
+        set_controls_value_at(&path, "invert_y", "1").expect("written");
+        let after = std::fs::read_to_string(&path).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(after, "invert_y = 1 ; as in the old game\r\njump = E\r\n");
+    }
+
     /// A missing controls.ini is made with the one line; one that is there
     /// but cannot be read (here a folder by that name) is not written over.
     #[test]
@@ -491,7 +738,7 @@ mod tests {
         assert_eq!(
             first,
             [
-                ("vehicle_auto_center", "1"),
+                ("vehicle_auto_center", "auto"),
                 ("sensitivity", "1"),
                 ("invert_y", "0"),
                 ("wheel_invert", "0"),

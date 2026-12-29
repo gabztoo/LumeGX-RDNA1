@@ -438,6 +438,109 @@ fn what_the_picture_costs() {
     }
 }
 
+/// A start in borderless, by the title's presents into a real window whose thread is busy as in a load: the first swap
+/// chain has the borderless window's size and is not resized, and the window is black until then. (The window is there,
+/// but not to be seen or clicked.)
+#[test]
+#[ignore = "needs a desktop (a window that cannot be seen has the focus for some seconds): LARP_WARP=1; run alone"]
+fn the_first_swap_chain_has_the_borderless_size() {
+    use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::Graphics::Gdi::{COLOR_WINDOW, GetDC, GetPixel, HBRUSH, ReleaseDC};
+    use windows::Win32::UI::WindowsAndMessaging::*;
+    use windows::core::w;
+    windows::core::link!("dwmapi.dll" "system" fn DwmSetWindowAttribute(hwnd: HWND, attribute: u32, value: *const i32, bytes: u32) -> windows::core::HRESULT);
+    const CHILD: &str = "LARP_TEST_BORDERLESS";
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["picturesize::card::the_first_swap_chain_has_the_borderless_size", "--exact", "--ignored", "--nocapture"])
+            .env(CHILD, "1")
+            .env("LARP_DISPLAY_MODE", "borderless")
+            .env("LARP_BORDERLESS_FIRST", "1")
+            .status()
+            .unwrap();
+        assert!(status.success(), "{status}");
+        return;
+    }
+    extern "system" fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+        if crate::host::alt_enter(hwnd.0, message, wparam.0, lparam.0) {
+            return LRESULT(0);
+        }
+        // SAFETY: the message as it came.
+        unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+    }
+    let host = crate::host::host().expect("a host device");
+    let first = crate::resource::HostTexture::for_test(filled(host, [1920, 1080], &noise([1920, 1080])));
+    let over = [std::sync::Arc::new(crate::resource::HostTexture::for_test(filled(host, UHD, &interface())))];
+    let (send, made) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        // SAFETY: a class and a window of this thread, which takes its messages after a while.
+        unsafe {
+            let class = WNDCLASSW {
+                lpfnWndProc: Some(procedure),
+                hbrBackground: HBRUSH((COLOR_WINDOW.0 + 1) as usize as *mut _),
+                lpszClassName: w!("larp-test-borderless"),
+                ..Default::default()
+            };
+            assert_ne!(RegisterClassW(&class), 0);
+            let ex = WS_EX_TRANSPARENT | WS_EX_NOACTIVATE;
+            let hwnd = CreateWindowExW(ex, class.lpszClassName, w!("test"), WS_OVERLAPPEDWINDOW, 40, 40, 1000, 600, None, None, None, None).unwrap();
+            // Cloaked: composed by Windows, but not on the screen. (One made see-through gets no swap chain.)
+            DwmSetWindowAttribute(hwnd, 13, &1i32, 4).ok().unwrap();
+            // (As larp-hle marks the title's.)
+            SetPropW(hwnd, w!("larp.wndproc"), Some(HANDLE(1 as *mut _))).unwrap();
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            let _ = windows::Win32::Graphics::Gdi::UpdateWindow(hwnd);
+            send.send(hwnd.0 as usize).unwrap();
+            std::thread::sleep(Duration::from_millis(1_000));
+            let mut message = MSG::default();
+            while GetMessageW(&mut message, None, 0, 0).as_bool() {
+                DispatchMessageW(&message);
+            }
+        }
+    });
+    let hwnd = HWND(made.recv().unwrap() as *mut _);
+    let framed = crate::host::window_pixels(hwnd).unwrap()[0];
+    // SAFETY: plain queries of the window's device context, which goes back.
+    let pixel = || unsafe {
+        let dc = GetDC(Some(hwnd));
+        let colour = GetPixel(dc, 200, 200).0;
+        ReleaseDC(Some(hwnd), dc);
+        colour
+    };
+    let (before, mut waiting) = (pixel(), Vec::new());
+    let (start, mut frame, mut sizes) = (Instant::now(), 0, Vec::new());
+    // When the window's size, or whether a picture is shown, changed.
+    let (mut made_at, mut steps) = (None, Vec::new());
+    while made_at.is_none_or(|at: Instant| at.elapsed() < Duration::from_secs(2)) {
+        frame += 1;
+        let shown = host.present(&first, &over, frame).is_some();
+        let now = crate::host::window_pixels(hwnd).unwrap()[0];
+        if steps.last().is_none_or(|s: &(u128, Size, bool)| (s.1, s.2) != (now, shown)) {
+            steps.push((start.elapsed().as_millis(), now, shown));
+        }
+        match host.shown_in() {
+            Some((_, chain, size)) => {
+                // SAFETY: a plain query. (Not in a window of ours over it.)
+                assert_eq!((shown, unsafe { chain.GetHwnd() }.unwrap()), (true, hwnd));
+                made_at.get_or_insert_with(Instant::now);
+                if sizes.last() != Some(&size) {
+                    sizes.push(size);
+                }
+            }
+            None => waiting.push(pixel()),
+        }
+        assert!(start.elapsed() < Duration::from_secs(30));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let [client, monitor] = crate::host::window_pixels(hwnd).unwrap();
+    let wants = fitted(UHD, Window { client, seen: seen(client, monitor) }, false).map_or(UHD, |f| f.buffer);
+    eprintln!("framed {framed:?}, borderless {client:?} on {monitor:?}; the swap chain's sizes {sizes:?}; steps (ms, client, shown) {steps:?}; {} presents waited, pixel {before:#x} before", waiting.len());
+    assert!(client != framed && client[0] == monitor[0]);
+    assert_eq!(sizes, [wants], "one size, the last one");
+    assert!(before == 0xFF_FFFF && !waiting.is_empty() && waiting.iter().all(|&p| p == 0), "white before, black while it waits");
+    crate::presentqueue::shown_out(host);
+}
+
 /// The title's presents into a real window that is resized, made borderless and minimised: the
 /// swap chain's buffers follow it, and the card stays. With `LARP_FG_PRESENT_QUEUE=1` and frame
 /// generation asked for, on the presents' own queue.

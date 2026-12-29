@@ -35,7 +35,7 @@ alone (`compute`), their draw with no pixel stage (`nops`) and with a pixel prog
 
 ## How the runs were made
 
-- `play-rx5700xt.cmd` as a user starts it (`target\release\larp.exe`, Series S, stream budget
+- The start script of that time (removed in 1.0.15), as a user started it (`target\release\larp.exe`, Series S, stream budget
   2500), run by `target\rx-scratch\run-play.sh <name> <seconds>` with the menu input script, the
   C: free-space guard and DRED on. "W" runs used `run-detached.sh`: the diagnostics build of the
   translator before the ballot (`target\diag\release\larp-old.exe`), `LARP_PIPELINE_HOLD=drawn`,

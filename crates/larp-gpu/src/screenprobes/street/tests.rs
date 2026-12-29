@@ -6,6 +6,8 @@ use windows::core::s;
 use super::super::worldcache::tests::{Card, bytes32, half_bits};
 use super::super::*;
 
+mod small;
+
 /// The depth's scale (depth = 1 - NEAR / z), a tile's side.
 const NEAR: f32 = 0.05;
 const TILE: u32 = 32;
@@ -164,9 +166,16 @@ struct Bench {
     repeat: u32,
     sets: u32,
     took: f64,
+    /// More of the pass's bits, and the probes' texels as the last [`Bench::stay`] left them.
+    bits: u32,
+    image: Option<ID3D12Resource>,
+    /// The occupancy grid is left as it is.
+    still: bool,
+    /// The last pass is started by the card itself, as many groups as the pass, buffer and dispatch here say ([`kept::tests::asks`]).
+    asks: Option<(ID3D12PipelineState, ID3D12Resource, ID3D12CommandSignature)>,
 }
 
-fn cube(card: &Card, sky: f32) -> ID3D12Resource {
+pub(in crate::screenprobes) fn cube(card: &Card, sky: f32) -> ID3D12Resource {
     let small = |v: f32, bits: u32| u32::from(half_bits(v)) >> (10 - bits);
     let word = small(sky / 8.0, 6) | small(sky / 8.0, 6) << 11 | small(sky / 8.0, 5) << 22;
     let mut made: Option<ID3D12Resource> = None;
@@ -220,18 +229,19 @@ fn text(on: bool) -> String {
 
 impl Bench {
     fn new(on: bool, sky: f32) -> Bench {
-        let card = Card::new();
-        let text = text(on);
-        let grid = [card.pso(&text, s!("occ_scroll")), card.pso(&text, s!("occ_carve")), card.pso(&text, s!("occ_solid"))];
+        Bench::with(Card::new(), &text(on), on, sky)
+    }
+    fn with(card: Card, text: &str, on: bool, sky: f32) -> Bench {
+        let grid = [card.pso(text, s!("occ_scroll")), card.pso(text, s!("occ_carve")), card.pso(text, s!("occ_solid"))];
         let mut passes = Vec::new();
         if on {
-            passes.extend(super::STEPS.map(|(entry, groups)| (card.pso(&text, entry), [groups, 1, 1])));
-            passes.extend(kept::tests::steps(&card, &text, FULL));
+            passes.extend(super::STEPS.map(|(entry, groups)| (card.pso(text, entry), [groups, 1, 1])));
+            passes.extend(kept::tests::steps(&card, text, FULL));
         }
-        passes.extend(traced::tests::steps(&card, &text));
+        passes.extend(traced::tests::steps(&card, text));
         let (sky_words, occ) = (card.buffer(&vec![0u8; SKY_BYTES as usize]), card.buffer(&vec![0u8; OCC_BYTES]));
         let cube = cube(&card, sky);
-        Bench { card, scene: Scene::new(sky), cube, passes, grid, sky: sky_words, occ, on, frame: 1, means: Vec::new(), repeat: 1, sets: 1, took: 0.0 }
+        Bench { card, scene: Scene::new(sky), cube, passes, grid, sky: sky_words, occ, on, frame: 1, means: Vec::new(), repeat: 1, sets: 1, took: 0.0, bits: 0, image: None, still: false, asks: None }
     }
 
     fn look(&self, (w, h): (u32, u32), eye: V3, yaw: f32) -> Seen {
@@ -326,6 +336,7 @@ impl Bench {
         let image = card.texture(2048, 1024, DXGI_FORMAT_R32_UINT, 4, &vec![0u8; 2048 * 1024 * 4], true);
         let k = card.input(&bytes32(&[K.to_bits(), (1.0 / K).to_bits(), 0, 0]));
         let records = card.buffer(&bytes32(&seen.records));
+        self.image = Some(image.clone());
         for _ in 0..frames {
             let kept: Vec<u8> = seen
                 .lit
@@ -354,7 +365,7 @@ impl Bench {
             (c[8], c[9], c[10], c[11], c[12]) = (STEPS, REACH.to_bits(), w.div_ceil(2), h.div_ceil(2), INTERIOR_BITS);
             (c[13], c[14], c[15], c[16], c[17], c[23]) = (1, 1, 1, TILE, 1, self.sets);
             let hygiene = HY_EXPIRE | HY_SUN | HY_SCRUB | HY_SCALE | HY_JITTER | HY_SKY_CUBE | HY_ROBUST | HY_REJECT_FILL | HY_OCC_QUICK | HY_LOCAL_CAP;
-            (c[24], c[25], c[27]) = (hygiene | if self.on { kept::HY_KEPT | super::HY_STREET } else { 0 }, MEAN_LIFE, 1.0f32.to_bits());
+            (c[24], c[25], c[27]) = (hygiene | if self.on { kept::HY_KEPT | super::HY_STREET } else { 0 } | self.bits, MEAN_LIFE, 1.0f32.to_bits());
             c[19] = 1;
             self.frame += 1;
             let mut g4 = [0u32; G4_CONSTANTS as usize];
@@ -388,14 +399,25 @@ impl Bench {
                 bind(l, &card.pass, table, &views);
                 l.SetComputeRoot32BitConstants(P_CONSTANTS, CONSTANTS, c.as_ptr().cast(), 0);
                 l.SetComputeRoot32BitConstants(P_G4, G4_CONSTANTS, g4.as_ptr().cast(), 0);
-                for (pso, [x, y, z]) in self.grid.iter().zip([[16, 16, 16], [w.div_ceil(64), h.div_ceil(64), 1], [w.div_ceil(16), h.div_ceil(16), 1]]) {
+                for (pso, [x, y, z]) in self.grid.iter().zip([[16, 16, 16], [w.div_ceil(64), h.div_ceil(64), 1], [w.div_ceil(16), h.div_ceil(16), 1]]).filter(|_| !self.still) {
                     l.SetPipelineState(pso);
                     l.Dispatch(x, y, z);
                     card.uav_barrier();
                 }
                 l.EndQuery(&queries, D3D12_QUERY_TYPE_TIMESTAMP, 0);
                 for _ in 0..self.repeat {
-                    for (pso, [x, y, z]) in &self.passes {
+                    for (i, (pso, [x, y, z])) in self.passes.iter().enumerate() {
+                        if let Some((asks, args, dispatch)) = self.asks.as_ref().filter(|_| i + 1 == self.passes.len()) {
+                            l.SetComputeRootUnorderedAccessView(P_WORDS, gpu(args));
+                            l.SetPipelineState(asks);
+                            l.Dispatch(1, 1, 1);
+                            l.ResourceBarrier(&[crate::host::transition(args, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT)]);
+                            card.uav_barrier();
+                            l.SetPipelineState(pso);
+                            l.ExecuteIndirect(dispatch, 1, args, 0, None, 0);
+                            card.uav_barrier();
+                            continue;
+                        }
                         l.SetPipelineState(pso);
                         l.Dispatch(if *x == 0 { probes * self.sets } else { *x }, (*y).max(1), (*z).max(1));
                         card.uav_barrier();
@@ -419,6 +441,35 @@ impl Bench {
                     [0, 9, 18].map(|k| (w >> k & 511) as f32 * s)
                 })
                 .collect();
+        }
+    }
+
+    /// The probes' texels after the last [`Bench::stay`].
+    fn texels(&mut self) -> Vec<u8> {
+        const BYTES: u64 = 2048 * 1024 * 4;
+        let image = self.image.take().expect("the texels");
+        let back = self.card.made(D3D12_HEAP_TYPE_READBACK, BYTES, false, D3D12_RESOURCE_STATE_COPY_DEST);
+        // SAFETY: an open list; live resources; mapped after the run.
+        unsafe {
+            let from = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&image),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            let footprint = D3D12_SUBRESOURCE_FOOTPRINT { Format: DXGI_FORMAT_R32_UINT, Width: 2048, Height: 1024, Depth: 1, RowPitch: 2048 * 4 };
+            let into = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&back),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT { Offset: 0, Footprint: footprint } },
+            };
+            self.card.list.ResourceBarrier(&[crate::host::transition(&image, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            self.card.list.CopyTextureRegion(&into, 0, 0, 0, &from, None);
+            self.card.run();
+            let mut p = std::ptr::null_mut();
+            back.Map(0, None, Some(&mut p)).expect("mapped");
+            let texels = std::slice::from_raw_parts(p.cast::<u8>(), BYTES as usize).to_vec();
+            back.Unmap(0, None);
+            texels
         }
     }
 
@@ -463,6 +514,191 @@ impl Bench {
             v[v.len() / 2]
         };
         (middle(&mut off), middle(&mut ours), middle(&mut theirs))
+    }
+}
+
+/// Where our own rays light the rooms no trace looks at their probes: what those said of their air before (here a light no lamp in the
+/// scene gives) does not stay in the rooms' mean, which goes to what the air about them holds; and a room in view is still known as one.
+#[test]
+fn rooms_lit_by_our_rays_leave_no_old_light_in_their_mean() {
+    const SIZE: (u32, u32) = (640, 368);
+    const HELD: u64 = 2048 + 16;
+    const TOLD: u64 = 256 + 64 * 64 * 16 + 96 + 64 * 64 * 64 * 6 * 8;
+    const OLD: f32 = 256.0;
+    let _one = crate::softdevice::one();
+    let text = text(true);
+    let mut b = Bench::with(Card::software(), &text, true, NIGHT);
+    for (p, g) in b.passes.iter_mut().skip(super::STEPS.len()).zip(kept::Kept::groups(SIZE, false)) {
+        p.1 = [g.0, g.1, 1];
+    }
+    let mut seen = b.look(SIZE, STREET.0, STREET.1);
+    // (All of the street is a room by its mark: the light is another, the rule the same.)
+    let marks: Vec<u32> = (0..SIZE.0 * SIZE.1).flat_map(|_| [0, INTERIOR_BITS]).collect();
+    seen.stencil = b.card.texture(SIZE.0, SIZE.1, DXGI_FORMAT_R32G32_UINT, 8, &bytes32(&marks), false);
+    b.stay(&seen, 24);
+    let mean = |b: &Bench| -> f32 {
+        let w = b.card.read(&b.sky, HELD, 16);
+        lum([0, 4, 8].map(|i| f32::from_le_bytes([w[i], w[i + 1], w[i + 2], w[i + 3]])))
+    };
+    let probes = seen.records.len() / 3;
+    let knows = |b: &Bench| b.card.read(&b.sky, TOLD, probes as u64 * 8).chunks_exact(8).filter(|w| w[4] == 2).count();
+    let (traced, known) = (mean(&b), knows(&b));
+    // The rooms' trace is left out from here on, and their probes' last words are of a bright place.
+    b.passes.remove(super::STEPS.len() + 3 + 3);
+    let mut words = b.card.read(&b.sky, 0, SKY_BYTES);
+    // (R9G9B9E5: 256 in each colour.)
+    let old = 256u32 | 256 << 9 | 256 << 18 | 24 << 27;
+    for p in 0..probes {
+        words[TOLD as usize + p * 8..][..8].copy_from_slice(&bytes32(&[old, 2]));
+    }
+    let run = |b: &mut Bench, bits: u32| {
+        b.sky = b.card.buffer(&words);
+        b.bits = bits;
+        b.stay(&seen, 40);
+        (mean(b), b.card.read(&b.sky, 2048 + 76, 4)[0], knows(b))
+    };
+    let (stale, told) = (run(&mut b, 0), run(&mut b, kept::HY_ROOMS_OURS));
+    println!("the rooms' mean: {traced:.4} traced; without a trace {:.4} by the old words, {:.4} as told now by {} of {probes} probes, {known} when traced", stale.0, told.0, told.2);
+    assert!(traced > 0.0 && stale.0 > 0.8 * OLD, "the old words count without the mark");
+    assert!(ev(told.0, traced).abs() < 1.5, "{} stops off", ev(told.0, traced));
+    assert!(told.1 == 1, "a room is in view");
+    // (As many as know their air when they are traced, but for one in ten: the trace asks up to 64 places about a probe, this one or two. The rest
+    // of the street is out of the air's reach, or sky. The scene's floor and walls lie on the edges of the grid's cells, where the place next to
+    // a surface is often the surface's own cell: by that one alone only 28 of the 240 knew.)
+    assert!(known * 4 > probes && told.2 * 10 >= known * 9, "{} probes know their air, {known} when traced", told.2);
+}
+
+/// The light in the air from night over day to dusk, each frame's places looked at by our own count and by the card's (`kept_groups`):
+/// the same words each time, also in the first frames that want the air again, whose places hold nothing from before the day; and by day
+/// none is started once every quarter has let go. A cut lets go of all at once. On the software device, from the same words.
+#[test]
+fn the_air_rests_by_day_and_is_right_at_dusk() {
+    const SIZE: (u32, u32) = (640, 368);
+    const AT: u64 = 256 + 64 * 64 * 16 + 96 + 64 * 64 * 64 * 6 * 8 + 4096 * 8;
+    /// Which quarters were let go (`KEPT_AIR_GONE`).
+    const GONE: usize = 2048 + 128;
+    let _one = crate::softdevice::one();
+    let text = text(true);
+    assert!(text.contains("KEPT_STATE = 2048;") && text.contains("KEPT_AIR_GONE = KEPT_STATE + 128;"));
+    let mut b = Bench::with(Card::software(), &text, true, NIGHT);
+    for (p, g) in b.passes.iter_mut().skip(super::STEPS.len()).zip(kept::Kept::groups(SIZE, false)) {
+        p.1 = [g.0, g.1, 1];
+    }
+    let seen = b.look(SIZE, STREET.0, STREET.1);
+    // (The light on the surfaces is found in the order the threads come: once, for both.)
+    b.passes.truncate(super::STEPS.len() + 2);
+    b.stay(&seen, 3);
+    b.still = true;
+    let asks = kept::tests::asks(&b.card, &text);
+    let [_, means, air] = kept::tests::steps(&b.card, &text, SIZE);
+    let words = b.card.read(&b.sky, 0, SKY_BYTES);
+    let mut stores = [0, 1].map(|_| b.card.buffer(&words));
+    let by_sky = [NIGHT, DAY].map(|sky| cube(&b.card, sky));
+    let held = |words: &[u8]| words[AT as usize..][..kept::AIR_PLACES as usize * 32].chunks_exact(32).filter(|p| p[24..28] != [0; 4]).count();
+    let mut most = [0usize; 2];
+    // (Of each: by day, and right after a cut.)
+    let steps = [(false, false); 6].into_iter().chain([(true, false); 7]).chain([(false, false); 6]).chain([(true, true), (true, false), (false, false), (false, true), (true, false), (false, false)]);
+    // (The quarters let go since the air was wanted last, a bit each, as the card counts them.)
+    let mut gone = 0u32;
+    for (n, (day, cut)) in steps.enumerate() {
+        b.cube = by_sky[usize::from(day)].clone();
+        b.bits = u32::from(cut) * HY_RESET;
+        let frame = b.frame;
+        let mut left = Vec::new();
+        for (k, store) in stores.iter_mut().enumerate() {
+            b.frame = frame;
+            std::mem::swap(&mut b.sky, store);
+            b.asks = (k == 1).then(|| asks.clone());
+            let groups = kept::Kept::groups(SIZE, cut)[2];
+            b.passes = vec![means.clone(), (air.0.clone(), [groups.0, groups.1, 1])];
+            b.stay(&seen, 1);
+            let mut words = b.card.read(&b.sky, 0, SKY_BYTES);
+            words[GONE..][..4].fill(0);
+            left.push(words);
+            std::mem::swap(&mut b.sky, store);
+        }
+        let started = u32::from_le_bytes(b.card.read(&asks.1, 0, 4).try_into().expect("a word"));
+        let differ = left[0].chunks_exact(4).zip(left[1].chunks_exact(4)).filter(|(a, b)| a != b).count();
+        assert_eq!(differ, 0, "frame {n}, by day: {day}, after a cut: {cut}: {differ} words");
+        let looks = kept::AIR_PLACES / if cut { 1 } else { kept::AIR_EVERY };
+        assert_eq!(started, if !day || gone != 15 { looks } else { 0 }, "frame {n}, by day: {day}, let go before it: {gone:04b}");
+        gone = if !day { 0 } else if cut { 15 } else { gone | 1 << (frame % kept::AIR_EVERY) };
+        if !day || gone == 15 {
+            most[usize::from(day)] = most[usize::from(day)].max(held(&left[1]));
+        }
+    }
+    println!("places that hold light: {} by night at most, {} by day once they are let go", most[0], most[1]);
+    assert!(most[0] > 200 && most[1] == 0);
+}
+
+/// At full night the trace gives the same bits whether the lamps' level rests or not (`LARP_LAMP_REST`), though the level itself is
+/// another; at dusk it does not rest, and the trace takes it. On the software device, each time from the same words: the stores are
+/// filled before, for their places are taken in the order the threads come, which is another every time.
+#[test]
+fn the_lamps_level_rests_at_full_night_and_nothing_changes() {
+    const SIZE: (u32, u32) = (640, 368);
+    /// The lamps' level outside, in the sky's words.
+    const LEVEL: usize = 256 + 64 * 64 * 16 + 16;
+    const DUSK: f32 = 7.0;
+    const BRIGHT: [f32; 4] = [900.0, 700.0, 400.0, 0.4];
+    let _one = crate::softdevice::one();
+    let text = |rests: bool| {
+        let mut defined = vec!["OCC_OWN", "OCC_START", "OCC_THIN", "OCC_NO_BODIES", "KEPT_LIGHT", "STREET_LIGHT"];
+        defined.extend(rests.then_some("LAMP_REST"));
+        source_with(true, false, &defined)
+    };
+    // (The trace takes the compiler long: one serves all, for the switch is in the level's program alone.)
+    assert_eq!(text(true).matches("(LAMP_REST)").count(), 1);
+    let mut b = Bench::with(Card::software(), &text(false), true, NIGHT);
+    for (p, g) in b.passes.iter_mut().skip(super::STEPS.len()).zip(kept::Kept::groups(SIZE, false)) {
+        p.1 = [g.0, g.1, 1];
+    }
+    let filled = b.passes.clone();
+    let traces = &filled[super::STEPS.len() + kept::Kept::groups(SIZE, false).len()..];
+    let programs = [false, true].map(|rests| {
+        let mut passes = vec![(b.card.pso(&text(rests), s!("lamp_level")), [1, 1, 1])];
+        passes.extend_from_slice(traces);
+        passes
+    });
+    for sky in [NIGHT, DUSK] {
+        (b.cube, b.scene, b.passes, b.still, b.frame) = (cube(&b.card, sky), Scene::new(sky), filled.clone(), false, 1);
+        b.means.clear();
+        (b.sky, b.occ) = (b.card.buffer(&vec![0u8; SKY_BYTES as usize]), b.card.buffer(&vec![0u8; OCC_BYTES]));
+        // The term on; with no list bound every lamp's light is 0, so a level that is worked out falls from what lies there.
+        b.bits = 1 << 16 | lampterm::HY_ALBEDO;
+        let seen = b.look(SIZE, STREET.0, STREET.1);
+        b.stay(&seen, 3);
+        let (words, grid) = (b.card.read(&b.sky, 0, SKY_BYTES), b.card.read(&b.occ, 0, OCC_BYTES as u64));
+        let (means, frame) = (b.means.clone(), b.frame);
+        // From here on the level and the trace alone.
+        b.still = true;
+        let mut run = |rests: bool, outside: [f32; 4]| -> (Vec<u8>, Vec<u8>) {
+            let mut words = words.clone();
+            for (i, v) in outside.into_iter().chain([0.0, 1.0]).enumerate() {
+                words[LEVEL + i * 4..][..4].copy_from_slice(&v.to_le_bytes());
+            }
+            (b.sky, b.occ) = (b.card.buffer(&words), b.card.buffer(&grid));
+            (b.means, b.frame) = (means.clone(), frame);
+            b.passes = programs[usize::from(rests)].clone();
+            b.stay(&seen, 1);
+            (b.texels(), b.card.read(&b.sky, LEVEL as u64, 16))
+        };
+        let differ = |a: &[u8], b: &[u8]| a.chunks_exact(4).zip(b.chunks_exact(4)).filter(|(a, b)| a != b).count();
+        let (before, again, rested, dark) = (run(false, BRIGHT), run(false, BRIGHT), run(true, BRIGHT), run(true, [0.0; 4]));
+        let lit = before.0.chunks_exact(4).filter(|t| **t != [0; 4]).count();
+        let [same, by_rest, by_level] = [&again, &rested, &dark].map(|r| differ(&before.0, &r.0));
+        println!("sky {sky}: {lit} texels lit; differ: the same again {same}, rested {by_rest}, without a level {by_level}");
+        assert!(lit > 5000, "{lit}: the trace ran");
+        assert_eq!(same, 0, "the bench gives the same twice");
+        assert_eq!(by_rest, 0, "sky {sky}: the light is another");
+        if sky == NIGHT {
+            assert_eq!(by_level, 0, "at full night the trace takes nothing of the level");
+            assert_eq!(rested.1, BRIGHT.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>(), "at rest the level is left as it is");
+            assert_ne!(before.1, rested.1, "without the rest it is worked out");
+        } else {
+            assert!(by_level > 100, "at dusk the trace takes the level");
+            assert_eq!(before.1, rested.1, "at dusk the level does not rest");
+        }
     }
 }
 

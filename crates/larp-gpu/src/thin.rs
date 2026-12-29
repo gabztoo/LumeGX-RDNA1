@@ -24,6 +24,9 @@
 //! keeps the last of each, and the next call written down takes them into its stream ahead of
 //! itself, where the thread that records the stream says them again.
 //!
+//! The number of the title's render phase goes the same way, where a switch asks for it
+//! (`crate::phases::begin`, [`Op::Phase`]): what a recording thread's marks and times are counted to.
+//!
 //! **What it assumes of the title**, as the console does: memory a call names (a table, constants,
 //! vertices, a resource object) is as the call found it until the list has been submitted. Not
 //! assumed of target and depth view slots, which a title writes again from one pass to the
@@ -232,6 +235,9 @@ impl OnList {
         }
         SIDE.set(false);
         let ops = self.ops();
+        if PHASE.replace(false) {
+            ops.push(Op::Phase(crate::phases::title()));
+        }
         let (table, layout) = FILL.replace((0, 0));
         if layout != 0 {
             ops.push(Op::Fill { table, layout });
@@ -379,6 +385,26 @@ thread_local! {
     static FILL: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
     static SIZES: [Cell<(u64, u64, u64)>; 2] = const { [Cell::new((0, 0, 0)), Cell::new((0, 0, 0))] };
     static SIDE: Cell<bool> = const { Cell::new(false) };
+    /// The next call written down is to have the thread's render phase ahead of it.
+    static PHASE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// The title's render phase on this thread is another one now (`crate::phases::begin`): the next
+/// call written down says so. (A thread writes one list at a time.)
+pub(crate) fn phase_changed() {
+    if on() && RECORDS.get() == 0 {
+        note_phase();
+    }
+}
+
+fn note_phase() {
+    PHASE.set(true);
+    SIDE.set(true);
+}
+
+/// The pool's threads where lists are written down, else 0.
+pub(crate) fn recorders() -> usize {
+    if on() { workers() } else { 0 }
 }
 
 /// The title filled a table (`crate::tablefill::filled`), by the calling thread: for the bind
@@ -459,7 +485,7 @@ fn run(this: This, op: &Op, ops: &Ops) {
         }
         Op::Reset { allocator, pipeline } => crate::list::reset_written(this, allocator as This, pipeline as This),
         Op::Upload { at, size } => crate::list::upload_told(this, at, size),
-        Op::Views { .. } => {}
+        Op::Views { .. } | Op::Phase(_) => {}
         Op::Fill { table, layout } => crate::tablefill::note(table, layout),
         Op::Sized { compute, address, size } => crate::rootsize::learned(compute, address, size),
         _ => {
@@ -477,7 +503,12 @@ fn run(this: This, op: &Op, ops: &Ops) {
 fn run_all(this: This, ops: &Ops) {
     let before = RECORDS.replace(this as usize);
     let mut views = false;
+    let mut phase = crate::phases::Recording::default();
     for op in &ops.ops {
+        if let Op::Phase(id) = *op {
+            phase.phase(id);
+            continue;
+        }
         if let Op::Views { start, len } = *op {
             crate::descriptor::keep_views(Some(ops.views(start, len)));
             views = true;
@@ -489,6 +520,7 @@ fn run_all(this: This, ops: &Ops) {
         }
     }
     crate::descriptor::keep_views(None);
+    drop(phase);
     RECORDS.set(before);
 }
 
@@ -697,6 +729,10 @@ fn settle_with(this: This, on: &OnList, before_wait: &mut dyn FnMut()) -> (Optio
             COUNTS[INLINE_OPS].fetch_add(ops.len() as u64, Relaxed);
             run_all(this, &ops);
             ops.clear();
+            // (What is written after it begins without the phase.)
+            if crate::phases::title().is_some() {
+                note_phase();
+            }
         }
         let now = on.ops();
         if now.is_empty() {
@@ -1135,6 +1171,7 @@ extern "system" fn written_clear_depth(this: This, handle: u64, flags: u32, dept
     } else {
         crate::argcopy::own(&mut rects, count as usize * 16, &mut blocks);
     }
+    crate::keptatlas::named(handle);
     on.push_views(&[handle]);
     let ops = on.ops();
     ops.keep(blocks);
@@ -1161,7 +1198,9 @@ extern "system" fn written_targets(this: This, count: u64, handles: u64, one_ran
         }
         if depth != 0 {
             // SAFETY: the title passes the depth handle's address.
-            slots.push(unsafe { *(depth as *const u64) });
+            let depth = unsafe { *(depth as *const u64) };
+            crate::keptatlas::named(depth);
+            slots.push(depth);
         }
         on.push_views(&slots);
     }
@@ -1252,6 +1291,9 @@ extern "system" fn written_reset(this: This, allocator: This, pipeline: This, fl
     pages.reset();
     on.recording.store(true, Relaxed);
     on.pending.store(true, Release);
+    if crate::phases::title().is_some() {
+        note_phase();
+    }
     on.push(Op::Reset { allocator: allocator as u64, pipeline: pipeline as u64 });
     0
 }

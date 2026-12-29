@@ -180,10 +180,12 @@ struct Heap {
     slots: u32,
     /// Slots never handed out start here.
     next: Apart<AtomicU32>,
+    /// How many given back wait before one of them is handed out again ([`rest`]).
+    rest: usize,
     /// The heap's table of raw view shifts (`super::host::write_shift`).
     shifts: Option<Arc<super::host::Shifts>>,
     /// Slots given back.
-    free: Apart<Mutex<Vec<u32>>>,
+    free: Apart<Mutex<VecDeque<u32>>>,
     /// Of each staging slot, the serial of the set of views of per-frame
     /// memory ([`FrameSet`]) that has it while the view there stands; 0:
     /// none (a slot of a kept view, a free one, or a view a change met).
@@ -222,7 +224,8 @@ pub(crate) fn use_region(
         step: step as usize,
         next: Apart(AtomicU32::new(0)),
         shifts,
-        free: Apart(Mutex::new(Vec::new())),
+        rest: rest(),
+        free: Apart(Mutex::new(VecDeque::new())),
         base,
         slots,
         owner: (0..slots).map(|_| AtomicU64::new(0)).collect(),
@@ -312,7 +315,7 @@ impl Drop for Staged {
                 super::host::null_for(null, cpu(heap, self.slot));
                 super::host::write_shift(heap.shifts.as_deref(), heap.base + self.slot, 0);
             }
-            heap.free.lock().unwrap_or_else(|e| e.into_inner()).push(self.slot);
+            heap.free.lock().unwrap_or_else(|e| e.into_inner()).push_back(self.slot);
         }
         // A running submission may still read it.
         if let Some(resource) = self.resource.take() {
@@ -569,6 +572,37 @@ fn let_go(ready: Vec<Ended>) {
 
 /// From this many at once the ended are released by the reaper ([`let_go`]).
 const REAPED_FROM: usize = 32;
+
+/// How long, in microseconds, the same list was the oldest at each look, by its serial and when it was first seen so. A
+/// list that runs is no such one for long: what stays was left open, or recorded and never sent.
+struct Oldest {
+    serial: u64,
+    since: u64,
+}
+
+impl Oldest {
+    /// The look at `now`, with `oldest` the oldest live list's serial.
+    fn look(&mut self, oldest: Option<u64>, now: u64) -> Option<u64> {
+        let serial = oldest?;
+        if self.serial != serial {
+            *self = Oldest { serial, since: now };
+        }
+        Some(now.saturating_sub(self.since))
+    }
+}
+
+/// For the card's memory line (every ten seconds, which is how exact the age is): the live lists, how long the oldest has
+/// been that, and what waits for them ([`retire`]).
+pub(crate) fn live_line() -> String {
+    static OLDEST: Mutex<Oldest> = Mutex::new(Oldest { serial: 0, since: 0 });
+    let (live, oldest, waiting) = {
+        let order = ORDER.lock().unwrap_or_else(|e| e.into_inner());
+        (order.live.len(), order.live.first().copied(), order.ended.len())
+    };
+    let age = OLDEST.lock().unwrap_or_else(|e| e.into_inner()).look(oldest, crate::host::now_us());
+    let age = age.map_or(String::new(), |us| format!(" (the oldest for {} s or more)", us / 1_000_000));
+    format!("lists recorded and not finished {live}{age}, {waiting} ended views wait for them")
+}
 
 /// Ended views and sets waiting past which [`retire`] says so once.
 const WAITING_MOST: usize = 1 << 16;
@@ -2383,29 +2417,82 @@ impl Mine {
         if let Some(slot) = self.slots.pop() {
             return Some(slot);
         }
-        {
-            let mut free = heap.free.lock().unwrap_or_else(|e| e.into_inner());
-            let n = free.len().min(BLOCK as usize);
-            let at = free.len() - n;
-            self.slots.extend(free.drain(at..));
-        }
-        if self.slots.is_empty() {
-            let first = heap.next.fetch_add(BLOCK, Relaxed);
-            if first.checked_add(BLOCK).is_none_or(|end| end > heap.slots) {
-                heap.next.fetch_sub(BLOCK, Relaxed);
-                static ONCE: std::sync::Once = std::sync::Once::new();
-                ONCE.call_once(|| {
-                    tracing::warn!(
-                        slots = heap.slots,
-                        "staged views: the staged region is full; views are made at single slots of their lists"
-                    )
-                });
-                return None;
-            }
-            self.slots.extend(first..first + BLOCK);
+        if !block(&heap.free, &heap.next, heap.slots, heap.rest, &mut self.slots) {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| {
+                tracing::warn!(
+                    slots = heap.slots,
+                    "staged views: the staged region is full; views are made at single slots of their lists"
+                )
+            });
+            return None;
         }
         self.slots.pop()
     }
+}
+
+/// Takes a block of slots into `to` (empty): of those in `free`, given back, or never handed out (from `next` on, of
+/// `slots` in all). False if there is none of either.
+///
+/// Without `rest` those given back last come first. With it a slot given back waits until `rest` others were given back
+/// after it: meanwhile new ones are handed out. Once those have run out it waits for as many as there are.
+fn block(free: &Mutex<VecDeque<u32>>, next: &AtomicU32, slots: u32, rest: usize, to: &mut Vec<u32>) -> bool {
+    let take = |keep: usize, to: &mut Vec<u32>| {
+        let mut free = free.lock().unwrap_or_else(|e| e.into_inner());
+        let n = free.len().saturating_sub(keep).min(BLOCK as usize);
+        if rest == 0 {
+            let at = free.len() - n;
+            to.extend(free.drain(at..));
+        } else {
+            to.extend(free.drain(..n).rev());
+        }
+        n != 0
+    };
+    if take(rest, to) {
+        return true;
+    }
+    let first = next.fetch_add(BLOCK, Relaxed);
+    if first.checked_add(BLOCK).is_some_and(|end| end <= slots) {
+        to.extend(first..first + BLOCK);
+        return true;
+    }
+    next.fetch_sub(BLOCK, Relaxed);
+    let early = rest != 0 && take(0, to);
+    EARLY.fetch_add(u64::from(early), Relaxed);
+    early
+}
+
+/// Blocks taken before their slots had rested as long as asked.
+static EARLY: AtomicU64 = AtomicU64::new(0);
+
+/// `LARP_SLOT_REST`: how many slots given back wait before one of them is handed out again. 0, the default: none.
+fn rest() -> usize {
+    let n = rest_of(std::env::var("LARP_SLOT_REST").ok().as_deref());
+    if n != 0 {
+        tracing::info!("staged views: a slot given back is handed out again once {n} others were given back after it (LARP_SLOT_REST)");
+    }
+    n
+}
+
+fn rest_of(asked: Option<&str>) -> usize {
+    match asked.map(str::trim) {
+        Some("1") => 1 << 15,
+        Some(n) => n.parse().unwrap_or(0),
+        None => 0,
+    }
+}
+
+/// With the frame-rate line, where slots rest: how many were ever handed out, how many wait.
+pub(crate) fn rest_report() {
+    let Some(h) = heap().filter(|h| h.rest != 0) else { return };
+    let waiting = h.free.lock().unwrap_or_else(|e| e.into_inner()).len();
+    tracing::info!(
+        "staged views: {} of {} slots handed out so far, {waiting} given back and waiting; {} blocks taken before they had rested \
+         (LARP_SLOT_REST)",
+        h.next.load(Relaxed),
+        h.slots,
+        EARLY.load(Relaxed)
+    );
 }
 
 /// The title released a resource whose views were table entries
@@ -3047,6 +3134,55 @@ pub(crate) mod tests {
         })
     }
 
+    /// The blocks `block` hands out, one view alive at a time: the slot, and after how many others it came again.
+    fn shortest_rest(slots: u32, rest: usize, views: u32) -> (usize, u32) {
+        let (free, next) = (Mutex::new(VecDeque::new()), AtomicU32::new(0));
+        let (mut mine, mut last) = (Vec::new(), HashMap::new());
+        let mut shortest = usize::MAX;
+        for n in 0..views as usize {
+            if mine.is_empty() {
+                assert!(block(&free, &next, slots, rest, &mut mine));
+            }
+            let slot: u32 = mine.pop().unwrap();
+            if let Some(before) = last.insert(slot, n) {
+                shortest = shortest.min(n - before - 1);
+            }
+            free.lock().unwrap().push_back(slot);
+        }
+        (shortest, next.load(Relaxed))
+    }
+
+    /// A slot given back is not another view's before `rest` others were given back after it, and no more of the region
+    /// is touched than that needs.
+    #[test]
+    fn a_slot_given_back_rests_for_as_many_others_as_asked() {
+        for rest in [1000, 4096, 1 << 15] {
+            let (shortest, handed) = shortest_rest(1 << 18, rest, 200_000);
+            assert!(shortest >= rest && handed as usize <= rest + 2 * BLOCK as usize, "{rest}: {shortest}, {handed}");
+        }
+        // Without it the last block comes back at once.
+        let (shortest, handed) = shortest_rest(1 << 18, 0, 10_000);
+        assert!(shortest < BLOCK as usize && handed == BLOCK);
+    }
+
+    /// Where the region has fewer slots than are to rest, one rests for as many as there are; none is refused.
+    #[test]
+    fn slots_rest_less_when_the_region_has_run_out() {
+        let early = EARLY.load(Relaxed);
+        let (shortest, handed) = shortest_rest(1024, 4096, 20_000);
+        assert!(handed == 1024 && shortest >= 1024 - BLOCK as usize && shortest < 4096, "{shortest}, {handed}");
+        assert!(EARLY.load(Relaxed) > early);
+        // All in use: none to take, and the count of those handed out stays.
+        let (free, next, mut mine) = (Mutex::new(VecDeque::new()), AtomicU32::new(1024), Vec::new());
+        assert!(!block(&free, &next, 1024, 4096, &mut mine) && !block(&free, &next, 1024, 0, &mut mine));
+        assert_eq!(next.load(Relaxed), 1024);
+    }
+
+    #[test]
+    fn slots_rest_only_where_asked() {
+        assert_eq!([None, Some("0"), Some("x"), Some("1"), Some("5000")].map(rest_of), [0, 0, 0, 1 << 15, 5000]);
+    }
+
     /// A view that ended is null of its own kind, whatever became of the title's object.
     #[test]
     fn a_staging_slot_is_made_null_as_what_it_showed() {
@@ -3143,6 +3279,36 @@ pub(crate) mod tests {
         if let Some(old) = old {
             retire(Ended::Kept(old));
         }
+    }
+
+    /// The first heap slot of the region of staged views.
+    pub(crate) fn region_base() -> u32 {
+        heap().expect("the region").base
+    }
+
+    /// A kept view at heap slot `index` that a use finds to be `texture`, put as its making puts it: of a
+    /// resource, by the entry of its record (`None`), or of placed memory, in the entry `r` carries. No
+    /// host view is made.
+    pub(crate) fn stage_texture(r: Option<&Record>, i: u32, index: u32, texture: super::super::host::TextureUse) -> Record {
+        let r = r.copied().unwrap_or(Record { i, generation: 7, carried: [0; 5] });
+        let (e, generation) = match r.generation >> KIND_SHIFT {
+            0 => (TABLE.entry(i).unwrap(), r.generation),
+            _ => {
+                let (i, generation) = carried_entry(&r).unwrap();
+                (PLACED_TABLE.made(i).unwrap(), generation)
+            }
+        };
+        let mut kept = fake_kept(u64::from(r.generation) << 32 | u64::from(r.i), None);
+        let k = Arc::get_mut(&mut kept).unwrap();
+        k.view = View::Shader(0x7e00_0000_0000 + i as usize * 64, None);
+        k.stamp = SEQ.load(SeqCst);
+        k.staged.index = index;
+        k.texture = Some(texture);
+        let mut held = e.kept.lock().unwrap();
+        let was = put_kept(e, &mut held, &kept, u64::from(generation | TEXTURE) << 32 | u64::from(index), 1);
+        // (Never let go: a made-up view has taken no slot of the region, and would give back one of another's.)
+        std::mem::forget(was);
+        r
     }
 
     /// A record of a placed view with words `i`, carrying the entry given out for `place`.
@@ -3290,6 +3456,19 @@ pub(crate) mod tests {
         assert!(order.retire_batch(ended).is_empty());
         order.live.remove(&4);
         assert_eq!(order.ready().len(), 6);
+    }
+
+    #[test]
+    fn the_oldest_live_list_is_told_by_how_long_it_was_that() {
+        const S: u64 = 1_000_000;
+        let mut oldest = Oldest { serial: 0, since: 0 };
+        assert_eq!(oldest.look(None, 5 * S), None);
+        assert_eq!(oldest.look(Some(7), 10 * S), Some(0));
+        assert_eq!(oldest.look(Some(7), 30 * S), Some(20 * S));
+        // Another is the oldest: from then on.
+        assert_eq!(oldest.look(Some(9), 40 * S), Some(0));
+        assert_eq!(oldest.look(None, 50 * S), None);
+        assert_eq!(oldest.look(Some(9), 60 * S), Some(20 * S));
     }
 
     #[test]

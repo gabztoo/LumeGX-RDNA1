@@ -9,12 +9,16 @@
 //! command costs no shared write. What a thread records outside any phase is put under
 //! "outside the phases" when a phase starts on it.
 //!
+//! Where the title's threads only write a list's calls down (`crate::thin`), the list carries the
+//! number of the phase it was written in ([`begin`]), and the thread that records it is in that phase
+//! for as long ([`Recording`]): the commands, the time and the marks are the phase's there too.
+//!
 //! For the street's draws by pass: which phase holds the draws worth cutting (the frame costs
 //! about 10 us a draw on an i3-10105, `docs`).
 
 use std::cell::Cell;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 
 /// The kinds of commands counted.
 #[derive(Clone, Copy)]
@@ -90,7 +94,7 @@ thread_local! {
 
 /// The cycles this thread has run (`QueryThreadCycleTime`; counted at the timestamp counter's
 /// rate on a host with an invariant one).
-fn thread_cycles() -> u64 {
+pub(crate) fn thread_cycles() -> u64 {
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn QueryThreadCycleTime(thread: *mut std::ffi::c_void, cycles: *mut u64) -> i32;
@@ -187,7 +191,12 @@ pub fn leave(before: Entered) {
     NOW.set(before.0);
 }
 
-/// Whether the time threads lose inside phases is counted (`LARP_STUTTER`).
+/// Phase `id`'s name.
+pub(crate) fn name(id: u32) -> String {
+    NAMES.get().and_then(|n| n.get(id as usize)).map_or_else(|| format!("phase {id}"), |n| (*n).to_owned())
+}
+
+/// Whether the time threads lose inside phases is counted (`LARP_STUTTER`, `LARP_SLOW_FRAMES`).
 pub fn timed() -> bool {
     crate::stutter::on()
 }
@@ -200,35 +209,157 @@ thread_local! {
 /// A phase from here to the drop, for the late frames' counters: its time, and the part of it the
 /// thread did not run. The title's render thread waits for every item and then for every recording
 /// thread, so one thread without a processor holds the frame up by its whole wait.
-pub struct Ran(Option<(std::time::Instant, u64, u64)>);
+pub struct Ran(Option<(std::time::Instant, u64, u64)>, Option<u32>, u32);
 
-/// The title calls a render phase on this thread; nothing is counted unless [`timed`].
-pub fn ran() -> Ran {
-    Ran((timed() && !INSIDE.replace(true)).then(|| (std::time::Instant::now(), timestamp(), thread_cycles())))
+/// The title calls render phase `id` on this thread; nothing is counted unless [`timed`].
+pub fn ran(id: u32) -> Ran {
+    let before = if crate::slowframes::on() { crate::slowframes::phase(Some(id)) } else { None };
+    Ran((timed() && !INSIDE.replace(true)).then(|| (std::time::Instant::now(), timestamp(), thread_cycles())), before, id)
 }
 
 impl Drop for Ran {
     fn drop(&mut self) {
-        let Some((began, stamp, cycles)) = self.0 else { return };
+        if crate::slowframes::on() {
+            crate::slowframes::phase(self.1);
+        }
+        let Some(since) = self.0 else { return };
         INSIDE.set(false);
-        let ran = thread_cycles().saturating_sub(cycles);
-        let us = began.elapsed().as_micros() as u64;
-        crate::stutter::add(crate::stutter::Work::Phases, us);
-        let lost = not_run_us(us, timestamp().saturating_sub(stamp), ran);
-        if lost >= crate::stutter::HELD_AT_LEAST_US {
-            crate::stutter::add(crate::stutter::Work::Held, lost);
+        told(self.2, since);
+    }
+}
+
+/// What a stretch in phase `id` took this thread since `(began, stamp, cycles)`, for the late frames'
+/// counters.
+fn told(id: u32, (began, stamp, cycles): (std::time::Instant, u64, u64)) {
+    let ran = thread_cycles().saturating_sub(cycles);
+    let us = began.elapsed().as_micros() as u64;
+    crate::stutter::add(crate::stutter::Work::Phases, us);
+    let lost = not_run_us(us, timestamp().saturating_sub(stamp), ran);
+    if crate::slowframes::on() {
+        crate::slowframes::in_phase(id, us, lost);
+    }
+    if lost >= crate::stutter::HELD_AT_LEAST_US {
+        crate::stutter::add(crate::stutter::Work::Held, lost);
+    }
+}
+
+thread_local! {
+    /// The render phase the title runs on this thread, where a hook tells ([`begin`]).
+    static TITLE: Cell<Option<u8>> = const { Cell::new(None) };
+}
+
+/// The title runs a render phase on this thread, until the drop.
+pub struct Began(Option<u8>, #[allow(dead_code)] Option<crate::timeline::Mark>);
+
+/// The title runs render phase `id` on this thread from here to the drop: the lists it writes
+/// down meanwhile (`crate::thin`) carry the number to the thread that records them. Only hooks
+/// placed for a switch that wants it call this; else no list has a number.
+pub fn begin(id: u32) -> Began {
+    let id = id.min(255) as u8;
+    let before = TITLE.replace(Some(id));
+    crate::thin::phase_changed();
+    // (Two hooks may name the same call: one row.)
+    let row = (before != Some(id)).then(|| crate::timeline::mark(crate::timeline::PHASE, u32::from(id)));
+    Began(before, row)
+}
+
+impl Drop for Began {
+    fn drop(&mut self) {
+        TITLE.set(self.0);
+        crate::thin::phase_changed();
+    }
+}
+
+/// The render phase the title runs on this thread.
+#[inline]
+pub(crate) fn title() -> Option<u8> {
+    TITLE.get()
+}
+
+/// Whether the cycles of recording are kept by phase for [`recorded`].
+static ORDERED: AtomicBool = AtomicBool::new(false);
+/// Cycles the layer's threads recorded lists of a phase, since [`recorded`] took them.
+static RECORDED: [AtomicU64; 256] = [const { AtomicU64::new(0) }; 256];
+
+/// Has the recording of written-down lists counted by phase from now on (`LARP_PHASE_ORDER`).
+pub fn count_recording() {
+    ORDERED.store(true, Relaxed);
+}
+
+/// The cycles threads that ran no phase themselves recorded lists of phase `id`, since the last call.
+pub fn recorded(id: usize) -> u64 {
+    RECORDED.get(id).map_or(0, |r| r.swap(0, Relaxed))
+}
+
+/// The layer's threads that record written-down lists; 0 where the title's own record them.
+pub fn recorders() -> u32 {
+    crate::thin::recorders() as u32
+}
+
+/// A thread at work on a written-down stream (`crate::thin`), and the phase the stream is in: the
+/// thread's marks of its phase are the stream's until the drop, then again what they were.
+#[derive(Default)]
+pub(crate) struct Recording {
+    /// The thread's own marks: of the counts, of the card's zones, of the late frames.
+    own: Option<(usize, Option<&'static str>, Option<u32>)>,
+    /// The phase timed now, and since when.
+    since: Option<(u8, (std::time::Instant, u64, u64))>,
+}
+
+impl Recording {
+    /// The stream goes on in phase `id` (`None`: in none).
+    pub(crate) fn phase(&mut self, id: Option<u8>) {
+        self.stretch();
+        let name = id.and_then(|id| NAMES.get()?.get(usize::from(id)).copied());
+        let own = mark(id.map_or(OUTSIDE, usize::from), name, id.map(u32::from));
+        self.own.get_or_insert(own);
+        // (A thread in a phase of the title's own has this time counted there: [`Ran`], and the
+        // order's own measure.)
+        if let Some(id) = id
+            && title().is_none()
+            && (timed() || ORDERED.load(Relaxed))
+        {
+            self.since = Some((id, (std::time::Instant::now(), timestamp(), thread_cycles())));
+        }
+    }
+
+    /// Ends the stretch timed now.
+    fn stretch(&mut self) {
+        let Some((id, since)) = self.since.take() else { return };
+        if ORDERED.load(Relaxed) {
+            RECORDED[usize::from(id)].fetch_add(thread_cycles().saturating_sub(since.2), Relaxed);
+        }
+        if timed() {
+            told(u32::from(id), since);
         }
     }
 }
 
-fn timestamp() -> u64 {
+impl Drop for Recording {
+    fn drop(&mut self) {
+        self.stretch();
+        if let Some((counted, name, id)) = self.own.take() {
+            mark(counted, name, id);
+        }
+    }
+}
+
+/// This thread's marks of the phase it records, and what they were.
+fn mark(counted: usize, name: Option<&'static str>, id: Option<u32>) -> (usize, Option<&'static str>, Option<u32>) {
+    if on() {
+        settle(std::time::Instant::now());
+    }
+    (NOW.replace(counted), crate::cardzones::title_records(name), crate::slowframes::phase(id))
+}
+
+pub(crate) fn timestamp() -> u64 {
     // SAFETY: reading the timestamp counter has no preconditions on x86-64.
     unsafe { core::arch::x86_64::_rdtsc() }
 }
 
 /// Of `us` microseconds in which the timestamp counter went on by `ticks`, those a thread that ran
 /// `ran` cycles did not run.
-fn not_run_us(us: u64, ticks: u64, ran: u64) -> u64 {
+pub(crate) fn not_run_us(us: u64, ticks: u64, ran: u64) -> u64 {
     if ticks == 0 {
         return 0;
     }
@@ -326,6 +457,56 @@ pub(crate) fn report(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_recording_has_its_streams_marks_and_leaves_the_threads_own() {
+        let now = || (NOW.get(), crate::slowframes::phase(None));
+        crate::slowframes::phase(Some(3));
+        NOW.set(3);
+        {
+            let mut r = Recording::default();
+            r.phase(Some(67));
+            assert_eq!((NOW.get(), crate::slowframes::phase(Some(67))), (67, Some(67)));
+            r.phase(Some(45));
+            assert_eq!((NOW.get(), crate::slowframes::phase(Some(45))), (45, Some(45)));
+            r.phase(None);
+            assert_eq!((NOW.get(), crate::slowframes::phase(None)), (OUTSIDE, None));
+        }
+        assert_eq!(now(), (3, Some(3)));
+        // A stream with no phase in it touches nothing.
+        NOW.set(5);
+        drop(Recording::default());
+        assert_eq!(now(), (5, None));
+        NOW.set(OUTSIDE);
+    }
+
+    #[test]
+    fn the_time_of_recording_goes_to_the_phase_unless_the_title_is_in_one_here() {
+        let work = || {
+            let until = std::time::Instant::now() + std::time::Duration::from_millis(3);
+            while std::time::Instant::now() < until {
+                std::hint::spin_loop();
+            }
+        };
+        count_recording();
+        // (Numbers no other test uses.)
+        recorded(201);
+        let mut r = Recording::default();
+        r.phase(Some(201));
+        work();
+        r.phase(Some(202));
+        drop(r);
+        let took = recorded(201);
+        assert!(took > 1_000_000, "{took}");
+        assert!(recorded(202) < took);
+        assert_eq!(recorded(201), 0, "taken once");
+        let _title = begin(203);
+        let mut r = Recording::default();
+        r.phase(Some(201));
+        work();
+        drop(r);
+        assert_eq!(recorded(201), 0, "the phase's own thread counts it itself");
+    }
 
     #[test]
     fn a_thread_that_slept_did_not_run_and_one_that_worked_did() {

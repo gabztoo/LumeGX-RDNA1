@@ -25,6 +25,9 @@ use larp_formats::gfx::{
 mod font;
 #[cfg(windows)]
 pub mod hook;
+pub mod live;
+#[cfg(any(windows, test))]
+mod live_movie;
 mod playstation;
 
 /// What the icon movie's button pictures become.
@@ -65,6 +68,10 @@ pub struct CodeOffset(pub u32);
 /// Where a build keeps what the hook needs.
 #[derive(Debug, Clone, Copy)]
 pub struct HookOffsets {
+    /// The UI runtime's lookup of a class by its name, and its first bytes:
+    /// whole instructions without a relative operand.
+    pub class_lookup: CodeOffset,
+    pub class_lookup_entry: &'static [u8],
     /// The pointer through which the UI runtime calls the function that
     /// builds a movie's address from a request.
     pub movie_address_builder: PointerOffset,

@@ -597,33 +597,37 @@ fn idle_list() -> Option<crate::host::HostList> {
 }
 
 /// A host list open for recording on one of this thread's allocators (for
-/// the part after a cut): one that has run, or a new one.
-fn fresh_list() -> Option<crate::host::HostList> {
-    match idle_list() {
+/// the part after a cut) of a title list of `kind`: one that has run, or a new one.
+fn fresh_list(kind: u32) -> Option<crate::host::HostList> {
+    let mut list = match idle_list() {
         Some(list) => {
             list.open();
-            Some(list)
+            list
         }
-        None => crate::host::host().and_then(|h| {
-            let mut list = h.new_list().ok()?;
+        None => {
+            let mut list = crate::host::host()?.new_list().ok()?;
             list.mark_title();
-            Some(list)
-        }),
-    }
+            list
+        }
+    };
+    list.for_queue(crate::queues::for_kind(kind));
+    Some(list)
 }
 
-/// A host list with no list object and on no allocator, for a title list whose host side a
+/// A host list with no list object and on no allocator, for a title list of `kind` whose host side a
 /// submission takes: the title's next call on its list is a reset, which
 /// opens it on the thread that records ([`reset`]). One that has run, or a
 /// new one.
-fn spare_list() -> Option<crate::host::HostList> {
-    idle_list().or_else(|| {
+fn spare_list(kind: u32) -> Option<crate::host::HostList> {
+    let mut list = idle_list().or_else(|| {
         crate::host::host().and_then(|h| {
             let mut list = h.new_closed_list().ok()?;
             list.mark_title();
             Some(list)
         })
-    })
+    })?;
+    list.for_queue(crate::queues::for_kind(kind));
+    Some(list)
 }
 
 /// The host sides of lists whose submission has run (submissions are
@@ -758,7 +762,8 @@ fn cut(this: This, wait: ValueWait) {
         gate.push(wait);
         return;
     }
-    let Some(fresh) = fresh_list() else {
+    // SAFETY: as above: set when the list was made.
+    let Some(fresh) = fresh_list(unsafe { (*list).kind }) else {
         // shortcut: without a new host list the wait stands before the part
         // it was recorded in.
         static ONCE: std::sync::Once = std::sync::Once::new();
@@ -865,7 +870,8 @@ fn end_at_write(this: This, address: u64, what: Written, bytes: usize) {
         return;
     }
     defer_write_on(current, address, what, bytes);
-    let Some(fresh) = fresh_list() else {
+    // SAFETY: as above: set when the list was made.
+    let Some(fresh) = fresh_list(unsafe { (*list).kind }) else {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
             tracing::warn!(
@@ -964,7 +970,8 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             }
             continue;
         }
-        let Some(fresh) = spare_list() else {
+        // SAFETY: one of our lists; set when it was made.
+        let Some(fresh) = spare_list(unsafe { (*place(this)).kind }) else {
             continue;
         };
         // SAFETY: one of our lists, closed and submitted: nothing records
@@ -1064,7 +1071,8 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             order.extend_from_slice(places);
             continue;
         }
-        let Some(fresh) = spare_list() else {
+        // SAFETY: one of our lists; set when it was made.
+        let Some(fresh) = spare_list(unsafe { (*place(this)).kind }) else {
             continue;
         };
         // SAFETY: one of our lists, closed and submitted: nothing records
@@ -1186,6 +1194,7 @@ fn new_list(
         host: crate::host::host().and_then(|h| match h.new_closed_list() {
             Ok(mut list) => {
                 list.mark_title();
+                list.for_queue(crate::queues::for_kind(kind));
                 // (Open for the title's calls: its first host command opens it.)
                 list.begin();
                 Some(list)
@@ -1250,6 +1259,7 @@ extern "system" fn close(this: This) -> HRESULT {
     }
     crate::timeline::link_close(this);
     crate::timeline::list_close();
+    crate::slowframes::list_close();
     flush_counters();
     result
 }
@@ -1291,6 +1301,7 @@ pub(crate) fn reset_written(this: This, _allocator: This, pipeline: This) {
         crate::threadpol::tag(crate::threadpol::Role::Record);
     }
     crate::timeline::list_begin();
+    crate::slowframes::list_begin();
     let _hook = crate::timeline::hook(false);
     let _zone = larp_tracy::zone!("list: reset");
     // The parts of a recording that was cut and never submitted go with it
@@ -1427,6 +1438,7 @@ fn writable_or_all(resource: This) -> This {
 #[cfg(test)]
 #[test]
 fn an_unordered_access_barrier_names_only_what_has_it() {
+    let _one = crate::softdevice::one();
     use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
@@ -1684,6 +1696,10 @@ extern "system" fn copy_buffer_region(
         && let Some(to) = buffer_range(dst, dst_offset, len)
         && let Some(from) = buffer_range(src, src_offset, len)
         && !crate::rt::size_copied(list, to as usize, from as usize, len)
+        && {
+            crate::trees::size_copied(this as usize, to as usize, from as usize, len);
+            true
+        }
         && !copy_owned(list, to as u64, from as u64, len)
     {
         list.defer_copy(to, from, len as usize, crate::host::StepFrom::CopyRegion);
@@ -2933,6 +2949,20 @@ extern "system" fn execute_indirect(
         return;
     }
     INDIRECT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    // (Each thread's own first: the lock is for a signature new to the thread, not for each drop.)
+    thread_local! {
+        static MINE: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let known = MINE.with_borrow_mut(|mine| {
+        let known = mine.contains(&(signature as usize));
+        if !known {
+            mine.push(signature as usize);
+        }
+        known
+    });
+    if known {
+        return;
+    }
     static SEEN: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
     if !seen.contains(&(signature as usize)) {
@@ -2981,6 +3011,12 @@ impl ValueWait {
     #[cfg(test)]
     pub(crate) fn met_for_test() -> ValueWait {
         ValueWait { address: 0, comparison: 8, reference: 0, wide: false }
+    }
+
+    /// A wait for the 64 bits at `address` to be at least `reference`.
+    #[cfg(test)]
+    pub(crate) fn at_least_for_test(address: u64, reference: u64) -> ValueWait {
+        ValueWait { address, comparison: 7, reference, wide: true }
     }
 
     /// Whether the memory holds what is waited for now.
@@ -3392,6 +3428,18 @@ pub(crate) fn test_list_on_card() -> This {
     list.mark_title();
     // SAFETY: a test list just made, no other thread has it.
     unsafe { (*place(this)).host = Some(list) };
+    this
+}
+
+/// [`test_list_on_card`] of the title's compute lists.
+#[cfg(test)]
+pub(crate) fn test_compute_list_on_card() -> This {
+    let this = test_list_on_card();
+    // SAFETY: as there.
+    unsafe {
+        (*place(this)).kind = 2;
+        (*place(this)).host.as_mut().expect("just given").for_queue(crate::queues::for_kind(2));
+    }
     this
 }
 

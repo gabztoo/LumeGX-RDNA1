@@ -47,10 +47,9 @@ fn last_error(what: &str) -> anyhow::Error {
 /// The host, port and path (with the query) of an `https` address.
 pub fn split(url: &str) -> Result<(String, u16, String)> {
     let rest = url.strip_prefix("https://").context("only https addresses are fetched")?;
-    let (authority, path) = match rest.find('/') {
-        Some(at) => (&rest[..at], &rest[at..]),
-        None => (rest, "/"),
-    };
+    // (What follows a `#` is not sent.)
+    let rest = rest.split('#').next().unwrap_or_default();
+    let (authority, path) = rest.split_at(rest.find(['/', '?']).unwrap_or(rest.len()));
     if authority.is_empty() || authority.contains('@') {
         bail!("no host in {url}");
     }
@@ -58,7 +57,12 @@ pub fn split(url: &str) -> Result<(String, u16, String)> {
         Some((h, p)) => (h, p.parse::<u16>().with_context(|| format!("port of {url}"))?),
         None => (authority, INTERNET_DEFAULT_HTTPS_PORT),
     };
-    Ok((host.to_owned(), port, path.to_owned()))
+    // (Before Windows sees it, which would end the name at a zero.)
+    if host.is_empty() || !host.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_')) {
+        bail!("no host in {url}");
+    }
+    let path = if path.starts_with('/') { path.to_owned() } else { format!("/{path}") };
+    Ok((host.to_owned(), port, path))
 }
 
 /// A request sent and answered: its status, and the handles that keep it.
@@ -135,7 +139,9 @@ fn ask_with(url: &str, verb: &str, follow: bool, limits: Limits, headers: &str, 
         }
         if !follow {
             let never: u32 = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
-            WinHttpSetOption(request.0, WINHTTP_OPTION_REDIRECT_POLICY, (&raw const never).cast(), size_of::<u32>() as u32);
+            if WinHttpSetOption(request.0, WINHTTP_OPTION_REDIRECT_POLICY, (&raw const never).cast(), size_of::<u32>() as u32) == 0 {
+                return Err(last_error("WinHttpSetOption"));
+            }
         }
         let headers_w = wide(headers);
         let (head, head_len) = if headers.is_empty() { (std::ptr::null(), 0) } else { (headers_w.as_ptr(), u32::MAX) };
@@ -180,8 +186,49 @@ fn text_header(request: &Handle, which: u32) -> Option<String> {
 
 /// Where `url` redirects to, without following it (a release page's latest version).
 pub fn location(url: &str) -> Result<String> {
+    let (status, to) = redirect(url)?;
+    to.with_context(|| format!("{url} answered {status} without a redirect"))
+}
+
+/// The status `url` answers with and where it redirects to, if it does, without following it: an error is
+/// no answer at all.
+pub fn redirect(url: &str) -> Result<(u32, Option<String>)> {
     let answer = ask(url, "GET", false, CHECK)?;
-    text_header(&answer.request, WINHTTP_QUERY_LOCATION).with_context(|| format!("{url} answered {} without a redirect", answer.status))
+    Ok((answer.status, text_header(&answer.request, WINHTTP_QUERY_LOCATION)))
+}
+
+/// Whether `url` is an `https` address, at the usual port, of one of `hosts`: a name, or with a dot before it
+/// (`.example.org`) any name under it.
+fn of_hosts(url: &str, hosts: &[&str]) -> bool {
+    split(url).is_ok_and(|(host, port, _)| {
+        let host = host.to_ascii_lowercase();
+        port == INTERNET_DEFAULT_HTTPS_PORT && hosts.iter().any(|h| if h.starts_with('.') { host.ends_with(h) } else { host == *h })
+    })
+}
+
+/// `url` asked for, redirects followed one by one and only to `hosts` ([`of_hosts`]).
+fn ask_of(url: &str, hosts: &[&str], limits: Limits) -> Result<Answer> {
+    let mut at = url.to_owned();
+    for _ in 0..6 {
+        ensure!(of_hosts(&at, hosts), "{url} leads to an address that is not taken: {}", at.split('?').next().unwrap_or_default());
+        let answer = ask(&at, "GET", false, limits)?;
+        if !matches!(answer.status, 301 | 302 | 303 | 307 | 308) {
+            return Ok(answer);
+        }
+        at = text_header(&answer.request, WINHTTP_QUERY_LOCATION).with_context(|| format!("{url} redirects nowhere"))?;
+    }
+    bail!("{url} redirects without end")
+}
+
+/// The status and the small text at `url`, from `hosts` only: an error is no answer at all.
+pub fn text_from(url: &str, hosts: &[&str]) -> Result<(u32, String)> {
+    let answer = ask_of(url, hosts, CHECK)?;
+    Ok((answer.status, body_text(&answer, url)?))
+}
+
+/// [`download`] from `hosts` only and of at most `most` bytes.
+pub fn download_from(url: &str, out: &Path, hosts: &[&str], most: u64, progress: impl FnMut(u64, Option<u64>)) -> Result<()> {
+    save_body(&ask_of(url, hosts, DOWNLOAD)?, url, out, most, progress, &|| false)
 }
 
 /// The length a `HEAD` of `url` gives.
@@ -202,40 +249,67 @@ pub fn download(url: &str, out: &Path, progress: impl FnMut(u64, Option<u64>)) -
 
 /// [`download`], given up as soon as `stop` says so (asked before each piece): an error that says
 /// `stopped`, and nothing left on disk.
-pub fn download_until(url: &str, out: &Path, mut progress: impl FnMut(u64, Option<u64>), stop: &dyn Fn() -> bool) -> Result<()> {
-    let answer = ask(url, "GET", true, DOWNLOAD)?;
+pub fn download_until(url: &str, out: &Path, progress: impl FnMut(u64, Option<u64>), stop: &dyn Fn() -> bool) -> Result<()> {
+    save_body(&ask(url, "GET", true, DOWNLOAD)?, url, out, u64::MAX, progress, stop)
+}
+
+/// `answer`'s body into `out`; more than `most` bytes are refused, and nothing of them is left.
+fn save_body(answer: &Answer, url: &str, out: &Path, most: u64, progress: impl FnMut(u64, Option<u64>), stop: &dyn Fn() -> bool) -> Result<()> {
     if answer.status != 200 {
         bail!("{url} answered {}", answer.status);
     }
     let total = text_header(&answer.request, WINHTTP_QUERY_CONTENT_LENGTH).and_then(|t| t.trim().parse::<u64>().ok());
-    let part = part_of(out);
-    let mut file = std::io::BufWriter::new(std::fs::File::create(&part).with_context(|| format!("creating {}", part.display()))?);
-    let mut buf = vec![0u8; 1 << 16];
-    let mut done = 0u64;
-    loop {
-        if stop() {
-            drop(file);
-            let _ = std::fs::remove_file(&part);
-            bail!("stopped");
-        }
+    let read = |buf: &mut [u8]| {
         let mut read = 0u32;
         // SAFETY: a request answered; a buffer of its length.
         if unsafe { WinHttpReadData(answer.request.0, buf.as_mut_ptr().cast(), buf.len() as u32, &mut read) } == 0 {
-            drop(file);
-            let _ = std::fs::remove_file(&part);
             return Err(last_error(&format!("reading {url}")));
         }
-        if read == 0 {
-            break;
+        Ok(read as usize)
+    };
+    save_pieces(read, total, url, out, most, progress, stop)
+}
+
+/// What `read` gives (0 bytes: the end) into `out`, by way of `<out>.part`. That one is gone after any failure, a
+/// full disk's too, and a body that ends before the `total` its answer gave is one.
+fn save_pieces(
+    mut read: impl FnMut(&mut [u8]) -> Result<usize>,
+    total: Option<u64>,
+    url: &str,
+    out: &Path,
+    most: u64,
+    mut progress: impl FnMut(u64, Option<u64>),
+    stop: &dyn Fn() -> bool,
+) -> Result<()> {
+    ensure!(total.is_none_or(|t| t <= most), "{url} is larger than expected");
+    let part = part_of(out);
+    let file = std::fs::File::create(&part).with_context(|| format!("creating {}", part.display()))?;
+    // (The file is closed when this returns: Windows removes and renames no open one.)
+    let mut write = |file: std::fs::File| -> Result<()> {
+        let mut file = std::io::BufWriter::new(file);
+        let mut buf = vec![0u8; 1 << 16];
+        let mut done = 0u64;
+        loop {
+            ensure!(!stop(), "stopped");
+            let n = read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            done += n as u64;
+            ensure!(done <= most, "{url} is larger than expected");
+            file.write_all(&buf[..n]).with_context(|| format!("writing {}", part.display()))?;
+            progress(done, total);
         }
-        file.write_all(&buf[..read as usize])?;
-        done += u64::from(read);
-        progress(done, total);
+        ensure!(total.is_none_or(|t| t == done), "{url} ended after {done} of {} bytes", total.unwrap_or_default());
+        file.flush().with_context(|| format!("writing {}", part.display()))
+    };
+    let saved = write(file).and_then(|()| {
+        std::fs::rename(&part, out).with_context(|| format!("renaming {} to {}", part.display(), out.display()))
+    });
+    if saved.is_err() {
+        let _ = std::fs::remove_file(&part);
     }
-    file.flush()?;
-    drop(file);
-    std::fs::rename(&part, out).with_context(|| format!("renaming {} to {}", part.display(), out.display()))?;
-    Ok(())
+    saved
 }
 
 /// The small text at `url` (a checksum file, a release's JSON).
@@ -244,6 +318,10 @@ pub fn text(url: &str) -> Result<String> {
     if answer.status != 200 {
         bail!("{url} answered {}", answer.status);
     }
+    body_text(&answer, url)
+}
+
+fn body_text(answer: &Answer, url: &str) -> Result<String> {
     let mut out = Vec::new();
     let mut buf = vec![0u8; 1 << 14];
     loop {
@@ -433,9 +511,83 @@ mod tests {
     fn only_https_addresses_with_a_host_are_taken() {
         assert_eq!(split("https://github.com/a/b?x=1").unwrap(), ("github.com".into(), 443, "/a/b?x=1".into()));
         assert_eq!(split("https://example.org:8443").unwrap(), ("example.org".into(), 8443, "/".into()));
+        // The host ends at the query or the fragment as well, with no path before it.
+        assert_eq!(split("https://example.org?a=/b").unwrap(), ("example.org".into(), 443, "/?a=/b".into()));
+        assert_eq!(split("https://example.org:8443?x=1#y").unwrap(), ("example.org".into(), 8443, "/?x=1".into()));
+        assert_eq!(split("https://example.org/a#b?c").unwrap(), ("example.org".into(), 443, "/a".into()));
+        assert!(split("https://?x=1").is_err());
+        for bad in ["https://:443/a", "https://git hub.com/a", "https://github.com\0.example.org/a", "https://example.org\\.github.com/a", "https://github.com\r\n/a"] {
+            assert!(split(bad).is_err(), "{bad:?}");
+        }
         assert!(split("http://github.com/a").is_err());
         assert!(split("https:///a").is_err());
         assert!(split("https://user@host/a").is_err());
+    }
+
+    #[test]
+    fn only_the_hosts_named_are_asked() {
+        let hosts = ["github.com", ".githubusercontent.com"];
+        for good in ["https://github.com/a", "https://GitHub.com/a", "https://release-assets.githubusercontent.com/x?y=1"] {
+            assert!(of_hosts(good, &hosts), "{good}");
+        }
+        for bad in [
+            "http://github.com/a", "https://github.com.example.org/a", "https://notgithub.com/a", "https://api.github.com/a",
+            "https://githubusercontent.com.example.org/a", "https://evilgithubusercontent.com/a", "https://github.com:8443/a", "/a", "https://github.com@example.org/a",
+            "https://example.org?x.githubusercontent.com", "https://example.org#x.githubusercontent.com/a",
+        ] {
+            assert!(!of_hosts(bad, &hosts), "{bad}");
+        }
+        // Refused before any connection.
+        let out = std::env::temp_dir().join("larp-net-never-made");
+        assert!(download_from("https://127.0.0.1/x", &out, &hosts, 10, |_, _| {}).unwrap_err().to_string().contains("not taken"));
+        assert!(!out.exists());
+    }
+
+    /// [`save_pieces`] of a body of `pieces`, of which the answer said `total` bytes, at most 10 taken.
+    fn save(pieces: &[&[u8]], total: Option<u64>, out: &Path, stop: bool) -> Result<()> {
+        let mut pieces = pieces.iter();
+        let read = |buf: &mut [u8]| {
+            let piece = pieces.next().copied().unwrap_or_default();
+            buf[..piece.len()].copy_from_slice(piece);
+            Ok(piece.len())
+        };
+        save_pieces(read, total, "https://example.org/x", out, 10, |_, _| {}, &|| stop)
+    }
+
+    #[test]
+    fn a_download_is_whole_or_leaves_nothing() {
+        let dir = std::env::temp_dir().join(format!("larp-net-pieces-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let left = || std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect::<Vec<_>>();
+        let out = dir.join("a.zip");
+
+        for (pieces, total, stop, why) in [
+            (&[&b"abc"[..], b"de"][..], Some(6), false, "ended after 5 of 6 bytes"),
+            (&[b"abcdef", b"ghijk"], None, false, "larger than expected"),
+            (&[b"abc"], Some(11), false, "larger than expected"),
+            (&[b"abc"], Some(3), true, "stopped"),
+        ] {
+            let e = save(pieces, total, &out, stop).unwrap_err();
+            assert!(e.to_string().contains(why), "{why}: {e}");
+            assert!(left().is_empty(), "{why}: {:?}", left());
+        }
+
+        for total in [Some(5), None] {
+            save(&[b"abc", b"de"], total, &out, false).unwrap();
+            assert_eq!(std::fs::read(&out).unwrap(), b"abcde");
+            assert_eq!(left(), ["a.zip"]);
+        }
+        // One that fails leaves the file there was.
+        save(&[b"xy"], Some(5), &out, false).unwrap_err();
+        assert_eq!((std::fs::read(&out).unwrap(), left()), (b"abcde".to_vec(), vec!["a.zip".to_owned()]));
+
+        // Not to be put in its place: a folder has that name.
+        let folder = dir.join("b.zip");
+        std::fs::create_dir(&folder).unwrap();
+        save(&[b"abc"], Some(3), &folder, false).unwrap_err();
+        assert!(!part_of(&folder).exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

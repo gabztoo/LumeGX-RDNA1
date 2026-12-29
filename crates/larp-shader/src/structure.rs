@@ -802,6 +802,30 @@ pub fn without_live_quads<T>(f: impl FnOnce() -> T) -> T {
     crate::setting::with(&LIVE_QUADS, false, f)
 }
 
+thread_local! {
+    /// On inside [`with_reused_registers`].
+    static REUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `f` with a register that held a lane mask and then a number told apart where branches join: a
+/// join that a plain number reaches ([`is_number`]) is no mask, whatever the register held on the
+/// other ways. For a program refused otherwise: its number, taken for a mask, is read as data.
+pub fn with_reused_registers<T>(f: impl FnOnce() -> T) -> T {
+    crate::setting::with(&REUSED, true, f)
+}
+
+/// Whether what `inst` writes to a scalar register is a number and never a lane mask: a word of
+/// memory, or the result of a shift, a bit field or arithmetic.
+fn is_number(inst: &Inst) -> bool {
+    match &inst.fields {
+        Fields::Smem { .. } => true,
+        Fields::Sop { .. } => ["s_lshl", "s_lshr", "s_ashr", "s_bfe_", "s_add_", "s_sub_", "s_mul_"]
+            .iter()
+            .any(|n| inst.name().starts_with(n)),
+        _ => false,
+    }
+}
+
 /// Builds the per-lane form of `program`.
 pub fn structure(program: &Program) -> Result<Structured, ShaderError> {
     structure_wide(program, &HashSet::new())
@@ -1432,6 +1456,8 @@ impl<'a> Lanes<'a> {
             .collect();
         let id = lo.map_or(k.1, |_| k.0);
         let mut derived = self.derived_phis.contains(&id);
+        let number = REUSED.get()
+            && args.iter().any(|a| self.defs.get(&a.0).is_some_and(|&(b, i)| is_number(&p.blocks[b].insts[i])));
         // (edge condition, mask) per forward edge; back edges come later.
         let mut forward = Vec::new();
         for (n, &a) in args.iter().enumerate() {
@@ -1445,6 +1471,7 @@ impl<'a> Lanes<'a> {
                 self.seen.push(a);
             }
         }
+        derived &= !number;
         if forward.len() == args.len()
             && let Some(&(_, m)) = forward.first()
             && forward.iter().all(|f| f.1 == m)

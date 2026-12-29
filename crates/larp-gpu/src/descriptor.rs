@@ -76,8 +76,7 @@ pub(crate) struct Heap {
 static PICKED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 const PICKED_LEAST: u32 = 4096;
 
-/// The heap a pass ahead of the draws looks at (`crate::draw::heap_ahead`).
-#[cfg(not(feature = "diagnostics"))]
+/// The heap a pass ahead of the draws looks at (`crate::draw::heap_ahead`), and one made at a submission.
 pub(crate) fn picked_heap() -> Option<&'static Heap> {
     let this = PICKED.load(std::sync::atomic::Ordering::Acquire) as This;
     (!this.is_null()).then(|| heap(this))
@@ -86,6 +85,11 @@ pub(crate) fn picked_heap() -> Option<&'static Heap> {
 pub(crate) fn heap<'a>(this: This) -> &'a Heap {
     // SAFETY: called from descriptor heap methods only.
     unsafe { &*this.cast::<Heap>() }
+}
+
+/// The host side of [`picked_heap`], if it is made.
+pub(crate) fn picked_host() -> Option<&'static host::HostHeap> {
+    picked_heap()?.host.get()?.as_ref()
 }
 
 impl Heap {
@@ -160,9 +164,21 @@ const SHADER_VISIBLE: u32 = 1;
 
 #[cfg(test)]
 pub(crate) fn test_view_heap() -> Box<Heap> {
+    test_view_heap_of(0, 32)
+}
+
+/// [`test_view_heap`] of `count` records at `start`.
+#[cfg(test)]
+pub(crate) fn test_view_heap_of(start: u64, count: u32) -> Box<Heap> {
     Box::new(Heap { object: Object::new(&FUNCTIONS),
-        desc: HeapDesc { kind: VIEWS_KIND, count: 32, flags: SHADER_VISIBLE, nodes: 0 },
-        start: 0, memory: None, host: Default::default(), pending: Default::default() })
+        desc: HeapDesc { kind: VIEWS_KIND, count, flags: SHADER_VISIBLE, nodes: 0 },
+        start, memory: None, host: Default::default(), pending: Default::default() })
+}
+
+/// `heap` among the shader-visible heaps, as its making puts it there.
+#[cfg(test)]
+pub(crate) fn heap_known_for_test(heap: &'static Heap) {
+    shader_heaps_change(|heaps| heaps.push((heap.start, heap.end(), std::ptr::from_ref(heap) as usize)));
 }
 
 /// Shader-visible heaps by address range, for mirroring descriptor writes:
@@ -375,14 +391,14 @@ pub(crate) fn unmake_showing(stale: &std::collections::HashSet<usize>) -> u64 {
 }
 
 /// Gives back dynamic slots of the host heap behind the title heap at
-/// `heap`, if that heap still exists.
-pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
+/// `heap`, if that heap still exists. `list`: the host list that had them, for a loss report (0: not known).
+pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32, list: u64) {
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
     if heaps.iter().any(|&(_, _, h)| h == heap)
         // SAFETY: registered heaps are live (removed when dropped).
         && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
     {
-        host.release(first, n);
+        host.release(first, n, list);
     }
 }
 
@@ -1679,6 +1695,13 @@ pub(crate) fn staged_record(handle: u64) -> Option<Record> {
     staged_in(read_record::<8>(handle))
 }
 
+/// The address of the placed memory the record at `handle` names a view of, if it names one.
+#[inline]
+pub(crate) fn placed_address_at(handle: u64) -> Option<u64> {
+    let [tag, i, generation] = read_record::<3>(handle);
+    (tag == VIEW_TAG && generation >> KIND_SHIFT == PLACED).then(|| payload(i, generation) & ((1 << PLACED_ADDRESS_BITS) - 1))
+}
+
 /// The 32 bytes of the record at `handle`, never parts of two writes.
 pub(crate) fn whole_record(handle: u64) -> [u64; 4] {
     let w = read_record::<8>(handle);
@@ -1699,6 +1722,13 @@ pub(crate) fn view_of(record: &[u64; 4]) -> Option<View> {
 /// [`staged_record`] of a record's 32 bytes.
 pub(crate) fn staged_of(record: &[u64; 4]) -> Option<Record> {
     staged_in(std::array::from_fn(|k| (record[k / 2] >> (32 * (k % 2))) as u32))
+}
+
+/// The 32 bytes of the record of a view of the placed memory at `address`.
+#[cfg(test)]
+pub(crate) fn placed_for_test(address: u64) -> [u64; 4] {
+    let [i, generation] = placed_words(3, address);
+    [u64::from(VIEW_TAG) | u64::from(i) << 32, u64::from(generation), 0, 0]
 }
 
 /// The 32 bytes of record `r` as the title's heap holds them ([`staged_of`] backwards).
@@ -1782,6 +1812,11 @@ pub(crate) extern "system" fn create_placed_srv(
             return;
         }
         crate::texevents::left(&view);
+        // (A buffer's view: its first element.)
+        if desc[1] == 1 {
+            let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+            crate::pieces::fullest::viewed(address, u64::from(desc[4]) | u64::from(desc[5]) << 32);
+        }
         placed_record(handle, view);
     }
 }

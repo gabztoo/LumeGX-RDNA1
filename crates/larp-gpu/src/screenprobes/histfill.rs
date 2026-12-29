@@ -16,6 +16,10 @@
 //! Not inside a room (the title's mark in the scene's stencil): what a turning camera brings into view there would
 //! take light from as far away for settled, and its own comes in by a sixteenth a frame.
 //!
+//! While our own rays light the rooms (`title::rooms_ours`: also over a gap of some frames), and with Simple lighting, the pixels of rooms are left out (`LARP_PROBE_FILL_ROOMS=1`: they are not). A
+//! camera that turns there uncovered a strip at the picture's edge in every frame, and it took the light of the wall beside it, round
+//! a corner too, for settled: the light went round with the camera and came right by a sixteenth a frame.
+//!
 //! Over the whole picture that is eight dispatches that mostly find nothing to do. So a first one lists the tiles of
 //! 8 x 8 pixels that hold a pixel the fill could change (ground with a depth and a history short enough), and the rounds
 //! run over those alone. A pixel's count only ever grows in a round, so the list made before the first holds for all of
@@ -45,9 +49,49 @@ fn far() -> bool {
     })
 }
 
+/// Whether pixels of rooms start with their own light while our own rays light the rooms, and with Simple lighting, whose rooms
+/// have a settled level of their own (`LARP_PROBE_FILL_ROOMS=1`: nowhere).
+fn own_light_of(value: Option<&str>) -> bool {
+    value.map(str::trim) != Some("1")
+}
+fn own_light_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = own_light_of(std::env::var("LARP_PROBE_FILL_ROOMS").ok().as_deref());
+        if on {
+            tracing::info!("screen probes: what comes into view in a room starts with its own light, not its neighbours', with our rays and with Simple lighting (LARP_PROBE_FILL_ROOMS=1: theirs)");
+        }
+        on
+    })
+}
+
+/// What the rounds' `far` is, for the first and for the others. 0: near rings; 1: the first reaches far; 2: far but in rooms;
+/// 3: far, and rooms' pixels are left out; 4: near rings, and rooms' pixels are left out. `marks`: the rooms' marks can be read.
+fn reach(far: bool, marks: bool, own_light: bool) -> u32 {
+    match (far, marks, own_light) {
+        (false, true, true) => 4,
+        (false, ..) => 0,
+        (true, false, _) => 1,
+        (true, true, false) => 2,
+        (true, true, true) => 3,
+    }
+}
+/// What a log line says of [`reach`] where rooms are concerned; one at each change.
+fn rooms_line(marks: bool, own_light: bool) -> &'static str {
+    match (marks, own_light) {
+        (true, true) => "left out: what comes into view in a room starts with its own light",
+        (false, true) => "NOT left out, though they are to start with their own light: the picture's room marks cannot be read, so rooms are filled like the street and their light may go round with the camera",
+        (_, false) if !own_light_on() => "filled from the pixels about them (LARP_PROBE_FILL_ROOMS=1)",
+        (_, false) => "filled from the pixels about them: nothing lights the rooms by itself now",
+    }
+}
+fn later(reach: u32) -> u32 {
+    if reach >= 3 { 4 } else { 0 }
+}
+
 /// Whether a dispatch of `hash` is followed by the fill ([`dispatched`]).
 pub(crate) fn after_wanted(hash: &str) -> bool {
-    crate::ambient::PROBES.contains(&hash) && on()
+    crate::ambient::PROBES.contains(&hash) && on() && !simple::flat::on()
 }
 
 /// How much shorter than a neighbour's a pixel's history is before it takes the neighbour's (in frames).
@@ -58,7 +102,7 @@ const GAP: u32 = 3;
 pub(super) const ROUNDS: u32 = 4;
 
 pub(super) const SOURCE: &str = "cbuffer C : register(b0) { uint width; uint height; uint gap; uint far; uint cars; };\r
-RWByteAddressBuffer words : register(u0);\r
+RWByteAddressBuffer words : register(u0); // reach: width * height * 8\r
 RWTexture2D<uint> light : register(u1);\r
 RWTexture2D<uint> counts : register(u2);\r
 RWTexture2D<float> depth : register(u8);\r
@@ -81,7 +125,7 @@ float far_scale(float z) { return clamp(60.0 / z, 1.0, 12.0) * width / 1920.0; }
 // The shade of vehicles (`cars` the bytes of one half of what the trace's `car_shade` writes; 0: none). The resolve's\r
 // light holds the shade a vehicle threw where it was in the frames before: `moved` takes it to where the vehicle is now,\r
 // and light taken from ground further off has its own shade taken out and the pixel's put in.\r
-RWByteAddressBuffer shade : register(u4);\r
+RWByteAddressBuffer shade : register(u4); // reach: cars != 0 ? cars * 2 : 76\r
 struct View { float3x3 r; float3 at; float2 size; uint frame; uint tile; uint across; };\r
 View view_at(uint b) {\r
     View v;\r
@@ -134,7 +178,8 @@ void moved(uint3 id : SV_DispatchThreadID) {\r
     if (id.x >= width || id.y >= height) return;\r
     uint now = now_half(), before = now == 0 ? cars : 0;\r
     uint tile = max(shade.Load(now + 64), 1), across = shade.Load(now + 68);\r
-    if (across == 0 || !by_vehicle(now, id.xy, tile, across)) return;\r
+    if (across == 0) return;\r
+    if (!by_vehicle(now, id.xy, tile, across)) return;\r
     uint meta = counts[id.xy];\r
     float z = abs(depth[id.xy]);\r
     uint c = meta & 15;\r
@@ -179,6 +224,12 @@ bool in_room(int2 p) {\r
 }\r
 // Whether a pixel of this count could take a neighbour's history, where it has a depth.\r
 bool counts_open(uint meta) { return meta < 64 && (meta & 15) + gap <= 15; }\r
+// Whether p is a room's and those keep their own light (`far` 3 and 4, as `reach` below has it).\r
+bool left_out(int2 p) {\r
+    bool left = false;\r
+    [branch] if (far >= 3) left = (stencil[p].g & 8) != 0;\r
+    return left;\r
+}\r
 // The pixel's light and count as they are to be: its own, or its longer-lived neighbours'.\r
 void fill_at(uint2 id) {\r
     if (id.x >= width || id.y >= height) return;\r
@@ -188,7 +239,7 @@ void fill_at(uint2 id) {\r
     uint2 result = uint2(0, meta);\r
     uint c = meta & 15;\r
     float z = 0;\r
-    [branch] if (counts_open(meta)) z = abs(depth[id.xy]);\r
+    [branch] if (counts_open(meta) && !left_out(int2(id.xy))) z = abs(depth[id.xy]);\r
     if (z > 0) {\r
         bool shaded = false;\r
         uint half_at = 0, tile = 1, across = 1;\r
@@ -198,7 +249,7 @@ void fill_at(uint2 id) {\r
             half_at = now_half();\r
             tile = max(shade.Load(half_at + 64), 1);\r
             across = shade.Load(half_at + 68);\r
-            shaded = across != 0 && by_vehicle(half_at, id.xy, tile, across);\r
+            [branch] if (across != 0) shaded = by_vehicle(half_at, id.xy, tile, across);\r
             if (shaded) {\r
                 View v = view_at(half_at);\r
                 ground = v.at.z + place_of(v, id.xy, z).z;\r
@@ -207,7 +258,7 @@ void fill_at(uint2 id) {\r
         int lived[32];\r
         int best = -1;\r
         float2 g = 0;\r
-        bool plane = far != 0 && !(far == 2 && in_room(int2(id.xy))) && slope(int2(id.xy), int2(16, 0), z, g.x) && slope(int2(id.xy), int2(0, 16), z, g.y);\r
+        bool plane = far != 0 && far != 4 && !(far >= 2 && in_room(int2(id.xy))) && slope(int2(id.xy), int2(16, 0), z, g.x) && slope(int2(id.xy), int2(0, 16), z, g.y);\r
         float scale = plane ? far_scale(z) : 1.0;\r
         for (uint k = 0; k < 32; k++) {\r
             int2 off = int2(DIRS[k & 7] * (RINGS[k >> 3] * scale));\r
@@ -234,7 +285,9 @@ void fill_at(uint2 id) {\r
                 sum += l;\r
                 n += 1;\r
             }\r
-            float3 mean = sum / max(n, 1) * (shaded ? open_at(half_at, id.xy, tile, across, ground, z) : 1);\r
+            float3 mean = sum / max(n, 1);\r
+            // (No `?:`: it works out both sides, and without vehicles nothing is bound for the other to read.)\r
+            [branch] if (shaded) mean *= open_at(half_at, id.xy, tile, across, ground, z);\r
             if (n > 0 && all(mean == mean) && all(mean < 1e30)) result = uint2(e5(mean), (meta & 0xF0u) | (uint)best);\r
         }\r
     }\r
@@ -253,8 +306,8 @@ void back(uint3 id : SV_DispatchThreadID) { back_at(id.xy); }\r
 // The tiles that hold a pixel open to the fill: the group counts of the dispatch over them (rows of 64 groups) and of\r
 // the one over the whole picture, how many tiles, then from byte 32 each tile's place. One of the dispatches is empty:\r
 // where more than half of the tiles are listed (a cut) the whole picture in its own order is the faster.\r
-RWByteAddressBuffer listed : register(u3);\r
-ByteAddressBuffer tiles : register(t6);\r
+RWByteAddressBuffer listed : register(u3); // reach: 32 + ((width + 7) / 8) * ((height + 7) / 8) * 4\r
+ByteAddressBuffer tiles : register(t6); // reach: 32 + ((width + 7) / 8) * ((height + 7) / 8) * 4\r
 [numthreads(1, 1, 1)]\r
 void list_start() {\r
     listed.Store4(0, uint4(64, 0, 1, 0));\r
@@ -274,7 +327,7 @@ groupshared uint any_open;\r
 void list(uint3 id : SV_DispatchThreadID, uint3 tile : SV_GroupID, uint k : SV_GroupIndex) {\r
     if (k == 0) any_open = 0;\r
     GroupMemoryBarrierWithGroupSync();\r
-    if (id.x < width && id.y < height && counts_open(counts[id.xy]) && abs(depth[id.xy]) > 0) InterlockedOr(any_open, 1);\r
+    if (id.x < width && id.y < height && counts_open(counts[id.xy]) && !left_out(int2(id.xy)) && abs(depth[id.xy]) > 0) InterlockedOr(any_open, 1);\r
     GroupMemoryBarrierWithGroupSync();\r
     if (k == 0 && any_open != 0) {\r
         uint n;\r
@@ -286,7 +339,8 @@ void list(uint3 id : SV_DispatchThreadID, uint3 tile : SV_GroupID, uint k : SV_G
 bool tile_of(uint2 group, out uint2 tile) {\r
     uint n = group.y * 64 + group.x;\r
     bool there = n < tiles.Load(24);\r
-    uint t = there ? tiles.Load(32 + 4 * n) : 0;\r
+    uint t = 0;\r
+    [branch] if (there) t = tiles.Load(32 + 4 * n);\r
     tile = uint2(t & 0xffff, t >> 16);\r
     return there;\r
 }\r
@@ -457,7 +511,7 @@ pub(super) unsafe fn rounds(l: &ID3D12GraphicsCommandList, list7: &ID3D12Graphic
                 wait();
             }
             if round < 2 {
-                constants(if round == 0 { reach } else { 0 });
+                constants(if round == 0 { reach } else { later(reach) });
             }
             over(&fill.fill, &fill.fill_listed);
             wait();
@@ -471,11 +525,11 @@ static SCRATCH: Mutex<Option<(u64, ID3D12Resource)>> = Mutex::new(None);
 /// The list of the tiles, remade likewise.
 static TILES: Mutex<Option<(u64, ID3D12Resource)>> = Mutex::new(None);
 
-/// The buffer kept in `place`, made anew where it holds fewer than `bytes`.
-fn grown(device: &ID3D12Device, place: &Mutex<Option<(u64, ID3D12Resource)>>, bytes: u64) -> Option<ID3D12Resource> {
+/// The buffer kept in `place` for `what`, made anew where it holds fewer than `bytes`.
+fn grown(device: &ID3D12Device, what: &str, place: &Mutex<Option<(u64, ID3D12Resource)>>, bytes: u64) -> Option<ID3D12Resource> {
     let mut s = place.lock().unwrap_or_else(|e| e.into_inner());
     if s.as_ref().is_none_or(|(len, _)| *len < bytes) {
-        *s = Some((bytes, buffer(device, bytes).ok()?));
+        *s = Some((bytes, buffer_for(device, what, bytes).ok()?));
     }
     s.as_ref().map(|(_, b)| b.clone())
 }
@@ -516,10 +570,14 @@ pub(crate) fn dispatched(list: &HostList, views: &Views) -> bool {
     }
     let (width, height) = (a.Width as u32, a.Height);
     let bytes = u64::from(width) * u64::from(height) * 8;
-    let Some(scratch) = grown(&host.device, &SCRATCH, bytes) else { return false };
-    let Some(tiles) = grown(&host.device, &TILES, list_bytes(width, height)) else { return false };
-    // The scene's depth the trace of this frame read, for its stencil plane: the rooms the far reach leaves out.
-    let rooms = far()
+    let Some(scratch) = grown(&host.device, "history fill, pixels", &SCRATCH, bytes) else { return false };
+    let Some(tiles) = grown(&host.device, "history fill, tiles", &TILES, list_bytes(width, height)) else { return false };
+    // While our rays light the rooms their surfaces' light is held in the world and right at once: a neighbour's, with the
+    // neighbour's long history, would be another wall's and take a second to go.
+    // Simple lighting's rooms have a settled level, which their own light shows at once and a neighbour's puts off as long.
+    let own_light = own_light_on() && (title::rooms_ours() || simple::settles_rooms());
+    // The scene's depth the trace of this frame read, for its stencil plane: the rooms, which the far reach, or the whole fill, leaves out.
+    let rooms = (far() || own_light)
         .then(|| {
             let copy = sky::depth_noted()?;
             // SAFETY: a live resource.
@@ -528,6 +586,11 @@ pub(crate) fn dispatched(list: &HostList, views: &Views) -> bool {
             (d.SampleDesc.Count == 1 && d.Width == a.Width && d.Height >= a.Height).then_some((copy, stencil))
         })
         .flatten();
+    static SAID_OF: AtomicU64 = AtomicU64::new(0);
+    let now = 1 + u64::from(rooms.is_some()) * 2 + u64::from(own_light);
+    if SAID_OF.swap(now, Relaxed) != now {
+        tracing::info!("screen probes: the history fill, rooms: {}", rooms_line(rooms.is_some(), own_light));
+    }
     // The vehicles' shade this frame's trace wrote, and the frame before's.
     let cars = carshade::halves();
     let Ok(list7) = list.list().cast::<ID3D12GraphicsCommandList7>() else { return false };
@@ -555,7 +618,7 @@ pub(crate) fn dispatched(list: &HostList, views: &Views) -> bool {
             list.keep(halves);
         }
         bind(l, pass, table, &views);
-        rounds(l, &list7, fill, (width, height), if far() { 1 + u32::from(rooms.is_some()) } else { 0 }, cars.as_ref().map_or(0, |c| c.1), (!traced::whole()).then_some(&tiles));
+        rounds(l, &list7, fill, (width, height), reach(far(), rooms.is_some(), own_light), cars.as_ref().map_or(0, |c| c.1), Some(&tiles));
     }
     barrier(&list7, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_ALL_SHADING);
     list.keep(&light.texture);
@@ -576,9 +639,22 @@ pub(crate) fn dispatched(list: &HostList, views: &Views) -> bool {
 mod tests {
     use super::*;
 
+    #[test]
+    fn rooms_are_left_out_only_with_their_marks_and_their_own_light() {
+        assert_eq!([reach(true, true, true), reach(false, true, true)], [3, 4]);
+        assert_eq!([reach(true, true, false), reach(true, false, true), reach(false, false, true), reach(false, true, false)], [2, 1, 0, 0], "as before");
+        assert_eq!([0, 1, 2, 3, 4].map(later), [0, 0, 0, 4, 4], "every round leaves them out, or none");
+    }
+
+    #[test]
+    fn rooms_start_with_their_own_light_unless_turned_off() {
+        assert_eq!([None, Some(""), Some("0"), Some(" 1 ")].map(own_light_of), [true, true, true, false]);
+    }
+
     /// On the software adapter: no card needed.
     #[test]
     fn the_fill_is_made_ahead_of_its_first_dispatch() {
+        let _one = crate::softdevice::one();
         use windows::Win32::Graphics::{Direct3D::D3D_FEATURE_LEVEL_12_0, Dxgi::*};
         // SAFETY: plain calls of the system's own D3D12, on its software adapter.
         let device = unsafe {

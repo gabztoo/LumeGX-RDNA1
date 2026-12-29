@@ -19,10 +19,11 @@ pub fn run(
     use larp_loader::{BindReport, UnimplementedPolicy, WithTitleDlls};
 
     // A title that relaunched itself: the old process must be gone first.
-    larp_hle::modules::lifecycle::wait_for_previous();
+    larp_hle::modules::lifecycle::wait_for_previous().map_err(anyhow::Error::msg)?;
     if execute {
         const BUILD: &str = env!("LUMEGX_BUILD");
         larp_core::runlog::started(BUILD);
+        tracing::info!("run: {}", larp_core::boot::said());
         larp_loader::crash_records_name(BUILD);
         larp_gpu::on_card(larp_loader::crash_records_card);
     }
@@ -142,6 +143,9 @@ pub fn run(
         return Ok(());
     }
 
+    // Whether `LARP_CONTROLS=native` can be: the prompts below ask.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::nativekeys::check(&hash, image.base()) };
     // Native PlayStation button prompts (Cross / Circle / Square / Triangle / L1-R2 / Touchpad)
     // and PC Keyboard key-cap prompts:
     //   LARP_PROMPTS=auto (default): by the input asked for and the pads connected at the start
@@ -153,7 +157,29 @@ pub fn run(
     {
         let prompts_env = std::env::var("LARP_PROMPTS").ok();
         let env_lc = prompts_env.as_deref().map(|s| s.trim().to_ascii_lowercase());
+        let native = larp_hle::nativekeys::chosen();
+        if let (true, Some(b)) = (native, build) {
+            // Keys and pad in one icon movie, by what was used last; a style asked for stays.
+            use larp_game::prompts::{Style, hook, live};
+            let playstation = || larp_hle::modules::gameinput::playstation_pad_present().then_some(Style::PlayStation);
+            let pad = match env_lc.as_deref() {
+                Some("xbox") => None,
+                Some("playstation" | "ps" | "dualsense") => Some(Style::PlayStation),
+                _ => playstation(),
+            };
+            match env_lc.as_deref() {
+                Some("xbox" | "playstation" | "ps" | "dualsense") => live::always(false),
+                Some("keys" | "keycaps" | "keyboard" | "kb") => live::always(true),
+                _ => {}
+            }
+            // SAFETY: the mapped title image; no title thread runs yet.
+            match unsafe { hook::install_live(&image, b.key_prompts, pad, larp_hle::nativekeys::keys_of_icon) } {
+                Ok(()) => println!("prompts        by the device in use: hook placed"),
+                Err(refused) => println!("prompts        by the device in use: {refused}"),
+            }
+        }
         let style = match env_lc.as_deref() {
+            _ if native => None,
             Some("xbox") => None,
             Some("playstation" | "ps" | "dualsense") => Some(larp_game::prompts::Style::PlayStation),
             Some("keys" | "keycaps" | "keyboard" | "kb") => Some(larp_game::prompts::Style::KeyCaps),
@@ -203,6 +229,7 @@ pub fn run(
     }
     crate::hooks::probe_tile_follows_quality(&hash, image.base());
     crate::hooks::gi_ultra_reflections(&hash, image.base());
+    crate::hooks::gi_tables_in_time(&hash, image.base());
     larp_loader::report_crashes();
     if let Some(places) = larp_game::faults::faults(&hash) {
         larp_loader::title_faults(image.base(), places);
@@ -213,15 +240,16 @@ pub fn run(
     let crashes = temp.with_file_name("crashes.log");
     let last_end = temp.with_file_name("last-end.txt");
     if std::env::var_os("LARP_D3D12_DRED").is_none()
-        && let Ok(text) = std::fs::read_to_string(&crashes)
+        && let Ok(log) = std::fs::read(&crashes)
         && let Ok(now) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
-        && last_crash_was_gpu_failure(&text, now.as_secs(), larp_core::runlog::last_end(&last_end))
+        && last_crash_was_gpu_failure(&String::from_utf8_lossy(&log), now.as_secs(), larp_core::runlog::last_end(&last_end))
     {
         larp_gpu::dred_after_crash();
         println!(
             "crashes       the last run ended in a host GPU failure: device-removed data is on until a run ends in order (LARP_D3D12_DRED=0 turns it off)"
         );
     }
+    larp_gpu::losslearned::use_file(temp.with_file_name(larp_gpu::losslearned::FILE), larp_core::runlog::last_end(&last_end));
     larp_loader::log_crashes_to(crashes);
     larp_core::runlog::ended_file(last_end);
     larp_hle::modules::kernel::report_host_aborts();
@@ -238,8 +266,16 @@ pub fn run(
     // The title's clzero loops as native code on a host without clzero (an Intel one): no exception a loop.
     // SAFETY: the title's image is mapped and nothing of it runs yet.
     unsafe { larp_loader::clzero::run_zero_loops_natively(image.base()) };
-    bvh_builder(&image, &hash)?;
+    if larp_shader::emit::lowered_walks() {
+        own_builder(&image, &hash)?;
+    } else {
+        bvh_builder(&image, &hash)?;
+    }
     crate::cascadeturns::install(&hash, image.base());
+    // SAFETY: the title's image of this hash is mapped and nothing of it runs yet.
+    unsafe { larp_gpu::lowhistory::install(&hash, image.base()) };
+    // SAFETY: as above.
+    unsafe { larp_gpu::cachehalf::install(&hash, image.base()) };
     crate::hooks::constant_uploads(&hash, image.base());
     crate::hooks::fence_wait(&hash, image.base());
     crate::hooks::audio_mix_unlock(&hash, image.base());
@@ -254,10 +290,13 @@ pub fn run(
     crate::hooks::render_phases_create(&hash, image.base());
     crate::hooks::watchdog(&hash, image.base());
     crate::hooks::tint_lookup(&hash, image.base());
+    crate::title_lock::install(&hash, image.base());
     crate::wait_pools::install(&hash, image.base());
     crate::record_sets::install(&hash, image.base());
     crate::stuck::install(&hash, image.base());
     crate::hooks::reflex(&hash, image.base());
+    crate::hooks::frame_number(&hash, image.base());
+    crate::updatewaits::place(&hash, image.base());
     crate::hooks::frame_reset_ask(&hash, image.base());
     crate::hooks::global_tables(&hash, image.base());
     crate::hooks::descriptor_tables(&hash, image.base());
@@ -266,13 +305,21 @@ pub fn run(
     dlss(&hash, &image)?;
     crate::hooks::view_pool_free(&hash, image.base());
     crate::hooks::rt_scene_pass(&hash, image.base());
+    crate::rtbooks::install(&hash, image.base());
+    crate::hooks::bodies(&hash, image.base());
+    crate::hitloops::install(&hash, image.base());
+    // A box round characters' hair in the sun's shadow tiles (LARP_HAIR_SUN_SHADOWS), before the title runs.
+    crate::hairbox::install(&hash, image.base());
     crate::hooks::stream_band_choice(&hash, image.base());
     crate::hooks::settings(&hash, image.base());
     crate::hooks::lod_scale(&hash, image.base());
     crate::hooks::first_person(&hash, image.base());
     crate::hooks::population(&hash, image.base());
     crate::hooks::local_shadows(&hash, image.base());
+    crate::hooks::frame_counters(&hash, image.base());
+    crate::hooks::light_cut(&hash, image.base());
     crate::hooks::rain_height_range(&hash, image.base());
+    crate::session_end::place(&hash, image.base());
     // The mouse on the world map (build 1.0.2.1 only), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::mapmouse::install(image.base()) };
@@ -291,12 +338,18 @@ pub fn run(
     // (`controls.ini`), after the camera hook it checks for.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::vehicle::install(&hash, image.base()) };
+    // Keys and mouse as sources of the title's own mapper (`LARP_CONTROLS=native`), after the
+    // mouse's hooks.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::nativekeys::install(image.base()) };
     // The vignette, film grain and lens flares switches (F10), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::screenfx::install(&hash, image.base()) };
     // The field of view (F10), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::fov::install(&hash, image.base()) };
+    // SAFETY: the mapped title image.
+    unsafe { larp_gpu::fgscope::install(&hash, image.base()) };
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),
@@ -321,6 +374,7 @@ pub fn run(
     let _title_watchdog = quiet_title_watchdog(image.base(), &original_hash);
     // The game on the player's Discord profile (`LARP_DISCORD=1`), until this process ends.
     crate::discord::start(larp_hle::runtime::title().id);
+    larp_hle::modules::d3d12x::title_begins();
     // SAFETY: imports are bound; from here on we run title code.
     let main =
         unsafe { image.clone().spawn_main(dlls, larp_hle::modules::placement::title_thread)? };
@@ -330,6 +384,42 @@ pub fn run(
     drop(_title_watchdog);
     larp_core::runlog::ended();
     println!("title exited with {code}");
+    Ok(())
+}
+
+/// `LARP_RT_LOWERED=1`: the title's own structure builder (`XboxBvhBuilder.dll`) builds, unpacks and
+/// copies its structures. Its calls go through `larp_gpu::bvh`, which puts the memory of the
+/// structures on the card (`larp_gpu`'s `trees`) and then makes the title's own call. Without all
+/// of it in place the title's light would read garbage: the start ends here instead.
+fn own_builder(image: &larp_loader::LoadedImage, hash: &str) -> Result<()> {
+    use larp_hle::bvh;
+    const DLL: &str = "xboxbvhbuilder";
+    let imports = [
+        ("?BuildRaytracingAccelerationStructureBatched2X@XboxBvhBuilder@@", bvh::own_build as *const () as usize),
+        ("?RehydrateRaytracingAccelerationStructureBatched2X@XboxBvhBuilder@@", bvh::own_rehydrate as *const () as usize),
+        ("?CopyRaytracingAccelerationStructure@XboxBvhBuilder@@", bvh::own_copy as *const () as usize),
+    ];
+    let mut own = [0; 3];
+    for ((symbol, _), slot) in imports.iter().zip(&mut own) {
+        *slot = image
+            .bound_import(DLL, symbol)
+            .map(|(_, at)| at)
+            .filter(|&at| at != 0)
+            .ok_or_else(|| anyhow::anyhow!("LARP_RT_LOWERED=1: the title has no bound import {symbol}"))?;
+    }
+    anyhow::ensure!(crate::hooks::bvh_memory(hash, image.base()), "LARP_RT_LOWERED=1: the title's functions for structure memory are not detoured");
+    // Asked for the most a structure can take; the title's own calls stay as they are.
+    const PREBUILD: &str = "?GetRaytracingAccelerationStructurePrebuildInfo@XboxBvhBuilder@@";
+    let prebuild = image
+        .bound_import(DLL, PREBUILD)
+        .map(|(_, at)| at)
+        .filter(|&at| at != 0)
+        .ok_or_else(|| anyhow::anyhow!("LARP_RT_LOWERED=1: the title has no bound import {PREBUILD}"))?;
+    bvh::own_builder(prebuild, own[0], own[1], own[2]);
+    for (symbol, entry) in imports {
+        image.hook_import(DLL, symbol, entry)?;
+    }
+    tracing::info!("LARP_RT_LOWERED=1: the title's own structure builder, scene and shader traversal run; its structures are the card's");
     Ok(())
 }
 
@@ -384,6 +474,10 @@ fn bvh_builder(image: &larp_loader::LoadedImage, hash: &str) -> Result<()> {
 /// do not translate and its picture would stay black.
 fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
     use larp_hle::dlss;
+    // Whatever upscales now: the player can go over to the title's own while it runs.
+    if let Some(mode) = larp_game::hooks::hooks(hash).and_then(|h| h.upscaler_mode) {
+        crate::hooks::own_upscaler_mask_kept(image.base(), &mode);
+    }
     let own_upscaler = || {
         if let Some(mode) = larp_game::hooks::hooks(hash).and_then(|h| h.upscaler_mode)
             && crate::hooks::own_upscaler(image.base(), &mode)
@@ -662,6 +756,7 @@ fn auto_prompt_style() -> Option<larp_game::prompts::Style> {
             ControlsMode::Mnk => "mnk",
             ControlsMode::Pad => "pad",
             ControlsMode::Auto => "auto",
+            ControlsMode::Native => "native",
         },
         style = match style {
             Some(larp_game::prompts::Style::KeyCaps) => "key caps",
@@ -758,20 +853,35 @@ mod quiet_title_watchdog_tests {
     }
 }
 
+/// The layer's settings file of the title `exe` belongs to.
+fn settings_file(exe: &Path) -> Option<std::path::PathBuf> {
+    let cfg = larp_core::Config::load().ok()?;
+    let title_dir = exe.parent().unwrap_or(Path::new("."));
+    let manifest = std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
+    let title = larp_hle::runtime::Title::from_manifest(&manifest);
+    let storage = cfg.data_subdir(&format!("{:08X}/storage", title.id)).ok()?;
+    Some(storage.with_file_name("settings.ini"))
+}
+
+/// Whether `LARP_RT_LOWERED=1` is known for the build of the game at `exe`. (Reads all of it.)
+fn lowers(exe: &Path) -> bool {
+    std::fs::read(exe).is_ok_and(|image| larp_game::hooks::structure_memory_known(&blake3::hash(&image).to_hex()))
+}
+
 /// The start options chosen in the settings menu (its own file beside the
 /// title's settings file, `larp_hle::settings`): each variable the
 /// environment does not set is set from it, each budget the command line
 /// does not give is taken from it. Also reads NVIDIA's shader heap for the
-/// menu. Run before anything reads them (the advisor, the mods, the title).
+/// menu. The light's switches too, by its setting (`larp_gpu::twolights`).
+/// Run before anything reads them (the advisor, the mods, the title).
 pub fn menu_choices(exe: &Path, stream: Option<StreamBudget>, card: Option<u64>) -> (Option<StreamBudget>, Option<u64>) {
     #[cfg(windows)]
     larp_hle::settings::shader_heap_is(crate::nvprofile::query_heap_mb("larp.exe"));
-    let Ok(cfg) = larp_core::Config::load() else { return (stream, card) };
-    let title_dir = exe.parent().unwrap_or(Path::new("."));
-    let manifest = std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
-    let title = larp_hle::runtime::Title::from_manifest(&manifest);
-    let Ok(storage) = cfg.data_subdir(&format!("{:08X}/storage", title.id)) else { return (stream, card) };
-    let settings = storage.with_file_name("settings.ini");
+    let settings = settings_file(exe);
+    // SAFETY: at the start, before any thread of ours reads the environment and anything the light's switches.
+    let light = unsafe { larp_gpu::twolights::choose(settings.as_deref().and_then(larp_hle::settings::light_chosen), || lowers(exe)) };
+    println!("{light}");
+    let Some(settings) = settings else { return (stream, card) };
     let value = |key: &str| larp_hle::settings::menu_value(&settings, key);
     let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 8] = [
         ("prompts", "LARP_PROMPTS", |v| match v {

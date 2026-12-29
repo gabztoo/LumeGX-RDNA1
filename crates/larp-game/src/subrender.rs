@@ -248,6 +248,25 @@ pub struct PhaseQueue {
     /// The phase's number in its record. The record's first word is what it
     /// waits for (null: nothing), a counter below 0 once that is there.
     pub phase_id: usize,
+    pub scans: Scans,
+}
+
+/// The title's list of the frame's scans of the scene, which one of the wave's phases waits on:
+/// how many there are (u32), and a pointer to the record of each. A record holds the counter the
+/// phases of that scan wait for, below 0 once the scan's last job is done.
+#[derive(Debug, Clone, Copy)]
+pub struct Scans {
+    pub count: usize,
+    pub records: usize,
+    /// The list has no more places.
+    pub most: usize,
+    /// The counter in a record.
+    pub counter: usize,
+    /// Instructions of the phase that waits on the list, which hold the numbers above: its
+    /// compare of the count, its load of the list's address, and its add to a record's counter.
+    pub read: [Site; 3],
+    /// The compare that refuses a place past the last.
+    pub bound: Site,
 }
 
 use crate::mips::CallSite;
@@ -279,6 +298,18 @@ pub(crate) const SUBRENDER: Subrender = Subrender {
         runs: CallSite { rva: 0x43C_430F, bytes: [0xE8, 0x5C, 0x00, 0x00, 0x00] },
         run: 0x43C_4370,
         phase_id: 0x1C,
+        scans: Scans {
+            count: 0x856_4294,
+            records: 0x765_09B0,
+            most: 56,
+            counter: 0x20,
+            read: [
+                Site { rva: 0x52_7B87, old: &[0x83, 0x3D, 0x06, 0xC7, 0x03, 0x08, 0x00] },
+                Site { rva: 0x52_7B90, old: &[0x48, 0x8D, 0x35, 0x19, 0x8E, 0x12, 0x07] },
+                Site { rva: 0x52_7B9C, old: &[0xF0, 0xFF, 0x43, 0x20] },
+            ],
+            bound: Site { rva: 0x32_B506, old: &[0x83, 0xF8, 0x38] },
+        },
     },
     context_slots: Site { rva: 0x247_0CE4, old: &[0xC6, 0x05, 0x91, 0xCE, 0x16, 0x05, 0x1F] },
     track_slots: [
@@ -364,3 +395,24 @@ pub(crate) const SUBRENDER: Subrender = Subrender {
     // apart would share an element.
     added: &[21, 22, 23, 24, 25],
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_scans_addresses_are_those_in_the_title_s_instructions() {
+        let word = |b: &[u8]| i64::from(i32::from_le_bytes(b.try_into().unwrap()));
+        let s = SUBRENDER.phase_queue.scans;
+        let [count, list, add] = &s.read;
+        // cmp dword [rip + d], 0 (the address counts from its end)
+        assert_eq!(count.old[..2], [0x83, 0x3D]);
+        assert_eq!((count.rva + 7) as i64 + word(&count.old[2..6]), s.count as i64);
+        // lea rsi, [rip + d]
+        assert_eq!(list.old[..3], [0x48, 0x8D, 0x35]);
+        assert_eq!((list.rva + 7) as i64 + word(&list.old[3..7]), s.records as i64);
+        // lock inc dword [rbx + counter]; cmp eax, most
+        assert_eq!(add.old, [0xF0, 0xFF, 0x43, s.counter as u8]);
+        assert_eq!(s.bound.old, [0x83, 0xF8, s.most as u8]);
+    }
+}

@@ -744,10 +744,10 @@ pub(crate) struct Read {
     /// other layout is UNDEFINED: nothing is held). Last, the host layout
     /// the entry leaves the depth texture in.
     twins: Vec<(bool, usize, std::sync::Arc<crate::resource::Twin>, [u32; 6], u32)>,
-    /// The entries that take a depth texture with a twin into UNORDERED_ACCESS (true) or out of it,
-    /// from or to any layout: its place in `copies`, its twin and the range
-    /// (`crate::host::HostList::twin_open`).
-    opens: Vec<(bool, usize, std::sync::Arc<crate::resource::Twin>, [u32; 6])>,
+    /// The twins of the entries that take a depth texture with one into UNORDERED_ACCESS or out of
+    /// it, from or to any layout: a shader may write one from here on through a view no command
+    /// names, so the list holds them (`crate::host::HostList::holds_twin`).
+    opens: Vec<std::sync::Arc<crate::resource::Twin>>,
     /// Depth textures with twins (places in `copies`) an entry discards or
     /// takes from or to UNDEFINED: their twins are no longer known to hold
     /// what they do (`crate::host::HostList::twin_forget`).
@@ -1048,7 +1048,7 @@ impl Read {
             (depth_read(layout, depth), access, sync)
         });
         // The cascades' depth texture keeps its contents over the frame (`crate::keptatlas`).
-        if depth && crate::keptatlas::on() && r.sub == WHOLE && crate::resource::cascade_atlas(resource) {
+        if depth && crate::keptatlas::on() && r.sub == WHOLE && crate::keptatlas::is_it(resource) && crate::resource::cascade_atlas(resource) {
             let none = r.layout.map(|l| l == LAYOUT_UNDEFINED);
             let rest = (depth_read(LAYOUT_GENERIC_READ, true), ACCESS_COMMON, SYNC_ALL);
             match crate::keptatlas::KEPT.barrier(copy.texture.as_raw() as usize, none[0], none[1]) {
@@ -1077,12 +1077,10 @@ impl Read {
             // (The layouts of one kind of queue too: a shader may write there as well.)
             let open = |l| matches!(l, LAYOUT_UNORDERED_ACCESS | LAYOUT_DIRECT_UNORDERED_ACCESS | LAYOUT_COMPUTE_UNORDERED_ACCESS);
             if open(from) || open(to) {
-                self.opens.push((open(to), at, twin.clone(), r.sub));
+                self.opens.push(twin.clone());
             }
-            if to == LAYOUT_UNORDERED_ACCESS && !matches!(from, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED) {
-                self.twins.push((true, at, twin, r.sub, after.0));
-            } else if from == LAYOUT_UNORDERED_ACCESS && !matches!(to, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED) {
-                self.twins.push((false, at, twin, r.sub, after.0));
+            if let Some(filled) = twin_copied(from, to) {
+                self.twins.push((filled, at, twin, r.sub, after.0));
             }
         }
         if let Some(method) = plan_zero(r, &copy.texture, self.direct, self.compute) {
@@ -1221,6 +1219,9 @@ pub(crate) enum Wait {
     /// writes later work reads with no barrier of the title's between
     /// ([`after_dispatch`]).
     AfterDispatch,
+    /// After the dispatch that clears the exposure's histograms, before the one that adds into
+    /// them ([`after_dispatch`]).
+    HistogramCleared,
     /// Before a copy on the card (`crate::list` `copy_owned`, the texture
     /// and buffer copies of memory the GPU owns).
     CopyBefore,
@@ -1239,6 +1240,7 @@ impl Wait {
     /// - After the clamp: its compute writes before; the fetch after.
     /// - After a dispatch: its compute writes before; anything after (draws,
     ///   dispatches and indirect argument reads alike).
+    /// - After the histograms' clear: its compute writes before; compute reads and writes of them after.
     /// - Before a copy: shader accesses before (copies before it waited
     ///   behind them already); the copy after, named by its sync alone.
     /// - Between the two copies through a list buffer: the first copy's
@@ -1256,6 +1258,10 @@ impl Wait {
                 access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT],
             },
             Wait::AfterDispatch => Global { sync: [SYNC_COMPUTE_SHADING, SYNC_ALL], access: [ACCESS_UNORDERED_ACCESS, ACCESS_COMMON] },
+            Wait::HistogramCleared => Global {
+                sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+                access: [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS],
+            },
             Wait::CopyBefore => Global { sync: [SYNC_ALL_SHADING, SYNC_COPY], access: [ACCESS_COMMON, ACCESS_COMMON] },
             Wait::CopyBetween => Global { sync: [SYNC_COPY, SYNC_COPY], access: [ACCESS_COPY_SOURCE, ACCESS_COPY_DEST] },
             Wait::CopyAfter => Global { sync: [SYNC_COPY, SYNC_ALL], access: [ACCESS_COPY_DEST, ACCESS_COMMON] },
@@ -1269,6 +1275,7 @@ impl Wait {
         match self {
             Wait::ClampAfter => "after a clamp",
             Wait::AfterDispatch => "after a dispatch whose writes later work reads",
+            Wait::HistogramCleared => "after the clear of the exposure's histograms",
             Wait::CopyBefore => "before a copy on the card",
             Wait::CopyBetween => "between the copies through a list buffer",
             Wait::CopyAfter => "after a copy on the card",
@@ -1280,7 +1287,7 @@ impl Wait {
     fn site(self) -> usize {
         match self {
             Wait::ClampAfter => stats::SITE_CLAMP_AFTER,
-            Wait::AfterDispatch => stats::SITE_AFTER_DISPATCH,
+            Wait::AfterDispatch | Wait::HistogramCleared => stats::SITE_AFTER_DISPATCH,
             Wait::CopyBefore => stats::SITE_COPY_BEFORE,
             Wait::CopyBetween => stats::SITE_COPY_BETWEEN,
             Wait::CopyAfter => stats::SITE_COPY_AFTER,
@@ -1296,10 +1303,23 @@ impl Wait {
 /// distant windows at night flickered or went missing.
 pub(crate) const WINDOW_CULLING: &str = "a1f6cdf8874960a9";
 
+/// `ClearHistogramDepthWeightedCS`: clears the two buffers of the exposure's
+/// histograms. The next dispatch of the same list
+/// (`ComputeSceneHistogramDepthWeightedCS`, `214cae4f6e1ef745`) adds into
+/// them, and the title puts no barrier between. D3D12 lets a card run the
+/// two side by side; sums added before the clear are lost and those of the
+/// frame before stay, and the exposure runs away (white pictures on Intel
+/// cards, found by the Mandy project).
+pub(crate) const HISTOGRAM_CLEAR: &str = "d511f57ab09c0a90";
+
 /// The wait of ours that follows each dispatch, direct or indirect, of
 /// compute program `hash`, if it needs one.
 pub(crate) fn after_dispatch(hash: &str) -> Option<Wait> {
-    (hash == WINDOW_CULLING).then_some(Wait::AfterDispatch)
+    match hash {
+        WINDOW_CULLING => Some(Wait::AfterDispatch),
+        HISTOGRAM_CLEAR => Some(Wait::HistogramCleared),
+        _ => None,
+    }
 }
 
 /// Records the wait `wait` of the layer's own into `list`: its global
@@ -1320,6 +1340,11 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
     #[cfg(feature = "diagnostics")]
     crate::passes::by(wait.site());
     record(&list.list7(), &[wait.global()], &[]);
+}
+
+/// As [`wait`], into a host list by itself: not among the title list's operations.
+pub(crate) fn wait_on(list7: &ID3D12GraphicsCommandList7, wait: Wait) {
+    record(list7, &[wait.global()], &[]);
 }
 
 /// One `Barrier` call of the global barriers `globals` and the texture
@@ -1422,14 +1447,19 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             let none = [texture.sync[0] == SYNC_NONE || read.handed.contains(&i), texture.sync[1] == SYNC_NONE];
             list.stated(&read.copies[at], texture.sub, texture.layout, none, says, discard);
         }
-        for (into, at, twin, sub) in &read.opens {
-            list.twin_open(&read.copies[*at], twin, *into, *sub);
+        for twin in &read.opens {
+            list.holds_twin(twin);
         }
         for at in &read.forget {
             list.twin_forget(Some(&read.copies[*at]));
         }
+        let behind = |at: usize, twin: &crate::resource::Twin| {
+            leaves_depth_target(&read.textures, &read.says, at) && crate::host::twin_behind(&read.copies[at], twin)
+        };
         for (_, at, twin, sub, layout) in read.twins.iter().filter(|t| !t.0) {
-            list.twin_out(&read.copies[*at], twin, *sub, *layout);
+            if !behind(*at, twin) {
+                list.twin_out(&read.copies[*at], twin, *sub, *layout);
+            }
         }
         if !(read.kept.is_empty() && read.textures.is_empty()) {
             if !read.kept.is_empty() {
@@ -1445,6 +1475,9 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             #[cfg(feature = "diagnostics")]
             recorded(list, stats::SITE_TITLE);
         }
+        for (_, at, twin, ..) in read.twins.iter().filter(|t| !t.0 && behind(t.1, &t.2)) {
+            list.twin_out_behind(&read.copies[*at], twin);
+        }
         for (_, at, twin, sub, _) in read.twins.iter().filter(|t| t.0) {
             list.twin_in(&read.copies[*at], twin, *sub);
         }
@@ -1456,6 +1489,61 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         read.forget.clear();
         read.orders_indirect
     })
+}
+
+/// Whether the texture in place `at` has one entry among `textures` (`says`: whose each is), which
+/// takes the whole of it from the common layout, with what it holds, to a depth target that depth
+/// writes behind the entry are ordered after: the layer may then draw into it there as the title does
+/// (`crate::host::HostList::twin_out_behind`).
+fn leaves_depth_target(textures: &[Texture], says: &[(usize, bool)], at: usize) -> bool {
+    let mut of = textures.iter().zip(says).filter(|(_, says)| says.0 == at).map(|(t, _)| t);
+    let (Some(t), None) = (of.next(), of.next()) else { return false };
+    t.sub == WHOLE
+        && t.flags == 0
+        && t.layout == [LAYOUT_COMMON, LAYOUT_DEPTH_STENCIL_WRITE]
+        && t.sync[0] != SYNC_NONE
+        && t.sync[1] & (SYNC_ALL | SYNC_DEPTH_STENCIL) != 0
+        && t.access[1] & ACCESS_DEPTH_STENCIL_WRITE != 0
+}
+
+/// What a title's barrier of a depth texture from layout `from` to `to` copies: `true`, what the depth
+/// texture holds into its colour twin, before the shaders that follow read or write that; `false`, the
+/// twin back; none, nothing.
+fn twin_copied(from: u32, to: u32) -> Option<bool> {
+    let holds = |l| !matches!(l, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED);
+    match (from, to) {
+        (_, LAYOUT_UNORDERED_ACCESS) if holds(from) => Some(true),
+        (LAYOUT_UNORDERED_ACCESS, _) if holds(to) => Some(false),
+        _ => None,
+    }
+}
+
+/// Every way of a depth texture into unordered access: its twin is filled first wherever the depth
+/// texture holds something, and the ways it is not are these alone.
+#[cfg(test)]
+#[test]
+fn a_twin_is_filled_before_shaders_reach_it() {
+    // The numbers `D3D12_BARRIER_LAYOUT` has, and none.
+    let all = || (0..=31).chain([LAYOUT_UNDEFINED]);
+    let mut not_filled = Vec::new();
+    for (from, to) in all().flat_map(|from| all().filter(|&to| is_uav_layout(to)).map(move |to| (from, to))) {
+        // (From one unordered layout to another: filled when it came into the first.)
+        if !is_uav_layout(from) && twin_copied(from, to) != Some(true) {
+            not_filled.push((from, to));
+        }
+    }
+    // Out of UNDEFINED there is nothing to fill it with: what the texture held has ended, and the twin
+    // shows its last use, or at its first what new memory holds.
+    let expected = |&(from, to): &(u32, u32)| {
+        from == LAYOUT_UNDEFINED || matches!(to, LAYOUT_DIRECT_UNORDERED_ACCESS | LAYOUT_COMPUTE_UNORDERED_ACCESS)
+    };
+    // shortcut: nor into the unordered layouts of one kind of queue, which the title was not seen to
+    // take a texture to.
+    assert!(not_filled.iter().all(expected), "{not_filled:?}");
+    assert!(not_filled.contains(&(LAYOUT_UNDEFINED, LAYOUT_UNORDERED_ACCESS)));
+    assert_eq!(all().filter(|&from| twin_copied(from, LAYOUT_UNORDERED_ACCESS) == Some(true)).count(), 31);
+    // Back to the depth texture the same way.
+    assert!(all().all(|l| twin_copied(LAYOUT_UNORDERED_ACCESS, l) == twin_copied(l, LAYOUT_UNORDERED_ACCESS).map(|into| !into)));
 }
 
 /// Whether a texture entry with range `sub`, host layouts `layout` and
@@ -1476,6 +1564,33 @@ fn whole_undefined_or_discard_ends_contents() {
     assert!(!ends_contents(WHOLE, [LAYOUT_DEPTH_STENCIL_WRITE, LAYOUT_GENERIC_READ], 0));
     // A range ends what that range holds only.
     assert!(!ends_contents([0, 1, 0, 1, 0, 1], [LAYOUT_DEPTH_STENCIL_WRITE, u], 0));
+}
+
+/// The entry the title takes its material depth out of unordered access with, and what each part of it
+/// has to be.
+#[cfg(test)]
+#[test]
+fn a_pass_goes_behind_an_entry_to_a_depth_target_only() {
+    let entry = Texture {
+        sync: [SYNC_ALL_SHADING, SYNC_DEPTH_STENCIL],
+        access: [ACCESS_COMMON, ACCESS_DEPTH_STENCIL_WRITE],
+        layout: [LAYOUT_COMMON, LAYOUT_DEPTH_STENCIL_WRITE],
+        resource: std::ptr::null_mut(),
+        sub: WHOLE,
+        flags: 0,
+    };
+    let alone = |t: Texture| leaves_depth_target(&[t], &[(3, true)], 3);
+    assert!(alone(entry));
+    assert!(!alone(Texture { layout: [LAYOUT_COMMON, LAYOUT_GENERIC_READ], ..entry }), "read next");
+    assert!(!alone(Texture { sub: [0, 1, 0, 1, 0, 1], ..entry }), "one plane");
+    assert!(!alone(Texture { flags: 1, ..entry }), "discarded");
+    assert!(!alone(Texture { sync: [SYNC_ALL_SHADING, SYNC_NONE], ..entry }), "not used behind it");
+    assert!(!alone(Texture { sync: [SYNC_NONE, SYNC_DEPTH_STENCIL], ..entry }), "no wait");
+    assert!(!alone(Texture { access: [ACCESS_COMMON, 0x40], ..entry }), "read only");
+    // Another texture's entry beside it changes nothing, a second one of its own does.
+    assert!(leaves_depth_target(&[entry, entry], &[(3, true), (4, true)], 3));
+    assert!(!leaves_depth_target(&[entry, entry], &[(3, true), (3, true)], 3));
+    assert!(!leaves_depth_target(&[entry], &[(4, true)], 3));
 }
 
 const SYNC_RENDER_TARGET: u32 = 0x40;
@@ -2940,6 +3055,7 @@ mod tests {
     /// software device runs it: a buffer written and a target begun in one placed heap.
     #[test]
     fn the_two_calls_of_a_hand_over_close_and_run() {
+        let _one = crate::softdevice::one();
         use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
         use windows::Win32::Graphics::Direct3D12::*;
         use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
@@ -3074,6 +3190,7 @@ mod tests {
     /// access before with each single one and each two after, on the system's software device.
     #[test]
     fn every_pair_taken_closes() {
+        let _one = crate::softdevice::one();
         use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
         use windows::Win32::Graphics::Direct3D12::*;
         use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter, IDXGIFactory4};
@@ -3145,6 +3262,19 @@ mod tests {
         // Other programs: none.
         assert!(after_dispatch("577248728544d74b").is_none());
         assert!(after_dispatch("").is_none());
+    }
+
+    /// The clear of the exposure's histograms is followed by a wait of the compute work behind it
+    /// for what it stored, and for nothing else; D3D12 takes it.
+    #[test]
+    fn the_histograms_clear_is_followed_by_a_wait_of_compute_work_alone() {
+        assert!(after_dispatch(HISTOGRAM_CLEAR) == Some(Wait::HistogramCleared));
+        let b = Wait::HistogramCleared.global();
+        assert_eq!(b.sync, [SYNC_COMPUTE_SHADING; 2]);
+        assert_eq!(b.access, [ACCESS_UNORDERED_ACCESS; 2]);
+        assert!(b.global_takes() && b.known() && !b.orders_indirect());
+        // The program that adds into them needs none of ours behind it: the title's stands there.
+        assert!(after_dispatch("214cae4f6e1ef745").is_none());
     }
 
     /// Only an entry that discards a texture straight

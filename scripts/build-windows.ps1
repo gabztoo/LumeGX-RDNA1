@@ -270,11 +270,16 @@ try {
     Write-Host ("Running: cargo {0}" -f ($cargoArgs -join ' '))
     Write-Host '(First build compiles the whole workspace; this can take a while.)'
     Push-Location $RepoRoot
+    $previousAutoInstall = $env:RUSTUP_AUTO_INSTALL
     try {
+        # cargo's --offline does not reach rustup, which would still fetch
+        # missing rust-toolchain.toml components (rustfmt, clippy).
+        if ($Offline) { $env:RUSTUP_AUTO_INSTALL = '0' }
         & $cargo @cargoArgs
         $buildExit = $LASTEXITCODE
     }
     finally {
+        $env:RUSTUP_AUTO_INSTALL = $previousAutoInstall
         Pop-Location
     }
     if ($buildExit -ne 0) {
@@ -290,8 +295,7 @@ try {
         'Diag'    { 'diag' }
         'Debug'   { 'debug' }
     }
-    $targetDir = $env:CARGO_TARGET_DIR
-    if (-not $targetDir) { $targetDir = Join-Path $RepoRoot 'target' }
+    $targetDir = Get-CargoTargetDir $RepoRoot
     $exe = Join-PathMany @($targetDir, $profileDir, "$Package.exe")
     if (-not (Test-Path -LiteralPath $exe)) {
         Write-Host ''
@@ -307,9 +311,20 @@ try {
     Write-Host ("  {0:N1} MB, SHA256 {1}" -f ($exeItem.Length / 1MB), $hash)
 
     if ($Package -eq 'larp') {
-        $shaderDir = Join-Path $targetDir 'shader-replace'
+        # apps\larp\build.rs always writes these to the repository's own
+        # target folder, whatever CARGO_TARGET_DIR says.
+        $shaderDir = Join-PathMany @($RepoRoot, 'target', 'shader-replace')
         if (Test-Path -LiteralPath $shaderDir) {
             Write-Host "  Replacement shaders: $shaderDir"
+            # Elsewhere, neither larp.exe nor the launcher (which drops
+            # LARP_SHADER_REPLACE) finds them, unless they are beside the exe.
+            $beside = Join-PathMany @($targetDir, $profileDir, 'shader-replace')
+            if ($targetDir -ne (Join-Path $RepoRoot 'target') -and
+                -not (Test-Path -LiteralPath $beside)) {
+                Write-Host '  larp.exe does not look there from this output folder. Link them beside it, once, in PowerShell:'
+                Write-Host ("    New-Item -ItemType Junction -Path '{0}' -Target '{1}'" -f
+                    ($beside -replace "'", "''"), ($shaderDir -replace "'", "''"))
+            }
         }
         else {
             Write-Host "  WARNING: $shaderDir not found; the build normally compiles replacement shaders there."
@@ -318,7 +333,7 @@ try {
         Write-Host 'Runtime files this script does NOT download (see README, "Running on an RX 5700 XT"):'
         Write-Host ("  - Agility SDK D3D12Core.dll + d3d12SDKLayers.dll into {0}\D3D12\" -f (Join-Path $targetDir $profileDir))
         Write-Host ("  - AMD FSR amd_fidelityfx_*_dx12.dll into {0}\fsr\" -f (Join-Path $targetDir $profileDir))
-        Write-Host 'Then start with .\play-rx5700xt.cmd "<path to game_scarlett_master.exe>".'
+        Write-Host 'Then build the launcher (-Package larp-launcher) and start larp-launcher.exe beside larp.exe.'
     }
     exit 0
 }

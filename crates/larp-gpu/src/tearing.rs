@@ -95,7 +95,8 @@ static COMPOSED: AtomicBool = AtomicBool::new(false);
 /// The presents say it.
 static PRESENTS: AtomicBool = AtomicBool::new(false);
 
-fn asked() -> bool {
+/// `LARP_TEARING` is set.
+pub(crate) fn asked() -> bool {
     static ASKED: OnceLock<bool> = OnceLock::new();
     *ASKED.get_or_init(|| {
         crate::fgcar::opt_in("LARP_TEARING", std::env::var_os("LARP_TEARING").as_deref())

@@ -19,6 +19,10 @@
 //! The feed knows nothing of the title's structures: the hooks turn the
 //! title's calls into byte ranges.
 //!
+//! In card memory the CPU maps (`LARP_FED_MAPPED`) the bytes go straight
+//! into the card buffer, each part of the heap (`LARP_FEED_RANGES`)
+//! under a lock of its own (`ranges`, with the order of the locks).
+//!
 //! The feed's lock protects what the feed holds; upload memory is made with
 //! no lock held, since every submission takes the lock, and the range it
 //! was made for is worked out again under the lock before it is cut
@@ -59,6 +63,11 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 use crate::host::{CopyClass, CopyUp};
 use crate::shadow::Shadow;
 use crate::staging::{Made, Piece, Staging, Want};
+
+#[cfg(feature = "diagnostics")]
+mod poolcheck;
+pub mod poolnarrow;
+mod ranges;
 
 /// What the title's announcement was (for the counts only).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -215,8 +224,9 @@ struct Heap {
 struct Feed {
     heap: Option<Heap>,
     /// The card buffer's first byte as the CPU maps it, where it lies in card
-    /// memory the CPU maps (`Shadow::fed_mapped`): an announcement's bytes go
-    /// there at once, and no copy is queued. 0: fed by copies.
+    /// memory the CPU maps (`Shadow::fed_mapped`): the first fill goes there
+    /// at once, and no copy is queued; so do the announcements behind it,
+    /// but by [`DIRECT`] where that is set. 0: fed by copies.
     mapped: usize,
     queued: Vec<Queued>,
     staging: Staging,
@@ -234,6 +244,58 @@ struct Feed {
     /// to the announcements that cover them.
     #[cfg(feature = "diagnostics")]
     follow: Follow,
+    /// With the check: the records left out of the pool region's last
+    /// write-back ([`left_out`]), sorted: `[from, to)` and the address of
+    /// the title's byte whose bit 0 says that the record is in use.
+    #[cfg(feature = "diagnostics")]
+    left_out: Vec<(usize, usize, usize)>,
+    /// The title's pools and their records that differ at lists' submissions.
+    #[cfg(feature = "diagnostics")]
+    records: poolcheck::Records,
+}
+
+/// Whether `at` lies in a record left out as free ([`Feed::left_out`]) that
+/// is free still.
+#[cfg(feature = "diagnostics")]
+fn still_free(left_out: &[(usize, usize, usize)], at: usize) -> bool {
+    let i = left_out.partition_point(|r| r.1 <= at);
+    // SAFETY: a byte of a title pool's map, kept for the run.
+    left_out.get(i).is_some_and(|&(from, _, used)| from <= at && unsafe { (used as *const u8).read_volatile() } & 1 == 0)
+}
+
+/// With the check: differing bytes in free records left out, found at the
+/// flips and at lists' submissions, since the last line. They are no fault
+/// and are in no other count.
+#[cfg(feature = "diagnostics")]
+static IN_FREE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Whether the check is on (`LARP_HEAP_CHECK=1`, diagnostics builds).
+pub fn checking() -> bool {
+    #[cfg(feature = "diagnostics")]
+    return check_on();
+    #[cfg(not(feature = "diagnostics"))]
+    false
+}
+
+/// With the check: the records left out of the pool region's write-back.
+pub fn left_out(records: Vec<(usize, usize, usize)>) {
+    #[cfg(feature = "diagnostics")]
+    {
+        let mut records = records;
+        records.sort_unstable();
+        feed().left_out = records;
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    drop(records);
+}
+
+/// With the check: the title's pools inside its pool region, each with the address of its map (a byte
+/// a record, bit 0 set while it is in use, kept for the run).
+pub fn title_pools(pools: &[(poolnarrow::Pool, usize)]) {
+    #[cfg(feature = "diagnostics")]
+    feed().records.pools(pools);
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = pools;
 }
 
 static FEED: Mutex<Feed> = Mutex::new(Feed {
@@ -248,6 +310,10 @@ static FEED: Mutex<Feed> = Mutex::new(Feed {
     model: None,
     #[cfg(feature = "diagnostics")]
     follow: Follow::new(),
+    #[cfg(feature = "diagnostics")]
+    left_out: Vec::new(),
+    #[cfg(feature = "diagnostics")]
+    records: poolcheck::Records::new(),
 });
 
 /// The transient pool's title range `[from, to)` ([`transient_pool`]).
@@ -276,6 +342,12 @@ fn feed() -> std::sync::MutexGuard<'static, Feed> {
 /// before): asked with no lock. Set once, under the feed's lock.
 static RANGE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+/// The heap in card memory the CPU maps, with a lock for each part of it:
+/// set once, when the first fill is done, still under the feed's lock.
+/// Unset with `LARP_FEED_RANGES=0`, where the heap is fed by copies, and
+/// with the check (its model is under the feed's lock).
+static DIRECT: OnceLock<ranges::Direct> = OnceLock::new();
+
 /// Whether copies are queued (asked at every submission).
 static QUEUED: AtomicBool = AtomicBool::new(false);
 
@@ -283,7 +355,7 @@ static QUEUED: AtomicBool = AtomicBool::new(false);
 /// then ranges refused (in the card's own memory) and their bytes; ranges
 /// dropped before the card buffer was made and their bytes; reads of title
 /// memory that faulted and went through the kernel; microseconds the
-/// feed's lock was held by announcements.
+/// feed's lock, or a range's ([`DIRECT`]), was held by announcements.
 static COUNTS: [AtomicU64; 2 * EVENTS + 6] = [const { AtomicU64::new(0) }; 2 * EVENTS + 6];
 const REFUSED: usize = 2 * EVENTS;
 const DROPPED: usize = 2 * EVENTS + 2;
@@ -315,8 +387,9 @@ fn take(src: usize, dst: *mut u8, len: usize) {
         return;
     }
     count(FAULTED, 1);
-    // SAFETY: `dst` is mapped upload memory of `len` bytes, written only
-    // by this thread under the feed's lock.
+    // SAFETY: `dst` is mapped upload memory of `len` bytes, or as much of the
+    // mapped card buffer, written only by this thread under the feed's lock
+    // or its range's.
     let into = unsafe { std::slice::from_raw_parts_mut(dst, len) };
     if !crate::host::read_title(src as *const u8, into) {
         into.fill(0);
@@ -370,7 +443,7 @@ impl Feed {
 }
 
 /// Bytes went straight into the mapped card buffer: the CPU's write-combined
-/// stores are drained before the feed's lock is let go, so that a submission
+/// stores are drained before the lock is let go, so that a submission
 /// made after the announcement sees them (a store fence: write-combined
 /// stores are not ordered by the lock alone).
 fn written_through() {
@@ -386,6 +459,19 @@ fn written_through() {
 /// Whether the fed heap is written straight into card memory the CPU maps.
 fn feed_mapped_now() -> bool {
     feed().mapped != 0
+}
+
+/// Who is told once, as the fed heap is made, whether it is written straight
+/// into card memory ([`when_made`]).
+static WHEN_MADE: OnceLock<fn(bool)> = OnceLock::new();
+
+/// Calls `told` once, when the fed heap is made and full, on the thread that
+/// made it and with no lock of the feed held: with whether it is written
+/// straight into card memory the CPU maps (not: through upload memory and
+/// the copy queue). The graphics device is known by then. Call before the
+/// title runs; the first caller stays.
+pub fn when_made(told: fn(bool)) {
+    let _ = WHEN_MADE.set(told);
 }
 
 /// No upload memory could be made for a range of the heap: it did not go
@@ -526,20 +612,34 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
         feed.heap = Some(Heap { start, end, shadow: shadow.clone() });
         // (Before the range: a caller that finds the range finds the copy.)
         let _ = FED.set(shadow.clone());
+        if feed.mapped != 0 && ranges::on() && !checking() {
+            // SAFETY: the card buffer's mapping, of the heap's length; the
+            // heap keeps it for the run. All is copied, and an announcement
+            // that waits for the feed's lock now looks here first.
+            let _ = DIRECT.set(unsafe { ranges::Direct::new(start, end, feed.mapped, &feed.cards_own) });
+        }
         RANGE[0].store(start as u64, Ordering::Release);
         RANGE[1].store(end as u64, Ordering::Release);
         drop(feed);
         drop(made);
-        if feed_mapped_now() {
+        let mapped = feed_mapped_now();
+        if mapped {
             tracing::info!(
                 "the title's graphics heap {start:#x}+{len:#x}: one buffer in card memory the CPU maps, written from title \
-                 memory at the title's announcements (LARP_FED_MAPPED); no copies, nothing compared, nothing fetched back"
+                 memory at the title's announcements (LARP_FED_MAPPED); no copies, nothing compared, nothing fetched back; {}",
+                match DIRECT.get() {
+                    Some(_) => format!("a lock for each {} KB (LARP_FEED_RANGES)", ranges::BYTES >> 10),
+                    None => "one lock".to_owned(),
+                }
             );
         } else {
             tracing::info!(
                 "the title's graphics heap {start:#x}+{len:#x}: one buffer in the card's memory, fed from title memory at the \
                  title's announcements through the copy queue; nothing compared, nothing fetched back, no guards"
             );
+        }
+        if let Some(told) = WHEN_MADE.get() {
+            told(mapped);
         }
         return true;
     }
@@ -568,6 +668,14 @@ pub(crate) fn copy_holding(at: u64, len: u64) -> Option<&'static Arc<Shadow>> {
         return None;
     }
     FED.get()
+}
+
+/// The fed heap over title memory `[start, end)` with copy `shadow`, for a test: nothing is fed.
+#[cfg(test)]
+pub(crate) fn fed_for_test(shadow: Arc<Shadow>, start: u64, end: u64) {
+    let _ = FED.set(shadow);
+    RANGE[0].store(start, Ordering::Release);
+    RANGE[1].store(end, Ordering::Release);
 }
 
 /// The card buffer, with the title range it is of (start, bytes), once it
@@ -655,6 +763,10 @@ fn goes_up(address: usize, len: usize, event: Event) -> bool {
     if len >= REPEAT_FROM && crate::safecopy::sizes::on() {
         note_repeat(address, end, event);
     }
+    if let Some(direct) = DIRECT.get() {
+        direct.written(address, end, event);
+        return true;
+    }
     // Where the bytes not yet queued begin, and upload memory made for the
     // range there.
     let mut at = address;
@@ -662,8 +774,11 @@ fn goes_up(address: usize, len: usize, event: Event) -> bool {
     // Whether this announcement is counted among those refused in part.
     let mut refused = false;
     loop {
+        let waiting = crate::timeline::since();
         let mut feed = feed();
+        crate::timeline::long(waiting, crate::timeline::FEED_WAITED + event as u32, len as u64);
         let held = std::time::Instant::now();
+        let since = crate::timeline::since();
         let Some(heap) = &feed.heap else {
             drop(feed);
             drop(made);
@@ -671,6 +786,13 @@ fn goes_up(address: usize, len: usize, event: Event) -> bool {
             count(DROPPED + 1, len as u64);
             return true;
         };
+        // Made while this waited: under the ranges' locks, as those that came
+        // after it, or its bytes could land behind newer ones.
+        if let Some(direct) = DIRECT.get() {
+            drop(feed);
+            direct.written(address, end, event);
+            return true;
+        }
         let (start, from, to) = (heap.start, at.max(heap.start), end.min(heap.end));
         // The range that wants upload memory, and where it begins.
         let mut wanted: Option<(Want, usize)> = None;
@@ -685,8 +807,9 @@ fn goes_up(address: usize, len: usize, event: Event) -> bool {
                         count(2 * event as usize + 1, (b - a) as u64);
                         // With the check: the differing runs this covers are stated.
                         #[cfg(feature = "diagnostics")]
-                        if let Feed { follow, model: Some(model), .. } = &mut *feed {
+                        if let Feed { follow, records, model: Some(model), .. } = &mut *feed {
                             follow.stated(a, b, event, model, start);
+                            records.covered(a, b);
                         }
                     }
                     Err(want) => {
@@ -707,6 +830,7 @@ fn goes_up(address: usize, len: usize, event: Event) -> bool {
         }
         drop(feed);
         count(HELD_US, held.elapsed().as_micros() as u64);
+        crate::timeline::long(since, crate::timeline::FEED_HELD + event as u32, (to.max(from) - from) as u64);
         // Made for a range that came out otherwise: dropped unlocked.
         drop(made.take());
         let Some((want, a)) = wanted else { return true };
@@ -752,7 +876,18 @@ pub fn cards_own(ranges: &[(usize, usize)]) {
             _ => joined.push((a, b)),
         }
     }
-    feed().cards_own = joined;
+    if let Some(direct) = DIRECT.get() {
+        direct.cards_own(&joined);
+        return;
+    }
+    let mut feed = feed();
+    feed.cards_own = joined;
+    // Made while this waited.
+    if let Some(direct) = DIRECT.get() {
+        let own = std::mem::take(&mut feed.cards_own);
+        drop(feed);
+        direct.cards_own(&own);
+    }
 }
 
 /// The heap's named parts are now `named` (the title's frame heaps' buffers
@@ -770,6 +905,29 @@ pub fn regions(named: &[Region]) {
     let _ = named;
 }
 
+/// With the check: how many bytes of title memory `[from, to)` differ from
+/// what went up of them, for an announcer that told them earlier than the
+/// title did and wants to know that nothing was written since. 0 without
+/// the check, and outside the heap.
+pub fn unlike(from: usize, to: usize) -> usize {
+    #[cfg(feature = "diagnostics")]
+    if check_on() && from < to {
+        let feed = feed();
+        if let Feed { heap: Some(heap), model: Some(model), .. } = &*feed
+            && from >= heap.start
+            && to <= heap.end
+        {
+            let mut now = vec![0; to - from];
+            if crate::host::read_title(from as *const u8, &mut now) {
+                return now.iter().zip(&model[from - heap.start..to - heap.start]).filter(|(a, b)| a != b).count();
+            }
+        }
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = (from, to);
+    0
+}
+
 /// The title's frame heaps flipped (after the flip's own [`written`]
 /// calls): with the check, title memory is compared with what went up, the
 /// flip is counted ([`FLIPS`]), and the differing ranges of lists' reads
@@ -781,9 +939,15 @@ pub fn flipped() {
     if check_on() && on() {
         check();
         let flips = FLIPS.fetch_add(1, Ordering::Relaxed) + 1;
-        let lines = feed().follow.flipped(flips);
+        let (lines, records) = {
+            let mut feed = feed();
+            (feed.follow.flipped(flips), feed.records.flipped(flips))
+        };
         for line in lines {
             tracing::debug!("{line}");
+        }
+        for line in records {
+            tracing::warn!("{line}");
         }
     }
 }
@@ -837,6 +1001,10 @@ fn check() {
             if now != was {
                 for (i, (&is, &went)) in now.iter().zip(was).enumerate().filter(|(_, (x, y))| x != y) {
                     let address = at + i;
+                    if still_free(&feed.left_out, address) {
+                        IN_FREE[0].fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
                     bytes += 1;
                     if address >> 12 != last_page {
                         last_page = address >> 12;
@@ -1231,6 +1399,9 @@ struct Run {
     to: usize,
     now: [u8; SAMPLE],
     n: u8,
+    /// Whether the first byte is of a free record that differs by its link
+    /// alone ([`poolcheck`]).
+    link: bool,
     stated: Option<Stated>,
 }
 
@@ -1267,6 +1438,7 @@ impl Followed {
             .map(|r| {
                 let place = format!("+{:#x} ({} bytes)", r.from - self.at, r.to - r.from);
                 match r.stated {
+                    None if r.link => format!("{place}: not stated, a free record's link alone"),
                     None => format!("{place}: not stated"),
                     Some(s) => format!(
                         "{place}: {} {} {} flips after the submission, {} bytes",
@@ -1299,17 +1471,18 @@ impl Followed {
 /// The outcome of a settled range, by its first run: stated before the
 /// list's flight landed (the same bytes, other bytes), after it landed and
 /// before the next flip (same, other), by flip [`FOLLOW_FLIPS`] (same,
-/// other), or not by then.
+/// other), or not by then: as another difference, or as a free record's
+/// link alone.
 #[cfg(feature = "diagnostics")]
-const OUTCOMES: usize = 7;
+const OUTCOMES: usize = 8;
 
 #[cfg(feature = "diagnostics")]
-fn outcome(stated: Option<Stated>) -> usize {
+fn outcome(stated: Option<Stated>, link: bool) -> usize {
     match stated {
         Some(s) if !s.landed => usize::from(!s.same),
         Some(s) if s.flips == 0 => 2 + usize::from(!s.same),
         Some(s) => 4 + usize::from(!s.same),
-        None => 6,
+        None => 6 + usize::from(link),
     }
 }
 
@@ -1358,7 +1531,7 @@ impl Follow {
         part: &'static str,
         asker: Asker,
         sent: Sent,
-        runs: &[(usize, usize)],
+        runs: &[(usize, usize, bool)],
         more: u32,
         said: bool,
     ) -> Option<u64> {
@@ -1373,12 +1546,12 @@ impl Follow {
         let runs = runs
             .iter()
             .enumerate()
-            .map(|(k, &(from, to))| {
+            .map(|(k, &(from, to, link))| {
                 let n = SAMPLE.min(now.len() - from);
                 let mut sample = [0; SAMPLE];
                 sample[..n].copy_from_slice(&now[from..from + n]);
                 index.push((at + from, place, k as u8));
-                Run { from: at + from, to: at + to, now: sample, n: n as u8, stated: None }
+                Run { from: at + from, to: at + to, now: sample, n: n as u8, link, stated: None }
             })
             .collect();
         self.sorted = false;
@@ -1446,7 +1619,7 @@ impl Follow {
                     settled.len() - 1
                 }
             };
-            settled[at].1[outcome(r.runs.first().and_then(|run| run.stated))] += 1;
+            settled[at].1[outcome(r.runs.first().and_then(|run| run.stated), r.runs.first().is_some_and(|run| run.link))] += 1;
             if r.said {
                 lines.push(r.line());
             }
@@ -1480,11 +1653,12 @@ fn compare(ranges: &[(u64, u64, Asker)], sent: Sent) {
         READS[at].fetch_add(n, Ordering::Relaxed);
     };
     let mut feed = feed();
-    let Feed { heap, model, follow, cards_own, regions, .. } = &mut *feed;
+    let Feed { heap, model, follow, cards_own, regions, left_out, records, .. } = &mut *feed;
     let (Some(heap), Some(model)) = (heap.as_ref(), model.as_ref()) else { return };
     let transient = (TRANSIENT[0].load(Ordering::Relaxed) as usize, TRANSIENT[1].load(Ordering::Relaxed) as usize);
     let late = FLIPS.load(Ordering::Relaxed).saturating_sub(sent.recorded);
     let mut now: Vec<u8> = Vec::new();
+    let mut found: Vec<poolcheck::Differs> = Vec::new();
     for &(address, len, asker) in ranges {
         let (from, to) = ((address as usize).max(heap.start), (address.saturating_add(len) as usize).min(heap.end));
         if from >= to {
@@ -1509,9 +1683,15 @@ fn compare(ranges: &[(u64, u64, Asker)], sent: Sent) {
             // The differing bytes, and their runs (offsets from `a`): the
             // first [`RUNS`] kept, the others counted.
             let mut runs: Vec<(usize, usize)> = Vec::new();
+            found.clear();
             let (mut differing, mut more, mut end, mut kept) = (0u64, 0u32, None::<usize>, false);
             for (i, _) in now.iter().zip(went).enumerate().filter(|(_, (x, y))| x != y) {
+                if still_free(left_out, a + i) {
+                    IN_FREE[1].fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
                 differing += 1;
+                records.differs(a + i, &mut found);
                 if end.is_some_and(|e| i < e + RUN_GAP) {
                     if kept && let Some(run) = runs.last_mut() {
                         run.1 = i + 1;
@@ -1526,6 +1706,13 @@ fn compare(ranges: &[(u64, u64, Asker)], sent: Sent) {
                 }
                 end = Some(i + 1);
             }
+            if differing == 0 {
+                continue;
+            }
+            poolcheck::Records::tell(&mut found, a, &now);
+            records.submitted(&found, a, &now, went, asker, sent, late, crate::frame::current(), FLIPS.load(Ordering::Relaxed));
+            let runs: Vec<(usize, usize, bool)> =
+                runs.iter().map(|&(from, to)| (from, to, poolcheck::Records::by_link(&found, a + from))).collect();
             let first = runs.first().map_or(0, |r| r.0);
             let in_transient = (transient.0..transient.1).contains(&a);
             let part = if in_transient {
@@ -1551,7 +1738,7 @@ fn compare(ranges: &[(u64, u64, Asker)], sent: Sent) {
             let id = follow.add(a, &now, part, asker, sent, &runs, more, said);
             if said {
                 let hex = |bytes: &[u8]| bytes[first..bytes.len().min(first + 16)].iter().map(|b| format!("{b:02x}")).collect::<String>();
-                let places: Vec<String> = runs.iter().map(|&(x, y)| format!("+{x:#x} ({} bytes)", y - x)).collect();
+                let places: Vec<String> = runs.iter().map(|&(x, y, _)| format!("+{x:#x} ({} bytes)", y - x)).collect();
                 tracing::warn!(
                     "the fed graphics heap at a list's submission (frame {}, submission {} to the {} queue{}, {late} flips after \
                      its binds were recorded): the {:#x} bytes at {a:#x} in {part} that a {} of {} reads differ from what \
@@ -1595,6 +1782,25 @@ pub(crate) fn report(frames: f64) {
     tracing::debug!(
         "the fed graphics heap's check per frame: {flips:.2} flips checked, {bytes:.0} bytes of title memory differing \
          from what went up, in {pages:.1} pages of 4 KiB, {own:.0} of the bytes in the card's own ranges"
+    );
+    let free = IN_FREE.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames);
+    tracing::debug!(
+        "the fed graphics heap's check per frame: differing bytes in free records left out (LARP_FED_POOL_NARROW), in no \
+         other count: {:.0} at the flips, {:.0} in what lists' binds span",
+        free[0],
+        free[1]
+    );
+    let c = feed().records.report();
+    tracing::debug!(
+        "the fed graphics heap's check: records of the title's pools that differ at lists' submissions, since the last line: by \
+         a free record's link alone {} (once a bind, no fault); others {}, each once: covered by a later send {}, never \
+         covered and free {FOLLOW_FLIPS} flips later {}, never covered and in use {}; not followed {}",
+        c.link,
+        c.others,
+        c.covered,
+        c.freed,
+        c.in_use,
+        c.unfollowed,
     );
     let r = READS.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames);
     let mut by = std::mem::take(&mut *READS_BY.lock().unwrap_or_else(|e| e.into_inner()));
@@ -1648,7 +1854,7 @@ pub(crate) fn report(frames: f64) {
         .map(|&((part, late, held), n)| {
             format!(
                 "{part}, lists submitted {}{}: before their flights landed {}/{}, after and before the next flip {}/{}, by \
-                 flip {FOLLOW_FLIPS} {}/{}, not stated {}",
+                 flip {FOLLOW_FLIPS} {}/{}, not stated {} and by a free record's link alone {}",
                 if late { "after a flip since their recording" } else { "in the frame they were recorded in" },
                 if held { ", released parts" } else { "" },
                 n[0],
@@ -1658,6 +1864,7 @@ pub(crate) fn report(frames: f64) {
                 n[4],
                 n[5],
                 n[6],
+                n[7],
             )
         })
         .collect();
@@ -1677,6 +1884,7 @@ pub(crate) fn report(frames: f64) {
 /// `copy_line`.)
 pub(crate) fn line(frames: f64) {
     let c: [u64; 2 * EVENTS + 6] = std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed));
+    let waits = ranges::waits();
     if !made() {
         return;
     }
@@ -1701,8 +1909,8 @@ pub(crate) fn line(frames: f64) {
          enqueue {:.1} ({:.2}), the material constants {:.1} \
          ({:.2}), the record pool {:.1} ({:.2}), views' instance lists {:.1} ({:.2}), writes of ours {:.1} ({:.2}); ranges refused in the card's own \
          memory {:.2} ({:.3} MB), dropped before \
-         the card buffer was made {:.2} ({:.3} MB); the feed's lock held by announcements {:.0} microseconds; reads of \
-         title memory that faulted {:.2}",
+         the card buffer was made {:.2} ({:.3} MB); the feed's lock held by announcements {:.0} microseconds; waits for a \
+         range's lock {:.1} ({:.0} microseconds, the longest {:.0}); reads of title memory that faulted {:.2}",
         w.0,
         w.1,
         f.0,
@@ -1726,6 +1934,9 @@ pub(crate) fn line(frames: f64) {
         n(c[DROPPED]),
         mb(c[DROPPED + 1]),
         n(c[HELD_US]),
+        n(waits[0]),
+        n(waits[1]) / 1e3,
+        waits[2] as f64 / 1e3,
         n(c[FAULTED]),
     );
     if crate::safecopy::sizes::on() {

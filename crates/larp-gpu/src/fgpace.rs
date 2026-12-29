@@ -272,6 +272,8 @@ impl<T: Clone> Line<T> {
     /// Notes the frames the card has made by `now`, and the pace of them.
     fn look(&mut self, now: Instant, made: &impl Fn(u64) -> bool) {
         let looked = self.looked.replace(now);
+        // Several at once: when each was made is not known, and the step between them is no pace.
+        let one = self.frames.iter().filter(|f| f.from.is_none()).take_while(|f| made(f.made_at)).count() < 2;
         for frame in self.frames.iter_mut().filter(|f| f.from.is_none()) {
             if !made(frame.made_at) {
                 break;
@@ -280,7 +282,7 @@ impl<T: Clone> Line<T> {
             self.told.made += 1;
             self.told.made_after += now.saturating_duration_since(frame.since);
             let seen = looked.map_or(frame.since, |at| at.max(frame.since));
-            let exact = now.saturating_duration_since(seen) < BLIND;
+            let exact = one && now.saturating_duration_since(seen) < BLIND;
             if let Some(before) = self.before
                 && exact
             {
@@ -904,6 +906,8 @@ mod tests {
         assert!(matches!(line.next(start + ms(33), true, |_| false), Next::Show(_)));
         line.push(2, start + ms(66), 1, true, ());
         assert_eq!(line.next(start + ms(90), true, |_| false), Next::In(LOOK));
+        // (Also where it was looked just before.)
+        assert_eq!(line.next(start + ms(99), true, |_| false), Next::In(LOOK));
         assert!(matches!(line.next(start + ms(100), true, |_| true), Next::Show(Due { shown: Shown::Kept, made_at: 1, .. })));
         assert!(matches!(line.next(start + ms(109), true, |_| true), Next::Show(Due { shown: Shown::Generated(0), made_at: 2, .. })));
         assert_eq!(line.cadence.interval(), ms(33));

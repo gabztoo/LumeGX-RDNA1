@@ -293,10 +293,10 @@ fn parts_of_a_buffer_read_their_own_bytes_through_every_view() {
         let place = |len: u64, zeroed: bool| {
             let (buffer, spot, piece) = take(&pack, clock.get(), len, true, zeroed, || {
                 heaps.set(heaps.get() + 1);
-                let desc = D3D12_HEAP_DESC { SizeInBytes: SHARED, ..heap_desc() };
-                let mut heap: Option<ID3D12Heap> = None;
-                device.CreateHeap(&desc, &mut heap).expect("a heap");
-                crate::host::placed_buffer(&device, &heap?, 0, SHARED)
+                // (Without a resource state, as `part` asks for it.)
+                let kind = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+                let desc = D3D12_RESOURCE_DESC { Width: SHARED, ..out.GetDesc() };
+                Some(crate::host::stateless_buffer(&device, &kind, &desc).expect("a buffer"))
             })
             .expect("a place");
             Held { buffer, piece, spot, words: vec![0; len as usize / 4] }
@@ -392,6 +392,33 @@ fn parts_of_a_buffer_read_their_own_bytes_through_every_view() {
         check(&held, "filled");
         fill(&mut held, &|n| n % 3 == 0, 0x1234_5678);
         check(&held, "a third written again");
+        // A program writes a part in the list that reads others of its buffer, before and after it and at once:
+        // the short copy's words four times over, one for each view.
+        let words = |n: usize| held[n].words.len();
+        let (short, long) = (0..held.len())
+            .flat_map(|a| (0..held.len()).map(move |b| (a, b)))
+            .find(|&(a, b)| a != b && words(b) >= 4 * words(a) && held[a].buffer == held[b].buffer)
+            .expect("a short copy and a long one in one buffer");
+        run(D3D12_COMMAND_LIST_TYPE_DIRECT, &direct, &|l| {
+            l.SetDescriptorHeaps(&[Some(views.clone())]);
+            l.SetComputeRootSignature(&signature);
+            l.SetPipelineState(&pipeline);
+            for (n, to) in [(short, &out), (short, &held[long].buffer), (short, &out)] {
+                let base = if *to == out { 0 } else { held[long].spot.base };
+                let gpu = views.GetGPUDescriptorHandleForHeapStart().ptr + (n * 3 * step) as u64;
+                l.SetComputeRootDescriptorTable(0, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: gpu });
+                l.SetComputeRootShaderResourceView(1, held[n].buffer.GetGPUVirtualAddress() + held[n].spot.base);
+                l.SetComputeRootUnorderedAccessView(2, to.GetGPUVirtualAddress() + base);
+                let k = [words(n) as u32, 0, 0];
+                l.SetComputeRoot32BitConstants(3, 3, k.as_ptr().cast(), 0);
+                l.Dispatch(1, 1, 1);
+                // (As the layer's own: over all memory, naming no buffer.)
+                l.ResourceBarrier(&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }]);
+            }
+        });
+        let four = held[short].words.repeat(4);
+        held[long].words[..four.len()].copy_from_slice(&four);
+        check(&held, "a part written by a program beside the parts it read");
         // The copy queue writes every other copy, over and over so that it is at it still, while the
         // other queue reads those between them in the same buffer.
         for round in 0..8u32 {
@@ -499,7 +526,123 @@ fn parts_of_a_buffer_read_their_own_bytes_through_every_view() {
 #[test]
 fn copies_share_their_lines_only_where_asked() {
     use Switch::{Auto, Off, On};
-    assert!(shares_for(Auto, true, true) && !shares_for(Auto, false, true));
-    assert!([true, false].iter().all(|&small| shares_for(On, small, true) && !shares_for(Off, small, true)));
-    assert!(!shares_for(On, true, false) && !shares_for(Auto, true, false), "a read past a copy would find a neighbour");
+    let card = crate::caps::Caps { dedicated_memory: 8 << 30, ..Default::default() };
+    let shared = crate::caps::Caps { uma: true, ..card };
+    let on = |asked, caps, root_end| chosen_for(asked, Some(caps), root_end).on;
+    assert!(on(Auto, &card, true) && !on(Auto, &shared, true) && !chosen_for(Auto, None, true).on);
+    assert!([&card, &shared].iter().all(|c| on(On, c, true) && !on(Off, c, true)));
+    assert!(!on(On, &card, false) && !on(Auto, &card, false), "a read past a copy would find a neighbour");
+}
+
+/// On the system's software device with the debug layer, or with `LARP_TEST_ON_CARD=1` on the largest card: many
+/// rounds of uploads into parts of one buffer in one list of the graphics queue, most parts written two to four
+/// times over in a round (first whole with the zeros behind, then their bytes alone), cut as the layer cuts them
+/// and with nothing between the copies. Every part ends with its newest bytes and its zeros. In a buffer with a
+/// resource state and in one without (`crate::host` `stateless_buffer`).
+#[test]
+#[ignore = "sets the debug layer for the process; the software device or the card, by name"]
+fn uploads_that_overlap_in_one_list_leave_the_newest_bytes() {
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter, IDXGIFactory4};
+    const PARTS: u64 = 256;
+    /// A part's bytes with its zeros, and without at the most.
+    const ROOM: u64 = 7168;
+    const BYTES: u64 = 4096;
+    const WHOLE: u64 = PARTS * ROOM;
+    const ROUNDS: u32 = 200;
+    let on_card = std::env::var("LARP_TEST_ON_CARD").is_ok_and(|v| v == "1");
+    // SAFETY: plain creations and copies inside the buffers; everything lives until the fence is reached.
+    unsafe {
+        let mut debug: Option<ID3D12Debug> = None;
+        D3D12GetDebugInterface(&mut debug).expect("the debug layer");
+        debug.expect("the debug layer").EnableDebugLayer();
+        let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).expect("a factory");
+        let adapter: IDXGIAdapter = if on_card { largest_card(&factory) } else { factory.EnumWarpAdapter().expect("an adapter") };
+        let mut device: Option<ID3D12Device> = None;
+        D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).expect("a device");
+        let device = device.expect("a device");
+        let info: ID3D12InfoQueue = device.cast().expect("the debug layer's messages");
+        let buffer = |kind, bytes, flags, state: Option<D3D12_RESOURCE_STATES>| {
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: bytes,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                Flags: flags,
+                ..Default::default()
+            };
+            let heap = D3D12_HEAP_PROPERTIES { Type: kind, ..Default::default() };
+            let Some(state) = state else { return crate::host::stateless_buffer(&device, &heap, &desc).expect("a buffer") };
+            let mut made: Option<ID3D12Resource> = None;
+            device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut made).expect("a buffer");
+            made.expect("a buffer")
+        };
+        let none = D3D12_RESOURCE_FLAG_NONE;
+        let forms = [Some(D3D12_RESOURCE_STATE_COMMON), None]
+            .map(|state| buffer(D3D12_HEAP_TYPE_DEFAULT, WHOLE, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, state));
+        let upload = buffer(D3D12_HEAP_TYPE_UPLOAD, 4 * WHOLE, none, Some(D3D12_RESOURCE_STATE_GENERIC_READ));
+        let back = buffer(D3D12_HEAP_TYPE_READBACK, WHOLE, none, Some(D3D12_RESOURCE_STATE_COPY_DEST));
+        let mapped = |b: &ID3D12Resource| {
+            let mut at = std::ptr::null_mut();
+            b.Map(0, None, Some(&mut at)).expect("mapped");
+            at.cast::<u32>()
+        };
+        let (up, read) = (mapped(&upload), mapped(&back));
+        let direct = D3D12_COMMAND_LIST_TYPE_DIRECT;
+        let queue: ID3D12CommandQueue =
+            device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: direct, ..Default::default() }).expect("a queue");
+        let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("a fence");
+        let mut value = 0;
+        let mut run = |record: &dyn Fn(&ID3D12GraphicsCommandList)| {
+            let alloc: ID3D12CommandAllocator = device.CreateCommandAllocator(direct).expect("an allocator");
+            let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, direct, &alloc, None).expect("a list");
+            record(&list);
+            list.Close().expect("the list closes");
+            queue.ExecuteCommandLists(&[Some(list.cast().expect("a list"))]);
+            value += 1;
+            queue.Signal(&fence, value).expect("a signal");
+            fence.SetEventOnCompletion(value, windows::Win32::Foundation::HANDLE::default()).expect("the wait");
+            device.GetDeviceRemovedReason().expect("the card stays");
+        };
+        let mut overlapped = 0;
+        for round in 0..ROUNDS {
+            let parts = &forms[round as usize % 2];
+            // (part, turn): turn 0 whole with its zeros; each turn of a part has words of its own.
+            let own = |part: u64| 256 * (1 + part % (BYTES / 256));
+            let sends: Vec<(u64, u64)> =
+                (0..4).flat_map(|turn| (0..PARTS).filter(move |p| turn == 0 || p % 4 >= turn).map(move |p| (p, turn))).collect();
+            overlapped += sends.len() as u64 - PARTS;
+            let word = |part: u64, turn: u64, at: u64| (round << 20) | ((part as u32) << 12) | ((turn as u32) << 10) | (at as u32 & 0x3FF);
+            let from = |&(part, turn): &(u64, u64)| turn * WHOLE + part * ROOM;
+            let len = |&(part, turn): &(u64, u64)| if turn == 0 { ROOM } else { own(part) };
+            for send in &sends {
+                for at in 0..len(send) / 4 {
+                    let w = if at * 4 < own(send.0) { word(send.0, send.1, at) } else { 0 };
+                    up.add((from(send) / 4 + at) as usize).write(w);
+                }
+            }
+            let cut = crate::host::newest_bytes(sends.len(), |i| Some((1, sends[i].0 * ROOM, len(&sends[i]))));
+            run(&|l| {
+                for &(i, skip, to) in &cut {
+                    let n = to.expect("a part's") - skip;
+                    l.CopyBufferRegion(parts, sends[i].0 * ROOM + skip, &upload, from(&sends[i]) + skip, n);
+                }
+            });
+            run(&|l| l.CopyBufferRegion(&back, 0, parts, 0, WHOLE));
+            for part in 0..PARTS {
+                for at in 0..ROOM / 4 {
+                    let want = if at * 4 < own(part) { word(part, part % 4, at) } else { 0 };
+                    let got = read.add((part * ROOM / 4 + at) as usize).read();
+                    assert_eq!(got, want, "round {round}, part {part}, word {at}");
+                }
+            }
+        }
+        eprintln!("{ROUNDS} rounds, {overlapped} uploads over older ones");
+        assert_eq!(info.GetNumStoredMessages(), 0, "the debug layer has something to say");
+    }
 }

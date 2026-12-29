@@ -29,6 +29,9 @@
 //! a host without ray queries the upper bound is also held to a ceiling
 //! (`LARP_EXPOSURE_CEILING`, EV; [`DEFAULT_CEILING`]; `off`: none), whatever
 //! the title's own is.
+//!
+//! With the simple light the bias the title adds to its exposure (the float behind the two bounds) is lowered in rooms by day
+//! (`crate::screenprobes::exposure_drop`, `LARP_SIMPLE_GLARE`), and given back otherwise.
 
 use std::sync::Mutex;
 use std::sync::OnceLock;
@@ -157,6 +160,52 @@ struct Kept {
 
 static KEPT: Mutex<Option<Kept>> = Mutex::new(None);
 
+/// The bias as `now` read, `kept` the title's and the one written in its place (as bits), `drop` the stops to take off: the
+/// title's own, and what to write.
+fn biased(now: f32, kept: Option<(u32, u32)>, drop: f32) -> (f32, f32) {
+    let title = match kept {
+        Some((title, ours)) if now.to_bits() == ours => f32::from_bits(title),
+        _ => now,
+    };
+    (title, if drop > 0.0 { title - drop } else { title })
+}
+
+/// The bias in the constants at `address`: lowered by `drop`, or the title's again.
+fn bias(address: u64, drop: f32) {
+    static BIASES: Mutex<Option<std::collections::HashMap<u64, (u32, u32, u64)>>> = Mutex::new(None);
+    let mut kept = BIASES.lock().unwrap_or_else(|e| e.into_inner());
+    if kept.is_none() && !(drop > 0.0) {
+        return;
+    }
+    let kept = kept.get_or_insert_with(Default::default);
+    let at = (address + LIMITS + 8) as *mut f32;
+    // SAFETY: within the title's constants view of at least `LEAST` bytes, as [`bound`].
+    let now = unsafe { at.read_unaligned() };
+    if !now.is_finite() {
+        return;
+    }
+    let (title, want) = biased(now, kept.get(&address).map(|k| (k.0, k.1)), drop);
+    if want.to_bits() != now.to_bits() {
+        // SAFETY: as above; one float of the same block.
+        unsafe { at.write_unaligned(want) };
+        crate::heapfeed::layer_wrote(at as usize, 4);
+    }
+    if want.to_bits() == title.to_bits() {
+        kept.remove(&address);
+        return;
+    }
+    // (The block bound longest ago goes first: one that is bound again and again and not written anew is never lowered twice.)
+    static NTH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if kept.len() > 64
+        && let Some(oldest) = kept.iter().min_by_key(|(_, k)| k.2).map(|(a, _)| *a)
+    {
+        kept.remove(&oldest);
+    }
+    kept.insert(address, (title.to_bits(), want.to_bits(), NTH.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+    static FIRST: std::sync::Once = std::sync::Once::new();
+    FIRST.call_once(|| tracing::info!(title, written = want, "exposure: the title's bias is lowered in rooms by day with the simple light (LARP_SIMPLE_GLARE)"));
+}
+
 /// What [`bound`] works out of the two bounds it reads.
 #[derive(Debug, PartialEq)]
 struct Lowered {
@@ -201,6 +250,7 @@ pub(crate) fn bound(address: u64, size: u32) {
     if !limits.iter().all(|l| l.is_finite()) {
         return;
     }
+    bias(address, crate::screenprobes::exposure_drop());
     if !on() {
         return;
     }
@@ -264,7 +314,20 @@ pub(crate) fn bound(address: u64, size: u32) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Lowered, lowered};
+    use super::{Lowered, biased, lowered};
+
+    #[test]
+    fn the_bias_is_lowered_once_and_given_back() {
+        assert_eq!(biased(0.25, None, 0.0), (0.25, 0.25));
+        assert_eq!(biased(0.25, None, 0.75), (0.25, -0.5));
+        // Read again as written: from the title's, by the drop now, and at last the title's own.
+        let kept = Some((0.25f32.to_bits(), (-0.5f32).to_bits()));
+        assert_eq!(biased(-0.5, kept, 0.75), (0.25, -0.5));
+        assert_eq!(biased(-0.5, kept, 0.5), (0.25, -0.25));
+        assert_eq!(biased(-0.5, kept, 0.0), (0.25, 0.25));
+        // One the title wrote anew is its own.
+        assert_eq!(biased(1.0, kept, 0.75), (1.0, 0.25));
+    }
 
     #[test]
     fn the_daylight_preset_is_off_whatever_the_launch_sets() {

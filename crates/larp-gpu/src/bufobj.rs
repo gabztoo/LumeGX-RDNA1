@@ -517,6 +517,12 @@ pub(crate) fn opened() -> u64 {
     OPENED.load(std::sync::atomic::Ordering::Acquire)
 }
 
+/// [`opened`] moved as by a lock.
+#[cfg(test)]
+pub(crate) fn opened_for_test() {
+    OPENED.fetch_add(1, std::sync::atomic::Ordering::Release);
+}
+
 /// A write lock on `object` closes (`tex_unlock` at entry): whether one
 /// was seen open.
 pub(crate) fn lock_closing(object: &Object) -> bool {

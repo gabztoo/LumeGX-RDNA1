@@ -20,6 +20,12 @@ pub(crate) fn speed_on(var: &str) -> bool {
     std::env::var(var).map_or(true, |v| !matches!(v.trim(), "0" | "off"))
 }
 
+/// As [`speed_on`], but in a diagnostics build only where asked for by name: ways in which a bind builds no list for
+/// that build's checks to read.
+pub(crate) fn speed_on_listless(var: &str) -> bool {
+    if cfg!(feature = "diagnostics") { std::env::var(var).is_ok_and(|v| v.trim() == "1") } else { speed_on(var) }
+}
+
 #[inline]
 pub(crate) fn fast_heap_tables() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();

@@ -745,7 +745,8 @@ mod tests {
         assert!(!should_bypass_auto_center_at(AutoCenterMode::On, 100, 200));
         assert!(should_bypass_auto_center_at(AutoCenterMode::Off, 0, 10_000_000));
         // Auto mode: no mouse motion yet -> allow centering.
-        assert!(!should_bypass_auto_center_at(AutoCenterMode::Auto, 0, 500_000));
+        // A pad's player: no mouse moves, and the title does what it does by itself, at any time.
+        assert!([1, 500_000, 9_000_000_000].iter().all(|&now| !should_bypass_auto_center_at(AutoCenterMode::Auto, 0, now)));
         // Within 1.5 s of mouse motion -> hold camera free.
         assert!(should_bypass_auto_center_at(
             AutoCenterMode::Auto,

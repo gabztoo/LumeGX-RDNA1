@@ -24,6 +24,15 @@ pub fn on_wine() -> bool {
     *WINE.get_or_init(|| export(c"wine_get_version").is_some())
 }
 
+/// Whether this process' D3D12 is vkd3d-proton, under Wine or on Windows, where its files lie
+/// beside the program: by the loaded runtime's product name. Asked once the device is made, as
+/// the runtime is not loaded before.
+pub fn d3d12_is_vkd3d_proton() -> bool {
+    d3d12() == VKD3D_PROTON
+}
+
+const VKD3D_PROTON: &str = "vkd3d-proton";
+
 fn words(version: &str, system: &str, d3d12: &str) -> String {
     format!("Wine {version} on {system}, D3D12 by {d3d12}")
 }
@@ -100,8 +109,8 @@ fn by(product: Option<&str>, version: Option<[u16; 4]>) -> String {
     let product = product.unwrap_or("").trim();
     let lower = product.to_ascii_lowercase();
     let number = version.map_or(String::new(), |[a, b, c, d]| format!(" {a}.{b}.{c}.{d}"));
-    if lower.contains("vkd3d-proton") {
-        "vkd3d-proton".to_owned()
+    if lower.contains(VKD3D_PROTON) {
+        VKD3D_PROTON.to_owned()
     } else if lower.contains("wine") {
         format!("Wine itself{number}")
     } else if lower.contains("microsoft") {
@@ -154,6 +163,7 @@ mod tests {
     #[test]
     fn the_mark_names_wine_the_system_and_whose_d3d12() {
         let proton = by(Some("vkd3d-proton"), Some([10, 0, 19041, 1]));
+        assert_eq!(proton, VKD3D_PROTON);
         assert_eq!(words("10.0", "Linux 6.8.0-45-generic", &proton), "Wine 10.0 on Linux 6.8.0-45-generic, D3D12 by vkd3d-proton");
         assert_eq!(by(Some("Wine"), Some([10, 0, 0, 0])), "Wine itself 10.0.0.0");
         assert_eq!(by(Some("Microsoft\u{ae} Windows\u{ae} Operating System"), Some([1, 620, 2, 0])), "Microsoft 1.620.2.0");
@@ -180,6 +190,7 @@ mod tests {
             return;
         }
         assert_eq!(mark(), None);
+        assert!(!d3d12_is_vkd3d_proton());
         let (product, version) = resource(&PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join(r"system32\kernel32.dll"));
         assert!(by(product.as_deref(), version).starts_with("Microsoft "), "{product:?}");
         assert_eq!(resource(Path::new(r"C:\no\such.dll")), (None, None));

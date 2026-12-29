@@ -10,7 +10,7 @@
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
 
-use crate::{paths, play, services};
+use crate::{paths, play, rdnative, services};
 
 /// With the process id of the game to wait for.
 pub const WAIT: &str = "--wait-for";
@@ -55,6 +55,7 @@ pub fn wait(root: &paths::Root, id: Option<u32>) -> i32 {
             }
             continue;
         }
+        rdnative::after_run(layer, rdnative::data().as_deref());
         let Some(code) = code else { return 1 };
         let logs = layer.home.join("logs");
         larp_core::runlog::process_ended(&logs, id, code);
@@ -94,7 +95,7 @@ mod tests {
 
     #[test]
     fn a_processs_code_is_read_as_it_ends() {
-        let start = |line: &str| Command::new("cmd").args(["/d", "/c", line]).stdin(Stdio::piped()).stdout(Stdio::null()).spawn().unwrap();
+        let start = |line: &str| crate::paths::quiet("cmd").args(["/d", "/c", line]).stdin(Stdio::piped()).stdout(Stdio::null()).spawn().unwrap();
         // It ends once its input does.
         let mut child = start("set /p x= & exit 7");
         let id = child.id();

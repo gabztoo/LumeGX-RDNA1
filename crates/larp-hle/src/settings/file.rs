@@ -2,7 +2,7 @@
 //! headers, with `;` or `#` comments. Kept as its lines, so that a value
 //! changed from the menu replaces its one line and every comment stays.
 
-use larp_game::settings::{Page, SETTINGS, Setting, When, hidden};
+use larp_game::settings::{Page, RENDER_PERCENTS, SETTINGS, Setting, Target, When, hidden, is_mode};
 
 pub(super) struct File {
     lines: Vec<String>,
@@ -29,7 +29,7 @@ fn entry(line: &str) -> Option<(&str, &str)> {
 
 /// A `key = value` line's inline comment, from its `;` or `#` on (what
 /// [`entry`] leaves out of the value), trailing spaces left out.
-fn inline_comment(line: &str) -> Option<&str> {
+pub(crate) fn inline_comment(line: &str) -> Option<&str> {
     let (_, value) = line.split_once('=')?;
     let at = value.find([';', '#'])?;
     Some(value[at..].trim_end())
@@ -138,10 +138,14 @@ pub(super) fn values(setting: &Setting) -> String {
             setting.choices[setting.choices.len() - 1].text
         );
     }
+    let sizes = setting.target == Target::UpscalerScale;
     let mut out = String::from("default");
-    for c in setting.choices {
+    for c in setting.choices.iter().filter(|c| !sizes || is_mode(c)) {
         out.push_str(", ");
         out.push_str(c.text);
+    }
+    if sizes {
+        out.push_str(&format!(", or a percentage from {}% to {}%", RENDER_PERCENTS.start(), RENDER_PERCENTS.end()));
     }
     out
 }
@@ -171,6 +175,7 @@ fn localize_start_reason(why: &str) -> &str {
         "neither DLSS nor FSR is there, or no hook of the title's frame reset" => "setting.start_reason.no_upscaler_or_reset",
         "its shadow texture is made only as the title starts" => "setting.start_reason.shadow_texture",
         "the scene its rays are traced in is made once, as the title starts" => "setting.start_reason.shadow_scene",
+        "the shaders and buffers of a light are chosen once, as the title starts" => "setting.start_reason.light",
         _ => return why,
     };
     larp_core::i18n::text(key)
@@ -336,6 +341,7 @@ mod tests {
         assert_eq!(of("gamma"), "default, 0 to 30");
         assert_eq!(of("motion_blur"), "default, off, on");
         assert_eq!(of("texture_detail"), "default, full, 1 level down, 2 levels down");
+        assert_eq!(of("upscaler_mode"), "default, native, quality, balanced, performance, ultra performance, or a percentage from 33% to 100%");
         assert_ne!(when(When::Now), when(When::Reset));
     }
 }

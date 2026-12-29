@@ -149,12 +149,32 @@ static VERSION: OnceLock<String> = OnceLock::new();
 /// The multiplier asked for (`LARP_XESS_FG`: 2 to 4; anything else: off).
 fn asked() -> u32 {
     static ASKED: OnceLock<u32> = OnceLock::new();
-    *ASKED.get_or_init(|| std::env::var("LARP_XESS_FG").ok().and_then(|v| v.trim().trim_end_matches(['x', 'X']).parse().ok()).filter(|n| (2..=4).contains(n)).unwrap_or(0))
+    // (Not beside OptiScaler's own frame generation: `crate::optiscaler`.)
+    *ASKED.get_or_init(|| if crate::optiscaler::at_start() { 0 } else { in_environment() })
+}
+
+fn in_environment() -> u32 {
+    std::env::var("LARP_XESS_FG").ok().and_then(|v| v.trim().trim_end_matches(['x', 'X']).parse().ok()).filter(|n| (2..=4).contains(n)).unwrap_or(0)
+}
+
+/// It was asked for, and stays out as OptiScaler generates: the pictures it was to show to each frame.
+pub(crate) fn left_out() -> Option<u32> {
+    Some(in_environment()).filter(|&shown| shown > 0 && !on())
 }
 
 /// XeSS frame generation is asked for in this run (the upscaler dispatch then gathers its inputs).
 pub(crate) fn on() -> bool {
     asked() > 0
+}
+
+/// The pictures shown to each of the title's frames, as asked for, where Intel's swap chain presents.
+pub(crate) fn asked_for() -> Option<u32> {
+    presents().then(asked)
+}
+
+/// Frames Intel's swap chain has shown besides those the layer presented.
+pub(crate) fn generated() -> u64 {
+    GENERATED.load(Relaxed)
 }
 
 /// Intel's swap chain presents in this run (made at the swap chain's creation).
@@ -376,6 +396,8 @@ pub(crate) fn swap_chain(
     if !on() {
         return None;
     }
+    // (Its library is loaded and its programs compiled here: the title's watchdog waits for it.)
+    let _call = crate::stall::title_call(crate::stall::Making::FrameGeneration);
     make(api()?, factory.as_raw(), device.as_raw(), queue.as_raw(), hwnd, desc)
 }
 
@@ -775,6 +797,7 @@ mod tests {
     /// read them: also where a later call failed. On the system's software device.
     #[test]
     fn what_the_list_reads_comes_back() {
+        let _one = crate::softdevice::one();
         use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
         use windows::Win32::Graphics::Direct3D12::*;
         use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};

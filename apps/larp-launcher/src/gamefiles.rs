@@ -94,12 +94,22 @@ const FILES: [(&str, u64); 79] = [
     (r"textures.rpf", 192_585_024),
 ];
 
+/// The DLLs the game's executable is linked with. Without one it ends within seconds, at the first
+/// function it calls there (`unimplemented import`) or at `+0x2237178`. Any size will do: a mod may
+/// put its own in place.
+const DLLS: [&str; 4] = ["amd_fidelityfx_loader_xbox.dll", "Bink2Scarlett.dll", "libHttpClient.GDK.dll", "XboxBvhBuilder.dll"];
+
 /// An archive that is missing (`None`) or shorter than it should be (its size).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Bad {
     pub name: &'static str,
     pub is: Option<u64>,
     pub should: u64,
+}
+
+/// Whether `name` is one of the game's own archives, in any case.
+pub fn known(name: &str) -> bool {
+    FILES.iter().any(|(file, _)| file.eq_ignore_ascii_case(name))
 }
 
 /// The archives in the game folder `dir` that are missing or cut short.
@@ -109,9 +119,10 @@ pub fn bad(dir: &str) -> Vec<Bad> {
     if size(crate::paths::GAME_EXE) != Some(EXE_SIZE) {
         return Vec::new();
     }
-    FILES
-        .iter()
-        .map(|&(name, should)| Bad { name, is: size(name), should })
+    DLLS.iter()
+        .map(|&name| (name, 1))
+        .chain(FILES)
+        .map(|(name, should)| Bad { name, is: size(name), should })
         .filter(|b| b.is.is_none_or(|n| n < b.should))
         .collect()
 }
@@ -147,9 +158,28 @@ pub fn mark(bad: &[Bad]) -> String {
     format!("{h:016x}")
 }
 
-/// Whether the player is to be asked about `bad` with `seen` kept of an earlier answer.
-pub fn asks(bad: &[Bad], seen: &str) -> bool {
-    !bad.is_empty() && mark(bad) != seen
+/// Whether the player is to be asked about `bad` with `seen` kept of an earlier answer. `stopped`: when the game last
+/// stopped itself for want of a file, `asked` the one of those the player has answered since: a new one undoes the answer.
+pub fn asks(bad: &[Bad], seen: &str, stopped: i64, asked: &str) -> bool {
+    !bad.is_empty() && (mark(bad) != seen || stopped > asked.parse().unwrap_or(0))
+}
+
+/// What the sizes said, for the head of the play log: names alone, not where the game lies.
+pub fn note(dir: &str) -> String {
+    let at = Path::new(dir.trim());
+    let size = |name: &str| std::fs::metadata(at.join(name)).ok().map(|m| m.len());
+    if size(crate::paths::GAME_EXE) != Some(EXE_SIZE) {
+        return "game files: not looked at, as this is another build of the game than the one whose sizes are known".to_owned();
+    }
+    let names = |found: Vec<String>| if found.is_empty() { "none".to_owned() } else { found.join(", ") };
+    let bad = bad(dir);
+    let missing = names(bad.iter().filter(|b| b.is.is_none()).map(|b| b.name.to_owned()).collect());
+    let short = names(bad.iter().filter_map(|b| Some(format!("{} ({} of {} bytes)", b.name, b.is?, b.should))).collect());
+    let larger = names(FILES.iter().filter(|(name, should)| size(name).is_some_and(|n| n > *should)).map(|f| f.0.to_owned()).collect());
+    format!(
+        "game files: {} looked at by their sizes; missing: {missing}; too short: {short}; larger than the game's (a mod's, or an update's): {larger}",
+        DLLS.len() + FILES.len()
+    )
 }
 
 #[cfg(test)]
@@ -160,7 +190,7 @@ mod tests {
     fn whole(name: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("larp-gamefiles-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        for (file, size) in FILES.iter().copied().chain([(crate::paths::GAME_EXE, EXE_SIZE)]) {
+        for (file, size) in FILES.iter().copied().chain(DLLS.map(|dll| (dll, 13_312))).chain([(crate::paths::GAME_EXE, EXE_SIZE)]) {
             let at = dir.join(file);
             std::fs::create_dir_all(at.parent().unwrap()).unwrap();
             set(&at, size);
@@ -186,7 +216,7 @@ mod tests {
         let dir = whole("bad");
         let at = dir.to_str().unwrap();
         assert_eq!(bad(at), []);
-        assert!(!asks(&[], ""));
+        assert!(!asks(&[], "", 0, "0"));
         set(&dir.join("levels.rpf"), 90 << 30); // a mod's
         assert_eq!(bad(at), []);
         let cut = r"data\ttdb\terrain\ttdb_terrain_5_7.ttpf";
@@ -195,10 +225,21 @@ mod tests {
         let found = bad(at);
         assert_eq!(found.iter().map(|b| (b.name, b.is)).collect::<Vec<_>>(), [("anim.rpf", None), (cut, Some(300_000))]);
         assert_eq!(list(&found, "missing"), format!("anim.rpf (missing)\n{cut} (0 / 2,550 MB)"));
-        assert!(asks(&found, ""));
-        assert!(!asks(&found, &mark(&found)), "the player chose to start all the same");
+        assert!(asks(&found, "", 0, "0"));
+        assert!(!asks(&found, &mark(&found), 0, "0"), "the player chose to start all the same");
+        // The game stopped for want of a file since: once more, and not again until it does.
+        assert!(asks(&found, &mark(&found), 500, "0") && asks(&found, &mark(&found), 500, "400"));
+        assert!(!asks(&found, &mark(&found), 500, "500") && !asks(&[], "", 500, "0"));
+        let note = note(at);
+        assert!(note.contains(&format!("83 looked at by their sizes; missing: anim.rpf; too short: {cut} (300000 of ")), "{note}");
+        assert!(note.ends_with(": levels.rpf") && !note.contains(at), "{note}");
         set(&dir.join(cut), 400_000);
-        assert!(asks(&bad(at), &mark(&found)), "another finding");
+        assert!(asks(&bad(at), &mark(&found), 0, "0"), "another finding");
+        set(&dir.join(cut), 2_674_379_008);
+        std::fs::File::create(dir.join("anim.rpf")).unwrap();
+        set(&dir.join("anim.rpf"), 4_407_626_384);
+        std::fs::remove_file(dir.join("libHttpClient.GDK.dll")).unwrap();
+        assert_eq!(list(&bad(at), "missing"), "libHttpClient.GDK.dll (missing)");
         // Another version of the game: its sizes are not known here.
         set(&dir.join(crate::paths::GAME_EXE), EXE_SIZE + 1);
         assert_eq!(bad(at), []);

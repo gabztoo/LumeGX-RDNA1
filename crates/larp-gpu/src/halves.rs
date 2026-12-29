@@ -61,6 +61,53 @@ pub(crate) fn twin(view: &View) -> Option<View> {
     Some(view)
 }
 
+/// `view`, of elements of three dwords, as a program that reads it a dword at a time is shown it
+/// (`larp_shader::emit::BY_DWORDS`): the same bytes in elements of one dword. `None` for any
+/// other view, said once: the program has no use for it. An empty one ([`empty`]) stays as it is:
+/// it reads zeros either way.
+pub(crate) fn dwords(view: Option<&View>) -> Option<View> {
+    add(N::Looked, 1);
+    let mut view = view.filter(|v| !empty(v))?.clone();
+    let desc: &mut [u32] = match &mut view {
+        View::Shader(_, Some(desc)) if desc[1] == BUFFER => desc,
+        View::Placed(false, resource, desc) if resource[0] == BUFFER && desc[1] == BUFFER => desc,
+        _ => {
+            by_dwords_once(0);
+            return None;
+        }
+    };
+    // R32G32B32_TYPELESS, _FLOAT, _UINT and _SINT: R32_FLOAT, whose bits the drivers pass.
+    if !(5..=8).contains(&crate::resource::pc_format(desc[0])) {
+        by_dwords_once(desc[0]);
+        return None;
+    }
+    let first = (u64::from(desc[4]) | u64::from(desc[5]) << 32).checked_mul(3)?;
+    desc[0] = 41;
+    (desc[4], desc[5]) = (first as u32, (first >> 32) as u32);
+    desc[6] = desc[6].checked_mul(3)?;
+    static SHOWN: std::sync::Once = std::sync::Once::new();
+    SHOWN.call_once(|| tracing::info!("LARP_BOX_DWORDS: the boxes of the interiors' shadow tiles are read a dword at a time"));
+    Some(view)
+}
+
+/// Whether `view` is of no resource or no memory, or a buffer view of no elements.
+fn empty(view: &View) -> bool {
+    match view {
+        View::Shader(0, _) => true,
+        View::Shader(_, Some(desc)) => desc[1] == BUFFER && desc[6] == 0,
+        View::Placed(_, _, desc) => (desc[10], desc[11]) == (0, 0) || desc[1] == BUFFER && desc[6] == 0,
+        _ => false,
+    }
+}
+
+/// Said once: the view a program reads by dwords is not one of three (`format` 0: no typed buffer).
+fn by_dwords_once(format: u32) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        tracing::warn!(format, "LARP_BOX_DWORDS: a view read by dwords is not of elements of three: what the program reads there is wrong, turn the switch off");
+    });
+}
+
 /// What a half place's view is, counted by [`looked`]: a 16-bit unsigned
 /// view (used as it is), a view with an unsigned twin, or another view
 /// (none at the place, or not a typed buffer view, or of another format:
@@ -181,4 +228,43 @@ pub(crate) fn report(frames: f64) {
         if formats.is_empty() { "none".into() } else { formats.join(", ") },
         at(N::Unhandled),
     );
+}
+
+#[cfg(test)]
+mod dwords_tests {
+    use super::*;
+
+    /// The view by dwords shows the same bytes, whatever its first element; others have none.
+    #[test]
+    fn a_view_by_dwords_shows_the_same_bytes() {
+        let view = |format: u32, first: u64, count: u32| {
+            let mut desc = [0u32; 16];
+            (desc[0], desc[1]) = (format, BUFFER);
+            (desc[4], desc[5], desc[6]) = (first as u32, (first >> 32) as u32, count);
+            desc[10] = 0x1000;
+            let mut resource = [0u32; 14];
+            resource[0] = BUFFER;
+            View::Placed(false, resource, desc)
+        };
+        for (first, count) in [(0, 1), (7, 200), (0x6000_0000, 3)] {
+            for format in 5..=8 {
+                let Some(View::Placed(false, _, desc)) = dwords(Some(&view(format, first, count))) else { panic!("{format}") };
+                let start = u64::from(desc[4]) | u64::from(desc[5]) << 32;
+                assert_eq!((desc[0], start * 4, desc[6] * 4), (41, first * 12, count * 12));
+            }
+        }
+        for format in [0, 2, 10, 42] {
+            assert!(dwords(Some(&view(format, 0, 4))).is_none());
+        }
+        assert!(dwords(None).is_none());
+        // Empty ones, whatever their format: no view of ours, and nothing to warn of.
+        let mut nowhere = view(6, 0, 4);
+        if let View::Placed(_, _, desc) = &mut nowhere {
+            desc[10] = 0;
+        }
+        for v in [View::Shader(0, None), View::Shader(0, Some([6, BUFFER, 0, 0, 0, 0, 4, 0, 0, 0])), view(2, 0, 0), view(6, 0, 0), nowhere] {
+            assert!(empty(&v) && dwords(Some(&v)).is_none());
+        }
+        assert!(!empty(&view(2, 0, 4)) && !empty(&view(6, 0, 4)));
+    }
 }

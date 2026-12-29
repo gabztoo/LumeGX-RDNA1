@@ -17,6 +17,18 @@ pub fn on(name: &str) -> bool {
     value_on(name, std::env::var_os(name).as_deref())
 }
 
+/// Read the switch `name` as [`on`] does, but `default` where it is unset.
+pub fn on_or(name: &str, default: bool) -> bool {
+    let value = std::env::var_os(name);
+    if value.is_none() { default } else { value_on(name, value.as_deref()) }
+}
+
+/// Whether the variable `name` is set to anything: what its reader cannot do
+/// is then worth a warning, and else only a line.
+pub fn is_set(name: &str) -> bool {
+    std::env::var_os(name).is_some()
+}
+
 /// Read a switch from a value already read, as [`on`] does; `name` is only
 /// for the warning.
 fn value_on(name: &str, value: Option<&OsStr>) -> bool {
@@ -78,7 +90,7 @@ fn said(value: Option<&OsStr>) -> Said<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Said, said, value_on, word_in};
+    use super::{Said, is_set, on_or, said, value_on, word_in};
     use std::ffi::OsStr;
 
     fn said_str(value: &str) -> Said<'_> {
@@ -129,6 +141,15 @@ mod tests {
         assert!(!on(Some("")), "empty");
         assert!(on(Some("1")), "\"1\"");
         assert!(on(Some("garbage")), "an unknown word reads as on");
+    }
+
+    #[test]
+    fn a_default_holds_only_where_nothing_is_set() {
+        // (A name nothing sets; the environment is not changed here.)
+        assert!(on_or("LARP_TEST_NEVER_SET", true) && !on_or("LARP_TEST_NEVER_SET", false));
+        assert!(!is_set("LARP_TEST_NEVER_SET"));
+        // `PATH` is set, to no switch word: read as on, whatever the default.
+        assert!(is_set("PATH") && on_or("PATH", false));
     }
 
     const WORDS: &[&str] = &["fast", "title", "free"];

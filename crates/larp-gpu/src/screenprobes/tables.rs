@@ -157,6 +157,7 @@ mod tests {
     /// With every table held a further heap is made, and a table is bound from the heap it is in.
     #[test]
     fn a_further_heap_is_made_and_found() {
+        let _one = crate::softdevice::one();
         let card = crate::screenprobes::worldcache::tests::Card::software();
         let pass = &card.pass;
         let holds: Vec<_> = (0..=SLOTS).map(|_| pass.free_table(&card.device).expect("a table")).collect();

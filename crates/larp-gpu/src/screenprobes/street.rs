@@ -31,6 +31,22 @@ pub(super) fn on() -> bool {
     })
 }
 
+/// The shader's name of [`far_on`].
+pub(super) const FAR_LIGHT: &str = "FAR_LIGHT";
+/// Whether what is far off has a light of its own (`LARP_PROBE_FAR=0` leaves it out). Past the box the street's light is kept in, a
+/// surface took that of the box's edge, and past the air's places the mean held for all of the outside, which a room's light may be in: a
+/// bright street at the camera lit all there was in the distance, and the ground under a plane.
+pub(super) fn far_on() -> bool {
+    static ON: PerLight<bool> = PerLight::new();
+    *ON.get_or_init(|| {
+        let on = light_set() && kept::on() && !simple::on() && asked(std::env::var("LARP_PROBE_FAR").ok().as_deref());
+        if on {
+            tracing::info!("screen probes: what is far off has the light of its own place and hour, none of the street's at the camera (LARP_PROBE_FAR=0 leaves it out)");
+        }
+        on
+    })
+}
+
 /// The programs: this frame's points, the cells, the levels.
 pub(super) struct Street([ID3D12PipelineState; 3]);
 
@@ -64,4 +80,4 @@ pub(super) fn made(device: &ID3D12Device, root: &ID3D12RootSignature, root_bytes
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

@@ -16,6 +16,8 @@ pub(super) struct Fake {
     on: OnList,
     recs: Mutex<Vec<Rec>>,
     by: Mutex<Vec<ThreadId>>,
+    /// The render phase the recording thread was in at each record.
+    phases: Mutex<Vec<Option<u32>>>,
     /// Four view slots of 128 bytes; a record's resource at +8.
     slots: *mut [[u64; 16]; 4],
 }
@@ -64,6 +66,7 @@ fn fake(paged: bool) -> &'static Fake {
         on: OnList::default(),
         recs: Mutex::new(Vec::new()),
         by: Mutex::new(Vec::new()),
+        phases: Mutex::new(Vec::new()),
         slots: Box::into_raw(Box::new([[0u64; 16]; 4])),
     }));
     *f.on.test_mode.lock().unwrap() = Some(paged);
@@ -161,7 +164,7 @@ pub(super) fn sink(this: This, op: &Op, ops: &Ops) {
             address,
             size,
         } => return crate::rootsize::learned(compute, address, size),
-        Op::Views { .. } => return,
+        Op::Views { .. } | Op::Phase(_) => return,
         Op::Reset {
             allocator,
             pipeline,
@@ -239,6 +242,9 @@ pub(super) fn sink(this: This, op: &Op, ops: &Ops) {
     };
     f.recs.lock().unwrap().push(rec);
     f.by.lock().unwrap().push(std::thread::current().id());
+    let phase = crate::slowframes::phase(None);
+    crate::slowframes::phase(phase);
+    f.phases.lock().unwrap().push(phase);
 }
 
 const JUNK: u64 = 0xABCD_0000_0000_0000;
@@ -343,6 +349,56 @@ fn whole(paged: bool, script: impl Fn(&Fake)) -> Vec<Rec> {
     f.recs()
 }
 
+/// The title runs phase `id` on this thread, as [`crate::phases::begin`] with the switch on.
+fn in_phase(id: u32, f: impl FnOnce()) {
+    let phase = crate::phases::begin(id);
+    note_phase();
+    f();
+    drop(phase);
+    note_phase();
+}
+
+#[test]
+fn a_list_is_recorded_in_the_phase_it_was_written_in() {
+    let f = fake(true);
+    let draw = |n: usize| (0..n).for_each(|_| call(f, 3));
+    let none = std::iter::repeat_n(None, 3);
+    in_phase(67, || {
+        begin(f, 0x77);
+        draw(2);
+        // A phase within the phase, and the rest of the one around it.
+        in_phase(45, || draw(3));
+        draw(1);
+        // A look at the host side records what was so far; the rest is still the phase's.
+        settle(f.this(), &f.on);
+        draw(300);
+        close(f);
+    });
+    submit(f);
+    let of = |id, n| std::iter::repeat_n(Some(id), n);
+    let want: Vec<_> = of(67, 3).chain(of(45, 3)).chain(of(67, 1 + 300 + 1)).collect();
+    assert_eq!(*f.phases.lock().unwrap(), want);
+    // The next list, outside of any, is in none; one begun in a phase that began before it is.
+    f.phases.lock().unwrap().clear();
+    begin(f, 0x77);
+    draw(1);
+    close(f);
+    submit(f);
+    assert_eq!(*f.phases.lock().unwrap(), none.collect::<Vec<_>>());
+    f.phases.lock().unwrap().clear();
+    in_phase(21, || {
+        for _ in 0..2 {
+            begin(f, 0x77);
+            draw(1);
+            close(f);
+        }
+    });
+    submit(f);
+    assert_eq!(*f.phases.lock().unwrap(), of(21, 6).collect::<Vec<_>>());
+    // The thread itself is in none of them.
+    assert_eq!(crate::slowframes::phase(None), None);
+}
+
 fn one_list(n: usize) -> impl Fn(&Fake) {
     move |f: &Fake| {
         begin(f, 0x77);
@@ -383,6 +439,22 @@ fn paged_lists_record_what_unpaged_lists_record() {
     one_list(600)(f);
     same(&f.recs(), &want, "paged");
     assert!(!f.on.pending());
+}
+
+/// The title's thread alone knows whose pass a depth target is set in: told at the call, by that
+/// thread, and not again by whoever records the list.
+#[test]
+fn a_depth_target_is_named_at_the_call_in_its_pass() {
+    let f = fake(true);
+    crate::keptatlas::told();
+    begin(f, 0x77);
+    // (Calls 5 and 6 of the script: the targets, a depth clear.)
+    crate::keptatlas::drawing(|| calls(f, 5..7));
+    calls(f, 5..7);
+    close(f);
+    submit(f);
+    let (targets, clear) = (f.handle(2), f.handle(3));
+    assert_eq!(crate::keptatlas::told(), [(targets, true), (clear, true), (targets, false), (clear, false)]);
 }
 
 #[test]
