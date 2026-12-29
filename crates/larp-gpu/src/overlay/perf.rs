@@ -101,14 +101,26 @@ pub fn toggle() {
     let now = Instant::now();
     // Under the sampler's lock, so that a panel being made as it is hidden
     // is not shown after.
-    let mut sampler = sampler::lock();
+    let sampler = sampler::lock();
     let mut pressed = PRESSED.lock().unwrap_or_else(|e| e.into_inner());
-    let was = view();
-    let to = next(was, *pressed, now);
-    if to == was {
+    let to = next(view(), *pressed, now);
+    *pressed = Some(now);
+    change(sampler, to);
+}
+
+/// Shows what `value` asks for, as [`parse_start`] reads it, at once (the settings menu's row).
+pub fn show_as(value: &str) {
+    let sampler = sampler::lock();
+    // As one that is there from the start: the next F9 hides it.
+    *PRESSED.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    change(sampler, parse_start(value));
+}
+
+/// The view from now on, under the sampler's lock.
+fn change(mut sampler: std::sync::MutexGuard<'static, Option<sampler::Sampler>>, to: View) {
+    if to == view() {
         return;
     }
-    *pressed = Some(now);
     VIEW.store(number(to), Ordering::Release);
     CHANGES.fetch_add(1, Ordering::AcqRel);
     *sampler = None;
@@ -201,6 +213,18 @@ mod ladder_tests {
     fn a_quick_double_tap_brings_up_the_full_panel() {
         assert_eq!(next(View::Compact, Some(at(1000)), at(1060)), View::Full);
         assert_eq!(next(View::Compact, Some(at(1000)), at(1250)), View::Full);
+    }
+
+    #[test]
+    fn the_menus_row_shows_at_once_and_the_next_press_hides_it() {
+        show_as("compact");
+        assert_eq!(view(), View::Compact);
+        toggle();
+        assert_eq!(view(), View::Off);
+        show_as("1");
+        assert_eq!(view(), View::Full);
+        show_as("0");
+        assert_eq!(view(), View::Off);
     }
 
     #[test]

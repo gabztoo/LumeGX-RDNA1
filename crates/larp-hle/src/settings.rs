@@ -1158,6 +1158,7 @@ pub fn load(path: PathBuf) {
     };
     // What this session started with, before any change in the menu.
     loaded.launch = restore::read(&loaded);
+    menu::read_perf_pad(&loaded);
     *state() = Some(loaded);
     larp_gpu::on_presenter_message(Some(presenter_message));
 }

@@ -538,6 +538,19 @@ pub(crate) fn restart(command: std::process::Command) -> NotRestarted {
     finish()
 }
 
+/// Ends this process as [`restart`] does, with nothing started after it. Returns only where a save
+/// was still being written after [`SAVE_DEADLINE`]: the game then goes on.
+pub(crate) fn quit() {
+    let Some(saves) = super::xgamesave::hold(SAVE_DEADLINE) else {
+        tracing::warn!("quit: a save is still being written; the game goes on");
+        return;
+    };
+    std::mem::forget(saves);
+    end_by(END_DEADLINE);
+    super::gameinput::shutdown();
+    finish()
+}
+
 /// How long this process may take over its last work, with a new one waiting for it.
 const END_DEADLINE: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 20 });
 
@@ -723,6 +736,10 @@ mod tests {
             "restart" | "restart hangs" | "restart saves" => {
                 note("old", &format!("{:?}", restart(again())));
             }
+            "quit" | "quit hangs" | "quit saves" => {
+                quit();
+                note("old", "goes on");
+            }
             "restart nowhere" => {
                 let failed = matches!(restart(nowhere()), NotRestarted::Failed(_));
                 let goes_on = super::super::xgamesave::hold(SAVE_DEADLINE).is_some();
@@ -757,7 +774,7 @@ mod tests {
         let ran = start.elapsed();
         let read = |name: &str| std::fs::read_to_string(dir.join(name)).ok().filter(|t| !t.is_empty());
         // The new one is no child of ours: it is waited for by what it leaves, where one is to come.
-        let comes = !role.contains("nowhere") && role != "restart saves";
+        let comes = !role.contains("nowhere") && role != "restart saves" && !role.starts_with("quit");
         let until = Instant::now() + Duration::from_secs(if comes { 30 } else { 1 });
         while read("new").is_none() && Instant::now() < until {
             std::thread::sleep(Duration::from_millis(20));
@@ -786,6 +803,15 @@ mod tests {
         let (said, ran) = played("relaunch saves");
         assert_eq!(said, [None, Some("went on".to_owned()), None]);
         assert!(ran >= RELAUNCH_SAVE_DEADLINE, "the title's own waits longer for the save: {ran:?}");
+    }
+
+    #[test]
+    fn a_game_that_is_quit_ends_with_none_after_it_and_not_with_a_save_half_written() {
+        assert_eq!(played("quit").0, [None, None, None]);
+        let (said, ran) = played("quit hangs");
+        assert_eq!(said, [None, None, None]);
+        assert!(ran >= END_DEADLINE, "its last work had its time: {ran:?}");
+        assert_eq!(played("quit saves").0, [Some("goes on".to_owned()), None, None]);
     }
 
     /// F10's goes on in the old game, which has a note for it; the title's own has no game left.

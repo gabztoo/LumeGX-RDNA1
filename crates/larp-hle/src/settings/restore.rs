@@ -156,7 +156,11 @@ pub(super) fn run(s: &mut State, kind: Kind) -> String {
             Some(text) => extra::set_unlisted(s, i, text),
             None => failed = extra::keep(s, i, to).err().or(failed),
         }
-        later += 1;
+        if extra::STARTS[i].key == extra::PERF_OVERLAY {
+            now += 1;
+        } else {
+            later += 1;
+        }
     }
     if let Some(console) = &plan.console {
         menu::set_value(s, "console", console.as_deref());
