@@ -28,6 +28,7 @@ mod profiles;
 mod rdnative;
 mod services;
 mod support;
+mod sky; mod paint; mod coast; mod cyber_noir; mod icy;
 mod settings; mod settings_check;
 mod steam;
 mod steam_art;
