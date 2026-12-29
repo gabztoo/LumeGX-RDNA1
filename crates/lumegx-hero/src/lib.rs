@@ -33,6 +33,8 @@ pub mod hero;
 pub mod light;
 pub mod logo;
 pub mod motion;
+pub mod new_year;
+pub mod new_year_greetings;
 
 pub use assets::{AssetError, HeroAssets};
 #[cfg(feature = "wgpu")]
