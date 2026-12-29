@@ -120,6 +120,11 @@ fn by(product: Option<&str>, version: Option<[u16; 4]>) -> String {
     }
 }
 
+/// The version in `file`'s version resource.
+pub fn file_version(file: &Path) -> Option<[u16; 4]> {
+    resource(file).1
+}
+
 /// The product name and the version in `file`'s version resource.
 fn resource(file: &Path) -> (Option<String>, Option<[u16; 4]>) {
     use std::os::windows::ffi::OsStrExt;
