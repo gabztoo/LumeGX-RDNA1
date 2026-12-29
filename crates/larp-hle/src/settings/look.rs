@@ -3704,7 +3704,7 @@ mod tests {
         crate::settings::SMALL_CARD.set(true);
         let mut faults: Vec<String> = Vec::new();
         let mut seen = std::collections::HashSet::new();
-        for lang in ["en", "de", "zh-CN"] {
+        for lang in ["en", "de", "es", "fr", "pl", "pt-BR", "tr", "zh-CN", "zh-TW"] {
             larp_core::i18n::initialize(Some(lang));
             for text in ["small", "xlarge"] {
                 let mut s = crate::settings::test_state();
