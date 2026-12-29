@@ -1479,6 +1479,7 @@ dependencies = [
  "larp-game",
  "larp-net",
  "lumegx_hero",
+ "opus-pure",
  "rodio",
  "serde",
  "serde_json",

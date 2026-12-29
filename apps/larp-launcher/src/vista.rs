@@ -953,7 +953,7 @@ impl App {
             // The sound starts with the intro's first frame; the songs are scheduled behind it.
             // Quiet by default: the slider's 60 % is about a fifth of full for the songs. The intro
             // sound goes by the same switch and slider.
-            let mut audio = crate::launcher_audio::LauncherAudio::start(intro_gain(&self.s), music_gain(&self.s));
+            let mut audio = crate::launcher_audio::LauncherAudio::start(intro_gain(&self.s), music_gain(&self.s), u32::MAX);
             // Nor over a game that runs already (`poll` has looked by now).
             if !self.s.on("music") || self.game_was_running {
                 audio.mute_music_now();
