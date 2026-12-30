@@ -246,7 +246,7 @@ fn update_now(root: &paths::Root) -> i32 {
         }
     };
     println!("installed {}, latest {}", root.version, release.version_text());
-    if !update::newer_stable(&root.version, release.version) {
+    if !release.newer(&root.version) {
         if release.version_text() != root.version || !recovery::damaged(root) {
             println!("up to date");
             return 0;
@@ -255,7 +255,7 @@ fn update_now(root: &paths::Root) -> i32 {
     }
     let progress: update::Progress = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
     match update::install(root, &release, &progress) {
-        Ok(()) => {
+        Ok(_) => {
             println!("updated to {}", release.version_text());
             0
         }

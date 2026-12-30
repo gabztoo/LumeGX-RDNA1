@@ -44,13 +44,33 @@ pub struct Root {
     pub layer: Option<Layer>,
     /// A release folder (`bin\larp.exe` beside the launcher): updates are offered.
     pub packaged: bool,
+    /// The launcher with nothing of LumeGX beside it (its file alone, moved or downloaded): a release can be
+    /// put in this folder, but only where the player asks for it.
+    pub alone: bool,
     pub version: String,
 }
 
 impl Root {
     pub fn find() -> Root {
         let dir = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf)).unwrap_or_else(|| PathBuf::from("."));
-        Root::at(&dir)
+        Root::here(&dir)
+    }
+    /// The folder `dir` of a launcher that runs.
+    pub fn here(dir: &Path) -> Root {
+        Root::at(dir).or_alone()
+    }
+    /// As a release folder with nothing in it yet, where there is none of a release here. (Not a build tree: that
+    /// has a VERSION above it.)
+    fn or_alone(mut self) -> Root {
+        let free = ["bin", "LICENSE", "LEIA-ME.txt", "controls.example.ini", "vcruntime140.dll"].iter().all(|f| !self.dir.join(f).exists());
+        if self.layer.is_none() && !self.packaged && self.version == "0.0.0" && free {
+            (self.packaged, self.alone) = (true, true);
+        }
+        self
+    }
+    /// What is installed, as it is named to the player.
+    pub fn installed(&self) -> String {
+        if self.alone { "LumeGX".to_owned() } else { format!("LumeGX {}", self.version.replace("-beta.", " beta ")) }
     }
 
     pub fn at(dir: &Path) -> Root {
@@ -83,7 +103,7 @@ impl Root {
             .and_then(|t| t.lines().next().map(|l| l.trim().to_owned()))
             .filter(|v| !v.is_empty())
             .unwrap_or_else(|| "0.0.0".to_owned());
-        Root { dir: dir.to_path_buf(), layer, packaged, version }
+        Root { dir: dir.to_path_buf(), layer, packaged, alone: false, version }
     }
 
     pub fn ini(&self) -> PathBuf {
@@ -395,6 +415,9 @@ pub fn game_running() -> bool {
     };
     let (starting, mut helpers) = known();
     let running = larp_processes();
+    // The tests can be run beside a game that is played: its process is named to them.
+    #[cfg(test)]
+    let running: Vec<_> = running.into_iter().filter(|(id, _)| std::env::var("LUMEGX_TEST_BESIDE").ok() != Some(id.to_string())).collect();
     let (still_starting, more) = known();
     let starting = starting || still_starting;
     helpers.extend(more);
@@ -679,6 +702,66 @@ fn pick_file(title:&str,name:&str,save:bool,extension:&str,pattern:&str)->Option
     Some(PathBuf::from(String::from_utf16_lossy(&file[..len])))
 }
 
+/// The PC's drives, by their top folder (`C:\`): disks, sticks and network ones, no disc drives.
+pub fn drives() -> Vec<PathBuf> {
+    use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives};
+    const REMOVABLE: u32 = 2;
+    const FIXED: u32 = 3;
+    const REMOTE: u32 = 4;
+    // SAFETY: no arguments.
+    let there = unsafe { GetLogicalDrives() };
+    (0..26u8)
+        .filter(|i| there & (1 << i) != 0)
+        .map(|i| format!("{}:\\", char::from(b'A' + i)))
+        // SAFETY: a terminated path.
+        .filter(|top| matches!(unsafe { GetDriveTypeW(wide(top).as_ptr()) }, REMOVABLE | FIXED | REMOTE))
+        .map(PathBuf::from)
+        .collect()
+}
+
+/// The user's desktop, downloads and documents, wherever Windows has them.
+pub fn usual_folders() -> Vec<PathBuf> {
+    use windows_sys::Win32::System::Com::CoTaskMemFree;
+    use windows_sys::Win32::UI::Shell::{FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads, SHGetKnownFolderPath};
+    [FOLDERID_Desktop, FOLDERID_Downloads, FOLDERID_Documents]
+        .iter()
+        .filter_map(|id| {
+            let mut at = std::ptr::null_mut();
+            // SAFETY: a known folder's id; the text it gives is read to its end and freed once, as
+            // is asked for on failure too.
+            unsafe {
+                let ok = SHGetKnownFolderPath(id, 0, std::ptr::null_mut(), &mut at) == 0 && !at.is_null();
+                let path = ok.then(|| {
+                    let len = (0..).take_while(|&i| *at.add(i) != 0).count();
+                    PathBuf::from(String::from_utf16_lossy(std::slice::from_raw_parts(at, len)))
+                });
+                CoTaskMemFree(at as *const _);
+                path
+            }
+        })
+        .filter(|p| p.is_dir())
+        .collect()
+}
+
+/// `path` as Explorer names it, in Windows' language: `Downloads`, `Games (D:)`.
+pub fn shown_name(path: &Path) -> Option<String> {
+    use windows_sys::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+    use windows_sys::Win32::UI::Shell::{SHFILEINFOW, SHGFI_DISPLAYNAME, SHGetFileInfoW};
+    // SAFETY: COM for this thread, let go of only if taken here; a terminated path and a structure
+    // of the size given.
+    unsafe {
+        let com = CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32) >= 0;
+        let mut info: SHFILEINFOW = std::mem::zeroed();
+        let ok = SHGetFileInfoW(wide_path(path).as_ptr(), 0, &mut info, std::mem::size_of::<SHFILEINFOW>() as u32, SHGFI_DISPLAYNAME) != 0;
+        if com {
+            CoUninitialize();
+        }
+        let name = info.szDisplayName;
+        let len = name.iter().position(|&c| c == 0).unwrap_or(name.len());
+        (ok && len > 0).then(|| String::from_utf16_lossy(&name[..len]))
+    }
+}
+
 /// The folder the user picks (Windows' folder dialog), starting at `start` if it exists.
 pub fn pick_folder(title: &str, start: &str) -> Option<PathBuf> {
     use windows_sys::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree};
@@ -730,6 +813,11 @@ pub fn pick_folder(title: &str, start: &str) -> Option<PathBuf> {
 
 /// A Unix time as the user's short date and time (as .NET's `g` format gives it).
 pub fn local_time(unix: i64) -> String {
+    local_date_time(unix).map_or_else(|| unix.to_string(), |(date, time)| format!("{date} {time}"))
+}
+
+/// The two apart.
+pub fn local_date_time(unix: i64) -> Option<(String, String)> {
     use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
     use windows_sys::Win32::Globalization::{DATE_SHORTDATE, GetDateFormatEx, GetTimeFormatEx, TIME_NOSECONDS};
     use windows_sys::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
@@ -740,16 +828,16 @@ pub fn local_time(unix: i64) -> String {
     // SAFETY: sized structures; the user's locale by a null name.
     unsafe {
         if FileTimeToSystemTime(&ft, &mut utc) == 0 || SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc, &mut local) == 0 {
-            return unix.to_string();
+            return None;
         }
         let mut date = [0u16; 64];
         let mut time = [0u16; 64];
         let nd = GetDateFormatEx(std::ptr::null(), DATE_SHORTDATE, &local, std::ptr::null(), date.as_mut_ptr(), 64, std::ptr::null());
         let nt = GetTimeFormatEx(std::ptr::null(), TIME_NOSECONDS, &local, std::ptr::null(), time.as_mut_ptr(), 64);
         if nd <= 1 || nt <= 1 {
-            return unix.to_string();
+            return None;
         }
-        format!("{} {}", String::from_utf16_lossy(&date[..nd as usize - 1]), String::from_utf16_lossy(&time[..nt as usize - 1]))
+        Some((String::from_utf16_lossy(&date[..nd as usize - 1]), String::from_utf16_lossy(&time[..nt as usize - 1])))
     }
 }
 
@@ -781,6 +869,25 @@ pub fn quiet(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The launcher's file alone in a folder: a release can be fetched to it. Not where some of one is, nor in a
+    /// build tree, which has a VERSION above it.
+    #[test]
+    fn a_launcher_on_its_own_can_fetch_a_release() {
+        let dir = std::env::temp_dir().join(format!("lumegx-alone-{}", std::process::id()));
+        let tree = dir.join("target").join("release");
+        std::fs::create_dir_all(&tree).unwrap();
+        std::fs::write(dir.join("holiday.jpg"), "x").unwrap();
+        let root = Root::at(&dir).or_alone();
+        assert!(root.packaged && root.alone && root.layer.is_none() && root.installed() == "LumeGX");
+        std::fs::write(dir.join("LICENSE"), "x").unwrap();
+        assert!(!Root::at(&dir).or_alone().packaged, "someone's file has a release file's name");
+        std::fs::remove_file(dir.join("LICENSE")).unwrap();
+        std::fs::write(dir.join("VERSION"), "2.0.0").unwrap();
+        let built = Root::at(&tree).or_alone();
+        assert!(!built.packaged && !built.alone && built.installed() == "LumeGX 2.0.0");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn a_folder_of_empty_folders_holds_no_files() {

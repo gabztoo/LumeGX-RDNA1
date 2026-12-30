@@ -2449,7 +2449,7 @@ impl App {
                 let release = release.clone();
                 crate::recovery::begin();
                 std::thread::spawn(move || {
-                    let _ = tx.send(update::install(&root, &release, &p).map(|()| Vec::new()).map_err(|e| format!("{e:#}")));
+                    let _ = tx.send(update::install(&root, &release, &p).map(|_| Vec::new()).map_err(|e| format!("{e:#}")));
                 });
             }
         }

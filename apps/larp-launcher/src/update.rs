@@ -5,48 +5,76 @@ use anyhow::{Context, ensure};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
-pub const VISTA: &str = "3.1.2";
-/// Vista's own update channel, off unless a build names its repository (`VISTA_RELEASE_REPO`).
-/// The launcher comes with every update of the game, which replaces it too, so it does not look
-/// for a release of its own: no release has ever carried one.
-pub const PUBLISHER: Option<&str> = option_env!("VISTA_RELEASE_REPO");
+pub const VISTA: &str = env!("LUMEGX_LAUNCHER_VERSION");
+/// The launcher's own update channel: where its releases are. By default the engine's repository,
+/// where a release tagged 3.x and up is the launcher's ([`own_channel`]) and carries
+/// `LumeGX-Vista-<version>.exe` with its `.sha256`; a build may name another repository
+/// (`VISTA_RELEASE_REPO`). So a fix of the launcher's does not wait for the next release of the
+/// game. An update of the game still brings the launcher it was built with, which then finds
+/// any newer one of its own here.
+pub const PUBLISHER: Option<&str> = Some(match option_env!("VISTA_RELEASE_REPO") {
+    Some(repo) => repo,
+    None => ENGINE,
+});
 pub type Progress = std::sync::Arc<std::sync::Mutex<String>>;
 type Base = (u32, u32, u32);
-type Rank = (Base, Option<u32>);
+/// Its numbers, what kind it is ([`PLAIN`], or one before it), and which of that kind.
+type Rank = ([u32; 4], u8, u32);
+const PLAIN: u8 = 3;
 
-pub fn version_of(text: &str) -> Option<Base> {
-    let mut p = text
-        .trim()
-        .strip_prefix('v')
-        .unwrap_or(text.trim())
-        .split('.');
-    let result = (
-        p.next()?.parse().ok()?,
-        p.next()?.parse().ok()?,
-        p.next()?.parse().ok()?,
-    );
-    p.next().is_none().then_some(result)
-}
-fn parse(s: &str) -> Option<Rank> {
-    let s = s.trim().strip_prefix('v').unwrap_or(s.trim());
-    let (base, beta) = match s.split_once("-beta.") {
-        Some((base, n)) => {
-            let b = n.parse::<u32>().ok()?;
-            if b == 0 || b.to_string() != n {
-                return None;
-            }
-            (base, Some(b))
+/// "1.0.18", or "1.0.18.1" for a fix of it. No zero before a number: a date is not a version.
+fn numbers(text: &str) -> Option<[u32; 4]> {
+    let mut all = [0; 4];
+    let mut count = 0;
+    for part in text.split('.') {
+        let n: u32 = part.parse().ok()?;
+        if n.to_string() != part {
+            return None;
         }
-        None => (s, None),
-    };
-    let v = version_of(base)?;
-    (format!("{}.{}.{}", v.0, v.1, v.2) == base).then_some((v, beta))
+        *all.get_mut(count)? = n;
+        count += 1;
+    }
+    (count >= 3).then_some(all)
 }
-fn rank(v: Rank) -> (Base, bool, u32) {
-    (v.0, v.1.is_none(), v.1.unwrap_or(0))
+/// A release's place among the others, from its tag as people write them: "v1.0.18", "1.0.18.1", "1.0.18-hotfix",
+/// "1.0.18_fix2", "1.0.18-beta.3". A fix comes after its version and before the next one. A word not known here is
+/// not guessed at: it may be a build for one tester ([`UNREAD`]).
+fn parse(s: &str) -> Option<Rank> {
+    let s = s.trim().to_ascii_lowercase();
+    let s = s.strip_prefix('v').unwrap_or(&s);
+    if s.len() > 40 || !s.bytes().all(|b| b.is_ascii_alphanumeric() || b".-_".contains(&b)) {
+        return None;
+    }
+    let (base, rest) = s.split_at(s.find(|c: char| !c.is_ascii_digit() && c != '.').unwrap_or(s.len()));
+    if rest.is_empty() {
+        return Some((numbers(base)?, PLAIN, 0));
+    }
+    let mut v = numbers(base.trim_end_matches('.'))?;
+    let rest = rest.trim_start_matches(['.', '-', '_']);
+    let (word, rest) = rest.split_at(rest.find(|c: char| !c.is_ascii_lowercase()).unwrap_or(rest.len()));
+    let rest = rest.trim_start_matches(['.', '-', '_']);
+    let n: u32 = if rest.is_empty() { 0 } else { rest.parse().ok()? };
+    match word {
+        "alpha" => Some((v, 0, n)),
+        "beta" | "b" | "pre" | "preview" | "prerelease" | "test" | "dev" | "nightly" => Some((v, 1, n)),
+        "rc" => Some((v, 2, n)),
+        "hotfix" | "hf" | "fix" | "bugfix" | "patch" | "p" | "rev" | "r" | "update" => {
+            v[3] = v[3].checked_add(n.max(1))?;
+            Some((v, PLAIN, 0))
+        }
+        // "1.0.18-2"
+        "" if n > 0 => {
+            v[3] = v[3].checked_add(n)?;
+            Some((v, PLAIN, 0))
+        }
+        _ => None,
+    }
 }
-pub fn newer_stable(installed: &str, stable: Base) -> bool {
-    parse(installed).is_some_and(|v| rank((stable, None)) > rank(v))
+/// The tags of the last list that no version was read from: they are offered to nobody, and `play.log` names them.
+static UNREAD: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+pub fn unread_note() -> Option<String> {
+    let tags = UNREAD.lock().ok()?;
+    (!tags.is_empty()).then(|| format!("launcher       releases whose tag is no version it knows, not offered: {}", tags.join(", ")))
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Release {
@@ -58,10 +86,16 @@ pub struct Release {
     pub body: String,
     pub bytes: u64,
     pub ready: bool,
+    /// Marked as a pre-release on its page, whatever its tag says.
+    pub pre: bool,
+    /// The SHA-256 of its package, where the list names it.
+    pub sum: String,
+    /// The version installed, whose package is another one now.
+    pub again: bool,
 }
 impl Release {
     pub fn version_text(&self) -> String {
-        self.tag.trim_start_matches('v').to_owned()
+        self.tag.trim_start_matches(['v', 'V']).to_owned()
     }
     pub fn name(&self) -> String {
         if self.vista {
@@ -82,18 +116,23 @@ impl Release {
         format!("{base}/{}/{}", self.tag, self.name())
     }
     pub fn beta(&self) -> bool {
-        self.tag.contains("-beta.")
+        self.pre || parse(&self.tag).is_some_and(|r| r.1 < PLAIN)
     }
     pub fn newer(&self, installed: &str) -> bool {
         parse(installed)
             .zip(parse(&self.tag))
-            .is_some_and(|(a, b)| rank(b) > rank(a))
+            .is_some_and(|(a, b)| b > a)
     }
 }
+/// Whether two names are one release's: "v1.0.18-hotfix" and "1.0.18-hotfix".
+pub fn same(a: &str, b: &str) -> bool {
+    let plain = |s: &str| s.trim().trim_start_matches(['v', 'V']).to_ascii_lowercase();
+    plain(a) == plain(b) || parse(a).zip(parse(b)).is_some_and(|(a, b)| a == b)
+}
 pub fn from_tag(tag: &str) -> Option<Release> {
-    let (version, _) = parse(tag)?;
+    let ([a, b, c, _], ..) = parse(tag)?;
     Some(Release {
-        version,
+        version: (a, b, c),
         tag: tag.trim().into(),
         vista: false,
         restore: None,
@@ -101,6 +140,9 @@ pub fn from_tag(tag: &str) -> Option<Release> {
         body: String::new(),
         bytes: 0,
         ready: true,
+        pre: false,
+        sum: String::new(),
+        again: false,
     })
 }
 pub fn release_of_tag(tag: &str) -> Option<Release> {
@@ -119,7 +161,7 @@ impl Catalog {
 /// The engine's repository.
 const ENGINE: &str = "gabztoo/LumeGX-RDNA1";
 
-/// In the shared repository Vista's tags are 3.x and up, the engine's below.
+/// In the shared repository the launcher's tags are 3.x and up, the engine's below.
 fn own_channel(r: &Release, vista: bool) -> bool {
     (r.version.0 >= 3) == vista
 }
@@ -127,16 +169,17 @@ fn own_channel(r: &Release, vista: bool) -> bool {
 fn decode(json: &str, vista: bool) -> anyhow::Result<Catalog> {
     let data: Vec<Value> = serde_json::from_str(json)?;
     let mut history = Vec::new();
+    let mut unread = Vec::new();
     for row in data {
         if row["draft"] == true {
             continue;
         }
-        let Some(mut item) = row["tag_name"].as_str().and_then(from_tag) else {
+        let tag = row["tag_name"].as_str().unwrap_or_default();
+        let Some(mut item) = from_tag(tag) else {
+            unread.push(tag.chars().filter(|c| !c.is_control()).take(60).collect::<String>());
             continue;
         };
-        if item.beta() != (row["prerelease"] == true) {
-            continue;
-        }
+        item.pre = row["prerelease"] == true;
         item.vista = vista;
         item.date = row["published_at"]
             .as_str()
@@ -155,15 +198,13 @@ fn decode(json: &str, vista: bool) -> anyhow::Result<Catalog> {
             .map(Vec::as_slice)
             .unwrap_or_default();
         let name = item.name();
-        item.bytes = assets
-            .iter()
-            .find(|a| a["name"] == name)
-            .and_then(|a| a["size"].as_u64())
-            .unwrap_or_default();
+        let package = assets.iter().find(|a| a["name"] == name);
+        item.bytes = package.and_then(|a| a["size"].as_u64()).unwrap_or_default();
+        item.sum = package.and_then(|a| a["digest"].as_str()?.strip_prefix("sha256:")).unwrap_or_default().to_ascii_lowercase();
         let checksum = format!("{name}.sha256");
         item.ready = item.bytes > 0 && assets.iter().any(|a| a["name"] == checksum);
-        // One repository for both channels: a Vista release lacks the engine's zip and an
-        // engine release lacks Vista's exe; neither is listed in the other channel.
+        // One repository for both channels: a launcher release lacks the engine's zip and an
+        // engine release lacks the launcher's exe; neither is listed in the other channel.
         let other_channel = assets.iter().any(|a| {
             a["name"].as_str().is_some_and(|n| n.starts_with("LumeGX-Vista-") && n.ends_with(".exe"))
         });
@@ -172,11 +213,14 @@ fn decode(json: &str, vista: bool) -> anyhow::Result<Catalog> {
         }
         history.push(item);
     }
+    if !vista && let Ok(mut all) = UNREAD.lock() {
+        *all = unread;
+    }
     // In the shared repository, whatever files a release has so far (see `own_channel`).
     if !vista || PUBLISHER.is_none_or(|p| p == ENGINE) {
         history.retain(|r| own_channel(r, vista));
     }
-    history.sort_by_key(|r| std::cmp::Reverse(parse(&r.tag).map(rank)));
+    history.sort_by_key(|r| std::cmp::Reverse(parse(&r.tag)));
     ensure!(!history.is_empty(), "GitHub · no compatible releases");
     Ok(Catalog {
         history,
@@ -185,7 +229,7 @@ fn decode(json: &str, vista: bool) -> anyhow::Result<Catalog> {
 }
 pub fn catalog(vista: bool, beta: bool) -> anyhow::Result<Catalog> {
     let repo = if vista {
-        PUBLISHER.context("Vista · offline")?
+        PUBLISHER.context("Launcher · offline")?
     } else {
         ENGINE
     };
@@ -210,7 +254,7 @@ fn atom(xml: &str, stable: Option<Release>, vista: bool) -> Catalog {
         let Some(mut item) = id.rsplit('/').next().and_then(from_tag) else {
             continue;
         };
-        if !item.beta() && !stable.as_ref().is_some_and(|s| item.version <= s.version) {
+        if !item.beta() && !stable.as_ref().is_some_and(|s| parse(&item.tag) <= parse(&s.tag)) {
             continue;
         }
         item.vista = vista;
@@ -228,11 +272,19 @@ fn atom(xml: &str, stable: Option<Release>, vista: bool) -> Catalog {
         r.ready = false;
         history.push(r)
     }
-    history.sort_by_key(|r| std::cmp::Reverse(parse(&r.tag).map(rank)));
+    history.sort_by_key(|r| std::cmp::Reverse(parse(&r.tag)));
     Catalog {
         history,
         fallback: true,
     }
+}
+/// The newest release of a channel that its own page does not call a pre-release, for when GitHub's "latest" is the
+/// other channel's. The list itself does not say it; `page` is a tag's page. Only a few are looked at.
+fn newest_stable(xml: &str, vista: bool, page: impl Fn(&str) -> Option<String>) -> Option<Release> {
+    let mut plain = atom(xml, from_tag(&format!("v{0}.{0}.{0}", u32::MAX)), vista).history;
+    plain.retain(|r| own_channel(r, vista) && !r.beta() && r.version.0 != u32::MAX);
+    plain.truncate(3);
+    plain.into_iter().find(|r| page(&r.tag).is_some_and(|p| p.contains(&format!("/releases/tag/{}\"", r.tag)) && !p.contains(">Pre-release<")))
 }
 fn public_feed(repo: &str, vista: bool, beta: bool) -> anyhow::Result<Catalog> {
     let base = format!("https://github.com/{repo}/releases");
@@ -248,7 +300,12 @@ fn public_feed(repo: &str, vista: bool, beta: bool) -> anyhow::Result<Catalog> {
     if beta {
         ensure!(xml.is_ok(), "GitHub · beta feed")
     }
-    let mut feed = atom(&xml.unwrap_or_default(), stable, vista);
+    let xml = xml.unwrap_or_default();
+    let stable = match stable {
+        Some(r) if !own_channel(&r, vista) => newest_stable(&xml, vista, |tag| larp_net::text(&format!("{base}/tag/{tag}")).ok()),
+        r => r,
+    };
+    let mut feed = atom(&xml, stable, vista);
     // The feed has no file lists.
     feed.history.retain(|r| own_channel(r, vista));
     let r = feed
@@ -287,7 +344,7 @@ pub fn latest() -> anyhow::Result<Option<Release>> {
     let data: Value = serde_json::from_str(&larp_net::text(RELEASE_API)?)?;
     Ok(data["tag_name"].as_str().and_then(release_of_tag).filter(|r| own_channel(r, false)))
 }
-pub fn install(root: &Root, release: &Release, progress: &Progress) -> anyhow::Result<()> {
+pub fn install(root: &Root, release: &Release, progress: &Progress) -> anyhow::Result<bool> {
     crate::recovery::install(root, release, progress)
 }
 
@@ -297,30 +354,58 @@ pub fn old_path(exe: &Path) -> PathBuf {
     PathBuf::from(s)
 }
 
-/// At the start: what an update left (the previous launcher renamed) and what the PowerShell
-/// launcher's folders kept after updates (they only add files), which antivirus programs flag.
+/// At the start: what an update left, the previous launcher renamed. (No script goes, whatever its name: it may be the
+/// player's.)
 pub fn tidy(root: &Root) {
     let me = root.dir.join(LAUNCHER_EXE);
     let _ = std::fs::remove_file(old_path(&me));
     crate::recovery::tidy(root);
-    if root.packaged && me.is_file() {
-        for leftover in ["launcher.ps1", "install-deps.ps1", "install-deps.cmd"] {
-            let _ = std::fs::remove_file(root.dir.join(leftover));
-        }
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// The game's update goes by the game's version alone: the launcher's releases, however much
+    /// higher their numbers, are neither offered for it nor in its way.
     #[test]
-    fn the_launcher_has_no_update_channel_of_its_own() {
-        // Unless the build itself names one: it comes with the game's updates.
-        assert_eq!(PUBLISHER, option_env!("VISTA_RELEASE_REPO"));
-        if option_env!("VISTA_RELEASE_REPO").is_none() {
-            assert!(catalog(true, false).is_err(), "nothing is asked of GitHub for the launcher");
-        }
+    fn the_games_update_is_not_held_by_the_launchers_version() {
+        let json = serde_json::json!([
+            {"tag_name":"v3.9.0","assets":[{"name":"LumeGX-Vista-3.9.0.exe","size":20},{"name":"LumeGX-Vista-3.9.0.exe.sha256"}]},
+            {"tag_name":"v1.0.15","assets":[{"name":"LumeGX-1.0.15.zip","size":30},{"name":"LumeGX-1.0.15.zip.sha256"},{"name":"LumeGX-Vista-3.2.0.exe","size":20}]},
+            {"tag_name":"v1.0.14","assets":[{"name":"LumeGX-1.0.14.zip","size":30},{"name":"LumeGX-1.0.14.zip.sha256"}]}
+        ])
+        .to_string();
+        let game = decode(&json, false).unwrap();
+        let r = game.candidate(false).unwrap();
+        assert_eq!((r.tag.as_str(), r.vista, r.ready, game.history.len()), ("v1.0.15", false, true, 2));
+        // Newer than the game installed, whatever the launcher's own version is.
+        assert!(r.newer("1.0.14") && !r.newer("1.0.15") && !r.newer(VISTA));
+        // And the launcher's own list has only its own.
+        let own = decode(&json, true).unwrap();
+        assert_eq!(own.history.iter().map(|r| r.tag.as_str()).collect::<Vec<_>>(), ["v3.9.0"]);
+    }
+
+    #[test]
+    fn the_launcher_looks_for_its_own_releases_in_the_engines_repository() {
+        // Unless the build names another one.
+        assert_eq!(PUBLISHER, Some(option_env!("VISTA_RELEASE_REPO").unwrap_or(ENGINE)));
+        // There a release is the launcher's by its tag and its executable, and the game's are not.
+        let json = serde_json::json!([
+            {"tag_name":"v9.2.2","assets":[{"name":"LumeGX-Vista-9.2.2.exe","size":20},{"name":"LumeGX-Vista-9.2.2.exe.sha256"}]},
+            {"tag_name":"v1.0.14","assets":[{"name":"LumeGX-1.0.14.zip","size":30},{"name":"LumeGX-1.0.14.zip.sha256"}]}
+        ])
+        .to_string();
+        let found = decode(&json, true).unwrap();
+        let r = found.candidate(false).unwrap();
+        assert!(r.vista && r.ready && r.newer(VISTA) && found.history.len() == 1);
+        assert_eq!(
+            r.zip_url(),
+            format!("https://github.com/{}/releases/download/v9.2.2/LumeGX-Vista-9.2.2.exe", PUBLISHER.unwrap())
+        );
+        // With none published yet, as now, there is nothing to offer and nothing is shown.
+        let none = serde_json::json!([{"tag_name":"v1.0.14","assets":[{"name":"LumeGX-1.0.14.zip","size":30},{"name":"LumeGX-1.0.14.zip.sha256"}]}]).to_string();
+        assert!(decode(&none, true).is_err());
     }
 
     #[test]
@@ -346,21 +431,20 @@ mod tests {
 
     #[test]
     fn stable_channel_respects_beta_versions() {
-        assert!(!newer_stable("1.0.8-beta.1", (1, 0, 7)));
-        assert!(newer_stable("1.0.8-beta.1", (1, 0, 8)));
-        assert!(newer_stable("1.0.8-beta.1", (1, 1, 0)));
-        assert!(!newer_stable("1.0.8", (1, 0, 8)));
-        assert!(!newer_stable("bad", (1, 1, 0)));
+        assert!(!from_tag("v1.0.7").unwrap().newer("1.0.8-beta.1"));
+        assert!(from_tag("v1.0.8").unwrap().newer("1.0.8-beta.1"));
+        assert!(from_tag("v1.1.0").unwrap().newer("1.0.8-beta.1"));
+        assert!(!from_tag("v1.0.8").unwrap().newer("1.0.8"));
+        assert!(!from_tag("v1.1.0").unwrap().newer("bad"));
         assert!(release_of_tag("v1.0.8-beta.1").is_none());
     }
 
 
     #[test]
     fn versions_and_tags() {
-        assert_eq!(version_of("v1.5.6"), Some((1, 5, 6)));
-        assert_eq!(version_of("1.10.0"), Some((1, 10, 0)));
-        assert_eq!(version_of("v2026.12.06.1"), None);
-        assert!(version_of("v1.5.6").unwrap() > version_of("1.5.5").unwrap());
+        assert_eq!(from_tag("v1.5.6").map(|r| r.version), Some((1, 5, 6)));
+        assert_eq!(from_tag("1.10.0").map(|r| r.version), Some((1, 10, 0)));
+        assert!(from_tag("v2026.12.06.1").is_none());
         let r = release_of_tag("v1.5.6").unwrap();
         assert_eq!(
             r.zip_url(),
@@ -380,6 +464,44 @@ mod channel_tests {
         assert!(!from_tag("v1.0.8-beta.2").unwrap().newer("1.0.8"));
         assert!(!from_tag("v1.0.7").unwrap().newer("1.0.8-beta.1"));
         assert!(from_tag("v1.0.8-beta.2/other").is_none());
+    }
+
+    #[test]
+    fn a_fix_is_read_however_its_tag_is_written() {
+        // In their order; those of one line are the same step.
+        let order: [&[&str]; 8] = [
+            &["1.0.18-alpha"],
+            &["1.0.18-beta.2", "1.0.18-beta2", "v1.0.18b2"],
+            &["1.0.18-rc.1"],
+            &["1.0.18", "V1.0.18"],
+            &["1.0.18.1", "1.0.18-hotfix", "v1.0.18-Hotfix.1", "1.0.18_fix", "1.0.18-1", "1.0.18.patch1"],
+            &["1.0.18.2", "1.0.18-hotfix2", "1.0.18.1-hotfix"],
+            &["1.0.19-beta.1"],
+            &["1.0.19"],
+        ];
+        for (i, tags) in order.iter().enumerate() {
+            for tag in *tags {
+                let r = from_tag(tag).unwrap_or_else(|| panic!("{tag}"));
+                assert_eq!(r.beta(), i < 3 || i == 6, "{tag}");
+                for (k, others) in order.iter().enumerate() {
+                    others.iter().for_each(|other| assert_eq!(r.newer(other), i > k, "{tag} over {other}"));
+                }
+            }
+        }
+        for tag in ["1.0.18-debug", "1.0.18-for-someone", "1.0.18-hotfix/x", "1.0.18-hotfix-final", "1.0", "1.0.18.1.1", "1.0.18-", "1.0.18.", "latest", ""] {
+            assert!(from_tag(tag).is_none(), "{tag}");
+        }
+        assert_eq!(from_tag("v1.0.18-hotfix").unwrap().name(), "LumeGX-1.0.18-hotfix.zip");
+    }
+
+    #[test]
+    fn the_list_says_what_is_a_pre_release_and_names_a_package_by_its_sum() {
+        let json = r#"[{"tag_name":"v1.0.19","prerelease":true},{"tag_name":"v1.0.18-hotfix","assets":[{"name":"LumeGX-1.0.18-hotfix.zip","size":20,"digest":"sha256:ABCD"},{"name":"LumeGX-1.0.18-hotfix.zip.sha256"}]},{"tag_name":"v1.0.18"},{"tag_name":"v1.0.18-debug"}]"#;
+        let c = decode(json, false).unwrap();
+        let fix = c.candidate(false).unwrap();
+        assert!(fix.tag == "v1.0.18-hotfix" && fix.ready && fix.sum == "abcd" && fix.newer("1.0.18"));
+        assert_eq!(c.candidate(true).unwrap().tag, "v1.0.19");
+        assert_eq!(c.history.len(), 3, "the one not read is not offered");
     }
 
     #[test]
@@ -417,6 +539,31 @@ mod atom_tests {
         assert_eq!(cat.history.len(), 2);
         assert_eq!(cat.candidate(false).unwrap().tag, "v1.0.8");
         assert_eq!(cat.candidate(true).unwrap().date, "2026-12-13");
+    }
+
+    /// GitHub's "latest" may be the launcher's: a version of LumeGX is stable then only if its own page says so.
+    #[test]
+    fn a_pre_release_with_a_plain_tag_is_not_taken_for_stable() {
+        let xml = "<entry><id>repo/v4.0.0</id></entry><entry><id>repo/v1.0.19</id></entry><entry><id>repo/v1.0.18</id></entry><entry><id>repo/v1.0.18-beta.1</id></entry>";
+        let page = |tag: &str| {
+            let sign = if tag == "v1.0.19" { "<span>Pre-release</span>" } else { "" };
+            Some(format!("<a href=\"/repo/releases/tag/{tag}\">{tag}</a>{sign}"))
+        };
+        assert_eq!(newest_stable(xml, false, page).unwrap().tag, "v1.0.18");
+        assert_eq!(newest_stable(xml, true, page).unwrap().tag, "v4.0.0");
+        let cat = atom(xml, newest_stable(xml, false, page), false);
+        assert_eq!(cat.candidate(false).unwrap().tag, "v1.0.18");
+        // No page, or one of something else: none is said to be stable.
+        assert!(newest_stable(xml, false, |_| None).is_none() && newest_stable(xml, false, |_| Some("Sorry".into())).is_none());
+    }
+
+    #[test]
+    #[ignore = "explicit public feed test"]
+    fn github_pages_say_what_is_a_pre_release() {
+        let xml = "<entry><id>repo/v1.0.17</id></entry>";
+        let page = |tag: &str| larp_net::text(&format!("https://github.com/{ENGINE}/releases/tag/{tag}")).ok();
+        assert_eq!(newest_stable(xml, false, page).unwrap().tag, "v1.0.17");
+        assert!(newest_stable(xml, false, |_| page("v1.0.9-beta.1").map(|p| p.replace("v1.0.9-beta.1", "v1.0.17"))).is_none());
     }
 
     #[test]
