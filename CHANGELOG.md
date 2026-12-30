@@ -3,6 +3,13 @@
 Changes of this fork (`iceboerg00/larp-amd`) on top of [gamingwithhomie/larp](https://github.com/gamingwithhomie/larp).
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Streaming
+
+#### Fixed
+- **An SSD that is a dynamic disk is read as an SSD.** Windows does not say of a volume on a dynamic disk whether its drive seeks, so LumeGX took it for a drive it cannot tell and read each of the game's files one read at a time, as on a hard disk; `LARP_DSTORAGE_DIRECT` did nothing there either. LumeGX now asks the disks the volume lies on, and the log says once that it did. The log's `files on a drive that seeks: ..., not known: ...` shows what a PC's drive counted as before. Seen on one PC with the game on a dynamic SATA SSD, where the world, its textures and animations came in late. One run of each there, the same three minutes from the start into the world: a read took 1.3 ms at the drive instead of 2.2, and in the second and third minutes a read waited for a worker 348 and 33 ms instead of 785 and 79. The first minute, the load itself, waited as long as before. A long play session is not measured yet.
+
 ## [1.0.17] - 2026-12-28
 
 ### Stability

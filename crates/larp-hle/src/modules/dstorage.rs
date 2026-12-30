@@ -46,12 +46,14 @@ use larp_gpu::mips::Destination;
 
 mod deflate;
 mod destinations;
+mod drive;
 mod past_cache;
 mod readmem;
 mod stats;
 mod store;
 mod trace;
 
+use drive::seek_penalty;
 use stats::{Phase, Served, Stamp};
 
 use super::xasync::{E_INVALIDARG, E_NOTIMPL, E_PENDING};
@@ -413,67 +415,6 @@ impl File {
         }
         Some(out[skip..skip + size].to_vec())
     }
-}
-
-/// Whether the drive under `file` pays for seeks (a spinning disk), where
-/// reads side by side could cost more seeks than they save. `None` if the
-/// host can't tell.
-fn seek_penalty(file: &std::fs::File) -> Option<bool> {
-    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
-    use windows_sys::Win32::Storage::FileSystem::{
-        CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFinalPathNameByHandleW, OPEN_EXISTING, VOLUME_NAME_GUID,
-    };
-    use windows_sys::Win32::System::IO::DeviceIoControl;
-    use windows_sys::Win32::System::Ioctl::{
-        DEVICE_SEEK_PENALTY_DESCRIPTOR, IOCTL_STORAGE_QUERY_PROPERTY, PropertyStandardQuery, STORAGE_PROPERTY_QUERY,
-        StorageDeviceSeekPenaltyProperty,
-    };
-    // `\\?\Volume{...}\the\path`: the volume is the part before the 4th `\`.
-    let mut path = vec![0u16; 512];
-    loop {
-        // SAFETY: `path` holds `path.len()` characters.
-        let n = unsafe {
-            GetFinalPathNameByHandleW(file.as_raw_handle(), path.as_mut_ptr(), path.len() as u32, VOLUME_NAME_GUID)
-        } as usize;
-        match n {
-            0 => return None,
-            n if n >= path.len() => path.resize(n + 1, 0),
-            n => break path.truncate(n),
-        }
-    }
-    let end = path.iter().enumerate().filter(|&(_, &c)| c == u16::from(b'\\')).nth(3)?.0;
-    path.truncate(end);
-    path.push(0);
-    // SAFETY: a NUL-terminated path; no access is asked, only queries.
-    let handle = unsafe {
-        CreateFileW(path.as_ptr(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE, std::ptr::null(), OPEN_EXISTING, 0, std::ptr::null_mut())
-    };
-    if handle == INVALID_HANDLE_VALUE {
-        return None;
-    }
-    // SAFETY: a handle we just opened and nobody else owns; closed on drop.
-    let volume = unsafe { std::fs::File::from_raw_handle(handle) };
-    let query = STORAGE_PROPERTY_QUERY {
-        PropertyId: StorageDeviceSeekPenaltyProperty,
-        QueryType: PropertyStandardQuery,
-        AdditionalParameters: [0],
-    };
-    let mut answer = DEVICE_SEEK_PENALTY_DESCRIPTOR::default();
-    let mut size = 0u32;
-    // SAFETY: both buffers are the sizes passed; the call is synchronous.
-    let ok = unsafe {
-        DeviceIoControl(
-            volume.as_raw_handle(),
-            IOCTL_STORAGE_QUERY_PROPERTY,
-            (&raw const query).cast(),
-            size_of_val(&query) as u32,
-            (&raw mut answer).cast(),
-            size_of_val(&answer) as u32,
-            &mut size,
-            std::ptr::null_mut(),
-        )
-    };
-    (ok != 0 && size as usize >= size_of_val(&answer)).then_some(answer.IncursSeekPenalty)
 }
 
 static FILE_VTABLE: Methods<8> = Methods([
