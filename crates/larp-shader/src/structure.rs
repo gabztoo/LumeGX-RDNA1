@@ -87,8 +87,8 @@ impl Atom {
 pub struct Bools {
     /// (variable, low, high); nodes 0 and 1 are the constants.
     nodes: Vec<(u32, Bool, Bool)>,
-    unique: Map<(u32, Bool, Bool), Bool>,
-    memo: Map<(Bool, Bool, Bool), Bool>,
+    unique: Unique,
+    memo: Memo,
     atoms: Vec<Atom>,
     /// Reverse-postorder index of the block that defines each atom.
     born: Vec<usize>,
@@ -128,6 +128,102 @@ impl Hasher for Fx {
     }
 }
 
+/// Where three small numbers go in a table: near the place of others whose newest node (the larger
+/// of `a` and `b`) is near, as nodes are made and asked for close to those made last, and what lies
+/// together is read together. Spread over the whole table instead, each look waits for memory.
+fn place(a: u32, b: u32, c: u32) -> usize {
+    /// Places over which those with the same newest node are spread.
+    const NEAR: usize = 1 << 10;
+    let mix = (u64::from(a) | u64::from(b) << 32).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        ^ u64::from(c).wrapping_mul(0xd6e8_feb8_6659_fd93);
+    (a.max(b) as usize * 4) ^ ((mix ^ mix >> 32) as usize & (NEAR - 1))
+}
+
+/// The nodes of [`Bools`] by what they hold: at each place a node's number (0, a constant, for none)
+/// beside bits of its hash, so that a place says of nearly every other node that it is not the one
+/// asked for. Most of a large program's translation went to waiting for the memory of the map this
+/// was: seventeen bytes a node, where here a look takes one place, and the node once found.
+#[derive(Debug, Clone, Default)]
+struct Unique(Vec<[u32; 2]>);
+
+impl Unique {
+    fn mark((v, lo, hi): (u32, Bool, Bool)) -> u32 {
+        let mix = (u64::from(lo.0) | u64::from(hi.0) << 32) ^ u64::from(v).wrapping_mul(0xd6e8_feb8_6659_fd93);
+        (mix.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32) as u32
+    }
+
+    fn get(&self, nodes: &[(u32, Bool, Bool)], node: (u32, Bool, Bool)) -> Option<Bool> {
+        let (last, mark) = (self.0.len().checked_sub(1)?, Self::mark(node));
+        let (mut at, mut step) = (place(node.1.0, node.2.0, node.0) & last, 0);
+        while self.0[at][1] != 0 {
+            let [other, n] = self.0[at];
+            if other == mark && nodes[n as usize] == node {
+                return Some(Bool(n));
+            }
+            // (ever longer steps, which come to every place and soon leave a crowded part)
+            step += 1;
+            at = (at + step) & last;
+        }
+        None
+    }
+
+    /// `nodes` has a new last node.
+    fn added(&mut self, nodes: &[(u32, Bool, Bool)]) {
+        let mut from = nodes.len() - 1;
+        if 2 * nodes.len() > self.0.len() {
+            self.0 = vec![[0; 2]; (4 * nodes.len()).next_power_of_two().max(256)];
+            from = 2;
+        }
+        let last = self.0.len() - 1;
+        for n in from..nodes.len() {
+            let (v, lo, hi) = nodes[n];
+            let (mut at, mut step) = (place(lo.0, hi.0, v) & last, 0);
+            while self.0[at][1] != 0 {
+                step += 1;
+                at = (at + step) & last;
+            }
+            self.0[at] = [Self::mark(nodes[n]), n as u32];
+        }
+    }
+}
+
+/// Results of [`Bools::ite`], the last at each place: one that is gone is worked out again, to the
+/// same node (all it is made of are there), so what is kept changes no result and makes no node.
+/// A copy begins empty.
+#[derive(Debug, Default)]
+struct Memo(Vec<[u32; 4]>);
+
+impl Clone for Memo {
+    fn clone(&self) -> Memo {
+        Memo::default()
+    }
+}
+
+impl Memo {
+    /// Places it has at most (16 MB).
+    const MOST: usize = 1 << 20;
+
+    fn get(&self, (f, g, h): (Bool, Bool, Bool)) -> Option<Bool> {
+        let kept = self.0.get(place(f.0, g.0, h.0) & self.0.len().wrapping_sub(1))?;
+        (kept[..3] == [f.0, g.0, h.0]).then_some(Bool(kept[3]))
+    }
+
+    /// (`nodes`: how many there are, by which it grows)
+    fn insert(&mut self, (f, g, h): (Bool, Bool, Bool), r: Bool, nodes: usize) {
+        if self.0.len() < nodes.min(Self::MOST) {
+            let new = vec![[0; 4]; (2 * nodes).next_power_of_two().clamp(256, Self::MOST)];
+            for kept in std::mem::replace(&mut self.0, new) {
+                if kept[0] != 0 {
+                    let at = place(kept[0], kept[1], kept[2]) & (self.0.len() - 1);
+                    self.0[at] = kept;
+                }
+            }
+        }
+        let at = place(f.0, g.0, h.0) & (self.0.len() - 1);
+        self.0[at] = [f.0, g.0, h.0, r.0];
+    }
+}
+
 const TERMINAL: u32 = u32::MAX;
 const MAX_NODES: usize = 1 << 21;
 /// Case splits [`Bools::meet`] makes before it gives up.
@@ -149,8 +245,8 @@ impl Bools {
                 (TERMINAL, Bool::FALSE, Bool::FALSE),
                 (TERMINAL, Bool::TRUE, Bool::TRUE),
             ],
-            unique: Map::default(),
-            memo: Map::default(),
+            unique: Unique::default(),
+            memo: Memo::default(),
             atoms: Vec::new(),
             born: Vec::new(),
             ids: Map::default(),
@@ -173,7 +269,7 @@ impl Bools {
         Bools {
             nodes: self.nodes.clone(),
             unique: self.unique.clone(),
-            memo: Map::default(),
+            memo: Memo::default(),
             atoms: self.atoms.clone(),
             born: self.born.clone(),
             ids: self.ids.clone(),
@@ -244,7 +340,7 @@ impl Bools {
         if lo == hi {
             return lo;
         }
-        if let Some(&b) = self.unique.get(&(v, lo, hi)) {
+        if let Some(b) = self.unique.get(&self.nodes, (v, lo, hi)) {
             return b;
         }
         if self.nodes.len() >= MAX_NODES {
@@ -254,7 +350,7 @@ impl Bools {
         }
         let b = Bool(self.nodes.len() as u32);
         self.nodes.push((v, lo, hi));
-        self.unique.insert((v, lo, hi), b);
+        self.unique.added(&self.nodes);
         b
     }
 
@@ -276,7 +372,22 @@ impl Bools {
         if (g, h) == (Bool::TRUE, Bool::FALSE) {
             return f;
         }
-        if let Some(&r) = self.memo.get(&(f, g, h)) {
+        // The same and with its sides exchanged, and `f` where it holds: the same nodes are made in
+        // the same order, and the results of one serve the other.
+        let (f, g, h) = if h == Bool::FALSE {
+            if f == g {
+                return f;
+            }
+            (f.min(g), f.max(g), h)
+        } else if g == Bool::TRUE {
+            if f == h {
+                return f;
+            }
+            (f.min(h), g, f.max(h))
+        } else {
+            (f, g, h)
+        };
+        if let Some(r) = self.memo.get((f, g, h)) {
             return r;
         }
         let top = |b: Bool| self.nodes[b.0 as usize].0;
@@ -285,7 +396,7 @@ impl Bools {
         let lo = self.ite(f0, g0, h0);
         let hi = self.ite(f1, g1, h1);
         let r = self.mk(v, lo, hi);
-        self.memo.insert((f, g, h), r);
+        self.memo.insert((f, g, h), r, self.nodes.len());
         r
     }
 
@@ -405,6 +516,8 @@ impl Bools {
     }
 
     pub(crate) fn implies(&mut self, a: Bool, b: Bool) -> bool {
+        // (The nodes this makes count: how many there are decides where the table is full, and with
+        // that what a large program is translated to.)
         let nb = self.not(b);
         self.and(a, nb) == Bool::FALSE
     }
@@ -1877,10 +1990,18 @@ impl<'a> Lanes<'a> {
         if let Some(&entry) = self.order.first() {
             cond[entry] = Bool::TRUE;
         }
+        // (by block: when its condition last changed and when it was last worked out, the steps
+        // counted; one whose edges bring what they brought then stays as it is)
+        let (mut step, mut changed_at, mut done_at) = (1usize, vec![0usize; n], vec![0usize; n]);
         for _ in 0..MAX_ROUNDS {
             let mut changed = false;
             for i in 1..self.order.len() {
                 let s = self.order[i];
+                step += 1;
+                if done_at[s] != 0 && self.incoming[s].iter().all(|&(q, _)| changed_at[q] < done_at[s]) {
+                    continue;
+                }
+                done_at[s] = step;
                 let mut c = Bool::FALSE;
                 for k in 0..self.incoming[s].len() {
                     let (q, taken) = self.incoming[s][k];
@@ -1892,6 +2013,7 @@ impl<'a> Lanes<'a> {
                 }
                 if c != cond[s] {
                     cond[s] = c;
+                    changed_at[s] = step;
                     changed = true;
                 }
             }
@@ -1929,6 +2051,49 @@ fn check_reducible(p: &Program, order: &[usize], index: &[usize]) -> Result<(), 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The tables of nodes and results change no function: each is what its truth table says, equal
+    /// ones are one node, and work done again (its results gone from the memo) makes no new one.
+    #[test]
+    fn tables_keep_one_node_for_each_function() {
+        const ATOMS: u64 = 7;
+        let mut seed = 11;
+        let (mut b, all) = functions(ATOMS, 600, &mut seed);
+        // (its bit `lanes` for each setting of the atoms)
+        fn holds(b: &Bools, f: Bool, lanes: u32) -> bool {
+            match b.nodes[f.0 as usize] {
+                (TERMINAL, ..) => f == Bool::TRUE,
+                (v, lo, hi) => holds(b, if lanes >> v & 1 != 0 { hi } else { lo }, lanes),
+            }
+        }
+        let table = |b: &Bools, f| (0..1u32 << ATOMS).filter(|&l| holds(b, f, l)).fold(0u128, |t, l| t | 1 << l);
+        let tables: Vec<u128> = all.iter().map(|&f| table(&b, f)).collect();
+        let mut nodes: Vec<_> = b.nodes[2..].to_vec();
+        nodes.sort_unstable();
+        nodes.dedup();
+        assert_eq!(nodes.len(), b.nodes.len() - 2, "a node is there twice");
+        for i in 0..all.len() {
+            let j = (i * 31 + 7) % all.len();
+            assert_eq!(all[i] == all[j], tables[i] == tables[j]);
+            assert_eq!(b.implies(all[i], all[j]), tables[i] & !tables[j] == 0);
+            let (and, or, xor) = (b.and(all[i], all[j]), b.or(all[i], all[j]), b.xor(all[i], all[j]));
+            assert_eq!([and, or, xor].map(|f| table(&b, f)), [tables[i] & tables[j], tables[i] | tables[j], tables[i] ^ tables[j]]);
+            let made = b.nodes.len();
+            b.memo = Memo::default();
+            assert_eq!([b.and(all[j], all[i]), b.or(all[j], all[i]), b.xor(all[i], all[j])], [and, or, xor]);
+            assert_eq!(b.nodes.len(), made, "work done again made a node");
+        }
+    }
+
+    /// Many nodes with the same newest node crowd one part of the table: all are found.
+    #[test]
+    fn crowded_nodes_are_found() {
+        let mut b = Bools::new();
+        let atoms: Vec<Bool> = (0..20_000).map(|k| b.atom(Atom::Constant(k), 0)).collect();
+        assert_eq!(b.nodes.len(), 20_002);
+        assert!((0..20_000).all(|k| b.atom(Atom::Constant(k), 0) == atoms[k as usize]));
+        assert_eq!(b.nodes.len(), 20_002);
+    }
 
     /// A table of `n` atoms and functions of them made at random.
     fn functions(n: u64, count: usize, seed: &mut u64) -> (Bools, Vec<Bool>) {
