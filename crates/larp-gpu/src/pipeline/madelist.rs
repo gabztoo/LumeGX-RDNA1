@@ -8,8 +8,9 @@
 //!
 //! - It is good for one build, driver and set of settings that change a pipeline ([`stamp`]).
 //!   Settings that change none do not belong there: each would cost its player the list at the
-//!   next start. For any other, and for a file that does not read whole, a start does as it did
-//!   without a list, and writes a new one.
+//!   next start. Each such set has a file of its own ([`name_of`]), so that a player who changes the
+//!   light or the driver and then goes back finds the list of before. Where there is none, and for a
+//!   file that does not read whole, a start does as it did without a list, and writes a new one.
 //! - What is made anyway (all that draws and dispatches of earlier runs asked for) and one in
 //!   [`SAMPLE`] of the rest have their names worked out as ever and compared. One that differs
 //!   voids the list ([`voided`]): what it passed over is looked at again the long way.
@@ -25,9 +26,12 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
-/// The file beside the blobs: [`TAG`], the stamp, the number of entries, the entries by key (each
+/// The files beside the blobs begin and end with these, their stamp's first digits between them
+/// ([`name_of`]). In each: [`TAG`], the stamp, the number of entries, the entries by key (each
 /// its key and its names), and the first 16 bytes of a hash of all before them.
-const FILE: &str = "made-pipelines.bin";
+const FILE: [&str; 2] = ["made-pipelines", ".bin"];
+/// Lists kept, those written last: two lights with two drivers. Each has some 4 MB.
+const LISTS: usize = 4;
 const TAG: &[u8; 8] = b"LGXMADE1";
 const HEAD: usize = 8 + 32 + 4;
 const ENTRY: usize = 16 * 3;
@@ -130,7 +134,7 @@ fn list() -> &'static List {
         if std::env::var("LARP_MADE_LIST").is_ok_and(|v| v.trim() == "0" || v.trim().eq_ignore_ascii_case("off")) {
             return list;
         }
-        let (Some(file), Some(stamp)) = (file(), stamp()) else {
+        let Some((file, stamp)) = stamp().and_then(|stamp| Some((file(&stamp)?, stamp))) else {
             list.said = "off: no cache folder, or a test switch that needs every pipeline looked at";
             return list;
         };
@@ -157,8 +161,30 @@ fn opened(read: std::io::Result<Vec<u8>>, stamp: &[u8; 32]) -> (&'static str, Ve
     }
 }
 
-fn file() -> Option<PathBuf> {
-    super::blobs::entries().map(|dir| dir.join(FILE))
+fn file(stamp: &[u8; 32]) -> Option<PathBuf> {
+    super::blobs::entries().map(|dir| dir.join(name_of(stamp)))
+}
+
+/// The name of the list good for `stamp`. (Its whole stamp is in the file, and decides.)
+fn name_of(stamp: &[u8; 32]) -> String {
+    let [begin, end] = FILE;
+    format!("{begin}-{}{end}", &blake3::Hash::from_bytes(*stamp).to_hex()[..16])
+}
+
+/// Deletes the lists beside `file`, just written, but for the [`LISTS`] written last. One that goes, or cannot, costs little:
+/// the next start it was good for looks at each pipeline again.
+fn tidy(file: &Path) {
+    let [begin, end] = FILE;
+    let Some(files) = file.parent().and_then(|dir| std::fs::read_dir(dir).ok()) else { return };
+    let mut others: Vec<_> = files
+        .flatten()
+        .filter(|f| f.file_name().to_str().is_some_and(|n| n.starts_with(begin) && n.ends_with(end)) && f.path() != file)
+        .filter_map(|f| Some((f.metadata().ok().filter(|m| m.is_file())?.modified().ok()?, f.path())))
+        .collect();
+    others.sort_unstable_by(|a, b| b.cmp(a));
+    for (_, old) in others.iter().skip(LISTS - 1) {
+        let _ = std::fs::remove_file(old);
+    }
 }
 
 /// What the names follow from beside the title's pipelines: this program itself (its bytes: the
@@ -340,7 +366,8 @@ pub(super) fn save(end: bool) {
     if !(unsaved() || end && CHANGED.load(Relaxed)) {
         return;
     }
-    let (list, Some(file)) = (list(), file()) else { return };
+    let list = list();
+    let Some(file) = file(&list.stamp) else { return };
     CHANGED.store(false, Relaxed);
     SAVED.store(true, Relaxed);
     let entries = {
@@ -349,7 +376,10 @@ pub(super) fn save(end: bool) {
         joined(old, worked_out.as_ref())
     };
     match write(&file, &encode(&list.stamp, &entries)) {
-        Ok(()) => tracing::info!(entries = entries.len(), "pipelines: the list of what is made is written for the next start"),
+        Ok(()) => {
+            tidy(&file);
+            tracing::info!(entries = entries.len(), "pipelines: the list of what is made is written for the next start");
+        }
         Err(e) => tracing::warn!(error = %e, "pipelines: the list of what is made is not written, the next start looks at each"),
     }
 }
@@ -485,12 +515,51 @@ mod tests {
     #[test]
     fn it_is_written_over_the_old_one() {
         let dir = std::env::temp_dir().join(format!("lumegx-made-list-{}", std::process::id()));
-        let file = dir.join(FILE);
+        let file = dir.join(name_of(&[1; 32]));
         for entries in [some(), some()[..1].to_vec()] {
             write(&file, &encode(&[1; 32], &entries)).unwrap();
             assert_eq!(decode(&std::fs::read(&file).unwrap()).unwrap().1, entries);
         }
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// One light, the other, and back: the third start finds the first's list as it was.
+    #[test]
+    fn each_set_of_settings_keeps_its_own_list() {
+        let dir = std::env::temp_dir().join(format!("lumegx-made-lists-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let at = |stamp: &[u8; 32]| dir.join(name_of(stamp));
+        let start = |stamp: &[u8; 32]| opened(std::fs::read(at(stamp)), stamp).0;
+        let save = |stamp: &[u8; 32], age: u64| {
+            write(&at(stamp), &encode(stamp, &some())).unwrap();
+            let when = std::time::SystemTime::now() - std::time::Duration::from_secs(age);
+            std::fs::File::options().write(true).open(at(stamp)).unwrap().set_modified(when).unwrap();
+            tidy(&at(stamp));
+        };
+        let (traced, simple) = ([1; 32], [2; 32]);
+        assert_eq!(start(&traced), "none yet");
+        save(&traced, 90);
+        assert_eq!(start(&simple), "none yet");
+        save(&simple, 80);
+        assert_eq!((start(&traced), start(&simple)), ("read", "read"));
+        // A list under another's name is still not taken.
+        std::fs::copy(at(&traced), at(&[3; 32])).unwrap();
+        assert_eq!(start(&[3; 32]), "of another build, driver or setting, written anew");
+        std::fs::remove_file(at(&[3; 32])).unwrap();
+        // The list of a build before this, and a blobs' folder and another file, which are not touched.
+        let old = dir.join(FILE.concat());
+        std::fs::write(&old, b"old").unwrap();
+        std::fs::File::options().write(true).open(&old).unwrap().set_modified(std::time::UNIX_EPOCH).unwrap();
+        std::fs::create_dir(dir.join("ab")).unwrap();
+        std::fs::write(dir.join("host-driver.txt"), b"other").unwrap();
+        for (n, age) in [(3, 70), (4, 60)] {
+            save(&[n; 32], age);
+        }
+        assert!(!old.exists() && start(&traced) == "read", "the four written last are kept");
+        save(&[5; 32], 50);
+        assert_eq!([1, 2, 3, 4, 5].map(|n| start(&[n; 32]) == "read"), [false, true, true, true, true]);
+        assert!(dir.join("ab").is_dir() && dir.join("host-driver.txt").exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

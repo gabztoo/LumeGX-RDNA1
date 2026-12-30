@@ -4899,11 +4899,7 @@ impl<'a> Lower<'a> {
         // write by the thread's number: past the end, over what lies behind. So the threads
         // leave before the first ballot, load or store. None of the four has a group barrier.
         // Never do this to arbitrary compute code. (0: a dispatch by groups, all threads run.)
-        if matches!(
-            super::by_hash::current_hash(),
-            0xcaa7_8b8c_a62b_c3d6 | 0x2891_8b71_50a7_aad5 | 0x4ddd_6f97_02fa_b2a7 | 0x5062_bc7a_48e8_42f8
-        ) && lowered_walks()
-        {
+        if super::light::BUILDER_BY_THREADS.contains(&super::by_hash::current_hash()) && lowered_walks() {
             let entry = self.s.entry;
             let count = self.host_word(RootType::Other(super::shader::USER_BOX_THREADS), 0, 0);
             let x = self.s.m.i32(0);

@@ -121,6 +121,14 @@ pub fn revisions_digest() -> String {
     digest_of(EPOCH, &active())
 }
 
+/// [`revisions_digest`] of the paths taken with either light: for the programs that are not
+/// [`super::light::by_light`].
+pub fn shared_revisions_digest() -> String {
+    let mut shared = active();
+    shared.retain(|(name, _)| !super::light::REVISIONS.contains(name));
+    digest_of(EPOCH, &shared)
+}
+
 fn digest_of(epoch: u32, active: &[(&str, u32)]) -> String {
     let mut hash = blake3::Hasher::new();
     hash.update(b"larp-shader epoch and revisions\0");

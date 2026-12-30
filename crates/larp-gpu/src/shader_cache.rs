@@ -19,6 +19,11 @@
 //! sources ([`keyed_by`]); with the revisions some kept translations are
 //! made again and compared ([`spot_check`]).
 //!
+//! A program whose translation is the same with either of the two lights (`crate::twolights`,
+//! `larp_shader::emit::light::by_light`) is kept once for both, under a key without what the light
+//! sets ([`Build::shared`]): the first start with the other light translates only the rest. The
+//! check tool verifies that they are the same.
+//!
 //! Every form of a translation the layer asks for is one [`Form`]: the
 //! runtime, the check tool and the spot check make each by [`Form::make`].
 //! An entry ([`Entry`]) keeps with the translation the facts of the
@@ -109,8 +114,9 @@ pub(crate) fn counts() -> (u64, u64) {
 /// slot and the end of the title's slots there (the caller probes them
 /// first), the wave forms, the BVH fences, the heap index forms, the
 /// programs marked non-uniform, every `LARP_` switch a translation reads
-/// (`larp_shader::SWITCHES`) and the clean-up passes.
-fn host_values(hash: &mut blake3::Hasher) {
+/// (`larp_shader::SWITCHES`) and the clean-up passes. Without `light`: but for what the light of
+/// the run sets (`larp_shader::emit::light`).
+fn host_values(hash: &mut blake3::Hasher, light: bool) {
     hash.update(env!("CARGO_PKG_VERSION").as_bytes());
     hash.update(&larp_shader::emit::loop_limit().to_le_bytes());
     // So are the view heap's null slot (it differs by host GPU) and the
@@ -128,7 +134,7 @@ fn host_values(hash: &mut blake3::Hasher) {
         // (pixel programs read inputs of ours where the host has no barycentrics)
         u8::from(larp_shader::emit::host_barycentrics()),
         // (structure walks stay walks where the host has no ray queries)
-        u8::from(larp_shader::emit::host_ray_queries()),
+        if light { u8::from(larp_shader::emit::host_ray_queries()) } else { u8::MAX },
     ]);
     // And the widest waves the host runs: a host of 64-lane waves retries
     // with the 32-lane forms what does not translate for 64.
@@ -141,7 +147,7 @@ fn host_values(hash: &mut blake3::Hasher) {
     // So are the switches a translation reads: without them here a
     // run with a translator switch set is served the translations an
     // earlier run of the same executable cached with the switch unset.
-    for name in larp_shader::SWITCHES {
+    for name in larp_shader::SWITCHES.iter().filter(|&&name| light || name != larp_shader::emit::light::SWITCH) {
         hash.update(name.as_bytes());
         hash.update(b"=");
         if let Some(value) = std::env::var_os(name) {
@@ -181,10 +187,10 @@ fn host_values(hash: &mut blake3::Hasher) {
         u8::from(larp_shader::emit::nest_limit()),
     ]);
     // (nothing where it is off, so those keys stay as they were)
-    if larp_shader::emit::lowered_walks() {
+    if light && larp_shader::emit::lowered_walks() {
         hash.update(b"LARP_RT_LOWERED=1");
     }
-    if larp_shader::emit::node_reads() {
+    if light && larp_shader::emit::node_reads() {
         hash.update(b"LARP_NODE_READS=1 by program");
     }
     if larp_shader::emit::legacy_mul_plain() {
@@ -222,7 +228,16 @@ fn host_values(hash: &mut blake3::Hasher) {
 /// epoch and revisions for them (`larp_shader::emit::key`).
 pub(crate) fn host_signature() -> String {
     let mut hash = blake3::Hasher::new();
-    host_values(&mut hash);
+    host_values(&mut hash, true);
+    hash.finalize().to_hex().to_string()
+}
+
+/// [`host_signature`] of what does not follow from the light.
+#[cfg(test)]
+pub(crate) fn shared_signature() -> String {
+    let mut hash = blake3::Hasher::new();
+    hash.update(larp_shader::emit::key::shared_revisions_digest().as_bytes());
+    host_values(&mut hash, false);
     hash.finalize().to_hex().to_string()
 }
 
@@ -277,8 +292,14 @@ fn stale_mark(key: &[u8; 32]) -> Option<PathBuf> {
     Some(DIR.get()?.join(format!("stale-translations-{}.txt", &hex[..16])))
 }
 
-/// The key by revisions ([`build`]), for the stale mark.
+/// The key by revisions ([`build`]) that both lights share, for the stale mark: it stands for both.
 static REVISIONS_KEY: OnceLock<[u8; 32]> = OnceLock::new();
+
+/// What identifies this translator, for a program made another way with the other light, and for one that is not.
+struct Build {
+    by_light: [u8; 32],
+    shared: [u8; 32],
+}
 
 /// What identifies this translator: the translation settings it runs with
 /// ([`host_values`]) and either its epoch and revisions, verified by the
@@ -287,8 +308,8 @@ static REVISIONS_KEY: OnceLock<[u8; 32]> = OnceLock::new();
 /// are not among them, each program's key takes its own, [`key_of`]) with
 /// this file's code likewise (the entries' encoding,
 /// `LARP_SHADER_CACHE_SOURCE` from `build.rs`): [`keyed_by`].
-fn build() -> &'static [u8; 32] {
-    static BUILD: OnceLock<[u8; 32]> = OnceLock::new();
+fn build() -> &'static Build {
+    static BUILD: OnceLock<Build> = OnceLock::new();
     BUILD.get_or_init(|| {
         let limit = larp_shader::emit::loop_limit();
         if limit != larp_shader::emit::DEFAULT_LOOP_LIMIT {
@@ -299,24 +320,31 @@ fn build() -> &'static [u8; 32] {
         }
         crate::descriptor::host::probe_view_limit();
         let revisions = larp_shader::emit::key::revisions_digest();
-        let by_revisions = {
+        let key = |light: bool, name: &[u8], parts: &dyn Fn(&mut blake3::Hasher)| {
             let mut hash = blake3::Hasher::new();
-            hash.update(b"translator by revisions\0");
-            hash.update(revisions.as_bytes());
-            host_values(&mut hash);
+            hash.update(name);
+            if !light {
+                hash.update(b"either light\0");
+            }
+            parts(&mut hash);
+            host_values(&mut hash, light);
             *hash.finalize().as_bytes()
         };
-        let by_sources = {
-            let mut hash = blake3::Hasher::new();
-            hash.update(b"translator by sources\0");
+        let by_revisions = |light: bool| {
+            let shared = larp_shader::emit::key::shared_revisions_digest();
+            let revisions = if light { &revisions } else { &shared };
+            key(light, b"translator by revisions\0", &|hash| {
+                hash.update(revisions.as_bytes());
+            })
+        };
+        let by_sources = |hash: &mut blake3::Hasher| {
             for source in [larp_shader::SOURCES, env!("LARP_SHADER_CACHE_SOURCE")] {
                 hash.update(&(source.len() as u64).to_le_bytes());
                 hash.update(source.as_bytes());
             }
-            host_values(&mut hash);
-            *hash.finalize().as_bytes()
         };
-        let _ = REVISIONS_KEY.set(by_revisions);
+        let by_revisions = Build { by_light: by_revisions(true), shared: by_revisions(false) };
+        let _ = REVISIONS_KEY.set(by_revisions.shared);
         let signature = host_signature();
         tracing::info!(
             signature = &signature[..16],
@@ -334,7 +362,7 @@ fn build() -> &'static [u8; 32] {
             "shader cache: this host's translation settings (a profile of the check tool with this signature verifies \
              them)"
         );
-        let stale = stale_mark(&by_revisions).is_some_and(|p| p.exists());
+        let stale = stale_mark(&by_revisions.shared).is_some_and(|p| p.exists());
         let keyed = keyed_by(
             larp_shader::emit::key::manifest(),
             larp_shader::SOURCES,
@@ -360,7 +388,8 @@ fn build() -> &'static [u8; 32] {
                     why,
                     "shader cache: keyed by the translator's sources: a change to its code translates every shader again"
                 );
-                by_sources
+                let key = |light| key(light, b"translator by sources\0", &by_sources);
+                Build { by_light: key(true), shared: key(false) }
             }
         }
     })
@@ -808,31 +837,12 @@ pub(crate) fn translation(form: Form, container: &[u8]) -> Result<(HostShader, F
         let entry = make_entry(form, container, None)?;
         return entry.made.map(|shader| (shader, entry.facts)).map_err(|r| r.message);
     };
-    let key = key_of(
-        form,
-        build(),
-        larp_shader::emit::host_uses_wave32(),
-        larp_shader::emit::differs_by_diagnostics(container),
-        &larp_shader::emit::rules_for_code(container, None),
-        larp_shader::emit::learned_takes(container),
-        container,
-    );
-    let got = cache.get_or_insert_with(
-        &key,
-        |bytes| usable(bytes, container),
-        || {
-            let entry = make_entry(form, container, None).map_err(anyhow::Error::msg)?;
-            if let Err(refusal) = &entry.made {
-                anyhow::bail!("{}", refusal.message);
-            }
-            let bytes = {
-                let _zone = larp_tracy::zone!("shader cache: encode");
-                encode_entry(&entry)
-            };
-            Ok((entry, bytes))
-        },
-    );
-    let (entry, hit) = match got {
+    let diagnostics = larp_shader::emit::differs_by_diagnostics(container);
+    let rules = larp_shader::emit::rules_for_code(container, None);
+    let learned = larp_shader::emit::learned_takes(container);
+    let key = |build| key_of(form, build, larp_shader::emit::host_uses_wave32(), diagnostics, &rules, learned, container);
+    let entry = kept_or_made(cache, &key(&build().shared), &key(&build().by_light), form, container);
+    let (entry, hit) = match entry {
         Ok(got) => got,
         Err(e) => {
             MISSES.fetch_add(1, Ordering::Relaxed);
@@ -844,6 +854,35 @@ pub(crate) fn translation(form: Form, container: &[u8]) -> Result<(HostShader, F
         spot_check(form, container, &entry);
     }
     entry.made.map(|shader| (shader, entry.facts)).map_err(|r| r.message)
+}
+
+/// The entry of `form` of `container`, and whether it was kept: under the key both lights share or this light's own, in that
+/// order. One made now goes under the one its programs ask for (`larp_shader::emit::light::by_light`). Where neither has it,
+/// that is known only then: a hit decodes nothing. (An entry of a build that knew one key only is under this light's, which
+/// is as it was.)
+fn kept_or_made(cache: &Cache, shared: &CacheKey, by_light: &CacheKey, form: Form, container: &[u8]) -> anyhow::Result<(Entry, bool)> {
+    let usable = |bytes: &[u8]| usable(bytes, container);
+    if let Some(entry) = cache.get(shared, usable).or_else(|| cache.get(by_light, usable)) {
+        return Ok((entry, true));
+    }
+    let programs = native_programs(container);
+    let lit = programs.as_ref().map_or(true, |p| larp_shader::emit::light::by_light(p));
+    cache.get_or_insert_with(
+        if lit { by_light } else { shared },
+        usable,
+        || {
+            let facts = Facts::of(&programs.map_err(anyhow::Error::msg)?);
+            let entry = make_entry(form, container, Some(facts)).map_err(anyhow::Error::msg)?;
+            if let Err(refusal) = &entry.made {
+                anyhow::bail!("{}", refusal.message);
+            }
+            let bytes = {
+                let _zone = larp_tracy::zone!("shader cache: encode");
+                encode_entry(&entry)
+            };
+            Ok((entry, bytes))
+        },
+    )
 }
 
 /// The entries' converter: only its name and version, part of each key ([`key_of`]).
@@ -1356,6 +1395,36 @@ mod tests {
             assert_eq!(decode_entry(&[&b"VSH1"[..], &bytes[4..]].concat()), None);
             assert_eq!(decode_entry(&vec![0; bytes.len()]), None);
         }
+    }
+
+    /// An entry both lights share serves both; this light's own (also that of a build before) serves this one alone.
+    #[test]
+    fn an_entry_is_found_under_the_shared_key_or_this_lights_own() {
+        let root = std::env::temp_dir().join(format!("larp-shader-lights-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let container = b"no program in it";
+        let key = |build: u8| key_of(Form::Ordinary, &[build; 32], false, false, &[2; 32], false, container);
+        let (shared, traced, simple) = (key(1), key(2), key(3));
+        let facts = facts(HwStage::Cs);
+        let rules = larp_shader::emit::rules_for_code(container, facts.code);
+        let entry = |dxil: &[u8]| Entry { facts: facts.clone(), rules, made: Ok(shader(dxil)) };
+        let cache = Cache::open(&root).unwrap();
+        let keep = |key: &CacheKey, e: &Entry| {
+            cache.get_or_insert_with(key, |_| None::<()>, || Ok(((), encode_entry(e)))).unwrap();
+            assert!(cache.flush(std::time::Duration::from_secs(10)));
+        };
+        let start = |own: &CacheKey| kept_or_made(&cache, &shared, own, Form::Ordinary, container);
+        // (Nothing kept: it is made, which this container is not to be.)
+        assert!(start(&traced).is_err());
+        keep(&traced, &entry(b"traced"));
+        assert_eq!(start(&traced).unwrap(), (entry(b"traced"), true));
+        assert!(start(&simple).is_err(), "never the other light's");
+        keep(&shared, &entry(b"both"));
+        for own in [&traced, &simple] {
+            assert_eq!(start(own).unwrap(), (entry(b"both"), true));
+        }
+        drop(cache);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// A hit's facts are its entry's, with nothing decoded (the container here holds no
