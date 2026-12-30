@@ -5,6 +5,7 @@
 //! until everything is let go after it closes, the title is given no pad
 //! or keyboard input. Drawn by `larp_gpu::overlay`.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use larp_game::settings::{Page, Target, When};
@@ -30,6 +31,25 @@ pub const FIRST_PERSON: u32 = 0x200;
 pub const RESET: u32 = 0x400;
 /// Every option of the tab back to its default, asked first (Y on a pad, F).
 pub const RESET_ALL: u32 = 0x800;
+
+/// The title's pause menu row (`crate::pauserow`) was chosen: the next poll opens the menu.
+static ASKED: AtomicBool = AtomicBool::new(false);
+
+/// Asks for the menu to open at the next poll of the input, as F10 opens it. From any thread: the row is chosen
+/// on a thread of the title's, which must not wait for the menu's state.
+pub fn ask_open() {
+    ASKED.store(true, Ordering::Release);
+}
+
+/// What a poll makes of the menu being `open`: `toggled` (F10 or the pad's chord, pressed) switches it, `asked`
+/// (the pause menu row) opens it and leaves an open one as it is. `None` for no change.
+fn opening(open: bool, toggled: bool, asked: bool) -> Option<bool> {
+    match (toggled, asked) {
+        (true, _) => Some(!open),
+        (false, true) if !open => Some(true),
+        _ => None,
+    }
+}
 
 /// Whether the last press came from a pad (the new look shows its buttons).
 pub fn from_pad(pad: bool) {
@@ -411,6 +431,8 @@ fn post_close_step(
 /// stick/trigger drift), and `raw_vks` (currently held keyboard virtual keys).
 /// Returns true if the title is to get no input from this poll.
 pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
+    // Taken at every poll, so that a row chosen while the menu cannot open is not answered later.
+    let asked = ASKED.swap(false, Ordering::AcqRel);
     let mut guard = state();
     let Some(s) = guard.as_mut() else {
         return false;
@@ -541,16 +563,21 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
             show(s);
         }
     }
-    if pressed & TOGGLE != 0 {
-        if s.menu.open {
-            close(s);
-        } else {
+    // What chose the pause menu row (A, Enter, a click) is held already and is no press here; the title gets
+    // nothing from this poll on, so its pause menu stays as it is behind ours.
+    match opening(s.menu.open, pressed & TOGGLE != 0, asked) {
+        Some(true) => {
             s.menu.open = true;
             super::set_menu_open(true);
             s.menu.swallow = None;
             show(s);
+            return true;
         }
-        return true;
+        Some(false) => {
+            close(s);
+            return true;
+        }
+        None => {}
     }
     if !s.menu.open {
         let snapshot = s.menu.swallow.as_ref().map(|sw| (sw.actions, sw.pad_buttons));
@@ -1539,6 +1566,27 @@ fn show_classic(s: &State) {
         columns: COLUMNS,
         rows,
     });
+}
+
+#[cfg(test)]
+mod opening_tests {
+    use super::opening;
+
+    #[test]
+    fn f10_switches_the_menu_and_the_pause_row_only_opens_it() {
+        // F10, closed and open.
+        assert_eq!(opening(false, true, false), Some(true));
+        assert_eq!(opening(true, true, false), Some(false));
+        // The pause menu row: opens a closed menu, leaves an open one open.
+        assert_eq!(opening(false, false, true), Some(true));
+        assert_eq!(opening(true, false, true), None);
+        // Both in one poll: the key's press decides, as without the row.
+        assert_eq!(opening(true, true, true), Some(false));
+        assert_eq!(opening(false, true, true), Some(true));
+        // Neither.
+        assert_eq!(opening(false, false, false), None);
+        assert_eq!(opening(true, false, false), None);
+    }
 }
 
 #[cfg(test)]

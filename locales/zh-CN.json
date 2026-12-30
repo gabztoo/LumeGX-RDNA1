@@ -650,6 +650,7 @@
     "look.note.small_card.frame_generation": "此显卡的显存不足 7 GB。帧生成使用 FSR 时约占用 200 MB，使用 MVFG 时约占用 100 MB；其他方式也会占用一些显存。",
     "look.note.small_card.upscaler": "此显卡的显存不足 7 GB。1080p 起的原生模式和 1440p 起的质量模式占用的显存比帧生成更多。",
     "look.slider.steps_need_mvfg": "1.2x 等档位需要 MVFG：先开启此项，再把“{0}”设为 MVFG。",
+    "look.note.idle": "{0}为{1}时不使用。",
     "look.note.upscaler_back": "已重新启用超分辨率：帧生成需要它。",
     "look.value.game": "游戏默认",
     "look.value.dlss_or_fsr": "自动（DLSS 或 FSR）",

@@ -49,6 +49,10 @@ pub(super) struct Place {
     waits: std::cell::Cell<bool>,
     /// A render size was chosen and the player has not settled on it yet ([`settle`]).
     pub(super) unsettled: bool,
+    /// A row that has nothing to do as another option stands ([`idle_by`]) is listed all the same: for the
+    /// title's page ([`native_tab`]), which shows it greyed where this menu leaves it out, so that its tabs
+    /// are made of the same rows whatever is chosen.
+    whole: std::cell::Cell<bool>,
 }
 
 /// What a press of the mouse on a part of the picture is for.
@@ -242,14 +246,15 @@ fn untested_tab(key: &str) -> usize {
 /// The tabs with the rows that do something as the others stand.
 fn tabs(s: &State) -> Vec<Tab> {
     let mut tabs = all_tabs(s);
+    let whole = s.menu.look.whole.get();
     for t in &mut tabs {
         for section in &mut t.sections {
             section.items.retain(|i| match *i {
-                Item::Opt(o) => !hidden(s, &s.opts[o]),
+                Item::Opt(o) => !never_shown(&s.opts[o]) && (whole || idle_by(s, i).is_none()),
                 // (Fixed by the variable, the row above says the size.)
-                Item::Size(o) => !hidden(s, &s.opts[o]) && s.opts[o].env.is_none(),
+                Item::Size(o) => !never_shown(&s.opts[o]) && (whole || idle_by(s, i).is_none()) && s.opts[o].env.is_none(),
                 // Nothing for it to do with frame generation off, nor with XeSS's, for which the file has the layer's own off.
-                Item::Start(i) if super::extra::STARTS[i].key == super::extra::FG_QUEUE => is_on(s, "frame_generation") != Some(false),
+                Item::Start(i) if super::extra::STARTS[i].key == super::extra::FG_QUEUE => whole || is_on(s, "frame_generation") != Some(false),
                 // (One that is on stays in sight, with the note why it does nothing, until it is turned off.)
                 Item::Start(i) if super::extra::STARTS[i].key == super::extra::MFG_UNLOCKER => {
                     super::extra::nvidia() || super::extra::fixed(i) || !super::extra::is_default(s, i)
@@ -1613,15 +1618,46 @@ fn is_on(s: &State, key: &str) -> Option<bool> {
     Some(v != 0.0)
 }
 
-/// Whether the option has no row: nothing reads it, or it does nothing as the others stand or on
-/// this card.
-fn hidden(s: &State, opt: &super::Opt) -> bool {
+/// Of an option that does nothing as another stands, and so has no row in this menu: that other's key.
+fn waits_on(s: &State, opt: &super::Opt) -> Option<&'static str> {
+    match opt.def.key {
+        "upscaler_mode" | "upscaler_sharpening" if !upscaler_on(s) => Some("upscaler"),
+        "frame_generator" if is_on(s, "frame_generation") == Some(false) => Some("frame_generation"),
+        "motion_blur_scale" | "motion_blur_limit" if is_on(s, "motion_blur") == Some(false) => Some("motion_blur"),
+        "sync_interval" if is_on(s, "frame_rate") == Some(true) => Some("frame_rate"),
+        _ => None,
+    }
+}
+
+/// Of a row that has nothing to do as another option stands: that option's key. This menu has no such row;
+/// the title's page has it greyed ([`Place::whole`]).
+fn idle_by(s: &State, item: &Item) -> Option<&'static str> {
+    match *item {
+        Item::Opt(o) | Item::Size(o) => waits_on(s, &s.opts[o]),
+        Item::Start(i) if super::extra::STARTS[i].key == super::extra::FG_QUEUE && is_on(s, "frame_generation") == Some(false) => {
+            Some("frame_generation")
+        }
+        _ => None,
+    }
+}
+
+/// Why a row is idle, in words: the option it waits on and the value that has.
+fn idle_said(s: &State, by: &str) -> String {
+    let Some(opt) = opt_of(s, by) else { return String::new() };
+    let value = match &opt.env {
+        Some((text, _)) => text.clone(),
+        None => {
+            let picks = picks(opt);
+            picks.get(picked_of(opt, &picks)).map_or_else(String::new, |&pick| pick_text(opt, pick))
+        }
+    };
+    larp_core::i18n::format("look.note.idle", &[&menu::setting_label(opt.def), &value])
+}
+
+/// Whether the option has no row whatever the others are: nothing reads it, or it does nothing on this card.
+fn never_shown(opt: &super::Opt) -> bool {
     const AMD: u32 = 0x1002;
     match opt.def.key {
-        "upscaler_mode" | "upscaler_sharpening" => !upscaler_on(s),
-        "frame_generator" => is_on(s, "frame_generation") == Some(false),
-        "motion_blur_scale" | "motion_blur_limit" => is_on(s, "motion_blur") == Some(false),
-        "sync_interval" => is_on(s, "frame_rate") == Some(true),
         // (Shown too where a program beside the game, such as OptiScaler, makes the card pass
         // for NVIDIA's: it takes Reflex over.)
         "reflex" => larp_gpu::card_goes_as_nvidia() == Some(false),
@@ -1783,6 +1819,238 @@ pub(super) fn show(s: &State) -> bool {
         Some(picture)
     }));
     true
+}
+
+// ---------------------------------------------------------------- the title's own settings page
+
+/// How a part of a row's help reads, which this menu says with a colour or a weight.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Tone {
+    Plain,
+    /// What is said beside: the meter's title, where a figure is from, a value the row does not have.
+    Quiet,
+    /// A head, the meter's word, the value the row has.
+    Strong,
+    /// The meter's bars that count, and those that do not.
+    Accent,
+    Off,
+    /// Lighter on performance than the default, or than the value set.
+    Lighter,
+    /// Heavier.
+    Heavier,
+    /// A note: when a change is taken, what fixes the row.
+    Note,
+}
+
+impl Tone {
+    /// Its colour in this menu, where it is not the text's own, and whether it is heavy.
+    pub(crate) fn look(self) -> (Option<Rgb>, bool) {
+        match self {
+            Tone::Plain => (None, false),
+            Tone::Quiet => (Some(SUB), false),
+            Tone::Strong => (None, true),
+            Tone::Accent => (Some(ACCENT), true),
+            Tone::Off => (Some(SWITCH_OFF), true),
+            Tone::Lighter => (Some(meter::LIGHTER), false),
+            Tone::Heavier | Tone::Note => (Some(NOTE), false),
+        }
+    }
+}
+
+/// A row of a tab in words, as [`view`] shows it: for the title's own settings page (`crate::pausepage`).
+pub(crate) struct NativeRow {
+    /// The row's item, as [`native_id`] numbers it: the same for as long as the title runs.
+    pub(crate) id: u32,
+    pub(crate) label: String,
+    /// What the help at the right says of it, in lines of parts, each with how it reads: what it weighs on
+    /// performance, the help, the values there are to choose from, the notes.
+    pub(crate) about: Vec<Vec<(Tone, String)>>,
+    /// Of a row that is `fixed`: the note that says why (the last one).
+    pub(crate) why: String,
+    /// The values in order; one alone for a row that is not changed here.
+    pub(crate) values: Vec<String>,
+    /// The value it has, an index into `values`.
+    pub(crate) at: usize,
+    /// It has two values, one of them on: a switch, also while it is not changed (`fixed`).
+    pub(crate) switch: bool,
+    /// Of a switch: the value it has is the one that is on.
+    pub(crate) on: bool,
+    /// Fixed by a variable or the command line, or not in use as things are: shown, not changed.
+    pub(crate) fixed: bool,
+}
+
+pub(crate) struct NativeSection {
+    pub(crate) title: String,
+    pub(crate) rows: Vec<NativeRow>,
+}
+
+/// A tab's sections; its name is in [`native_names`].
+pub(crate) struct NativeTab {
+    pub(crate) sections: Vec<NativeSection>,
+}
+
+/// The number of an item that has a row in the title's page: the ones whose value is one of a list. What is
+/// done with a press (a key listened for, a file chosen, two presses to restore) and what is about this menu's
+/// own picture stay in this menu alone.
+fn native_id(item: Item) -> Option<u32> {
+    let small = |n: usize| u32::try_from(n).ok().filter(|&n| n < 0x1000);
+    Some(match item {
+        Item::Opt(o) => small(o)?,
+        Item::Size(o) => 0x1000 | small(o)?,
+        Item::Start(i) => 0x2000 | small(i)?,
+        Item::Console => 0x3000,
+        Item::KeyboardDriving => 0x3001,
+        Item::Profile => 0x3002,
+        _ => return None,
+    })
+}
+
+fn native_item(s: &State, id: u32) -> Option<Item> {
+    let n = (id & 0xfff) as usize;
+    match id & !0xfff {
+        0 => (n < s.opts.len()).then_some(Item::Opt(n)),
+        0x1000 => (n < s.opts.len()).then_some(Item::Size(n)),
+        0x2000 => (n < super::extra::STARTS.len()).then_some(Item::Start(n)),
+        0x3000 => [Item::Console, Item::KeyboardDriving, Item::Profile].get(n).copied(),
+        _ => None,
+    }
+}
+
+/// The tabs that have a row for the title's page, by their keys, with their names.
+pub(super) fn native_names(s: &State) -> Vec<(&'static str, String)> {
+    if s.opts.is_empty() {
+        return Vec::new();
+    }
+    let chinese = larp_core::i18n::language().starts_with("zh");
+    tabs(s)
+        .iter()
+        .filter(|tab| rows(tab).into_iter().any(|item| native_id(item).is_some()))
+        .map(|tab| (tab.name, upper(t(tab.name), chinese)))
+        .collect()
+}
+
+/// The tab `name` as the title's page shows it: each row as [`view`] has it with the cursor on it, and with
+/// them the rows that have nothing to do as another option stands, which are not changed there and say why
+/// first ([`idle_by`]). The cursor and the list are left where they were.
+pub(super) fn native_tab(s: &mut State, name: &str) -> Option<NativeTab> {
+    if s.opts.is_empty() {
+        return None;
+    }
+    s.menu.look.whole.set(true);
+    let tab = native_whole_tab(s, name);
+    s.menu.look.whole.set(false);
+    tab
+}
+
+/// [`native_tab`], with [`Place::whole`] set.
+fn native_whole_tab(s: &mut State, name: &str) -> Option<NativeTab> {
+    let all = tabs(s);
+    let tab = all.iter().position(|tab| tab.name == name)?;
+    let chinese = larp_core::i18n::language().starts_with("zh");
+    let kept = (s.menu.look.tab, s.menu.look.row.clone(), s.menu.look.scroll.borrow().clone(), s.menu.look.waits.get());
+    if s.menu.look.row.len() < all.len() {
+        s.menu.look.row.resize(all.len(), 0);
+    }
+    s.menu.look.tab = tab;
+    let mut sections = Vec::new();
+    let mut n = 0;
+    for section in &all[tab].sections {
+        let mut out = Vec::new();
+        for item in &section.items {
+            let row = n;
+            n += 1;
+            let Some(id) = native_id(*item) else { continue };
+            s.menu.look.row[tab] = row;
+            let v = view(s);
+            let Some(Line::Row { label, value, values, control, dim, .. }) = v.lines.get(v.picked) else { continue };
+            let chosen = values_of(s, item).filter(|&(count, _)| count == values.len() && count > 0);
+            let (mut about, mut why) = native_about(&v);
+            let idle = idle_by(s, item).map(|by| idle_said(s, by));
+            let fixed = chosen.is_none() || *dim || idle.is_some();
+            if let Some(idle) = idle {
+                // (First, where it is read without scrolling the help.)
+                about.insert(0, vec![(Tone::Note, idle.clone())]);
+                why = idle;
+            }
+            out.push(NativeRow {
+                id,
+                label: label.clone(),
+                about,
+                why,
+                values: if chosen.is_some() { values.clone() } else { vec![value.clone()] },
+                at: chosen.map_or(0, |(count, at)| at.min(count - 1)),
+                switch: chosen.is_some() && values.len() == 2 && matches!(control, Control::Switch(_)),
+                on: matches!(control, Control::Switch(true)),
+                fixed,
+            });
+        }
+        if !out.is_empty() {
+            sections.push(NativeSection { title: upper(t(section.title), chinese), rows: out });
+        }
+    }
+    s.menu.look.tab = kept.0;
+    s.menu.look.row = kept.1;
+    *s.menu.look.scroll.borrow_mut() = kept.2;
+    s.menu.look.waits.set(kept.3);
+    (!sections.is_empty()).then_some(NativeTab { sections })
+}
+
+/// The help of the row picked in `v` as lines of text, in the order this menu draws them at the right (the
+/// meter, the help, the values, the notes), and the last note alone.
+fn native_about(v: &View) -> (Vec<Vec<(Tone, String)>>, String) {
+    fn say(about: &mut Vec<Vec<(Tone, String)>>, tone: Tone, text: &str) {
+        about.extend(text.lines().map(str::trim).filter(|line| !line.is_empty()).map(|line| vec![(tone, line.to_owned())]));
+    }
+    let mut about = v.impact.words();
+    say(&mut about, Tone::Plain, &v.help_text);
+    if !v.options.is_empty() {
+        let mut head = vec![(Tone::Strong, v.words.options.clone())];
+        head.extend(v.impact.figure_heads().map(|heads| (Tone::Quiet, format!("   {heads}"))));
+        about.push(head);
+        for (n, (text, now)) in v.options.iter().enumerate() {
+            let mut line = vec![(if *now { Tone::Strong } else { Tone::Quiet }, format!("    {}", text.trim()))];
+            for (n, (tone, figure)) in v.impact.figure_words(n).into_iter().enumerate() {
+                line.push((tone, format!("{}{figure}", if n == 0 { "   " } else { " · " })));
+            }
+            about.push(line);
+        }
+    }
+    // A note's start is said in its colour; what follows a tab is plain, on a line of its own.
+    for note in &v.notes {
+        let (first, rest) = note.split_once('\t').unwrap_or((note, ""));
+        say(&mut about, Tone::Note, first);
+        say(&mut about, Tone::Plain, &rest.replace('\t', " "));
+    }
+    // (A row with no note has its help's last line, as a row that is not changed has to say why.)
+    let last = v.notes.last().map(String::as_str).or_else(|| v.help_text.lines().last()).unwrap_or("");
+    let why = last.trim_start_matches('\t').replace('\t', " ").trim().to_owned();
+    (about, why)
+}
+
+/// The row `id` given its value `to`, as a press in this menu gives it; a render size chosen is taken at once.
+pub(super) fn native_set(s: &mut State, id: u32, to: usize) {
+    let Some(item) = native_item(s, id) else { return };
+    if idle_by(s, &item).is_none() && values_of(s, &item).is_some_and(|(count, _)| to < count) {
+        set_to(s, item, to);
+        leave(s);
+    }
+}
+
+/// The row `id` back to its default, as a reset of its tab gives it.
+pub(super) fn native_reset(s: &mut State, id: u32) {
+    match native_item(s, id).filter(|item| idle_by(s, item).is_none()) {
+        Some(Item::Opt(o) | Item::Size(o)) if s.opts[o].env.is_none() => {
+            let default = s.default_pick(o);
+            menu::change(s, o, default);
+            leave(s);
+        }
+        Some(Item::Start(i)) if !super::extra::fixed(i) && !super::extra::is_default(s, i) => super::extra::set(s, i, 0),
+        Some(Item::Console) if !menu::console_fixed() && menu::value(s, "console").is_some() => menu::set_value(s, "console", None),
+        Some(Item::KeyboardDriving) if mouse::keyboard_driving_wanted() != mouse::keyboard_driving_default() => {
+            menu::set_keyboard_driving(s, mouse::keyboard_driving_default());
+        }
+        _ => {}
+    }
 }
 
 // ---------------------------------------------------------------- painting
@@ -3793,5 +4061,110 @@ mod tests {
             ppm.extend_from_slice(&p[..3]);
         }
         std::fs::write(path, ppm).unwrap();
+    }
+
+    /// The title's own settings page: every tab named has rows, each with its value among its values and a
+    /// number that leads back to it; the menu's cursor stays where it was; a row set is the option changed and
+    /// written, and a reset puts it back.
+    #[test]
+    fn the_titles_page_shows_the_rows_and_sets_them() {
+        let dir = std::env::temp_dir().join(format!("larp-native-page-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a scratch folder");
+        let mut s = crate::settings::test_state();
+        s.path = dir.join("settings.ini");
+        s.menu.values = Some(Default::default());
+        s.menu.look.row = vec![0; tabs(&s).len()];
+        (s.menu.look.tab, s.menu.look.row[1]) = (1, 2);
+        let before = (s.menu.look.tab, s.menu.look.row.clone());
+        let names = native_names(&s);
+        assert!(names.len() > 1);
+        let o = at(&s, "real_frame_cap");
+        let id = native_id(Item::Opt(o)).expect("an option has a row");
+        let (mut seen, mut home) = (0, None);
+        for (key, name) in &names {
+            assert!(!name.is_empty());
+            let tab = native_tab(&mut s, key).expect("a tab named has rows");
+            for row in tab.sections.iter().flat_map(|section| &section.rows) {
+                assert!(row.at < row.values.len(), "{}", row.label);
+                assert!(!row.switch || row.values.len() == 2, "{}", row.label);
+                assert!(!row.label.trim().is_empty());
+                assert!(row.about.iter().all(|line| line.iter().any(|part| !part.1.trim().is_empty())), "{}", row.label);
+                assert!(!row.fixed || !row.why.is_empty(), "{}", row.label);
+                assert!(!row.why.contains(['\t', '\n']), "{}", row.label);
+                assert_eq!(native_item(&s, row.id).and_then(native_id), Some(row.id), "{}", row.label);
+                if row.id == id {
+                    assert!(!row.fixed && !row.switch);
+                    assert_eq!((row.values.len(), row.at), (47, 0));
+                    home = Some(*key);
+                }
+                seen += 1;
+            }
+        }
+        assert!(seen > 10, "{seen} rows");
+        assert_eq!((s.menu.look.tab, s.menu.look.row.clone()), before, "the cursor is where it was");
+        let home = home.expect("the real frame cap is on a tab");
+        let shown = |s: &mut State| {
+            let tab = native_tab(s, home).unwrap();
+            let row = tab.sections.into_iter().flat_map(|section| section.rows).find(|row| row.id == id).unwrap();
+            (row.at, row.values[row.at].clone())
+        };
+        native_set(&mut s, id, 6);
+        assert_eq!(s.opts[o].text(s.opts[o].wanted), "20");
+        assert_eq!(shown(&mut s).0, 6);
+        assert!(std::fs::read_to_string(&s.path).expect("saved").contains("real_frame_cap"));
+        // A value that is none of the row's is no change, and neither is a number that is no row's.
+        native_set(&mut s, id, 47);
+        native_set(&mut s, 0x7000, 1);
+        assert_eq!(shown(&mut s).0, 6);
+        native_reset(&mut s, id);
+        assert_eq!((s.opts[o].wanted, shown(&mut s).0), (None, 0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A row that waits on another option stays on the title's page, not changed and saying why, so that a tab
+    /// there is made of the same rows whatever is chosen (one of other rows is filled again, and the focus is
+    /// back on its first row); this menu leaves the row out as before.
+    #[test]
+    fn the_titles_page_keeps_a_row_that_waits_on_another() {
+        let dir = std::env::temp_dir().join(format!("larp-native-idle-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a scratch folder");
+        let mut s = crate::settings::test_state();
+        s.path = dir.join("settings.ini");
+        s.menu.values = Some(Default::default());
+        s.menu.look.row = vec![0; tabs(&s).len()];
+        let ids = |s: &mut State| -> Vec<Vec<u32>> {
+            let names = native_names(s);
+            names.iter().map(|(key, _)| native_tab(s, key).unwrap().sections.iter().flat_map(|part| &part.rows).map(|row| row.id).collect()).collect()
+        };
+        let row = |s: &mut State, id: u32| {
+            let names = native_names(s);
+            names.iter().flat_map(|(key, _)| native_tab(s, key).unwrap().sections).flat_map(|part| part.rows).find(|row| row.id == id).unwrap()
+        };
+        let in_menu = |s: &State, o: usize| tabs(s).iter().any(|tab| rows(tab).contains(&Item::Opt(o)));
+        let (blur, scale) = (at(&s, "motion_blur"), at(&s, "motion_blur_scale"));
+        let choice = |s: &State, text: &str| s.opts[blur].def.choices.iter().position(|c| c.text == text);
+        let (off, on) = (choice(&s, "off"), choice(&s, "on"));
+        assert!(off.is_some() && on.is_some());
+        let id = native_id(Item::Opt(scale)).expect("an option has a row");
+        menu::change(&mut s, blur, on);
+        let before = ids(&mut s);
+        assert!(in_menu(&s, scale) && !row(&mut s, id).fixed);
+
+        menu::change(&mut s, blur, off);
+        assert!(!in_menu(&s, scale), "this menu has no row for it");
+        assert_eq!(ids(&mut s), before, "the page's tabs are made of the same rows");
+        let idle = row(&mut s, id);
+        assert!(idle.fixed && idle.why.contains(menu::setting_label(s.opts[blur].def)), "{}", idle.why);
+        assert_eq!(idle.about.first().map(|line| line[0].1.as_str()), Some(idle.why.as_str()));
+        let wanted = s.opts[scale].wanted;
+        native_set(&mut s, id, 1);
+        native_reset(&mut s, id);
+        assert_eq!(s.opts[scale].wanted, wanted, "not changed while it waits");
+        assert!(!s.menu.look.whole.get() && !in_menu(&s, scale));
+
+        menu::change(&mut s, blur, on);
+        assert_eq!(ids(&mut s), before);
+        assert!(!row(&mut s, id).fixed);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

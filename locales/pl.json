@@ -650,6 +650,7 @@
     "look.note.small_card.frame_generation": "Ta karta ma mniej niż 7 GB pamięci. Generowanie klatek zajmuje około 200 MB z FSR i około 100 MB z MVFG; pozostałe też coś zajmują.",
     "look.note.small_card.upscaler": "Ta karta ma mniej niż 7 GB pamięci. Tryb natywny od 1080p i Jakość od 1440p zajmują jej więcej niż generowanie klatek.",
     "look.slider.steps_need_mvfg": "Kroki takie jak 1.2x wymagają MVFG: włącz to, a potem ustaw „{0}” na MVFG.",
+    "look.note.idle": "Nieużywane, dopóki {0} ma wartość {1}.",
     "look.note.upscaler_back": "Upscaler jest znów włączony: generowanie klatek go potrzebuje.",
     "look.value.game": "Wartość gry",
     "look.value.dlss_or_fsr": "Auto (DLSS lub FSR)",

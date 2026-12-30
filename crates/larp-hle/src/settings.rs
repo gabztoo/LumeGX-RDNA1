@@ -36,8 +36,8 @@ use larp_game::hooks::SettingsManager;
 use larp_game::settings::{BLOCK_SIZE, Kind, SETTINGS, Setting, Target, WITHDRAWN, When, Withdrawn, hidden, size, size_of};
 
 pub use menu::{
-    BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RESET, RESET_ALL, RIGHT, TOGGLE, UP, from_pad,
-    input_with_state, is_open,
+    BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RESET, RESET_ALL, RIGHT, TOGGLE, UP, ask_open,
+    from_pad, input_with_state, is_open,
 };
 pub(crate) use file::inline_comment;
 #[cfg(test)]
@@ -328,6 +328,35 @@ pub(crate) fn set_menu_open_for_test(open: bool) {
 
 fn state() -> std::sync::MutexGuard<'static, Option<State>> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
+pub(crate) use look::NativeSection;
+pub(crate) use look::{NativeRow, NativeTab, Tone};
+
+/// The menu's tabs that have a row for the title's own settings page (`crate::pausepage`): their keys and names.
+/// None before the settings are loaded.
+pub(crate) fn native_names() -> Vec<(&'static str, String)> {
+    state().as_ref().map(look::native_names).unwrap_or_default()
+}
+
+/// The tab `name` of [`native_names`] as the title's page shows it.
+pub(crate) fn native_tab(name: &str) -> Option<NativeTab> {
+    look::native_tab(state().as_mut()?, name)
+}
+
+/// The row `id` of a [`NativeTab`] given the value `to` of its list, as the menu gives it.
+pub(crate) fn native_set(id: u32, to: usize) {
+    if let Some(s) = state().as_mut() {
+        look::native_set(s, id, to);
+    }
+}
+
+/// The row `id` of a [`NativeTab`] back to its default.
+pub(crate) fn native_reset(id: u32) {
+    if let Some(s) = state().as_mut() {
+        look::native_reset(s, id);
+    }
 }
 
 fn output_size_alias(text: &str) -> &str {
@@ -1881,6 +1910,12 @@ pub unsafe fn asking(manager: usize) {
     #[cfg(feature = "diagnostics")]
     count::asked();
     if !QUEUED.load(Ordering::Acquire) {
+        return;
+    }
+    // While the title's Settings screen shows the layer's page, a set would have the title ask on the way out
+    // whether its settings are to be saved, and a no there would take ours back while the file keeps them:
+    // given once the page is left (as PengVIn's `engine.rs` holds its own).
+    if crate::pausepage::shown() {
         return;
     }
     #[cfg(feature = "diagnostics")]

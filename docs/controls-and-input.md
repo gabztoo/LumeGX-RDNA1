@@ -54,7 +54,7 @@ The game maps every control to actions with names of their own (`INPUT_JUMP`, `I
 | **Phone / D-Pad** | `T` for phone, arrow keys for D-pad | D-Pad Up / Down / Left / Right |
 | **Map** | `M` or `V` | View |
 | **Pause** | `Esc` or `P` | Menu |
-| **Larp Settings Menu** | **`F10`** | — |
+| **Larp Settings Menu** | **`F10`**, or the **LumeGX** row of the pause menu | View + Menu, or the **LumeGX** row of the pause menu |
 | **Larp Performance Overlay** | **`F9`**: once for the compact meter, again within 5 seconds for the full panel, then off. While frame generation runs, both also show the rate the screen gets with the generated frames, in green (in the compact meter under the game's own rate, "With FG"). Both have a CPU row: how busy the whole PC keeps the processor (not only the game), and a small bar for each core, coloured by its load (blue, amber from 60%, red from 90%). A core with two threads shows the busier one; performance cores come first, then a gap and the efficiency cores. The graphics card's use is there too, as Windows' Task Manager shows it in the card's 3D graph (the whole PC's, not only the game's); near 100% is normal for a card | — |
 | **On-foot keys in vehicles** | **`F5`** (again: driving keys back) | — |
 | **Borderless Window Toggle** | **`Alt + Enter`** | — |

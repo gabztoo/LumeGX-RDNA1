@@ -650,6 +650,7 @@
     "look.note.small_card.frame_generation": "Cette carte a moins de 7 Go de mémoire. La génération d'images en prend environ 200 Mo avec FSR et environ 100 Mo avec MVFG ; les autres en prennent aussi.",
     "look.note.small_card.upscaler": "Cette carte a moins de 7 Go de mémoire. Natif dès 1080p et Qualité dès 1440p en prennent davantage que la génération d'images.",
     "look.slider.steps_need_mvfg": "Les pas comme 1.2x demandent MVFG : activez ceci, puis mettez « {0} » sur MVFG.",
+    "look.note.idle": "Sans effet tant que {0} est sur {1}.",
     "look.note.upscaler_back": "L'upscaler est réactivé : la génération d'images en a besoin.",
     "look.value.game": "Valeur du jeu",
     "look.value.dlss_or_fsr": "Auto (DLSS ou FSR)",

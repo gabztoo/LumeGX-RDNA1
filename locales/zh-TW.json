@@ -650,6 +650,7 @@
     "look.note.small_card.frame_generation": "此顯示卡的顯示記憶體不足 7 GB。影格生成使用 FSR 時約占用 200 MB，使用 MVFG 時約占用 100 MB；其他方式也會占用一些顯示記憶體。",
     "look.note.small_card.upscaler": "此顯示卡的顯示記憶體不足 7 GB。1080p 起的原生模式和 1440p 起的品質模式占用的顯示記憶體比影格生成更多。",
     "look.slider.steps_need_mvfg": "1.2x 等檔位需要 MVFG：先開啟此項，再把「{0}」設為 MVFG。",
+    "look.note.idle": "{0}為{1}時不使用。",
     "look.note.upscaler_back": "已重新啟用超解析度：影格生成需要它。",
     "look.value.game": "遊戲預設",
     "look.value.dlss_or_fsr": "自動（DLSS 或 FSR）",

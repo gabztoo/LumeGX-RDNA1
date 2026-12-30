@@ -282,7 +282,7 @@ build: it fetches 13 files of AMD's FidelityFX SDK. Without them the build warns
 - **[Old Wolf](https://github.com/bymsec/victory-rx580)** (VIctory for the RX 580), reviewed for its fixes to cards without mesh shaders or ray tracing ([review](docs/oldwolf-v0.3.3-review.md)).
 - **[Larp-Navi](https://github.com/kazin1898/Larp-Navi)** by kazin1898 and contributors (`GPL-3.0-or-later`) for MVFG frame generation (added there by Yve), the XeSS upscaler, and the switches for vignette, film grain and lens flares (by DrinkYourKoolAid and gamingwithhomie).
 - **[AURIX RX](https://github.com/1Pinex/AURIX-RX)** (`GPL-3.0`) for the rule for light hair and the launcher profiles' memory limits and density steps.
-- **[PengVIn](https://git.gtahub.st/joshdude/PengVIn)** (`GPL-3.0`), after Hufflez's Linux build, for where the game chooses its PS5 Pro preset.
+- **[PengVIn](https://git.gtahub.st/joshdude/PengVIn)** (`GPL-3.0`), after Hufflez's Linux build, for where the game chooses its PS5 Pro preset, and for the **LumeGX** row of the pause menu and its page in the game's Settings screen (see [NOTICE](NOTICE)).
 - **[VODKA](https://github.com/skuza-oss/vodka)** (`GPL-3.0`) for the far street lamps (PandaChanMan) and the reflections at the ultra quality (MarkPorohnja and others), and for where a moved texture is exchanged while the textures' heaps are compacted.
 - **[Mandy](https://git.gtahub.st/Mandy/Mandy)** (`GPL-3.0-or-later`) for keeping our frame generation off while OptiScaler generates frames, and for taking the raw mouse back from a plugin or overlay (see [NOTICE](NOTICE)).
 - **icyFri** for the study of graphics cards with little memory and the order of memory that comes from it.

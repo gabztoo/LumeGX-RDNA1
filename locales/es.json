@@ -650,6 +650,7 @@
     "look.note.small_card.frame_generation": "Esta tarjeta tiene menos de 7 GB de memoria. La generación de fotogramas ocupa unos 200 MB con FSR y unos 100 MB con MVFG; las demás también ocupan algo.",
     "look.note.small_card.upscaler": "Esta tarjeta tiene menos de 7 GB de memoria. Nativo desde 1080p y Calidad desde 1440p ocupan más que la generación de fotogramas.",
     "look.slider.steps_need_mvfg": "Los pasos como 1.2x necesitan MVFG: activa esto y pon «{0}» en MVFG.",
+    "look.note.idle": "Sin uso mientras {0} esté en {1}.",
     "look.note.upscaler_back": "El reescalado vuelve a estar activo: la generación de fotogramas lo necesita.",
     "look.value.game": "Valor del juego",
     "look.value.dlss_or_fsr": "Auto (DLSS o FSR)",
