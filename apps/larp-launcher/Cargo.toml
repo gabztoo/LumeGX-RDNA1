@@ -18,6 +18,8 @@ opus-pure.workspace = true
 serde_json = '1'
 serde = {version='1', features=['derive']}
 image = { version = '=0.25.10', default-features = false, features = ['png', 'jpeg', 'webp'] }
+# (Already here with the picture library: the scenes' data is deflated with it, in build.rs, and read back.)
+miniz_oxide = '0.8'
 eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "clipboard"] }
 anyhow.workspace = true
 larp-core.workspace = true
@@ -31,3 +33,5 @@ windows-sys = { workspace = true, features = ["Win32_Devices_DeviceAndDriverInst
 # The game's table of options, which the launcher's choices are checked against.
 larp-game.workspace = true
 
+[build-dependencies]
+miniz_oxide = '0.8'

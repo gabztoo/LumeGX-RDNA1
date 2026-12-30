@@ -8,12 +8,28 @@ mod build_id;
 
 use std::path::{Path, PathBuf};
 
+/// The live scenes' own data (`live.json`, a megabyte and a half of text for the three themes) goes into
+/// the program deflated, a fifth of that: `alive.rs` reads it back as a theme's scenes are first played.
+fn scenes() {
+    let manifest = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
+    let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR"));
+    for (name, file) in [("original", "assets/sky/live/live.json"), ("cyber-noir", "assets/themes/cyber-noir/live/live.json"), ("icy", "assets/themes/icy/live/live.json")] {
+        println!("cargo:rerun-if-changed={file}");
+        let text = std::fs::read(manifest.join(file)).unwrap_or_else(|e| panic!("{file}: {e}"));
+        let small = miniz_oxide::deflate::compress_to_vec(&text, 10);
+        std::fs::write(out.join(format!("live-{name}.z")), small).unwrap_or_else(|e| panic!("live-{name}.z: {e}"));
+    }
+}
+
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=assets/vista.ico");
     println!("cargo:rerun-if-changed=../../VERSION");
     println!("cargo:rerun-if-env-changed=RC_EXE");
     build_id::set();
+    scenes();
+    let version = "4.0.0";
+    println!("cargo:rustc-env=LUMEGX_LAUNCHER_VERSION={version}");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
@@ -26,7 +42,6 @@ fn main() {
     let manifest =
         PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR"));
-    let version = "3.1.2";
     if let Some(repo) = option_env!("VISTA_RELEASE_REPO") {
         assert!(
             repo.split('/').count() == 2
@@ -59,11 +74,11 @@ fn main() {
          \x20   BLOCK \"040904B0\"\r\n\
          \x20   BEGIN\r\n\
          \x20     VALUE \"CompanyName\", \"Community build\"\r\n\
-         \x20     VALUE \"FileDescription\", \"LumeGX Vista Community Launcher\"\r\n\
-         \x20     VALUE \"ProductName\", \"LumeGX Vista\"\r\n\
+         \x20     VALUE \"FileDescription\", \"LumeGX Launcher\"\r\n\
+         \x20     VALUE \"ProductName\", \"LumeGX\"\r\n\
          \x20     VALUE \"FileVersion\", \"{version}\"\r\n\
          \x20     VALUE \"ProductVersion\", \"{version}\"\r\n\
-         \x20     VALUE \"OriginalFilename\", \"LumeGX Vista.exe\"\r\n\
+         \x20     VALUE \"OriginalFilename\", \"LumeGX Launcher.exe\"\r\n\
          \x20     VALUE \"LegalCopyright\", \"GPL-3.0-or-later\"\r\n\
          \x20   END\r\n\
          \x20 END\r\n\

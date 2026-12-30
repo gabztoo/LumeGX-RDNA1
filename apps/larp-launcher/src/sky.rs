@@ -853,6 +853,11 @@ fn work(from: &Receiver<Order>, to: &Sender<Drawn>, ready: &dyn Fn()) {
             return;
         }
         ready();
+        // A picture the live scenes will not play on gets its plate from the window, the small ones to choose by too: what
+        // that needs is read here, once.
+        for theme in [theme].into_iter().chain(Theme::ALL) {
+            crate::alive::warm(theme);
+        }
     }
 }
 

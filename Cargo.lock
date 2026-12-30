@@ -1479,6 +1479,7 @@ dependencies = [
  "larp-game",
  "larp-net",
  "lumegx_hero",
+ "miniz_oxide 0.8.9",
  "opus-pure",
  "rodio",
  "serde",
