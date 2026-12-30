@@ -15,7 +15,7 @@ Cadeia de origem (conforme o BUILD.md do Vista):
 
 Alterações feitas aqui: o Vista substitui o `larp-launcher` (mesmo nome de pacote e de exe);
 foi reaplicado o suporte ao Preset K do HelixSR (deps.rs, interior.rs e os textos en/es/pt-BR);
-as autoatualizações do Vista vêm de gabztoo/LumeGX-RDNA1 (releases v3.x com LumeGX-Vista-<versão>.exe
+as autoatualizações do launcher vêm de gabztoo/LumeGX-RDNA1 (releases v3.x com LumeGX-Vista-<versão>.exe
 e .sha256); o pacote do Lab continua vindo da release v3.1.0 de dgm21/LumeGX-Vista.
 Dependências de terceiros: ver THIRD-PARTY.txt do Vista.
 
@@ -50,3 +50,11 @@ build Linux de Hufflez. Os valores de console usados para comparar vêm das tabe
 ## Ícones de console
 
 Ilustrações do Xbox Series S, Xbox Series X e PS5 Pro na página Jogo: fornecidas por Leon (Ticklect).
+
+## Fontes
+
+O launcher usa **Inter** nos textos e **Exo 2** nas abas, nos títulos e no botão PLAY. Nos idiomas que elas não cobrem:
+**Play** (títulos em grego), **Noto Sans Thai** e **Chakra Petch** (tailandês), **Noto Sans Devanagari** e **Rajdhani** (híndi),
+**Noto Sans Bengali** e **Anek Bangla** (bengali), **Vazirmatn** e **Changa** (árabe, persa e urdu), **Heebo** e **Rubik** (hebraico),
+e 13 caracteres de **Noto Sans CJK** na lista de idiomas. Todas sob a SIL Open Font License 1.1, reduzidas às letras que o
+launcher usa. Autores e licença: `assets/fonts/LICENSES.txt`.
