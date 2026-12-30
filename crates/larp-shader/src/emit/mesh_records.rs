@@ -340,6 +340,9 @@ pub fn mesh_record_layout_of(c: &Container) -> Result<MeshRecordLayout, ShaderEr
 enum Source {
     /// A per-vertex output of the mesh program: its first component, and how many.
     Vertex(u32, u8),
+    /// A per-vertex output of the mesh program at a specific triangle corner (1 or 2),
+    /// with the mesh output's starting column and width.
+    VertexAt { first: u32, col: u8, cols: u8, corner: u8 },
     /// A per-primitive output: likewise in a primitive.
     Prim(u32, u8),
     Zero,
@@ -361,21 +364,42 @@ fn default_interp(kind: u8, comp: u8) -> u8 {
     }
 }
 
+/// Parses `LARPV{1|2}_{attr}` into `(corner, attr)`.
+fn parse_corner_vertex(name: &str) -> Option<(u8, &str)> {
+    let rest = name.strip_prefix(super::bary::VERTEX_PREFIX)?;
+    let (k, attr) = rest.split_once('_')?;
+    let k = k.parse::<u8>().ok()?;
+    ((k == 1 || k == 2) && !attr.is_empty()).then_some((k, attr))
+}
+
 /// The vertex shader's outputs and their sources: the pixel shader's inputs that a vertex
 /// shader writes (attributes, the position, clip and cull distances) at their registers,
 /// then the position and the distances the pixel shader does not read (the rasterizer
 /// does) at rows after them.
-fn outputs(layout: &MeshRecordLayout, ps_inputs: &[SigElement]) -> Result<Vec<(SigElement, Source)>, ShaderError> {
+fn outputs(layout: &MeshRecordLayout, ps_inputs: &[SigElement], corner_vertex: bool) -> Result<Vec<(SigElement, Source)>, ShaderError> {
+    let place = |els: &[SigElement], e: &SigElement, primitive: bool| {
+        els.iter().find(|h| same(e, h)).and_then(|h| {
+            let component = MeshRecordLayout::component(h.row.expect("rows checked"), h.col);
+            layout.place_of(primitive, component).map(|_| (component, h.col, h.cols))
+        })
+    };
     let source = |e: &SigElement| {
-        let place = |els: &[SigElement], e: &SigElement, primitive: bool| {
-            els.iter().find(|h| same(e, h)).and_then(|h| {
-                let component = MeshRecordLayout::component(h.row.expect("rows checked"), h.col);
-                layout.place_of(primitive, component).map(|_| (component, h.cols))
-            })
-        };
-        if let Some((at, cols)) = place(&layout.outputs, e, false) {
+        if corner_vertex
+            && e.kind == 0
+            && let Some((corner, attr_name)) = parse_corner_vertex(&e.name)
+        {
+            let attr = SigElement { name: attr_name.into(), ..e.clone() };
+            return if let Some((first, col, cols)) = place(&layout.outputs, &attr, false) {
+                Source::VertexAt { first, col, cols, corner }
+            } else if let Some((at, _, cols)) = place(&layout.prims, &attr, true) {
+                Source::Prim(at, cols)
+            } else {
+                Source::Zero
+            };
+        }
+        if let Some((at, _, cols)) = place(&layout.outputs, e, false) {
             Source::Vertex(at, cols)
-        } else if let Some((at, cols)) = place(&layout.prims, e, true) {
+        } else if let Some((at, _, cols)) = place(&layout.prims, e, true) {
             Source::Prim(at, cols)
         } else {
             Source::Zero
@@ -387,7 +411,9 @@ fn outputs(layout: &MeshRecordLayout, ps_inputs: &[SigElement]) -> Result<Vec<(S
         let mut o = e.clone();
         o.usage = (1u8 << o.cols) - 1;
         o.half = false;
-        if matches!(src, Source::Prim(..)) {
+        if matches!(src, Source::Prim(..) | Source::VertexAt { .. })
+            || (e.kind == 0 && parse_corner_vertex(&e.name).is_some())
+        {
             o.interp = 1;
         }
         out.push((o, src));
@@ -447,8 +473,27 @@ fn vs_by_use() -> bool {
     *ON.get_or_init(|| std::env::var("LARP_RECORDS_VS_BY_USE").map_or(true, |v| v.trim() != "0"))
 }
 
+/// Whether `records_vs` directly emits `LARPV1_*` / `LARPV2_*` corner attributes
+/// (`LARP_RECORDS_CORNER_VERTEX=0` disables).
+fn corner_vertex_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_CORNER_VERTEX.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("LARP_RECORDS_CORNER_VERTEX").is_ok_and(|v| v.trim() == "0"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: [`corner_vertex_on`] on this thread, in place of the switch.
+    pub(crate) static TEST_CORNER_VERTEX: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// For non-indexed triangle-list records only (`LARP_RECORDS_CORNER_WEIGHTS=0`: none). A plain record vertex
-/// knows its corner. The rasterizer applies the pixel input's interpolation.
+/// knows its corner and all three vertex indices of its primitive, so it writes `LARPBARY` and
+/// `LARPV1_*`/`LARPV2_*` directly (without a geometry shader), provided no `SV_PrimitiveID` /
+/// `SV_SampleIndex` / `SV_Coverage` input is read.
 pub fn records_corner_weights(ps: &[u8]) -> bool {
     static ENABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if !*ENABLE.get_or_init(|| std::env::var("LARP_RECORDS_CORNER_WEIGHTS").map_or(true, |v| v.trim() != "0")) {
@@ -457,12 +502,24 @@ pub fn records_corner_weights(ps: &[u8]) -> bool {
     let Ok(c) = Container::parse(ps) else { return false };
     let Some(part) = c.part(FourCC::ISG1) else { return false };
     let Ok(inputs) = super::signature(part.data) else { return false };
-    inputs.iter().any(|e| e.name == super::bary::BARY_NAME)
+    let corner_vertex = corner_vertex_on();
+    let has_own = inputs.iter().any(|e| {
+        e.kind == 0
+            && (e.name == super::bary::BARY_NAME
+                || (corner_vertex && e.name.starts_with(super::bary::VERTEX_PREFIX)))
+    });
+    has_own
         && inputs.iter().all(|e| {
-            !matches!(e.kind, 4 | 5 | 10)
-                && !e.name.starts_with(super::bary::VERTEX_PREFIX)
-                && (e.name != super::bary::BARY_NAME
-                    || (e.kind == 0 && e.comp == 9 && e.cols == 3 && e.col == 0 && e.row.is_some()))
+            if matches!(e.kind, 4 | 5 | 10) {
+                return false;
+            }
+            if e.kind == 0 && e.name == super::bary::BARY_NAME {
+                return e.comp == 9 && e.cols == 3 && e.col == 0 && e.row.is_some();
+            }
+            if e.kind == 0 && e.name.starts_with(super::bary::VERTEX_PREFIX) {
+                return corner_vertex && e.row.is_some() && parse_corner_vertex(&e.name).is_some();
+            }
+            true
         })
 }
 
@@ -519,11 +576,24 @@ pub fn mesh_records_vs(layout: &MeshRecordLayout, ps: Option<&[u8]>) -> Result<H
 /// them ([`read_masks`]; all of one it does not name), and with the corner's own weights where
 /// `weights` ([`records_corner_weights`]).
 pub(crate) fn records_vs(layout: &MeshRecordLayout, ps_inputs: &[SigElement], read: &[(String, u32, u8)], weights: bool) -> Result<HostShader, ShaderError> {
-    let outputs = outputs(layout, ps_inputs)?;
+    let corner_vertex = weights && corner_vertex_on();
+    let outputs = outputs(layout, ps_inputs, corner_vertex)?;
     let read_of = |e: &SigElement| {
-        read.iter()
+        let mut mask = read
+            .iter()
             .find(|(n, i, _)| e.kind == 0 && n.eq_ignore_ascii_case(&e.name) && *i == e.index)
-            .map_or(0xF, |&(_, _, m)| m >> e.col)
+            .map_or(0xF, |&(_, _, m)| m >> e.col);
+        if !corner_vertex && e.kind == 0 {
+            for (n, i, m) in read {
+                if *i == e.index
+                    && let Some((_, attr)) = parse_corner_vertex(n)
+                    && attr.eq_ignore_ascii_case(&e.name)
+                {
+                    mask |= m >> e.col;
+                }
+            }
+        }
+        mask
     };
     let mut s = Shader::new(false);
     let input = |name: &str, kind: u8, row: u32| SigElement {
@@ -600,8 +670,10 @@ pub(crate) fn records_vs(layout: &MeshRecordLayout, ps_inputs: &[SigElement], re
     // A culled primitive (all three 0) has no area: dropped here, before its values are read.
     let none = s.m.i32(0);
     let mut ok = s.m.cmp(check, pred::NE, packed, none);
+    let need_c1 = outputs.iter().any(|(_, src)| matches!(src, Source::VertexAt { corner: 1, .. }));
+    let need_c2 = outputs.iter().any(|(_, src)| matches!(src, Source::VertexAt { corner: 2, .. }));
     let limit = (packed_corners() && layout.fixed_counts()).then(|| corner_limit(layout.max_vertices)).flatten();
-    let v = if let Some((low, bias, flags)) = limit {
+    let (v, c1, c2) = if let Some((low, bias, flags)) = limit {
         let high = if bias == 0 {
             packed
         } else {
@@ -618,7 +690,15 @@ pub(crate) fn records_vs(layout: &MeshRecordLayout, ps_inputs: &[SigElement], re
         let bits = s.m.i32(INDEX_BITS);
         let by = s.m.bin(live, Bin::Mul, corner, bits);
         let shifted = s.m.bin(live, Bin::LShr, packed, by);
-        s.m.bin(live, Bin::And, shifted, mask)
+        let v = s.m.bin(live, Bin::And, shifted, mask);
+        let extract = |s: &mut Shader, k: u32| {
+            let by = s.m.i32(MeshRecordLayout::index_bits() * k);
+            let sh = s.m.bin(live, Bin::LShr, packed, by);
+            s.m.bin(live, Bin::And, sh, mask)
+        };
+        let c1 = need_c1.then(|| extract(&mut s, 1));
+        let c2 = need_c2.then(|| extract(&mut s, 2));
+        (v, c1, c2)
     } else {
         let mut corners = [packed; 3];
         for (k, c) in corners.iter_mut().enumerate() {
@@ -637,7 +717,8 @@ pub(crate) fn records_vs(layout: &MeshRecordLayout, ps_inputs: &[SigElement], re
         let is1 = s.m.cmp(live, pred::EQ, corner, one);
         let is2 = s.m.cmp(live, pred::EQ, corner, two);
         let v01 = s.m.select(live, is1, corners[1], corners[0]);
-        s.m.select(live, is2, corners[2], v01)
+        let v = s.m.select(live, is2, corners[2], v01);
+        (v, need_c1.then_some(corners[1]), need_c2.then_some(corners[2]))
     };
     let base = |s: &mut Shader, index: V, primitive: bool| {
         let (first, count) = layout.plane(primitive);
@@ -645,6 +726,8 @@ pub(crate) fn records_vs(layout: &MeshRecordLayout, ps_inputs: &[SigElement], re
         (s.m.bin(live, Bin::Add, first, index), count)
     };
     let vertex_base = base(&mut s, v, false);
+    let vertex_base_1 = c1.map(|c| base(&mut s, c, false));
+    let vertex_base_2 = c2.map(|c| base(&mut s, c, false));
     let prim_base = base(&mut s, prim, true);
     let fzero = s.m.f32(0);
     let izero = s.m.i32(0);
@@ -658,7 +741,7 @@ pub(crate) fn records_vs(layout: &MeshRecordLayout, ps_inputs: &[SigElement], re
         let args = [s.m.i32(id as u32), s.m.i32(0), s.m.i8(col), value];
         s.op(b, name, Attr::NoUnwind, void, 5, &args);
     };
-    let mut halves = Vec::new();
+    let mut halves = [Vec::new(), Vec::new(), Vec::new()];
     for (id, (e, src)) in outputs.iter().enumerate() {
         if weights && e.name == super::bary::BARY_NAME {
             let fone = s.m.f32(1.0f32.to_bits());
@@ -670,13 +753,44 @@ pub(crate) fn records_vs(layout: &MeshRecordLayout, ps_inputs: &[SigElement], re
             }
             continue;
         }
+        let wanted = read_of(e);
+        if let Source::VertexAt { first, col: h_col, cols: h_cols, corner: ck } = *src {
+            let item_base = if ck == 1 { vertex_base_1 } else { vertex_base_2 };
+            let h_idx = usize::from(ck);
+            for col in 0..e.cols {
+                let abs_col = e.col + col;
+                let value = if wanted & (1 << col) != 0
+                    && let Some(off) = abs_col.checked_sub(h_col).filter(|&off| off < h_cols)
+                    && let Some((item, count)) = item_base
+                {
+                    let place = layout.place_of(false, first + u32::from(off)).expect("a declared output has a plane");
+                    Some(component_of(&mut s, live, place, &mut halves[h_idx], |s, plane| {
+                        let off_words = s.m.i32(plane * count);
+                        let dword = s.m.bin(live, Bin::Add, item, off_words);
+                        let at = at_dword(s, live, dword);
+                        let l = load(s, live, at, 0b1);
+                        s.m.extract(live, l, 0)
+                    }))
+                } else {
+                    None
+                };
+                match value {
+                    Some(f) => store(&mut s, live, id, col, e.comp, f),
+                    None if e.comp == 9 => store(&mut s, live, id, col, 9, fzero),
+                    None => {
+                        let args = [s.m.i32(id as u32), s.m.i32(0), s.m.i8(col), izero];
+                        s.op(live, "storeOutput.i32", Attr::NoUnwind, void, 5, &args);
+                    }
+                }
+            }
+            continue;
+        }
         let (from, first, cols) = match *src {
             Source::Vertex(first, cols) => (Some(vertex_base), first, cols),
             Source::Prim(first, cols) => (Some(prim_base), first, cols),
-            Source::Zero => (None, 0, 0),
+            Source::VertexAt { .. } | Source::Zero => (None, 0, 0),
         };
         let n = e.cols.min(cols);
-        let wanted = read_of(e);
         let loaded: Option<Vec<Option<V>>> = match from {
             Some((item, count)) if n > 0 => Some(
                 (0..u32::from(n))
@@ -686,7 +800,7 @@ pub(crate) fn records_vs(layout: &MeshRecordLayout, ps_inputs: &[SigElement], re
                         }
                         let primitive = matches!(src, Source::Prim(..));
                         let place = layout.place_of(primitive, first + k).expect("a declared output has a plane");
-                        Some(component_of(&mut s, live, place, &mut halves, |s, plane| {
+                        Some(component_of(&mut s, live, place, &mut halves[0], |s, plane| {
                             let off = s.m.i32(plane * count);
                             let dword = s.m.bin(live, Bin::Add, item, off);
                             let at = at_dword(s, live, dword);
@@ -769,10 +883,14 @@ pub fn mesh_records_vs_indexed(layout: &MeshRecordLayout, ps: Option<&[u8]>) -> 
         }
         None => Vec::new(),
     };
-    if ps_inputs.iter().any(|e| e.kind == 10) {
-        return Err(ShaderError::Unsupported { offset: 0, what: "mesh records: the pixel shader reads the primitive id, no indexed draw" });
+    if ps_inputs.iter().any(|e| {
+        e.kind == 10
+            || (e.kind == 0
+                && (e.name == super::bary::BARY_NAME || e.name.starts_with(super::bary::VERTEX_PREFIX)))
+    }) {
+        return Err(ShaderError::Unsupported { offset: 0, what: "mesh records: the pixel shader reads the primitive id or corner inputs, no indexed draw" });
     }
-    let outputs = outputs(layout, &ps_inputs)?;
+    let outputs = outputs(layout, &ps_inputs, false)?;
     if outputs.iter().any(|(_, src)| matches!(src, Source::Prim(..))) {
         return Err(ShaderError::Unsupported { offset: 0, what: "mesh records: a per-primitive value, no indexed draw" });
     }
@@ -1006,7 +1124,7 @@ mod tests {
             SigElement { interp: 1, ..el("TEXCOORD", 2, 0, 9, 1, 1, 2) },
             SigElement { interp: 1, ..el("SV_IsFrontFace", 0, 13, 5, 2, 0, 1) },
         ];
-        let o = outputs(&l, &ps_in).unwrap();
+        let o = outputs(&l, &ps_in, false).unwrap();
         let names: Vec<(&str, u32, Option<u32>, u8)> =
             o.iter().map(|(e, _)| (e.name.as_str(), e.index, e.row, e.col)).collect();
         assert_eq!(
@@ -1071,5 +1189,94 @@ mod tests {
             let mut copy = vs.dxil.clone();
             v.validate(&mut copy).unwrap();
         }
+    }
+
+    #[test]
+    fn corner_vertex_inputs_validate_and_skip_primitive_id() {
+        use super::super::bary::{BARY_NAME, vertex_copy_name};
+        let half = |e: SigElement| SigElement { half: true, ..e };
+        let out = vec![
+            el("SV_Position", 0, 3, 9, 0, 0, 4),
+            half(el("TEXCOORD", 0, 0, 9, 1, 0, 4)),
+            el("TEXCOORD", 1, 0, 5, 2, 0, 1),
+        ];
+        let l = MeshRecordLayout::with_halves(&out, &[], 64, 64, &[(4, 5), (6, 7)]).unwrap();
+        let ps_in = vec![
+            el("TEXCOORD", 0, 0, 9, 0, 0, 4),
+            SigElement { interp: 1, ..el("TEXCOORD", 1, 0, 5, 1, 0, 1) },
+            SigElement { interp: 2, ..el(BARY_NAME, 0, 0, 9, 2, 0, 3) },
+            SigElement { interp: 1, ..el(&vertex_copy_name(1, "TEXCOORD"), 0, 0, 9, 3, 0, 4) },
+            SigElement { interp: 1, ..el(&vertex_copy_name(2, "TEXCOORD"), 1, 0, 5, 4, 0, 1) },
+        ];
+        let o = outputs(&l, &ps_in, true).unwrap();
+        assert!(matches!(o[3].1, Source::VertexAt { corner: 1, col: 0, cols: 4, .. }));
+        assert!(matches!(o[4].1, Source::VertexAt { corner: 2, col: 0, cols: 1, .. }));
+        assert_eq!(o[3].0.interp, 1);
+        assert_eq!(o[4].0.interp, 1);
+        // When GS fallback is active (corner_vertex = false), LARPV* must not use VertexAt.
+        let o_gs = outputs(&l, &ps_in, false).unwrap();
+        assert!(matches!(o_gs[3].1, Source::Zero));
+        assert!(matches!(o_gs[4].1, Source::Zero));
+
+        let vs = records_vs(&l, &ps_in, &[], true).unwrap();
+        assert_eq!(vs.root_uavs, [SLOT_MESH_RECORDS, SLOT_MESH_PLACE]);
+        #[cfg(windows)]
+        if let Ok(mut v) = super::super::validator::Validator::load(super::super::validator::Validator::default_path().as_deref()) {
+            let mut copy = vs.dxil.clone();
+            v.validate(&mut copy).unwrap();
+        }
+
+        // With a fake DXBC ISG1 container, test records_corner_weights directly.
+        let make_isg1 = |els: &[SigElement]| -> Vec<u8> {
+            let isg1 = super::super::container::signature(els, true);
+            let total = 32 + 4 + 8 + isg1.len();
+            let mut dxbc = Vec::with_capacity(total);
+            dxbc.extend_from_slice(b"DXBC");
+            dxbc.extend_from_slice(&[0u8; 16]);
+            dxbc.extend_from_slice(&1u32.to_le_bytes());
+            dxbc.extend_from_slice(&(total as u32).to_le_bytes());
+            dxbc.extend_from_slice(&1u32.to_le_bytes());
+            dxbc.extend_from_slice(&36u32.to_le_bytes());
+            dxbc.extend_from_slice(b"ISG1");
+            dxbc.extend_from_slice(&(isg1.len() as u32).to_le_bytes());
+            dxbc.extend_from_slice(&isg1);
+            dxbc
+        };
+
+        assert!(records_corner_weights(&make_isg1(&ps_in)));
+        // LARPV1_* / LARPV2_* alone (without LARPBARY) also works without GS.
+        let only_v = vec![
+            el("TEXCOORD", 0, 0, 9, 0, 0, 4),
+            SigElement { interp: 1, ..el(&vertex_copy_name(1, "TEXCOORD"), 0, 0, 9, 1, 0, 4) },
+        ];
+        assert!(records_corner_weights(&make_isg1(&only_v)));
+        // SV_PrimitiveID (kind == 10) must NOT be handled without GS.
+        let with_prim_id = vec![
+            el("TEXCOORD", 0, 0, 9, 0, 0, 4),
+            SigElement { interp: 1, ..el(&vertex_copy_name(1, "TEXCOORD"), 0, 0, 9, 1, 0, 4) },
+            el("SV_PrimitiveID", 0, 10, 5, 2, 0, 1),
+        ];
+        assert!(!records_corner_weights(&make_isg1(&with_prim_id)));
+        assert!(mesh_records_vs_indexed(&l, Some(&make_isg1(&only_v))).is_err());
+
+        // Toggle switch off: LARPV1_* falls back to GS, and records_vs with weights=false
+        // drops VertexAt outputs while preserving attribute reads needed by barycentrics_gs.
+        TEST_CORNER_VERTEX.set(Some(false));
+        assert!(!records_corner_weights(&make_isg1(&ps_in)));
+        assert!(!records_corner_weights(&make_isg1(&only_v)));
+        let gs_vs = records_vs(
+            &l,
+            &ps_in,
+            &[("TEXCOORD".into(), 0, 0), (vertex_copy_name(1, "TEXCOORD"), 0, 0b11)],
+            false,
+        )
+        .unwrap();
+        #[cfg(windows)]
+        if let Ok(mut v) = super::super::validator::Validator::load(super::super::validator::Validator::default_path().as_deref()) {
+            let mut copy = gs_vs.dxil.clone();
+            v.validate(&mut copy).unwrap();
+        }
+        assert!(!gs_vs.dxil.is_empty());
+        TEST_CORNER_VERTEX.set(None);
     }
 }
