@@ -1,0 +1,363 @@
+Names of graphics cards (with their GB), then of processors, as Windows writes them.
+Radeon RX 5700 XT	8
+Radeon RX 5700	8
+Radeon RX 5600 XT	6
+Radeon RX 5500 XT	8
+Radeon RX 6600	8
+Radeon RX 6700 XT	12
+Radeon RX 6600 XT	8
+Radeon RX 5600 OEM	6
+Radeon RX 580 2048SP	8
+Radeon RX 7600	8
+GeForce GTX 1080 Ti	11
+Radeon RX 5500	8
+GeForce GTX 1060 6GB	6
+GeForce GTX 1070	8
+Radeon RX 9060 XT	16
+Radeon RX 6650 XT	8
+GeForce RTX 5060	8
+Radeon RX 580 Series	8
+GeForce RTX 4060	8
+Radeon RX 5500 XT	4
+Radeon RX 570 Series	8
+Radeon RX 6800 XT	16
+GeForce GTX 1050 Ti	4
+GeForce GTX 1070 Ti	8
+GeForce GTX 1650	4
+GeForce GTX 1660 SUPER	6
+GeForce GTX 1660 Ti	6
+GeForce RTX 2060	6
+(scrambled name)	0
+GeForce GTX 1080	8
+GeForce RTX 2060 SUPER	8
+GeForce RTX 3050	8
+GeForce RTX 3060	12
+GeForce RTX 3060 Ti	8
+GeForce RTX 3070 Ti	8
+GeForce RTX 4090	8
+Radeon RX 6900 XT	16
+GeForce RTX 3050	6
+GeForce RTX 3050 6GB Laptop GPU	6
+GeForce RTX 3050 Laptop GPU	4
+Radeon Graphics	8
+Radeon RX 6800	16
+Radeon RX 7600 XT	16
+Radeon RX 7800 XT	16
+Radeon RX 9070 XT	16
+GeForce GTX 1050	2
+GeForce GTX 1660	6
+GeForce GTX 970	4
+GeForce RTX 3060 Laptop GPU	6
+GeForce RTX 3070	8
+GeForce RTX 3080	10
+GeForce RTX 4060 Laptop GPU	8
+Radeon Graphics	1
+Radeon Pro 5600M	8
+Radeon RX 550/550 Series	4
+Radeon RX 5600M Series	6
+Radeon RX 590 GME	8
+Radeon RX 6500 XT	4
+Radeon RX 6600M	8
+Radeon RX 7700 XT	12
+Radeon RX 9070	16
+Radeon RX Vega	8
+Radeon VII	16
+Arc B580 Graphics	12
+BC-160	8
+Custom GPU 0405	4
+FirePro W5100	4
+GeForce GT 730	2
+GeForce GTX 1060 3GB	3
+GeForce GTX 1070 with Max-Q Design	8
+GeForce GTX 1650 SUPER	4
+GeForce GTX 960	4
+GeForce GTX 980 Ti	6
+GeForce RTX 3060	8
+GeForce RTX 3060 Frankenstein	6
+GeForce RTX 4050 Laptop GPU	6
+GeForce RTX 4080 Laptop GPU	12
+GeForce RTX 5060 Laptop GPU	8
+GeForce RTX 5060 Ti	16
+Iris Plus Graphics	1
+Iris Xe Graphics	1
+Quadro P3000	6
+Quadro P4000	8
+Radeon 740M Graphics	0
+Radeon 8060S Graphics	16
+Radeon 890M Graphics	10
+Radeon Graphics	16
+Radeon Pro 5300M	4
+Radeon Pro 5500M	4
+Radeon Pro 5500M	8
+Radeon Pro W5500	8
+Radeon Pro W5700	8
+Radeon R7 M360	4
+Radeon RX 480 Graphics	8
+Radeon RX 5500	4
+Radeon RX 5500M	4
+Radeon RX 560/570 Series	8
+Radeon RX 5600 OEM	12
+Radeon RX 570 Series	4
+Radeon RX 5700 / 5700 XT	8
+Radeon RX 5700 XT 50th Anniversary	8
+Radeon RX 580 2048SP	4
+Radeon RX 580 Series	4
+Radeon RX 590 Series	8
+Radeon RX 6700	10
+Radeon RX 6750 XT	12
+Radeon RX 6800M	12
+Radeon RX 7900 XTX	24
+Radeon RX 9050	8
+UHD Graphics 610	1
+llvmpipe (LLVM 21.1.8, 256 bits)	15
+
+Ryzen 5 5500
+Ryzen 5 5600
+Ryzen 5 3600
+Ryzen 5 5600G
+Ryzen 7 5700X
+Ryzen 5 5600X
+Core i5-12400F
+Xeon E5-2680 v4
+Core i3-12100F
+Ryzen 7 3700X
+Ryzen 5 2600
+Xeon E5-2667 v4
+Core i5-10400F
+Ryzen 5 4600G
+Ryzen 5 4500
+Ryzen 5 3600X
+Core i5-13400F
+Ryzen 7 5800X
+Core i5-14400F
+Core i5-9400F
+Ryzen 5 7500F
+Core i5-11400F
+Ryzen 5 5600GT
+Ryzen 7 5700X3D
+Xeon E5-2670 v3
+Core i3-10100F
+Ryzen 7 2700
+Ryzen 7 5700G
+Xeon E5-2640 v3
+Ryzen 7 2700X
+Ryzen 7 3800X
+Ryzen 7 7800X3D
+Core i7-4790
+Xeon E5-2666 v3
+Core i5-12400
+Ryzen 5 9600X
+Core i5-10400
+Ryzen 5 2600X
+Ryzen 9 3900X
+Core i7-8700K
+Genuine 0000
+Ryzen 5 1600
+Ryzen 5 5500X3D
+Ryzen 5 3400G
+Ryzen 5 3500X
+Ryzen 5 PRO 4650G
+Ryzen 7 5800X3D
+Xeon E5-2680 v3
+Xeon E5-2690 v4
+Xeon E5-2697 v3
+Core i3-10105F
+Core i7-12700K
+Core i7-6700
+Core i7-7700
+Core i7-7700K
+Ryzen 5 5500GT
+Ryzen 5 8500G
+Xeon E5-2696 v3
+Core i3-10100
+Core i3-12100
+Core i5-11400
+Core i5-12600KF
+Core i5-9600K
+Core i7-8700
+Core i7-9700
+Ryzen 5 2400G
+Ryzen 5 5600XT
+Ryzen 5 7600
+Ryzen 5 8400F
+Xeon E5-2630 v4
+Xeon E5-2640 v4
+Core i3-13100F
+Core i5-10600K
+Core i5-12600K
+Core i5-13600KF
+Core i5-3470
+Core i5-8400
+Core i7-10700K
+Core i7-4770
+Core i7-4790K
+Ryzen 3 3100
+Ryzen 5 3600XT
+Ryzen 5 8600G
+Ryzen 7 5700
+Ryzen 7 5800XT
+Ryzen 7 7700
+Ryzen 7 9800X3D
+Ryzen 9 5900X
+Xeon E5-2650 v3
+Xeon E5-2650 v4
+Xeon E5-2690 v3
+Core i3-10105
+Core i5-4590
+Core i5-9400
+Core i7-10700F
+Core i7-12700F
+Core i7-14700K
+Core i7-6700K
+Core i7-8750H
+Ryzen 3 4100
+Ryzen 5 3500
+Ryzen 5 7600X
+Ryzen 9 5950X
+Ryzen Z1 Extreme
+Xeon E5-2470 v2
+Xeon E5-2630 v2
+Xeon E5-2660 v3
+Xeon E5-2673 v3
+Xeon E5-2682 v4
+Core i3-14100
+Core i3-14100F
+Core i3-9100F
+Core i5-10500
+Core i5-12490F
+Core i5-12500
+Core i5-12500H
+Core i5-14600KF
+Core i5-8500
+Core i5-8600K
+Core i5-9600KF
+Core i7-10700KF
+Core i7-13700K
+Core i7-4770K
+Core i7-5820K
+Core i7-8086K
+Core i7-9700K
+Core i7-9700KF
+Core i9-10900K
+Core i9-9980HK
+Ryzen 3 3300X
+Ryzen 5 4600H
+Ryzen 5 5600H
+Ryzen 5 PRO 3400G
+Ryzen 5 PRO 3600
+Ryzen 5 PRO 5655G
+Ryzen 7 1800X
+Ryzen 7 PRO 4750G
+Ryzen 9 7900X
+Xeon E3-1230 V2
+Xeon E3-1270 v3
+Xeon E5-1650 v3
+Xeon E5-2620 v3
+Xeon E5-2667 v3
+Xeon E5-2670 v2
+Xeon E5-2687W v4
+CC150
+Core Ultra 7 270K Plus
+Core i3-13100
+Core i3-7100
+Core i5-1035G4
+Core i5-10500T
+Core i5-10505
+Core i5-10600KF
+Core i5-11260H
+Core i5-11320H
+Core i5-12450H
+Core i5-12500T
+Core i5-13420H
+Core i5-13500
+Core i5-13600K
+Core i5-14400
+Core i5-14490F
+Core i5-14500
+Core i5-14600K
+Core i5-2300
+Core i5-3570K
+Core i5-4460S
+Core i5-6500
+Core i5-6600K
+Core i5-7300HQ
+Core i5-7400
+Core i5-7500
+Core i7-10700
+Core i7-11700
+Core i7-11700KF
+Core i7-11800H
+Core i7-12700
+Core i7-12700KF
+Core i7-13700HX
+Core i7-14700
+Core i7-14700KF
+Core i7-3820
+Core i7-4770S
+Core i7-6500U
+Core i7-6800K
+Core i7-6820HQ
+Core i7-9700F
+Core i7-9750H
+Core i9-10900KF
+Core i9-11900KF
+Core i9-12900
+Core i9-12900K
+Core i9-12900KS
+Core i9-13900K
+Core i9-13950HX
+Core i9-9880H
+Core i9-9900K
+Custom APU 0405
+FX-8300
+FX-8350
+Pentium Gold G5400T
+RYZEN AI MAX+ 395
+Ryzen 3 5300G
+Ryzen 3 PRO 4350G
+Ryzen 5 1500X
+Ryzen 5 5500F
+Ryzen 5 5600U
+Ryzen 5 5600X3D
+Ryzen 5 7430U
+Ryzen 5 7535HS
+Ryzen 5 7640HS
+Ryzen 5 PRO 2400G
+Ryzen 5 PRO 5650G
+Ryzen 7 1700
+Ryzen 7 1700X
+Ryzen 7 260
+Ryzen 7 4800H
+Ryzen 7 5700U
+Ryzen 7 5800H
+Ryzen 7 6800HS
+Ryzen 7 7445HS
+Ryzen 7 8700F
+Ryzen 7 9700X
+Ryzen 7 PRO 1700X
+Ryzen 9 3900
+Ryzen 9 3900XT
+Ryzen 9 3950X
+Ryzen 9 5900HX
+Ryzen 9 7950X
+Ryzen 9 7950X3D
+Ryzen AI Z2 Extreme
+Ryzen Threadripper 2920X
+Xeon E-2176M
+Xeon E3-1231 v3
+Xeon E3-1271 v3
+Xeon E5-1650 v2
+Xeon E5-1650 v4
+Xeon E5-1680 v2
+Xeon E5-2450 v2
+Xeon E5-2630 v3
+Xeon E5-2630L v3
+Xeon E5-2640 v2
+Xeon E5-2643 v3
+Xeon E5-2643 v4
+Xeon E5-2650 v2
+Xeon E5-2660 v2
+Xeon E5-2676 v3
+Xeon E5-2678 v3
+Xeon E5-2697 v4
+Xeon E5-2699 v3
