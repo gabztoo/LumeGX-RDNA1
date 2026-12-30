@@ -1,0 +1,108 @@
+# LumeGX presets
+#
+# IMPORTANT: the LumeGX launcher reads this file. The copy on GitHub is the official one: launchers look at it
+# from time to time and bring their own copy up to date. Keep the layout. With every change, raise "revision"
+# by one and set "updated" to the day.
+#
+# This is a work in progress. It is updated as we improve and expand the info. Launcher 4.0.0 and newer come
+# with the latest version of this file and fetch a newer one when there is one.
+#
+# Settings a preset can have, and their values:
+#
+#   frame_rate         30 | 40 | 60   (FPS limit)
+#   real_frame_cap     off | 15 to 60   (LumeGX's own cap on real frames)
+#   upscaler           @native | @quality | @balanced | @performance | @ultra performance | @33% to @100%   (render size, with the upscaler the PC runs)
+#   frame_generation   off | fsr 2x | fsr auto 30 | fsr auto 40 | fsr auto 60 | mvfg auto 30 | mvfg auto 40 | mvfg auto 60 | mvfg 1.1x to 4x | dlss 2x | dlss 3x | dlss 4x | xess 2x | xess 3x | xess 4x | helixsr 2x
+#   sharpening         default | off | 0.1 | 0.2 | 0.3 | 0.4 | 0.5 | 0.6 | 0.7 | 0.8 | 0.9 | 1 | 1.25 | 1.5 | 1.75 | 2
+#   fsr_version        newest | 3.1   (only where FSR is used)
+#   dlss_model         e | k   (HelixSR's Model E or Preset K; k needs its download)
+#   draw_scale         keep | 20% | 30% | 40% | 50% | 60% | 70% | 80% | 90% | 100% | 125% | 150%   (draw distance)
+#   crowd_density      keep | 0% | 10% | 25% | 40% | 50% | 65% | 75% | 85% | 100% | 125% | 150%   (pedestrians)
+#   traffic_density    keep | 0% | 10% | 25% | 40% | 50% | 65% | 75% | 85% | 100% | 125% | 150%
+#   simple_light       auto | on | never   (simple lighting)
+#   world_lod          keep | default | 0.5   (world detail)
+#   texture_detail     full | 1 level down | 2 levels down
+#   stream_budget      auto | default | 3500 | 3000 | 2500 | 2000   (memory for streaming, in MB)
+#   console            series-s | series-x | ps5-pro
+#   resolution         default | 3840x2160 | 2560x1440 | 1920x1080 | 1664x936 | 1280x720
+#   window_mode        borderless | fullscreen | windowed
+#   exposure           -2 | -1.5 | -1 | -0.75 | -0.5 | -0.25 | 0 | 0.25 | 0.5 | 0.75 | 1 | 1.5 | 2   (brightness, in EV)
+#   pipelines_at_menu  on | off   (wait for all shaders at the start)
+#   pipeline_wait      auto | never | 4 | 8 | 16   (in ms)
+#   shader_notice      off | needed | always
+#   recording_threads  auto | 5 | 6 | 7 | 8
+#   async_compute      on | off   (only with 5 recording threads)
+#   cpu_reuse          on | off
+#   mesh_defer         on | off
+#
+# keep         the setting stays as it is in the game
+# @balanced    that mode of the upscaler the PC runs: DLSS, FSR or XeSS
+#
+# A preset needs the settings it has below; any other of the list can be added. One that only one preset has stays
+# as it is when a player changes to another preset, so it is best given to all three.
+#
+# card_limits go over a preset on cards with less memory: textures are at least that far down, and "set" replaces
+# a preset's values. The first entry that matches is used.
+{
+  "name": "LumeGX presets",
+  "format": 1,
+  "revision": 1,
+  "updated": "2026-12-31",
+  "presets": {
+    "optimized": {
+      "upscaler": "@performance",
+      "fsr_version": "newest",
+      "sharpening": "0.4",
+      "frame_rate": "60",
+      "texture_detail": "1 level down",
+      "stream_budget": "auto",
+      "world_lod": "default",
+      "draw_scale": "90%",
+      "crowd_density": "85%",
+      "traffic_density": "85%",
+      "simple_light": "on"
+    },
+    "balanced": {
+      "upscaler": "@balanced",
+      "fsr_version": "newest",
+      "sharpening": "0.2",
+      "frame_rate": "30",
+      "texture_detail": "full",
+      "stream_budget": "auto",
+      "world_lod": "default",
+      "draw_scale": "keep",
+      "crowd_density": "keep",
+      "traffic_density": "keep",
+      "simple_light": "auto"
+    },
+    "high_quality": {
+      "upscaler": "@quality",
+      "fsr_version": "newest",
+      "sharpening": "0.2",
+      "frame_rate": "30",
+      "texture_detail": "full",
+      "stream_budget": "auto",
+      "world_lod": "default",
+      "draw_scale": "keep",
+      "crowd_density": "keep",
+      "traffic_density": "keep",
+      "simple_light": "auto"
+    }
+  },
+  "card_limits": [
+    {
+      "under_vram_gb": 5,
+      "textures": "2 levels down",
+      "set": {
+        "upscaler": "@ultra performance",
+        "draw_scale": "40%",
+        "crowd_density": "25%",
+        "traffic_density": "25%",
+        "frame_rate": "30",
+        "frame_generation": "off"
+      }
+    },
+    {"under_vram_gb": 7, "textures": "2 levels down"},
+    {"under_vram_gb": 9, "textures": "1 level down"}
+  ]
+}
