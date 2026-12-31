@@ -15,7 +15,7 @@ pub(super) const SHORT: [&str; 44] = [
 pub(super) const LAYERS: [&str; 4] = ["All", "On foot", "Driving", "Flying"];
 /// The colour of each group of actions: on foot, driving, flying.
 fn tone(group: usize) -> Col {
-    [c::FOCUS(), Col::from_rgb(110, 200, 255), Col::from_rgb(196, 164, 255)][group]
+    [c::FOCUS(), c::deep(Col::from_rgb(110, 200, 255)), c::deep(Col::from_rgb(196, 164, 255))][group]
 }
 const FACE: [Col; 4] = [
     Col::from_rgb(108, 194, 74),
@@ -39,10 +39,13 @@ pub(super) struct View {
     /// The keyboard's size (`gear::SIZES`), and whether the mouse has buttons at the thumb.
     pub size: usize,
     pub thumb: bool,
+    /// The highest the picture may be, so that what is under it stays in sight.
+    pub most: f32,
 }
 impl Default for View {
     fn default() -> Self {
-        Self { layer: 0, numpad: false, find: false, size: 0, thumb: true }
+        // On foot first: with every layer at once a key has more to say than fits on it.
+        Self { layer: 1, numpad: false, find: false, size: 0, thumb: true, most: f32::INFINITY }
     }
 }
 impl View {
@@ -169,10 +172,10 @@ fn art(ctx: &egui::Context, which: usize) -> egui::TextureHandle {
         return t;
     }
     let bytes: &[u8] = match which {
-        0 => include_bytes!("../assets/controls/xbox.png"),
-        1 => include_bytes!("../assets/controls/dualsense.png"),
-        2 => include_bytes!("../assets/controls/mouse.png"),
-        _ => include_bytes!("../assets/controls/mouse3.png"),
+        0 => include_bytes!("../assets/controls/xbox.webp"),
+        1 => include_bytes!("../assets/controls/dualsense.webp"),
+        2 => include_bytes!("../assets/controls/mouse.webp"),
+        _ => include_bytes!("../assets/controls/mouse3.webp"),
     };
     let img = image::load_from_memory(bytes).expect("the built-in drawing").into_rgba8();
     let size = [img.width() as usize, img.height() as usize];
@@ -330,13 +333,17 @@ pub(super) fn show(ui: &mut Ui, d: usize, l: &mut Layout, selected: &mut String,
         if d == 2 {
             toolbar(ui, l, view);
         }
-        let s = (ui.available_width() / 1040.).min(1.2);
-        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), s * if d == 2 { 318. } else { 346. }), Sense::hover());
+        let high = if d == 2 { 318. } else { 346. };
+        let s = (ui.available_width() / 1040.).min(1.2).min(view.most / high);
+        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), s * high), Sense::hover());
         let p = ui.painter_at(r.expand(6.));
         let origin = pos2(r.center().x - 520. * s, r.top());
         let id = ui.scope_id().with(("pointed", d));
+        // The keys and the pad stay as they are under the hand, in every language.
+        let from = crate::rtl::mark(&p);
         let mut hits = Hits { ui, l, d, selected, before: ui.data(|m| m.get_temp(id)).unwrap_or_default(), now: String::new() };
         if d < 2 { pad(&p, origin, s, &mut hits, live) } else { keyboard(&p, origin, s, &mut hits, view) }
+        crate::rtl::keep(&p, from, r, true);
         let (now, changed) = (hits.now.clone(), hits.now != hits.before);
         if changed {
             ui.data_mut(|m| m.insert_temp(id, now));
@@ -348,17 +355,23 @@ pub(super) fn show(ui: &mut Ui, d: usize, l: &mut Layout, selected: &mut String,
 }
 
 fn toolbar(ui: &mut Ui, l: &Layout, view: &mut View) {
+    let others = say(if view.size == 0 { "Numpad & more" } else { "Other keys" });
+    // (All on one line also where it is a little short for them: a second one pushes what is under the picture out
+    // of a small window.)
+    let tabs: f32 = LAYERS.iter().map(|name| say(name)).chain([say("Main keys"), others]).map(|name| knobs::wide(ui, name) + 24.).sum();
+    let gaps = 8. * ui.spacing().item_spacing.x + 2. * 6. + knobs::wide(ui, say("Find by pressing")) + 26.;
+    let k = ((ui.available_width() - gaps - 2.) / tabs).clamp(0.76, 1.);
     ui.horizontal_wrapped(|ui| {
         for (i, name) in LAYERS.iter().enumerate() {
-            if knobs::tab(ui, ("layer", i), say(name), view.layer == i, if i > 0 { tone(i - 1) } else { c::SUB() }).clicked() {
+            if knobs::tab(ui, ("layer", i), say(name), view.layer == i, if i > 0 { tone(i - 1) } else { c::SUB() }, k).clicked() {
                 view.layer = i;
             }
         }
         ui.separator();
-        if knobs::tab(ui, "main keys", say("Main keys"), !view.numpad, c::SUB()).clicked() {
+        if knobs::tab(ui, "main keys", say("Main keys"), !view.numpad, c::SUB(), k).clicked() {
             view.numpad = false;
         }
-        if knobs::tab(ui, "other keys", say(if view.size == 0 { "Numpad & more" } else { "Other keys" }), view.numpad, c::SUB())
+        if knobs::tab(ui, "other keys", others, view.numpad, c::SUB(), k)
             .on_hover_text(say("The numpad, navigation and function keys, and the left and right modifiers. Outlined in yellow: bound, but not on your keyboard."))
             .clicked()
         {
@@ -366,18 +379,19 @@ fn toolbar(ui: &mut Ui, l: &Layout, view: &mut View) {
         }
         ui.separator();
         view.find = knobs::button(ui, "find", say("Find by pressing"), c::TEXT()).on_hover_text(say("Press any key or mouse button to select it here")).clicked();
-    });
-    let far: Vec<String> = (0..44).filter(|&i| view.out_of_reach(&l.keys[i])).map(key_label).collect();
-    if !far.is_empty() {
-        let some = far.iter().take(4).cloned().collect::<Vec<_>>().join(", ");
-        let more = if far.len() > 4 { format!(" +{}", far.len() - 4) } else { String::new() };
-        ui.horizontal_wrapped(|ui| {
-            ui.colored_label(c::WARN(), say("Not on your keyboard or mouse without Fn: {0}").replace("{0}", &format!("{some}{more}")));
-            if !view.numpad && knobs::button(ui, "far", say("Show"), c::TEXT()).clicked() {
+        // On the line of the tools, where there is room for it: the picture below does not move
+        // when a smaller keyboard is chosen.
+        let far: Vec<String> = (0..44).filter(|&i| view.out_of_reach(&l.keys[i])).map(key_label).collect();
+        if !far.is_empty() {
+            let some = far.iter().take(4).cloned().collect::<Vec<_>>().join(", ");
+            let more = if far.len() > 4 { format!(" +{}", far.len() - 4) } else { String::new() };
+            let all = say("Not on your keyboard or mouse without Fn: {0}").replace("{0}", &format!("{some}{more}"));
+            let res = knobs::button(ui, "far", &format!("\u{26a0}  {}", far.len()), c::WARN()).on_hover_text(all);
+            if res.clicked() {
                 view.numpad = true;
             }
-        });
-    }
+        }
+    });
     ui.add_space(3.);
 }
 
@@ -443,11 +457,12 @@ fn pad(p: &egui::Painter, origin: Pos2, s: f32, hits: &mut Hits, live: &Live) {
                 p.circle_filled(end + away, 3., color);
             }
             let list = actions(l, d, names[i]);
-            p.rect_filled(b, 8, if on > 0. { c::FIELD_DOWN() } else { c::FIELD() });
-            p.rect_stroke(b, 8, Stroke::new(1. + on * 0.5, if on > 0. { c::FOCUS().gamma_multiply(on) } else { c::FIELD_LINE() }), StrokeKind::Inside);
+            p.rect_filled(b, 8, if on > 0. { c::CORAL().gamma_multiply(0.22 * on) } else { c::haze(18) });
+            p.rect_stroke(b, 8, Stroke::new(1. + on * 0.5, if on > 0. { c::FOCUS().gamma_multiply(on) } else { c::haze(28) }), StrokeKind::Inside);
             let badge = Rect::from_min_size(b.min + vec2(5., 5.) * s, vec2(56., 26.) * s);
-            p.rect_filled(badge, 6, c::PAGE());
-            glyph(p, badge.center(), d, i, 17. * s, c::TEXT());
+            // (A piece of the device, and as dark as that.)
+            p.rect_filled(badge, 6, Col::from_rgb(12, 12, 14));
+            glyph(p, badge.center(), d, i, 17. * s, Col::from_rgb(246, 245, 243));
             let text = match list.len() {
                 0 => say("Unassigned").into(),
                 1 => say(LABELS[list[0]]).to_string(),
@@ -510,6 +525,8 @@ fn key(p: &egui::Painter, hits: &mut Hits, k: &str, b: Rect, s: f32, view: &View
 }
 
 fn keyboard(p: &egui::Painter, origin: Pos2, s: f32, hits: &mut Hits, view: &View) {
+    // The keys and the mouse are dark by day too, and so is all that is written on them.
+    let _look = super::super::dark_look();
     let stage = |x: f32, y: f32| origin + vec2(x, y) * s;
     let cell = |x: f32, y: f32, w: f32, h: f32| Rect::from_min_size(stage(x, y), vec2(w, h) * s);
     let rows = gear::rows(view.size);
@@ -622,11 +639,13 @@ fn inspector(ui: &mut Ui, d: usize, l: &mut Layout, selected: &str) {
         let index = names.iter().position(|n| *n == selected).filter(|_| d < 2);
         let wide = if d == 2 { ui.painter().layout_no_wrap(name.clone(), bold(15.), c::TEXT()).size().x + 26. } else { 46. };
         let (b, _) = ui.allocate_exact_size(vec2(wide.max(42.), 32.), Sense::hover());
-        ui.painter().rect(b, 7, c::PAGE(), Stroke::new(1.5, c::FOCUS()), StrokeKind::Inside);
+        // (Dark by day too, as the device it is on.)
+        let ink = Col::from_rgb(246, 245, 243);
+        ui.painter().rect(b, 7, Col::from_rgb(12, 12, 14), Stroke::new(1.5, c::FOCUS()), StrokeKind::Inside);
         match index {
-            Some(i) => glyph(ui.painter(), b.center(), d, i, 17., c::TEXT()),
+            Some(i) => glyph(ui.painter(), b.center(), d, i, 17., ink),
             None => {
-                ui.painter().text(b.center(), Align2::CENTER_CENTER, &name, bold(15.), c::TEXT());
+                ui.painter().text(b.center(), Align2::CENTER_CENTER, &name, bold(15.), ink);
             }
         }
         if let Some(f) = fixed(d, selected) {

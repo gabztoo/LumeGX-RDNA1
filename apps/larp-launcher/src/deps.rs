@@ -169,13 +169,14 @@ pub fn report_line(swaps: &[(Set, Swap)]) -> String {
 /// `url` into `to`, checked against `sha`; nothing left at `to` otherwise.
 fn save_checked(url: &str, to: &Path, sha: &str, say: &dyn Fn(String)) -> Result<()> {
     let name = to.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
-    larp_net::download(url, to, |done, total| {
+    larp_net::download_until(url, to, |done, total| {
         say(match total {
             Some(t) if t > 0 => format!("{name}: {} / {} MB", done >> 20, (t >> 20).max(1)),
             _ => format!("{name}: {} MB", done >> 20),
         })
-    })
+    }, &cancelled)
     .with_context(|| format!("download of {url}"))?;
+    goes_on()?;
     let got = larp_net::sha256_file(to)?;
     if got != sha {
         let _ = std::fs::remove_file(to);
@@ -195,18 +196,58 @@ fn place(from: &Path, to: &Path, sha: &str, who: &str) -> Result<()> {
     swap_in(from, to)
 }
 
+/// Those of `files` that are not in `dir` yet: all of them fetched (`fetch`: a name, where to, its SHA-256) before the
+/// first is put in place (`put`). Given up or failed on the way, also at the last of them, `dir` is as it was: a set with a
+/// file missing would be taken for whole.
+fn fetch_all(files: &[(&str, &str)], dir: &Path, temp: &Path, label: &str, done: &mut Vec<String>, fetch: &dyn Fn(&str, &Path, &str) -> Result<()>, put: &dyn Fn(&Path, &Path, &str) -> Result<()>) -> Result<()> {
+    let (here, wanted): (Vec<_>, Vec<_>) = files.iter().partition(|(n, sha)| has_sha(&dir.join(n), sha));
+    done.extend(here.iter().map(|(n, _)| format!("{label}: {n} already in place")));
+    for (n, sha) in &wanted {
+        fetch(n, &temp.join(n), sha)?;
+    }
+    let mut placed: Vec<(PathBuf, Option<PathBuf>)> = Vec::new();
+    for (n, sha) in &wanted {
+        let (fetched, to) = (temp.join(n), dir.join(n));
+        let before = to.is_file().then(|| aside(&to));
+        if let Err(e) = put(&fetched, &to, sha) {
+            for (to, before) in placed.iter().rev() {
+                let _ = std::fs::remove_file(to);
+                if let Some(before) = before {
+                    let _ = std::fs::rename(before, to);
+                }
+            }
+            return Err(e);
+        }
+        let _ = std::fs::remove_file(&fetched);
+        placed.push((to, before));
+    }
+    done.extend(wanted.iter().map(|(n, _)| format!("{label}: {n} installed (signed, SHA-256 checked)")));
+    Ok(())
+}
+
+/// Where the file at `to` is kept when another takes its place: `<name>.before`, numbered where there is one.
+fn aside(to: &Path) -> PathBuf {
+    let name = to.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+    let mut n = 1;
+    loop {
+        let before = to.with_file_name(if n == 1 { format!("{name}.before") } else { format!("{name}.before{n}") });
+        if !before.exists() {
+            return before;
+        }
+        n += 1;
+    }
+}
+
 fn swap_in(from: &Path, to: &Path) -> Result<()> {
     let name = to.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
     let new = to.with_file_name(format!("new-{name}"));
     std::fs::copy(from, &new).with_context(|| format!("copying {name}"))?;
-    let before = to.is_file().then(|| {
-        (1..).map(|n| to.with_file_name(if n == 1 { format!("{name}.before") } else { format!("{name}.before{n}") })).find(|p| !p.exists())
-    });
-    if let Some(Some(before)) = &before {
+    let before = to.is_file().then(|| aside(to));
+    if let Some(before) = &before {
         std::fs::rename(to, before).with_context(|| format!("keeping {name} (is a program using it?)"))?;
     }
     if let Err(e) = std::fs::rename(&new, to) {
-        if let Some(Some(before)) = &before {
+        if let Some(before) = &before {
             let _ = std::fs::rename(before, to);
         }
         let _ = std::fs::remove_file(&new);
@@ -217,6 +258,28 @@ fn swap_in(from: &Path, to: &Path) -> Result<()> {
 
 /// The process building HelixSR, while one does ([`stop`]).
 static BUILDING: std::sync::Mutex<Option<u32>> = std::sync::Mutex::new(None);
+
+/// The player gave up what is being fetched or built ([`cancel`]).
+static CANCELLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Something is about to be fetched.
+pub fn begin() {
+    CANCELLED.store(false, std::sync::atomic::Ordering::SeqCst);
+}
+pub fn cancelled() -> bool {
+    CANCELLED.load(std::sync::atomic::Ordering::SeqCst)
+}
+/// Gives up what is under way, on a thread of its own. What moves into place by then is let end.
+pub fn cancel() {
+    CANCELLED.store(true, std::sync::atomic::Ordering::SeqCst);
+    std::thread::spawn(stop);
+}
+fn goes_on() -> Result<()> {
+    if cancelled() {
+        bail!("cancelled");
+    }
+    Ok(())
+}
 
 /// Ends the build under way, with what it started: the window is closing, and it would go on
 /// alone for many minutes over a folder nobody takes away.
@@ -237,7 +300,7 @@ fn build_lock(bin: &Path) -> Result<std::fs::File> {
 
 /// At the start: what an install cut short left in `bin` (some 700 MB for HelixSR's).
 pub fn tidy(bin: &Path) {
-    let left: Vec<PathBuf> = ["helixsr-build", "helixsr-fsr-build", "helixsr.new", "helixsr-fsr.new", crate::rdnative::NEW, crate::rdnative::OLD].iter().map(|n| bin.join(n)).filter(|p| p.is_dir()).collect();
+    let left: Vec<PathBuf> = ["helixsr-build", "helixsr-fsr-build", "helixsr.new", "helixsr-fsr.new", "helixsr-fsr-full.new", crate::rdnative::NEW, crate::rdnative::OLD].iter().map(|n| bin.join(n)).filter(|p| p.is_dir()).collect();
     if left.is_empty() {
         return;
     }
@@ -247,8 +310,17 @@ pub fn tidy(bin: &Path) {
     }
 }
 
-/// Installs `set` into `bin`; the lines of what was done.
+/// Installs `set` into `bin`; the lines of what was done. Cancelled, nothing half-made is left behind.
 pub fn install(bin: &Path, set: Set, progress: &Progress) -> Result<Vec<String>> {
+    let done = goes_on().and_then(|()| install_set(bin, set, progress));
+    if done.is_err() && cancelled() {
+        tidy(bin);
+        let _ = std::fs::remove_dir_all(std::env::temp_dir().join(format!("larp-deps-{}", std::process::id())));
+    }
+    done
+}
+
+fn install_set(bin: &Path, set: Set, progress: &Progress) -> Result<Vec<String>> {
     let say = |s: String| {
         if let Ok(mut p) = progress.lock() {
             *p = s;
@@ -336,34 +408,20 @@ pub fn install(bin: &Path, set: Set, progress: &Progress) -> Result<Vec<String>>
             };
             let dir = bin.join(sub);
             std::fs::create_dir_all(&dir)?;
-            for (n, sha) in files {
-                let to = dir.join(n);
-                if has_sha(&to, sha) {
-                    done.push(format!("{label}: {n} already in place"));
-                    continue;
-                }
-                let fetched = temp.join(n);
-                save_checked(&format!("{base}{n}"), &fetched, sha, &say)?;
-                place(&fetched, &to, sha, who)?;
-                let _ = std::fs::remove_file(&fetched);
-                done.push(format!("{label}: {n} installed (signed, SHA-256 checked)"));
-            }
+            let fetch = |n: &str, to: &Path, sha: &str| save_checked(&format!("{base}{n}"), to, sha, &say);
+            fetch_all(files, &dir, &temp, label, &mut done, &fetch, &|from, to, sha| place(from, to, sha, who))?;
         }
     }
     let _ = std::fs::remove_dir_all(&temp);
     Ok(done)
 }
 
-/// HelixSR's FSR 4 drop-in (its release's `HLX-FSR4`, which needs no build) into `bin\helixsr-fsr`,
-/// as its readme lays it out: AMD's loader (and frame generation) as fetched into `bin\fsr`, AMD's
-/// upscaler under the name the drop-in looks for it by, the drop-in under AMD's. `bin\fsr` is left
-/// as it is.
+/// HelixSR's two FSR 4 drop-ins, which need no build, each into a folder of its own, as its readme lays them out: AMD's
+/// loader (and frame generation) as fetched into `bin\fsr`, the drop-in under the name of AMD's upscaler. `bin\fsr` is left
+/// as it is, and so is one of the two that is there already.
 fn install_helix_fsr(bin: &Path, say: &dyn Fn(String)) -> Result<Vec<String>> {
-    const MEMBER: &str = "HelixSR-3.4.1/HLX-FSR4/amd_fidelityfx_upscaler_dx12.dll";
-    const LICENSE: &str = "HelixSR-3.4.1/LICENSE";
     let amd = bin.join("fsr");
-    let upscaler = amd.join("amd_fidelityfx_upscaler_dx12.dll");
-    if !upscaler.is_file() || !amd.join("amd_fidelityfx_loader_dx12.dll").is_file() {
+    if !amd.join(FSR_UPSCALER).is_file() || !amd.join("amd_fidelityfx_loader_dx12.dll").is_file() {
         bail!("AMD's FSR is not in {} yet: get it first, then HelixSR's FSR 4", amd.display());
     }
     let _lock = build_lock(bin)?;
@@ -373,24 +431,54 @@ fn install_helix_fsr(bin: &Path, say: &dyn Fn(String)) -> Result<Vec<String>> {
     let zip = work.join("HelixSR-3.4.1.zip");
     save_checked(HELIXSR_URL, &zip, HELIXSR_SHA, say)?;
     say("HelixSR FSR 4: unpacking".to_owned());
-    larp_net::unzip(&zip, &work, &[MEMBER.to_owned(), LICENSE.to_owned()])?;
-    let new = bin.join("helixsr-fsr.new");
-    let _ = std::fs::remove_dir_all(&new);
-    std::fs::create_dir_all(&new)?;
-    for entry in std::fs::read_dir(&amd)? {
-        let from = entry?.path();
-        if from.extension().is_some_and(|e| e.eq_ignore_ascii_case("dll")) {
-            std::fs::copy(&from, new.join(from.file_name().context("a file with no name")?))?;
-        }
-    }
-    std::fs::rename(new.join("amd_fidelityfx_upscaler_dx12.dll"), new.join("amd_fidelityfx_upscaler_dx12.amd.dll"))?;
-    std::fs::copy(work.join(MEMBER), new.join("amd_fidelityfx_upscaler_dx12.dll"))?;
-    std::fs::copy(work.join(LICENSE), new.join("HelixSR-LICENSE.txt"))?;
-    let dir = bin.join("helixsr-fsr");
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::rename(&new, &dir)?;
+    let done = place_helix_fsr(bin, &work, &zip);
     let _ = std::fs::remove_dir_all(&work);
-    Ok(vec![format!("HelixSR 3.4.1's FSR 4: in {} (its release's SHA-256 checked)", dir.display())])
+    done
+}
+
+const FSR_UPSCALER: &str = "amd_fidelityfx_upscaler_dx12.dll";
+
+/// Both of them from the release's `zip`, unpacked in `work`.
+fn place_helix_fsr(bin: &Path, work: &Path, zip: &Path) -> Result<Vec<String>> {
+    const LICENSE: &str = "HelixSR-3.4.1/LICENSE";
+    const LITE: &str = "HelixSR-3.4.1/HLX-FSR4";
+    const FULL: &str = "HelixSR-3.4.1/helixsr-scaler/OptiScaler/custom/HLX FSR 4 Full/ffx";
+    /// The full one's own settings, beside it.
+    const INI: &str = "hlx_fsr4.ini";
+    let members = [format!("{LITE}/{FSR_UPSCALER}"), format!("{FULL}/{FSR_UPSCALER}"), format!("{FULL}/{INI}"), LICENSE.to_owned()];
+    larp_net::unzip(zip, work, &members)?;
+    let amd = bin.join("fsr");
+    let mut done = Vec::new();
+    for (folder, from, full) in [("helixsr-fsr", LITE, false), ("helixsr-fsr-full", FULL, true)] {
+        let (dir, new) = (bin.join(folder), bin.join(format!("{folder}.new")));
+        let whole = [FSR_UPSCALER, "amd_fidelityfx_loader_dx12.dll"].iter().chain((!full).then_some(&"amd_fidelityfx_upscaler_dx12.amd.dll")).all(|n| crate::play::dll_ok(&dir.join(n)));
+        if !whole {
+            let _ = std::fs::remove_dir_all(&new);
+            std::fs::create_dir_all(&new)?;
+            for entry in std::fs::read_dir(&amd)? {
+                let from = entry?.path();
+                let name = from.file_name().context("a file with no name")?;
+                // (AMD's own upscaler goes along with the lighter one, which passes the rest to it.)
+                let to = match name.eq_ignore_ascii_case(FSR_UPSCALER) {
+                    true if full => continue,
+                    true => "amd_fidelityfx_upscaler_dx12.amd.dll".as_ref(),
+                    false => name,
+                };
+                if from.extension().is_some_and(|e| e.eq_ignore_ascii_case("dll")) {
+                    std::fs::copy(&from, new.join(to))?;
+                }
+            }
+            std::fs::copy(work.join(from).join(FSR_UPSCALER), new.join(FSR_UPSCALER))?;
+            if full {
+                std::fs::copy(work.join(from).join(INI), new.join(INI))?;
+            }
+            std::fs::copy(work.join(LICENSE), new.join("HelixSR-LICENSE.txt"))?;
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::rename(&new, &dir)?;
+        }
+        done.push(format!("HelixSR 3.4.1's FSR 4{}: in {} (its release's SHA-256 checked)", if full { ", full" } else { "" }, dir.display()));
+    }
+    Ok(done)
 }
 
 /// HelixSR's DLSS into `bin\helixsr`: its release fetched and unpacked beside `bin` (some 700 MB,
@@ -498,6 +586,7 @@ fn prepare_helixsr(work: &Path, data: &Path, say: &dyn Fn(String)) -> Result<Pre
     say("HelixSR: unpacking".to_owned());
     let x = work.join("x");
     larp_net::unzip(&zip, &x, &[])?;
+    goes_on()?;
     let _ = std::fs::remove_file(&zip);
     let release = helixsr_release(&x).context("the HelixSR zip has no setup\\helixsr_setup.py")?;
     std::fs::create_dir_all(data)?;
@@ -696,6 +785,10 @@ fn run_logged(python: &Path, script: &Path, args: &[std::ffi::OsString], cwd: &P
         }
     };
     building(Some(child.id()));
+    // (Given up between the last download and here.)
+    if cancelled() {
+        stop();
+    }
     let file = std::sync::Mutex::new(std::fs::File::create(log).with_context(|| format!("creating {}", log.display()))?);
     let write = |line: &str| {
         if let Ok(mut f) = file.lock() {
@@ -735,6 +828,7 @@ fn run_logged(python: &Path, script: &Path, args: &[std::ffi::OsString], cwd: &P
     });
     let status = child.wait();
     building(None);
+    goes_on()?;
     Ok(status?.code().unwrap_or(-1))
 }
 
@@ -752,9 +846,100 @@ fn copy_tree(from: &Path, to: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Held by the tests that cancel: what is given up is told to all.
+#[cfg(test)]
+pub static ALONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Both of HelixSR's FSR 4 from its real release, whose place is `LUMEGX_HELIX_ZIP`, beside AMD's in `LUMEGX_AMD_FSR`.
+    #[test]
+    #[ignore = "needs HelixSR's release and AMD's files"]
+    fn both_of_helixsrs_fsr_come_from_its_release() {
+        let bin = std::env::temp_dir().join(format!("lumegx-helix-fsr-{}", std::process::id()));
+        std::fs::create_dir_all(bin.join("fsr")).unwrap();
+        for file in std::fs::read_dir(std::env::var_os("LUMEGX_AMD_FSR").unwrap()).unwrap().flatten() {
+            std::fs::copy(file.path(), bin.join("fsr").join(file.file_name())).unwrap();
+        }
+        let zip = PathBuf::from(std::env::var_os("LUMEGX_HELIX_ZIP").unwrap());
+        assert!(has_sha(&zip, HELIXSR_SHA));
+        let layer = crate::paths::Layer { bin: bin.clone(), home: bin.clone(), exe: bin.join("larp.exe"), replace: None };
+        for _ in 0..2 {
+            let done = place_helix_fsr(&bin, &bin.join("work"), &zip).unwrap();
+            assert_eq!(done.len(), 2);
+            assert!(crate::play::helix_fsr_dir(Some(&layer)).is_some() && crate::play::helix_fsr_full_dir(Some(&layer)).is_some());
+        }
+        let names = |folder: &str| { let mut all: Vec<_> = std::fs::read_dir(bin.join(folder)).unwrap().flatten().map(|f| f.file_name().into_string().unwrap()).collect(); all.sort(); all.join(" ") };
+        println!("lite: {}\nfull: {}\n{}", names("helixsr-fsr"), names("helixsr-fsr-full"), bin.display());
+        assert!(!bin.join("helixsr-fsr-full").join("amd_fidelityfx_upscaler_dx12.amd.dll").exists() && bin.join("helixsr-fsr-full").join("hlx_fsr4.ini").is_file());
+        if std::env::var_os("LUMEGX_KEEP").is_none() {
+            std::fs::remove_dir_all(&bin).unwrap();
+        }
+    }
+
+    /// A build given up ends at once, with the programs it started, and is not taken for one that failed.
+    #[test]
+    fn a_build_given_up_ends_at_once() {
+        let _alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());
+        let d = scratch("cancel");
+        begin();
+        let since = std::time::Instant::now();
+        // (`cmd /c ping` for `python script`: half a minute if it is left alone.)
+        let args = ["ping", "-n", "30", "127.0.0.1"].map(std::ffi::OsString::from);
+        let said = |_: String| {
+            if !cancelled() {
+                cancel();
+            }
+        };
+        let done = run_logged(Path::new("cmd.exe"), Path::new("/c"), &args, &d, &d.join("log.txt"), &said);
+        assert_eq!(done.unwrap_err().to_string(), "cancelled");
+        assert!(since.elapsed().as_secs() < 15 && BUILDING.lock().unwrap().is_none());
+        // Nor does the next step of it begin; and what was half made is gone.
+        std::fs::create_dir_all(d.join("helixsr-build").join("x")).unwrap();
+        assert!(install(&d, Set::PresetK, &Progress::default()).is_err() && !d.join("helixsr-build").exists());
+        begin();
+        assert!(!cancelled());
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    /// A set given up at its last file leaves none of it behind: with the first ones there it would count as whole.
+    #[test]
+    fn a_set_is_put_in_place_only_once_all_of_it_is_fetched() {
+        let d = scratch("set");
+        let (dir, temp) = (d.join("fsr"), d.join("temp"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&temp).unwrap();
+        let put = |from: &Path, to: &Path, _: &str| swap_in(from, to);
+        let cut = |n: &str, to: &Path, _: &str| if n == FSR_FILES[2].0 { bail!("stopped") } else { Ok(std::fs::write(to, n)?) };
+        assert!(fetch_all(&FSR_FILES, &dir, &temp, "FSR", &mut Vec::new(), &cut, &put).is_err());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        let mut done = Vec::new();
+        fetch_all(&FSR_FILES, &dir, &temp, "FSR", &mut done, &|n, to, _| Ok(std::fs::write(to, n)?), &put).unwrap();
+        assert!(done.len() == 3 && FSR_FILES.iter().all(|(n, _)| std::fs::read_to_string(dir.join(n)).unwrap() == *n));
+        assert_eq!(std::fs::read_dir(&temp).unwrap().count(), 0);
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    /// The last file of a set cannot be put in place: those before it go again, and what the player had is back.
+    #[test]
+    fn a_set_whose_last_file_fails_leaves_the_folder_as_it_was() {
+        let root = scratch("last-file");
+        let (dir, temp) = (root.join("fsr"), root.join("temp"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&temp).unwrap();
+        std::fs::write(dir.join(FSR_FILES[0].0), "the player's").unwrap();
+        let fetch = |name: &str, to: &Path, _: &str| Ok(std::fs::write(to, name)?);
+        let put = |from: &Path, to: &Path, _: &str| if to.ends_with(FSR_FILES[2].0) { bail!("no room") } else { swap_in(from, to) };
+        let mut done = Vec::new();
+        assert_eq!(fetch_all(&FSR_FILES, &dir, &temp, "FSR", &mut done, &fetch, &put).unwrap_err().to_string(), "no room");
+        assert!(done.is_empty(), "{done:?}");
+        let there: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name()).collect();
+        assert_eq!(there, [FSR_FILES[0].0]);
+        assert_eq!(std::fs::read_to_string(dir.join(FSR_FILES[0].0)).unwrap(), "the player's");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 
     fn scratch(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("larp-deps-test-{name}-{}", std::process::id()));

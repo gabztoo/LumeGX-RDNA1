@@ -5,6 +5,9 @@ use crate::texts::Lang;
 const COLUMNS: [Lang; 9] = [Lang::Es, Lang::Pt, Lang::Fr, Lang::Pl, Lang::Ru, Lang::De, Lang::Tr, Lang::ZhCn, Lang::ZhTw];
 
 pub fn find(lang: Lang, en: &str) -> Option<&'static str> {
+    if let Lang::Later(n) = lang {
+        return crate::texts::later::word(n, en);
+    }
     let column = COLUMNS.iter().position(|l| *l == lang)?;
     TEXTS.iter().find(|(key, _)| *key == en).map(|(_, all)| all[column])
 }
@@ -12,8 +15,6 @@ pub fn find(lang: Lang, en: &str) -> Option<&'static str> {
 #[rustfmt::skip]
 pub const TEXTS: &[(&str, [&str; 9])] = &[
     // The page.
-    ("Keyboard & mouse", ["Teclado y ratón", "Teclado e mouse", "Clavier et souris", "Klawiatura i mysz", "Клавиатура и мышь", "Tastatur & Maus", "Klavye ve fare", "键盘和鼠标", "鍵盤和滑鼠"]),
-    ("Game options", ["Opciones del juego", "Opções do jogo", "Options du jeu", "Opcje gry", "Параметры игры", "Spieloptionen", "Oyun seçenekleri", "游戏选项", "遊戲選項"]),
     ("Keyboard", ["Teclado", "Teclado", "Clavier", "Klawiatura", "Клавиатура", "Tastatur", "Klavye", "键盘", "鍵盤"]),
     ("Mouse", ["Ratón", "Mouse", "Souris", "Mysz", "Мышь", "Maus", "Fare", "鼠标", "滑鼠"]),
     ("not detected", ["no detectado", "não detectado", "non détecté", "nie wykryto", "не найдено", "nicht erkannt", "algılanmadı", "未检测到", "未偵測到"]),
@@ -51,29 +52,32 @@ pub const TEXTS: &[(&str, [&str; 9])] = &[
         "DualSense'i Steam Input veya DS4Windows yönetiyorsa oyun bir Xbox kumandası görür: o zaman Xbox düzenini kullanın.",
         "如果 DualSense 由 Steam 输入或 DS4Windows 接管，游戏会将其视为 Xbox 手柄：请改用 Xbox 布局。",
         "如果 DualSense 由 Steam 輸入或 DS4Windows 接管，遊戲會將其視為 Xbox 控制器：請改用 Xbox 配置。"]),
-    ("Profile", ["Perfil", "Perfil", "Profil", "Profil", "Профиль", "Profil", "Profil", "配置", "設定檔"]),
     ("Default layout", ["Predeterminado", "Padrão", "Par défaut", "Domyślny", "По умолчанию", "Standard", "Varsayılan", "默认", "預設"]),
     ("Custom layout", ["Personalizado", "Personalizado", "Personnalisé", "Własny", "Свой", "Eigene", "Özel", "自定义", "自訂"]),
     ("The default layout is back.", ["Se ha restablecido la configuración predeterminada.", "O layout padrão está de volta.", "La disposition par défaut est rétablie.", "Przywrócono układ domyślny.", "Раскладка по умолчанию восстановлена.", "Die Standardbelegung ist wieder da.", "Varsayılan düzen geri geldi.", "已恢复默认布局。", "已還原預設配置。"]),
-    ("Profile loaded: {0}", ["Perfil cargado: {0}", "Perfil carregado: {0}", "Profil chargé : {0}", "Wczytano profil: {0}", "Профиль загружен: {0}", "Profil geladen: {0}", "Profil yüklendi: {0}", "已加载配置：{0}", "已載入設定檔：{0}"]),
     ("Rename", ["Cambiar nombre", "Renomear", "Renommer", "Zmień nazwę", "Переименовать", "Umbenennen", "Yeniden adlandır", "重命名", "重新命名"]),
     ("Delete", ["Eliminar", "Excluir", "Supprimer", "Usuń", "Удалить", "Löschen", "Sil", "删除", "刪除"]),
     ("Undo", ["Deshacer", "Desfazer", "Annuler", "Cofnij", "Отменить", "Rückgängig", "Geri al", "撤销", "復原"]),
     ("Not saved: {0}", ["No se ha guardado: {0}", "Não foi salvo: {0}", "Non enregistré : {0}", "Nie zapisano: {0}", "Не сохранено: {0}", "Nicht gespeichert: {0}", "Kaydedilmedi: {0}", "未保存：{0}", "未儲存：{0}"]),
     ("Changes are saved as you make them, and used from the next game start.", ["Los cambios se guardan al momento y se usan la próxima vez que inicies el juego.", "As mudanças são salvas na hora e valem a partir do próximo início do jogo.", "Les changements sont enregistrés aussitôt et pris en compte au prochain lancement du jeu.", "Zmiany zapisują się od razu i działają od następnego uruchomienia gry.", "Изменения сохраняются сразу и действуют со следующего запуска игры.", "Änderungen werden sofort gespeichert und gelten ab dem nächsten Spielstart.", "Değişiklikler anında kaydedilir ve oyunun bir sonraki açılışında geçerli olur.", "更改会立即保存，并在下次启动游戏时生效。", "變更會立即儲存，並於下次啟動遊戲時生效。"]),
+    ("You play with another key layout (Modern PC or Darner). The keys here are the Classic ones: changing them replaces your layout with a custom one made from these.", [
+        "Juegas con otra distribución de teclas (PC moderno o Darner). Las teclas de aquí son las clásicas: cambiarlas sustituye tu distribución por una personalizada hecha a partir de estas.",
+        "Você joga com outro esquema de teclas (PC moderno ou Darner). As teclas aqui são as clássicas: alterá-las substitui o seu esquema por um personalizado feito a partir destas.",
+        "Vous jouez avec une autre disposition des touches (PC moderne ou Darner). Les touches ici sont les classiques : les modifier remplace votre disposition par une disposition personnalisée faite à partir de celles-ci.",
+        "Grasz z innym układem klawiszy (Nowoczesny PC lub Darner). Tutaj widać klawisze klasyczne: ich zmiana zastąpi Twój układ własnym, utworzonym z tych.",
+        "Вы играете с другой раскладкой (современный ПК или Darner). Здесь показаны классические клавиши: их изменение заменит вашу раскладку своей, созданной на их основе.",
+        "Du spielst mit einer anderen Tastenbelegung (Moderner PC oder Darner). Hier stehen die klassischen Tasten: Änderst du sie, wird deine Belegung durch eine eigene auf dieser Grundlage ersetzt.",
+        "Başka bir tuş düzeniyle oynuyorsun (Modern PC veya Darner). Buradaki tuşlar klasik düzenin tuşları: değiştirirsen düzenin, bunlardan oluşturulan özel bir düzenle değiştirilir.",
+        "你使用的是另一种按键布局（现代 PC 或 Darner）。这里显示的是经典按键：修改它们会用基于这些按键的自定义布局替换你的布局。",
+        "你使用的是另一種按鍵配置（現代 PC 或 Darner）。這裡顯示的是經典按鍵：修改它們會以這些按鍵建立的自訂配置取代你的配置。",
+    ]),
+    ("Edit these keys", ["Editar estas teclas", "Editar estas teclas", "Modifier ces touches", "Edytuj te klawisze", "Изменить эти клавиши", "Diese Tasten bearbeiten", "Bu tuşları düzenle", "编辑这些按键", "編輯這些按鍵"]),
     ("The game is running: restart it to use what you change here.", ["El juego está abierto: reinícialo para usar lo que cambies aquí.", "O jogo está aberto: reinicie-o para usar o que mudar aqui.", "Le jeu est en cours : relancez-le pour utiliser ce que vous changez ici.", "Gra jest uruchomiona: uruchom ją ponownie, aby użyć zmian z tej strony.", "Игра запущена: перезапустите её, чтобы изменения подействовали.", "Das Spiel läuft: Änderungen gelten erst nach einem Neustart des Spiels.", "Oyun çalışıyor: buradaki değişiklikler için oyunu yeniden başlatın.", "游戏正在运行：重启游戏后此处的更改才会生效。", "遊戲執行中：重新啟動遊戲後此處的變更才會生效。"]),
-    ("All bindings as a list", ["Todas las asignaciones en una lista", "Todos os comandos em lista", "Toutes les commandes en liste", "Wszystkie przypisania jako lista", "Все назначения списком", "Alle Belegungen als Liste", "Tüm atamalar liste olarak", "以列表显示全部按键", "以清單顯示所有按鍵"]),
     ("The game already ignores about the first quarter of a stick's way, at 0% too. Raise its dead zone only if it still drifts.", ["El juego ya ignora más o menos el primer cuarto del recorrido del stick, también al 0 %. Sube la zona muerta solo si aún se mueve solo.", "O jogo já ignora mais ou menos o primeiro quarto do curso do analógico, mesmo em 0%. Aumente a zona morta só se ele ainda se mover sozinho.", "Le jeu ignore déjà environ le premier quart de la course du stick, même à 0 %. N'augmentez la zone morte que s'il dérive encore.", "Gra i tak pomija mniej więcej pierwszą ćwierć wychylenia gałki, także przy 0%. Zwiększ martwą strefę tylko, jeśli gałka nadal dryfuje.", "Игра и так не учитывает примерно первую четверть хода стика, даже при 0%. Увеличивайте мёртвую зону, только если стик всё ещё дрейфует.", "Das Spiel ignoriert ohnehin etwa das erste Viertel des Stick-Wegs, auch bei 0 %. Die Totzone nur erhöhen, wenn der Stick trotzdem driftet.", "Oyun, %0'da bile çubuğun yolunun yaklaşık ilk çeyreğini zaten yok sayar. Ölü bölgeyi yalnızca çubuk hâlâ kayıyorsa artırın.", "即使设为 0%，游戏也会忽略摇杆行程的前约四分之一。仅当摇杆仍然漂移时才调高死区。", "即使設為 0%，遊戲也會忽略搖桿行程的前約四分之一。僅在搖桿仍然飄移時才調高死區。"]),
-    ("Profile name", ["Nombre del perfil", "Nome do perfil", "Nom du profil", "Nazwa profilu", "Имя профиля", "Profilname", "Profil adı", "配置名称", "設定檔名稱"]),
     ("Overwrite", ["Sobrescribir", "Substituir", "Remplacer", "Nadpisz", "Заменить", "Überschreiben", "Üzerine yaz", "覆盖", "覆蓋"]),
-    ("Save profile", ["Guardar perfil", "Salvar perfil", "Enregistrer", "Zapisz profil", "Сохранить", "Speichern", "Profili kaydet", "保存配置", "儲存設定檔"]),
-    ("The saved profiles cannot be read. Saving is off.", ["No se pueden leer los perfiles guardados. No se puede guardar.", "Os perfis salvos não puderam ser lidos. Salvar está desligado.", "Les profils enregistrés sont illisibles. Enregistrement désactivé.", "Nie można odczytać profili. Zapisywanie wyłączone.", "Не удалось прочитать профили. Сохранение отключено.", "Die Profile sind nicht lesbar. Speichern ist aus.", "Kayıtlı profiller okunamıyor. Kaydetme kapalı.", "无法读取已保存的配置，保存已停用。", "無法讀取已儲存的設定檔，儲存已停用。"]),
-    ("Mouse sensitivity", ["Sensibilidad del ratón", "Sensibilidade do mouse", "Sensibilité de la souris", "Czułość myszy", "Чувствительность мыши", "Mausempfindlichkeit", "Fare hassasiyeti", "鼠标灵敏度", "滑鼠靈敏度"]),
-    ("Invert Y", ["Invertir Y", "Inverter Y", "Inverser Y", "Odwróć Y", "Инверсия Y", "Y umkehren", "Y'yi ters çevir", "反转 Y 轴", "反轉 Y 軸"]),
     ("Stick deadzone", ["Zona muerta stick", "Zona morta stick", "Zone morte stick", "Martwa str. gałki", "Мёртвая зона", "Stick-Totzone", "Çubuk ölü böl.", "摇杆死区", "搖桿死區"]),
     ("Trigger deadzone", ["Zona m. gatillo", "Zona m. gatilho", "Zone m. gâchette", "Martwa str. spustu", "Зона курка", "Trigger-Totzone", "Tetik ölü böl.", "扳机死区", "扳機死區"]),
     ("Sensitivity", ["Sensibilidad", "Sensibilidade", "Sensibilité", "Czułość", "Чувствит.", "Empfindlichkeit", "Hassasiyet", "灵敏度", "靈敏度"]),
-    ("Bindings", ["Asignaciones", "Atalhos", "Affectations", "Przypisania", "Назначения", "Belegung", "Atamalar", "按键绑定", "按鍵綁定"]),
     ("Filter actions", ["Filtrar acciones", "Filtrar ações", "Filtrer les actions", "Filtruj akcje", "Поиск действия", "Aktionen filtern", "Eylemleri süz", "筛选操作", "篩選操作"]),
     ("Shared bindings: {0}", ["Asignaciones repetidas: {0}", "Atalhos repetidos: {0}", "Affectations partagées : {0}", "Wspólne przypisania: {0}", "Совпадений: {0}", "Doppelt belegt: {0}", "Ortak atama: {0}", "重复绑定：{0}", "重複綁定：{0}"]),
     ("No conflicts", ["Sin conflictos", "Sem conflitos", "Aucun conflit", "Brak konfliktów", "Нет совпадений", "Keine Konflikte", "Çakışma yok", "无冲突", "無衝突"]),
@@ -196,4 +200,16 @@ pub const TEXTS: &[(&str, [&str; 9])] = &[
     ("Roll L", ["Alab. izq.", "Rolar esq.", "Roulis G", "Przechył L", "Крен Л", "Rollen L", "Yatış L", "左滚", "左滾"]),
     ("Roll R", ["Alab. der.", "Rolar dir.", "Roulis D", "Przechył P", "Крен П", "Rollen R", "Yatış R", "右滚", "右滾"]),
     ("Gear", ["Tren", "Trem", "Train", "Podwozie", "Шасси", "Fahrwerk", "Takım", "起落架", "起落架"]),
+    ("Clear", ["Borrar", "Limpar", "Effacer", "Wyczyść", "Очистить", "Leeren", "Temizle", "清除", "清除"]),
+    ("Add a key", ["Añadir una tecla", "Adicionar uma tecla", "Ajouter une touche", "Dodaj klawisz", "Добавить клавишу", "Taste hinzufügen", "Tuş ekle", "添加按键", "新增按鍵"]),
+    ("Double-click to reset", ["Doble clic para restablecer", "Clique duplo para redefinir", "Double-clic pour réinitialiser", "Kliknij dwukrotnie, aby przywrócić", "Двойной щелчок — сброс", "Doppelklick setzt zurück", "Sıfırlamak için çift tıklayın", "双击重置", "按兩下重設"]),
+    ("You play with the {0} keys. The ones shown here are the Classic keys: editing them makes a Custom layout from these, used in place of {0}.", ["Juegas con las teclas {0}. Las que se muestran aquí son las clásicas: al editarlas se crea una configuración personalizada a partir de estas, que se usa en lugar de {0}.", "Você joga com as teclas {0}. As mostradas aqui são as clássicas: ao editá-las é criado um layout personalizado a partir destas, usado no lugar de {0}.", "Vous jouez avec les touches {0}. Celles affichées ici sont les classiques : les modifier crée une disposition personnalisée à partir de celles-ci, utilisée à la place de {0}.", "Grasz z klawiszami {0}. Pokazane tutaj to klawisze klasyczne: ich edycja tworzy z nich własny układ, używany zamiast {0}.", "Вы играете с раскладкой {0}. Здесь показаны классические клавиши: при изменении из них создаётся своя раскладка, которая заменит {0}.", "Du spielst mit der Belegung {0}. Hier siehst du die klassischen Tasten: Wer sie ändert, erstellt daraus eine eigene Belegung, die {0} ersetzt.", "{0} tuşlarıyla oynuyorsunuz. Burada gösterilenler Klasik tuşlardır: düzenlemek bunlardan özel bir düzen oluşturur ve {0} yerine kullanılır.", "你正在使用 {0} 按键。这里显示的是经典按键：编辑后会以此生成自定义布局，并取代 {0}。", "你正在使用 {0} 按鍵。這裡顯示的是經典按鍵：編輯後會以此產生自訂配置，並取代 {0}。"]),
+    ("Keys are now Custom, based on {0}.", ["Las teclas ahora son Personalizadas, a partir de {0}.", "As teclas agora são Personalizadas, com base em {0}.", "Les touches sont désormais Personnalisées, à partir de {0}.", "Klawisze są teraz Własne, na podstawie {0}.", "Клавиши теперь «Свои», на основе {0}.", "Die Tasten sind jetzt Benutzerdefiniert, auf Basis von {0}.", "Tuşlar artık Özel, {0} temel alınarak.", "按键现为“自定义”，基于 {0}。", "按鍵現為「自訂」，以 {0} 為基礎。"]),
+    ("{0} keys: changing one makes a Custom layout.", ["Teclas de {0}: cambiar una crea una disposición Personalizada.", "Teclas de {0}: mudar uma cria um layout Personalizado.", "Touches {0} : en changer une crée une disposition Personnalisée.", "Klawisze {0}: zmiana jednego tworzy układ Własny.", "Клавиши {0}: изменение одной создаёт раскладку «Свои».", "{0}-Tasten: Eine zu ändern erstellt ein Benutzerdefiniertes Layout.", "{0} tuşları: birini değiştirmek Özel bir düzen oluşturur.", "{0} 按键：更改其中一个会创建“自定义”布局。", "{0} 按鍵：變更其中一個會建立「自訂」配置。"]),
+    ("Picture", ["Imagen", "Imagem", "Image", "Obraz", "Схема", "Bild", "Resim", "图示", "圖示"]),
+    ("List", ["Lista", "Lista", "Liste", "Lista", "Список", "Liste", "Liste", "列表", "清單"]),
+    ("Save layout", ["Guardar disposición", "Salvar layout", "Enregistrer", "Zapisz układ", "Сохранить", "Speichern", "Düzeni kaydet", "保存布局", "儲存配置"]),
+    ("Layout name", ["Nombre de la disposición", "Nome do layout", "Nom de la disposition", "Nazwa układu", "Название раскладки", "Name der Belegung", "Düzen adı", "布局名称", "配置名稱"]),
+    ("Layout loaded: {0}", ["Disposición cargada: {0}", "Layout carregado: {0}", "Disposition chargée : {0}", "Wczytano układ: {0}", "Раскладка загружена: {0}", "Belegung geladen: {0}", "Düzen yüklendi: {0}", "已加载布局：{0}", "已載入配置：{0}"]),
+    ("The saved layouts cannot be read. Saving is off.", ["No se pueden leer las disposiciones guardadas. No se puede guardar.", "Os layouts salvos não puderam ser lidos. Salvar está desligado.", "Les dispositions enregistrées sont illisibles. Enregistrement désactivé.", "Nie można odczytać zapisanych układów. Zapisywanie wyłączone.", "Не удалось прочитать сохранённые раскладки. Сохранение отключено.", "Die gespeicherten Belegungen sind nicht lesbar. Speichern ist aus.", "Kayıtlı düzenler okunamıyor. Kaydetme kapalı.", "无法读取已保存的布局。保存功能已关闭。", "無法讀取已儲存的配置。儲存功能已關閉。"]),
 ];

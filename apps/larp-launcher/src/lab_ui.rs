@@ -109,8 +109,21 @@ impl App {
         if !restore && plan.newer_official() {
             msg.push_str(self.tr("\n\nHay datos distintos con la misma versión o una superior en el oficial. Confirma solo si prefieres el progreso de SonicRaT.","\n\nHá dados diferentes na mesma versão ou em uma versão superior no oficial. Confirme apenas se preferir o progresso do SonicRaT.","\n\nSome official data differs at the same or a higher revision. Only confirm if you prefer the SonicRaT progress."));
         }
-        msg.push_str(self.tr("\n\nVista guardará antes una copia del oficial en Vista-Lab\\Backups. SonicRaT se conservará.","\n\nO Vista fará um backup do oficial em Vista-Lab\\Backups. O SonicRaT será mantido.","\n\nVista will back up the official saves in Vista-Lab\\Backups first. SonicRaT stays unchanged."));
-        self.ask(msg, Kind::Warning, Then::LabProgress(Box::new(plan)));
+        msg.push_str(self.tr("\n\nEl lanzador guardará antes una copia del oficial en Vista-Lab\\Backups. SonicRaT se conservará.","\n\nO launcher fará um backup do oficial em Vista-Lab\\Backups. O SonicRaT será mantido.","\n\nThe launcher will back up the official saves in Vista-Lab\\Backups first. SonicRaT stays unchanged."));
+        // A copy put back, or newer data here that it would take the place of: said in full.
+        let short = !restore && !plan.newer_official();
+        if short {
+            let ask = self.tr(
+                "¿Copiar tu progreso?\n\nSe suma a lo que hay aquí o lo reemplaza. Antes se guarda una copia de tus partidas.",
+                "Copiar o seu progresso?\n\nEle se soma ao que há aqui ou o substitui. Antes é feito um backup dos seus saves.",
+                "Copy your progress over?\n\nIt adds to what is here, or replaces it. Your saves are backed up first.",
+            );
+            self.ask(ask, Kind::Warning, Then::LabProgress(Box::new(plan)));
+            self.answers(self.tr("Copiar", "Copiar", "Copy"), Some(self.t("b_not_now")), false);
+            self.with_more(self.tr("Leer más", "Ler mais", "Read more"), msg);
+        } else {
+            self.ask(msg, Kind::Warning, Then::LabProgress(Box::new(plan)));
+        }
     }
 
     fn apply_progress(&mut self, plan: &lab::progress::Plan) {
@@ -157,7 +170,7 @@ mod lab_interactions {
             lab::progress::tests::populate(&Root::at(&path))?;
             assert!(lab::left(&Root::at(&path)));
             let mut app = App::new(Root::at(&path), Some("es".into()), Some(8));
-            assert_eq!((app.page, app.news.tab), (7, 0));
+            assert_eq!((app.page, app.news.tab), (7, 1));
             app.news.tab = 5;
             let ctx = egui::Context::default();
             fonts(&ctx);
@@ -211,13 +224,15 @@ mod lab_interactions {
             }
             let dialog = app.dialogs.pop_front().unwrap();
             assert!(matches!(dialog.yes, Then::LabProgress(_)), "{}", dialog.text);
-            assert!(dialog.text.contains("SARC0015") && dialog.text.contains("Backups"));
+            // In short; what it copies, and where the backup goes, a press away.
+            let whole = &dialog.more.as_ref().expect("the whole of it").1;
+            assert!(!dialog.text.contains("SARC0015") && whole.contains("SARC0015") && whole.contains("Backups"));
             app.run(dialog.no, &ctx);
             assert!(!lab::progress::backups(&app.root).exists());
             app.review_progress(false);
             let confirmed = app.dialogs.pop_front().unwrap();
             app.run(confirmed.yes, &ctx);
-            assert!(app.dialogs.pop_front().unwrap().text.contains("Progreso transferido"));
+            assert!(app.quick.notes.pop().unwrap().text.contains("Progreso transferido"));
             assert!(lab::progress::prepare(&app.root, false)?.unchanged());
             app.review_progress(true);
             let restore = app.dialogs.pop_front().unwrap();

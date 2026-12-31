@@ -1,5 +1,9 @@
-//! The Controls page: the device drawn with what every button does, and what changes it. A change
-//! is saved as it is made, like every other of the launcher's.
+//! The editors the Controls page opens: of the keys, and of a controller's buttons. The device is drawn
+//! with what every button does, and what changes it; the same as a list is a view beside it. A change is
+//! saved as it is made, like every other of the launcher's.
+//!
+//! What they are drawn with is the kit's (`kit.rs`): a module below `ui` sees its free functions, and
+//! `knobs.rs` gives them the names and the readers' words this one uses.
 #[path = "deck_texts.rs"]
 mod deck_texts;
 #[path = "knobs.rs"]
@@ -10,7 +14,7 @@ mod layout;
 mod pads;
 #[path = "visual.rs"]
 mod visual;
-use super::{Align2, Rect, c, cell, fit, pos2, slot, vec2};
+use super::{field_box, Align2, Rect, c, cell, cut, face, fit, heading, pos2, slot, vec2};
 use crate::{gear, paths, play, settings::Settings, texts::Lang};
 use eframe::egui::{self, RichText, Stroke, Ui};
 use layout::*;
@@ -29,7 +33,7 @@ thread_local! {
 fn say(en: &str) -> &str {
     deck_texts::find(LANG.get(), en).unwrap_or(en)
 }
-const DEVICES: [&str; 3] = ["Xbox", "PS5 / DualSense", "Keyboard & mouse"];
+const DEVICES: [&str; 2] = ["Xbox", "PS5 / DualSense"];
 /// The controllers' actions as the list has them.
 const ORDER: [usize; 16] = [2, 3, 4, 5, 10, 11, 14, 15, 12, 13, 6, 7, 8, 9, 1, 0];
 /// The player's word on a device, over what was found.
@@ -82,13 +86,27 @@ pub(super) struct Deck {
     /// The saved profiles of each device, and the name typed for one.
     books: [Shelf; 3],
     name: [String; 3],
+    /// The player's keys that made room for others, by when they were last changed: read as the list of layouts opens.
+    kept: Vec<(String, Layout)>,
     /// `input-profiles.json` is there and cannot be read: nothing is written over it.
     broken: bool,
     device: usize,
-    general: bool,
     loaded: bool,
+    /// An Open action from search may arrive before the first Controls frame.
+    pending_editor: Option<bool>,
+    /// Consent to replace this particular layout, for this visit to the editor.
+    own_keys: Option<String>,
+    /// The keyboard's scheme as the page last saw it, and the built-in one a change of a key
+    /// made Custom from: with its keys back, it is the scheme again.
+    scheme: String,
+    based_on: Option<String>,
     /// What was just done to a whole layout, and the layout there was before it.
     undo: Option<(String, Layout)>,
+    /// The layouts there were before each change saved, to step back to (Ctrl+Z), and those
+    /// stepped back from; and the devices whose next save is such a step, not a change.
+    steps: Vec<(usize, Layout)>,
+    again: Vec<(usize, Layout)>,
+    stepped: [bool; 3],
     /// Why the last change is not saved, and when that was tried.
     trouble: Option<(String, Instant)>,
     last: Option<Instant>,
@@ -96,8 +114,8 @@ pub(super) struct Deck {
     online: [bool; 2],
     sense: Option<pads::Sense>,
     filter: String,
-    /// The list of a controller's actions is open: the diagram has them all already.
-    unfolded: bool,
+    /// Every action as a list is shown, in place of the picture.
+    listed: bool,
     view: visual::View,
     watch: gear::Watch,
     desk: Desk,
@@ -110,6 +128,7 @@ pub(super) struct Deck {
 enum Pick {
     Default,
     Load(String),
+    Kept(usize),
     Save(String),
     Rename(String, String),
     Delete(String),
@@ -119,9 +138,9 @@ fn action_name(d: usize, i: usize) -> String {
 }
 fn box_frame() -> egui::Frame {
     egui::Frame::new()
-        .fill(c::CARD())
-        .stroke(Stroke::new(1., c::CARD_LINE()))
-        .corner_radius(11)
+        .fill(c::well(62))
+        .stroke(Stroke::new(1., c::haze(24)))
+        .corner_radius(12)
         .inner_margin(12)
 }
 /// A small text, on as many lines as it takes.
@@ -132,8 +151,71 @@ impl Deck {
     /// Opens on a device, for the pictures of `snapshots`.
     #[cfg(test)]
     pub(super) fn open_on(&mut self, root: &Path, s: &Settings, device: usize) {
-        self.init(root, s);
+        if !self.loaded {
+            self.init(root, s);
+        }
+        self.pending_editor = None;
         self.device = device;
+    }
+    /// A new visit must not inherit a pending binding or permission to replace a layout.
+    pub(super) fn leave_editor(&mut self) {
+        self.own_keys = None;
+        self.pending_editor = None;
+        self.listen = None;
+        self.undo = None;
+    }
+    /// Takes the last change of a layout back, or makes it again.
+    pub(super) fn step(&mut self, back: bool) {
+        let Some((d, l)) = (if back { self.steps.pop() } else { self.again.pop() }) else { return };
+        let was = std::mem::replace(&mut self.draft[d], l);
+        if back { self.again.push((d, was)) } else { self.steps.push((d, was)) }
+        (self.stepped[d], self.undo, self.device, self.listen) = (true, None, d, None);
+    }
+    /// Whether the one edited is the keyboard.
+    pub(super) fn on_keys(&self) -> bool {
+        self.device == 2
+    }
+    /// "Find by pressing" was pressed.
+    #[cfg(test)]
+    pub(super) fn ask_for_a_key(&mut self) {
+        self.listen = Some(Listen { target: None, armed: false });
+    }
+    /// One of the views of `snapshots`, by its picture's name.
+    #[cfg(test)]
+    pub(super) fn pose(&mut self, name: &str) {
+        self.listed = name.ends_with("-list");
+        self.view.numpad = name.ends_with("-numpad");
+        if name.ends_with("-all") {
+            self.view.layer = 0;
+        }
+        if name.ends_with("-changed") {
+            self.draft[2].keys[5] = "N".into();
+        }
+    }
+    /// The controller there is, by its name; none: "".
+    pub(super) fn connected(&self) -> &'static str {
+        match self.online {
+            [true, true] => "Xbox + DualSense",
+            [true, false] => "Xbox",
+            [false, true] => "DualSense",
+            _ => "",
+        }
+    }
+    /// The editor: of the keys, or of the controller there is.
+    pub(super) fn edit(&mut self, keys: bool) {
+        self.leave_editor();
+        if !self.loaded {
+            self.pending_editor = Some(keys);
+            return;
+        }
+        self.device = if keys { 2 } else { usize::from(self.online[1] && !self.online[0]) };
+        (self.last, self.listed) = (None, false);
+        self.filter.clear();
+    }
+    /// The keys played with are not those shown here, and the player has not asked to edit these.
+    fn others(&self, s: &Settings) -> bool {
+        let scheme = s.get("keyboard");
+        scheme == "darner" && self.own_keys.as_deref() != Some(scheme)
     }
     fn init(&mut self, root: &Path, s: &Settings) {
         self.draft = std::array::from_fn(|i| Layout::load(root, i, s));
@@ -163,14 +245,23 @@ impl Deck {
     fn profile(&mut self, root: &Path, pick: Pick) -> io::Result<()> {
         let d = self.device;
         let mut books = self.books.clone();
+        // Keys that no layout has are kept before a whole other layout takes their place.
+        if d == 2 && matches!(pick, Pick::Default | Pick::Load(_) | Pick::Kept(_)) && self.unsaved() {
+            play::keep_own_keys(&root.join("controls.ini"))?;
+        }
         match pick {
             Pick::Default => {
                 self.put(Layout::default(), say("The default layout is back."));
                 return Ok(());
             }
             Pick::Load(name) => {
-                self.put(self.books[d][&name].clone(), &say("Profile loaded: {0}").replace("{0}", &name));
+                self.put(self.books[d][&name].clone(), &say("Layout loaded: {0}").replace("{0}", &name));
                 self.name[d] = name;
+                return Ok(());
+            }
+            Pick::Kept(i) => {
+                let Some((when, l)) = self.kept.get(i).cloned() else { return Ok(()) };
+                self.put(l, &say("Layout loaded: {0}").replace("{0}", &when));
                 return Ok(());
             }
             Pick::Save(name) => {
@@ -188,15 +279,50 @@ impl Deck {
         }
         self.write_books(root, books)
     }
+    /// The layout is neither the default one nor a saved profile.
+    fn unsaved(&self) -> bool {
+        let l = &self.draft[self.device];
+        // A built-in scheme's keys are nobody's to save.
+        if self.device == 2 && layout::preset(&self.scheme).is_some_and(|keys| keys == l.keys) {
+            return false;
+        }
+        *l != Layout::default() && !self.books[self.device].values().any(|b| b == l)
+    }
     /// The layout's name and, behind it, everything about profiles.
     fn profiles(&mut self, ui: &mut Ui, r: Rect, root: &Path) {
         let d = self.device;
         let default = self.draft[d] == Layout::default();
         let current = self.books[d].iter().find(|(_, l)| **l == self.draft[d]).map(|(name, _)| name.clone());
-        let label = current.clone().unwrap_or_else(|| say(if default { "Default layout" } else { "Custom layout" }).into());
-        let res = knobs::picker_at(ui, r, ("profiles", d), &format!("{}: {label}", say("Profile")));
+        // The keys of a scheme are that scheme's, by its name.
+        let scheme = (d == 2 && layout::preset(&self.scheme).is_some_and(|keys| keys == self.draft[d].keys)).then_some(if self.scheme == "modern" { "Modern PC" } else { "Classic PC" });
+        let label = scheme.map(str::to_owned).or_else(|| current.clone()).unwrap_or_else(|| say(if default { "Default layout" } else { "Custom layout" }).into());
+        // Choosing a profile and keeping profiles are two things: the list under its name, and
+        // saving, renaming and deleting behind the button beside it.
+        // A layout not yet kept says so: the same button, by its name.
+        let unsaved = current.is_none() && !default && scheme.is_none() && !self.broken;
+        let more = Rect::from_min_max(pos2(r.right() - if unsaved { knobs::wide(ui, say("Save layout")) + 26. } else { 34. }, r.top()), r.max);
+        let r = Rect::from_min_max(r.min, pos2(more.left() - 6., r.bottom()));
+        let res = knobs::picker_at(ui, r, ("profiles", d), &label);
+        let keep = if unsaved {
+            knobs::button_at(ui, more, ("profiles_keep", d), say("Save layout"), c::CORAL())
+        } else {
+            let keep = ui.interact(more, ui.scope_id().with(("profiles_keep", d)), egui::Sense::click()).on_hover_text(say("Save layout"));
+            ui.painter().rect_filled(more, 8., c::raised(if keep.hovered() { 42 } else { 20 }));
+            ui.painter().rect_stroke(more, 8., egui::Stroke::new(1., c::haze(34)), egui::StrokeKind::Inside);
+            for i in -1..=1 {
+                ui.painter().circle_filled(more.center() + vec2(5. * i as f32, 0.), 1.6, c::TEXT());
+            }
+            keep
+        };
         let mut pick = None;
-        egui::Popup::menu(&res).align(egui::RectAlign::BOTTOM_END).width(300.).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+        if res.clicked() {
+            self.kept = if d == 2 { Layout::kept(root, &self.draft[d]) } else { Vec::new() };
+            // (Those in use, or saved under a name, are there already.)
+            self.kept.retain(|(_, l)| l.keys != self.draft[d].keys && !self.books[d].values().any(|b| b.keys == l.keys));
+        }
+        egui::Popup::menu(&res).align(egui::RectAlign::BOTTOM_END).width(300.).frame(super::menu_frame()).show(|ui| {
+            super::page_words(ui, 1.);
+            egui::containers::menu::menu_style(ui.style_mut());
             ui.set_min_width(284.);
             ui.spacing_mut().button_padding = vec2(10., 6.);
             egui::ScrollArea::vertical().max_height(200.).show(ui, |ui| {
@@ -210,18 +336,28 @@ impl Deck {
                         ui.close();
                     }
                 }
+                for (i, (when, _)) in self.kept.iter().enumerate() {
+                    if ui.selectable_label(false, format!("{} · {when}", say("Custom layout"))).clicked() {
+                        pick = Some(Pick::Kept(i));
+                        ui.close();
+                    }
+                }
             });
-            ui.separator();
+        });
+        egui::Popup::menu(&keep).align(egui::RectAlign::BOTTOM_END).width(300.).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).frame(super::menu_frame()).show(|ui| {
+            super::page_words(ui, 1.);
+            ui.set_min_width(284.);
+            ui.spacing_mut().button_padding = vec2(10., 6.);
             if self.broken {
-                small(ui, say("The saved profiles cannot be read. Saving is off."), c::WARN());
+                small(ui, say("The saved layouts cannot be read. Saving is off."), c::WARN());
                 return;
             }
-            ui.add(egui::TextEdit::singleline(&mut self.name[d]).desired_width(f32::INFINITY).char_limit(30).hint_text(say("Profile name")));
+            ui.add(egui::TextEdit::singleline(&mut self.name[d]).desired_width(f32::INFINITY).char_limit(30).hint_text(say("Layout name")));
             let name = self.name[d].trim().to_owned();
             let known = self.books[d].contains_key(&name);
             ui.horizontal_wrapped(|ui| {
                 ui.add_enabled_ui(!name.is_empty(), |ui| {
-                    if knobs::button(ui, "save", say(if known { "Overwrite" } else { "Save profile" }), if name.is_empty() { c::DIM() } else { c::TEXT() }).clicked() {
+                    if knobs::button(ui, "save", say(if known { "Overwrite" } else { "Save layout" }), if name.is_empty() { c::DIM() } else { c::TEXT() }).clicked() {
                         pick = Some(Pick::Save(name.clone()));
                         ui.close();
                     }
@@ -242,77 +378,105 @@ impl Deck {
             self.trouble = Some((e.to_string(), Instant::now()));
         }
     }
-    /// The devices and, at the right, the profile in use.
-    fn header(&mut self, ui: &mut Ui, root: &Path) {
-        let names = [say(DEVICES[0]), say(DEVICES[1]), say(DEVICES[2]), say("Game options")];
-        let widths = names.map(|n| knobs::wide(ui, n) + 24.);
+    /// The controllers, or none for the keys; the picture or the list; and, at the right, the layout in
+    /// use. In a low window its end is the pop-up's x's, and what was just done stands in it.
+    fn header(&mut self, ui: &mut Ui, root: &Path, s: &Settings, low: bool) {
+        let pads = if self.device == 2 { &DEVICES[..0] } else { &DEVICES[..] };
+        let views = [say("Picture"), say("List")];
+        let widths: Vec<f32> = pads.iter().copied().chain(views).map(|n| knobs::wide(ui, n) + 26.).collect();
         let mut row = slot(ui, knobs::TALL);
-        let k = ((row.width() - 18.) / widths.iter().sum::<f32>()).min(1.);
+        row.max.x -= if low { 34. } else { 0. };
         let mut x = row.left();
-        for (i, name) in names.into_iter().enumerate() {
+        let k = ((row.width() - 24.) / widths.iter().sum::<f32>()).min(1.);
+        for (i, name) in pads.iter().enumerate() {
             let r = Rect::from_min_size(pos2(x, row.top()), vec2(widths[i] * k, row.height()));
             x = r.right() + 6.;
-            let on = if i == 3 { self.general } else { !self.general && self.device == i };
-            if knobs::tab_at(ui, r, ("device", i), name, on, c::SUB()).clicked() && !on {
-                self.general = i == 3;
-                if i < 3 {
-                    self.device = i;
-                }
+            let on = self.device == i;
+            if knobs::tab_at(ui, r, ("device", i), name, on, c::TEXT()).clicked() && !on {
+                self.leave_editor();
+                self.device = i;
                 self.filter.clear();
-                self.undo = None;
-                // The options may have changed what the layout holds: read again before anything is.
+                // The page may have changed what the layout holds: read again before anything is.
                 self.last = None;
             }
         }
-        if self.general {
+        if !pads.is_empty() {
+            ui.painter().vline(x + 4., row.y_range().shrink(6.), Stroke::new(1., c::haze(40)));
+            x += 14.;
+        }
+        for (i, name) in views.into_iter().enumerate() {
+            let r = Rect::from_min_size(pos2(x, row.top()), vec2(widths[pads.len() + i] * k, row.height()));
+            x = r.right() + 6.;
+            if knobs::tab_at(ui, r, ("view", i), name, self.listed == (i == 1), c::TEXT()).clicked() {
+                self.listed = i == 1;
+            }
+        }
+        if self.device == 2 && self.others(s) {
             return;
         }
         if row.right() - x < 170. {
             row = slot(ui, knobs::TALL);
             x = row.left();
         }
-        let wide = (row.right() - x - 10.).min(250.);
+        let wide = (row.right() - x - 10.).min(if self.unsaved() && !low { 360. } else { 250. });
+        if low && (self.undo.is_some() || self.trouble.is_some()) && let Some((text, ink)) = self.urgent(false) {
+            self.told(ui, Rect::from_min_max(pos2(x + 8., row.top()), pos2(row.right() - wide - 10., row.bottom())), &text, ink);
+        }
         self.profiles(ui, Rect::from_min_max(pos2(row.right() - wide, row.top()), row.max), root);
     }
-    /// What there is to know: the controller, when a change counts, and what went wrong.
+    /// What went wrong, what was just done to a whole layout, or something to mind; else none, and the
+    /// line has only when a change counts to say.
+    fn urgent(&self, running: bool) -> Option<(String, egui::Color32)> {
+        if let Some((why, _)) = &self.trouble {
+            Some((say("Not saved: {0}").replace("{0}", why), c::BAD()))
+        } else if let Some((said, _)) = &self.undo {
+            Some((said.clone(), c::INK()))
+        } else if running {
+            Some((say("The game is running: restart it to use what you change here.").into(), c::WARN()))
+        } else if self.device == 1 && self.online[0] {
+            Some((say("If Steam Input or DS4Windows runs your DualSense, the game sees an Xbox controller: use the Xbox layout then.").into(), c::WARN()))
+        } else {
+            None
+        }
+    }
+    /// One line of what there is to know: always as high, so that nothing under it moves.
     fn notes(&mut self, ui: &mut Ui, running: bool) {
         let d = self.device;
-        ui.horizontal_wrapped(|ui| {
-            if d < 2 {
-                let on = self.online.contains(&true);
-                small(
-                    ui,
-                    say(match self.online {
-                        [true, true] => "Xbox and DualSense connected",
-                        [true, false] => "Xbox / XInput connected",
-                        [false, true] => "DualSense connected",
-                        _ => "No controller detected",
-                    }),
-                    if on { c::GOOD() } else { c::DIM() },
-                );
-                small(ui, "\u{b7}", c::DIM());
-            }
-            if running {
-                small(ui, say("The game is running: restart it to use what you change here."), c::WARN());
+        let (text, ink) = self.urgent(running).unwrap_or_else(|| {
+            let saved = say("Changes are saved as you make them, and used from the next game start.");
+            let first = if d < 2 {
+                say(match self.online {
+                    [true, true] => "Xbox and DualSense connected",
+                    [true, false] => "Xbox / XInput connected",
+                    [false, true] => "DualSense connected",
+                    _ => "No controller detected",
+                })
+                .to_owned()
+            } else if let Some(name) = match self.scheme.as_str() {
+                "modern" => Some("Modern PC"),
+                "classic" => Some("Classic PC"),
+                _ => None,
+            } {
+                // Which keys these are: the ones played with.
+                say("{0} keys: changing one makes a Custom layout.").replace("{0}", name)
             } else {
-                small(ui, say("Changes are saved as you make them, and used from the next game start."), c::SUB());
-            }
+                return (saved.to_owned(), c::SUB());
+            };
+            (format!("{first}  \u{b7}  {saved}"), c::SUB())
         });
-        if d == 1 && self.online[0] {
-            small(ui, say("If Steam Input or DS4Windows runs your DualSense, the game sees an Xbox controller: use the Xbox layout then."), c::WARN());
-        }
-        if let Some((why, _)) = &self.trouble {
-            small(ui, &say("Not saved: {0}").replace("{0}", why), c::BAD());
-        }
-        let mut back = false;
-        if let Some((said, _)) = &self.undo {
-            ui.horizontal(|ui| {
-                small(ui, said, c::TEXT());
-                back = knobs::button(ui, "undo", say("Undo"), c::CORAL()).clicked();
-            });
-        }
-        if back && let Some((_, before)) = self.undo.take() {
-            self.draft[d] = before;
+        let r = slot(ui, 26.);
+        self.told(ui, r, &text, ink);
+    }
+    /// A line of words in `r`, the whole of them under the pointer; with "Undo" while there is something
+    /// to take back.
+    fn told(&mut self, ui: &Ui, r: Rect, text: &str, ink: egui::Color32) {
+        let back = self.trouble.is_none() && self.undo.is_some();
+        let undo = knobs::wide(ui, say("Undo")) + 22.;
+        let words = cut(ui.painter(), r.with_max_x(r.right() - if back { undo + 12. } else { 0. }), Align2::LEFT_CENTER, text, super::desc(), ink);
+        ui.interact(words, ui.scope_id().with("notes"), egui::Sense::hover()).on_hover_text(text);
+        let b = Rect::from_min_size(pos2(words.right() + 12., r.center().y - 13.), vec2(undo, 26.));
+        if back && knobs::button_at(ui, b, "undo", say("Undo"), c::CORAL()).clicked() && let Some((_, before)) = self.undo.take() {
+            self.draft[self.device] = before;
         }
     }
     /// The size and the buttons the diagram draws: the player's word, or what was found.
@@ -396,6 +560,8 @@ impl Deck {
     /// The question "press a key", and its answer.
     fn hear(&mut self, ui: &Ui, held: fn() -> Option<&'static str>) {
         let Some(l) = &mut self.listen else { return };
+        // A key there is can be taken away here too.
+        let set = l.target.filter(|&(i, slot)| self.draft[2].keys[i].split(',').nth(slot).is_some_and(|k| !k.trim().eq_ignore_ascii_case("none")));
         let ctx = ui.ctx().clone();
         ctx.request_repaint_after(Duration::from_millis(10));
         let title = match l.target {
@@ -403,19 +569,33 @@ impl Deck {
             None => say("Press a key to find it").into(),
         };
         let cancel = egui::Modal::new(egui::Id::unique("press a key"))
+            .frame(super::pop_frame().inner_margin(14))
             .show(&ctx, |ui| {
+                super::page_words(ui, 1.);
                 ui.set_width(330.);
                 ui.vertical_centered(|ui| {
                     ui.add_space(8.);
                     ui.label(RichText::new(title).size(18.).strong());
                     ui.colored_label(c::SUB(), say("Any key or mouse button, Esc included"));
                     ui.add_space(10.);
-                    super::button(ui, say("Cancel"), false, 110., 34.)
+                    let wide = if set.is_some() { 228. } else { 110. };
+                    ui.allocate_ui_with_layout(vec2(wide, 34.), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        let cancel = super::button(ui, say("Cancel"), false, 110., 34.);
+                        (cancel, set.map(|_| super::button(ui, say("Clear"), false, 110., 34.)))
+                    })
+                    .inner
                 })
                 .inner
             })
             .inner;
-        let on_cancel = ctx.pointer_latest_pos().is_some_and(|p| cancel.rect.contains(p));
+        let (cancel, clear) = cancel;
+        let on_cancel = ctx.pointer_latest_pos().is_some_and(|p| cancel.rect.contains(p) || clear.as_ref().is_some_and(|c| c.rect.contains(p)));
+        if let (Some((i, slot)), true) = (set, clear.is_some_and(|c| c.clicked())) {
+            set_slot(&mut self.draft[2], i, slot, "none");
+            self.listen = None;
+            self.quiet = Some(Instant::now());
+            return;
+        }
         if cancel.clicked() || !ctx.input(|i| i.focused) {
             self.listen = None;
             return;
@@ -475,24 +655,14 @@ impl Deck {
         }
         self.live = now.unwrap_or_default();
     }
-    /// The sticks' and triggers' dead zones and speed, or the mouse's.
+    /// The sticks' and triggers' dead zones and speed, or which keyboard and mouse are drawn.
     fn tuning(&mut self, ui: &mut Ui, root: &Path) {
         let d = self.device;
         box_frame().show(ui, |ui| {
             ui.set_width(ui.available_width());
             if d == 2 {
+                // (The mouse's speed and its vertical axis are rows of the page itself.)
                 self.gear_bar(ui, root);
-                let l = &mut self.draft[d];
-                ui.horizontal_wrapped(|ui| {
-                    ui.colored_label(c::DIM(), say("Mouse sensitivity"));
-                    for (i, v) in play::MOUSE_SENS.iter().enumerate() {
-                        if knobs::tab(ui, ("sense", i), v, l.mouse == i, c::SUB()).clicked() {
-                            l.mouse = i;
-                        }
-                    }
-                    ui.add_space(14.);
-                    knobs::switch(ui, "invert", say("Invert Y"), &mut l.invert);
-                });
                 return;
             }
             let l = &mut self.draft[d];
@@ -505,59 +675,53 @@ impl Deck {
                     for (n, name) in TUNE.iter().enumerate() {
                         let i = n * 2 + side;
                         let line = Rect::from_min_max(pos2(r.left() + 106., r.top() + n as f32 * 31.), pos2(r.right(), r.top() + n as f32 * 31. + 30.));
-                        knobs::slider(ui, line, ("tune", i), say(name), &mut l.tune[i], range(i));
+                        knobs::slider(ui, line, ("tune", i), say(name), &mut l.tune[i], range(i), Layout::default().tune[i], i >= 4);
                     }
                 }
             }
             small(ui, say("The game already ignores about the first quarter of a stick's way, at 0% too. Raise its dead zone only if it still drifts."), c::SUB());
         });
     }
-    /// Every action with what it is on. A controller's stand around its picture already: folded.
-    fn bindings(&mut self, ui: &mut Ui) {
+    /// Every action with what it is on, in a list `tall` high at most.
+    fn bindings(&mut self, ui: &mut Ui, tall: f32) {
         let d = self.device;
         let total = if d == 2 { CLASSIC.len() } else { 16 };
         let warnings = (0..total).filter(|i| self.draft[d].conflict(d, *i).is_some()).count();
-        ui.horizontal_wrapped(|ui| {
-            if d == 2 {
-                ui.label(RichText::new(say("Bindings")).size(17.).strong());
-            } else {
-                let name = format!("{}  {}", if self.unfolded { "\u{2212}" } else { "+" }, say("All bindings as a list"));
-                if knobs::button(ui, "unfold", &name, c::TEXT()).clicked() {
-                    self.unfolded = !self.unfolded;
-                }
-            }
-            if d == 2 || self.unfolded {
-                ui.add(egui::TextEdit::singleline(&mut self.filter).desired_width(155.).hint_text(say("Filter actions")));
-            }
+        ui.horizontal(|ui| {
+            let field = field_box(ui, vec2(232., 34.));
+            ui.put(field, egui::TextEdit::singleline(&mut self.filter).frame(egui::Frame::NONE).align(Align2::LEFT_CENTER).desired_width(field.width()).hint_text(say("Filter actions")));
+            ui.add_space(6.);
             if warnings > 0 {
-                ui.colored_label(c::WARN(), say("Shared bindings: {0}").replace("{0}", &warnings.to_string()));
+                small(ui, &say("Shared bindings: {0}").replace("{0}", &warnings.to_string()), c::WARN());
             } else {
-                ui.colored_label(c::SUB(), say("No conflicts"));
+                small(ui, say("No conflicts"), c::SUB());
             }
         });
-        if d < 2 && !self.unfolded {
-            return;
-        }
+        ui.add_space(4.);
         let pattern = self.filter.trim().to_lowercase();
         let ids: Vec<_> = (0..total).map(|k| if d == 2 { k } else { ORDER[k] }).filter(|&i| action_name(d, i).to_lowercase().contains(&pattern)).collect();
         if ids.is_empty() {
-            ui.label(say("No matching actions"));
+            small(ui, say("No matching actions"), c::SUB());
         }
-        let n = if ui.available_width() > 760. { 2 } else { 1 };
-        for section in 0..if d == 2 { 3 } else { 1 } {
-            let ids: Vec<_> = ids.iter().copied().filter(|&i| d != 2 || visual::group(i) == section).collect();
-            if d == 2 && !ids.is_empty() {
-                ui.add_space(4.);
-                ui.label(RichText::new(say(visual::LAYERS[section + 1])).strong().color(c::SUB()));
-            }
-            for pair in ids.chunks(n) {
-                let warned: Vec<_> = pair.iter().map(|&i| self.warning(i)).collect();
-                let row = slot(ui, if warned.iter().any(Option::is_some) { 66. } else { 48. });
-                for (at, (&i, warned)) in pair.iter().zip(warned).enumerate() {
-                    self.binding(ui, cell(row, at, n), i, warned);
+        egui::ScrollArea::vertical().id_salt(("bindings", d)).max_height((tall - 42.).max(120.)).auto_shrink([false, true]).show(ui, |ui| {
+            ui.set_width(ui.available_width() - 12.);
+            ui.spacing_mut().item_spacing.y = 0.;
+            let n = if ui.available_width() > 700. { 2 } else { 1 };
+            for section in 0..if d == 2 { 3 } else { 1 } {
+                let ids: Vec<_> = ids.iter().copied().filter(|&i| d != 2 || visual::group(i) == section).collect();
+                if d == 2 && !ids.is_empty() {
+                    heading(ui, say(visual::LAYERS[section + 1]), "");
                 }
+                for pair in ids.chunks(n) {
+                    let warned: Vec<_> = pair.iter().map(|&i| self.warning(i)).collect();
+                    let row = slot(ui, if warned.iter().any(Option::is_some) { 62. } else { 44. });
+                    for (at, (&i, warned)) in pair.iter().zip(warned).enumerate() {
+                        self.binding(ui, cell(row, at, n), i, warned);
+                    }
+                }
+                ui.add_space(8.);
             }
-        }
+        });
     }
     /// What is wrong with an action's keys, if anything.
     fn warning(&self, i: usize) -> Option<String> {
@@ -570,10 +734,10 @@ impl Deck {
     /// One action, and the buttons that change what it is on.
     fn binding(&mut self, ui: &Ui, r: Rect, i: usize, warned: Option<String>) {
         let d = self.device;
-        knobs::card(ui, r, false);
-        let line = Rect::from_min_size(r.min + vec2(0., 8.), vec2(r.width(), knobs::TALL));
+        ui.painter().hline(r.x_range(), r.bottom(), Stroke::new(1., c::haze(20)));
+        let line = Rect::from_min_size(r.min + vec2(0., 6.), vec2(r.width(), knobs::TALL));
         if let Some(text) = &warned {
-            fit(ui.painter(), Rect::from_min_max(pos2(r.left() + 14., line.bottom() + 1.), r.max - vec2(8., 5.)), Align2::LEFT_CENTER, text, egui::FontId::proportional(12.5), c::WARN());
+            fit(ui.painter(), Rect::from_min_max(pos2(r.left() + 6., line.bottom() + 1.), r.max - vec2(8., 4.)), Align2::LEFT_CENTER, text, super::desc(), c::WARN());
         }
         let l = &mut self.draft[d];
         let mut right = line.right() - 8.;
@@ -584,18 +748,18 @@ impl Deck {
         };
         if d == 2 {
             for slot in (0..if one_key(i) { 1 } else { 2 }).rev() {
+                // A key is asked for by pressing it. A place without one is only a sign to add one,
+                // and the second waits for the first.
                 let k = l.keys[i].split(',').nth(slot).map_or("none", str::trim).to_string();
-                let pick = knobs::picker_at(ui, take(28.), ("key list", i, slot), "");
-                knobs::list(&pick, 170., |ui| {
-                    for v in KEYS.split_whitespace() {
-                        if ui.selectable_label(k == v, visual::cap(v)).clicked() {
-                            set_slot(l, i, slot, v);
-                            ui.close();
-                        }
-                    }
-                });
-                let tone = if k.eq_ignore_ascii_case("none") { c::DIM() } else { c::TEXT() };
-                if knobs::button_at(ui, take(92.), ("key", i, slot), &visual::cap(&k), tone).on_hover_text(say("Click, then press the new key")).clicked() {
+                let at = take(92.);
+                let res = if !k.eq_ignore_ascii_case("none") {
+                    knobs::button_at(ui, at, ("key", i, slot), &visual::cap(&k), c::TEXT()).on_hover_text(say("Click, then press the new key"))
+                } else if slot == 0 || !l.keys[i].trim().eq_ignore_ascii_case("none") {
+                    knobs::ghost_at(ui, at, ("key", i, slot), say("Add a key")).on_hover_text(say("Add a key"))
+                } else {
+                    continue;
+                };
+                if res.clicked() {
                     self.listen = Some(Listen { target: Some((i, slot)), armed: false });
                 }
             }
@@ -611,20 +775,55 @@ impl Deck {
                 }
             });
         }
-        let mut left = line.left() + 14.;
+        let mut left = line.left() + 6.;
         if d < 2 {
             if l.pad[i] < 16 {
                 visual::glyph(ui.painter(), pos2(left + 14., line.center().y), d, l.pad[i].into(), 17., c::TEXT());
             }
             left += 40.;
         }
-        fit(ui.painter(), Rect::from_min_max(pos2(left, line.top()), pos2(right - 4., line.bottom())), Align2::LEFT_CENTER, &action_name(d, i), egui::FontId::proportional(14.), c::TEXT());
+        fit(ui.painter(), Rect::from_min_max(pos2(left, line.top()), pos2(right - 4., line.bottom())), Align2::LEFT_CENTER, &action_name(d, i), face("semibold", 14.), c::INK());
     }
     /// Writes what was changed. PLAY asks for it too: the game reads the files as it starts.
     pub(super) fn keep(&mut self, root: &Path, s: &mut Settings) -> io::Result<()> {
         for d in 0..3 {
+            if d == 2 && self.others(s) {
+                // PLAY also comes through here, possibly after a change outside Controls.
+                self.draft[2].clone_from(&self.base[2]);
+                continue;
+            }
             if self.draft[d] != self.base[d] {
+                let was = s.get("keyboard").to_owned();
+                // The keys of the scheme they were made from, put back: that scheme again.
+                if d == 2
+                    && was == "custom"
+                    && let Some(scheme) = self.based_on.clone()
+                    && layout::preset(&scheme).is_some_and(|keys| keys == self.draft[2].keys)
+                    && (self.draft[2].mouse, self.draft[2].invert) == (self.base[2].mouse, self.base[2].invert)
+                {
+                    // In the file too, which is read again, and where PLAY would keep the keys taken back as the player's own.
+                    self.draft[d].apply(root, d, s)?;
+                    play::set_ini_values(&root.join("controls.ini"), &vec![("profile", scheme.clone())])?;
+                    s.set("keyboard", scheme);
+                    (self.based_on, self.undo) = (None, None);
+                    self.stepped[d] = false;
+                    self.base[d] = self.draft[d].clone();
+                    continue;
+                }
                 self.draft[d].apply(root, d, s)?;
+                if d == 2 && matches!(was.as_str(), "modern" | "classic") && self.draft[2].keys != self.base[2].keys {
+                    let name = if was == "modern" { "Modern PC" } else { "Classic PC" };
+                    self.undo = Some((say("Keys are now Custom, based on {0}.").replace("{0}", name), self.base[2].clone()));
+                    self.based_on = Some(was);
+                }
+                if !std::mem::take(&mut self.stepped[d]) {
+                    self.steps.push((d, self.base[d].clone()));
+                    self.steps.drain(..self.steps.len().saturating_sub(40));
+                    self.again.clear();
+                }
+                if d == 2 {
+                    self.own_keys = None;
+                }
                 self.base[d] = self.draft[d].clone();
             }
         }
@@ -638,68 +837,441 @@ impl Deck {
         }
         self.trouble = self.keep(root, s).err().map(|e| (e.to_string(), Instant::now()));
     }
-    /// The page. True on its options' tab, which the caller draws. `running`: the game is.
-    pub(super) fn show(&mut self, ui: &mut Ui, root: &Path, s: &mut Settings, lang: Lang, running: bool) -> bool {
+    /// Keeps up with the devices and the files, whether an editor is open or not. The first time, which
+    /// editor the launcher was started with: true for the keys'.
+    pub(super) fn tend(&mut self, ctx: &egui::Context, root: &Path, s: &Settings, lang: Lang) -> Option<bool> {
         LANG.set(lang);
+        if self.own_keys.as_deref().is_some_and(|scheme| scheme != s.get("keyboard")) {
+            self.leave_editor();
+        }
         self.look(root, s);
-        ui.ctx().request_repaint_after(Duration::from_secs(1));
+        ctx.request_repaint_after(Duration::from_secs(1));
+        if self.loaded {
+            return None;
+        }
+        self.init(root, s);
+        if self.online[1] && !self.online[0] {
+            self.device = 1
+        }
+        // For screenshots and support: the editor, and the part of the keyboard, it opens on.
+        let mut started = None;
+        for arg in std::env::args().skip(1) {
+            let device = match arg.as_str() {
+                "--controls-tab=xbox" => 0,
+                "--controls-tab=dualsense" => 1,
+                "--controls-tab=keyboard" => 2,
+                "--controls-tab=numpad" => {
+                    (self.view.numpad, self.view.layer) = (true, 3);
+                    2
+                }
+                _ => continue,
+            };
+            started = Some(device);
+        }
+        started.map(|device| {
+            self.device = device;
+            device == 2
+        })
+    }
+    /// An editor, in a pop-up `tall` points high at most, under its `name`. `running`: the game is.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn show(&mut self, ui: &mut Ui, root: &Path, s: &mut Settings, name: &str, lang: Lang, running: bool, tall: f32) {
+        LANG.set(lang);
+        if !self.loaded {
+            self.init(root, s);
+        }
         if self.listening() {
             ui.ctx().input_mut(|i| i.events.retain(|e| !matches!(e, egui::Event::Key { .. } | egui::Event::Text(_))));
         }
         self.hear(ui, held);
-        if !self.loaded {
-            self.init(root, s);
-            if self.online[1] && !self.online[0] {
-                self.device = 1
-            }
-            // For screenshots and support: the tab, and the part of the keyboard, it opens on.
-            for arg in std::env::args().skip(1) {
-                match arg.as_str() {
-                    "--controls-tab=xbox" => self.device = 0,
-                    "--controls-tab=dualsense" => self.device = 1,
-                    "--controls-tab=keyboard" => self.device = 2,
-                    "--controls-tab=options" => self.general = true,
-                    "--controls-tab=numpad" => (self.device, self.view.numpad, self.view.layer) = (2, true, 3),
-                    _ => {}
-                }
-            }
+        if let Some(keys) = self.pending_editor.take() {
+            self.edit(keys);
+            self.look(root, s);
         }
-        self.header(ui, root);
-        if self.general {
-            ui.add_space(6.);
-            return true;
+        ui.spacing_mut().item_spacing.y = 4.;
+        let top = ui.cursor().top();
+        self.scheme = s.get("keyboard").to_owned();
+        // In a low window the picture has the room: the name is left out, and the line goes under it.
+        let low = tall < 520.;
+        if !low {
+            let r = slot(ui, 26.);
+            cut(ui.painter(), r.with_max_x(r.right() - 34.), Align2::LEFT_CENTER, name, face("semibold", 18.), c::INK());
         }
+        if !low {
+            self.notes(ui, running);
+        }
+        self.header(ui, root, s, low);
         let d = self.device;
-        self.notes(ui, running);
+        if d == 2 && self.others(s) {
+            ui.horizontal_wrapped(|ui| {
+                let name = "Darner";
+                small(ui, &say("You play with the {0} keys. The ones shown here are the Classic keys: editing them makes a Custom layout from these, used in place of {0}.").replace("{0}", name), c::WARN());
+                if knobs::button(ui, "own_keys", say("Edit these keys"), c::CORAL()).clicked() {
+                    self.own_keys = Some(s.get("keyboard").to_owned());
+                }
+            });
+            if self.others(s) {
+                ui.disable();
+            }
+        }
+        ui.add_space(2.);
         self.fit_view();
         self.follow(ui);
-        visual::show(ui, d, &mut self.draft[d], &mut self.selected[d], &mut self.view, &self.live);
-        if std::mem::take(&mut self.view.find) {
-            self.listen = Some(Listen { target: None, armed: false });
+        let left = tall - (ui.cursor().top() - top);
+        if self.listed {
+            self.bindings(ui, left);
+        } else {
+            // Over what is chosen on it, and its tools: those are always in sight.
+            self.view.most = (left - 24. - 40. - if d == 2 { 38. } else { 0. }).max(170.);
+            visual::show(ui, d, &mut self.draft[d], &mut self.selected[d], &mut self.view, &self.live);
+            if std::mem::take(&mut self.view.find) {
+                self.listen = Some(Listen { target: None, armed: false });
+            }
+            ui.add_space(2.);
+            self.tuning(ui, root);
         }
-        ui.add_space(3.);
-        self.tuning(ui, root);
-        ui.add_space(6.);
-        self.bindings(ui);
+        if low {
+            self.notes(ui, running);
+        }
         self.save(ui, root, s);
-        false
     }
 }
 /// A stick where it is held, in its dead zone or out of it.
 fn stick(ui: &Ui, b: Rect, side: usize, dead: u8, v: [f32; 2]) {
     let p = ui.painter();
     let (at, r) = (b.center() - vec2(0., 8.), 38.);
+    let from = crate::rtl::mark(p);
     p.circle(at, r, c::PAGE(), Stroke::new(1.5, c::FIELD_LINE()));
     for v in [vec2(r, 0.), vec2(0., r)] {
         p.line_segment([at - v, at + v], Stroke::new(1., c::LINE()));
     }
     p.circle(at, r * f32::from(dead) / 100., c::ACCENT().gamma_multiply(0.35), Stroke::new(1., c::FOCUS()));
     p.circle_filled(at + vec2(v[0], -v[1]) * r, 5., if v[0].hypot(v[1]) * 100. > f32::from(dead) { c::GOOD() } else { c::SUB() });
-    p.text(pos2(b.center().x, b.bottom() - 7.), Align2::CENTER_CENTER, say(["Left", "Right"][side]), egui::FontId::proportional(13.), c::SUB());
+    crate::rtl::keep(p, from, Rect::from_center_size(at, vec2(2. * r, 2. * r)), false);
+    p.text(pos2(b.center().x, b.bottom() - 7.), Align2::CENTER_CENTER, say(["Left", "Right"][side]), super::desc(), c::SUB());
 }
 #[cfg(test)]
 mod deck_tests {
     use super::*;
+
+    /// Whatever is chosen and changed, in any order: keys that were the player's as a scheme or another layout took their
+    /// place are still in one of the files, and those last in use are what Custom has back.
+    #[test]
+    fn no_order_of_schemes_and_changes_loses_the_players_keys() {
+        const DOES: [&str; 5] = ["classic", "modern", "custom", "change", "default"];
+        let has = |p: &Path, key: &str| play::ini_values(p).get("move_down").is_some_and(|v| v == key);
+        let all_after = |first: &'static str| {
+            let dir = std::env::temp_dir().join(format!("keys-orders-{first}-{}", std::process::id()));
+            let path = dir.join("controls.ini");
+            for order in 0..DOES.len().pow(3) {
+                let _ = std::fs::remove_dir_all(&dir);
+                std::fs::create_dir_all(&dir).unwrap();
+                std::fs::write(&path, "profile = custom\nmove_down = J\n").unwrap();
+                let mut s = Settings::default();
+                s.set("keyboard", "custom");
+                let steps: Vec<&str> = std::iter::once(first).chain((0..3).map(|i| DOES[order / DOES.len().pow(i) % DOES.len()])).collect();
+                let (mut mine, mut left) = ("J".to_owned(), Vec::<String>::new());
+                for (i, step) in steps.iter().enumerate() {
+                    match *step {
+                        "change" | "default" => {
+                            let mut deck = Deck::default();
+                            deck.init(&dir, &s);
+                            deck.device = 2;
+                            deck.scheme = s.get("keyboard").to_owned();
+                            // (A key changed under Custom is the player's change of that same layout.)
+                            if *step == "change" {
+                                deck.draft[2].keys[1] = format!("F{}", i + 1);
+                            } else {
+                                deck.profile(&dir, Pick::Default).unwrap();
+                                // (The default layout itself is nobody's to keep.)
+                                left.extend((mine != "S").then(|| mine.clone()));
+                            }
+                            let changed = deck.draft[2] != deck.base[2];
+                            deck.keep(&dir, &mut s).unwrap();
+                            if changed {
+                                mine = deck.draft[2].keys[1].clone();
+                            }
+                        }
+                        scheme => {
+                            s.set("keyboard", scheme);
+                            play::apply_scheme(scheme, &path).unwrap();
+                            if scheme == "custom" {
+                                assert!(has(&path, &mine), "{steps:?} at {i}: not {mine}");
+                            } else if !left.contains(&mine) {
+                                left.push(mine.clone());
+                            }
+                        }
+                    }
+                    let files: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.path()).collect();
+                    for key in &left {
+                        assert!(files.iter().any(|p| has(p, key)), "{steps:?} at {i}: {key} is gone");
+                    }
+                }
+            }
+            std::fs::remove_dir_all(&dir).unwrap();
+        };
+        std::thread::scope(|scope| DOES.map(|first| scope.spawn(move || all_after(first))).map(|t| t.join().unwrap()));
+    }
+
+    /// Two layouts of the player's own: Custom has the last one back, the other is in the list, once, and comes back too.
+    #[test]
+    fn an_earlier_layout_is_in_the_list_and_comes_back() {
+        let dir = std::env::temp_dir().join(format!("keys-earlier-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("controls.ini");
+        std::fs::write(&path, "profile = custom\nmove_down = J\n").unwrap();
+        let mut s = Settings::default();
+        s.set("keyboard", "modern");
+        let mut layout = Layout::load(&dir, 2, &s);
+        layout.keys[0] = "T".into();
+        layout.apply(&dir, 2, &mut s).unwrap();
+        for _ in 0..3 {
+            play::apply_scheme("classic", &path).unwrap();
+            play::apply_scheme("custom", &path).unwrap();
+            let now = play::ini_values(&path);
+            assert_eq!((now["move_up"].as_str(), now["move_down"].as_str()), ("T", "S"), "the last ones in use");
+        }
+        let mut deck = Deck { device: 2, scheme: "custom".into(), ..Default::default() };
+        deck.init(&dir, &s);
+        deck.kept = Layout::kept(&dir, &deck.draft[2]);
+        let keys: Vec<_> = deck.kept.iter().map(|(_, l)| (l.keys[0].clone(), l.keys[1].clone())).collect();
+        assert_eq!(keys, [("T".to_owned(), "S".to_owned()), ("W".to_owned(), "J".to_owned())]);
+        deck.profile(&dir, Pick::Kept(1)).unwrap();
+        deck.keep(&dir, &mut s).unwrap();
+        assert_eq!(play::ini_values(&path)["move_down"], "J");
+        assert_eq!(play::ini_values(&dir.join("controls.custom.ini"))["move_up"], "T", "and those it replaced are kept");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The same with the mouse: the list opened at the layout's name, and the earlier keys pressed in it.
+    #[test]
+    fn an_earlier_layout_is_chosen_in_the_list_with_the_mouse() {
+        let dir = std::env::temp_dir().join(format!("keys-pressed-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (file, down) in [("controls.ini", "K"), ("controls.custom.ini", "K"), ("controls.custom-2.ini", "J")] {
+            std::fs::write(dir.join(file), format!("profile = custom\nmove_down = {down}\n")).unwrap();
+        }
+        let mut s = Settings::default();
+        s.set("keyboard", "custom");
+        let mut deck = Deck { device: 2, scheme: "custom".into(), ..Default::default() };
+        deck.init(&dir, &s);
+        let ctx = egui::Context::default();
+        super::super::fonts(&ctx);
+        ctx.enable_accesskit();
+        let mut time = 0.;
+        let mut frame = |deck: &mut Deck, events| {
+            time += 0.2;
+            let input = egui::RawInput { focused: true, time: Some(time), screen_rect: Some(Rect::from_min_size(pos2(0., 0.), vec2(800., 600.))), events, ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| deck.profiles(ui, Rect::from_min_size(pos2(300., 20.), vec2(400., 34.)), &dir));
+            out.textures_delta.clear();
+            let nodes = out.platform_output.accesskit_update.map(|u| u.nodes).unwrap_or_default();
+            nodes.iter().filter_map(|(_, n)| Some((n.label()?.to_owned(), n.bounds()?))).map(|(l, b)| (l, pos2(((b.x0 + b.x1) / 2.) as f32, ((b.y0 + b.y1) / 2.) as f32))).collect::<Vec<_>>()
+        };
+        let mut press = |deck: &mut Deck, at: egui::Pos2| {
+            let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+            frame(deck, vec![egui::Event::PointerMoved(at)]);
+            frame(deck, vec![button(true)]);
+            frame(deck, vec![button(false)]);
+            frame(deck, vec![]);
+            frame(deck, vec![])
+        };
+        let list = press(&mut deck, pos2(320., 37.));
+        let earlier: Vec<_> = list.iter().filter(|(l, _)| l.starts_with("Custom layout · ")).collect();
+        assert_eq!(earlier.len(), 1, "the keys in use are not there twice: {list:?}");
+        press(&mut deck, earlier[0].1);
+        assert_eq!(deck.draft[2].keys[1], "J");
+        assert!(deck.undo.is_some());
+        deck.keep(&dir, &mut s).unwrap();
+        assert_eq!(play::ini_values(&dir.join("controls.ini"))["move_down"], "J");
+        assert_eq!(play::ini_values(&dir.join("controls.custom.ini"))["move_down"], "K");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The game reads `gamepads.ini` as UTF-8: one that Notepad saved as "Unicode" is made so with the next change.
+    #[test]
+    fn a_controllers_file_in_utf16_is_saved_as_the_game_reads_it() {
+        let dir = std::env::temp_dir().join(format!("gamepads-utf16-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("gamepads.ini");
+        let text = "; Configuração\r\nxbox.a = b\r\n";
+        std::fs::write(&file, std::iter::once(0xfeffu16).chain(text.encode_utf16()).flat_map(u16::to_le_bytes).collect::<Vec<u8>>()).unwrap();
+        let mut s = Settings::default();
+        let mut layout = Layout::load(&dir, 0, &s);
+        assert_eq!(layout.pad[2], 3);
+        layout.pad[3] = 2;
+        layout.apply(&dir, 0, &mut s).unwrap();
+        let game = std::fs::read_to_string(&file).unwrap();
+        assert!(game.starts_with("; Configuração") && game.contains("xbox.a = b") && game.contains("xbox.b = a"), "{game}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A file with keys and no profile has the player's own: an edit of Modern PC's before PLAY keeps them beside the
+    /// file, as PLAY would.
+    #[test]
+    fn modern_edit_preserves_unlabelled_custom_keys() {
+        let dir = std::env::temp_dir().join(format!("layout-legacy-modern-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("controls.ini");
+        std::fs::write(&path, "move_down = J\n").unwrap();
+        let mut s = Settings::default();
+        s.set("keyboard", "modern");
+        let mut layout = Layout::load(&dir, 2, &s);
+        let up = CLASSIC.iter().position(|(key, _)| *key == "move_up").unwrap();
+        layout.keys[up] = "T".into();
+        layout.apply(&dir, 2, &mut s).unwrap();
+        let now = play::ini_values(&path);
+        let kept = play::ini_values(&dir.join("controls.custom.ini"));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(now["move_up"], "T");
+        assert_eq!((now["move_down"].as_str(), kept.get("move_down").map(String::as_str)), ("S", Some("J")));
+    }
+
+    /// What Custom's file leaves out is the game's own key, and stays so when another one is changed.
+    #[test]
+    fn a_key_the_file_leaves_out_stays_the_games_own() {
+        let vals = rebind_movement("sparse", "move_up = T\n");
+        let value = |key: &str, default: &'static str| vals.get(key).map_or(default, String::as_str).to_string();
+        assert_eq!((value("sprint", "SHIFT"), value("jump", "SPACE"), value("flight_fire", "none")), ("SHIFT".into(), "SPACE".into(), "none".into()));
+    }
+
+    /// Classic PC with one key changed and changed back is Classic PC, in the file too; the player's own keys, kept
+    /// from before, are not replaced by it.
+    #[test]
+    fn a_key_put_back_in_classic_is_put_back_in_the_file() {
+        let root = std::env::temp_dir().join(format!("layout-classic-back-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut s = Settings::default();
+        s.set("keyboard", "classic");
+        let mut deck = Deck::default();
+        deck.init(&root, &s);
+        deck.draft[2].keys[0] = "N".into();
+        deck.keep(&root, &mut s).unwrap();
+        // Another scheme chosen while the file still has the changed keys: they are not that scheme's.
+        assert_eq!(Layout::load(&root, 2, &s).keys[0], "N");
+        s.set("keyboard", "classic");
+        assert_eq!(Layout::load(&root, 2, &s).keys[0], "W");
+        s.set("keyboard", "custom");
+        deck.step(true);
+        deck.keep(&root, &mut s).unwrap();
+        assert_eq!(s.get("keyboard"), "classic");
+        assert_eq!(Layout::load(&root, 2, &s).keys[0], "W", "read again");
+        let file = play::ini_values(&root.join("controls.ini"));
+        assert_eq!((file["profile"].as_str(), file["move_up"].as_str()), ("classic", "W"));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+    /// Back to Custom from another scheme, and a key changed before the next PLAY: the other keys are the player's own,
+    /// not the scheme's the file still has. So they are where Classic is chosen and a key changed before PLAY.
+    #[test]
+    fn the_players_keys_outlive_a_scheme_chosen_and_edited_before_play() {
+        let dir = std::env::temp_dir().join(format!("custom-return-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("bin")).unwrap();
+        std::fs::write(dir.join("bin/larp.exe"), "fixture").unwrap();
+        let path = dir.join("controls.ini");
+        std::fs::write(&path, "profile = custom\nmove_up = Y\nmove_down = J\n").unwrap();
+        let layer = crate::paths::Root::at(&dir).layer.unwrap();
+        let mut s = Settings::default();
+        s.set("keyboard", "classic");
+        play::apply_keyboard(&s, &layer).unwrap();
+        assert_eq!(play::ini_values(&dir.join("controls.custom.ini"))["move_down"], "J");
+        s.set("keyboard", "custom");
+        let mut layout = Layout::load(&dir, 2, &s);
+        let up = CLASSIC.iter().position(|(k, _)| *k == "move_up").unwrap();
+        layout.keys[up] = "T".into();
+        layout.apply(&dir, 2, &mut s).unwrap();
+        play::apply_keyboard(&s, &layer).unwrap();
+        let vals = play::ini_values(&path);
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(vals["move_up"], "T");
+        assert_eq!(vals["move_down"], "J");
+
+        let dir = std::env::temp_dir().join(format!("custom-left-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("controls.ini"), "profile = custom\nmove_down = J\nsensitivity = 1.37\n").unwrap();
+        s.set("keyboard", "classic");
+        let mut layout = Layout::load(&dir, 2, &s);
+        layout.keys[up] = "T".into();
+        layout.apply(&dir, 2, &mut s).unwrap();
+        let (now, kept) = (play::ini_values(&dir.join("controls.ini")), play::ini_values(&dir.join("controls.custom.ini")));
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!((now["move_up"].as_str(), now["move_down"].as_str(), now["sensitivity"].as_str()), ("T", "S", "1.37"), "Classic's, with one changed");
+        assert_eq!(kept["move_down"], "J");
+    }
+
+    /// What stands behind a `;` is the player's note, not a key: it stays, behind the keys.
+    #[test]
+    fn a_note_behind_a_key_stays_behind_it() {
+        let dir = std::env::temp_dir().join(format!("layout-comment-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("controls.ini");
+        std::fs::write(&path, "profile = custom\nmove_up = W ; forward\nmove_down = S # back\n").unwrap();
+        let mut s = Settings::default();
+        s.set("keyboard", "custom");
+        let mut layout = Layout::load(&dir, 2, &s);
+        let up = CLASSIC.iter().position(|(k, _)| *k == "move_up").unwrap();
+        set_slot(&mut layout, up, 1, "T");
+        layout.apply(&dir, 2, &mut s).unwrap();
+        let vals = play::ini_values(&path);
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!((vals["move_up"].as_str(), vals["move_down"].as_str()), ("W, T ; forward", "S # back"));
+    }
+
+    /// The game reads `flightfire` where there is no `flight_fire`: another key changed leaves it its key.
+    #[test]
+    fn flight_keys_under_their_shorter_names_stay() {
+        let mut lost = vec![];
+        for (key, _) in CLASSIC.iter().filter(|(key, _)| key.starts_with("flight_")) {
+            let alias = key.replace('_', "");
+            let vals = rebind_movement(&alias, &format!("{alias} = K\n"));
+            // The game selects the canonical name first, then the alias.
+            if vals.get(*key).or_else(|| vals.get(&alias)).map(String::as_str) != Some("K") {
+                lost.push(alias);
+            }
+        }
+        assert!(lost.is_empty(), "{lost:?}");
+    }
+
+    fn rebind_movement(name: &str, ini: &str) -> std::collections::HashMap<String, String> {
+        let dir = std::env::temp_dir().join(format!("layout-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("controls.ini");
+        std::fs::write(&path, format!("profile = custom\n{ini}")).unwrap();
+        let mut s = Settings::default();
+        s.set("keyboard", "custom");
+        let mut layout = Layout::load(&dir, 2, &s);
+        let up = CLASSIC.iter().position(|(name, _)| *name == "move_up").unwrap();
+        layout.keys[up] = "Y".into();
+        layout.apply(&dir, 2, &mut s).unwrap();
+        let vals = play::ini_values(&path);
+        std::fs::remove_dir_all(dir).unwrap();
+        vals
+    }
+
+    #[test]
+    fn review_320_preserves_lb_and_mouse() {
+        let vals = rebind_movement("lb", "lb = K\nweapon_wheel = TAB\nsensitivity = 1.37\ninvert_y = 1\n");
+        assert_eq!(vals["lb"], "K");
+        assert_eq!(vals["weapon_wheel"], "K");
+        assert_eq!(vals["sensitivity"], "1.37");
+        assert_eq!(vals["invert_y"], "1");
+    }
+
+    #[test]
+    fn canonical_menu_and_view_win_over_their_fallbacks() {
+        let vals = rebind_movement("priority", "menu = K\nstart = J\nview = P\nback = U\nselect = I\n");
+        assert_eq!(vals["menu"], "K");
+        assert_eq!(vals["view"], "P");
+    }
+
+    #[test]
+    fn review_320_preserves_start_back_and_select() {
+        // The game checks menu before start, and view before back and select.
+        for alias in ["back", "select"] {
+            let vals = rebind_movement(alias, &format!("start = J\n{alias} = U\n"));
+            let menu = vals.get("menu").or_else(|| vals.get("start")).map(String::as_str);
+            let view = vals.get("view").or_else(|| vals.get(alias)).map(String::as_str);
+            assert_eq!((menu, view), (Some("J"), Some("U")), "using {alias}");
+        }
+    }
     /// Every text of the page is in the table of its translations, and none is in it for nothing.
     #[test]
     fn every_text_of_the_page_is_translated() {
@@ -715,7 +1287,7 @@ mod deck_tests {
             }
         }
         LANG.set(Lang::En);
-        for text in (0..CLASSIC.len()).map(key_label).chain(LABELS.iter().chain(&TUNE).chain(&visual::LAYERS).chain(&visual::SHORT).chain(&DEVICES[2..]).map(|s| s.to_string())) {
+        for text in (0..CLASSIC.len()).map(key_label).chain(LABELS.iter().chain(&TUNE).chain(&visual::LAYERS).chain(&visual::SHORT).map(|s| s.to_string())) {
             assert!(known(&text), "{text}");
         }
     }
@@ -823,6 +1395,31 @@ mod deck_tests {
         assert_eq!(deck.draft, deck.base);
         std::fs::remove_dir_all(dir).unwrap();
     }
+    #[test]
+    fn modern_pc_shows_its_own_keys_and_one_change_makes_custom_until_it_is_taken_back() {
+        let root = std::env::temp_dir().join(format!("lumegx-deck-modern-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut s = Settings::default();
+        s.set("keyboard", "modern");
+        let mut deck = Deck::default();
+        deck.init(&root, &s);
+        let sprint = CLASSIC.iter().position(|(k, _)| *k == "sprint").unwrap();
+        assert_eq!(deck.draft[2].keys[sprint], "SHIFT", "Modern PC's own key, not Classic's Space");
+        assert_eq!(Some(deck.draft[2].keys.clone()), layout::preset("modern"));
+        // One key changed: Custom, with every other key as it was.
+        deck.draft[2].keys[sprint] = "N".into();
+        deck.keep(&root, &mut s).unwrap();
+        assert_eq!(s.get("keyboard"), "custom");
+        let saved = Layout::load(&root, 2, &s);
+        assert!(saved.keys.iter().zip(layout::preset("modern").unwrap()).enumerate().all(|(i, (a, b))| (i == sprint) == (*a != b)));
+        assert!(deck.undo.as_ref().is_some_and(|(said, _)| said.contains("Modern PC")));
+        // Taken back: Modern PC again.
+        deck.step(true);
+        deck.keep(&root, &mut s).unwrap();
+        assert_eq!(s.get("keyboard"), "modern");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn every_key_has_a_code_of_its_own() {
         let mut seen = BTreeMap::new();

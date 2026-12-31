@@ -137,8 +137,11 @@ fn last_clean_shutdown() -> Option<i64> {
 /// 0xCxxxxxxx, or a breakpoint): not one that was killed, nor one that ended itself for a lost
 /// card.
 fn by_exception(code: Option<i32>) -> bool {
-    code.is_some_and(|c| c as u32 >> 28 == 0xC || c as u32 == 0x8000_0003)
+    code.is_some_and(|c| (c as u32 >> 28 == 0xC || c as u32 == 0x8000_0003) && !FROM_OUTSIDE.contains(&(c as u32)))
 }
+/// Ends that are no crash, though their codes are of that kind: the game closed from outside
+/// (`STATUS_CONTROL_C_EXIT`), and Windows shutting down or signing out (`STATUS_DLL_INIT_FAILED_LOGOFF`).
+const FROM_OUTSIDE: [u32; 2] = [0xC000_013A, 0xC000_026B];
 
 /// The code of a program whose window no longer answered and that was ended for it: "Application hang",
 /// `STATUS_APPLICATION_HANG` in Microsoft's list of exceptions ("Specific Exceptions", Windows debugger).
@@ -272,23 +275,58 @@ fn newest_in(text: &str) -> Option<Crash> {
 /// nothing to zip, does not give an older zip from `logs` for a new one. An older `larp.exe`
 /// that says nothing: the newest zip in `logs`, if made by this run.
 pub fn make_log_zip(layer: &Layer) -> Option<PathBuf> {
+    make_zip(layer, None).map(|(zip, _)| zip)
+}
+
+/// What an automated upload's zip is of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pack {
+    /// A session that ended in order: its log thinned.
+    Thin,
+    /// One that crashed or froze: whole, with what was learned of the places where the card was lost.
+    Crash,
+    /// Any other: whole.
+    Whole,
+}
+
+impl Pack {
+    /// As `larp zip-logs` reads it. (One older than `crash` takes it as `whole`.)
+    fn word(self) -> &'static str {
+        match self {
+            Pack::Thin => "thin",
+            Pack::Crash => "crash",
+            Pack::Whole => "whole",
+        }
+    }
+}
+
+/// [`make_log_zip`] for an automated upload, by a `larp.exe` that knows of it (an older one makes the zip
+/// it always made): the play logs as columns, the session's thinned first where it ended in
+/// order ([`Pack`]), the old logs of the runs in `left_out` not in it, and all of it at idle priority, PLAY being
+/// free to start the game meanwhile. With the zip, whether a log could not go as columns and is in it as its text.
+pub fn make_upload_zip(layer: &Layer, pack: Pack, left_out: &[String]) -> Option<(PathBuf, bool)> {
+    make_zip(layer, Some((pack, left_out)))
+}
+
+fn make_zip(layer: &Layer, upload: Option<(Pack, &[String])>) -> Option<(PathBuf, bool)> {
     use std::os::windows::process::CommandExt;
+    const IDLE_PRIORITY_CLASS: u32 = 0x40;
     let started = std::time::SystemTime::now();
-    let out = crate::paths::helper_output(
-        std::process::Command::new(&layer.exe)
-            .arg("zip-logs")
-            .current_dir(&layer.home)
-            .env("LARP_DATA_DIR", layer.home.join("data"))
-            .creation_flags(CREATE_NO_WINDOW),
-    )
-    .ok()
-        .filter(|o| o.status.success())?;
+    let mut zip_logs = std::process::Command::new(&layer.exe);
+    zip_logs.arg("zip-logs").current_dir(&layer.home).env("LARP_DATA_DIR", layer.home.join("data"));
+    // (As `larp zip-logs` reads them. Never from the launcher's own surroundings: "Save logs as ZIP" is the whole text.)
+    match upload {
+        Some((pack, left_out)) => zip_logs.env("LARP_ZIP_UPLOAD", pack.word()).env("LARP_ZIP_LEFT_OUT", left_out.join(",")).creation_flags(CREATE_NO_WINDOW | IDLE_PRIORITY_CLASS),
+        None => zip_logs.env_remove("LARP_ZIP_UPLOAD").env_remove("LARP_ZIP_LEFT_OUT").creation_flags(CREATE_NO_WINDOW),
+    };
+    let out = crate::paths::helper_output(&mut zip_logs).ok().filter(|o| o.status.success())?;
+    let not_columns = String::from_utf8_lossy(&out.stdout).lines().any(|line| line.starts_with("not as columns: "));
     let zip = match zip_made(&String::from_utf8_lossy(&out.stdout)) {
         Made::Zip(path) => layer.home.join(path),
         Made::Empty => return None,
         Made::Unsaid => newest_zip_since(&layer.home.join("logs"), started)?,
     };
-    zip.is_file().then_some(zip)
+    zip.is_file().then_some((zip, not_columns))
 }
 
 /// The card's memory in use and its budget, in MB, where the last session's `play.log` says the

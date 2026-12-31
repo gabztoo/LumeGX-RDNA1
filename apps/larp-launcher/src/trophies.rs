@@ -37,8 +37,9 @@ fn popup_plate(r: Rect, place: &str, size: &str) -> Rect {
 fn popup_screen(ui: &egui::Ui, r: Rect, place: &str, size: &str) -> Option<usize> {
     let p = ui.painter().with_clip_rect(r);
     let k = r.height() / 1080.;
-    p.rect_filled(r, 0., c::FIELD());
-    let faint = Color32::from_white_alpha(70);
+    // A screen that reads as one: dark, with a clear edge, and the popup bright on it.
+    p.rect_filled(r, 0., Color32::from_rgb(16, 16, 18));
+    let faint = Color32::from_white_alpha(110);
     p.rect_filled(Rect::from_min_max(r.min + vec2(32., 884.) * k, r.min + vec2(334., 1052.) * k), 2., faint);
     p.hline(r.left() + 680. * k..=r.left() + 1240. * k, r.top() + 40. * k, Stroke::new(1., faint));
 
@@ -62,11 +63,12 @@ fn popup_screen(ui: &egui::Ui, r: Rect, place: &str, size: &str) -> Option<usize
     let glide = |name: &str, v: f32| p.ctx().animate_value_with_time(egui::Id::unique(("popup-plate", name)), v, 0.22);
     let (x, y, w, h) = (glide("x", to.left() - r.left()), glide("y", to.top() - r.top()), glide("w", to.width()), glide("h", to.height()));
     let plate = area(r.left() + x, r.top() + y, w, h);
-    p.rect_filled(plate, 0., Color32::from_rgb(0x1E, 0x0D, 0x36));
+    p.rect_filled(plate, 0., Color32::from_rgb(0x3A, 0x1C, 0x66));
+    p.rect_stroke(plate, 0., Stroke::new(1., Color32::from_white_alpha(170)), StrokeKind::Outside);
     p.rect_filled(area(plate.left(), plate.top(), h, h), 0., Color32::from_rgb(0xF6, 0x48, 0xAC));
     p.hline(plate.left() + h..=plate.right(), plate.bottom() - 0.5, Stroke::new(1., c::CORAL()));
     p.hline(plate.left() + h * 1.4..=plate.left() + w * 0.72, plate.center().y, Stroke::new(1.5, Color32::from_white_alpha(220)));
-    ui.painter().rect_stroke(r, 3., Stroke::new(1., c::FIELD_LINE()), StrokeKind::Outside);
+    ui.painter().rect_stroke(r, 3., Stroke::new(1.5, c::haze(120)), StrokeKind::Outside);
     asked
 }
 
@@ -111,10 +113,12 @@ struct Trophies {
     /// The file read and its time, and when it was last looked at.
     read: Option<(PathBuf, std::time::SystemTime)>,
     looked: Option<std::time::Instant>,
-    /// 0 every one, 1 the unlocked, 2 the others.
+    /// 0 every one, 1 those still locked, 2 the unlocked.
     filter: usize,
     /// Secret ones the player asked to see.
     told: std::collections::BTreeSet<u32>,
+    /// The secret ones are listed, each still untold.
+    secrets: bool,
     steam: InSteam,
     steam_look: Option<Receiver<InSteam>>,
     /// The process that fills the game's page has been started by this window.
@@ -237,27 +241,27 @@ impl App {
             return;
         }
         match (work, done) {
-            (_, Err(e)) => {
-                let text = fmt(self.tr("Steam: no se pudo.\n\n{0}", "Steam: não deu certo.\n\n{0}", "Steam: that did not work.\n\n{0}"), &[&e]);
-                self.say(text, Kind::Error);
+            (work, Err(e)) => {
+                let text = fmt(self.tr("Steam no aceptó el cambio.\n\n{0}", "A Steam não aceitou a mudança.\n\n{0}", "Steam didn't take the change.\n\n{0}"), &[&e]);
+                self.say_with(&text, Kind::Error, self.tr("Intentar de nuevo", "Tentar de novo", "Try again"), Then::Steam(work));
             }
             (_, Ok(SteamDone::NoPictures)) => {
                 let text = self.tr(
-                    "No se pudieron descargar las imágenes de la tienda. Las que ya estaban en Steam se quedan.",
-                    "Não deu para baixar as imagens da loja. As que já estavam na Steam ficam.",
-                    "The store's pictures could not be downloaded. The ones already in Steam stay.",
+                    "No se pudieron obtener imágenes nuevas de Steam. Las anteriores se quedan.",
+                    "Não deu para obter imagens novas da Steam. As antigas ficam.",
+                    "Couldn't get new Steam pictures. The old ones stay.",
                 );
                 self.say(text, Kind::Warning);
             }
             (_, Ok(SteamDone::UpToDate)) => {
-                let text = self.tr("El acceso y las imágenes ya están al día.", "O atalho e as imagens já estão atualizados.", "The shortcut and its pictures are up to date.");
+                let text = self.tr("Steam está al día.", "A Steam está atualizada.", "Steam is up to date.");
                 self.say(text, Kind::Info);
             }
             (SteamWork::Add, Ok(SteamDone::Done)) if !steam::running() => {
                 let text = self.tr(
-                    "El juego está en tu biblioteca de Steam.\n\n¿Abrir Steam ahora, con los logros en su página?",
-                    "O jogo está na sua biblioteca da Steam.\n\nAbrir a Steam agora, com as conquistas na página dele?",
-                    "The game is in your Steam library.\n\nOpen Steam now, with the achievements on its page?",
+                    "Añadido a Steam\n\n¿Abrir Steam ahora, con los logros en su página?",
+                    "Adicionado à Steam\n\nAbrir a Steam agora, com as conquistas na página dele?",
+                    "Added to Steam\n\nOpen Steam now, with the achievements on its page?",
                 );
                 self.ask(text, Kind::Question, Then::Steam(SteamWork::Open));
             }
@@ -281,9 +285,9 @@ impl App {
         let updating = self.updating() && !crate::recovery::moving();
         if (installing || updating) && !steam && !self.dialogs.iter().any(|d| matches!(d.yes, Then::CloseAnyway)) {
             let text = if updating { self.tr(
-                "Hay una actualización en curso. Si cierras ahora se cancela y no cambia nada.\n\n¿Cerrar de todos modos?",
-                "Há uma atualização em andamento. Se fechar agora, ela é cancelada e nada muda.\n\nFechar mesmo assim?",
-                "An update is under way. Closing now cancels it, and nothing changes.\n\nClose anyway?",
+                "¿Cancelar la actualización?\n\nSi cierras ahora se detiene. No cambia nada.",
+                "Cancelar a atualização?\n\nFechar agora interrompe. Nada muda.",
+                "Cancel the update?\n\nClosing now stops it. Nothing changes.",
             ) } else { self.tr(
                 "Hay una instalación en curso. Si cierras ahora se cancela y habrá que empezar de nuevo.\n\n¿Cerrar de todos modos?",
                 "Há uma instalação em andamento. Se fechar agora, ela é cancelada e terá de recomeçar.\n\nFechar mesmo assim?",
@@ -340,6 +344,17 @@ impl App {
             "Fechar a Steam agora? Um download em andamento continua depois.",
             "Close Steam now? A download under way goes on after.",
         );
+        if work == SteamWork::Add {
+            // (The port's number is a press away; what it means stays in view.)
+            let short = self.tr(
+                "Steam tiene que cerrarse para este cambio y se abre de nuevo solo, con los logros en la página del juego. Hasta que lo cierres la próxima vez, otros programas de este PC podrían controlar su ventana.",
+                "A Steam precisa fechar para esta mudança e abre de novo sozinha, com as conquistas na página do jogo. Até você fechá-la da próxima vez, outros programas deste PC poderiam controlar a janela dela.",
+                "Steam has to close for this change and opens again by itself, with the achievements on the game's page. Until you next close it, other programs on this PC could control its window.",
+            );
+            self.ask(format!("{short}\n\n{ask}"), Kind::Question, Then::Steam(work));
+            self.with_more(self.tr("Leer más", "Ler mais", "Read more"), format!("{why}\n\n{ask}"));
+            return;
+        }
         self.ask(format!("{why}\n\n{ask}"), Kind::Question, Then::Steam(work));
     }
 
@@ -369,98 +384,106 @@ impl App {
         self.trophies.work = Some((work, rx));
     }
 
+    /// Achievements: how far the player is, the popup and Steam along the top; then the list, what is
+    /// still locked first. (It scrolls with the page, as the settings' pages do.)
     fn trophies_page(&mut self, ui: &mut egui::Ui) {
         self.look_at_trophies(&ui.ctx().clone());
-        egui::ScrollArea::vertical().id_salt("trophies").auto_shrink([false, false]).show(ui, |ui| {
-            egui::Frame::new().inner_margin(egui::Margin::symmetric(34, 22)).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                let wide = ui.available_width() > 900.;
-                let top = slot(ui, if wide { 158. } else { 158. * 2. + 12. });
-                let (sum, card) = if wide {
-                    let at = top.left() + top.width() * 0.5;
-                    (Rect::from_min_max(top.min, pos2(at - 7., top.bottom())), Rect::from_min_max(pos2(at + 7., top.top()), top.max))
-                } else {
-                    (area(top.left(), top.top(), top.width(), 158.), area(top.left(), top.top() + 170., top.width(), 158.))
-                };
-                self.trophies_sum(ui, sum);
-                self.steam_card(ui, card);
-                ui.add_space(10.);
-                self.trophies_filter(ui);
-                ui.add_space(4.);
-                if self.s.on("achievement_popup") {
-                    self.trophies_popup(ui);
-                    ui.add_space(6.);
-                }
-                self.trophies_list(ui, if wide { 2 } else { 1 });
-            });
-        });
+        self.trophies_top(ui);
+        ui.add_space(14.);
+        self.trophies_filter(ui);
+        ui.add_space(6.);
+        self.trophies_list(ui);
     }
 
-    /// How far the player is: a ring, the count, the points.
-    fn trophies_sum(&self, ui: &egui::Ui, r: Rect) {
-        let p = ui.painter();
-        p.rect_filled(r, 14., c::CARD());
-        p.rect_stroke(r, 14., Stroke::new(1., c::CARD_LINE()), StrokeKind::Inside);
+    /// The boxes along the top: side by side, or one under another in a narrow window.
+    fn trophies_top(&mut self, ui: &mut egui::Ui) {
         let (earned, points) = self.trophies.progress.earned();
-        let share = earned as f32 / LIST.len() as f32;
-        let (at, radius) = (pos2(r.left() + 82., r.center().y), 50.);
-        p.circle_stroke(at, radius, Stroke::new(8., c::FIELD()));
-        if earned > 0 {
-            let steps = (share * 90.).ceil().max(2.) as usize;
-            let arc: Vec<Pos2> = (0..=steps)
-                .map(|i| {
-                    let a = std::f32::consts::TAU * (share * i as f32 / steps as f32 - 0.25);
-                    at + vec2(a.cos(), a.sin()) * radius
-                })
-                .collect();
-            for end in [arc[0], arc[arc.len() - 1]] {
-                p.circle_filled(end, 4., c::CORAL());
-            }
-            p.add(egui::Shape::line(arc, Stroke::new(8., c::CORAL())));
-        }
-        center(p, at, &format!("{}%", (share * 100.) as u32), face("head", 23.), c::WHITE);
-        let (x, room) = (r.left() + 160., r.width() - 180.);
-        let title = self.tr("Logros", "Conquistas", "Achievements").to_uppercase();
-        fit(p, area(x, r.top() + 20., room, 44.), Align2::LEFT_CENTER, &title, face("poster", 36.), c::WHITE);
-        let line = format!("{earned} / {}   ·   {points} / 1000 G", LIST.len());
-        fit(p, area(x, r.top() + 66., room, 26.), Align2::LEFT_CENTER, &line, face("semibold", 17.), c::CORAL());
-        let note = if self.trophies.progress.entries.is_empty() {
-            self.tr(
-                "Se desbloquean solos. Carga tu partida una vez y aparecen los que ya tenías.",
-                "Desbloqueiam sozinhas. Carregue seu save uma vez e as que você já tinha aparecem.",
-                "They unlock by themselves. Load your save once and the ones it has appear.",
-            )
-        } else {
-            self.tr(
-                "Se desbloquean solos mientras juegas. Se guardan en este PC.",
-                "Desbloqueiam sozinhas enquanto você joga. Ficam neste PC.",
-                "They unlock by themselves as you play. They are kept on this PC.",
-            )
+        let working = self.trophies.work.is_some();
+        let count = Tile {
+            id: "achievements",
+            name: format!("{earned} / {}   \u{b7}   {points} / 1000 G", LIST.len()),
+            note: if self.trophies.progress.entries.is_empty() {
+                self.tr("Carga tu partida una vez y aparecen los que ya tenías.", "Carregue seu save uma vez e as que você já tinha aparecem.", "Load your save once and the ones it has appear.")
+            } else {
+                self.tr("Se guardan en este PC.", "Ficam neste PC.", "Kept on this PC.")
+            },
+            ..Tile::default()
         };
-        p.galley(pos2(x, r.top() + 98.), p.layout(note.to_owned(), desc(), c::SUB(), room), c::SUB());
+        let popup = Tile {
+            id: "achievement_popup",
+            glyph: "\u{e7f4}",
+            name: self.t("achievement_popup").to_owned(),
+            note: self.tr("Con un sonido, al desbloquear uno.", "Com um som, quando uma desbloqueia.", "With a chime, as one unlocks."),
+            value: self.t(if self.s.on("achievement_popup") { "on" } else { "off" }),
+            arrow: true,
+            ..Tile::default()
+        };
+        let (state, _) = self.steam_state();
+        let ready = !working && self.root.layer.is_some();
+        let steam = Tile {
+            id: "steam",
+            glyph: "\u{e710}",
+            name: "Steam".to_owned(),
+            note: if !working && self.trophies.steam == InSteam::Out { self.tr("Pone el juego en tu biblioteca.", "Coloca o jogo na sua biblioteca.", "Puts the game in your library.") } else { state },
+            tip: if self.trophies.steam == InSteam::Out { self.steam_note() } else { "" },
+            button: (self.trophies.steam == InSteam::Out).then(|| self.tr("Añadir", "Adicionar", "Add")),
+            arrow: matches!(self.trophies.steam, InSteam::In { .. }),
+            ready,
+            ..Tile::default()
+        };
+        let tiles = [count, popup, steam];
+        let across = if ui.available_width() >= 720. { 3 } else { 1 };
+        let wide = cell(area(0., 0., ui.available_width(), 10.), 0, across).width();
+        // As high as the one with the most to say.
+        let tall = tiles.iter().map(|t| t.tall(ui.painter(), wide)).fold(0., f32::max);
+        let mut pressed = [None; 3];
+        for (n, some) in tiles.chunks(across).enumerate() {
+            let row = slot(ui, tall);
+            ui.add_space(if across == 1 { 8. } else { 0. });
+            for (i, tile) in some.iter().enumerate() {
+                let r = cell(row, i, across);
+                if tile.show(ui, r) {
+                    pressed[n * across + i] = Some(r);
+                }
+                if tile.glyph.is_empty() {
+                    ring(ui.painter(), pos2(r.left() + 36., r.center().y), earned as f32 / LIST.len() as f32 * self.trophies_rise(ui.ctx()));
+                }
+                if let Some(feature) = self.highlights.find(self.page, tile.id) {
+                    // New, or changed: a dot until it is used.
+                    feature.kind.dot(ui.painter(), pos2(r.left() + 40., r.top() + 16.));
+                    if pressed[n * across + i].is_some() {
+                        let _ = self.highlights.dismiss(&self.root.dir, feature);
+                    }
+                }
+                self.flash(ui, tile.id, r);
+                // What it opened stands by it, and it stays sharp.
+                if self.quick.pop == Some(Pop::Trophy) && tile.id == "achievement_popup" || self.quick.pop == Some(Pop::Steam) && tile.id == "steam" {
+                    self.quick.anchor = Some(r);
+                }
+            }
+        }
+        if let Some(r) = pressed[1] {
+            self.open_pop(Pop::Trophy, r);
+        }
+        if let Some(r) = pressed[2] {
+            if self.trophies.steam == InSteam::Out { self.ask_steam(SteamWork::Add) } else { self.open_pop(Pop::Steam, r) }
+        }
     }
 
-    /// The game in Steam: what is so, and the buttons for it.
-    fn steam_card(&mut self, ui: &mut egui::Ui, r: Rect) {
-        let p = ui.painter().clone();
-        p.rect_filled(r, 14., c::CARD());
-        p.rect_stroke(r, 14., Stroke::new(1., c::CARD_LINE()), StrokeKind::Inside);
-        let blue = Color32::from_rgb(102, 192, 244);
-        let (x, room) = (r.left() + 22., r.width() - 44.);
-        txt(&p, pos2(x, r.top() + 28.), "STEAM", face("poster", 25.), c::WHITE);
-        let state = self.trophies.steam;
-        let working = self.trophies.work.is_some();
-        let (word, tone) = match state {
-            _ if working => (self.tr("Un momento…", "Um momento…", "One moment…"), c::GOLD()),
+    /// Where the game stands in Steam, in a few words and their colour.
+    fn steam_state(&self) -> (&'static str, Color32) {
+        match self.trophies.steam {
+            _ if self.trophies.work.is_some() => (self.tr("Un momento…", "Um momento…", "One moment…"), c::INK()),
             InSteam::Unknown => ("", c::DIM()),
             InSteam::None => (self.tr("No está en este PC", "Não está neste PC", "Not on this PC"), c::DIM()),
             InSteam::Out => (self.tr("El juego no está en tu biblioteca", "O jogo não está na sua biblioteca", "The game is not in your library"), c::SUB()),
-            InSteam::In { page: false } => (self.tr("En tu biblioteca", "Na sua biblioteca", "In your library"), blue),
-            InSteam::In { page: true } => (self.tr("En tu biblioteca, con los logros", "Na sua biblioteca, com as conquistas", "In your library, with the achievements"), c::GOOD()),
-        };
-        p.circle_filled(pos2(r.right() - 26., r.top() + 28.), 5., tone);
-        fit(&p, area(x + 84., r.top() + 16., room - 104., 24.), Align2::RIGHT_CENTER, word, face("semibold", 13.5), tone);
-        let note = match state {
+            InSteam::In { page: false } => (self.tr("En tu biblioteca", "Na sua biblioteca", "In your library"), c::TEXT()),
+            InSteam::In { page: true } => (self.tr("En tu biblioteca, con los logros", "Na sua biblioteca, com as conquistas", "In your library, with the achievements"), c::TEXT()),
+        }
+    }
+    /// The whole of what there is to say of it.
+    fn steam_note(&self) -> &'static str {
+        match self.trophies.steam {
             InSteam::In { page: true } => self.tr(
                 "Mientras Steam siga abierto así, el juego muestra sus logros en su página.",
                 "Enquanto a Steam ficar aberta assim, o jogo mostra as conquistas na página dele.",
@@ -476,79 +499,77 @@ impl App {
                 "Coloque o jogo na sua biblioteca, com capa, horas jogadas e as conquistas dele. Nenhum outro jogo muda.",
                 "Put the game in your library, with a cover, hours played and its achievements. No other game is changed.",
             ),
-        };
-        p.galley(pos2(x, r.top() + 48.), p.layout(note.to_owned(), desc(), c::SUB(), room), c::SUB());
-        if matches!(state, InSteam::Unknown | InSteam::None) {
-            return;
         }
-        let ready = !working && self.root.layer.is_some();
-        let main = match state {
+    }
+    /// The game in Steam: what is so, and the buttons for it.
+    fn steam_pop(&mut self, ui: &mut egui::Ui) {
+        let (state, ink) = self.steam_state();
+        self.pop_title(ui, "Steam", "");
+        egui::Frame::new().inner_margin(egui::Margin { left: 24, right: 24, top: 0, bottom: 4 }).show(ui, |ui| {
+            ui.label(RichText::new(state).font(face("semibold", 14.)).color(ink));
+            ui.add_space(4.);
+            ui.add(egui::Label::new(RichText::new(self.steam_note()).font(desc()).color(c::SUB())).wrap());
+        });
+        let ready = self.trophies.work.is_none() && self.root.layer.is_some();
+        let main = match self.trophies.steam {
             InSteam::Out => Some((SteamWork::Add, self.tr("Añadir a Steam", "Adicionar à Steam", "Add to Steam"))),
             InSteam::In { page: false } => Some((SteamWork::Open, self.tr("Abrir Steam con los logros", "Abrir a Steam com as conquistas", "Open Steam with the achievements"))),
             InSteam::In { page: true } => Some((SteamWork::Add, self.tr("Actualizar portada y acceso", "Atualizar capa e atalho", "Update pictures and shortcut"))),
             _ => None,
         };
-        let second = matches!(state, InSteam::In { .. }).then(|| (SteamWork::Remove, self.tr("Quitar", "Remover", "Remove")));
-        let mut left = x;
+        let row = slot(ui, 52.);
+        let mut right = row.right() - 24.;
         let mut asked = None;
-        for (i, (work, label)) in main.into_iter().chain(second).enumerate() {
-            let font = face("semibold", 13.5);
-            let w = p.layout_no_wrap(label.to_owned(), font.clone(), c::WHITE).size().x + 34.;
-            let b = area(left, r.bottom() - 48., w, 34.);
-            left += w + 10.;
-            let res = if ready { hit(ui, b, ("steam", i)) } else { ui.interact(b, ui.scope_id().with(("steam", i)), Sense::hover()) };
-            let h = if ready { ease_hover(&res) } else { 0. };
-            if work != SteamWork::Remove && ready {
-                p.rect_filled(b, 8., c::ACCENT().lerp_to_gamma(c::ACCENT_HOVER(), h));
-            } else {
-                p.rect_filled(b, 8., c::FIELD().lerp_to_gamma(c::FIELD_HOVER(), h));
-                p.rect_stroke(b, 8., Stroke::new(1., c::FIELD_LINE()), StrokeKind::Inside);
-            }
-            center(&p, b.center(), label, font, if ready { c::WHITE } else { c::DIM() });
-            if ready && res.clicked() {
+        if let Some((work, label)) = main {
+            let b = Rect::from_min_max(pos2(right - button_wide(ui.painter(), label) - 8., row.center().y - 17.), pos2(right, row.center().y + 17.));
+            right = b.left() - 10.;
+            if main_button(ui, b, "steam_main", label, ready).clicked() {
                 asked = Some(work);
             }
         }
+        if matches!(self.trophies.steam, InSteam::In { .. }) {
+            let label = self.tr("Quitar", "Remover", "Remove");
+            let b = Rect::from_min_max(pos2(right - button_wide(ui.painter(), label), row.center().y - 17.), pos2(right, row.center().y + 17.));
+            if self.kit_button(ui, b, "steam_remove", label, true, ready) {
+                asked = Some(SteamWork::Remove);
+            }
+        }
         if let Some(work) = asked {
+            self.close_pop();
             self.ask_steam(work);
         }
     }
 
-    /// Which ones are listed, and the switch of the popup in the game.
+    /// Which ones are listed.
+    /// The ring and the bars fill up once, the first time the page is seen.
+    fn trophies_rise(&self, ctx: &egui::Context) -> f32 {
+        let id = egui::Id::unique("trophies_seen");
+        let now = ctx.input(|i| i.time);
+        let first = ctx.data_mut(|d| *d.get_temp_mut_or_insert_with(id, || now));
+        settle(since(ctx, first, 0.7))
+    }
     fn trophies_filter(&mut self, ui: &mut egui::Ui) {
-        let r = slot(ui, 44.);
-        let p = ui.painter().clone();
+        let row = slot(ui, 32.);
         let (earned, _) = self.trophies.progress.earned();
         let labels = [
             (self.tr("Todos", "Todas", "All"), LIST.len()),
-            (self.tr("Desbloqueados", "Desbloqueadas", "Unlocked"), earned),
             (self.tr("Pendientes", "Faltando", "Locked"), LIST.len() - earned),
+            (self.tr("Desbloqueados", "Desbloqueadas", "Unlocked"), earned),
         ];
-        let mut x = r.left();
+        let mut x = row.left();
         for (i, (label, n)) in labels.into_iter().enumerate() {
             let text = format!("{label}  {n}");
-            let font = face("semibold", 13.5);
-            let w = p.layout_no_wrap(text.clone(), font.clone(), c::WHITE).size().x + 28.;
-            let b = area(x, r.top() + 5., w, 34.);
-            x += w + 8.;
-            let res = hit(ui, b, ("trophies", i));
-            let on = self.trophies.filter == i;
-            p.rect_filled(b, 17., if on { c::CORAL().gamma_multiply(0.22) } else { c::CARD().lerp_to_gamma(c::FIELD_HOVER(), ease_hover(&res)) });
-            p.rect_stroke(b, 17., Stroke::new(1., if on { c::CORAL() } else { c::CARD_LINE() }), StrokeKind::Inside);
-            center(&p, b.center(), &text, font, if on { c::WHITE } else { c::SUB() });
-            if res.clicked() {
+            let b = area(x, row.top(), button_wide(ui.painter(), &text), row.height());
+            x = b.right() + 6.;
+            if tab(ui, b, ("trophies", i), &text, self.trophies.filter == i, c::TEXT()).clicked() {
                 self.trophies.filter = i;
             }
         }
-        let w = (r.right() - x - 8.).clamp(0., 300.);
-        if w > 190. {
-            self.switch(ui, area(r.right() - w, r.top(), w, 44.), "achievement_popup", "achievement_popup", "achievement_popup_note", "\u{e7f4}");
-        }
     }
 
-    /// Where the popup stands in the game and how big it is: a small screen that shows it and is
-    /// clicked where it is wanted, and the same by name.
-    fn trophies_popup(&mut self, ui: &mut egui::Ui) {
+    /// The popup in the game: whether it shows, where, and how big. A small screen shows it and is
+    /// pressed where it is wanted; and the same by name.
+    fn trophy_popup(&mut self, ui: &mut egui::Ui) {
         let places = [
             ("bottom", "Original"),
             ("top", self.tr("Arriba", "Em cima", "Top")),
@@ -558,124 +579,255 @@ impl App {
             ("bottom-right", self.tr("Abajo a la derecha", "Inferior direito", "Bottom right")),
         ];
         let sizes = [("small", self.tr("Pequeño", "Pequeno", "Small")), ("medium", self.tr("Mediano", "Médio", "Medium")), ("large", self.tr("Grande", "Grande", "Large"))];
-        // The names of the places take a second line in a narrow window.
-        let wide = |ui: &egui::Ui, label: &str| ui.painter().layout_no_wrap(label.to_owned(), face("semibold", 13.), c::WHITE).size().x + 26.;
-        let all: f32 = places.iter().map(|(_, label)| wide(ui, label) + 7.).sum();
-        let more = if all > ui.available_width() - 330. { 36. } else { 0. };
-        let r = slot(ui, 140. + more);
-        let p = ui.painter().clone();
-        p.rect_filled(r, 14., c::CARD());
-        p.rect_stroke(r, 14., Stroke::new(1., c::CARD_LINE()), StrokeKind::Inside);
+        self.pop_title(ui, self.t("achievement_popup"), self.t("achievement_popup_note"));
+        self.quick.first_row = false;
+        let on = self.s.on("achievement_popup");
+        if self.kit_row(ui, KitRow { id: "achievement_popup", glyph: "\u{e7f4}", name: self.tr("Mostrar el aviso", "Mostrar o aviso", "Show the popup"), ctl: Ctl::Switch(on), ..KitRow::default() }).clicked {
+            self.turn("achievement_popup");
+        }
         let (place, size) = (self.s.get("achievement_place").to_owned(), self.s.get("achievement_size").to_owned());
-
-        let screen = area(r.left() + 16., r.center().y - 54., 192., 108.);
-        let by_click = popup_screen(ui, screen, &place, &size).map(|i| PLACES[i]);
-
-        let x = screen.right() + 24.;
-        let pills = |ui: &egui::Ui, top: f32, title: &str, names: &[(&'static str, &str)], now: &str| -> Option<&'static str> {
-            txt(&p, pos2(x, top + 15.), title, face("semibold", 13.5), c::SUB());
-            let (mut at, mut asked) = (pos2(x + 84., top), None);
-            for &(value, label) in names {
-                let w = wide(ui, label);
-                if at.x + w > r.right() - 14. {
-                    at = pos2(x + 84., at.y + 36.);
+        let (by_click, by_name, by_size) = ui
+            .scope(|ui| {
+                // Off, there is nothing to place.
+                if !on {
+                    ui.disable();
                 }
-                let b = area(at.x, at.y, w, 30.);
-                at.x += w + 7.;
-                let (res, on) = (hit(ui, b, ("popup", value)), value == now);
-                p.rect_filled(b, 15., if on { c::CORAL().gamma_multiply(0.22) } else { c::FIELD().lerp_to_gamma(c::FIELD_HOVER(), ease_hover(&res)) });
-                p.rect_stroke(b, 15., Stroke::new(1., if on { c::CORAL() } else { c::FIELD_LINE() }), StrokeKind::Inside);
-                center(&p, b.center(), label, face("semibold", 13.), if on { c::WHITE } else { c::SUB() });
-                if res.clicked() {
-                    asked = Some(value);
-                }
-            }
-            asked
-        };
-        let first = r.top() + 20.;
-        let by_name = pills(ui, first, self.tr("Posición", "Posição", "Place"), &places, &place);
-        let second = first + 40. + more;
-        let by_size = pills(ui, second, self.tr("Tamaño", "Tamanho", "Size"), &sizes, &size);
-        let note = self.tr(
-            "Vale desde la próxima vez que abras el juego.",
-            "Vale a partir da próxima vez que você abrir o jogo.",
-            "Applies the next time you open the game.",
-        );
-        fit(&p, area(x, second + 38., r.right() - x - 16., 20.), Align2::LEFT_CENTER, note, desc(), c::DIM());
-
+                // (Smaller in a low window, where all of it is to be seen.)
+                let high = if self.quick.pop_tall < 430. { 99. } else { 126. };
+                let r = slot(ui, high + 32.);
+                ui.painter().hline(r.left() + 18.0..=r.right() - 18., r.top(), Stroke::new(1., c::haze(22)));
+                let by_click = popup_screen(ui, Rect::from_center_size(r.center(), vec2(high * 16. / 9., high)), &place, &size).map(|i| PLACES[i]);
+                let by_name = named_choices(ui, "place", self.tr("Posición", "Posição", "Place"), &places, &place, on);
+                let by_size = named_choices(ui, "size", self.tr("Tamaño", "Tamanho", "Size"), &sizes, &size, on);
+                (by_click, by_name, by_size)
+            })
+            .inner;
+        let note = slot(ui, 34.);
+        cut(ui.painter(), note.shrink2(vec2(24., 0.)), Align2::LEFT_CENTER, self.tr("Vale desde la próxima vez que abras el juego.", "Vale a partir da próxima vez que você abrir o jogo.", "Applies the next time you open the game."), desc(), c::SUB());
         // The original is one place and one size.
         let original = (by_name == Some("bottom")).then_some("medium");
-        if let Some(v) = by_name.or(by_click) {
+        if let Some(v) = by_name.or(by_click).filter(|_| on) {
             self.s.set("achievement_place", v);
         }
-        if let Some(v) = by_size.or(original) {
+        if let Some(v) = by_size.or(original).filter(|_| on) {
             self.s.set("achievement_size", v);
         }
     }
 
-    fn trophies_list(&mut self, ui: &mut egui::Ui, across: usize) {
+    /// What is still locked, then what is unlocked, each under its name.
+    fn trophies_list(&mut self, ui: &mut egui::Ui) {
         let state = |a: &Achievement| self.trophies.progress.entries.get(&a.id).copied().unwrap_or_default();
+        let (mut open, locked): (Vec<_>, Vec<_>) = LIST.iter().map(|a| (a, state(a))).partition(|(_, e)| e.earned);
+        // The last one unlocked before the others; the rest in the game's order.
+        open.sort_by_key(|(_, e)| std::cmp::Reverse(e.time));
         let filter = self.trophies.filter;
-        let mut shown: Vec<_> = LIST.iter().map(|a| (a, state(a))).filter(|(_, e)| [true, e.earned, !e.earned][filter]).collect();
-        // The unlocked first, the last one unlocked before the others; the rest in the game's order.
-        shown.sort_by_key(|(_, e)| (!e.earned, std::cmp::Reverse(if e.earned { e.time } else { 0 })));
-        if shown.is_empty() {
-            let r = slot(ui, 90.);
-            let text = if filter == 1 {
-                self.tr("Todavía ninguno. Juega un poco.", "Nenhuma ainda. Vai lá jogar um pouco.", "None yet. Go play a little.")
+        // What is under way first, then what is done; the ones to come after it, and the secret ones as one line until asked for.
+        let (mut near, rest): (Vec<_>, Vec<_>) = locked.into_iter().partition(|(_, e)| e.percent > 0);
+        near.sort_by_key(|(_, e)| std::cmp::Reverse(e.percent));
+        let (secret, plain): (Vec<_>, Vec<_>) = rest.into_iter().partition(|(a, _)| a.secret && !self.trophies.told.contains(&a.id));
+        let any = !near.is_empty() || !plain.is_empty() || !secret.is_empty();
+        for (shown, which, name, none) in [
+            (near, 1, self.tr("En marcha", "Em andamento", "Under way"), ""),
+            (open, 2, self.tr("Desbloqueados", "Desbloqueadas", "Unlocked"), self.tr("Todavía ninguno. Juega un poco.", "Nenhuma ainda. Vai lá jogar um pouco.", "None yet. Go play a little.")),
+            (plain, 1, self.tr("Pendientes", "Faltando", "Locked"), if any { "" } else { self.tr("No falta ninguno.", "Não falta nenhuma.", "None left.") }),
+        ] {
+            if filter != 0 && filter != which || shown.is_empty() && (filter == 0 || none.is_empty()) {
+                continue;
+            }
+            if shown.is_empty() {
+                let r = slot(ui, 90.);
+                center(ui.painter(), r.center(), none, body(), c::SUB());
+                continue;
+            }
+            heading(ui, &format!("{name}  \u{b7}  {}", shown.len()), "");
+            self.trophies_rows(ui, &shown);
+            ui.add_space(13.);
+        }
+        if filter != 2 && !secret.is_empty() {
+            heading(ui, &format!("{}  \u{b7}  {}", self.tr("Secretos", "Secretas", "Secret"), secret.len()), "");
+            if self.trophies.secrets {
+                self.trophies_rows(ui, &secret);
             } else {
-                self.tr("No falta ninguno.", "Não falta nenhuma.", "None left.")
-            };
-            center(ui.painter(), r.center(), text, body(), c::SUB());
-            return;
+                let (name, note) = (self.tr("Mostrar los logros secretos", "Mostrar as conquistas secretas", "Show the secret ones"), self.tr("Cuentan algo de la historia.", "Contam algo da história.", "They give away some of the story."));
+                self.trophies.secrets = self.kit_card(ui, |app, ui| app.kit_row(ui, KitRow { id: "secrets", glyph: LOCK, name, note, ctl: Ctl::Right, ..KitRow::default() }).clicked);
+            }
+            ui.add_space(13.);
+        }
+    }
+    /// Rows of a glass list, or of two beside each other, read across.
+    fn trophies_rows(&mut self, ui: &mut egui::Ui, shown: &[(&'static Achievement, larp_achievements::Entry)]) {
+        const TALL: f32 = 58.;
+        let across = if ui.available_width() >= 720. && shown.len() > 1 { 2 } else { 1 };
+        let whole = slot(ui, shown.len().div_ceil(across) as f32 * TALL);
+        let column = |i: usize| {
+            let step = (whole.width() + 24.) / across as f32;
+            area(whole.left() + step * i as f32, whole.top(), step - 24., whole.height())
+        };
+        for i in 0..across {
+            let rows = (shown.len() - i).div_ceil(across);
+            ui.painter().add(glass(ui.painter(), column(i).with_max_y(whole.top() + rows as f32 * TALL)));
         }
         let tag = self.lang.code();
-        for row in shown.chunks(across) {
-            let r = slot(ui, 78.);
-            ui.add_space(4.);
-            // A row out of sight takes its room and is not drawn.
+        for (n, &(a, e)) in shown.iter().enumerate() {
+            let at = column(n % across);
+            let r = area(at.left(), at.top() + (n / across) as f32 * TALL, at.width(), TALL);
+            // One out of sight has its room and is not drawn.
             if !ui.is_rect_visible(r) {
                 continue;
             }
-            for (i, &(a, e)) in row.iter().enumerate() {
-                let r = cell(r, i, across);
-                let hidden = a.secret && !e.earned && !self.trophies.told.contains(&a.id);
-                let res = hidden.then(|| hit(ui, r, ("secret", a.id)));
-                let p = ui.painter();
-                let (red, green, blue) = a.grade.colour();
-                let tone = Color32::from_rgb(red, green, blue);
-                panel(p, r, tone, false, res.as_ref().is_some_and(|h| h.hovered()));
-                let badge = area(r.left() + 13., r.center().y - 27., 54., 54.);
-                p.rect_filled(badge, 12., if e.earned { tone.gamma_multiply(0.16) } else { c::FIELD() });
-                center(p, badge.center(), if hidden { LOCK } else { CUP }, icon(24.), if e.earned { tone } else { c::DIM() });
-                let points = if a.points > 0 { format!("{} G", a.points) } else { String::new() };
-                let points_w = p.layout_no_wrap(points.clone(), strong(), tone).size().x;
-                p.text(pos2(r.right() - 16., r.top() + 21.), Align2::RIGHT_CENTER, &points, strong(), if e.earned { tone } else { c::DIM() });
-                let (x, room) = (r.left() + 82., r.width() - 98.);
-                let (name, about) = if hidden {
-                    (
-                        self.tr("Logro secreto", "Conquista secreta", "Secret achievement"),
-                        self.tr("Haz clic para verlo (cuenta algo del juego).", "Clique para ver (conta algo da história).", "Click to see it (it gives something away)."),
-                    )
-                } else {
-                    (a.name_in(tag), a.about.of(tag))
-                };
-                fit(p, area(x, r.top() + 9., room - points_w - 12., 24.), Align2::LEFT_CENTER, name, face("semibold", 15.5), if e.earned { c::WHITE } else { c::SUB() });
-                fit(p, area(x, r.top() + 31., room, 20.), Align2::LEFT_CENTER, about, desc(), if e.earned { c::SUB() } else { c::DIM() });
-                if e.earned {
-                    txt(p, pos2(x, r.top() + 61.), &paths::local_time(e.time as i64), small(), tone);
-                } else if e.percent > 0 {
-                    let bar = area(x, r.top() + 59., room - 48., 4.);
-                    p.rect_filled(bar, 2., c::FIELD_LINE());
-                    p.rect_filled(area(bar.left(), bar.top(), bar.width() * f32::from(e.percent) / 100., 4.), 2., c::CORAL());
-                    p.text(pos2(r.right() - 16., bar.center().y), Align2::RIGHT_CENTER, format!("{}%", e.percent), small(), c::SUB());
-                }
-                if res.is_some_and(|h| h.clicked()) {
-                    self.trophies.told.insert(a.id);
-                }
+            let hidden = a.secret && !e.earned && !self.trophies.told.contains(&a.id);
+            let res = hidden.then(|| hit(ui, r, ("secret", a.id)));
+            let p = ui.painter();
+            if n >= across {
+                p.hline(r.left() + 18.0..=r.right() - 18., r.top(), Stroke::new(1., c::haze(22)));
+            }
+            if let Some(res) = &res {
+                p.rect_filled(r.shrink2(vec2(1.5, 1.)), 9., c::haze((14. * ease_hover(res)) as u8));
+            }
+            // A cup in the colour of its grade; a padlock while it is locked.
+            let (red, green, blue) = a.grade.colour();
+            let tone = c::deep(Color32::from_rgb(red, green, blue));
+            center(p, pos2(r.left() + 28., r.center().y), if e.earned { CUP } else { LOCK }, icon(13.5), if e.earned { tone } else { c::DIM() });
+            // At its right the points; under them when it was unlocked, or how far it has come.
+            let right = r.right() - 18.;
+            let mut end = [right; 2];
+            if a.points > 0 {
+                end[0] = p.text(pos2(right, r.top() + 20.), Align2::RIGHT_CENTER, format!("{} G", a.points), face("semibold", 13.5), if e.earned { c::INK() } else { c::SUB() }).left() - 14.;
+            }
+            let says = if e.earned { paths::local_time(e.time as i64) } else if e.percent > 0 { format!("{}%", e.percent) } else { String::new() };
+            if !says.is_empty() {
+                end[1] = p.text(pos2(right, r.top() + 39.), Align2::RIGHT_CENTER, says, desc(), c::SUB()).left() - 14.;
+            }
+            let (name, about) = if hidden {
+                (
+                    self.tr("Logro secreto", "Conquista secreta", "Secret achievement"),
+                    self.tr("Haz clic para verlo (cuenta algo del juego).", "Clique para ver (conta algo da história).", "Click to see it (it gives something away)."),
+                )
+            } else {
+                (a.name_in(tag), a.about.of(tag))
+            };
+            let x = r.left() + 54.;
+            cut(p, Rect::from_min_max(pos2(x, r.top() + 10.), pos2(end[0], r.top() + 30.)), Align2::LEFT_CENTER, name, face("semibold", 14.), if hidden { c::SUB() } else { c::INK() });
+            let line = cut(p, Rect::from_min_max(pos2(x, r.top() + 29.), pos2(end[1], r.top() + 49.)), Align2::LEFT_CENTER, about, desc(), c::SUB());
+            // (Where a long one was cut, the whole of it under the pointer.)
+            if p.layout_no_wrap(about.to_owned(), desc(), c::SUB()).size().x > line.width() + 1. {
+                ui.interact(line, ui.scope_id().with(("about", a.id)), Sense::hover()).on_hover_text(about);
+            }
+            if !e.earned && e.percent > 0 {
+                let bar = Rect::from_min_max(pos2(x, r.bottom() - 6.), pos2(right, r.bottom() - 3.));
+                p.rect_filled(bar, 1.5, c::OFF());
+                p.rect_filled(bar.with_max_x(bar.left() + bar.width() * f32::from(e.percent) / 100. * self.trophies_rise(ui.ctx())), 1.5, c::CORAL());
+            }
+            if res.is_some_and(|h| h.clicked()) {
+                self.trophies.told.insert(a.id);
             }
         }
     }
+}
+
+/// One of the boxes along the page's top.
+struct Tile {
+    id: &'static str,
+    /// None where something of its own is drawn in its place.
+    glyph: &'static str,
+    name: String,
+    note: &'static str,
+    /// More to say, under the pointer.
+    tip: &'static str,
+    value: &'static str,
+    /// Only this is pressed, not the whole box.
+    button: Option<&'static str>,
+    arrow: bool,
+    ready: bool,
+}
+impl Default for Tile {
+    fn default() -> Self {
+        Tile { id: "", glyph: "", name: String::new(), note: "", tip: "", value: "", button: None, arrow: false, ready: true }
+    }
+}
+impl Tile {
+    fn left(&self) -> f32 {
+        if self.glyph.is_empty() { 72. } else { 54. }
+    }
+    fn words(&self, p: &egui::Painter, wide: f32) -> std::sync::Arc<egui::Galley> {
+        p.layout(self.note.to_owned(), desc(), c::SUB(), wide - self.left() - 18. - self.button.map_or(0., |b| button_wide(p, b) + 14.))
+    }
+    fn tall(&self, p: &egui::Painter, wide: f32) -> f32 {
+        (self.words(p, wide).size().y + 48.).max(66.)
+    }
+    /// Draws it at `r`: whether it, or its button, was pressed.
+    fn show(&self, ui: &egui::Ui, r: Rect) -> bool {
+        let p = ui.painter();
+        let whole = self.arrow;
+        let res = ui.interact(r, ui.scope_id().with(("tile", self.id)), if whole { Sense::click() } else { Sense::hover() });
+        let res = if self.tip.is_empty() { res } else { res.on_hover_text(self.tip) };
+        p.add(glass(p, r));
+        let over = if whole { ease_hover(&res) } else { 0. };
+        p.rect_filled(r.shrink(1.5), 11., c::haze((14. * over) as u8));
+        if whole && res.has_focus() {
+            p.rect_stroke(r.shrink(2.), 11., Stroke::new(2., c::FOCUS()), StrokeKind::Inside);
+        }
+        let x = r.left() + self.left();
+        let note = self.words(p, r.width());
+        let top = r.center().y - (note.size().y + 21.) / 2.;
+        center(p, pos2(r.left() + 28., r.center().y), self.glyph, icon(13.), if whole || self.button.is_some() { c::CORAL() } else { c::DIM() });
+        let mut right = r.right() - 18.;
+        let mut pressed = res.clicked();
+        if let Some(label) = self.button {
+            let b = Rect::from_min_max(pos2(right - button_wide(p, label), r.center().y - 16.), pos2(right, r.center().y + 16.));
+            right = b.left();
+            pressed = quiet_button(ui, b, ("tile_button", self.id), label, c::INK(), false, self.ready).clicked();
+        }
+        if self.arrow {
+            center(p, pos2(right - 6., top + 11.), "\u{e76c}", icon(7.), c::SUB().lerp_to_gamma(c::INK(), over));
+            right -= 24.;
+        }
+        if !self.value.is_empty() {
+            right = p.text(pos2(right, top + 10.), Align2::RIGHT_CENTER, self.value, face("semibold", 14.), c::INK()).left();
+        }
+        cut(p, Rect::from_min_max(pos2(x, top), pos2(right - 12., top + 20.)), Align2::LEFT_CENTER, &self.name, face("semibold", 14.), c::INK());
+        p.galley(pos2(x, top + 21.), note, c::SUB());
+        pressed
+    }
+}
+
+/// How far the player is, as a ring with its share in it.
+fn ring(p: &egui::Painter, at: Pos2, share: f32) {
+    const RADIUS: f32 = 21.;
+    p.circle_stroke(at, RADIUS, Stroke::new(4., c::haze(28)));
+    if share > 0. {
+        let steps = (share * 90.).ceil().max(2.) as usize;
+        let arc = (0..=steps)
+            .map(|i| at + egui::Vec2::angled(std::f32::consts::TAU * (share * i as f32 / steps as f32 - 0.25)) * RADIUS)
+            .collect();
+        p.add(egui::Shape::line(arc, Stroke::new(4., c::CORAL())));
+    }
+    center(p, at, &format!("{}%", (share * 100.) as u32), face("semibold", 11.5), c::INK());
+}
+
+/// A row with its name and its choices, side by side; under it, three to a line, where they do not
+/// fit. The one pressed.
+fn named_choices(ui: &mut egui::Ui, id: &str, title: &str, items: &[(&'static str, &str)], now: &str, ready: bool) -> Option<&'static str> {
+    let names: Vec<&str> = items.iter().map(|i| i.1).collect();
+    let at = items.iter().position(|i| i.0 == now);
+    let title_wide = ui.painter().layout_no_wrap(title.to_owned(), face("semibold", 14.), c::INK()).size().x;
+    let wide = segments_wide(ui.painter(), &names);
+    let beside = title_wide + wide + 66. <= ui.available_width();
+    let r = slot(ui, if beside { 54. } else { 34. });
+    ui.painter().hline(r.left() + 18.0..=r.right() - 18., r.top(), Stroke::new(1., c::haze(22)));
+    txt(ui.painter(), pos2(r.left() + 24., r.center().y), title, face("semibold", 14.), c::INK());
+    if beside {
+        let bar = Rect::from_min_max(pos2(r.right() - 18. - wide, r.center().y - 17.), pos2(r.right() - 18., r.center().y + 17.));
+        return segments(ui, bar, id, &names, at, ready).map(|n| items[n].0);
+    }
+    let mut picked = None;
+    for (line, some) in names.chunks(3).enumerate() {
+        let bar = slot(ui, 38.).shrink2(vec2(24., 2.));
+        let on = at.and_then(|n| n.checked_sub(line * 3)).filter(|n| *n < some.len());
+        picked = picked.or(segments(ui, bar, (id, line), some, on, ready).map(|n| items[line * 3 + n].0));
+    }
+    ui.add_space(6.);
+    picked
 }
 
 #[cfg(test)]
@@ -732,9 +884,50 @@ mod trophies_tests {
         kept.take(larp_achievements::Update { id: 13, percent: 100 }, 1_797_000_000);
         kept.save(&file).unwrap();
         app.trophies.looked = None;
-        let t = texts(&mut app, &ctx, (1160., 622.), vec![]);
+        // (Under all that is still locked.)
+        let t = texts(&mut app, &ctx, (1160., 4000.), vec![]);
         assert!(has(&t, "1 / 55   ·   100 / 1000 G"), "{t:?}");
         assert!(has(&t, "Longa estrada") && has(&t, "Chegue a 100% do jogo."));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The popup's place and size are chosen by name in its pop-up; the original is one place and one
+    /// size; with the popup off there is nothing to choose.
+    #[test]
+    fn the_popup_is_placed_from_its_popup() {
+        let (mut app, ctx, dir) = app("place");
+        app.lang = Lang::En;
+        app.trophies.looked = Some(std::time::Instant::now());
+        let frame = |app: &mut App, events: Vec<egui::Event>| {
+            let input = egui::RawInput { screen_rect: Some(area(0., 0., 1440., 900.)), events, ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| app.shell(ui, &ctx));
+            out.textures_delta.clear();
+            out.shapes.into_iter().filter_map(|s| match s.shape {
+                egui::Shape::Text(t) if s.clip_rect.contains(t.visual_bounding_rect().center()) => Some((t.galley.text().to_owned(), t.visual_bounding_rect().center())),
+                _ => None,
+            }).collect::<Vec<_>>()
+        };
+        let press = |app: &mut App, name: &str| {
+            frame(app, vec![]);
+            let there = frame(app, vec![]);
+            // (The last of that name: what stands open is drawn over the page.)
+            let at = there.iter().rfind(|(t, _)| t == name).unwrap_or_else(|| panic!("{name}: {there:?}")).1;
+            frame(app, vec![egui::Event::PointerMoved(at)]);
+            for pressed in [true, false] {
+                frame(app, vec![egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE }]);
+            }
+        };
+        press(&mut app, "Popup in the game");
+        assert_eq!(app.quick.pop, Some(Pop::Trophy));
+        press(&mut app, "Top right");
+        press(&mut app, "Large");
+        assert_eq!((app.s.get("achievement_place"), app.s.get("achievement_size")), ("top-right", "large"));
+        press(&mut app, "Original");
+        assert_eq!((app.s.get("achievement_place"), app.s.get("achievement_size")), ("bottom", "medium"));
+        press(&mut app, "Show the popup");
+        assert!(!app.s.on("achievement_popup"));
+        press(&mut app, "Top left");
+        assert_eq!(app.s.get("achievement_place"), "bottom");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -742,6 +935,9 @@ mod trophies_tests {
     fn a_secret_one_is_told_only_when_asked_or_unlocked() {
         let (mut app, ctx, dir) = app("secret");
         let size = (1160., 4000.);
+        // One line stands for all of them until they are asked for.
+        assert!(!texts(&mut app, &ctx, size, vec![]).iter().any(|(x, _)| x == "Conquista secreta"));
+        app.trophies.secrets = true;
         texts(&mut app, &ctx, size, vec![]);
         let t = texts(&mut app, &ctx, size, vec![]);
         let count = |t: &[(String, Pos2)], s: &str| t.iter().filter(|(x, _)| x == s).count();

@@ -88,12 +88,14 @@ impl Layout {
     pub fn load(root: &Path, d: usize, s: &Settings) -> Self {
         let mut a = Self::default();
         if d == 2 {
-            let vals = play::ini_values(&root.join("controls.ini"));
-            for (i, (k, _)) in CLASSIC.iter().enumerate() {
-                if let Some(v) = vals.get(*k) {
-                    a.keys[i] = v.clone()
-                }
+            // The keys PLAY will give the game, though the file may still have another scheme's.
+            let scheme = s.get("keyboard");
+            let vals = play::controls_under(scheme, &root.join("controls.ini"));
+            // A key that Custom's file leaves out is the game's own, which is Modern PC's.
+            if matches!(scheme, "modern" | "custom") || play::profile_in(&vals) == Some("custom") {
+                a.keys = preset("modern").unwrap_or(a.keys);
             }
+            a.take_keys(&vals);
             a.mouse = play::MOUSE_SENS
                 .iter()
                 .position(|v| *v == s.get("mouse_sens"))
@@ -117,6 +119,36 @@ impl Layout {
         }
         if a.valid() { a } else { Self::default() }
     }
+    /// The keys that a `controls.ini`'s values name; the others stay.
+    fn take_keys(&mut self, vals: &std::collections::HashMap<String, String>) {
+        for (i, (k, _)) in CLASSIC.iter().enumerate() {
+            // A line under the older name is the one the game goes by.
+            let older = ALIASES.iter().filter(|(_, canonical)| canonical == k).find_map(|(alias, _)| vals.get(*alias));
+            // For Menu and View the game puts the canonical name first.
+            let fallback = || match *k {
+                // (Its flight keys may be written without the lines between the words.)
+                k if k.starts_with("flight_") => vals.get(&k.replace('_', "")),
+                "menu" => vals.get("start"),
+                "view" => vals.get("back").or_else(|| vals.get("select")),
+                _ => None,
+            };
+            if let Some(v) = older.or_else(|| vals.get(*k)).or_else(fallback) {
+                self.keys[i] = v.clone()
+            }
+        }
+    }
+    /// The player's own keys that made room for others ([`play::kept_keys`]), each as the whole layout `now` with them.
+    pub fn kept(root: &Path, now: &Self) -> Vec<(String, Self)> {
+        play::kept_keys(&root.join("controls.ini"))
+            .into_iter()
+            .filter_map(|(at, vals)| {
+                let mut a = Self { keys: preset("modern")?, ..now.clone() };
+                a.take_keys(&vals);
+                let at = at.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
+                a.valid().then(|| (crate::paths::local_time(at as i64), a))
+            })
+            .collect()
+    }
     pub fn apply(&self, root: &Path, d: usize, s: &mut Settings) -> io::Result<()> {
         if !self.valid() {
             return Err(io::Error::other("Invalid control profile"));
@@ -127,29 +159,17 @@ impl Layout {
                 .zip(&self.keys)
                 .map(|((k, _), v)| (*k, v.clone()))
                 .collect();
+            // The scheme chosen is put in place first, as PLAY would: the player's own keys are then kept beside the
+            // file, or taken back from there, before one of them is changed.
+            let path = root.join("controls.ini");
+            // (A file that names no scheme has the player's keys already: they are what is shown and changed here, but
+            // for Modern PC, which shows its own.)
+            if s.get("keyboard") == "modern" || play::ini_values(&path).contains_key("profile") {
+                play::apply_scheme(s.get("keyboard"), &path)?;
+            }
             // The game also accepts older names and prioritizes these aliases.
-            let existing = play::ini_values(&root.join("controls.ini"));
-            for (alias, canonical) in [
-                ("a", "sprint"),
-                ("b", "reload"),
-                ("x", "jump"),
-                ("y", "enter_vehicle"),
-                ("lb", "weapon_wheel"),
-                ("rb", "cover"),
-                ("lt", "aim_key"),
-                ("rt", "shoot_key"),
-                ("ls", "crouch"),
-                ("rs", "look_behind"),
-                ("moveup", "move_up"),
-                ("movedown", "move_down"),
-                ("moveleft", "move_left"),
-                ("moveright", "move_right"),
-                ("dpadup", "dpad_up"),
-                ("dpaddown", "dpad_down"),
-                ("dpadleft", "dpad_left"),
-                ("dpadright", "dpad_right"),
-                ("rightstickmouse", "right_stick_mouse"),
-            ] {
+            let existing = play::ini_values(&path);
+            for (alias, canonical) in ALIASES {
                 if existing.contains_key(alias)
                     && let Some((_, v)) = values.iter().find(|(k, _)| *k == canonical)
                 {
@@ -157,19 +177,38 @@ impl Layout {
                 }
             }
             let sense = play::MOUSE_SENS[self.mouse];
-            values.extend([
-                ("profile", "custom".into()),
-                ("sensitivity", sense.into()),
-                ("invert_y", (self.invert as u8).to_string()),
-            ]);
-            play::set_ini_values(&root.join("controls.ini"), &values)?;
+            values.push(("profile", "custom".into()));
+            // The mouse's two only where they were changed here: a sensitivity set in the game
+            // (F10) to a value that is none of these choices is not put back to 1.0 by a key.
+            let sensed = s.get("mouse_sens") != sense;
+            let inverted = s.on("invert_y") != self.invert;
+            if sensed {
+                values.push(("sensitivity", sense.into()));
+            }
+            if inverted {
+                values.push(("invert_y", (self.invert as u8).to_string()));
+            }
+            // What the player wrote behind a line's value stays there.
+            for (k, v) in &mut values {
+                if let Some(note) = existing.get(*k).and_then(|was| Some(&was[was.find([';', '#'])?..])) {
+                    *v = format!("{v} {note}");
+                }
+            }
+            play::set_ini_values(&path, &values)?;
             s.set("keyboard", "custom");
-            s.set("mouse_sens", sense);
-            s.set("invert_y", if self.invert { "on" } else { "off" });
+            if sensed {
+                s.set("mouse_sens", sense);
+            }
+            if inverted {
+                s.set("invert_y", if self.invert { "on" } else { "off" });
+            }
         } else {
             let mut values: Vec<(String, String)> = BUTTONS.iter().zip(&self.pad).map(|(name, &on)| (format!("{}.{name}", PAD[d]), BUTTONS[usize::from(on)].into())).collect();
             values.extend(TUNING.iter().zip(&self.tune).map(|(name, v)| (format!("{}.{name}", PAD[d]), v.to_string())));
-            play::set_ini_values(&root.join("gamepads.ini"), &values)?;
+            let path = root.join("gamepads.ini");
+            play::set_ini_values(&path, &values)?;
+            // The game reads this one as UTF-8 alone, whatever an editor made of it.
+            play::as_utf8(&path)?;
         }
         if (s.get("input") == "mnk" && d != 2) || (s.get("input") == "pad" && d == 2) {
             s.set("input", "auto");
@@ -210,6 +249,46 @@ pub fn set_slot(l: &mut Layout, i: usize, slot: usize, k: &str) {
     l.keys[i] = if kept.is_empty() { "none".into() } else { kept.join(", ") };
 }
 /// Actions the game reads a single key for.
+/// The keys of a built-in scheme, in `CLASSIC`'s order: Classic's own, or Modern PC's, which are
+/// the ones the game has with no key line in `controls.ini` (`build_bindings` in the layer's
+/// `gameinput/mouse.rs`: every action not named here has no key there).
+pub fn preset(scheme: &str) -> Option<Vec<String>> {
+    const MODERN: &[(&str, &str)] = &[
+        ("move_up", "W"),
+        ("move_down", "S"),
+        ("move_left", "A"),
+        ("move_right", "D"),
+        ("sprint", "SHIFT"),
+        ("jump", "SPACE"),
+        ("crouch", "CTRL"),
+        ("reload", "R"),
+        ("enter_vehicle", "F"),
+        ("interact", "E"),
+        ("weapon_wheel", "TAB"),
+        ("cover", "Q"),
+        ("look_behind", "C"),
+        ("focus", "CAPSLOCK"),
+        ("confirm", "ENTER"),
+        ("cancel", "BACKSPACE"),
+        ("view", "V"),
+        ("menu", "ESC"),
+        ("pause", "P"),
+        ("map", "M"),
+        ("dpad_up", "UP"),
+        ("dpad_down", "DOWN"),
+        ("dpad_left", "LEFT"),
+        ("dpad_right", "RIGHT"),
+        ("aim_key", "Z"),
+        ("shoot_key", "X"),
+        ("handbrake", "SPACE"),
+        ("right_stick_mouse", "ALT"),
+    ];
+    match scheme {
+        "classic" => Some(CLASSIC.iter().map(|x| x.1.into()).collect()),
+        "modern" => Some(CLASSIC.iter().map(|(k, _)| MODERN.iter().find(|(m, _)| m == k).map_or("none", |m| m.1).into()).collect()),
+        _ => None,
+    }
+}
 pub fn one_key(i: usize) -> bool {
     matches!(CLASSIC[i].0, "aim_key" | "shoot_key" | "handbrake" | "right_stick_mouse")
 }
@@ -286,6 +365,28 @@ pub fn key_label(i: usize) -> String {
     })
     .into()
 }
+/// The older names `controls.ini` may have for an action, which the game reads before the newer.
+const ALIASES: [(&str, &str); 19] = [
+    ("a", "sprint"),
+    ("b", "reload"),
+    ("x", "jump"),
+    ("y", "enter_vehicle"),
+    ("lb", "weapon_wheel"),
+    ("rb", "cover"),
+    ("lt", "aim_key"),
+    ("rt", "shoot_key"),
+    ("ls", "crouch"),
+    ("rs", "look_behind"),
+    ("moveup", "move_up"),
+    ("movedown", "move_down"),
+    ("moveleft", "move_left"),
+    ("moveright", "move_right"),
+    ("dpadup", "dpad_up"),
+    ("dpaddown", "dpad_down"),
+    ("dpadleft", "dpad_left"),
+    ("dpadright", "dpad_right"),
+    ("rightstickmouse", "right_stick_mouse"),
+];
 pub const CLASSIC: &[(&str, &str)] = &[
     ("move_up", "W"),
     ("move_down", "S"),
