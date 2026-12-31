@@ -1,3 +1,6 @@
 /target
 **/*.rs.bk
 
+
+# Launcher snapshot test output
+/shots/**/*.png
