@@ -666,6 +666,14 @@ pub fn take_mouse_delta_for_block(block: usize) -> (i32, i32) {
     (dx, dy)
 }
 
+/// The motion no look has taken yet, for `mousehook`; `None` where the mouse does not turn the camera.
+pub fn waiting_motion() -> Option<(i32, i32)> {
+    if !native_mouse_enabled() || !mouse_captured() {
+        return None;
+    }
+    Some((RAW_DX.load(Ordering::Relaxed), RAW_DY.load(Ordering::Relaxed)))
+}
+
 /// The title's window, and with it the mouse's raw input.
 pub(crate) fn window(hwnd: HWND) {
     // SAFETY: a plain query.
@@ -693,6 +701,7 @@ pub(crate) fn on_motion(hwnd: HWND, message: u32, lparam: isize) {
 pub(super) fn moved(dx: i32, dy: i32) {
     RAW_DX.fetch_add(dx, Ordering::Relaxed);
     RAW_DY.fetch_add(dy, Ordering::Relaxed);
+    larp_gpu::latecam::moved(dx, dy);
 }
 
 /// The window moved or changed its size.

@@ -37,7 +37,7 @@ cbuffer Constants : register(b0)
     float2 jitA;    // A's
     // F_CAMERA: from one frame's clip space (no jitter) to another's: of x, y and w what each takes of a row vector.
     float4 cam[3];     // pass 1: B's to A's; pass 6: that at time t to A's
-    float4 camAt[3];   // passes 2 and 3: B's to that at time t; pass 6: that at time t to B's. The camera turns about
+    float4 camAt[3];   // pass 1: its first number how far off what the camera goes round is, where that is known (else 0); passes 2 and 3: B's to that at time t; pass 6: that at time t to B's. The camera turns about
                        // something (the player), so the way between is an arc
     float4 camOld[3];  // F_OLDER: A's to that of the frame before A
     uint bars;      // the title's black bars: rows at the top, and as many at the bottom, of A (the low half) and of B
@@ -69,6 +69,7 @@ bool barred(uint bar, int y) { return y < int(bar) || y >= int(osz.y - bar); }
 #define F_NOFLICK 262144u  // the title's vectors are never taken for lost in a hard turn
 #define F_NOWIDE 1048576u  // nor does a texel of A cover more than itself come nearer,
 #define F_NOWHEEL 4194304u // nor a wheel before the road by both frames
+#define F_LATE 8388608u    // camAt (cam in pass 6 too) leads to a camera turned on from that at time t
 #define F_PANES 524288u    // a pane of glass is looked for, and what lies on it moves with it
 #define F_ROAD 2097152u    // light and shadow on the road go by its look about a place and its colours
 #define F_CROSS 131072u // LENS: frames A and B are without the scope's cross; B's alpha is how much of the picture it lets through
@@ -115,6 +116,11 @@ uint lens_at() { return bright(uint2(0u, 0u)) + 4u * blocks(osz, 8u); }
 // Behind that where the middle of the scope's cross is in A (0) and in B (1), and whether it was found in both (PASS 12).
 uint cross_at(uint of) { return lens_at() + 1u + 2u * of; }
 uint crossed() { return lens_at() + 5u; }
+// cam as PASS 1 has it, B's to A's: 12.
+uint whole_way(uint i) { return lens_at() + 6u + i; }
+// Whether the camera was told in the frame before, as PASS 1 found then, and as it finds now.
+uint told_before() { return lens_at() + 18u; }
+uint told_now() { return lens_at() + 19u; }
 #ifdef LENS
 static const float lens = asfloat(keys[lens_at()]);
 #define jit (lens * jit)
@@ -201,12 +207,33 @@ float along(float k) { return t / ((1.0 - t) * k + t); }
 // In a flick the title may give motion for another view. PASS 1 then checks the camera against depth instead.
 static const uint camera_mode = keys[rsz.x * rsz.y];
 bool by_depth() { return camera_mode == 3u; }
+// Do A's motion vectors say how things went before it? Not after a flick, whose vectors were for another view: with every
+// place of A taken for one that moves by itself, what A alone shows came apart into dots and smears, in the frame in which
+// the camera stood again or went back.
+#if PASS == 1
+bool older() { return false; }
+#else
+static const bool older_ = (flags & F_OLDER) != 0u && keys[told_before()] == 1u;
+bool older() { return older_; }
+#endif
+// How far off what the camera went round was on the way to A, by that way itself; less than nothing gone, very far.
+float went_round() { return length(float2(camOld[0].z, camOld[1].z)) * min(nearp, farp) / max(length(float2(camOld[0].w, camOld[1].w)), 1e-5); }
+// The same on the way from A to B.
+float goes_round()
+{
+    const float4 m = asfloat(uint4(keys[whole_way(2u)], keys[whole_way(6u)], keys[whole_way(3u)], keys[whole_way(7u)]));
+    return length(m.xy) * min(nearp, farp) / max(length(m.zw), 1e-5);
+}
 // How far what is at a place of A goes by itself in a frame, beside what the camera makes of it: 0 where it stands still.
 float2 own_way(float2 q, float d)
 {
-    if ((flags & F_OLDER) == 0u || by_depth())
+    if (!older() || by_depth())
         return float2(0.0, 0.0);
-    const float2 own = mA(texA(q)), said = by_camera(camOld, q, d, rszA, rszA).xy - q;
+    const float2 own = mA(texA(q)), was = by_camera(camOld, q, d, rszA, rszA).xy, said = was - q;
+    // (Of what came into view with A the title's vectors say anything. In a turn back that leaves again, seen in A alone, and
+    // came apart into dots and smears: it stands still. But what the camera goes round was in view, wherever the world was.)
+    if ((any(was < 0.0) || any(was >= float2(rszA))) && meters(d) > 1.5 * went_round() + 0.5)
+        return float2(0.0, 0.0);
     return length(own - said) < 0.8 + 0.02 * length(said) ? float2(0.0, 0.0) : said - own;
 }
 bool stands(float2 q, float d) { return all(own_way(q, d) == 0.0); }
@@ -240,10 +267,25 @@ float2 place(float3 v, uint2 of) { return (v.xy / v.z * 0.5 + 0.5) * float2(of);
 
 // What the camera follows (the player, their limbs): it moves far less on the screen than what is far away. `m`: cam.
 bool follows(float4 m[3], float2 u, float2 own) { return length(own) < 0.5 * length(by_camera(m, u, 0.0, rsz, rsz).xy - u); }
+// The same over the whole way to A, `own` too. (F_LATE: what is turned on from time t says nothing of how the camera went.)
+bool follows_whole(float2 u, float2 own)
+{
+    float4 m[3];
+    [unroll] for (uint i = 0u; i < 3u; ++i)
+        m[i] = asfloat(uint4(keys[whole_way(i * 4u)], keys[whole_way(i * 4u + 1u)], keys[whole_way(i * 4u + 2u)], keys[whole_way(i * 4u + 3u)]));
+    return follows(m, u, own);
+}
 // How much farther what moves by itself was in A. A depth read off beside an outline is a hand's breadth out, in a flick
 // several pixels, of each texel another way (shreds of hair and arms): of a player who turned with the camera, as far as now.
 // `m`: B's to that at time t.
-bool goes_along(float4 m[3], float2 u, float4 v) { return v.w > 0.0 && keys[turns_too()] != 0u && follows(m, u, (1.0 - t) * v.xy); }
+bool goes_along(float4 m[3], float2 u, float4 v)
+{
+    if (v.w <= 0.0 || keys[turns_too()] == 0u)
+        return false;
+    [branch] if ((flags & F_LATE) != 0u)
+        return follows_whole(u, v.xy);
+    return follows(m, u, (1.0 - t) * v.xy);
+}
 float k_then(float4 m[3], float2 u, float4 v) { return goes_along(m, u, v) ? 1.0 : v.w; }
 // Where such a thing is at time t, as `carried`: it keeps its place before the camera, on whatever arc the two go.
 float4 kept(float2 u, float d, float2 m) { return float4(u + (1.0 - t) * m, meters(d), meters(d)); }
@@ -254,7 +296,10 @@ float4 kept(float2 u, float d, float2 m) { return float4(u + (1.0 - t) * m, mete
 void bent(float4 toT[3], float2 u, float d, float2 m, inout float4 to)
 {
     const float2 a = u + m;
-    if (any(a < 0.0) || any(a >= float2(rszA)) || (flags & F_OLDER) == 0u || (flags & F_CURVE) == 0u && !follows(toT, u, (1.0 - t) * m) && !(length((1.0 - t) * m) < 0.5 * length(by_camera(toT, u, d, rsz, rsz).xy - u)))
+    // (The curve is one on the screen, which the camera turned on leaves behind: only for what keeps its place there.)
+    if ((flags & F_LATE) != 0u && !(keys[turns_too()] != 0u && follows_whole(u, m)))
+        return;
+    if (any(a < 0.0) || any(a >= float2(rszA)) || !older() || (flags & F_CURVE) == 0u && !follows(toT, u, (1.0 - t) * m) && !(length((1.0 - t) * m) < 0.5 * length(by_camera(toT, u, d, rsz, rsz).xy - u)))
         return;
     const float zA = meters(rzA(texA(a)));
     if (abs(zA - to.w) > 0.05 * to.w)
@@ -450,12 +495,18 @@ groupshared float seen_[SIZES];
     const int2 o = int2(id.xy);
     if (all(id.xy == 0u))
     {
+        [unroll] for (uint c = 0u; c < 12u; ++c)
+            keys[whole_way(c)] = asuint(cam[c / 4u][c % 4u]);
         // Do the camera's matrices say what the title's own motion vectors say, over most of the picture?
-        uint seen = 0u, same = 0u, fit = 0u;
+        uint seen = 0u, same = 0u, fit = 0u, away = 0u;
+        // (How much of B and of A is right before the camera, nearer than half the way to the player.)
+        const float right_before = camAt[0].x > 0.0 && camAt[0].x < 4.0 ? 0.45 * camAt[0].x : 0.0;
+        int close = 0;
         for (uint i = 0u; i < 144u && (flags & F_CAMERA) != 0u; ++i)
         {
             const int2 q = int2((float2(i % 16u, i / 16u) + 0.5) / float2(16.0, 9.0) * float2(rsz));
             const float2 u = float2(q) + 0.5 - jit, own = mB(q);
+            close += (meters(rzB(q)) < right_before ? 1 : 0) - (meters(rzA(int2((float2(i % 16u, i / 16u) + 0.5) / float2(16.0, 9.0) * float2(rszA)))) < right_before ? 1 : 0);
             const float3 at = by_camera(cam, u, rzB(q), rsz, rsz);
             const float2 to = at.xy, said = to - u;
             // (Not what was outside the frame, in a hard turn most of it: titles write anything there.)
@@ -464,6 +515,7 @@ groupshared float seen_[SIZES];
             const float z = meters(rzB(q)) * at.z;
             fit += abs(meters(rzA(texA(to))) - z) < 0.06 * z + 0.03 ? 1u : 0u;
             ++seen;
+            away += z > 2.0 * max(camAt[0].x, 1.5) ? 1u : 0u;
             same += length(said - own) < 1.0 + 0.03 * length(own) ? 1u : 0u;
         }
         // In a flick the vectors may be for another view, tearing the whole picture. Trust the camera where
@@ -471,14 +523,29 @@ groupshared float seen_[SIZES];
         const float2 middle = float2(rsz) * 0.5;
         const float turn = length(by_camera(cam, middle, 0.0, rsz, rsz).xy - middle);
         const float travel = abs(cam[2].z) * min(nearp, farp);
-        const bool pivot = length(float2(cam[0].z, cam[1].z)) * min(nearp, farp) < 4.0 * length(float2(cam[0].w, cam[1].w));
-        const bool lost = (flags & F_NOFLICK) == 0u && same * 6u < seen && fit * 5u >= seen && turn > 0.1 * float(rsz.x) && pivot && travel < 3.0;
+        // (What the camera goes round is itself on its way, a player who walks: in one frame that looks like another distance.)
+        const float known = camAt[0].x;
+        const bool pivot = known > 0.0 ? known < 4.0 : length(float2(cam[0].z, cam[1].z)) * min(nearp, farp) < 4.0 * length(float2(cam[0].w, cam[1].w));
+        // (In a sharp one they may be right in some places and wrong in the others: the player was torn in two, the houses into
+        // blocks. Half of them right is not enough there.)
+        const bool sharp = turn > 0.25 * float(rsz.x);
+        const bool lost = (flags & F_NOFLICK) == 0u && (same * 6u < seen || sharp && same * 2u <= seen) && fit * 5u >= seen && turn > 0.1 * float(rsz.x) && pivot && travel < 3.0;
         // (2: the two frames show next to nothing in common.)
-        keys[rsz.x * rsz.y] = (flags & F_CAMERA) != 0u && seen < 6u ? 2u : same * 2u > seen ? 1u : lost ? 3u : 0u;
+        // (Of a turn as wide as the picture only the player is in both, which is nothing in common: rings of dots. And where a
+        // sharp turn has neither the vectors nor the depth to go by, B as it is rather than pieces.)
+        // (And where the camera went through a leaf: that is before a good part of one frame and in no other, and the pictures
+        // between were shreds of both, the player's too.)
+        const bool brushed = abs(close) >= 9 && turn > 0.02 * float(rsz.x);
+        const bool apart = brushed || seen < 6u || turn > 0.8 * float(rsz.x) && away < 6u;
+        const uint told = (flags & F_CAMERA) != 0u && apart ? 2u : same * 2u > seen ? 1u : lost ? 3u : (flags & F_CAMERA) != 0u && sharp ? 2u : 0u;
+        keys[rsz.x * rsz.y] = told;
+        keys[told_before()] = keys[told_now()];
+        keys[told_now()] = told;
         // Did the player turn with the camera, or go on facing the same way while it went around them? By which of the two
         // the ways of all the parts of them are more alike.
         uint with_it = 0u;
-        [branch] if ((flags & F_CAMERA) != 0u && turn > 0.04 * float(rsz.x))
+        // (F_LATE: in a slow turn too, as they would lag behind what is turned on.)
+        [branch] if ((flags & F_CAMERA) != 0u && turn > ((flags & F_LATE) != 0u ? 0.008 : 0.04) * float(rsz.x))
         {
             float n = 0.0;
             float3 w = float3(0.0, 0.0, 0.0), e = w, w2 = w, e2 = w;
@@ -503,7 +570,7 @@ groupshared float seen_[SIZES];
             with_it = n > 7.0 && dot(e2 - e * e / n, 1.0) < dot(w2 - w * w / n, 1.0) ? 1u : 0u;
         }
         // With no vectors, the distance the camera goes round.
-        const float around = length(float2(cam[0].z, cam[1].z)) * min(nearp, farp) / max(length(float2(cam[0].w, cam[1].w)), 1e-5);
+        const float around = known > 0.0 ? known : length(float2(cam[0].z, cam[1].z)) * min(nearp, farp) / max(length(float2(cam[0].w, cam[1].w)), 1e-5);
         keys[turns_too()] = lost && all(rsz == rszA) ? asuint(around) : with_it;
     }
     if (o.x >= int(rsz.x) || o.y >= int(rsz.y))
@@ -644,9 +711,40 @@ groupshared float seen_[SIZES];
     dil[o] = float4(bm, max(bd, 0.0), k);
 }
 #elif PASS == 0 // ---------------- clear: keys and level 0 ----------------
+// How far off, in metres, what a texel of A (or of B) shows is.
+float away_at(bool a, int2 q) { return min(meters(a ? rzA(q) : rzB(q)), 1e4); }
+// An arm held out before the body, and what is in its hand: farther off than the body goes, thin, and beside it. (Taken for
+// scenery it went off with the houses, and a hand with a gun stood in the air by itself.) Not a rail or a post, which go on.
+bool held_out(bool a, int2 q, float z)
+{
+    const float own = away_at(a, q), height = float(q.y) / float(rsz.y);
+    if (z < 0.5 || own < z - 1.0 || own > z + 1.3 || height < 0.15 || height > 0.68)
+        return false;
+    const float metre = 0.58 * float(rsz.x) / own; // (in texels, about)
+    bool thin = true;
+    [unroll] for (int i = -1; i <= 1; i += 2)
+    {
+        const float d = away_at(a, q + int2(0, int(0.32 * metre) * i));
+        thin = thin && (abs(d - own) > 0.12 * own || abs(d - z) < 0.5);
+    }
+    if (!thin)
+        return false;
+    float2 body_ = 0.0, on = 0.0; // to the left and to the right
+    [unroll] for (int k = 0; k < 2; ++k)
+    {
+        const int way = k == 0 ? -1 : 1;
+        [unroll] for (int j = 1; j <= 4; ++j)
+            [unroll] for (int l = 0; l < 2; ++l)
+                body_[k] += abs(away_at(a, q + int2(int(0.27 * metre * j) * way, int(0.3 * metre) * l)) - z) < 0.45 ? 1.0 : 0.0;
+        on[k] = abs(away_at(a, q + int2(int(0.8 * metre) * way, 0)) - own) < 0.12 * own ? 1.0 : 0.0;
+    }
+    return body_.x > 1.0 && on.y == 0.0 || body_.y > 1.0 && on.x == 0.0;
+}
 // A body near the pivot. Exclude horizontal surfaces which go on level to either side.
 bool body(bool a, int2 q, float z)
 {
+    [branch] if (held_out(a, q, z))
+        return true;
     const float d = a ? rzA(q) : rzB(q);
     if (z < 0.5 || abs(meters(d) - z) > min(0.50, z * 0.30))
         return false;
@@ -766,7 +864,7 @@ void note(int2 o)
     // (A blade that has just left a cabin leads back into it, and took it along: the one goes, the other hardly.)
     // (Its own way in this frame: where the camera of time t has it from A, and from B.)
     const float2 goes = float2(length(mA(texA(was))), length(mB(o)));
-    [branch] if ((flags & F_OLDER) != 0u && max(goes.x, goes.y) > float(rsz.y) / 36.0 && min(goes.x, goes.y) < 0.25 * max(goes.x, goes.y))
+    [branch] if (older() && max(goes.x, goes.y) > float(rsz.y) / 36.0 && min(goes.x, goes.y) < 0.25 * max(goes.x, goes.y))
     {
         const float2 own = float2(length(own_way(was, rzA(texA(was)))), length(by_camera(cam, was, rzA(texA(was)), rszA, rsz).xy - by_camera(camAt, float2(o) + 0.5 - jit, d, rsz, rsz).xy));
         if (min(own.x, own.y) < 0.25 * max(own.x, own.y))
@@ -803,6 +901,16 @@ float2 half_of(int2 o, float2 u, float d, float3 at)
     const float2 span = abs(x.xy / x.z - now.xy / now.z) + abs(y.xy / y.z - now.xy / now.z);
     return clamp(0.25 * span * float2(rsz) + 0.15, 0.75, 4.0);
 }
+// In a flick: whether texel `o` is the player's in A (1) or in B (2), or within two of one, whose colour is partly theirs: a dotted line
+// where they had been.
+bool of_body(int2 o, uint which)
+{
+    bool is = false;
+    const int2 AT[9] = { int2(0, 0), int2(1, 0), int2(-1, 0), int2(0, 1), int2(0, -1), int2(2, 0), int2(-2, 0), int2(0, 2), int2(0, -2) };
+    [unroll] for (int k = 0; k < 9; ++k)
+        is = is || (uint(dil[clamp(o + AT[k], int2(0, 0), int2(rsz) - 1)].z) & which) != 0u;
+    return is;
+}
 // A's texels. (Whether it went anywhere.)
 bool place_a(int2 o, float2 u, float d, out float3 at, out float4 v, out bool wide)
 {
@@ -815,7 +923,7 @@ bool place_a(int2 o, float2 u, float d, out float3 at, out float4 v, out bool wi
         if (!camera_told())
             return false;
         [branch] if (by_depth() && all(rsz == rszA))
-            if ((uint(dil[o].z) & 1u) != 0u)
+            if (of_body(o, 1u))
                 return false;
         float3 to = by_camera(cam, u, d, rszA, rsz);
         // What moves by itself goes on as it did, where that takes it out of the frame. (Else it is in B. What the camera
@@ -824,7 +932,7 @@ bool place_a(int2 o, float2 u, float d, out float3 at, out float4 v, out bool wi
         bool moves = any(way != 0.0);
         const bool inside = all(to.xy >= 0.0) && all(to.xy < float2(rsz));
         // (After a cut nothing says yet what moves by itself: all that B shows as well may.)
-        [branch] if ((moves || (flags & F_OLDER) == 0u) && is_in_both(o))
+        [branch] if ((moves || !older()) && is_in_both(o))
             return false;
         // A limb that went behind the body, the side a body turned away: B does not show it, and at time t it is still there.
         // It went on with what is beside it in A and is in B, and as it went before.
@@ -832,7 +940,8 @@ bool place_a(int2 o, float2 u, float d, out float3 at, out float4 v, out bool wi
         {
             const float zA = meters(d), unit = float(rszA.y) / 720.0;
             const int2 DIRS[8] = { int2(1, 0), int2(-1, 0), int2(0, 1), int2(0, -1), int2(1, 1), int2(-1, -1), int2(1, -1), int2(-1, 1) };
-            const float2 before = mA(o);
+            // (With no word of how it went before, as all beside it.)
+            const float2 before = older() ? mA(o) : float2(0.0, 0.0);
             float best = 1e30, all_ = 0.0;
             float4 b = float4(0.0, 0.0, 0.0, 0.0); // where the one beside it is in B, how far it went more than before, how deep
             float2 at_b = float2(0.0, 0.0);
@@ -854,7 +963,7 @@ bool place_a(int2 o, float2 u, float d, out float3 at, out float4 v, out bool wi
                     const float zq = meters(rzA(texA(was)));
                     if (w.w <= 0.0 || abs(zq - zA) > 0.15 * zA)
                         continue;
-                    const float2 more = mA(texA(was)) - before;
+                    const float2 more = (older() ? mA(texA(was)) : float2(0.0, 0.0)) - before;
                     if (length(more) > 30.0 * unit && !drives)
                         continue;
                     const float e = (drives ? 0.0 : length(more) / unit) + 200.0 * abs(zq - zA) / zA;
@@ -899,7 +1008,10 @@ bool place_a(int2 o, float2 u, float d, out float3 at, out float4 v, out bool wi
                     toT[i] = asfloat(uint4(keys[at_], keys[at_ + 1u], keys[at_ + 2u], keys[at_ + 3u]));
                 }
                 const float dB = farther(d, b.z);
-                const float4 x = carried(toT, camAt, uB, dB, u - uB, zA / zB);
+                float4 x = carried(toT, camAt, uB, dB, u - uB, zA / zB);
+                // (F_LATE: with a body that keeps its place before the camera; else a second arm stood beside it.)
+                if ((flags & F_LATE) != 0u && keys[turns_too()] != 0u && follows_whole(uB, u - uB))
+                    x = float4(uB + (1.0 - t) * (u - uB), lerp(zA, zB, t), zA);
                 const float2 p = x.xy;
                 v = float4((u - p) / max(t, 0.01), farther(d, x.z / zA), FROM_A);
                 at = float3(p, x.z / zA);
@@ -972,7 +1084,7 @@ void carry_b(int2 o)
     v = dil[o];
     [branch] if (by_depth())
     {
-        if (v.z >= 2.0)
+        if (of_body(o, 2u))
             return;
         v = float4(0.0, 0.0, max(rzB(o), 0.0), -1.0);
     }
@@ -1030,6 +1142,95 @@ void carry_b(int2 o)
     [branch] if (ofA != 0u && inside && (keys[noted + (i >> 5)] >> (i & 31u) & 1u) != 0u)
         carry_a(o);
 #endif
+}
+#elif PASS == 14 // ---------------- spread: no made-up strip at the edges a camera turned on uncovers ----------------
+// Neither frame has what comes in there: it was the picture beside it, mirrored, a boat with two bows. What there is goes
+// out to the edge instead, wider the nearer to it, within a fifth of the picture or two and a half times what there is not. frameA: the picture as made.
+// cam[0]: how far in what there is ends at the left and at the right, each as a line down the picture (at its top, and by
+// how much more a pixel farther down); cam[1]: at the top and at the bottom, along it.
+// x: how far in; y: how many times as wide what is there gets.
+float2 inward(float from_edge, float ends, float size)
+{
+    ends = clamp(ends, 0.0, 0.2 * size);
+    if (ends < 0.5)
+        return float2(0.0, 1.0);
+    const float zone = clamp(2.5 * ends, 0.2 * size, 0.38 * size), k = saturate(1.0 - from_edge / zone), root = sqrt(k);
+    // (And a pixel and a half past the end, which is mixed. Not by k squared: at the edge itself it would get up to three
+    // times as wide, and as soft, instead of twice.)
+    const float by = ends + 1.5;
+    return float2(by * k * root, 1.0 / max(1.0 - 1.5 * by * root / zone, 0.25));
+}
+// The picture at `q`, spread `wide` times: with a bilinear sample it was soft all over, and the softer the wider. As sharp as
+// the picture (Catmull-Rom, as `sharp`), and from one of its pixels to the next no slower for being spread.
+float4 crisp(float2 q, float2 wide)
+{
+    const float2 c = floor(q - 0.5) + 0.5, size = 1.0 / float2(osz);
+    const float2 f = saturate((q - c - 0.5) * (1.0 + 1.5 * (wide - 1.0)) + 0.5), g = 1.0 - f;
+    if (HDR)
+        return frameA.SampleLevel(linearClamp, (c + f) * size, 0.0);
+    const float SH = 0.65;
+    const float2 w0 = -SH * f * g * g, w3 = -SH * g * f * f;
+    const float2 w2 = f * (SH + f * (3.0 - 2.0 * SH + (SH - 2.0) * f)), w12 = 1.0 - w0 - w3;
+    const float2 lo = (c - 1.0) * size, mid = (c + w2 / w12) * size, hi = (c + 2.0) * size;
+    const float4 a = frameA.SampleLevel(linearClamp, mid, 0.0) * (w12.x * w12.y)
+        + frameA.SampleLevel(linearClamp, float2(lo.x, mid.y), 0.0) * (w0.x * w12.y)
+        + frameA.SampleLevel(linearClamp, float2(hi.x, mid.y), 0.0) * (w3.x * w12.y)
+        + frameA.SampleLevel(linearClamp, float2(mid.x, lo.y), 0.0) * (w12.x * w0.y)
+        + frameA.SampleLevel(linearClamp, float2(mid.x, hi.y), 0.0) * (w12.x * w3.y);
+    return saturate(a / (w12.x * w12.y + (w0.x + w3.x) * w12.y + w12.x * (w0.y + w3.y)));
+}
+[numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id.xy >= osz))
+        return;
+    const float2 size = float2(osz);
+    float2 q = float2(id.xy) + 0.5;
+    const float2 left = inward(q.x, cam[0].x + cam[0].y * q.y, size.x), right = inward(size.x - q.x, cam[0].z + cam[0].w * q.y, size.x);
+    q.x += left.x - right.x;
+    const float2 top = inward(q.y, cam[1].x + cam[1].y * q.x, size.y), bottom = inward(size.y - q.y, cam[1].z + cam[1].w * q.x, size.y);
+    q.y += top.x - bottom.x;
+    if (any(abs(q - float2(id.xy) - 0.5) > 0.01))
+        outImg[id.xy] = crisp(q, float2(max(left.y, right.y), max(top.y, bottom.y)));
+}
+#elif PASS == 15 // ---------------- how deep a made picture is, for crate::betweens (outImg: a third of its size) ----------------
+// The nearest about each place: a thin rim goes with what is before it. Less than nothing where neither frame showed anything
+// about it, and what is there was made up (`keys` 0: `lvl` has it from what is around).
+[numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID)
+{
+    uint w, h;
+    outImg.GetDimensions(w, h);
+    if (id.x >= w || id.y >= h)
+        return;
+    const int2 o = int2((float2(id.xy) + 0.5) / float2(w, h) * float2(rsz));
+    float near_ = 0.0;
+    bool none = true;
+    const bool as_b = (flags & F_CAMERA) != 0u && camera_mode == 2u; // (as PASS 6 shows it)
+    if ((flags & F_SHOW_B) == 0u)
+        for (int i = 0; i < 9; ++i)
+        {
+            const int2 q = clamp(o + int2(i % 3 - 1, i / 3 - 1), int2(0, 0), int2(rsz) - 1);
+            const float4 v = as_b ? float4(0.0, 0.0, max(rzB(q), 0.0), 1.0) : lvl[0][q];
+            if (v.w != 0.0)
+                near_ = max(near_, v.z);
+            none = none && !as_b && keys[uint(q.y) * rsz.x + uint(q.x)] == 0u;
+        }
+    else
+        none = false;
+    // (In a flick the player is laid over the picture as in the nearer frame: they are there, not a gap to be filled.)
+    [branch] if ((flags & F_SHOW_B) == 0u && by_depth() && all(rsz == rszA))
+    {
+        const uint which = t < 0.5 ? 1u : 2u;
+        [unroll] for (int k = 0; k < 9; ++k)
+        {
+            const int2 q = clamp(o + int2(k % 3 - 1, k / 3 - 1), int2(0, 0), int2(rsz) - 1);
+            if ((uint(dil[q].z) & which) != 0u)
+            {
+                near_ = max(near_, which == 1u ? rzA(q) : rzB(q));
+                none = false;
+            }
+        }
+    }
+    outImg[id.xy] = float4(none ? -max(near_, 1e-6) : near_, 0.0, 0.0, 0.0);
 }
 #elif PASS == 4 // ---------------- pyramid down: each cell = its farthest valid child ----------------
 [numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID)
@@ -1237,9 +1438,10 @@ bool is_text(int2 p, float3 darkest, float3 brightest)
     keys[bright(id.xy) + 1u] = b_.r | b_.g << 10 | b_.b << 20 | (b.w > 0.0 ? 1u : 0u) << 30;
 }
 #else
-bool text_block(float2 q) { return (keys[standing(uint2(clamp(q, 0.0, float2(osz) - 1.0)))] >> 24 & 1u) != 0u; }
+// (F_LATE: of a camera that stood still until now all of the picture is unchanged, and none of it is to stay where it is.)
+bool text_block(float2 q) { return (flags & F_LATE) == 0u && (keys[standing(uint2(clamp(q, 0.0, float2(osz) - 1.0)))] >> 24 & 1u) != 0u; }
 // (Letters fill a good part of a block; of a far window that happens to look alike in both hardly a pixel is marked.)
-bool much_text(float2 q) { return (keys[standing(uint2(clamp(q, 0.0, float2(osz) - 1.0)))] >> 25 & 1u) != 0u; }
+bool much_text(float2 q) { return (flags & F_LATE) == 0u && (keys[standing(uint2(clamp(q, 0.0, float2(osz) - 1.0)))] >> 25 & 1u) != 0u; }
 bool text_at(int2 q)
 {
     const uint2 p = uint2(clamp(q, int2(0, 0), int2(osz) - 1)), in_ = p & 7u;
@@ -1941,7 +2143,7 @@ bool made(int2 p)
         covered = (flags & F_NOWHEEL) == 0u && dB0 > v.z * 1.06 && abs(dA0 - dB0) < 0.2 * dA0;
 #ifndef REST
         // Outside a gap only the wheel itself can change this pixel.
-        if (covered && (hole || ((flags & F_OLDER) != 0u && meters(dA0) / meters(dB0) > 0.96)))
+        if (covered && (hole || (older() && meters(dA0) / meters(dB0) > 0.96)))
             return false;
 #endif
     }
@@ -1979,7 +2181,8 @@ bool made(int2 p)
     const float few = (flags & F_NOCORE) == 0u ? 16.0 : 48.0;
     const float inwardA = min(min(qA.x, lim.x - qA.x), min(qA.y - loA.y, hiA.y - qA.y)), inwardB = min(min(qB.x, lim.x - qB.x), min(qB.y - loB.y, hiB.y - qB.y));
     const float fA = saturate(inwardA / few), fB = saturate(inwardB / few);
-    const float shA = visA ? (1.0 - t) * softA * max(fA, 0.02) : 0.0;
+    // (Turned on, the picture at B's own time has places only A shows too, behind where the player stands in B.)
+    const float shA = visA ? max(1.0 - t, (flags & F_LATE) != 0u ? 1e-4 : 0.0) * softA * max(fA, 0.02) : 0.0;
     const float shB = visB ? t * max(fB, 0.02) : 0.0;
     // neither usable: if only one of the two samples is inside the frame, take that one
     const float wNone = inA != inB ? (inA ? 1.0 : 0.0) : told ? 1.0 : exact && !none ? 0.0 : 1.0 - t;
@@ -2047,7 +2250,7 @@ bool made(int2 p)
 #ifdef REST
     // Behind the blades of a helicopter in both, its body: what goes on on both sides of a gap, and would be hidden here in
     // both by something nearer.
-    [branch] if (none && knows && (flags & F_OLDER) != 0u && !stands_in_b(here) && !stands((float2(p) + 0.5) / scA, dA0))
+    [branch] if (none && knows && older() && !stands_in_b(here) && !stands((float2(p) + 0.5) / scA, dA0))
         [loop] for (int e = 0; e < 4 && !filled; ++e)
         {
             const float2 d = e == 0 ? float2(1.0, 0.0) : e == 1 ? float2(0.0, 1.0) : float2(0.7, e == 2 ? 0.7 : -0.7);
@@ -2094,7 +2297,9 @@ bool made(int2 p)
         [unroll] for (int k = 0; k < 2; ++k)
             [branch] if (z[k] >= 0.0 && meters(z[k]) > most_far * 0.5)
             {
-                const float2 mirrored = at[k] + (at[k] - here);
+                // (Drawn out from beside the gap, by a quarter of the way: as far in as out it was a mirror, a second car
+                // beside the car.)
+                const float2 mirrored = at[k] + 0.25 * (at[k] - here);
                 const float zm = bare_at(mirrored, behind);
                 const bool fits = zm >= 0.0 && meters(zm) > most_far * 0.5;
                 share[k] = 1.0 / far_[k];
@@ -2128,7 +2333,9 @@ bool made(int2 p)
     }
     // Right after a cut nothing says yet what moves by itself, and the car one drives stood on the road in pieces: what
     // neither frame leads to is as in B.
-    if (none && knows && (flags & F_OLDER) == 0u)
+    // (But not what stands in the world, where the camera turned: that is elsewhere on the screen by now, and stood there twice,
+    // a second car beside the car, in the strip behind the player. What is beside the gap is drawn out over it.)
+    if (none && knows && !older() && !(filled && length(by_camera(camAt, here, 0.0, rsz, rsz).xy - here) > 0.01 * float(rsz.x) && meters(rzB(texB(here))) > 1.5 * goes_round() + 0.5))
     {
         o = b0;
         filled = true;

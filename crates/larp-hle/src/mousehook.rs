@@ -218,7 +218,28 @@ pub fn add_motion(dx: i32, dy: i32) {
     if BASE.load(Ordering::Relaxed) != 0 {
         CAM_DX.fetch_add(dx, Ordering::Relaxed);
         CAM_DY.fetch_add(dy, Ordering::Relaxed);
+        larp_gpu::latecam::moved(dx, dy);
     }
+}
+
+/// The mouse's counts the camera has not been given yet, while it takes them (`larp_gpu::latecam`); `None` where it does
+/// not: out of play, on the weapon wheel, while a cutscene's or a script's camera is shown, or with the mouse let go.
+fn waiting() -> Option<(i32, i32)> {
+    let base = BASE.load(Ordering::Acquire);
+    if base == 0 || now_us().saturating_sub(looked().0) >= LIVE_US || cached_radial_wheel_active() {
+        return None;
+    }
+    // SAFETY: `BASE` is set only for the known build.
+    if unsafe { crate::vehicle::gameplay_camera(base) } != Some(true) {
+        return None;
+    }
+    if mnk::enabled() {
+        return mnk::waiting_motion();
+    }
+    if !*WANTED || !mouse::mouse_captured() || mouse::right_stick_mouse_active() {
+        return None;
+    }
+    Some((CAM_DX.load(Ordering::Relaxed), CAM_DY.load(Ordering::Relaxed)))
 }
 
 /// Drops motion not yet given to the camera (the mouse was let go).
@@ -307,6 +328,7 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
         take_motion(block as usize)
     };
     if dx == 0 && dy == 0 {
+        larp_gpu::latecam::looked(block as usize, [0.0; 2], None);
         return;
     }
     positions::camera_turned(dx, dy);
@@ -342,6 +364,8 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
             // (-heading), the mouse up (-dy) raises the pitch.
             let dh = -(dx as f32) * sens * sx;
             let dp = if invert_y { dy as f32 } else { -(dy as f32) } * sens * sy;
+            let each = [-sens * sx, if invert_y { sens * sy } else { -sens * sy }];
+            larp_gpu::latecam::looked(block as usize, [dh, dp], Some(each));
             let heading_ptr = (block as *mut u8).cast::<f32>();
             let pitch_ptr = (block as *mut u8).add(0x04).cast::<f32>();
             let cur_h = heading_ptr.read_unaligned();
@@ -800,6 +824,7 @@ pub unsafe fn install(base: usize) {
         }
     };
     AFTER.store(stub, Ordering::Relaxed);
+    larp_gpu::latecam::set_waiting(waiting);
     BASE.store(base, Ordering::Release);
     // SAFETY: the caller's promise; `hook_entry` checks the 8-byte prologue again.
     match unsafe { callhook::hook_entry(base + LOOK_PULL, &LOOK_PULL_PROLOGUE, look_entered) } {

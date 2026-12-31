@@ -236,7 +236,8 @@ pub(crate) fn warm() {
         crate::lighting::prepare();
         // Behind the light, which is not to wait for it: a present that needs it sooner has it made beside this.
         let mvfg = ("MVFG", crate::mvfg::warm(&host.device));
-        let made: Vec<&str> = made.iter().chain([&mvfg]).filter(|(_, m)| *m).map(|(w, _)| *w).collect();
+        let turning = ("turning", crate::betweens::warm());
+        let made: Vec<&str> = made.iter().chain([&mvfg, &turning]).filter(|(_, m)| *m).map(|(w, _)| *w).collect();
         tracing::info!(
             ms = began.elapsed().as_millis() as u64,
             made = ?made,

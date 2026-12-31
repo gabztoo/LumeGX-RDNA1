@@ -402,6 +402,17 @@ fn parse(s: &Setting, value: &str) -> Option<Pick> {
     if s.target == Target::Lighting {
         return Some(light(value).map(usize::from));
     }
+    // (On, with no word how far.)
+    if s.target == Target::CameraReprojection && matches!(value.to_ascii_lowercase().as_str(), "on" | "1") {
+        return parse(s, "medium");
+    }
+    // (A percentage as a plain number, the next step there is.)
+    if s.target == Target::TurningRate
+        && let Ok(percent) = value.trim_end_matches(['%', ' ']).parse::<f64>()
+    {
+        let off = |i: &usize| (s.choices[*i].value - percent).abs();
+        return Some((0..s.choices.len()).min_by(|a, b| off(a).total_cmp(&off(b))));
+    }
     let value = withdrawn(s, value).map_or(value, |w| w.now);
     let lookup = if matches!(s.target, Target::OutputSize { .. }) {
         output_size_alias(value)
@@ -535,7 +546,8 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         },
         // Also the switch's old numbers, which the documented variable
         // takes: 0 off, 1 on.
-        Target::AntiLag2 => match text.trim() {
+        Target::CameraReprojection | Target::TurningRate => parse(s, text.trim()).flatten().map(|i| s.choices[i].value),
+        Target::AntiLag2 | Target::LateStart | Target::SmallTurns | Target::EdgeFill => match text.trim() {
             "0" => Some(0.0),
             "1" => Some(1.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
@@ -605,6 +617,11 @@ fn ours(target: Target, value: Option<f64>) {
             _ => Mode::On,
         }),
         Target::AntiLag2 => larp_gpu::antilag::set(value == Some(1.0)),
+        Target::CameraReprojection => larp_gpu::latecam::ask(value.unwrap_or(0.0) as u32),
+        Target::TurningRate => larp_gpu::betweens::ask(value.unwrap_or(0.0) as u32),
+        Target::LateStart => larp_gpu::latetick::ask(value == Some(1.0)),
+        Target::SmallTurns => larp_gpu::smallturns::ask(value == Some(1.0)),
+        Target::EdgeFill => larp_gpu::seen::ask(value != Some(0.0)),
         Target::RealFrameCap => larp_gpu::frame::real::set(value.unwrap_or(0.0) as u32),
         Target::FrameGeneration => {
             larp_gpu::dlssfg::ask_rate(value.unwrap_or(0.0));
@@ -767,6 +784,11 @@ fn ours_status(target: Target) -> String {
         },
         Target::CrowdDensity | Target::TrafficDensity => crate::population::status(),
         Target::Lighting => larp_gpu::lighting::status(),
+        Target::CameraReprojection => larp_gpu::dlssfg::reprojection_status(),
+        Target::TurningRate => larp_gpu::dlssfg::turning_status(),
+        Target::LateStart => larp_gpu::latetick::status(),
+        Target::SmallTurns => larp_gpu::dlssfg::small_turns_status(),
+        Target::EdgeFill => larp_gpu::dlssfg::edge_fill_status(),
         Target::DarnerMouse if crate::nativekeys::chosen() => "stays off: LARP_CONTROLS=native has the keys and the mouse".to_owned(),
         Target::DarnerMouse => String::new(),
         Target::Language
@@ -1565,6 +1587,11 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::FilmGrain
             | Target::LensFlares
             | Target::ShaderNotice
+            | Target::CameraReprojection
+            | Target::TurningRate
+            | Target::LateStart
+            | Target::SmallTurns
+            | Target::EdgeFill
             | Target::Lighting => None,
         }
     }
@@ -1616,6 +1643,11 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::FilmGrain
             | Target::LensFlares
             | Target::ShaderNotice
+            | Target::CameraReprojection
+            | Target::TurningRate
+            | Target::LateStart
+            | Target::SmallTurns
+            | Target::EdgeFill
             | Target::Lighting => {}
         }
     }
@@ -2322,6 +2354,23 @@ mod tests {
         assert_eq!(parse(s, "0"), Some(Some(0)));
         assert_eq!(parse(s, "1"), Some(Some(1)));
         assert_eq!(parse(s, "boost"), None);
+    }
+
+    #[test]
+    fn camera_reprojection_switched_on_is_the_middle_one() {
+        let s = SETTINGS.iter().find(|s| s.key == "camera_reprojection").expect("the option");
+        for (text, want) in [("off", 0), ("0", 0), ("low", 1), ("on", 2), ("1", 2), ("medium", 2), ("high", 3)] {
+            assert_eq!(parse(s, text), Some(Some(want)), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_turning_rate_is_the_nearest_step() {
+        let s = SETTINGS.iter().find(|s| s.key == "turning_rate").expect("the option");
+        for (text, want) in [("off", 0.0), ("0", 0.0), ("50%", 50.0), ("50", 50.0), ("73 %", 75.0), ("100", 100.0), ("200", 100.0)] {
+            assert_eq!(parse(s, text).flatten().map(|i| s.choices[i].value), Some(want), "{text}");
+        }
+        assert_eq!(parse(s, "fast"), None);
     }
 
     /// A width of the view from a file of 1.0.14 to 1.0.16, in percent, is the step next to it.

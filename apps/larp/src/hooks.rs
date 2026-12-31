@@ -1703,6 +1703,7 @@ extern "system" fn ingame_ticking(state: usize) -> usize {
     let _tick = larp_gpu::timeline::span(larp_gpu::timeline::TICK);
     // Before the drivers' own sleeps, which then go by the card alone.
     larp_gpu::frame::real::tick_begins();
+    larp_gpu::latetick::tick_begins();
     #[cfg(windows)]
     larp_hle::antilag::tick_start();
     larp_hle::reflex::tick_begin();

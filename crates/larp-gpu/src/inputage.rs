@@ -56,6 +56,8 @@ struct Window {
     to_card: Vec<u32>,
     reads: [Vec<u32>; 2],
     waited: Vec<u32>,
+    /// From when the title first asked for the view to when the card began its frame.
+    to_draw: Vec<u32>,
     left_out: u32,
 }
 
@@ -65,6 +67,8 @@ struct Age {
     last_tick: u64,
     tick: u64,
     built: u64,
+    /// Of the last ticks: their start, and when the view was first asked for in them.
+    views: VecDeque<(u64, u64)>,
     posted: VecDeque<u64>,
     /// The frame the submit thread is in, and what it slept for its flip event.
     current: u64,
@@ -106,6 +110,18 @@ impl Age {
                 self.posted.pop_front();
             }
         }
+    }
+
+    fn view_read(&mut self, tick: u64, at: u64) {
+        self.views.push_back((tick, at));
+        while self.views.len() > 2 * POSTED {
+            self.views.pop_front();
+        }
+    }
+
+    /// When the view of the frame the submit thread is in was first asked for; 0: not known.
+    fn looked(&self) -> u64 {
+        if self.current == 0 { 0 } else { self.views.iter().find(|v| v.0 == self.current).map_or(0, |v| v.1) }
     }
 
     fn submit_begins(&mut self) {
@@ -164,7 +180,7 @@ fn age() -> MutexGuard<'static, Option<Age>> {
 }
 
 /// Microseconds since the first look, never 0.
-fn now() -> u64 {
+pub(crate) fn now() -> u64 {
     static FIRST: OnceLock<Instant> = OnceLock::new();
     FIRST.get_or_init(Instant::now).elapsed().as_micros() as u64 + 1
 }
@@ -174,6 +190,15 @@ pub fn tick_begins() {
     let now = now();
     TICK.store(now, Relaxed);
     age().get_or_insert_with(Age::default).tick_begins(now);
+}
+
+/// The start of the tick the update thread is in, 0 outside one; and of the frame's at the present under way, 0: none is
+/// known. For [`crate::latecam`].
+pub(crate) fn tick() -> u64 {
+    TICK.load(Relaxed)
+}
+pub(crate) fn presenting() -> u64 {
+    PRESENTING.load(Relaxed)
 }
 
 /// That tick has returned.
@@ -247,6 +272,9 @@ pub fn read(what: Read) {
     let into = now().saturating_sub(tick);
     if let Some(age) = age().as_mut() {
         keep(&mut age.window.reads[what as usize], into);
+        if matches!(what, Read::View) {
+            age.view_read(tick, tick + into);
+        }
     }
 }
 
@@ -261,6 +289,22 @@ pub fn handed(slot: usize, sequence: u64, old_us: u64) {
         && let Some(age) = age().as_mut()
     {
         keep(&mut age.window.waited, old_us);
+    }
+}
+
+/// When the view of the frame the submit thread is in was first asked for, for [`began`]; 0: not known.
+pub(crate) fn looked() -> u64 {
+    age().as_ref().map_or(0, Age::looked)
+}
+
+/// The card began that frame's work `at`: until then a newer view could still have been drawn.
+pub(crate) fn began(looked: u64, at: u64) {
+    let after = at.saturating_sub(looked);
+    if looked != 0
+        && after <= MOST_US
+        && let Some(age) = age().as_mut()
+    {
+        keep(&mut age.window.to_draw, after);
     }
 }
 
@@ -285,6 +329,7 @@ fn text(window: &mut Window, cap: u32, generation: &str) -> Option<String> {
     let asleep = said(&mut window.asleep);
     let to_card = said(&mut window.to_card);
     let waited = said(&mut window.waited);
+    let to_draw = said(&mut window.to_draw);
     let frame = said(&mut window.frame);
     let [pad, view] = window.reads.each_mut().map(|times| said(times));
     let cap = if cap == 0 { "cap not known".to_owned() } else { format!("cap {cap}") };
@@ -292,7 +337,7 @@ fn text(window: &mut Window, cap: u32, generation: &str) -> Option<String> {
         "input age over {frames} frames, {cap}, {generation}: from the start of the game's tick to its present {to_present}, \
          asleep before that present {asleep}; to the card's end of the picture {to_card}; a frame {frame}; into the \
          tick the game first reads a pad after {pad} and first asks for the view after {view}; a new pad reading had \
-         waited {waited}; {} frames over a second left out",
+         waited {waited}; from the view's reading until the card begins the frame {to_draw}; {} frames over a second left out",
         window.left_out
     ))
 }
@@ -407,5 +452,22 @@ mod tests {
         assert!(said.contains("to its present 65.0 ms (95th percentile 65.0), asleep before that present 20.0 ms"), "{said}");
         assert!(said.contains("the card's end of the picture not known"), "{said}");
         assert!(said.contains("reads a pad after 1.5 ms") && said.contains("the view after not known"), "{said}");
+    }
+
+    /// A frame is drawn two ticks after its own: its view's age is by its own tick.
+    #[test]
+    fn a_view_goes_with_its_frame() {
+        let mut age = Age::default();
+        for (tick, view) in [(100, 130), (200, 260), (300, 310)] {
+            age.tick_begins(tick);
+            age.view_read(tick, view);
+            age.frame_built();
+            age.frame_posted(0);
+        }
+        assert_eq!(age.looked(), 0);
+        age.submit_begins();
+        assert_eq!(age.looked(), 130);
+        age.submit_begins();
+        assert_eq!(age.looked(), 260);
     }
 }

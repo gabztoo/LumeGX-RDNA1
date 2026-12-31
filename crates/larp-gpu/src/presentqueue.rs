@@ -311,6 +311,12 @@ impl PresentQueue {
         self.graphics_after_of(&self.free, value)
     }
 
+    /// Whether they have been read for the last time by now.
+    pub(crate) fn is_given_back(&self, value: u64) -> bool {
+        // SAFETY: our fence.
+        unsafe { self.free.GetCompletedValue() >= value }
+    }
+
     /// Whether every list has run within `most`; one more signal says so for the
     /// presents behind them too.
     pub(crate) fn drained(&self, most: std::time::Duration) -> bool {
