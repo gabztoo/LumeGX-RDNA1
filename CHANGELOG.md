@@ -5,23 +5,72 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
-### Launcher
+### Launcher 4.0.0
 
-#### Changed
-- **Five tabs in place of nine: Home, Graphics, Controls, Game and More.** Quality and Display are under Graphics; Tools, Achievements, Community and Advanced are under More. PLAY stands along the top of every page. `Ctrl+1` to `Ctrl+5` open the tabs, `Ctrl+Page Up` and `Ctrl+Page Down` go through all pages.
-- **Home has the settings changed most in one list**, frame generation among them.
-- **Home names what is missing, and its button gets it.** Without a game folder or the Direct3D 12 Agility SDK the button says *Browse* or *Get it* in place of PLAY; the PLAY of the other pages carries a mark and does the same.
-- **Game is the folder, the status and the console.** The status is one line once everything is there, and opens to the rest. Discord, the music's volume and hiding the window are under More > Tools, which begins with the saves and the logs. More opens on Achievements.
-- **Quality shows a setting only where it does something**: sharpening with an upscaler, the FSR version with FSR, the rate with MVFG. *Keep F10* is now called *As set in the game*.
-- **The bottom bar says how things stand**: the graphics card, the version or a new one, and whether something is missing or the game is running.
+The launcher's window is new throughout (by icy), on the Controls page and the shorter list of tabs by Ticklect.
 
 #### Added
-- **Controls shows the keyboard, the mouse, an Xbox controller and a DualSense, with every button to change.** Click a key or a button on the picture, or press it. Dead zones and stick sensitivity are set per controller, and layouts can be saved by name. A change is saved as it is made, with nothing to apply. An Xbox controller and a DualSense both light up on the picture as they are pressed. The keyboard's keys go to `controls.ini` as before, a controller's to `gamepads.ini` beside it, which larp reads when the game starts. The options that were on the page are under Game options.
+
+**Finding and changing settings**
+- **A search for every setting.** Press `/` or `Ctrl+K`, or just start typing. It takes plain words ("laggy", "stick drift"), forgives a slip of the finger, and the setting can be changed right there with the arrow keys.
+- **Pinned settings on the side panel, on every page.** Almost any setting can be pinned. Hold one and drag it to another place, or move it with `Alt` and the arrow keys. A pinned setting's menu stays open while you try its choices. A new install starts with six of them; an update leaves yours as they are.
+- **Undo.** A change can be taken back from the page's corner for some seconds, or with `Ctrl+Z`; `Ctrl+Y` brings it back.
+- **Tooltips that explain**: what a setting does, when it helps and what it costs, in short lines. That goes for each upscaler, both of HelixSR's networks, *Sharpening*, *Real frame cap* and the consoles too.
+- **Keys**: `Alt+1` to `Alt+7` or `Ctrl+1` to `Ctrl+7` for the pages, `Shift+Enter` for PLAY, `N` for the newest note; `?` lists them.
+
+**Presets and profiles**
+- **Optimized, Balanced and High Quality side by side**, with the one recommended for this PC and what each would change. Nothing changes until one is applied. They are a starting point, not a promise of a frame rate.
+- **Profiles of your own**: up to 30 sets of settings, saved by name.
+- **A history of the last 25 changes**, with a way back to each.
+- **Ratings and presets are files** (`LumeVista.ratings.json` and `LumeVista.presets.json` beside the launcher). Newer ones are fetched. One you changed yourself is left alone, whatever its revision, until you delete it.
+
+**Your PC and the game's files**
+- **Your PC** rates the card, the processor and the memory, and looks at the driver, ReBAR, the drive, the page file, the memory in use and its speed (XMP, EXPO or DOCP off), a single stick of memory, power saving, the card's slot, memory integrity and Windows Defender. Each line says why it is looked at and what can be done. None of them keeps the game from starting, and what cannot be read is not guessed.
+- **A card LumeGX does not run on is told what it lacks**, and where a newer driver is the cure, which one.
+- **Components** lists what the game needs and what is optional: what each is, where it is and where it comes from. What is missing is fetched or repaired from its row, and a download under way can be cancelled there.
+- **A window of its own to choose the game's folder.** The folder that holds the game is marked and picked by itself, and one without the game cannot be taken by mistake.
+
+**Controls**
+- **The keyboard, the mouse, an Xbox controller and a DualSense as pictures, with every button to change.** Click a key or a button, or press it. Dead zones and stick sensitivity are set per controller, and layouts can be saved by name. The keyboard's keys go to `controls.ini` as before, a controller's to `gamepads.ini` beside it, which larp reads when the game starts.
+
+**Look and sound**
+- **Three themes: Original, Cyber noir and Icy**, each painted through the whole day and moving. The light goes by the clock or by a slider, and the car comes in six paints. The movement can be turned off, or left on in the background.
+- **A New Year's Eve** for each theme, with fireworks and a greeting in the launcher's language.
+- **Seven new songs**, which can be stepped through and left out one by one. The volume is beside the speaker.
+- **A UI scale from 80 to 150 %** (*Tools*).
+- **Thirty more languages, forty in all**, among them Arabic, Farsi, Hebrew and Urdu in a window that reads from the right. The new ones are translated by machine and not yet read by native speakers: corrections are welcome.
+
+#### Changed
+- **Seven tabs: Home, Game, Graphics, Tools, Controls, Achievements and Community.** Each setting has one place. *Display* and *Quality* are on *Graphics*, what was under *Advanced* is on *Graphics*, *Game* and *Tools*, and what is seldom needed is behind a row that opens more.
+- **PLAY is in the middle of the bottom bar, on every page.** To its left are the settings in use, to its right whether the game is ready, the version and an update there is. When something is missing, PLAY's place says what, and a press on it starts the fix.
+- **What the first start still needs is listed beside *Components***, in order and each with its button: the game's folder, the LumeGX Compatibility Layer, the DirectX, FSR and DLSS files, and then what is optional. Each step keeps its place and gets a tick when it is done, and a download shows how far it is right there. The list only comes when something needed is missing, and no window is in the way of a look around meanwhile.
+- **The *Graphics* page is shorter**: the card's and the processor's settings stand two beside each other, and what there is to know of a choice is in its "?" or under the lists instead of between them.
+- **Upscaling is one panel**: *Off*, *DLSS*, *FSR* and *XeSS* as buttons, and under them the modes and the render size's slider, which are the same for all three. Changing the upscaler keeps the size.
+- **FSR's version is switched in the upscaling list**, as Model E and Preset K are: AMD's FSR 3.1, or HelixSR's community port of FSR 4.1 on cards AMD doesn't offer FSR 4 on. That comes as *4.1 Lite* and, for the RX 5000, 6000 and 7000, *4.1 Full*: AMD's whole network, sharper and more demanding. One download brings both.
+- **Frame generation is a short list**: FSR, DLSS, XeSS or HelixSR, each with its rates as buttons beside it, or a switch where it only does 2×, and MVFG with its slider under it. One whose files are missing is gray, with *Get it* beside it.
+- **What there is to say is a note in the corner**, with a button that does something about it. "Installed" waits until you are back at the PC, then goes by itself. A window asks only where an answer is needed.
+- **The launcher can be updated without waiting for a release of the game.** Its own releases are offered under *Updates* on *Game*, checked by their SHA-256. An update of the game still brings its own launcher.
+- **A launcher alone in a folder can fetch LumeGX.** An install or an update that fails or is cut short leaves the folder as it was, to be tried again. The launcher itself is replaced in one step, also while it runs, so a power cut never leaves the folder without one (on a drive without hard links it still takes two).
+- **While the game runs the launcher keeps out of its way**: the music fades and the sound device is closed, and the hidden window draws nothing and gives its memory back.
+- ***Make every pipeline at the menu* is on** for a new install and after a reset: a longer first start, and less left to make while you play. A choice already made is kept.
+- ***Keep F10* is now called *F10 menu setting*, and shows its value.**
+- **"Automatic" and "Default" say what they come to.** *Output resolution* shows the size the console chosen gives, *Streaming budget* the MB for this card, and *World detail* that it goes with *Draw distance*. *FSR default* sharpening was none at all: it is now just *Off*.
+- **The launcher is called just that.** *Vista* is gone from the window's title and the texts. The files it keeps have their old names, so backups and settings stay where they are.
+- **Automated logs ask first where to go**, still only after your yes, and PLAY still stops them at once. The launcher reads a small notice page that says which logs are wanted; one not taken now is kept and offered again later. A build that is given no notice page (`LUMEGX_LOGS_URL`) has no automated logs.
+- **Automated logs carry a short summary and no log twice.** `summary.json` holds a few facts: the run, the card and driver, the settings that are not the default, the speed, the commonest warnings, the mods that loaded with their versions and those that did not and, of a crash, its kind and place and the names of other programs' files that were in the game. It holds no path and no user or computer name, and of `settings.ini` only the game's own settings with values the game knows. It goes with the question whether the logs are wanted, so it is sent also where they are not. When RDNative is removed, the last session's logs say so.
+- **Automated logs are far smaller.** The play logs go as columns, which packs to well under half and is checked to give the log back to the byte, or the plain text is sent. A session that ended in order is thinned first; a crash or a freeze is sent with every line. The log on your disk and *Save logs as ZIP* are not changed.
+- **Automated logs take the logs of mods and other programs along again**, as they run with the game and can show what affected it: those in `logs` and in the folders of mods that were written since the session began, the newest five, each shortened to 100 KB at most. Your Windows user and computer names are taken out of them too. *Save logs as ZIP* has every log in `logs`, whole, as before.
 
 #### Removed
-- **The generated pictures** on Home, beside the settings, on Community and on the achievements in the launcher. Without a connection a game put in Steam has Steam's plain tile until the store's own pictures are fetched.
+- **The generated pictures** beside the settings, on Community and on the achievements. Without a connection a game put in Steam has Steam's plain tile until the store's own pictures are fetched.
 
+#### Fixed
+- **PLAY starts what the launcher shows.** With the game's `data` folder put in from another install, the settings in it could stay in force without a word: *FSR* was shown, and the game ran its own upscaler. A value of F10's that the launcher has no choice for still stays.
+- **Your own keys are no longer lost** when a key is changed while another keyboard scheme is chosen: they are kept beside `controls.ini`, and *Custom* has the last ones back. Earlier ones are never overwritten: the latest are in the editor's list of layouts, by their date.
+- **A script of yours in the folder stays.** One named `launcher.ps1`, `install-deps.ps1` or `install-deps.cmd` was taken for an old launcher's and deleted at the start.
 - **A controller's layout counts with `SDL3.dll` too.** With that optional file in `bin`, larp read the controller through it and passed the changed buttons and dead zones by.
+- **The Chinese names in the game's list of languages are readable.** They were boxes unless the launcher itself was in Chinese or its own list had been opened.
+- **Community no longer says "Partial refresh" after every check.** It asked GitHub each time for a repository that is gone, and compared the forks' branches with nothing new again each time. Now it goes on where it left off.
 
 ## [1.0.17] - 2026-12-28
 

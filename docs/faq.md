@@ -83,7 +83,7 @@ Check that `Larp\game-dir.txt` points to the folder containing `game_scarlett_ma
 ---
 
 ### 11. How do I get ReBAR (Resizable BAR)?
-With it the game writes straight into the graphics card's memory. It is optional: the game runs without it too. The launcher's **Game** page shows under **Status** whether the last session had it, and what is missing if not. It needs:
+With it the game writes straight into the graphics card's memory. It is optional: the game runs without it too. The launcher says under **Your PC**, on its side panel, whether the last session had it, and what is missing if not. It needs:
 1. **Resizable BAR** (AMD: **Smart Access Memory**) on in the BIOS, with a card that has it. NVIDIA cards before the RTX 30 and AMD cards before the RX 5000 may not.
 2. A **recent graphics driver**, with Resizable BAR on there too. On the RX 5000 the driver may also need the registry value named in the [README](../README.md#running-on-an-rx-5700-xt).
 3. **Windows 10, and Windows 11 before 24H2, only: Developer Mode** on in Windows' settings (the launcher has a button that opens them). It is a developer setting for the whole of Windows and also lets it install apps from outside the Store, so turn it on only if you are fine with that. Windows 11 24H2 and later do not need it. On the older versions it works for some players; we have not tested it there ourselves.
