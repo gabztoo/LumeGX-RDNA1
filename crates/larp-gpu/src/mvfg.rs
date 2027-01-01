@@ -97,6 +97,7 @@ const CLEAN: usize = 15;
 const F_DEPTH_INVERTED: u32 = 1;
 const F_SHOW_B: u32 = 4;
 const F_BARE: u32 = 512;
+const F_APART: u32 = 8_388_608;
 const F_CAMERA: u32 = 1024;
 const F_OLDER: u32 = 16384;
 const F_CURVE: u32 = 65536;
@@ -330,6 +331,8 @@ pub(crate) struct Frame<'a> {
     /// The picture without the title's interface, where that is drawn into it ([`crate::hudless`]), in the same state:
     /// the frames are generated from it, and the interface goes over them where it is in `picture`.
     pub hudless: Option<&'a ID3D12Resource>,
+    /// The title's interface is on a plane of its own: `picture` has none of it.
+    pub apart: bool,
     pub outputs: &'a [ID3D12Resource],
     /// Their moments, 0 the picture before and 1 this one; `None`: at even steps.
     pub phases: Option<&'a [f32]>,
@@ -391,7 +394,7 @@ fn caught<T>(make: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
 fn passes(device: &ID3D12Device, hdr: bool) -> Result<&'static Shared, String> {
     let shared = shared(device)?;
     if hdr {
-        let make = || (RESOLVE..PASSES).map(|pass| pipeline(device, &shared.root, pass, true, false)).collect();
+        let make = || side_by_side(device, &shared.root, RESOLVE..PASSES, true);
         shared.hdr.get_or_init(|| caught(make)).as_ref().map_err(Clone::clone)?;
     }
     Ok(shared)
@@ -440,6 +443,31 @@ pub(crate) fn ready(format: DXGI_FORMAT) -> bool {
 /// Whether `make` has run on its thread, or could not; begun by the first call.
 fn made_aside(aside: &'static crate::fgaside::Aside<bool, ()>, hdr: bool, make: impl FnOnce() -> Option<()> + Send + 'static) -> bool {
     matches!(aside.ask(hdr, make), crate::fgaside::Asked::Done(_))
+}
+
+/// [`pipeline`] of each of `passes`, on a thread each: the longest sets the time, not the sum, and until they are there no
+/// frame is generated. The threads have the priority of the one that asks.
+fn side_by_side(
+    device: &ID3D12Device,
+    root: &ID3D12RootSignature,
+    passes: std::ops::Range<usize>,
+    hdr: bool,
+) -> Result<Vec<ID3D12PipelineState>, String> {
+    use windows::Win32::System::Threading::{GetCurrentThread, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY};
+    // SAFETY: a plain call on our own thread.
+    let priority = THREAD_PRIORITY(unsafe { GetThreadPriority(GetCurrentThread()) });
+    std::thread::scope(|s| {
+        let running: Vec<_> = passes
+            .map(|pass| {
+                s.spawn(move || {
+                    // SAFETY: as above.
+                    let _ = unsafe { SetThreadPriority(GetCurrentThread(), priority) };
+                    pipeline(device, root, pass, hdr, false)
+                })
+            })
+            .collect();
+        running.into_iter().map(|t| t.join().unwrap_or_else(|_| Err("a panic as a pass was made".to_owned()))).collect()
+    })
 }
 
 fn pipeline(device: &ID3D12Device, root: &ID3D12RootSignature, pass: usize, hdr: bool, lens: bool) -> Result<ID3D12PipelineState, String> {
@@ -577,10 +605,7 @@ impl Shared {
             (root, views)
         };
         let started = std::time::Instant::now();
-        let mut pipelines = Vec::with_capacity(PASSES);
-        for pass in 0..PASSES {
-            pipelines.push(pipeline(device, &root, pass, false, false)?);
-        }
+        let pipelines = side_by_side(device, &root, 0..PASSES, false)?;
         tracing::info!(ms = started.elapsed().as_millis() as u64, "MVFG frame generation: {PASSES} passes compiled");
         // SAFETY: plain queries of a live heap and device.
         unsafe {
@@ -841,6 +866,9 @@ impl Context {
         }
         if hudless.is_some() {
             flags |= F_BARE;
+        }
+        if f.apart || hudless.is_some() {
+            flags |= F_APART;
         }
         // Its way from each frame to the other.
         let way = f.camera.and_then(|c| Way::new(&c[1]));
@@ -1336,6 +1364,8 @@ mod scatter {
         let image = texture_desc([W as u32, H as u32], format, uav);
         let dilated = resource(D3D12_HEAP_TYPE_DEFAULT, &image, dest);
         let level = resource(D3D12_HEAP_TYPE_DEFAULT, &image, written);
+        // (The levels after it are other textures, as in a context: what goes with a texel is kept in the next one.)
+        let next = resource(D3D12_HEAP_TYPE_DEFAULT, &image, written);
         let keys = resource(D3D12_HEAP_TYPE_DEFAULT, &buffer(W * H * 4, uav), D3D12_RESOURCE_STATE_COMMON);
         let up = resource(D3D12_HEAP_TYPE_UPLOAD, &buffer(pitch * H, none), D3D12_RESOURCE_STATE_GENERIC_READ);
         let back = resource(D3D12_HEAP_TYPE_READBACK, &buffer(pitch * H, none), dest);
@@ -1375,7 +1405,7 @@ mod scatter {
                 device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&empty), slot(at));
             }
             for at in SRVS..TABLE {
-                let of = if at == SRVS { &dilated } else { &level };
+                let of = if at == SRVS { &dilated } else if at == SRVS + 2 { &level } else { &next };
                 device.CreateUnorderedAccessView(of, None::<&ID3D12Resource>, Some(&texture_view), slot(at));
             }
             device.CreateUnorderedAccessView(&keys, None::<&ID3D12Resource>, Some(&keys_view), slot(SRVS + 1));
@@ -1645,6 +1675,7 @@ mod card {
                             Given::Bare => Some(&made[3].0),
                             Given::BareFromTheSecond => (bar == 116).then_some(&made[3].0),
                         },
+                        apart: false,
                         // (The first frame may have none: only kept.)
                         outputs: if phases.is_some() && bar == 100 { &[] } else { &outputs },
                         phases,
@@ -1833,6 +1864,7 @@ mod card {
                                     vectors: &made[2].0,
                                     picture: &made[0].0,
                                     hudless: None,
+                                    apart: false,
                                     outputs: std::slice::from_ref(&output),
                                     phases: Some(std::slice::from_ref(&at)),
                                     bars: if told { bar } else { 0 },
