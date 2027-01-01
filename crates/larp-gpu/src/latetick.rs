@@ -209,9 +209,9 @@ impl Hold {
         self.spare += (spare - self.spare) * 0.3;
         self.off += ((spare - self.spare).abs() - self.off) * 0.1;
         // What stays in line evens out frames that take longer than others.
-        let reserve = (0.08 * self.each + 1.5 * self.off).clamp(3_000.0, 0.4 * self.each.max(7_500.0));
+        let reserve = self.off.clamp(1_500.0, 0.4 * self.each.max(7_500.0));
         let over = self.spare - reserve;
-        self.by = if over > 0.0 { (0.08 * over).min(0.04 * self.each) } else { (0.3 * over).max(-0.25 * self.each) };
+        self.by = if over > 0.0 { (0.2 * over).min(0.06 * self.each) } else { (0.45 * over).max(-0.25 * self.each) };
         for (sum, of) in self.sums.iter_mut().zip([1.0, 0.0, line, idle, long]) {
             *sum += of;
         }
