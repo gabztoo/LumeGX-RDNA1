@@ -11658,6 +11658,13 @@ impl Host {
         }
     }
 
+    /// How long the card has had nothing of ours to run, until now ([`CARD_CLOCK_US`]).
+    pub(crate) fn dry_for(&self) -> std::time::Duration {
+        let Some(clock) = self.card_clock() else { return std::time::Duration::ZERO };
+        let state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.none.map_or(std::time::Duration::ZERO, |(since, _)| since.elapsed())
+    }
+
     /// Whether the graphics queue has run every submission sent to it so far.
     pub(crate) fn graphics_idle(&self) -> bool {
         // SAFETY: a plain query.

@@ -3345,7 +3345,7 @@ pub(crate) fn show_in_place(host: &Host) -> bool {
     p.how = How::Placed;
     let took = p.show(host, &due);
     p.how = How::Clock;
-    placed_call(took, step);
+    placed_call(took, step, host.dry_for());
     p.tally();
     p.mark_place();
     true
@@ -3353,13 +3353,17 @@ pub(crate) fn show_in_place(host: &Host) -> bool {
 
 /// A Present at a picture's place took `took`, with the title's submissions held and the
 /// pictures `step` apart: where
-/// that is long again and again the pictures go by the clock for a while.
-fn placed_call(took: Duration, step: Duration) {
+/// that is long again and again the pictures go by the clock for a while. Only the time the
+/// card stood `dry` counts, with nothing left to run: before that the call waited for the card
+/// itself and cost the title nothing. (17 to 23 real frames a second on an RX 5700 XT, the card
+/// 99% busy: calls of 35 to 75 ms, and by the clock the pictures then came in pairs with gaps
+/// of 90 ms.)
+fn placed_call(took: Duration, step: Duration, dry: Duration) {
     let us = took.as_micros() as u64;
     PLACED_CALLS.fetch_add(1, Relaxed);
     PLACED_CALLED_US.fetch_add(us, Relaxed);
     PLACED_CALLED_MOST_US.fetch_max(us, Relaxed);
-    let Some(left) = held(&fgplace::CALLS).took(Instant::now(), took, step) else { return };
+    let Some(left) = held(&fgplace::CALLS).took(Instant::now(), took.min(dry), step) else { return };
     let (last, rest) = (format_args!("{:.1}", took.as_secs_f64() * 1e3), left.rest.as_secs());
     if left.first {
         tracing::info!(last_ms = last, rest, "frame generation: Present was held for long; the pictures go by the clock for so many seconds");

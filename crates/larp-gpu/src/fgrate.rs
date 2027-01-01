@@ -62,12 +62,13 @@ impl Rate {
         }
     }
 
-    /// The most pictures it shows to one frame. A target is held down to about 15 of the
-    /// title's frames a second; below, there is too little to make pictures from.
+    /// The most pictures it shows to one frame. A target of 30 is held down to 10 of the title's
+    /// frames a second. With two to a frame it was held to 15 alone, and in heavy places, at 14 to
+    /// 17 uneven ones, 30 became 27 or 28.
     pub(crate) fn most(self) -> u32 {
         match self {
             Rate::Tenths(n) => n.div_ceil(10),
-            Rate::Target(n) => n.div_ceil(15),
+            Rate::Target(n) => n.div_ceil(10),
         }
         .clamp(2, MOST as u32)
     }
@@ -209,7 +210,7 @@ mod tests {
             assert_eq!(Rate::unpacked(Rate::packed(rate)), rate);
         }
         assert_eq!([0.2, 1.5, 30.0].map(|v| Rate::of(v).unwrap().to_string()), ["1.2x", "2.5x", "auto 30"]);
-        assert_eq!([0.1, 1.5, 2.9, 30.0, 40.0, 60.0].map(|v| Rate::of(v).unwrap().most()), [2, 3, 4, 2, 3, 4]);
+        assert_eq!([0.1, 1.5, 2.9, 30.0, 40.0, 60.0].map(|v| Rate::of(v).unwrap().most()), [2, 3, 4, 3, 4, 4]);
     }
 
     /// Every multiplier shows that many pictures, each the same step on from the one before.
@@ -276,6 +277,25 @@ mod tests {
         }
     }
 
+    /// Heavy places: 13 to 17 uneven frames a second, and 30 shown in every stretch of three seconds.
+    #[test]
+    fn a_target_of_30_is_held_in_heavy_places() {
+        for rate in [13.0, 14.0, 15.0, 17.0] {
+            let mut steps = Steps::new();
+            let (mut time, mut shown) = (0.0, 0);
+            for n in 0..3000u32 {
+                let frame = 1e3 / rate * (1.0 + 0.3 * (f64::from(n * n % 101) / 50.0 - 1.0));
+                shown += steps.next(Rate::Target(30), ms(frame)).len();
+                time += frame;
+                if time > 3000.0 {
+                    let fps = f64::from(shown) / time * 1e3;
+                    assert!((29.0..31.0).contains(&fps), "{rate}: {fps:.1}");
+                    (time, shown) = (0.0, 0);
+                }
+            }
+        }
+    }
+
     /// A title at the target or over it gets no generated pictures.
     #[test]
     fn a_title_fast_enough_is_shown_as_it_is() {
@@ -306,7 +326,7 @@ mod tests {
     }
 
     /// The target is met in even steps; how many are the title's own goes by the two rates. What a late frame
-    /// does to that is for the steps to say; from 15 to 30 it does nothing.
+    /// does to that is for the steps to say; from 15 to 30 most stay the title's own.
     #[test]
     fn what_a_steady_cap_gives_with_a_target() {
         for target in [30, 40, 60] {
@@ -319,7 +339,7 @@ mod tests {
                 match (cap, target) {
                     (25, 30) => assert!((own - 5.0).abs() < 0.1, "{own}"),
                     (20, 30) => assert!((own - 10.0).abs() < 0.1, "{own}"),
-                    (15, 30) => assert!((own - 15.0).abs() < 0.1 && (late.1 - 15.0).abs() < 0.1, "{own}"),
+                    (15, 30) => assert!((own - 15.0).abs() < 0.1 && late.1 > 12.0, "{own}, {}", late.1),
                     (20, 40) => assert!((own - 20.0).abs() < 0.1, "{own}"),
                     _ => {}
                 }
