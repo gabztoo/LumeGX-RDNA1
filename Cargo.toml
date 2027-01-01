@@ -20,9 +20,15 @@ larp-shader = { path = "crates/larp-shader" }
 larp-formats = { path = "crates/larp-formats" }
 larp-pipeline = { path = "crates/larp-pipeline" }
 larp-game = { path = "crates/larp-game" }
+larp-native = { path = "crates/larp-native" }
 larp-tracy = { path = "crates/larp-tracy" }
 larp-net = { path = "crates/larp-net" }
 larp-achievements = { path = "crates/larp-achievements" }
+lgx-gpu = { path = "crates/lgx-gpu" }
+lgx-gpu-common = { path = "crates/lgx-gpu-common" }
+lgx-isa = { path = "crates/lgx-isa" }
+lgx-present = { path = "crates/lgx-present" }
+lgx-vk = { path = "crates/lgx-vk" }
 
 # External crates
 anyhow = "1.0.104"

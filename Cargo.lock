@@ -179,6 +179,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "arc-swap"
+version = "1.9.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "84a22b5d51209f6de83d37a0b33d320acb8da88823e42a94c075140708f032a5"
+dependencies = [
+ "rustversion",
+]
+
+[[package]]
 name = "arrayvec"
 version = "0.7.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1372,10 +1381,12 @@ dependencies = [
  "larp-gpu",
  "larp-hle",
  "larp-loader",
+ "larp-native",
  "larp-net",
  "larp-pe",
  "larp-shader",
  "larp-tracy",
+ "lgx-gpu",
  "lzma-rust2",
  "memchr",
  "mimalloc",
@@ -1431,17 +1442,22 @@ dependencies = [
  "cc",
  "larp-core",
  "larp-formats",
+ "larp-native",
  "larp-net",
  "larp-pe",
  "larp-pipeline",
  "larp-shader",
  "larp-tracy",
+ "lgx-gpu-common",
+ "lgx-isa",
+ "lgx-present",
  "memchr",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
  "tracing",
  "windows",
+ "windows-core",
  "windows-sys 0.61.2",
  "zlib-rs",
 ]
@@ -1450,6 +1466,7 @@ dependencies = [
 name = "larp-hle"
 version = "0.1.0"
 dependencies = [
+ "ash",
  "blake3",
  "larp-achievements",
  "larp-core",
@@ -1459,6 +1476,10 @@ dependencies = [
  "larp-loader",
  "larp-pe",
  "larp-tracy",
+ "lgx-gpu",
+ "lgx-gpu-common",
+ "lgx-present",
+ "lgx-vk",
  "libdeflate-sys",
  "opus-pure",
  "tracing",
@@ -1502,6 +1523,14 @@ dependencies = [
  "thiserror 2.0.21",
  "tracing",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "larp-native"
+version = "0.1.0"
+dependencies = [
+ "larp-core",
+ "tracing",
 ]
 
 [[package]]
@@ -1560,6 +1589,73 @@ name = "lazy_static"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
+
+[[package]]
+name = "lgx-gpu"
+version = "0.1.0"
+dependencies = [
+ "ash",
+ "blake3",
+ "larp-core",
+ "larp-formats",
+ "larp-game",
+ "larp-native",
+ "larp-shader",
+ "lgx-gpu-common",
+ "lgx-isa",
+ "lgx-present",
+ "lgx-vk",
+ "thiserror 2.0.21",
+ "tracing",
+ "windows",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "lgx-gpu-common"
+version = "0.1.0"
+dependencies = [
+ "larp-core",
+ "larp-tracy",
+ "tracing",
+ "windows",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "lgx-isa"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "larp-shader",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "lgx-present"
+version = "0.1.0"
+dependencies = [
+ "larp-core",
+ "larp-tracy",
+ "thiserror 2.0.21",
+ "tracing",
+ "windows",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "lgx-vk"
+version = "0.1.0"
+dependencies = [
+ "arc-swap",
+ "ash",
+ "blake3",
+ "larp-shader",
+ "lgx-isa",
+ "thiserror 2.0.21",
+ "tracing",
+ "windows-sys 0.61.2",
+]
 
 [[package]]
 name = "libc"

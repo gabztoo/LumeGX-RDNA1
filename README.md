@@ -30,7 +30,6 @@ developer or publisher.
 | **[Controls, Mouse & Keyboard, DualSense & Mods](docs/controls-and-input.md)** | Raw Input mouse capture, default PC GTA keys, custom [`controls.example.ini`](docs/controls.example.ini), native DualSense USB/BT, `mods\` loader |
 | **[Community FAQ (Q&A)](docs/faq.md)** | Why RAM/FPS is better (UMA), Ray Tracing & resolution defaults, 5–10 min 8 GB crash fix, Profile Inspector `victory.exe` mistake, building from source |
 | **[CLI & Environment Variables Reference](docs/environment-variables.md)** | Every `larp.exe` command and `LARP_*` environment switch, the RDNA 1 ones included |
-| **[RDNative Graphics API (experimental)](docs/rdnative.md)** | A separate closed-source program for RX 5000 cards that the launcher can download: getting it, turning it off, removing it |
 | **[RX 5700 XT GPU hang log](docs/rx5700xt-records-hang.md)** | The 18 runs that found and fixed the `DXGI_ERROR_DEVICE_HUNG` in draws of mesh records |
 | **[Mesh records cost on the RX 5700 XT](docs/plano-2026-12-08-mesh-records.md)** (pt-BR) | Measured runs play23–play40: where the frame's time goes and what each change gave |
 | **[Old Wolf v0.3.3 review](docs/oldwolf-v0.3.3-review.md)** | What an RX 580 fork of VIctory fixed, and what of it applies here |
@@ -275,17 +274,18 @@ build: it fetches 13 files of AMD's FidelityFX SDK. Without them the build warns
 ## Credits & License
 
 - **[VIctory](https://github.com/Marvisak/VIctory)** by Marvisak and contributors (`GPL-3.0-or-later`).
+- **[Mesa](https://www.mesa3d.org)** and its contributors, for RADV, which the Vulkan driver for RX 5000 cards in the releases is built from, with **DirectMesh** ([licenses](docs/lgxdrv-LICENSE.txt), MIT for the most part).
 - **[gamingwithhomie/larp](https://github.com/gamingwithhomie/larp)**, **[larp-amd](https://github.com/iceboerg00/larp-amd)** and **[larpcity/larp](https://github.com/larpcity/larp)** and their contributors.
 - **[larpcity/larp](https://github.com/larpcity/larp)**, c0ldpiston, for the fixes of FSR 3.1 frame generation round the player's car ([patches](patches/README.md)), MrHumanRebel, for the approach to compacting the textures' heaps, and its contributors, for the prompt icons that follow the device in use; with changed shaders of AMD's **[FidelityFX SDK](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK)** (`MIT`, see [NOTICE](NOTICE)).
 - **[clancy-larp](https://github.com/ka1qux/clancy-larp)** by ka1qux and contributors, for the fed heap in card memory, the streaming pause loan, the automatic device-removed data and the AVX2 form of the XMA sound's inverse transform (see [NOTICE](NOTICE)).
-- **[Darner](https://github.com/tyr0nsur/Darner)** and contributors (`GPL-3.0-or-later`) for DualSense HID, button prompts, `nv-profile`, HDR10, exposure, AMD `amdxc64` fixes, mouse and keyboard, Z-ROX controller hold, and the layout of the F10 menu, which follows its F1 menu (the colours are our own).
+- **[Darner](https://github.com/tyr0nsur/Darner)** and contributors (`GPL-3.0-or-later`) for DualSense HID, button prompts, `nv-profile`, HDR10, exposure, AMD `amdxc64` fixes, mouse and keyboard, Z-ROX controller hold, the layout of the F10 menu, which follows its F1 menu (the colours are our own), and the turn of a sound that begins while others are decoded (trustno1-coder).
 - **[Old Wolf](https://github.com/bymsec/victory-rx580)** (VIctory for the RX 580), reviewed for its fixes to cards without mesh shaders or ray tracing ([review](docs/oldwolf-v0.3.3-review.md)).
 - **[Larp-Navi](https://github.com/kazin1898/Larp-Navi)** by kazin1898 and contributors (`GPL-3.0-or-later`) for the PC version of MVFG frame generation (added there by Yve; see ps5-mvfg below), the XeSS upscaler, and the switches for vignette, film grain and lens flares (by DrinkYourKoolAid and gamingwithhomie).
 - **[ps5-mvfg](https://github.com/Swordpdf/ps5-mvfg)** (now ps5-fgng) by Swordpdf and contributors (`GPL-3.0-or-later`), the original of MVFG frame generation. Yve brought it to PC in Larp-Navi; SonicRaT, Ticklect and gabztoo developed it further in LumeGX.
 - **[AURIX RX](https://github.com/1Pinex/AURIX-RX)** (`GPL-3.0`) for the rule for light hair and the launcher profiles' memory limits and density steps.
-- **[PengVIn](https://git.gtahub.st/joshdude/PengVIn)** (`GPL-3.0`), after Hufflez's Linux build, for where the game chooses its PS5 Pro preset, and for the **LumeGX** row of the pause menu and its page in the game's Settings screen (see [NOTICE](NOTICE)).
+- **[PengVIn](https://git.gtahub.st/joshdude/PengVIn)** (`GPL-3.0`), after Hufflez's Linux build, for where the game chooses its PS5 Pro preset, for the **LumeGX** row of the pause menu and its page, and for the records of streamed textures in the Vulkan backend (see [NOTICE](NOTICE)).
 - **[VODKA](https://github.com/skuza-oss/vodka)** (`GPL-3.0`) for the far street lamps (PandaChanMan) and the reflections at the ultra quality (MarkPorohnja and others), and for where a moved texture is exchanged while the textures' heaps are compacted.
-- **[Mandy](https://git.gtahub.st/Mandy/Mandy)** (`GPL-3.0-or-later`) for keeping our frame generation off while OptiScaler generates frames, and for taking the raw mouse back from a plugin or overlay (see [NOTICE](NOTICE)).
+- **[Mandy](https://git.gtahub.st/Mandy/Mandy)** (`GPL-3.0-or-later`) for keeping our frame generation off while OptiScaler generates frames, for taking the raw mouse back from a plugin or overlay, and for the thread that makes the lighting's driver calls (see [NOTICE](NOTICE)).
 - **icyFri** for the study of graphics cards with little memory and the order of memory that comes from it.
 - **[VIda-LARP](https://github.com/Zelbrad/VIda-LARP)** (`GPL-3.0`) by Zelbrad for the even frame pacing: a frame after a late one is not made up for by a faster one.
 - **[Whiskey](https://github.com/nerofrizzy/Whiskey)** (`GPL-3.0`) by frizzynero for the sun's shadow tiles.
