@@ -16,61 +16,65 @@ use crate::amdgen::AmdGen;
 
 /// The host's answers, as the device and the system give them once.
 #[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct Caps {
+pub struct Caps {
     /// The adapter's PCI vendor and device id; `None` if the system does not
     /// name the adapter.
-    pub(crate) ids: Option<(u32, u32)>,
+    pub ids: Option<(u32, u32)>,
     /// An AMD card's generation by its device id (`crate::amdgen`).
-    pub(crate) amd_generation: Option<AmdGen>,
+    pub amd_generation: Option<AmdGen>,
     /// The user-mode driver version (`IDXGIAdapter::CheckInterfaceSupport`).
-    pub(crate) driver: Option<i64>,
+    pub driver: Option<i64>,
     /// The card's own memory and the system's budget of it for this
     /// process at the start, in bytes.
-    pub(crate) dedicated_memory: u64,
-    pub(crate) local_budget: u64,
+    pub dedicated_memory: u64,
+    pub local_budget: u64,
     /// Card memory the CPU maps (`D3D12_OPTIONS16.GPUUploadHeapSupported`:
     /// Resizable BAR on, a recent driver).
-    pub(crate) gpu_upload_heaps: bool,
+    pub gpu_upload_heaps: bool,
     /// A pipeline's depth bias set by a command (`D3D12_OPTIONS16.DynamicDepthBiasSupported`).
-    pub(crate) dynamic_depth_bias: bool,
+    pub dynamic_depth_bias: bool,
     /// One memory for the CPU and the card (`D3D12_FEATURE_ARCHITECTURE1`).
-    pub(crate) uma: bool,
-    pub(crate) cache_coherent_uma: bool,
+    pub uma: bool,
+    pub cache_coherent_uma: bool,
     /// The narrowest and widest waves (`D3D12_OPTIONS1`), if asked.
-    pub(crate) wave_lanes: Option<(u32, u32)>,
+    pub wave_lanes: Option<(u32, u32)>,
     /// Native 16-bit shader operations (`D3D12_OPTIONS4`).
-    pub(crate) native_half: bool,
+    pub native_half: bool,
     /// `D3D12_OPTIONS22.CreateByteOffsetViewsSupported` (`crate::byteviews`).
-    pub(crate) byte_offset_views: bool,
+    pub byte_offset_views: bool,
     /// `D3D12_OPTIONS3.BarycentricsSupported`.
-    pub(crate) barycentrics: bool,
+    pub barycentrics: bool,
     /// `D3D12_OPTIONS5.RaytracingTier` (0 if not asked).
-    pub(crate) raytracing_tier: i32,
+    pub raytracing_tier: i32,
     /// `D3D12_OPTIONS7.MeshShaderTier` (0 if not asked).
-    pub(crate) mesh_shader_tier: i32,
+    pub mesh_shader_tier: i32,
     /// The highest shader model up to 6.6 (0 if not asked).
-    pub(crate) shader_model: i32,
+    pub shader_model: i32,
     /// `D3D12_OPTIONS2.DepthBoundsTestSupported`.
-    pub(crate) depth_bounds: bool,
+    pub depth_bounds: bool,
     /// `D3D12_OPTIONS12.RelaxedFormatCastingSupported`.
-    pub(crate) relaxed_format_casting: bool,
+    pub relaxed_format_casting: bool,
     /// `D3D12_OPTIONS8.UnalignedBlockTexturesSupported`.
-    pub(crate) unaligned_blocks: bool,
+    pub unaligned_blocks: bool,
     /// `D3D12_OPTIONS.PSSpecifiedStencilRefSupported`: a pixel shader writes the stencil.
-    pub(crate) stencil_ref: bool,
+    pub stencil_ref: bool,
     /// `D3D12_OPTIONS.ResourceHeapTier` and `TiledResourcesTier` (0 if not
     /// asked).
-    pub(crate) resource_heap_tier: i32,
-    pub(crate) tiled_resources_tier: i32,
+    pub resource_heap_tier: i32,
+    pub tiled_resources_tier: i32,
     /// Presents the screen's refresh does not hold
     /// (`DXGI_FEATURE_PRESENT_ALLOW_TEARING`).
-    pub(crate) tearing: bool,
+    pub tearing: bool,
 }
 
 /// The maker of the card the title draws with (its PCI `VendorId`), 0 until the device is made.
 static VENDOR: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 /// Its own memory in MB, 0 until the device is made.
 static MEMORY_MB: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Bytes of the card held for a test (`LARP_TEST_CARD_HELD`, set by the layer that holds them
+/// before it reads its [`Caps`]): taken off the system's budget here.
+pub static HELD_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// The PCI `VendorId` of the card the title draws with; none before the device is made.
 pub fn card_vendor() -> Option<u32> {
@@ -117,7 +121,7 @@ fn card_words(name: &str, ids: Option<(u32, u32)>, driver: Option<i64>) -> Strin
 }
 
 /// `device`'s answer to `feature` in a `T`, if it gives one.
-pub(crate) fn ask<T: Default>(device: &ID3D12Device, feature: D3D12_FEATURE) -> Option<T> {
+pub fn ask<T: Default>(device: &ID3D12Device, feature: D3D12_FEATURE) -> Option<T> {
     let mut data = T::default();
     // SAFETY: a plain query into a structure of the size given.
     unsafe { device.CheckFeatureSupport(feature, (&raw mut data).cast(), size_of::<T>() as u32) }
@@ -127,7 +131,7 @@ pub(crate) fn ask<T: Default>(device: &ID3D12Device, feature: D3D12_FEATURE) -> 
 
 impl Caps {
     /// Asks `device` and its `adapter` once.
-    pub(crate) fn read(device: &ID3D12Device, adapter: Option<&IDXGIAdapter3>) -> Caps {
+    pub fn read(device: &ID3D12Device, adapter: Option<&IDXGIAdapter3>) -> Caps {
         // SAFETY: plain queries of live objects into our own structures.
         let desc = adapter.and_then(|a| unsafe { a.GetDesc1() }.ok());
         let ids = desc.as_ref().map(|d| {
@@ -159,7 +163,9 @@ impl Caps {
             .and_then(|a| {
                 let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
                 // SAFETY: as above.
-                unsafe { a.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info) }.ok().map(|()| crate::cardmem::without_held([info.Budget, 0])[0])
+                unsafe { a.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info) }
+                    .ok()
+                    .map(|()| info.Budget.saturating_sub(HELD_BYTES.load(std::sync::atomic::Ordering::Relaxed)))
             })
             .unwrap_or(0);
         let o1 = ask::<D3D12_FEATURE_DATA_D3D12_OPTIONS1>(device, D3D12_FEATURE_D3D12_OPTIONS1);
@@ -226,22 +232,22 @@ impl Caps {
     }
 
     /// An AMD card (`VendorId` 0x1002).
-    pub(crate) fn amd(&self) -> bool {
+    pub fn amd(&self) -> bool {
         self.ids.is_some_and(|(vendor, _)| vendor == 0x1002)
     }
 
     /// Mesh shaders at shader model 6.6 (translated mesh shaders need both).
-    pub(crate) fn mesh_shaders(&self) -> bool {
+    pub fn mesh_shaders(&self) -> bool {
         self.mesh_shader_tier != D3D12_MESH_SHADER_TIER_NOT_SUPPORTED.0 && self.shader_model >= D3D_SHADER_MODEL_6_6.0
     }
 
     /// Inline ray queries (ray tracing tier 1.1).
-    pub(crate) fn ray_queries(&self) -> bool {
+    pub fn ray_queries(&self) -> bool {
         self.raytracing_tier >= D3D12_RAYTRACING_TIER_1_1.0
     }
 
     /// Each capability by name, with its value as the log says it.
-    pub(crate) fn lines(&self) -> Vec<(&'static str, String)> {
+    pub fn lines(&self) -> Vec<(&'static str, String)> {
         let tier = |t: i32| if t == 0 { "none".to_owned() } else { format!("{}.{}", t / 10, t % 10) };
         let mb = |b: u64| format!("{} MB", b >> 20);
         vec![
@@ -271,7 +277,7 @@ impl Caps {
     }
 
     /// Says [`Caps::lines`], one `host can:` line each.
-    pub(crate) fn say(&self) {
+    pub fn say(&self) {
         VENDOR.store(self.ids.map_or(0, |(vendor, _)| vendor), std::sync::atomic::Ordering::Release);
         MEMORY_MB.store(self.dedicated_memory >> 20, std::sync::atomic::Ordering::Release);
         for (name, value) in self.lines() {
@@ -283,7 +289,7 @@ impl Caps {
 /// A switch of a host-dependent feature: `auto` (the default) takes the
 /// host's answer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Switch {
+pub enum Switch {
     Auto,
     Off,
     On,
@@ -292,7 +298,7 @@ pub(crate) enum Switch {
 impl Switch {
     /// `0`, `off`, `false`; `1`, `on`, `true`; anything else, or nothing,
     /// `auto`. Case and surrounding blanks do not count.
-    pub(crate) fn parse(text: Option<&str>) -> Switch {
+    pub fn parse(text: Option<&str>) -> Switch {
         match text.map(|t| t.trim().to_ascii_lowercase()).as_deref() {
             Some("0" | "off" | "false") => Switch::Off,
             Some("1" | "on" | "true") => Switch::On,
@@ -301,7 +307,7 @@ impl Switch {
     }
 
     /// The switch in environment variable `var`, `unset` where it is not set or blank.
-    pub(crate) fn from_env_or(var: &str, unset: Switch) -> Switch {
+    pub fn from_env_or(var: &str, unset: Switch) -> Switch {
         match std::env::var(var) {
             Ok(v) if !v.trim().is_empty() => Switch::parse(Some(&v)),
             _ => unset,
@@ -311,14 +317,14 @@ impl Switch {
 
 /// A feature chosen: whether it is on, and why, as the log says it.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Resolved {
-    pub(crate) on: bool,
-    pub(crate) why: String,
+pub struct Resolved {
+    pub on: bool,
+    pub why: String,
 }
 
 /// The feature that `switch` (of variable `var`) asks for, where the host
 /// `has` what it needs (`what`). `1` on a host without it stays off.
-pub(crate) fn resolve(var: &str, switch: Switch, has: bool, what: &str) -> Resolved {
+pub fn resolve(var: &str, switch: Switch, has: bool, what: &str) -> Resolved {
     let (on, why) = match (switch, has) {
         (Switch::Auto, true) => (true, format!("auto: the host has {what}")),
         (Switch::Auto, false) => (false, format!("auto: the host has no {what}")),
@@ -329,72 +335,10 @@ pub(crate) fn resolve(var: &str, switch: Switch, has: bool, what: &str) -> Resol
     Resolved { on, why }
 }
 
-/// The host-dependent features chosen here, from [`Caps`] and their switches.
-#[derive(Clone, Debug)]
-pub(crate) struct Features {
-    /// Buffers in card memory the CPU maps (GPU upload heaps,
-    /// `LARP_GPU_UPLOAD_HEAPS`): the lists' scratch chunks, the mapped
-    /// windows of title memory, the page directory of title memory by
-    /// address, the descriptor heaps' tables, and the fed graphics heap
-    /// with [`Features::fed_mapped`]. Off: each is in upload memory or fed
-    /// by copies.
-    pub(crate) gpu_upload: Resolved,
-    /// The title's graphics heap fed straight into card memory the CPU maps
-    /// (`LARP_FED_MAPPED`, `crate::perf_flags::fed_mapped`).
-    pub(crate) fed_mapped: Resolved,
-    /// Its switch: where it is not `0` the fed heap asks for such memory,
-    /// and a host without it says so (`host buffers:`).
-    pub(crate) fed_mapped_asked: bool,
-    /// The sun's shadow cascades share their pipelines, the depth bias set at the bind
-    /// (`LARP_DYNAMIC_DEPTH_BIAS`, `crate::pipeline::dynbias`).
-    pub(crate) dynamic_depth_bias: Resolved,
-}
-
-impl Features {
-    pub(crate) fn choose(caps: &Caps) -> Features {
-        // By the host unless switched (`0` or `1`): taken where it has such heaps, the copies through the copy
-        // queue elsewhere.
-        let bias = Switch::from_env_or("LARP_DYNAMIC_DEPTH_BIAS", Switch::Auto);
-        Self::choose_with(caps, Switch::from_env_or("LARP_GPU_UPLOAD_HEAPS", Switch::Auto), crate::perf_flags::fed_mapped(), bias)
-    }
-
-    /// [`Features::choose`] with the switches given.
-    fn choose_with(caps: &Caps, upload: Switch, fed: Switch, bias: Switch) -> Features {
-        let gpu_upload = resolve("LARP_GPU_UPLOAD_HEAPS", upload, caps.gpu_upload_heaps, "GPU upload heaps");
-        let fed_mapped = resolve("LARP_FED_MAPPED", fed, gpu_upload.on, "GPU upload heaps in use (LARP_GPU_UPLOAD_HEAPS)");
-        let dynamic_depth_bias = resolve("LARP_DYNAMIC_DEPTH_BIAS", bias, caps.dynamic_depth_bias, "dynamic depth bias");
-        Features { gpu_upload, fed_mapped, fed_mapped_asked: fed != Switch::Off, dynamic_depth_bias }
-    }
-
-    /// Tries on `device` what it says it can and players' systems may refuse: refused, it is off.
-    pub(crate) fn tried(mut self, device: &ID3D12Device) -> Features {
-        let bias = &mut self.dynamic_depth_bias;
-        if bias.on
-            && let Err(e) = crate::pipeline::dynbias::probe(device)
-        {
-            *bias = Resolved { on: false, why: format!("off: the host says it can, but refused a pipeline with it ({e})") };
-        }
-        self
-    }
-
-    /// Says each feature, one `host feature:` line each.
-    pub(crate) fn say(&self) {
-        said_resolved("buffers in card memory the CPU maps (LARP_GPU_UPLOAD_HEAPS)", &self.gpu_upload);
-        said_resolved("the fed graphics heap in card memory the CPU maps (LARP_FED_MAPPED)", &self.fed_mapped);
-        said_resolved("the sun's shadow cascades share their pipelines (LARP_DYNAMIC_DEPTH_BIAS)", &self.dynamic_depth_bias);
-        // The line the fed heap's switch said before it was chosen here.
-        tracing::info!(on = self.fed_mapped.on, "perf: the fed graphics heap in card memory the CPU maps (LARP_FED_MAPPED)");
-    }
-}
-
-fn said_resolved(label: &str, feature: &Resolved) {
-    tracing::info!("host feature: {label}: {}; {}", if feature.on { "on" } else { "off" }, feature.why);
-}
-
 /// Says a host-dependent feature chosen elsewhere (the translator's,
 /// mostly), with why: `var` where it is set, else `auto` and `host`, what
 /// the host has.
-pub(crate) fn said(label: &str, var: &str, on: bool, host: &str) {
+pub fn said(label: &str, var: &str, on: bool, host: &str) {
     let set = (!var.is_empty()).then(|| std::env::var(var).ok()).flatten().filter(|v| !v.trim().is_empty());
     let why = match set {
         Some(v) => format!("{var}={}", v.trim()),
@@ -432,30 +376,6 @@ mod tests {
         let forced = r(Switch::On, false);
         assert!(!forced.on);
         assert!(forced.why.starts_with("off: LARP_X=1 asked for it, but the host has no"));
-    }
-
-    #[test]
-    fn mapped_memory_follows_the_host_with_the_switches_unset() {
-        use Switch::{Auto, Off, On};
-        let rebar = Caps { gpu_upload_heaps: true, ..Caps::default() };
-        let f = Features::choose_with(&rebar, Auto, Auto, Auto);
-        assert!(f.gpu_upload.on && f.fed_mapped.on && f.fed_mapped_asked);
-        // Without the heaps the fed heap still asks, and is told no (as before).
-        let f = Features::choose_with(&Caps::default(), Auto, Auto, Auto);
-        assert!(!f.gpu_upload.on && !f.fed_mapped.on && f.fed_mapped_asked);
-        // The fed heap's own switch turns only it off; the paths' switch turns both.
-        let f = Features::choose_with(&rebar, Auto, Off, Auto);
-        assert!(f.gpu_upload.on && !f.fed_mapped.on && !f.fed_mapped_asked);
-        let f = Features::choose_with(&rebar, Off, On, Auto);
-        assert!(!f.gpu_upload.on && !f.fed_mapped.on);
-        // The shadows' pipelines by a capability of their own.
-        let can = Caps { dynamic_depth_bias: true, ..Caps::default() };
-        let bias = |caps: &Caps, switch| Features::choose_with(caps, Auto, Auto, switch).dynamic_depth_bias.on;
-        assert!(bias(&can, Auto) && bias(&can, On) && !bias(&can, Off));
-        assert!(!bias(&rebar, Auto) && !bias(&rebar, On));
-        // Asked for on a host without them: off.
-        let f = Features::choose_with(&Caps::default(), On, On, Auto);
-        assert!(!f.gpu_upload.on && !f.fed_mapped.on);
     }
 
     #[test]

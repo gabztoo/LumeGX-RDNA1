@@ -17,7 +17,8 @@
 //! - `ranked`: one order for all of them ([`ranked`]), top first: the title's
 //!   mixer and its submitting thread (time critical, as it asks), the recording
 //!   threads (highest, as many as the host has room for, [`ranked_room`]), the
-//!   layer's sound decoders (above normal), the title's job threads (normal,
+//!   layer's sound decoders (with the recording threads up to [`RANKED_MOST`]
+//!   processors, `LARP_SOUND_HIGH`; else above normal), the title's job threads (normal,
 //!   where it asks for highest: they spin while they wait);
 //! - `record`: as before `ranked`: the title's own priorities, and of the
 //!   threads that record lists, the render thread among them, as many at
@@ -45,11 +46,14 @@
 //! (`ranked`: off is `record`, so that the two are compared; else off is the bases), each state for that many seconds in whole frame-rate windows (the frame-rate
 //! line's, five seconds), starting off, and the line after the frame-rate
 //! line says which state its window was in ([`window`]).
+//!
+//! The title's two streaming threads are apart from all this ([`streaming`]).
 
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 
+pub mod streaming;
 #[cfg(windows)]
 mod usage;
 
@@ -135,6 +139,11 @@ struct Policy {
     /// (the title's mixer, the XMA decoder) at least at their level
     /// (`LARP_AUDIO_WITH_RECORDERS=1`).
     audio_up: bool,
+    /// With `ranked`: the layer's sound threads are at the raised recording threads' level
+    /// ([`sound_high`]).
+    sound_high: bool,
+    /// `LARP_XMA_PRIORITY` says what the XMA decoder is to have: `sound_high` leaves it alone.
+    xma_told: bool,
 }
 
 impl Policy {
@@ -145,7 +154,11 @@ impl Policy {
     /// The priority of thread `e` with the policy on (`active`) or off.
     fn wanted(self, e: &Entry, active: bool) -> i32 {
         match (self.ranked, active) {
-            (true, true) => ranked(e.role, e.base, e.seat),
+            (true, true) => match e.role {
+                Role::Opus if self.sound_high => 2,
+                Role::Audio if self.sound_high && !self.xma_told => e.base.max(2),
+                role => ranked(role, e.base, e.seat),
+            },
             // (Off, `ranked` is `record`: see the module.)
             (true, false) | (false, true) => self.priority(e.role, e.base, e.room),
             (false, false) => e.base,
@@ -244,6 +257,9 @@ fn policy() -> Policy {
         let mut policy = Policy::of(&text, processors());
         let audio_asked = std::env::var("LARP_AUDIO_WITH_RECORDERS").is_ok_and(|v| v.trim() == "1");
         policy.audio_up = audio_up(policy, audio_asked, processors());
+        let said = larp_core::switch::word("LARP_SOUND_HIGH", &["auto", "1", "on", "0", "off"]);
+        policy.sound_high = sound_high(policy, said, processors());
+        policy.xma_told = std::env::var("LARP_XMA_PRIORITY").is_ok_and(|v| v.trim().parse::<i32>().is_ok());
         if policy.any() {
             tracing::info!(
                 policy = policy.name(),
@@ -257,6 +273,7 @@ fn policy() -> Policy {
                 bg = policy.bg,
                 audio = policy.audio,
                 audio_with_recorders = policy.audio_up,
+                sound_high = policy.sound_high,
                 alternate_s = alternate().unwrap_or(0),
                 "frame threads: scheduling priorities by role (LARP_FRAME_THREADS)"
             );
@@ -276,9 +293,24 @@ fn audio_up(policy: Policy, asked: bool, logical: usize) -> bool {
     asked && policy.record && (policy.all || record_room(logical) > 0)
 }
 
+/// `LARP_SOUND_HIGH` (`said`; `auto` where it is not set): with [`ranked`], up to [`RANKED_MOST`]
+/// processors, the layer's Opus and XMA threads are at highest, as the raised recording threads.
+///
+/// At above normal, a sound thread that woke while the processors were all taken stood behind those
+/// and beside the layer's own helpers and a raised streamer ([`streaming`]), for as long as
+/// these ran: Windows lifts none of the title's threads for having waited. The title's mixer waits
+/// for what they make, and for locks they hold.
+///
+/// They are not put above the recording threads: the next level is the mixer's own, which must not
+/// stand behind a decoder. It takes no more: those at highest and above are still no more than
+/// the processors ([`ranked_room`] leaves four, and there are three sound threads on 8, four on 12).
+fn sound_high(policy: Policy, said: Option<&str>, logical: usize) -> bool {
+    policy.ranked && logical <= RANKED_MOST && !matches!(said, Some("0" | "off"))
+}
+
 /// The policy `LARP_FRAME_THREADS` came to, by its name (for the log's
 /// block of host features, `crate::caps`).
-pub(crate) fn policy_name() -> &'static str {
+pub fn policy_name() -> &'static str {
     policy().name()
 }
 
@@ -535,6 +567,11 @@ fn title_sets_by(policy: Policy, thread: *mut std::ffi::c_void, asked: i32) -> i
         GetThreadId, OpenThread, SetThreadPriority, THREAD_QUERY_LIMITED_INFORMATION, THREAD_SET_INFORMATION,
     };
     const TIME_CRITICAL: i32 = 15;
+    // SAFETY: the handle is the title's; the answer is 0 for one that is not a thread's.
+    if let Some(given) = streaming::title_sets(unsafe { GetThreadId(thread) }, asked) {
+        // SAFETY: the title's call, its level raised.
+        return unsafe { SetThreadPriority(thread, given) };
+    }
     let mut given = asked;
     let mut threads;
     if policy.ranked && asked <= TIME_CRITICAL {
@@ -587,14 +624,14 @@ impl Entry {
 
 /// A handle to the calling thread by which another may set its priority ([`raise`]); 0 if there
 /// is none. Never closed: for threads that live as long as the process.
-pub(crate) fn own_handle() -> usize {
+pub fn own_handle() -> usize {
     use windows_sys::Win32::System::Threading::{GetCurrentThreadId, OpenThread, THREAD_SET_LIMITED_INFORMATION};
     // SAFETY: the calling thread's own id.
     unsafe { OpenThread(THREAD_SET_LIMITED_INFORMATION, 0, GetCurrentThreadId()) as usize }
 }
 
 /// Puts the thread of `handle` ([`own_handle`]) above normal priority, or back at normal.
-pub(crate) fn raise(handle: usize, up: bool) {
+pub fn raise(handle: usize, up: bool) {
     use windows_sys::Win32::System::Threading::{SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_NORMAL};
     if handle != 0 {
         // SAFETY: a handle of this process's own, never closed.
@@ -604,7 +641,7 @@ pub(crate) fn raise(handle: usize, up: bool) {
 
 /// Puts the calling thread at highest, as the raised recording threads are:
 /// for a short piece of work the frame waits for, or short ones at their time.
-pub(crate) fn highest() {
+pub fn highest() {
     use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST};
     // SAFETY: the calling thread's pseudo-handle.
     unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
@@ -635,7 +672,7 @@ pub fn on_health(health: fn() -> String) {
 /// Called by the frame-rate line right after it: says which state the window
 /// it ended was in and the audio path's counters, and changes the state when
 /// the alternation says so. CPU accounting is independent of priorities.
-pub(crate) fn window(frames: u64) {
+pub fn window(frames: u64) {
     #[cfg(windows)]
     usage::window(frames);
     static CHANGED: Mutex<Option<std::time::Instant>> = Mutex::new(None);
@@ -709,7 +746,7 @@ mod tests {
         (render, pool, rest.map(|(role, base)| other(role, base)))
     }
 
-    const RANKED: Policy = Policy { ranked: true, record: true, all: false, frame: false, bg: false, audio: false, audio_up: false };
+    const RANKED: Policy = Policy { ranked: true, record: true, all: false, frame: false, bg: false, audio: false, audio_up: false, sound_high: false, xma_told: false };
 
     #[test]
     fn ranked_is_the_default_up_to_twelve_processors_and_record_above() {
@@ -734,6 +771,32 @@ mod tests {
             assert!(raised + TIME_CRITICAL_THREADS + LEFT_BELOW + JOBS_LEFT <= logical, "{logical}");
         }
         assert_eq!([2, 4, 6, 7, 8, 16].map(ranked_room), [0, 0, 0, 0, 1, 9]);
+    }
+
+    #[test]
+    fn the_sound_is_level_with_the_raised_recorders_on_few_processors() {
+        assert_eq!([4, 8, 12, 13, 32].map(|n| sound_high(RANKED, None, n)), [true, true, true, false, false]);
+        assert_eq!(["auto", "1", "on", "0", "off"].map(|said| sound_high(RANKED, Some(said), 8)), [true, true, true, false, false]);
+        assert!(!sound_high(Policy::of("record", 8), None, 8) && !sound_high(Policy::of("off", 8), Some("auto"), 8));
+        let high = Policy { sound_high: true, ..RANKED };
+        for logical in [4, 6, 8, 12] {
+            let (with, without) = (order(high, true, logical, 6), order(RANKED, true, logical, 6));
+            // Opus and XMA alone go up; the mixer stays above them, a raised streamer and helpers (1) below.
+            assert_eq!((&with.0, &with.1), (&without.0, &without.1), "{logical}");
+            assert_eq!(with.2, [15, 15, 2, 2, 0], "{logical}");
+            assert!(with.1.iter().all(|&recorder| recorder <= with.2[2]));
+            // Off, it is `record` as it was.
+            assert_eq!(order(high, false, logical, 6), order(RANKED, false, logical, 6), "{logical}");
+        }
+        // All that is at highest or above fits: Opus threads (`larp-hle`'s pool) and the XMA decoder.
+        for logical in [8, 12] {
+            let sound = (logical / 4).clamp(2, 4) + 1;
+            assert!(TIME_CRITICAL_THREADS + ranked_room(logical) + sound <= logical, "{logical}");
+        }
+        // What the user says of the XMA decoder stays.
+        let told = Policy { xma_told: true, ..high };
+        let xma = |base| told.wanted(&Entry { id: 0, handle: 0, base, role: Role::Audio, room: false, seat: false }, true);
+        assert_eq!([-2, 0, 1, 2].map(xma), [-2, 0, 1, 2]);
     }
 
     #[test]

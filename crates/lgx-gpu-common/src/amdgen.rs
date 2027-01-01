@@ -17,7 +17,7 @@ use windows_sys::Win32::Foundation::LUID;
 
 /// An AMD card generation the device id names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum AmdGen {
+pub enum AmdGen {
     /// RX 5000 (Navi 10, 12, 14).
     Rdna1,
     /// RX 6000 (Navi 21, 22, 23, 24).
@@ -30,7 +30,7 @@ pub(crate) enum AmdGen {
 
 impl AmdGen {
     /// The name for the log.
-    pub(crate) fn name(self) -> &'static str {
+    pub fn name(self) -> &'static str {
         match self {
             AmdGen::Rdna1 => "RDNA 1 (RX 5000)",
             AmdGen::Rdna2 => "RDNA 2 (RX 6000)",
@@ -41,7 +41,7 @@ impl AmdGen {
 }
 
 /// The generation of the discrete AMD card with PCI device id `device_id`, if the table knows it.
-pub(crate) fn generation(device_id: u32) -> Option<AmdGen> {
+pub fn generation(device_id: u32) -> Option<AmdGen> {
     match device_id {
         // Navi 10 (0x731f: RX 5700 XT), Navi 14 (0x7340s: RX 5500), Navi 12 (0x7360).
         0x7310..=0x737f => Some(AmdGen::Rdna1),
@@ -59,13 +59,13 @@ pub(crate) fn generation(device_id: u32) -> Option<AmdGen> {
 }
 
 /// The generation of the card with these PCI ids (vendor and device): none for another maker's, whatever its device id.
-pub(crate) fn of_ids(ids: Option<(u32, u32)>) -> Option<AmdGen> {
+pub fn of_ids(ids: Option<(u32, u32)>) -> Option<AmdGen> {
     ids.filter(|&(vendor, _)| vendor == 0x1002).and_then(|(_, id)| generation(id))
 }
 
 /// Whether the RX 6000 workarounds go on: by the generation where the table knows the card, else
 /// (an unknown id, RDNA 1) by the driver rule, no byte offset views.
-pub(crate) fn rdna2_workarounds(generation: Option<AmdGen>, byte_offset_views: bool) -> bool {
+pub fn rdna2_workarounds(generation: Option<AmdGen>, byte_offset_views: bool) -> bool {
     match generation {
         Some(AmdGen::Rdna2) => true,
         Some(AmdGen::Rdna3 | AmdGen::Rdna4) => false,
@@ -76,19 +76,19 @@ pub(crate) fn rdna2_workarounds(generation: Option<AmdGen>, byte_offset_views: b
 /// Whether the driver is older than those larp-amd is tested with: an RX 7000 or RX 9000 card
 /// whose driver offers no byte offset views (every driver of 2026-11 offers them on these cards;
 /// the 26.3.1 of #80 does not).
-pub(crate) fn driver_too_old(generation: Option<AmdGen>, byte_offset_views: bool) -> bool {
+pub fn driver_too_old(generation: Option<AmdGen>, byte_offset_views: bool) -> bool {
     matches!(generation, Some(AmdGen::Rdna3 | AmdGen::Rdna4)) && !byte_offset_views
 }
 
 /// The user-mode driver version `IDXGIAdapter::CheckInterfaceSupport` gives, as Windows writes
 /// it (32.0.32029.2010).
-pub(crate) fn driver_version(umd: i64) -> String {
+pub fn driver_version(umd: i64) -> String {
     let v = umd as u64;
     format!("{}.{}.{}.{}", v >> 48, (v >> 32) & 0xffff, (v >> 16) & 0xffff, v & 0xffff)
 }
 
 /// The same as a word, "unknown" where the driver told none.
-pub(crate) fn driver_words(umd: Option<i64>) -> String {
+pub fn driver_words(umd: Option<i64>) -> String {
     umd.map_or_else(|| "unknown".to_owned(), driver_version)
 }
 
@@ -96,14 +96,14 @@ pub(crate) fn driver_words(umd: Option<i64>) -> String {
 /// vendor id for an AMD card, so that a game offers DLSS (a player's RX 5700 XT was 10de:731f):
 /// the card then ran without the AMD workarounds, those against lost cards among them. The
 /// device id of a Navi card with a Radeon's name says what it is.
-pub(crate) fn own_vendor(ids: (u32, u32), name: &str) -> (u32, u32) {
+pub fn own_vendor(ids: (u32, u32), name: &str) -> (u32, u32) {
     if ids.0 != 0x1002 && generation(ids.1).is_some() && name.contains("Radeon") { (0x1002, ids.1) } else { ids }
 }
 
 /// The PCI vendor and device ids of the card behind `luid` as Windows' kernel has them from the
 /// bus. `None` if it does not answer, and under Wine, whose answer is no better than DXGI's.
 fn kernel_ids(luid: LUID) -> Option<(u32, u32)> {
-    if crate::host::on_wine() {
+    if on_wine() {
         return None;
     }
     let mut open = D3DKMT_OPENADAPTERFROMLUID { AdapterLuid: luid, hAdapter: 0 };
@@ -140,7 +140,7 @@ fn real_ids(told: (u32, u32), name: &str, kernel: Option<(u32, u32)>) -> (u32, u
 /// and all, so that a game offers DLSS: the card then ran without any AMD workaround, and with
 /// what is made for NVIDIA's. (NVIDIA's own libraries are asked what they can do, not the ids:
 /// DLSS taken over by such a program goes on as it is.)
-pub(crate) fn card_ids(desc: &DXGI_ADAPTER_DESC1) -> (u32, u32) {
+pub fn card_ids(desc: &DXGI_ADAPTER_DESC1) -> (u32, u32) {
     let luid = LUID { LowPart: desc.AdapterLuid.LowPart, HighPart: desc.AdapterLuid.HighPart };
     real_ids((desc.VendorId, desc.DeviceId), &String::from_utf16_lossy(&desc.Description), kernel_ids(luid))
 }
@@ -244,4 +244,16 @@ mod tests {
         assert_eq!(driver_words(Some(v(31, 0, 21925, 1000))), "31.0.21925.1000");
         assert_eq!(driver_words(None), "unknown");
     }
+}
+
+pub(crate) fn on_wine() -> bool {
+    static WINE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *WINE.get_or_init(|| {
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+        // SAFETY: plain lookups in ntdll, always loaded.
+        unsafe {
+            let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
+            !ntdll.is_null() && GetProcAddress(ntdll, c"wine_get_version".as_ptr().cast()).is_some()
+        }
+    })
 }

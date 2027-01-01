@@ -1,6 +1,5 @@
-//! What every console graphics object starts with: a function table
-//! pointer, bookkeeping bits and a reference count. Tables begin with
-//! IUnknown's three slots. Our objects are static and never destroyed.
+//! What every console graphics object starts with: a function table pointer, bookkeeping bits and a reference count.
+//! Tables begin with IUnknown's three slots. Our objects are static and never destroyed. (After PengVIn, `NOTICE`.)
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::collections::BTreeMap;
@@ -9,16 +8,18 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 pub type HRESULT = i32;
 pub const S_OK: HRESULT = 0;
-pub(crate) const S_FALSE: HRESULT = 1;
-pub(crate) const E_NOTIMPL: HRESULT = 0x8000_4001_u32 as i32;
-pub(crate) const E_NOINTERFACE: HRESULT = 0x8000_4002_u32 as i32;
-pub(crate) const E_POINTER: HRESULT = 0x8000_4003_u32 as i32;
-pub(crate) const E_INVALIDARG: HRESULT = 0x8007_0057_u32 as i32;
-pub(crate) const E_OUTOFMEMORY: HRESULT = 0x8007_000E_u32 as i32;
+pub const S_FALSE: HRESULT = 1;
+/// Unspecified failure.
+pub const E_FAIL: HRESULT = 0x8000_4005_u32 as i32;
+pub const E_NOTIMPL: HRESULT = 0x8000_4001_u32 as i32;
+pub const E_NOINTERFACE: HRESULT = 0x8000_4002_u32 as i32;
+pub const E_POINTER: HRESULT = 0x8000_4003_u32 as i32;
+pub const E_INVALIDARG: HRESULT = 0x8007_0057_u32 as i32;
+pub const E_OUTOFMEMORY: HRESULT = 0x8007_000E_u32 as i32;
 /// What D3D and DXGI return for a missing item (adapter, output, private
 /// data).
-pub(crate) const NOT_FOUND: HRESULT = 0x887A_0002_u32 as i32;
-pub(crate) const MORE_DATA: HRESULT = 0x887A_0003_u32 as i32;
+pub const NOT_FOUND: HRESULT = 0x887A_0002_u32 as i32;
+pub const MORE_DATA: HRESULT = 0x887A_0003_u32 as i32;
 
 pub type Iid = [u8; 16];
 
@@ -50,7 +51,7 @@ pub struct Object {
 unsafe impl Sync for Object {}
 
 impl Object {
-    pub(crate) const fn new<const N: usize>(table: &'static Table<N>) -> Self {
+    pub const fn new<const N: usize>(table: &'static Table<N>) -> Self {
         Object {
             functions: table.0.as_ptr(),
             bits: 0,
@@ -59,24 +60,24 @@ impl Object {
     }
 
     /// The object's function table: which kind of object it is.
-    pub(crate) fn table(&self) -> *const *const () {
+    pub fn table(&self) -> *const *const () {
         self.functions
     }
 }
 
-pub(crate) type This = *const Object;
+pub type This = *const Object;
 
 #[repr(transparent)]
-pub(crate) struct Table<const N: usize>(pub [*const (); N]);
+pub struct Table<const N: usize>(pub [*const (); N]);
 // SAFETY: function addresses only.
 unsafe impl<const N: usize> Sync for Table<N> {}
 
-pub(crate) extern "system" fn add_ref(this: This) -> u32 {
+pub extern "system" fn add_ref(this: This) -> u32 {
     // SAFETY: `this` is one of our objects.
     unsafe { &*this }.refs.fetch_add(1, Ordering::Relaxed) + 1
 }
 
-pub(crate) extern "system" fn release(this: This) -> u32 {
+pub extern "system" fn release(this: This) -> u32 {
     // SAFETY: `this` is one of our objects.
     let refs = &unsafe { &*this }.refs;
     let _ = refs.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1));
@@ -85,7 +86,7 @@ pub(crate) extern "system" fn release(this: This) -> u32 {
 
 /// Answers an interface query (or any call handing out an object): a new
 /// reference to `found`, or null and `E_NOINTERFACE`.
-pub(crate) fn answer(kind: usize, iid: *const Iid, found: Option<This>, out: *mut This) -> HRESULT {
+pub fn answer(kind: usize, iid: *const Iid, found: Option<This>, out: *mut This) -> HRESULT {
     if out.is_null() {
         return E_POINTER;
     }
@@ -107,7 +108,7 @@ pub(crate) fn answer(kind: usize, iid: *const Iid, found: Option<This>, out: *mu
 }
 
 /// Whether `iid` is one of `known`.
-pub(crate) fn is(iid: *const Iid, known: &[Iid]) -> bool {
+pub fn is(iid: *const Iid, known: &[Iid]) -> bool {
     // SAFETY: the title passes an interface id (null is tolerated).
     unsafe { iid.as_ref() }.is_some_and(|i| known.contains(i))
 }
@@ -115,7 +116,7 @@ pub(crate) fn is(iid: *const Iid, known: &[Iid]) -> bool {
 /// Hands a new object to the title as one of `known`, or drops it. `T`
 /// starts with its `Object`; its table's release slot is
 /// [`release_boxed::<T>`].
-pub(crate) fn hand_out<T>(
+pub fn hand_out<T>(
     kind: usize,
     object: Box<T>,
     iid: *const Iid,
@@ -133,7 +134,7 @@ pub(crate) fn hand_out<T>(
 }
 
 /// Release for objects made by [`hand_out`]: the last reference frees it.
-pub(crate) fn release_boxed<T>(this: This) -> u32 {
+pub fn release_boxed<T>(this: This) -> u32 {
     release_boxed_held::<T, ()>(this, || ())
 }
 
@@ -142,7 +143,7 @@ pub(crate) fn release_boxed<T>(this: This) -> u32 {
 /// called before the object is freed and what it returns is dropped after
 /// (the locks under which those others read the object, the object taken
 /// off their list under them).
-pub(crate) fn release_boxed_held<T, G>(this: This, hold: impl FnOnce() -> G) -> u32 {
+pub fn release_boxed_held<T, G>(this: This, hold: impl FnOnce() -> G) -> u32 {
     // SAFETY: `this` is the header of a boxed `T`.
     let refs = &unsafe { &*this }.refs;
     match refs.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1)) {
@@ -166,7 +167,7 @@ fn private_data() -> std::sync::MutexGuard<'static, BTreeMap<(usize, Iid), Vec<u
     PRIVATE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-extern "system" fn get_private_data(
+pub extern "system" fn get_private_data(
     this: This,
     id: *const Iid,
     size: *mut u32,
@@ -195,7 +196,7 @@ extern "system" fn get_private_data(
 }
 
 /// Null data removes the entry.
-extern "system" fn set_private_data(
+pub extern "system" fn set_private_data(
     this: This,
     id: *const Iid,
     size: u32,
@@ -216,79 +217,22 @@ extern "system" fn set_private_data(
     S_OK
 }
 
-/// Fills a D3D12 table's object methods: private data and name (setting
-/// an interface as private data stays unwritten).
-pub(crate) const fn d3d12_object<const N: usize>(mut f: [*const (); N]) -> [*const (); N] {
-    f[3] = get_private_data as *const (); // 0x18
-    f[4] = set_private_data as *const (); // 0x20
-    f[6] = set_name as *const (); // 0x30
-    f
-}
-
-/// The names the title gave its objects, by object, while host objects are
-/// named (`crate::host::names_on`): each is taken by the naming of the
-/// object's host copy ([`title_name`]).
-static NAMED: std::sync::Mutex<Option<std::collections::HashMap<usize, String>>> = std::sync::Mutex::new(None);
-
-/// The name the title gave object `this`, once: for the name of its host
-/// copy. (Taken, not read: an object that ends with its name still here
-/// would hand it to the next one made at its address.)
-pub(crate) fn title_name(this: This) -> Option<String> {
-    NAMED.lock().unwrap_or_else(|e| e.into_inner()).as_mut()?.remove(&(this as usize))
-}
-
-/// The object methods' name setter: names reach our log, and the host copy
-/// made after it where host objects are named.
-pub(crate) extern "system" fn set_name(this: This, name: *const u16) -> HRESULT {
-    let name = if name.is_null() {
-        String::new()
-    } else {
-        // SAFETY: a non-null name is NUL-terminated UTF-16.
-        let len = (0..).take_while(|&i| unsafe { *name.add(i) } != 0).count();
-        // SAFETY: `len` units were just read.
-        String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(name, len) })
-    };
-    tracing::trace!(object = ?this, %name, "object: named");
-    crate::resource::named(this, &name);
-    if crate::host::names_on() && !name.is_empty() {
-        static COUNTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-        if !COUNTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-            tracing::debug!(%name, "object names: the title names its objects, the first");
-        }
-        let mut named = NAMED.lock().unwrap_or_else(|e| e.into_inner());
-        named.get_or_insert_default().insert(this as usize, name);
-    }
-    S_OK
-}
-
-/// The device-child method: the device that made the object, as any of
-/// the interfaces the device itself answers to.
-pub(crate) extern "system" fn parent_device(_: This, iid: *const Iid, out: *mut This) -> HRESULT {
-    let device = crate::device::device();
-    answer(
-        DEVICE,
-        iid,
-        crate::device::is_device(iid).then_some(device),
-        out,
-    )
-}
-
-pub(crate) const DEVICE: usize = 0;
-pub(crate) const DXGI_DEVICE: usize = 1;
-pub(crate) const ADAPTER: usize = 2;
-pub(crate) const FACTORY: usize = 3;
-pub(crate) const OUTPUT: usize = 4;
-pub(crate) const HEAP: usize = 5;
-pub(crate) const RESOURCE: usize = 6;
-pub(crate) const FENCE: usize = 7;
-pub(crate) const QUEUE: usize = 8;
-pub(crate) const ALLOCATOR: usize = 9;
-pub(crate) const LIST: usize = 10;
-pub(crate) const DESCRIPTOR_HEAP: usize = 11;
-pub(crate) const ROOT_SIGNATURE: usize = 12;
-pub(crate) const QUERY_HEAP: usize = 13;
-pub(crate) const COMMAND_SIGNATURE: usize = 14;
-pub(crate) const PIPELINE: usize = 15;
+pub const DEVICE: usize = 0;
+pub const DXGI_DEVICE: usize = 1;
+pub const ADAPTER: usize = 2;
+pub const FACTORY: usize = 3;
+pub const OUTPUT: usize = 4;
+pub const HEAP: usize = 5;
+pub const RESOURCE: usize = 6;
+pub const FENCE: usize = 7;
+pub const QUEUE: usize = 8;
+pub const ALLOCATOR: usize = 9;
+pub const LIST: usize = 10;
+pub const DESCRIPTOR_HEAP: usize = 11;
+pub const ROOT_SIGNATURE: usize = 12;
+pub const QUERY_HEAP: usize = 13;
+pub const COMMAND_SIGNATURE: usize = 14;
+pub const PIPELINE: usize = 15;
 const KINDS: [&str; 16] = [
     "device",
     "DXGI device",
@@ -360,7 +304,7 @@ fn caller() -> String {
 }
 
 /// Accepts and ignores (debug-only settings).
-pub(crate) extern "system" fn ignore() -> HRESULT {
+pub extern "system" fn ignore() -> HRESULT {
     S_OK
 }
 
@@ -371,7 +315,7 @@ macro_rules! missing {
 /// A table of `N` slots that log and fail; callers fill in what they have.
 /// Tables are made longer than the interfaces we know, so that a method a
 /// newer title adds logs instead of jumping into whatever follows the table.
-pub(crate) const fn missing_table<const KIND: usize, const N: usize>() -> [*const (); N] {
+pub const fn missing_table<const KIND: usize, const N: usize>() -> [*const (); N] {
     let all = missing!(KIND;
         0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31
         32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60
