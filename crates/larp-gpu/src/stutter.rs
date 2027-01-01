@@ -26,6 +26,10 @@
 //! frame (`title_frame`) and its game clock in ms (`game_ms`). The number goes up by one each time
 //! the title advances that clock, so not in a pause. Empty in a game version whose places for them
 //! are not known ([`title_counters_at`]).
+//!
+//! Behind them, `card_busy_ms`: what the graphics queue ran of the lists sent in that frame, each from
+//! its start to its end (with `LARP_CARD_TIMES` only, else empty). Then a column for each switch that
+//! takes turns (`larp_core::turns`): the number of its block, above 0 with it on, below with it off.
 
 use std::collections::VecDeque;
 use std::io::Write;
@@ -195,6 +199,9 @@ struct Frame {
     picture: Option<u64>,
     /// The title's frame number and game clock at its present.
     title: Option<(u32, u32)>,
+    /// Its count ([`larp_core::turns::frame`]), and the blocks of the switches that take turns.
+    number: u32,
+    blocks: [i32; larp_core::turns::MOST],
 }
 
 /// The changes from one frame's time to the next's, of a clock beside the present call's.
@@ -287,6 +294,8 @@ pub(crate) struct Frames {
     began: Instant,
     rows: String,
     file: Option<std::fs::File>,
+    /// The switches that take turns.
+    turning: usize,
     /// With `crate::slowframes`: its sums at the last frame, and the lines said.
     slow: (crate::slowframes::Last, crate::slowframes::Lines),
     /// The frames' pictures, for the present to note them, and their evenness on the card's clock
@@ -305,13 +314,15 @@ impl Frames {
                 None
             }
         });
+        let turning = larp_core::turns::names();
         let mut rows = String::new();
         if file.is_some() {
             rows.push_str("s\tms\tmedian_ms\tlate\tdraws");
             for name in NAMES {
                 rows.push_str(&format!("\t{name}_ms\t{name}_n"));
             }
-            rows.push_str("\tcard_done_ms\tscreen_ms\ttitle_frame\tgame_ms");
+            rows.push_str("\tcard_done_ms\tscreen_ms\ttitle_frame\tgame_ms\tcard_busy_ms");
+            turning.iter().for_each(|name| rows.extend(["\t", name]));
             rows.push('\n');
         }
         Frames {
@@ -329,6 +340,7 @@ impl Frames {
             began: Instant::now(),
             rows,
             file,
+            turning: turning.len(),
             slow: Default::default(),
             pictures: crate::shown::Pictures::new(),
             done: Even::default(),
@@ -352,11 +364,12 @@ impl Frames {
         let taken = if crate::slowframes::on() { self.slow.0.frame() } else { Default::default() };
         let picture = self.pictures.take();
         let title = title_counters();
+        let (number, blocks) = (larp_core::turns::frame(), larp_core::turns::blocks());
         if us >= BREAK_US {
             // What is after a load says nothing of the frames before it.
             self.judge(0);
             if crate::slowframes::on() {
-                self.kept.push_back(Frame { at: self.began.elapsed().as_secs_f64(), us, draws, work, counts, taken, picture, title });
+                self.kept.push_back(Frame { at: self.began.elapsed().as_secs_f64(), us, draws, work, counts, taken, picture, title, number, blocks });
                 tracing::info!("{} (a stop of 5 s or more, against the frames before it alone)", slow_line(&self.kept, self.kept.len() - 1));
             }
             self.kept.clear();
@@ -366,7 +379,7 @@ impl Frames {
             return;
         }
         let at = self.began.elapsed().as_secs_f64();
-        self.kept.push_back(Frame { at, us, draws, work, counts, taken, picture, title });
+        self.kept.push_back(Frame { at, us, draws, work, counts, taken, picture, title, number, blocks });
         if self.slow.1.may(at) && crate::slowframes::on() && us > crate::slowframes::limit_us() {
             crate::slowframes::not_due(at, slow_line(&self.kept, self.kept.len() - 1));
         }
@@ -445,6 +458,13 @@ impl Frames {
                 Some((frame, clock)) => write!(self.rows, "\t{frame}\t{clock}"),
                 None => write!(self.rows, "\t\t"),
             };
+            self.rows.push('\t');
+            if let Some(ms) = crate::cardzones::busy_ms(f.number) {
+                let _ = write!(self.rows, "{ms:.3}");
+            }
+            for block in &f.blocks[..self.turning] {
+                let _ = write!(self.rows, "\t{block}");
+            }
             self.rows.push('\n');
             // The run's end drops nothing: what is not written by then is lost.
             if self.rows.len() >= 16 << 10 {
@@ -542,7 +562,7 @@ mod tests {
     }
 
     fn frames(times: impl IntoIterator<Item = u32>) -> VecDeque<Frame> {
-        times.into_iter().map(|us| Frame { at: 0.0, us, draws: 0, work: [0; WORKS], counts: [0; WORKS], taken: Default::default(), picture: None, title: None }).collect()
+        times.into_iter().map(|us| Frame { at: 0.0, us, draws: 0, work: [0; WORKS], counts: [0; WORKS], taken: Default::default(), picture: None, title: None, number: 0, blocks: Default::default() }).collect()
     }
 
     fn lates(kept: &VecDeque<Frame>) -> Vec<usize> {
@@ -570,16 +590,19 @@ mod tests {
     fn a_row_ends_with_the_titles_counters_or_nothing() {
         let path = std::env::temp_dir().join(format!("larp-stutter-{}.tsv", std::process::id()));
         let mut f = Frames::new();
+        f.turning = 2;
         f.file = std::fs::File::create(&path).ok();
         f.rows.clear();
         f.kept = frames([30_000; 2]);
         f.kept[0].title = Some((4_000_000_000, 1234));
+        f.kept[0].blocks[..2].copy_from_slice(&[7, -12]);
         f.judge(0);
         let rows: Vec<Vec<&str>> = f.rows.lines().map(|l| l.split('\t').collect()).collect();
-        // s, ms, median_ms, late, draws; two a work; the card's and the screen's times; the title's two.
-        assert!(rows.len() == 2 && rows.iter().all(|r| r.len() == 5 + 2 * WORKS + 2 + 2), "{rows:?}");
-        assert_eq!(rows[0][rows[0].len() - 2..], ["4000000000", "1234"]);
-        assert_eq!(rows[1][rows[1].len() - 2..], ["", ""]);
+        // s, ms, median_ms, late, draws; two a work; the card's and the screen's times; the title's two;
+        // the card's part; two switches' turns.
+        assert!(rows.len() == 2 && rows.iter().all(|r| r.len() == 5 + 2 * WORKS + 2 + 2 + 1 + 2), "{rows:?}");
+        assert_eq!(rows[0][rows[0].len() - 5..], ["4000000000", "1234", "", "7", "-12"]);
+        assert_eq!(rows[1][rows[1].len() - 5..], ["", "", "", "0", "0"]);
         drop(f);
         let _ = std::fs::remove_file(path);
     }
@@ -589,7 +612,7 @@ mod tests {
     fn frames_are_judged_once_each_as_those_after_them_come() {
         let mut f = Frames::new();
         for n in 1..=100usize {
-            f.kept.push_back(Frame { at: 0.0, us: if n == 50 { 90_000 } else { 30_000 }, draws: 0, work: [1; WORKS], counts: [0; WORKS], taken: Default::default(), picture: None, title: None });
+            f.kept.push_back(Frame { at: 0.0, us: if n == 50 { 90_000 } else { 30_000 }, draws: 0, work: [1; WORKS], counts: [0; WORKS], taken: Default::default(), picture: None, title: None, number: 0, blocks: Default::default() });
             f.judge(SIDE);
             assert_eq!(f.frames, n.saturating_sub(SIDE));
             assert!(f.kept.len() <= 2 * SIDE + 1);

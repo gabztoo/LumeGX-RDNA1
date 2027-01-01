@@ -647,6 +647,7 @@ pub(crate) fn start() {
                 std::thread::sleep(std::time::Duration::from_millis(100));
                 COARSE.store(now_ms(), Relaxed);
                 crate::host::tick();
+                crate::longwait::look();
                 let now = crate::frame::current();
                 if now != frame {
                     if std::mem::take(&mut short_said) {
