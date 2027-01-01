@@ -273,7 +273,7 @@ const REAL_FRAME_CAP: &[Choice] = {
 };
 /// The upscaler's render size as a part of each side of the output's, the largest first: the five modes by name, and
 /// between them every whole percentage that is none of theirs.
-const RENDER_SCALE: &[Choice] = {
+pub(crate) const RENDER_SCALE: &[Choice] = {
     macro_rules! parts {
         ($($mode:literal = $part:expr, $($n:literal)*;)*) => {
             &[$(c($mode, $part), $(c(concat!($n, "%"), $n as f64 / 100.0),)*)*]

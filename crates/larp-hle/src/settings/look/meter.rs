@@ -121,26 +121,30 @@ fn beside(own: Option<Cost>, gpu: Option<i32>, mb: Option<i32>) -> Option<Cost> 
 /// restart is irrelevant, as is a generator that was requested but cannot deliver this rate.
 fn costs(s: &State, item: &Item) -> Memory {
     let m = memory(s, item);
-    let &Item::Opt(o) = item else { return m };
+    let &(Item::Opt(o) | Item::Size(o)) = item else { return m };
     let opt = &s.opts[o];
     let Some(rx5000) = larp_gpu::card_is_rx5000() else { return m };
     if opt.env.is_some() || (output_size(s) == (2560, 1440) && larp_gpu::card_vendor() != Some(0x1002)) {
         return m;
     }
     let key = opt.def.key;
-    if !matches!(key, "upscaler_mode" | "upscaler" | "frame_generation" | "local_shadow_quality") {
+    if !matches!(key, "upscaler_mode" | "upscaler" | "frame_generation" | "local_shadow_quality" | "lighting") {
         return m;
     }
+    let series_s = crate::console::current() == crate::console::Console::SeriesS;
     let mut default_fsr = false;
     let shadows = key == "local_shadow_quality";
     if shadows && (s.manager.is_none() || matches!(opt.when(s.live), When::Start(_))) {
         return m;
     }
-    if !shadows {
+    if !shadows && key != "lighting" {
         use larp_gpu::{dlss, dlssfg};
         let Some((kind, [rw, rh, w, h])) = dlss::upscaled_picture() else { return m };
         if !upscaler_on(s) || (w, h) != output_size(s) {
             return m;
+        }
+        if matches!(item, Item::Size(_)) {
+            return render_size(s, opt, rx5000, series_s);
         }
         if key == "upscaler_mode" {
             let scale = value_of(opt).unwrap_or(0.5);
@@ -158,8 +162,38 @@ fn costs(s: &State, item: &Item) -> Memory {
             return m;
         }
     }
-    let series_s = crate::console::current() == crate::console::Console::SeriesS;
     with_logs(s, opt, m, rx5000, series_s, default_fsr)
+}
+
+/// The size slider and the mode list use the same setting, but the slider is in reverse
+/// order and has no columns. Give the selected size against Native even during a preview.
+fn render_size(s: &State, opt: &super::super::Opt, rx5000: bool, series_s: bool) -> Memory {
+    let at = s.menu.look.choosing.unwrap_or_else(|| size_at(opt));
+    let Some(i) = sizes().nth(at) else { return Memory::default() };
+    let to = opt.def.choices[i].text;
+    let key = opt.def.key;
+    let mut m = Memory::default();
+    if to == "native" {
+        return m;
+    }
+    let (gpu, mb) = impact::logged(key, to, "native", output_size(s), rx5000);
+    let own = vram::figure(&vram::context(s, key), key, "native", to);
+    let mut parts = Vec::new();
+    if let Some(gpu) = gpu {
+        parts.push(format!("{} {}", t("look.impact.gpu"), percent(gpu)));
+    }
+    if let Some(range) = own {
+        parts.push(format!("VRAM {}*", memory_text(range)));
+    } else if let Some(mb) = mb.filter(|_| series_s) {
+        parts.push(format!("VRAM {}", memory_text((mb, mb))));
+    }
+    if !parts.is_empty() {
+        let source = if own.is_some() { "look.impact.native_local" } else { "look.impact.logged_native" };
+        m.logged = Some(larp_core::i18n::format(source, &[&parts.join(", ")]));
+    }
+    let (measuring, dropped) = vram::under_way(key);
+    m.line = if measuring { Some("look.vram.measuring") } else if dropped { Some("look.vram.again") } else { None };
+    m
 }
 
 /// Compare with the value set, including a pending change. Moving the highlight does not
@@ -176,6 +210,10 @@ fn with_logs(s: &State, opt: &super::super::Opt, mut m: Memory, rx5000: bool, se
     if is_slider(opt) {
         let at = s.menu.look.choosing.unwrap_or_else(|| picked_of(opt, &picks));
         if let Some(to) = picks.get(at).and_then(|&p| vram::name(opt, p)) {
+            // A saved Auto target stays visible even with a generator that cannot run it.
+            if to.starts_with("auto ") && !picks[at].is_some_and(|i| super::super::offered(opt.def, i)) {
+                return m;
+            }
             let (gpu, mb) = against(&to, "off");
             let local = m.totals.get(at).is_some_and(Option::is_some);
             let mut parts = Vec::new();
@@ -341,7 +379,7 @@ impl Impacts {
             }
         }
         let total = m.memory.totals.get(choosing.unwrap_or(m.now)).and_then(Option::as_ref);
-        let text = total.map(|mb| larp_core::i18n::format("look.vram.total", &[mb])).or_else(|| m.memory.line.map(|key| t(key).to_owned()));
+        let text = total.map(|mb| larp_core::i18n::format("look.vram.total", &[&format!("{mb}*")])).or_else(|| m.memory.line.map(|key| t(key).to_owned()));
         if let Some(text) = text {
             let font = (BODY_FACE, geo.px(21.0), 400);
             for l in c.wrap(&text, font, geo.s(x1 - x0)) {
@@ -640,7 +678,11 @@ mod tests {
             && opt.env.is_none()
             && let Some(m) = v.impact.picked.as_mut()
         {
-            m.memory = with_logs(s, opt, std::mem::take(&mut m.memory), true, true, key == "upscaler");
+            m.memory = if key == "upscaler_mode" && v.options.is_empty() {
+                render_size(s, opt, true, true)
+            } else {
+                with_logs(s, opt, std::mem::take(&mut m.memory), true, true, key == "upscaler")
+            };
             if let Some(plain) = impact::of(key, false) {
                 m.impact = *plain;
             }
@@ -671,6 +713,26 @@ mod tests {
         let v = view(&s);
         assert!(!v.pressable && v.options.is_empty());
         assert!(v.impact.picked.unwrap().memory.logged.is_none());
+    }
+
+    #[test]
+    fn render_size_uses_native_and_the_same_local_reading_as_modes() {
+        let _one = RATES.lock().unwrap_or_else(|e| e.into_inner());
+        larp_core::i18n::initialize(Some("en"));
+        let mut s = on(picked("upscaler_mode", Some("80%"), "small"), "1920x1080");
+        let line = |s: &State| render_size(s, opt_of(s, "upscaler_mode").unwrap(), true, true).logged;
+        let size = line(&s).unwrap();
+        assert!(size.contains("−12%") && !size.contains("MB"));
+        s.menu.look.choosing = Some(67);
+        assert!(line(&s).is_none());
+        s.menu.look.choosing = Some(67 - 33);
+        assert!(line(&s).unwrap().contains("−470 MB"));
+        s = on(s, "2560x1440");
+        s.menu.look.choosing = Some(58 - 33);
+        let context = vram::context(&s, "upscaler_mode");
+        vram::know_for_test(&context, "upscaler_mode", "balanced", "native", &[435]);
+        let local = line(&s).unwrap();
+        assert!(local.contains("−435 MB*") && !local.contains("1030"));
     }
 
     #[test]
@@ -744,6 +806,9 @@ mod tests {
                     ("upscaler_mode", "quality", "2560x1440"),
                     ("upscaler_mode", "quality", "3840x2160"),
                     ("upscaler_mode", "native", "1920x1080"),
+                    ("upscaler_mode", "80%", "1920x1080"),
+                    ("real_frame_cap", "20", "1920x1080"),
+                    ("rt_directional_shadows", "low", "1920x1080"),
                     ("frame_generation", "2x", "1920x1080"),
                     ("texture_detail", "1 level down", "1920x1080"),
                     ("upscaler", "xess", "1920x1080"),
@@ -759,6 +824,9 @@ mod tests {
                     s.menu.values.as_mut().unwrap().insert("console".into(), "series-s".into());
                     for opt in &mut s.opts {
                         opt.running = opt.wanted;
+                    }
+                    if choice == "80%" {
+                        s.menu.look.row[s.menu.look.tab] += 1;
                     }
                     let (w, h, px) = paint(&sample_view(&s, key), 1920, 1080).unwrap();
                     let mut ppm = format!("P6\n{w} {h}\n255\n").into_bytes();
