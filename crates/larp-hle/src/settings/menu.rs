@@ -387,6 +387,7 @@ pub(super) fn on_page(s: &State, page: usize) -> Vec<usize> {
         .filter(|&i| s.opts[i].def.page == target && !larp_game::settings::hidden(s.opts[i].def.key))
         .filter(|&i| !super::look::without_effect(s.opts[i].def.key))
         .filter(|&i| s.opts[i].def.key != "field_of_view" || !crate::fov::left_out())
+        .filter(|&i| s.opts[i].def.target != Target::ManagedLoading || super::few_processors())
         .collect();
     // The first page ends with the menu's style (the way to the new look) and
     // the export and import of the settings.
@@ -1145,8 +1146,10 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
         taa.queued = Some(None);
         QUEUED.store(true, std::sync::atomic::Ordering::Release);
     }
-    let off = |opt: &super::Opt| opt.wanted.is_some_and(|i| opt.def.choices[i].text == "off");
-    if def.target == Target::Upscaler && off(&s.opts[o]) {
+    let own = |pick: Pick| pick.is_some_and(|i| larp_game::settings::titles_own_upscaler(def.choices[i].value));
+    let off = |opt: &super::Opt| opt.wanted.is_some_and(|i| larp_game::settings::titles_own_upscaler(opt.def.choices[i].value));
+    // (Not one of the title's own two after the other: what comes back is one of the layer's.)
+    if def.target == Target::Upscaler && off(&s.opts[o]) && !own(before) {
         s.menu.upscaler_before = before;
     }
     // Its pictures are made from the upscaler's: with that off, frame generation was on and did nothing.
@@ -1831,6 +1834,7 @@ fn buttons_pressed_together_are_taken_for_the_performance_panel() {
     const VIEW: u32 = 0x2;
     const MENU: u32 = 0x1;
     const A: u32 = 0x4;
+    const Y: u32 = 0x20;
     let dir = std::env::temp_dir().join(format!("larp-perf-pad-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("a scratch folder");
     let mut s = super::test_state();
@@ -1842,16 +1846,16 @@ fn buttons_pressed_together_are_taken_for_the_performance_panel() {
     };
     // Nothing in the file: the default.
     read_perf_pad(&s);
-    assert_eq!(combo::chosen(), VIEW | MENU);
+    assert_eq!(combo::chosen(), LB | RB | MENU);
 
     // The A that started it is let go first; one button alone is waited on.
     start_pad_bind(&mut s);
     assert!(step(&mut s, A | LB, &[], now).is_none());
     assert!(step(&mut s, 0, &[], now).is_none());
     assert!(step(&mut s, LB, &[], now).is_none());
-    assert!(step(&mut s, LB | RB, &[], now).is_none(), "a third may come");
-    assert!(step(&mut s, RB, &[], now).is_some());
-    assert_eq!((combo::chosen(), value(&s, combo::KEY).as_deref()), (LB | RB, Some("LB + RB")));
+    assert!(step(&mut s, LB | Y, &[], now).is_none(), "a third may come");
+    assert!(step(&mut s, Y, &[], now).is_some());
+    assert_eq!((combo::chosen(), value(&s, combo::KEY).as_deref()), (LB | Y, Some("LB + Y")));
 
     // A third is taken as it comes.
     start_pad_bind(&mut s);
@@ -1860,22 +1864,22 @@ fn buttons_pressed_together_are_taken_for_the_performance_panel() {
     }
     assert!(step(&mut s, A | LB | RB, &[], now).is_some());
     assert_eq!(combo::chosen(), A | LB | RB);
-    set_perf_pad(&mut s, LB | RB);
+    set_perf_pad(&mut s, LB | Y);
 
     // The menu's own, four at once, Esc and waiting too long leave it as it was.
-    for (buttons, keys, at) in [(LB | RB | VIEW, &[][..], now), (LB | RB | A | MENU, &[], now), (0, &[0x1B], now), (0, &[], now + PAD_BIND_FOR * 2)] {
+    for (buttons, keys, at) in [(LB | RB | VIEW, &[][..], now), (VIEW | MENU | A, &[], now), (LB | RB | A | MENU, &[], now), (0, &[0x1B], now), (0, &[], now + PAD_BIND_FOR * 2)] {
         start_pad_bind(&mut s);
         assert!(step(&mut s, 0, &[], now).is_none());
         assert!(step(&mut s, buttons, keys, at).is_some());
-        assert_eq!(combo::chosen(), LB | RB);
+        assert_eq!(combo::chosen(), LB | Y);
     }
 
     // The next start reads them from the file; reset, its line is gone.
     combo::choose(0);
     s.menu.values = None;
     read_perf_pad(&s);
-    assert_eq!(combo::chosen(), LB | RB);
+    assert_eq!(combo::chosen(), LB | Y);
     set_perf_pad(&mut s, 0);
-    assert_eq!((combo::chosen(), value(&s, combo::KEY)), (VIEW | MENU, None));
+    assert_eq!((combo::chosen(), value(&s, combo::KEY)), (LB | RB | MENU, None));
     let _ = std::fs::remove_dir_all(&dir);
 }

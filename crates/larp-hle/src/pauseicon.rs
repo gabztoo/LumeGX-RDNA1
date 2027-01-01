@@ -2,13 +2,10 @@
 //! ([`crate::pauserow`]): the sun of the launcher's logo, in place of the
 //! Settings row's icon the clone came with.
 //!
-//! After PengVIn's `pengvin_menu` (`apps/pengvin/src/pengvin_menu/icon.rs`,
-//! GPL-3.0): a row has two image nodes, one shown while it is in focus and
-//! one while it is not. `fwuiImage`'s update of its display object (its
-//! vtable slot 31) is replaced for those two nodes of our row: the node is
-//! updated as any node is, and its display object is given a vector shape
-//! of ours, built with the title's own shape functions, black on the row in
-//! focus and white on the others as the title's icons are. The icon itself
+//! (After PengVIn, `NOTICE`.) A row has two image nodes, one shown while it is in focus and one while it is not.
+//! `fwuiImage`'s update of its display object (its vtable slot 31) is replaced for those two nodes of our row: the
+//! node is updated as any node is, and its display object is given a vector shape of ours, built with the title's own
+//! shape functions, black on the row in focus and white on the others as the title's icons are. The icon itself
 //! ([`sun`]) is this layer's.
 //!
 //! Build 1.0.2.1 only, as `pauserow`; without these hooks the row keeps the
@@ -156,9 +153,8 @@ unsafe fn shape(base: usize, width: f32, height: f32, colour: u32) -> usize {
     let (Some(allocate), Some(reallocate)) = (heap_function(heap, HEAP_ALLOCATE), heap_function(heap, HEAP_REALLOCATE)) else {
         return 0;
     };
-    // SAFETY: the heap's own functions, found in its vtable inside the image; the shape is laid out as the
-    // title lays one out (PengVIn's `icon.rs`), in memory just allocated for it, and filled by the title's own
-    // shape functions.
+    // SAFETY: the heap's own functions, found in its vtable inside the image; the shape is laid out as the title lays
+    // one out, in memory just allocated for it, and filled by the title's own shape functions.
     unsafe {
         let allocate: unsafe extern "C" fn(usize, usize, usize) -> usize = std::mem::transmute(allocate);
         let reallocate: unsafe extern "C" fn(usize, usize, usize) -> usize = std::mem::transmute(reallocate);
@@ -261,9 +257,8 @@ unsafe extern "C" fn image_updated(node: usize, display: usize, dirty: usize) {
     }
 }
 
-/// Our row's image nodes, in the order its tree has them with whether each is shown; none forgets them. The
-/// row is cloned from one that is not in focus, so of two images the one shown is the one for a row out of
-/// focus (PengVIn's rule).
+/// Our row's image nodes, in the order its tree has them with whether each is shown; none forgets them. The row is
+/// cloned from one that is not in focus, so of two images the one shown is the one for a row out of focus.
 pub(crate) fn set(images: &[(usize, bool)]) {
     let (plain, focused) = match images {
         _ if !READY.load(Ordering::Acquire) => (0, 0),

@@ -339,7 +339,8 @@ pub(super) fn start(settings: &std::path::Path) {
                 let mb = |bytes: u64| bytes as f64 / (1 << 20) as f64;
                 let look = Look {
                     account: mb(larp_gpu::steady_card_bytes()),
-                    system: larp_gpu::steady_card_use().map(|s| s.map(mb)),
+                    // (Asked of the D3D12 layer's device, which must not be made for this where another layer draws.)
+                    system: if crate::lgx::on() { None } else { larp_gpu::steady_card_use().map(|s| s.map(mb)) },
                     texture_drop: larp_gpu::cardmem::texture_drop(),
                 };
                 let waits = super::QUEUED.load(std::sync::atomic::Ordering::Acquire) || larp_gpu::dlss::reset_waits();

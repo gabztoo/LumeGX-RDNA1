@@ -100,6 +100,8 @@ pub enum Target {
     SmallTurns,
     /// Our light without ray queries (`larp_gpu::lighting`): 0 the traced one with the lighting set, 1 the simple one.
     Lighting,
+    /// The title's loading managed while it is late, on few processors (`larp_gpu::threadpol::streaming`): 0 off, 1 on.
+    ManagedLoading,
 }
 
 impl Target {
@@ -115,7 +117,7 @@ impl Target {
             Target::Exposure => Some("0.0 EV"),
             Target::Borderless => Some("as the window is (Alt+Enter switches)"),
             Target::Reflex => Some("on"),
-            Target::AntiLag2 | Target::RealFrameCap | Target::CameraReprojection | Target::TurningRate | Target::LateStart | Target::SmallTurns => Some("off"),
+            Target::AntiLag2 | Target::RealFrameCap | Target::ManagedLoading | Target::CameraReprojection | Target::TurningRate | Target::LateStart | Target::SmallTurns => Some("off"),
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("DLSS where it can generate, else FSR, else MVFG"),
             Target::TextureDetail => Some("full"),
@@ -163,7 +165,8 @@ impl Target {
             | Target::TurningRate
             | Target::LateStart
             | Target::SmallTurns
-            | Target::Lighting => false,
+            | Target::Lighting
+            | Target::ManagedLoading => false,
         }
     }
 }
@@ -301,6 +304,16 @@ pub(crate) const RENDER_SCALE: &[Choice] = {
 };
 /// The render sizes there are, in percent of each side.
 pub const RENDER_PERCENTS: std::ops::RangeInclusive<u32> = 33..=100;
+
+/// The choice of `upscaler` that is the title's own anti-aliasing at the output's size.
+pub const TAA_NATIVE: &str = "taa native";
+/// Its name in the menus, the same in every language.
+pub const TAA_NATIVE_NAME: &str = "TAA (Native)";
+
+/// Whether a value of `upscaler` is the title's own and none of the layer's: no sharpening, no frame generation.
+pub fn titles_own_upscaler(value: f64) -> bool {
+    value == 0.0 || value == 5.0
+}
 
 /// Whether a choice of `upscaler_mode` is one of the modes, not a percentage of its own.
 pub fn is_mode(choice: &Choice) -> bool {
@@ -476,9 +489,9 @@ pub const SETTINGS: &[Setting] = &[
         key: "upscaler",
         page: Page::Picture,
         label: "Upscaler",
-        about: "What upscales the picture: NVIDIA DLSS, or AMD FSR (FSR 4 on the AMD cards that have it, else FSR 3.1) or Intel XeSS (any card, with libxess.dll in xess\\), in place of the title's own, which renders at two thirds of the output size (off).",
+        about: "What upscales the picture: NVIDIA DLSS, or AMD FSR (FSR 4 on the AMD cards that have it, else FSR 3.1) or Intel XeSS (any card, with libxess.dll in xess\\), in place of the title's own, which renders at two thirds of the output size (off), or at all of it and only smooths edges (taa native: no sharpening, no frame generation).",
         target: Target::Upscaler,
-        choices: &[c("off", 0.0), c("dlss", 1.0), c("fsr", 2.0), c("xess", 4.0)],
+        choices: &[c("off", 0.0), c(TAA_NATIVE, 5.0), c("dlss", 1.0), c("fsr", 2.0), c("xess", 4.0)],
         when: When::Reset,
         env: Some("LARP_UPSCALER"),
     },
@@ -628,6 +641,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("off", 0.0), c("on", 1.0)],
         when: When::Now,
         env: Some("LARP_ANTILAG2"),
+    },
+    Setting {
+        key: "managed_loading",
+        page: Page::Picture,
+        label: "World loading first",
+        about: "For processors with few threads: when the world loads too slowly, loading goes first for a while. Streets, buildings and people are then there in time more often, but the frame rate is lower. Off by default.",
+        target: Target::ManagedLoading,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LARP_STREAM_MANAGED"),
     },
     Setting {
         key: "texture_detail",

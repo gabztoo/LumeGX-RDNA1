@@ -1,9 +1,7 @@
 //! The layer's settings as a page of the title's own Settings screen: what
 //! the row of [`crate::pauserow`] opens.
 //!
-//! After PengVIn's `pengvin_menu` (`apps/pengvin/src/pengvin_menu/page.rs`,
-//! `page/item.rs` and `page/rows.rs`, GPL-3.0), adapted to this layer's
-//! settings (`crate::settings`, the ones `F10` shows):
+//! After PengVIn (`NOTICE`), adapted to this layer's settings (`crate::settings`, the ones `F10` shows):
 //!
 //! - **Opening it.** Our row's flow event is turned into the title's own
 //!   Settings event with [`enter`] called first: the title opens its Settings
@@ -36,7 +34,7 @@
 //!   page the title's again.
 //!
 //! Build 1.0.2.1 only, as `pauserow`: every function is compared with the
-//! image first. `LARP_PAUSE_PAGE=0` keeps the row opening the `F10` menu.
+//! image first. `LARP_PAUSE_PAGE=0` keeps the row opening the `F10` menu, which is how it is on the Vulkan layer.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
@@ -168,8 +166,12 @@ const FIRST_PRIORITY: u32 = 1000;
 /// are given their values again this many updates after a binding, and once more as many later.
 const REPOLL_EVERY: u32 = 4;
 
-static ON: LazyLock<bool> =
-    LazyLock::new(|| std::env::var("LARP_PAUSE_PAGE").map_or(true, |v| !matches!(v.trim(), "0" | "off" | "false" | "no")));
+static ON: LazyLock<bool> = LazyLock::new(|| page(std::env::var("LARP_PAUSE_PAGE").ok().as_deref(), crate::lgx::on()));
+
+/// Whether the page is used: as `said`, else with D3D12 alone.
+fn page(said: Option<&str>, vulkan: bool) -> bool {
+    said.map_or(!vulkan, |v| !matches!(v.trim(), "0" | "off" | "false" | "no"))
+}
 
 static BASE: AtomicUsize = AtomicUsize::new(0);
 /// Every hook is placed: the row may open the page.
@@ -363,7 +365,7 @@ struct Header {
     cached_shown: u8,
     cached_enabled: u8,
     _pad: [u8; 5],
-    /// What a setting of the title's own is bound by: zero in an item of ours (PengVIn's `item.rs` on why).
+    /// What a setting of the title's own is bound by: zero in an item of ours.
     _native: [u64; 3],
     format: u32,
     _pad_5c: u32,
@@ -1262,8 +1264,8 @@ unsafe extern "C" fn tabs_populated(model: usize) {
     }
     let base = BASE.load(Ordering::Acquire);
     *lock(&TABS) = names.iter().map(|name| name.0).collect();
-    // SAFETY: what the title's own function does before it adds its tabs (PengVIn's `page.rs`), with the
-    // title's functions of build 1.0.2.1, on its model, on the thread that owns the UI.
+    // SAFETY: what the title's own function does before it adds its tabs, with the title's functions of build
+    // 1.0.2.1, on its model, on the thread that owns the UI.
     unsafe {
         let clear_tabs: unsafe extern "C" fn(usize) = std::mem::transmute(base + CLEAR_TABS);
         clear_tabs(model + MODEL_TABS);
@@ -1308,8 +1310,8 @@ unsafe extern "C" fn tab_populated(items: usize, tab: *const u32) {
         lock(&TITLES).clear();
     }
     let base = BASE.load(Ordering::Acquire);
-    // SAFETY: the item list just emptied, on the thread that owns the UI; then what the title's own function
-    // does once its rows are in (PengVIn's `page.rs`), with the title's functions of build 1.0.2.1.
+    // SAFETY: the item list just emptied, on the thread that owns the UI; then what the title's own function does
+    // once its rows are in, with the title's functions of build 1.0.2.1.
     unsafe {
         ((items + ITEMS_TAB) as *mut u32).write_unaligned(id);
         fill(base, items, &tab);
@@ -1462,6 +1464,13 @@ mod tests {
         let kept = keep("a\0b");
         assert_eq!(kept, b"ab\0");
         assert_eq!(keep("ab").as_ptr(), kept.as_ptr());
+    }
+
+    #[test]
+    fn the_page_is_for_d3d12_unless_it_is_said() {
+        assert!(page(None, false) && !page(None, true));
+        assert!(page(Some("1"), true) && page(Some("1"), false));
+        assert!(!page(Some("0"), false) && !page(Some(" off"), true));
     }
 
     fn row(id: u32, values: &[&str], at: usize, switch: bool, on: bool, fixed: bool) -> NativeRow {

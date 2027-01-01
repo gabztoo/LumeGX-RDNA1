@@ -181,7 +181,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         "look.tab.performance",
         &[
             ("look.section.frame_rate", &["frame_rate", "real_frame_cap", "sync_interval", "frame_generation", "frame_generator", "+fg_present_queue", "reflex", "antilag2"]),
-            ("look.section.world_draws", &["draw_scale", "crowd_density", "traffic_density"]),
+            ("look.section.world_draws", &["draw_scale", "crowd_density", "traffic_density", "managed_loading"]),
             ("look.section.memory", &["texture_detail", "texture_memory", "+stream_budget", "+card_budget", "*heap"]),
         ],
     ),
@@ -1561,7 +1561,7 @@ fn view(s: &State) -> View {
             // (Nor is there anything to choose where a variable fixes it; the note below says its value.)
             let options = if size || is_slider(opt) || opt.env.is_some() { Vec::new() } else { options };
             let mut notes = Vec::new();
-            if opt.def.target == Target::FrameGeneration && is_slider(opt) && !larp_gpu::dlssfg::makes_any_rate() {
+            if opt.def.target == Target::FrameGeneration && is_slider(opt) && !larp_gpu::dlssfg::makes_any_rate() && !larp_gpu::dlssfg::on_vulkan() {
                 let kind = opt_of(s, "frame_generator").map_or("", |o| menu::setting_label(o.def));
                 let targets = larp_gpu::dlssfg::makes_rate(30.0);
                 let key = if targets { "look.slider.steps_need_mvfg" } else { "look.slider.needs_mvfg" };
@@ -1689,7 +1689,7 @@ fn output_size(s: &State) -> (u32, u32) {
 
 /// Whether DLSS or FSR upscales (the default is the layer's DLSS or FSR).
 fn upscaler_on(s: &State) -> bool {
-    opt_of(s, "upscaler").and_then(value_of).is_none_or(|v| v != 0.0)
+    opt_of(s, "upscaler").and_then(value_of).is_none_or(|v| !larp_game::settings::titles_own_upscaler(v))
 }
 
 /// Whether a switch of the title's or of the layer's is on, where that is known.
@@ -1747,6 +1747,7 @@ fn never_shown(opt: &super::Opt) -> bool {
         "reflex" => larp_gpu::card_goes_as_nvidia() == Some(false),
         "antilag2" => larp_gpu::card_vendor().is_some_and(|v| v != AMD),
         "field_of_view" => crate::fov::left_out(),
+        "managed_loading" => !super::few_processors(),
         key => without_row(key),
     }
 }
@@ -1832,6 +1833,7 @@ fn choice_text(opt: &super::Opt, i: usize) -> String {
     let c = &opt.def.choices[i];
     match (opt.def.key, c.text) {
         ("upscaler", "off") => t("look.value.own_upscaler").to_owned(),
+        ("upscaler", larp_game::settings::TAA_NATIVE) => larp_game::settings::TAA_NATIVE_NAME.to_owned(),
         ("upscaler" | "frame_generator", "xess") => "XeSS".to_owned(),
         ("frame_generator", "helixsr") => super::display_choice(opt.def.target, c.text),
         ("upscaler" | "frame_generator", name) => name.to_uppercase(),
@@ -1864,7 +1866,11 @@ fn capital(text: &str) -> String {
 fn with_size(s: &State, opt: &super::Opt, pick: Option<usize>, text: String) -> String {
     let (w, h) = output_size(s);
     let size = match opt.def.key {
-        "upscaler" => pick.filter(|&i| opt.def.choices[i].value == 0.0).map(|_| (own_side(w), own_side(h))),
+        "upscaler" => pick.and_then(|i| match opt.def.choices[i].text {
+            "off" => Some((own_side(w), own_side(h))),
+            larp_game::settings::TAA_NATIVE => Some((w, h)),
+            _ => None,
+        }),
         "upscaler_mode" => {
             let r = match &opt.env {
                 Some((_, v)) => *v,
@@ -3459,6 +3465,7 @@ mod tests {
         let (fg, up) = (at(&s, "frame_generation"), at(&s, "upscaler"));
         let choice = |s: &State, o: usize, text: &str| s.opts[o].def.choices.iter().position(|c| c.text == text);
         let (off, fsr, twice) = (choice(&s, up, "off"), choice(&s, up, "fsr"), choice(&s, fg, "2x"));
+        let native = choice(&s, up, larp_game::settings::TAA_NATIVE);
         // The one there was before; the default where the menu has seen none.
         for (first, back) in [(Some(fsr), fsr), (None, None)] {
             if let Some(first) = first {
@@ -3476,6 +3483,13 @@ mod tests {
             assert_eq!((s.opts[up].wanted, s.menu.note.take()), (back, None));
             menu::change(&mut s, fg, None);
         }
+        // The same from the title's own at full size, stepped to past off.
+        menu::change(&mut s, up, fsr);
+        menu::change(&mut s, up, off);
+        menu::change(&mut s, up, native);
+        menu::change(&mut s, fg, twice);
+        assert_eq!(s.opts[up].wanted, fsr);
+        assert_eq!(s.menu.note.take().as_deref(), Some(t("look.note.upscaler_back")));
         // Turning it off leaves the upscaler off.
         menu::change(&mut s, up, off);
         menu::change(&mut s, fg, None);
@@ -3592,7 +3606,10 @@ mod tests {
                 assert_eq!(with_size(&s, &s.opts[upscaler], Some(0), "Off".to_owned()), told);
             }
         }
-        assert_eq!(with_size(&s, &s.opts[upscaler], Some(2), "FSR".to_owned()), "FSR");
+        let of = |text: &str| s.opts[upscaler].def.choices.iter().position(|c| c.text == text);
+        assert_eq!(with_size(&s, &s.opts[upscaler], of("fsr"), "FSR".to_owned()), "FSR");
+        let native = of(larp_game::settings::TAA_NATIVE);
+        assert_eq!(with_size(&s, &s.opts[upscaler], native, pick_text(&s.opts[upscaler], native)), "TAA (Native) · 3840 × 2160");
         assert_eq!(with_size(&s, &s.opts[upscaler], None, "DLSS or FSR".to_owned()), "DLSS or FSR");
         assert!((0..4).all(|page| !menu::on_page(&s, page).contains(&scale)));
     }
@@ -3607,9 +3624,12 @@ mod tests {
         assert!(shown(&s, "upscaler_mode") && shown(&s, "upscaler_sharpening") && !shown(&s, "scaling_mode"));
         assert!(!shown(&s, "frame_generator"));
         let (upscaler, generation, blur, rate) = (at(&s, "upscaler"), at(&s, "frame_generation"), at(&s, "motion_blur"), at(&s, "frame_rate"));
-        s.opts[upscaler].wanted = Some(0);
         s.opts[generation].wanted = Some(1);
-        assert!(!shown(&s, "upscaler_mode") && !shown(&s, "upscaler_sharpening") && !shown(&s, "scaling_mode"));
+        // (The title's own, at either size.)
+        for own in [0, 1] {
+            s.opts[upscaler].wanted = Some(own);
+            assert!(!shown(&s, "upscaler_mode") && !shown(&s, "upscaler_sharpening") && !shown(&s, "scaling_mode"));
+        }
         assert!(shown(&s, "frame_generator"));
         // Not known yet what the title has: shown.
         assert!(shown(&s, "motion_blur_scale") && shown(&s, "sync_interval"));
@@ -3726,6 +3746,44 @@ mod tests {
         assert_eq!(all[picked_of(&s.opts[o], &all)], dlss);
         s.opts[o].wanted = fsr;
         assert!(!picks(&s.opts[o]).contains(&dlss), "gone once another is chosen");
+    }
+
+    /// Loading managed while it is late: a row in both menus on few processors alone, off until it is chosen, kept in
+    /// the file, at once and not at the next start; the variable holds it.
+    #[test]
+    fn managed_loading_is_offered_on_few_processors_only_and_kept() {
+        let dir = std::env::temp_dir().join(format!("larp-managed-row-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = crate::settings::test_state();
+        s.path = dir.join("settings.ini");
+        let o = at(&s, "managed_loading");
+        let there = |s: &State| {
+            let new = tabs(s).iter().any(|t| rows(t).contains(&Item::Opt(o)));
+            assert_eq!(new, menu::has_row(s, o), "in both or in none");
+            new
+        };
+        let kept = |s: &State| {
+            let file = crate::settings::file::File::parse(&std::fs::read_to_string(&s.path).unwrap());
+            file.entries().filter(|e| e.key == "managed_loading").last().map(|e| e.value.to_owned())
+        };
+        assert!(there(&s));
+        assert_eq!((is_on(&s, "managed_loading"), s.opts[o].written(), s.opts[o].when(false)), (Some(false), None, When::Now));
+        set_to(&mut s, Item::Opt(o), 1);
+        assert_eq!((is_on(&s, "managed_loading"), s.opts[o].written(), kept(&s).as_deref()), (Some(true), Some(1.0), Some("on")));
+        // On another processor the saved choice stays in the file, out of sight, and does nothing there.
+        crate::settings::FEW_PROCESSORS.set(false);
+        assert!(!there(&s));
+        crate::settings::FEW_PROCESSORS.set(true);
+        assert!(there(&s));
+        set_to(&mut s, Item::Opt(o), 0);
+        assert_eq!((is_on(&s, "managed_loading"), kept(&s).as_deref()), (Some(false), Some("default")));
+        // The variable goes before the choice, and the row does not change it.
+        s.opts[o].env = Some(("0".to_owned(), 0.0));
+        s.opts[o].wanted = Some(1);
+        s.opts[o].running = Some(1);
+        assert_eq!((s.opts[o].written(), values_of(&s, &Item::Opt(o))), (Some(0.0), None));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// NVIDIA's unlocker has a row on NVIDIA's cards, and elsewhere only while a saved one is on.

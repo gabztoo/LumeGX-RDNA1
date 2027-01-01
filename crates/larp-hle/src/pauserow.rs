@@ -1,8 +1,7 @@
 //! A row of the layer's own in the title's pause menu (Start): choosing it
 //! opens the layer's settings (`crate::settings`, the ones `F10` shows).
 //!
-//! After PengVIn's `pengvin_menu` (`apps/pengvin/src/pengvin_menu/menu.rs`
-//! and `hook.rs`, GPL-3.0), the row alone, written anew for this layer:
+//! After PengVIn (`NOTICE`), the row alone, written anew for this layer:
 //!
 //! - **The row.** When the pause page is attached to the UI tree
 //!   (`fwuiPage`'s vtable slot 26), the sidebar's grid is searched for the
@@ -20,12 +19,10 @@
 //!   title's own Settings screen ([`crate::pausepage`]); where that page
 //!   cannot be had, the event becomes [`crate::settings::ask_open`] and the
 //!   title is told it was handled.
-//! - **The grid's children.** The grid's child array belongs to the page's
-//!   resource. Where it has no room for one more, the children are moved to
-//!   an array of ours for as long as the grid lives, and the grid's destructor
-//!   (its vtable slot 0) is given the title's array back first: the clone is
-//!   not in that one and is not destroyed with the grid (one row leaked per
-//!   pause menu opened, as in PengVIn; the log says when this is the case).
+//! - **The grid's children.** The grid's child array belongs to the page's resource. Where it has no room for one
+//!   more, the children are moved to an array of ours for as long as the grid lives, and the grid's destructor (its
+//!   vtable slot 0) is given the title's array back first: the clone is not in that one and is not destroyed with the
+//!   grid (one row leaked per pause menu opened; the log says when this is the case).
 //!
 //! Build 1.0.2.1 only: every function and vtable slot is compared with the
 //! image before anything is written, and another build gets no row.
@@ -307,7 +304,7 @@ unsafe fn make_room(base: usize, grid: usize) -> bool {
         return false;
     }
     let new_capacity = (count + 4).max(16);
-    // SAFETY: the title's allocator scope and allocation, as its own code pairs them (PengVIn's `menu.rs`).
+    // SAFETY: the title's allocator scope and allocation, as its own code pairs them.
     let new_array = unsafe {
         let push: unsafe extern "C" fn(*mut usize, u32) = std::mem::transmute(base + PUSH_ALLOCATOR);
         let allocate: unsafe extern "C" fn(usize, usize) -> usize = std::mem::transmute(base + ALLOCATE);
