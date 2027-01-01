@@ -36,11 +36,6 @@ const DEFINE_SHAPE_3: u16 = 32;
 const DEFINE_SPRITE: u16 = 39;
 const PLACE_OBJECT_3: u16 = 70;
 const SYMBOL_CLASS: u16 = 76;
-/// The tags that define a character by the id they start with: shapes,
-/// buttons, texts, fonts, bitmaps and sprites.
-const DEFINITIONS: [u16; 24] = [
-    2, 6, 7, 10, 11, 14, 20, 21, 22, 32, 33, 34, 35, 36, 37, 39, 46, 48, 60, 75, 83, 84, 87, 90,
-];
 
 /// A tag header's length field when the real length follows as a `u32`.
 const LONG_TAG: u16 = 0x3F;
@@ -578,8 +573,7 @@ impl<'a> Movie<'a> {
             return None;
         }
 
-        let defined = self.tags.iter().filter(|tag| DEFINITIONS.contains(&tag.code));
-        let mut id = defined.filter_map(|tag| u16_at(self.bytes.get(tag.body.clone())?, 0)).max()?;
+        let mut id = self.highest_character()?;
         let mut next = || {
             id = id.checked_add(1)?;
             Some(id)

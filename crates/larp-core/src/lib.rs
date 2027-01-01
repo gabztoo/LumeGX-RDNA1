@@ -4,8 +4,10 @@
 //! * [`config`]: where the user's files live (never inside the repository).
 //! * [`policy`]: the runtime half of rule #1, refusing to write
 //!   game-derived data into the source tree.
+//! * [`render`]: the seam between the system layer and the render layers.
 //! * [`logging`]: one tracing setup for all binaries.
 //! * [`runlog`]: the marks of a run in its play log, and the logs kept of runs that ended badly.
+//! * [`said`]: `println!` and its like for the game's process, which end nothing where the log cannot be written.
 //! * [`recording`]: the title's recording threads by the PC's processors.
 //! * [`lastfile`]: the game's archive opened last, for the crash record.
 //! * [`refused`]: memory that did not come back, for the crash record.
@@ -27,11 +29,14 @@ pub mod pad;
 pub mod policy;
 pub mod recording;
 pub mod refused;
+pub mod render;
 pub mod runlog;
+pub mod said;
 pub mod shaderage;
 pub mod stack;
 pub mod switch;
 pub mod tls;
+pub mod turns;
 #[cfg(windows)]
 pub mod wine;
 

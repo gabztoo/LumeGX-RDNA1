@@ -124,11 +124,20 @@ pub(crate) struct Lines {
     now: bool,
 }
 
+#[cfg(test)]
+impl Lines {
+    /// As before there is a thread that writes.
+    pub(crate) fn direct() -> Self {
+        Self { now: true }
+    }
+}
+
 impl Write for Lines {
     fn write(&mut self, line: &[u8]) -> std::io::Result<usize> {
         match QUEUE.get() {
             Some(q) => q.say(line, self.now),
-            None => std::io::stderr().write_all(line)?,
+            // (Told as written: who asks may say of a failure so in a line that panics.)
+            None => drop(std::io::stderr().write_all(line)),
         }
         Ok(line.len())
     }
