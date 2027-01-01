@@ -81,8 +81,9 @@ pub enum Kind {
     Mvfg,
 }
 
-/// The moments to show (1 for the title's own), and the moment at which the card finishes the frame.
-pub type Planner = Box<dyn FnMut(Duration, bool) -> (Vec<f32>, f32) + Send>;
+/// The moments to show (1 for the title's own), the moment at which the card finishes the frame, and how long the frame is
+/// shown for if its moments were chosen by that (zero: as long as the frames take on the card).
+pub type Planner = Box<dyn FnMut(Duration, bool) -> (Vec<f32>, f32, Duration) + Send>;
 
 /// Who generates, and when.
 pub struct Offer {
@@ -273,18 +274,18 @@ impl Between {
     }
 
     /// What to do with a present of `picture`, all of which is shown, unconverted. None: it is shown alone.
-    pub(super) fn ready(&mut self, picture: &Arc<CardImage>, whole: bool, given: Option<&Given>, now: Instant) -> (Option<Step>, Vec<f32>, f32) {
+    pub(super) fn ready(&mut self, picture: &Arc<CardImage>, whole: bool, given: Option<&Given>, now: Instant) -> (Option<Step>, Vec<f32>, f32, Duration) {
         let gap = self.last.replace(now).map_or(Duration::ZERO, |last| now.saturating_duration_since(last));
         let step = self.can(picture, whole, given).map(|reset| step(self.follows, reset));
         self.follows = step.is_some();
-        let (moments, start) = match (step, &mut self.plan) {
+        let (moments, start, long) = match (step, &mut self.plan) {
             (Some(step), Some(plan)) => plan(gap, step.anew),
-            _ => (vec![1.0], 1.0),
+            _ => (vec![1.0], 1.0, Duration::ZERO),
         };
         if moments.is_empty() {
-            return (step, vec![1.0], 1.0);
+            return (step, vec![1.0], 1.0, Duration::ZERO);
         }
-        (step, moments, start)
+        (step, moments, start, long)
     }
 
     /// Whether the library can take this frame, and if so whether the title calls it a cut.

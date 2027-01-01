@@ -16,12 +16,11 @@ const APART: Duration = Duration::from_millis(150);
 const LONGEST: Duration = Duration::from_millis(80);
 /// How long the card may take for a present's work before its pictures go out all the same.
 const PATIENCE_NS: u64 = 2_000_000_000;
-/// How much of what a picture is off its moment the next one makes up for.
-const BACK: f32 = 0.15;
-/// A picture this far off its moment begins the steps anew.
-const OFF: f32 = 30e-3;
-/// How long a picture is still held once the card has made the next frame's too.
-const HELD: Duration = Duration::from_millis(8);
+/// How much of what the steps are off the card's times each frame makes up for, and at most how much of a frame.
+const BACK: f32 = 0.1;
+const BACK_MOST: f32 = 0.05;
+/// A picture this much behind its step counts as late in the log.
+const LATE: Duration = Duration::from_millis(3);
 /// Frames handed over and not begun to be shown, at the most: the card still makes one or two.
 const WAITING: usize = 2;
 /// Shown pictures between two lines in the log.
@@ -47,34 +46,38 @@ impl Rhythm {
     }
 }
 
-/// When the pictures are shown: at the even steps of their moments, which follow the card's own times only slowly. By each
-/// frame's completion alone a picture came early or late by all that the title's frames differ.
+/// Where each frame's pictures are reckoned from: even steps, which follow the card's own times only slowly. By each frame's
+/// completion alone its pictures come now sooner, now later, by all that the title's frames differ. The steps stay behind the
+/// card by half of what its frames are off them, so that few frames are made too late for theirs.
 #[derive(Default)]
 struct Steps {
-    /// The last picture's time and moment.
-    last: Option<(Instant, f32)>,
+    /// When the last frame was made, and where the next one's pictures are to start.
+    last: Option<(Instant, Instant)>,
+    /// How far a frame is made off the time it stands for, in the mean; seconds.
+    off: f32,
 }
 
 impl Steps {
-    /// The time for the picture at `moment` of a frame whose own time for it is `due`; `first` of that frame.
-    fn next(&mut self, due: Instant, moment: f32, first: bool, usual: Duration) -> Instant {
-        let at = match self.last {
-            Some((at, was)) if !usual.is_zero() => {
-                let even = at + usual.mul_f32((moment - was + if first { 1.0 } else { 0.0 }).max(0.0));
-                // (Signed: later than the even step, or sooner.)
-                let off = due.saturating_duration_since(even).as_secs_f32() - even.saturating_duration_since(due).as_secs_f32();
-                if off.abs() > OFF {
-                    due
-                } else if off >= 0.0 {
-                    even + Duration::from_secs_f32(off * BACK)
-                } else {
-                    even - Duration::from_secs_f32(-off * BACK)
-                }
+    /// For the frame made at `made`, which stands for `long` (zero: no rhythm is known).
+    fn next(&mut self, made: Instant, long: Duration) -> Instant {
+        let step = long.as_secs_f32();
+        let most = (0.4 * step).clamp(0.014, 0.03);
+        let after = |t: Instant, s: f32| if s < 0.0 { t - Duration::from_secs_f32(-s) } else { t + Duration::from_secs_f32(s) };
+        let from = match self.last {
+            Some((was, next)) if !long.is_zero() && made.saturating_duration_since(was) < long.mul_f32(2.2).min(APART) => {
+                let took = made.saturating_duration_since(was).as_secs_f32();
+                self.off += ((took - step).abs() - self.off) / 12.0;
+                let short = made.saturating_duration_since(next).as_secs_f32() - next.saturating_duration_since(made).as_secs_f32();
+                let behind = (0.5 * self.off).clamp(0.001, most);
+                // (What is not made yet cannot be shown; and never far behind, whatever the title does.)
+                after(next, (BACK * (short + behind)).clamp(-BACK_MOST * step, BACK_MOST * step)).clamp(made, after(made, 2.0 * most))
             }
-            _ => due,
+            // A start, or a hitch: from here on anew.
+            _ if long.is_zero() => made,
+            _ => after(made, (0.5 * self.off).min(most)),
         };
-        self.last = Some((at, moment));
-        at
+        self.last = Some((made, from + long));
+        from
     }
 }
 
@@ -82,6 +85,8 @@ impl Steps {
 struct Frame {
     pictures: Vec<(Arc<Picture>, f32)>,
     start: f32,
+    /// The time its moments were chosen for. Steps by another mean of the title's frames are not even.
+    long: Duration,
     made: Made,
 }
 
@@ -126,15 +131,14 @@ impl Shared {
         }
     }
 
-    /// Since when the card has made the next present's pictures too, as far as was looked: `seen` keeps it.
-    fn pressed(&self, seen: &mut Option<Instant>) -> Option<Instant> {
+    /// Keeps in `seen` when the card was done with the next present's pictures, as soon as that is seen.
+    fn look(&self, seen: &mut Option<Instant>) {
         if seen.is_none() {
             let next = self.line().frames.front().map(|f| f.made.clone());
             if next.is_some_and(|(timeline, point)| timeline.completed() >= point) {
                 *seen = Some(Instant::now());
             }
         }
-        *seen
     }
 
     fn show(&self, picture: &Picture, made: &Made) {
@@ -155,16 +159,19 @@ impl Shared {
         while let Some(frame) = self.next() {
             frame.made.0.wait(frame.made.1, PATIENCE_NS);
             let done = seen.take().unwrap_or_else(Instant::now);
-            let usual = rhythm.done(done);
-            for (i, (picture, moment, delay)) in order(frame.pictures, frame.start, usual).enumerate() {
-                let until = steps.next(done + delay, moment, i == 0, usual);
+            let usual = match rhythm.done(done) {
+                known if known.is_zero() || frame.long.is_zero() => known,
+                _ => frame.long.min(LONGEST),
+            };
+            told.frame(done);
+            let from = steps.next(done, usual);
+            for (picture, moment, delay) in order(frame.pictures, frame.start, usual) {
+                let until = from + delay;
                 while let Some(left) = until.checked_duration_since(Instant::now()).filter(|l| !l.is_zero()) {
-                    if self.pressed(&mut seen).is_some_and(|at| at.elapsed() >= HELD) {
-                        told.late += 1;
-                        break;
-                    }
+                    self.look(&mut seen);
                     std::thread::sleep(left.min(Duration::from_millis(1)));
                 }
+                told.late += u32::from(until.elapsed() > LATE);
                 self.show(&picture, &frame.made);
                 told.shown(Instant::now(), moment < 1.0);
             }
@@ -172,7 +179,7 @@ impl Shared {
     }
 }
 
-/// The time of each picture from the card's completion of the frame.
+/// The time of each picture from where its frame's are reckoned from.
 fn order<T>(pictures: Vec<(T, f32)>, start: f32, usual: Duration) -> impl Iterator<Item = (T, f32, Duration)> {
     pictures.into_iter().map(move |(picture, moment)| (picture, moment, usual.mul_f32(moment - start)))
 }
@@ -188,9 +195,18 @@ struct Gaps {
     ms: Vec<f32>,
     generated: u32,
     late: u32,
+    /// The last frame the card made, and the ms between each two.
+    made: Option<Instant>,
+    frames: Vec<f32>,
 }
 
 impl Gaps {
+    fn frame(&mut self, done: Instant) {
+        if let Some(last) = self.made.replace(done) {
+            self.frames.push(done.saturating_duration_since(last).as_secs_f32() * 1e3);
+        }
+    }
+
     fn shown(&mut self, at: Instant, generated: bool) {
         #[cfg(test)]
         SHOWN.lock().unwrap().push((at, generated));
@@ -201,10 +217,14 @@ impl Gaps {
         if self.ms.len() >= REPORT {
             let seconds = self.ms.iter().sum::<f32>() / 1e3;
             self.ms.sort_by(f32::total_cmp);
-            let at = |part: f32| format!("{:.1}", self.ms[((self.ms.len() - 1) as f32 * part) as usize]);
+            self.frames.sort_by(f32::total_cmp);
+            let of = |ms: &[f32], part: f32| format!("{:.1}", ms.get((ms.len().saturating_sub(1) as f32 * part) as usize).copied().unwrap_or_default());
+            let at = |part| of(&self.ms, part);
+            let made = |part| of(&self.frames, part);
             tracing::info!(shown = self.ms.len(), generated = self.generated, a_second = format!("{:.1}", self.ms.len() as f32 / seconds.max(1e-3)),
-                gap_ms_5 = at(0.05), gap_ms_half = at(0.5), gap_ms_95 = at(0.95), gap_ms_99 = at(0.99), late = self.late, "lgx: pictures shown with frame generation");
-            *self = Gaps { last: self.last, ..Gaps::default() };
+                gap_ms_5 = at(0.05), gap_ms_half = at(0.5), gap_ms_95 = at(0.95), gap_ms_99 = at(0.99), late = self.late,
+                made_ms_5 = made(0.05), made_ms_half = made(0.5), made_ms_95 = made(0.95), "lgx: pictures shown with frame generation");
+            *self = Gaps { last: self.last, made: self.made, ..Gaps::default() };
         }
     }
 }
@@ -243,8 +263,8 @@ impl Paced {
         drop(self.shared.told.wait_timeout_while(line, patience, |line| line.frames.len() >= WAITING));
     }
 
-    pub(super) fn show(&self, pictures: Vec<(Arc<Picture>, f32)>, start: f32, made: Made) {
-        self.shared.line().frames.push_back(Frame { pictures, start, made });
+    pub(super) fn show(&self, pictures: Vec<(Arc<Picture>, f32)>, (start, long): (f32, Duration), made: Made) {
+        self.shared.line().frames.push_back(Frame { pictures, start, long, made });
         self.shared.told.notify_all();
     }
 
@@ -306,24 +326,24 @@ mod tests {
         assert_eq!(times, [20, 40, 60]);
     }
 
-    /// Frames that come 24 and 40 ms apart by turns, with two pictures each: shown by their frames' times they would be 8 to
-    /// 24 ms apart.
+    /// Frames that are made 24 and 40 ms after one another by turns, with two pictures each: shown by their frames' times
+    /// they would be 8 to 24 ms apart.
     #[test]
     fn steps_stay_even_where_frames_do_not() {
-        let (mut rhythm, mut steps, start) = (Rhythm::default(), Steps::default(), Instant::now());
-        let (mut done, mut times) = (start, Vec::new());
+        let (ms, long) = (Duration::from_millis, Duration::from_millis(32));
+        let (mut steps, mut made, mut times) = (Steps::default(), Instant::now(), Vec::new());
         for frame in 0..60 {
-            let usual = rhythm.done(done);
-            for (i, moment) in [0.5, 1.0].into_iter().enumerate() {
-                times.push(steps.next(done + usual.mul_f32(moment), moment, i == 0, usual));
-            }
-            done += Duration::from_millis(if frame % 2 == 0 { 24 } else { 40 });
+            let from = steps.next(made, long);
+            assert!(from >= made && from < made + ms(20), "{frame}");
+            times.extend([from + long / 2, from + long]);
+            made += ms(if frame % 2 == 0 { 24 } else { 40 });
         }
         let gaps: Vec<_> = times[20..].windows(2).map(|w| (w[1] - w[0]).as_secs_f32() * 1e3).collect();
-        assert!(gaps.iter().all(|g| (13.0..19.0).contains(g)), "{gaps:.1?}");
-        // A hitch begins them anew, at its own time.
-        let late = *times.last().unwrap() + Duration::from_millis(90);
-        assert_eq!(steps.next(late, 0.5, true, Duration::from_millis(32)), late);
+        assert!(gaps.iter().all(|g| (14.0..18.0).contains(g)), "{gaps:.1?}");
+        // A hitch begins them anew at its own time, a little behind; without a rhythm there is nothing to hold.
+        let late = made + ms(90);
+        assert!((late..late + ms(6)).contains(&steps.next(late, long)));
+        assert_eq!(steps.next(late + ms(500), Duration::ZERO), late + ms(500));
     }
 
     #[test]

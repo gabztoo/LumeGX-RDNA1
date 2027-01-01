@@ -433,10 +433,10 @@ impl Presenter {
         if let Some(paced) = &self.paced {
             paced.room(ROOM_PATIENCE);
         }
-        let (step, moments, start) = if self.paced.is_some() {
+        let (step, moments, start, long) = if self.paced.is_some() {
             self.between.ready(image, rect.is_none_or(|r| whole(r, image.extent)) && !*pq && !self.swap.hdr10(), given, now)
         } else {
-            (None, vec![1.0], 1.0)
+            (None, vec![1.0], 1.0, Duration::ZERO)
         };
         // Only a moment of 1 is the title's own picture.
         let generated = moments.len() - usize::from(moments.last() == Some(&1.0));
@@ -576,7 +576,7 @@ impl Presenter {
                 if step.is_some_and(|s| s.shows()) {
                     self.between.extra(pictures.len() - 1);
                 }
-                paced.show(pictures.into_iter().zip(moments).skip(lost).collect(), start, match &self.beside {
+                paced.show(pictures.into_iter().zip(moments).skip(lost).collect(), (start, long), match &self.beside {
                     Some(beside) if beside.sent == point => (beside.timeline.clone(), point),
                     _ => (self.timeline.clone(), point),
                 });
@@ -753,6 +753,43 @@ mod tests {
     #[test]
     #[ignore = "opens a window, needs a card with our driver (VK_DRIVER_FILES): with AMD's a picture waits for the title's work"]
     fn every_picture_is_shown_in_its_time_beside_a_busy_title() {
+        let plan: fn(between::Kind) -> between::Planner = |_| Box::new(|_, anew| if anew { (vec![1.0], 1.0, Duration::ZERO) } else { (vec![1.0 / 3.0, 2.0 / 3.0, 1.0], 1.0 / 3.0, Duration::ZERO) });
+        let (shown, generated, at) = beside_a_busy_title(plan, 75, |k| [5, 0, 8, 3, 10, 1, 6][k % 7], |_| 1.0);
+        assert!(shown >= 174 && generated >= 116, "pictures are missing");
+        assert!((11.0..16.0).contains(&at[1]) && at[2] < 20.0, "not at even steps");
+    }
+
+    /// 60 pictures a second of a title that presents its frames very unevenly, and whose frames are not alike for the card
+    /// either: as played in heavy places.
+    #[test]
+    #[ignore = "as the test before, and each in a process of its own"]
+    fn a_rate_is_shown_evenly_of_an_uneven_title() {
+        // (As `larp_gpu::fgrate` chooses them.)
+        let plan: fn(between::Kind) -> between::Planner = |_| {
+            let (mut owed, mut mean, mut of) = (1.0f32, 40.0f32, 4.0f32);
+            Box::new(move |gap, anew| {
+                mean += (gap.as_secs_f32() * 1e3 - mean) / of;
+                of = (of + 0.5).min(24.0);
+                if anew {
+                    return (vec![1.0], 1.0, Duration::ZERO);
+                }
+                let (times, mut all) = (60.0 * mean / 1e3, Vec::new());
+                while owed <= times * 1.02 {
+                    let t = (owed / times).min(1.0);
+                    all.push(if t >= 0.98 { 1.0 } else { t });
+                    owed += 1.0;
+                }
+                owed = (owed - times).max(0.0);
+                (all, 0.0, Duration::from_secs_f32(mean / 1e3))
+            })
+        };
+        let (_, _, at) = beside_a_busy_title(plan, 250, |k| [0, 22, 5, 30, 11, 0, 27, 3, 16, 8, 34][k % 11], |k| [1.0, 0.8, 1.15, 0.9, 1.1][k % 5]);
+        assert!((15.5..17.8).contains(&at[1]) && at[0] > 12.0 && at[2] < 21.0, "not at even steps");
+    }
+
+    /// Runs the presenter for `frames` at 25 a second, each presented `off(k)` ms late and `heavy(k)` of the usual work for
+    /// the card: how many pictures were shown, how many of them generated, and the ms between them at 5 %, half, 95 % and most.
+    fn beside_a_busy_title(plan: fn(between::Kind) -> between::Planner, frames: u32, off: fn(usize) -> u64, heavy: fn(usize) -> f32) -> (usize, usize, [f32; 4]) {
         use windows::Win32::Graphics::Direct3D12::*;
         use windows_sys::Win32::UI::WindowsAndMessaging::*;
         const FRAME: Duration = Duration::from_millis(40);
@@ -764,7 +801,7 @@ mod tests {
         between::offer(between::Offer {
             make: |_, _, _| Ok(Box::new(Blank)),
             asked: || Some((between::Kind::Mvfg, 3)),
-            plan: |_| Box::new(|_, anew| if anew { (vec![1.0], 1.0) } else { (vec![1.0 / 3.0, 2.0 / 3.0, 1.0], 1.0 / 3.0) }),
+            plan,
             extra: |_, _| (),
             gave_up: |_, why| panic!("{why}"),
         });
@@ -791,25 +828,27 @@ mod tests {
         // SAFETY: a pool of our own on the graphics queue, its buffers sent once each.
         let work = unsafe {
             let pool = d.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(dev.gfx.family), None).unwrap();
-            let cb = d.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1)).unwrap()[0];
-            d.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::SIMULTANEOUS_USE)).unwrap();
-            fills(cb, count);
-            d.end_command_buffer(cb).unwrap();
-            [cb]
+            let all = d.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(5)).unwrap();
+            for (k, &cb) in all.iter().enumerate() {
+                d.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::SIMULTANEOUS_USE)).unwrap();
+                fills(cb, (count as f32 * heavy(k)) as u32);
+                d.end_command_buffer(cb).unwrap();
+            }
+            all
         };
         let begun = Instant::now();
-        for frame in 0..75u32 {
+        for frame in 0..frames {
             // SAFETY: as above, and messages of this thread's window.
             unsafe {
                 let mut msg: MSG = std::mem::zeroed();
                 while PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
                     DispatchMessageW(&msg);
                 }
-                d.queue_submit(*dev.gfx.raw.lock().unwrap(), &[vk::SubmitInfo::default().command_buffers(&work)], vk::Fence::null()).unwrap();
+                d.queue_submit(*dev.gfx.raw.lock().unwrap(), &[vk::SubmitInfo::default().command_buffers(&work[frame as usize % 5..][..1])], vk::Fence::null()).unwrap();
             }
             with_presenter(|p| p.present(&[(picture.clone(), None, false), (interface.clone(), None, false)], Some(&given), Instant::now(), true)).expect("a presenter").unwrap();
             // (As a title's frames come: now sooner, now later.)
-            let off = Duration::from_millis([5, 0, 8, 3, 10, 1, 6][frame as usize % 7]);
+            let off = Duration::from_millis(off(frame as usize));
             std::thread::sleep((begun + FRAME * (frame + 1) + off).saturating_duration_since(Instant::now()));
         }
         // (With the title's interface on a plane of its own too, where the card has the queue.)
@@ -824,8 +863,7 @@ mod tests {
         gaps.sort_by(f32::total_cmp);
         let at = |part: f32| gaps[((gaps.len() - 1) as f32 * part) as usize];
         println!("{} shown, {} of them generated; ms apart: {:.1} at 5 %, {:.1} half, {:.1} at 95 %, {:.1} most", late.len(), late.iter().filter(|s| s.1).count(), at(0.05), at(0.5), at(0.95), at(1.0));
-        assert!(late.len() >= 174 && late.iter().filter(|s| s.1).count() >= 116, "pictures are missing");
-        assert!((11.0..16.0).contains(&at(0.5)) && at(0.95) < 20.0, "not at even steps");
+        (late.len(), late.iter().filter(|s| s.1).count(), [at(0.05), at(0.5), at(0.95), at(1.0)])
     }
 
     #[test]
