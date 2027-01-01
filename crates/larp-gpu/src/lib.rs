@@ -15,6 +15,12 @@
 //! share, [`console`] which console model the title sees. Planned:
 //! `present` (swap chain).
 
+// `println!` and its like that end nothing where the log cannot be written (`larp_core::said`).
+// (None is said here now but in tests; the next one is covered as well.)
+#[cfg_attr(not(test), macro_use)]
+#[allow(unused_imports)]
+extern crate larp_core;
+
 mod access;
 mod uploadheaps;
 mod submitzones;
@@ -23,8 +29,13 @@ mod submitgap;
 mod submitwork;
 mod feedscatter;
 mod thin;
+pub mod carry;
 mod objectqueue;
 mod bindhead;
+mod native_cs;
+mod lent;
+mod listnames;
+pub mod entityfront;
 mod heappass;
 mod recordshortcuts;
 mod argcopy;
@@ -33,28 +44,35 @@ mod fedonce;
 mod tablesteps;
 mod entrysteps;
 mod meshsteps;
-pub mod framewaits;
+pub use lgx_gpu_common::framewaits;
 pub mod lightalarm;
 pub mod keptatlas;
 pub mod storageworkers;
-pub mod threadpol;
+pub use lgx_gpu_common::threadpol;
 pub mod timeline;
 #[cfg(feature = "aftermath")]
 mod aftermath;
 mod allocators;
-mod amdgen;
+use lgx_gpu_common::amdgen;
 mod askwhy;
 mod texheap;
 mod barriers;
 mod byteviews;
-mod caps;
 mod tdr;
-pub use caps::{card_goes_as_nvidia, card_memory_mb, card_vendor, on_card};
+/// What the host can do (`lgx-gpu-common`), and the features this layer
+/// chooses from it.
+mod caps {
+    pub(crate) use lgx_gpu_common::caps::*;
+    pub(crate) use crate::features::Features;
+}
+mod features;
+pub use lgx_gpu_common::caps::{card_goes_as_nvidia, card_memory_mb, card_vendor, on_card};
 mod pix;
 mod lastchanges;
 mod made;
 mod heaps;
 mod sparse;
+mod cardspace;
 pub mod cardmem;
 mod commitmem;
 mod shortmem;
@@ -81,6 +99,7 @@ mod truebytes;
 mod upscalerinput;
 mod upscalerlib;
 pub mod awake;
+mod cardawake;
 pub mod heapfeed;
 /// What ends the host's render passes, counted.
 #[cfg(feature = "diagnostics")]
@@ -91,6 +110,7 @@ pub mod pieces;
 /// Streamed mip levels on the card, under handles (in the title's memory's place).
 pub mod mips;
 mod bufobj;
+mod buildreads;
 /// The title's freed view slots, held back from its pool while lists in flight can name them.
 pub mod slotfree;
 /// The title's graphics records given back, held until no list in flight
@@ -120,7 +140,8 @@ pub mod swrtfigure;
 mod swrtstreet;
 mod lightset;
 mod swrtsun;
-pub mod cachehalf;
+pub mod smallcasters;
+pub mod meshempty;
 pub mod lowhistory;
 mod swrtevery;
 mod swrttitle;
@@ -130,6 +151,7 @@ pub mod bodies;
 pub mod rtbooks;
 pub mod rthold;
 mod spared;
+mod upscaledepth;
 pub mod dlss;
 pub mod betweens;
 pub mod latecam;
@@ -140,6 +162,7 @@ pub mod ffx;
 mod thrown;
 pub mod fsr;
 mod fsrfg;
+pub use fsrfg::vulkan as fsrfg_vulkan;
 mod helixfg;
 mod fgcar;
 mod fgaside;
@@ -159,8 +182,8 @@ mod mvfg;
 mod xefg;
 pub mod xess;
 pub mod capture;
-pub mod console;
-pub mod antilag;
+pub use lgx_gpu_common::console;
+pub use lgx_present::antilag;
 pub mod copyback;
 #[cfg(feature = "diagnostics")]
 mod constcheck;
@@ -188,6 +211,7 @@ mod aheadlist;
 mod lostlist;
 pub mod losslearned;
 mod lostlook;
+mod longwait;
 pub use insist::Insisting;
 pub mod descriptor;
 pub mod device;
@@ -212,9 +236,11 @@ mod smallmem;
 mod smallpool;
 mod twinheap;
 mod halves;
-pub mod hdr;
+pub use lgx_present::hdr;
 pub(crate) mod hudless;
 mod host;
+mod present_host;
+pub use present_host::{Beta2Host, register_present};
 mod indirect;
 mod meshrecords;
 pub mod lighting;
@@ -228,8 +254,22 @@ mod landpile;
 mod slotsout;
 #[cfg(feature = "diagnostics")]
 mod loopreport;
-pub mod object;
-pub mod overlay;
+/// What all console graphics objects share (`lgx-gpu-common`), with the
+/// methods tied to this layer's device and host names.
+pub mod object {
+    pub use lgx_gpu_common::object::*;
+    pub(crate) use crate::objparts::{d3d12_object, parent_device, title_name};
+}
+mod objparts;
+/// Panels drawn over the frame: kept and painted by `lgx-present`, copied
+/// into this layer's back buffer here ([`overlay::perf`]: this layer's
+/// figures).
+pub mod overlay {
+    pub use lgx_present::overlay::*;
+    mod blit;
+    pub mod perf;
+    pub(crate) use blit::{record, warm};
+}
 mod packbc;
 pub mod pipeline;
 mod presentqueue;
@@ -238,11 +278,16 @@ pub mod query;
 pub mod queue;
 mod queues;
 pub mod inputage;
-pub mod reflex;
+pub use lgx_present::reflex;
 pub mod records_learned;
 pub mod regions;
 pub mod resource;
-pub mod root;
+/// Root signatures: serialization (`lgx-gpu-common`) and this layer's objects.
+pub mod root {
+    pub use lgx_gpu_common::root::*;
+    pub(crate) use crate::rootsig::create;
+}
+mod rootsig;
 pub mod rootsize;
 mod rt;
 mod sampler;
@@ -260,6 +305,8 @@ mod exposure;
 mod postsweep;
 mod census;
 mod drawcalls;
+#[cfg(test)]
+mod callparts;
 mod localsums;
 mod argpages;
 mod drawcount;
@@ -308,8 +355,9 @@ mod writers;
 pub use host::{
     HostAdapter, card_is_rx5000, host_adapter, nvidia_card,
     WindowMessageHandler, alt_enter, ask_borderless, borderless_status, dispatch_presenter_message, dred_after_crash, name_window,
-    on_every_report, on_failure, on_failure_ahead, on_frame_thread, on_presenter_message, on_report, window_name,
+    on_failure_ahead, on_presenter_message, shown_by_vulkan, window_name,
 };
+pub use lgx_gpu_common::registry::{on_every_report, on_failure, on_frame_thread, on_report};
 pub use hostmem::{steady_card_bytes, steady_card_use, title_wc_heap};
 pub use uploadheaps::proxy as other_dxgi;
 pub use nodevice::no_device;

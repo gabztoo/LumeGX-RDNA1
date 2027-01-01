@@ -14,16 +14,18 @@
 //! - the present's own list lands ([`landed`]): the card has the picture.
 //!
 //! Beside it stands how far into the tick the title first read a pad and first asked for the view
-//! ([`read`]), and how long a new pad reading had lain there ([`handed`]).
+//! ([`read`]), and how long a new pad reading had lain there ([`handed`]). And how old the mouse's
+//! motion was when the view took it ([`mouse_taken`]): from Windows' own stamp of each report to the
+//! view, its wait in the window's queue included, as the mean of the reports of one turn.
 //!
 //! It only looks: nothing waits, sleeps or goes to the card for it. A frame costs a few reads of
 //! the clock and a short lock on each of the title's three threads. Not in it: the way of a key
-//! or a mouse to Windows, the mouse's motion before the view takes it, and from the card's end to
+//! or a mouse to Windows, and from the card's end to
 //! the screen. With frame generation the title's own picture is shown later than its present, and
 //! the card's end is not known here.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -56,7 +58,27 @@ struct Window {
     to_card: Vec<u32>,
     reads: [Vec<u32>; 2],
     waited: Vec<u32>,
+    /// The mouse's motion as the view took it, and how many of these turns came after one without.
+    mouse: Vec<u32>,
+    uneven: u32,
     left_out: u32,
+}
+
+/// The view's turns without motion of the mouse since the last one with some; 2 for more.
+struct Without(AtomicU8);
+
+impl Without {
+    const fn new() -> Self {
+        Without(AtomicU8::new(2))
+    }
+
+    /// The view takes a turn, with motion or without: whether it has some and one turn, no more,
+    /// went without before it.
+    fn turn(&self, motion: bool) -> bool {
+        let next = |n: u8| Some(if motion { 0 } else { (n + 1).min(2) });
+        let before = self.0.fetch_update(Relaxed, Relaxed, next).unwrap_or_else(|n| n);
+        motion && before == 1
+    }
 }
 
 /// Where each frame's tick start is on its way. 0: none (a frame no tick built).
@@ -159,6 +181,12 @@ static PRESENTING: AtomicU64 = AtomicU64::new(0);
 /// Per pad the last reading handed out.
 static HANDED: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 
+static WITHOUT: Without = Without::new();
+/// The mouse is read as it comes, on a thread of its own, not once a frame.
+static AS_IT_COMES: AtomicBool = AtomicBool::new(false);
+/// The ticks begun so far.
+static TICKS: AtomicU32 = AtomicU32::new(0);
+
 fn age() -> MutexGuard<'static, Option<Age>> {
     AGE.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -173,6 +201,7 @@ pub(crate) fn now() -> u64 {
 pub fn tick_begins() {
     let now = now();
     TICK.store(now, Relaxed);
+    TICKS.fetch_add(1, Relaxed);
     age().get_or_insert_with(Age::default).tick_begins(now);
 }
 
@@ -279,6 +308,40 @@ pub fn handed(slot: usize, sequence: u64, old_us: u64) {
     }
 }
 
+/// The title's game ticks begun so far, 0 where none is seen.
+pub fn ticks() -> u32 {
+    TICKS.load(Relaxed)
+}
+
+/// The mouse's reports are taken as they come (or, as without this, once a frame).
+pub fn mouse_as_it_comes(on: bool) {
+    AS_IT_COMES.store(on, Relaxed);
+}
+
+/// When motion of the mouse for the view came to Windows, which had lain in the window's queue for
+/// `waited_us`; none where that is of a hitch. Who keeps the motion keeps this with it.
+pub fn mouse_came(waited_us: u64) -> Option<u64> {
+    (waited_us <= MOST_US).then(|| now().saturating_sub(waited_us))
+}
+
+/// The view took the mouse's motion for one turn; `mean`: how old its reports were on average at the
+/// time given, none without motion.
+pub fn mouse_taken(mean: impl FnOnce(u64) -> Option<u64>) {
+    let old = mean(now());
+    let uneven = WITHOUT.turn(old.is_some());
+    if let Some(old) = old.filter(|old| *old <= MOST_US)
+        && let Some(age) = age().as_mut()
+    {
+        keep(&mut age.window.mouse, old);
+        age.window.uneven += u32::from(uneven);
+    }
+}
+
+/// The motion there is goes to nobody's view.
+pub fn mouse_dropped() {
+    WITHOUT.0.store(2, Relaxed);
+}
+
 /// The value at `share` of `times`, in ms.
 fn at(times: &mut [u32], share: f64) -> Option<f64> {
     times.sort_unstable();
@@ -302,12 +365,25 @@ fn text(window: &mut Window, cap: u32, generation: &str) -> Option<String> {
     let waited = said(&mut window.waited);
     let frame = said(&mut window.frame);
     let [pad, view] = window.reads.each_mut().map(|times| said(times));
+    let turns = window.mouse.len();
+    let mouse = if turns == 0 {
+        String::new()
+    } else {
+        let taken = if AS_IT_COMES.load(Relaxed) { "as it comes" } else { "once a frame" };
+        let mean = window.mouse.iter().map(|us| f64::from(*us)).sum::<f64>() / turns as f64 / 1e3;
+        format!(
+            "; the mouse, read {taken}: its motion was {} old when the view took it, {mean:.1} on average, over {turns} turns, \
+             {} of them right after one that found none",
+            said(&mut window.mouse),
+            window.uneven
+        )
+    };
     let cap = if cap == 0 { "cap not known".to_owned() } else { format!("cap {cap}") };
     Some(format!(
         "input age over {frames} frames, {cap}, {generation}: from the start of the game's tick to its present {to_present}, \
          asleep before that present {asleep}; to the card's end of the picture {to_card}; a frame {frame}; into the \
          tick the game first reads a pad after {pad} and first asks for the view after {view}; a new pad reading had \
-         waited {waited}; {} frames over a second left out",
+         waited {waited}; {} frames over a second left out{mouse}",
         window.left_out
     ))
 }
@@ -421,6 +497,51 @@ mod tests {
         assert!(said.starts_with("input age over 59 frames, cap 30, frame generation 2x: "), "{said}");
         assert!(said.contains("to its present 65.0 ms (95th percentile 65.0), asleep before that present 20.0 ms"), "{said}");
         assert!(said.contains("the card's end of the picture not known"), "{said}");
+        assert!(said.ends_with("0 frames over a second left out"), "no mouse, no word of it: {said}");
+        window.mouse = vec![30_000, 10_000, 32_000];
+        window.uneven = 1;
+        let with = text(&mut window, 30, "frame generation 2x").unwrap();
+        assert!(with.starts_with(&said), "{with}");
+        assert!(with.ends_with("the mouse, read once a frame: its motion was 30.0 ms (95th percentile 32.0) old when the view took it, 24.0 on average, over 3 turns, 1 of them right after one that found none"), "{with}");
         assert!(said.contains("reads a pad after 1.5 ms") && said.contains("the view after not known"), "{said}");
+    }
+
+    /// A mouse of 1,000 reports a second and a view that asks every 33 ms: emptied once a frame, at
+    /// a moment of its own, or as it comes. The first shifts by a few ms each frame and passes the view.
+    #[test]
+    fn motion_read_as_it_comes_is_younger_and_no_turn_goes_without() {
+        let play = |emptied: &dyn Fn(u64) -> bool| {
+            let (without, mut queue, mut ages, mut uneven) = (Without::new(), Vec::new(), Vec::new(), 0);
+            let (mut reports, mut came) = (0, 0);
+            for ms in 1..6000u64 {
+                queue.push(ms * 1000);
+                if emptied(ms) {
+                    reports += queue.len() as u64;
+                    came += queue.drain(..).sum::<u64>();
+                }
+                if ms % 33 == 14 {
+                    uneven += u32::from(without.turn(reports != 0));
+                    if reports != 0 {
+                        ages.push(ms * 1000 - came / reports);
+                    }
+                    (reports, came) = (0, 0);
+                }
+            }
+            (ages.iter().sum::<u64>() / ages.len() as u64, uneven)
+        };
+        // The render thread's frame ends somewhere about the view's ask, now before it, now after.
+        let once = play(&|ms| ms % 33 == if (ms / 33) % 4 < 2 { 10 } else { 18 });
+        let comes = play(&|_| true);
+        assert!(comes.0 < 17_000 && comes.1 == 0, "{comes:?}");
+        assert!(once.0 > comes.0 + 5_000 && once.1 > 20, "{once:?}");
+    }
+
+    #[test]
+    fn a_turn_without_motion_counts_only_between_two_with_some() {
+        let without = Without::new();
+        let turns = |moved: &[bool]| moved.iter().map(|m| without.turn(*m)).collect::<Vec<_>>();
+        assert_eq!(turns(&[true, true, false, true]), [false, false, false, true]);
+        // At rest for longer: a hand that began to move.
+        assert_eq!(turns(&[false, false, true]), [false; 3]);
     }
 }

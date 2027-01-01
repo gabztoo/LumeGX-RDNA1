@@ -63,7 +63,7 @@ thread_local! {
 pub(crate) struct Host {
     pub(crate) device: ID3D12Device,
     /// The host queues, by `crate::queues::GRAPHICS` and `COMPUTE`.
-    queues: [ID3D12CommandQueue; 2],
+    pub(crate) queues: [ID3D12CommandQueue; 2],
     /// Each queue's fence, signalled behind what goes to it.
     fences: [ID3D12Fence; 2],
     /// The last value signalled on each queue's fence, behind the
@@ -1911,7 +1911,7 @@ impl Drop for Showing<'_> {
 
 /// A list's pipelines, for a report.
 fn pipelines_said(list: &HostList) -> String {
-    crate::lastword::try_lock(&list.pipelines).map_or_else(|| "(held by another thread)".to_owned(), |p| format!("{p:?}"))
+    crate::lastword::try_lock(&list.pipelines).map_or_else(|| "(held by another thread)".to_owned(), |p| format!("{:?}", p.all()))
 }
 
 /// The lines of [`say_flights`] for a report.
@@ -2370,17 +2370,6 @@ pub(crate) fn private_resident() -> u64 {
     c.pagefile as u64
 }
 
-/// What the runtime does when the host GPU fails for good: report it like a
-/// crash and end the run. The console has no such state, and carrying on
-/// draws nothing at seconds per frame.
-static ON_FAILURE: OnceLock<fn(&str, u32) -> !> = OnceLock::new();
-
-/// Sets what a host GPU failure does (the runtime's crash report), given what failed and the code
-/// the process is to end with ([`failure_code`]).
-pub fn on_failure(report: fn(&str, u32) -> !) {
-    let _ = ON_FAILURE.set(report);
-}
-
 /// What the runtime keeps of a failure before its report is whole: the record goes to the disk, and the next one, or
 /// that of [`ON_FAILURE`], takes its place.
 static ON_FAILURE_AHEAD: OnceLock<fn(&str)> = OnceLock::new();
@@ -2396,47 +2385,11 @@ pub(crate) fn keep_ahead(text: &str) {
     }
 }
 
-/// What the runtime prints with the diagnostics report, after the GPU side's
-/// lines (`larp-hle`: the storage module's counts, the settings
-/// manager's update), in the order they were added.
-static ON_REPORT: Mutex<Vec<fn()>> = Mutex::new(Vec::new());
-
-/// Adds to what the runtime prints with each diagnostics report.
-pub fn on_report(report: fn()) {
-    ON_REPORT.lock().unwrap_or_else(|e| e.into_inner()).push(report);
-}
-
-/// Reports shared by every build, including input stats and opt-in trials.
-static ON_EVERY_REPORT: Mutex<Vec<fn()>> = Mutex::new(Vec::new());
-
-/// Adds a callback for each report, in every build.
-pub fn on_every_report(report: fn()) {
-    let mut callbacks = ON_EVERY_REPORT.lock().unwrap_or_else(|e| e.into_inner());
-    if !callbacks.iter().any(|&old| std::ptr::fn_addr_eq(old, report)) {
-        callbacks.push(report);
-    }
-}
-
-/// What each of the layer's threads that does a frame's work beside the
-/// title's threads calls first (`larp-hle`'s placement: binds it where
-/// the title's threads run).
-static ON_FRAME_THREAD: OnceLock<fn()> = OnceLock::new();
-
-/// Sets what each of the layer's frame threads calls first.
-pub fn on_frame_thread(start: fn()) {
-    let _ = ON_FRAME_THREAD.set(start);
-}
-
-/// Called first by each of the layer's frame threads: the relay, its
-/// helper and the lander, the memory value watcher, the shadow refresh
-/// workers, the texture thread, the frame pacer. The layer's other
-/// threads (pipeline compiles, writers, watchers, the window) do not call
-/// it.
+/// Called first by each of the layer's frame threads (`lgx_gpu_common::registry::frame_thread`), with the stack it needs
+/// taken before.
 pub(crate) fn frame_thread() {
     larp_core::stack::commit();
-    if let Some(start) = ON_FRAME_THREAD.get() {
-        start();
-    }
+    lgx_gpu_common::registry::frame_thread();
 }
 
 /// Ends the run on a host GPU failure: what failed, the removal reason and
@@ -2466,16 +2419,20 @@ fn fail_with(what: std::fmt::Arguments, more: impl FnOnce() -> String) -> ! {
     crate::slowframes::early();
     let mut text = what.clone();
     let mut reason = None;
+    let mut lost = false;
     if let Some(host) = made() {
-        if host.fences_lost() {
+        lost = host.fences_lost();
+        if lost {
             lastword::head(&lastword::headline(&what, true, me.0, &me.1), failure_code(None));
         }
         lastword::at("the driver's reason for the loss");
         // SAFETY: a plain query.
-        if let Err(e) = unsafe { host.device.GetDeviceRemovedReason() } {
-            reason = Some(e.code().0 as u32);
+        let why = asked_for(if lost { REASON_WAIT } else { std::time::Duration::ZERO }, || unsafe { host.device.GetDeviceRemovedReason() }.err());
+        reason = why.as_ref().map(|e| e.code().0 as u32);
+        lost |= why.is_some();
+        if lost {
             text = lastword::headline(&what, true, me.0, &me.1);
-            text.push_str(&format!("; device removed: {e}"));
+            text.push_str(&removed_said(why.as_ref()));
             lastword::head(&text, failure_code(reason));
             say_removal_lines(&known);
             lastword::at("the runtime's data of the lists and the fault");
@@ -2521,7 +2478,7 @@ fn fail_with(what: std::fmt::Arguments, more: impl FnOnce() -> String) -> ! {
             None => {}
         }
     }
-    let removed = reason.is_some();
+    let removed = lost;
     lastword::head(&text, failure_code(reason));
     tracing::error!("{text}");
     #[cfg(test)]
@@ -2546,9 +2503,62 @@ fn fail_with(what: std::fmt::Arguments, more: impl FnOnce() -> String) -> ! {
     lastword::finish(removed)
 }
 
+/// How long the driver is asked for the reason of a loss the fences show already: it can come
+/// seconds after them, and the fault's address with it.
+const REASON_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// What `ask` answers, asked until there is an answer or `most` is over; once at least.
+fn asked_for<T>(most: std::time::Duration, mut ask: impl FnMut() -> Option<T>) -> Option<T> {
+    let begun = std::time::Instant::now();
+    loop {
+        let answer = ask();
+        if answer.is_some() || begun.elapsed() >= most {
+            return answer;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+/// A removal in a report's text, with the driver's reason if it gave one.
+fn removed_said(why: Option<&windows::core::Error>) -> String {
+    match why {
+        Some(e) => format!("; device removed: {e}"),
+        None => format!(
+            "; device removed: the fences read as a removed device's, and the driver gave no reason within {} s",
+            REASON_WAIT.as_secs()
+        ),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn the_reason_of_a_loss_is_waited_for_and_not_for_ever() {
+    use std::time::Duration;
+    let mut asked = 0;
+    let mut third = || {
+        asked += 1;
+        (asked == 3).then_some(asked)
+    };
+    assert_eq!(asked_for(Duration::from_secs(60), &mut third), Some(3));
+    // With no loss to be seen it is asked for once.
+    let mut asked = 0;
+    let none = asked_for(Duration::ZERO, || {
+        asked += 1;
+        None::<u32>
+    });
+    assert_eq!((none, asked), (None, 1));
+    let begun = std::time::Instant::now();
+    assert_eq!(asked_for(Duration::from_millis(60), || None::<u32>), None);
+    assert!(begun.elapsed() >= Duration::from_millis(60));
+    // Either way the text is one of a removed device.
+    let hung = windows::core::Error::from_hresult(windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_HUNG);
+    assert!(removed_said(Some(&hung)).contains("0x887A0006"));
+    assert!(removed_said(None).starts_with("; device removed: ") && removed_said(None).contains("no reason within 1 s"));
+}
+
 /// The run's end by what the runtime does at a failure ([`on_failure`]), given the record's `text`.
 pub(crate) fn end_with(text: &str, code: u32) -> ! {
-    match ON_FAILURE.get() {
+    match lgx_gpu_common::registry::failure() {
         Some(report) => report(text, code),
         None => std::process::abort(),
     }
@@ -2667,7 +2677,40 @@ pub(crate) fn is_made() -> bool {
 /// keep the thread that asks it (`crate::lastword`).
 pub(crate) fn is_lost() -> bool {
     // SAFETY: a plain query.
-    made().is_some_and(|h| h.fences_lost() || unsafe { h.device.GetDeviceRemovedReason() }.is_err())
+    made().is_some_and(|h| seen_or_said(h.fences_lost(), || unsafe { h.device.GetDeviceRemovedReason() }.is_err()))
+}
+
+/// Lost by its `fences`, or as the `driver` says, which is asked only where they do not show it.
+fn seen_or_said(fences: bool, driver: impl FnOnce() -> bool) -> bool {
+    fences || driver()
+}
+
+#[cfg(test)]
+#[test]
+fn a_card_is_lost_by_its_fences_before_the_driver_says_so() {
+    assert!(seen_or_said(true, || panic!("the driver can keep the thread that asks it")));
+    // vkd3d-proton with its fault report on: the fences stay where they were.
+    assert!(seen_or_said(false, || true));
+    assert!(!seen_or_said(false, || false));
+}
+
+/// What a long wait for `value` on host queue `queue` ([`crate::longwait`]) says of the layer's
+/// queues. Asks the driver nothing and waits for no lock.
+pub(crate) fn long_wait_lines(queue: usize, value: u64) -> Vec<String> {
+    use crate::longwait::Sent;
+    let Some(host) = made() else { return Vec::new() };
+    let line = crate::lastword::try_for(&LINE).map(|line| {
+        let flights = flights_of(&line);
+        flights.iter().map(|f| Sent { queue: f.queue, number: f.number, fence: f.fence, lists: f.order.len() }).collect::<Vec<_>>()
+    });
+    let mut lines = crate::longwait::line_said(line.as_deref(), queue, value);
+    for q in [crate::queues::GRAPHICS, crate::queues::COMPUTE] {
+        // SAFETY: a plain query of a live fence.
+        let reached = unsafe { host.fences[q].GetCompletedValue() };
+        lines.push(crate::longwait::queue_said(q, host.signalled[q].load(Ordering::Acquire), reached));
+    }
+    lines.extend(host.waits_said());
+    lines
 }
 
 /// The host GPU, created on first use; `None` without one (a run then
@@ -2849,7 +2892,7 @@ fn create() -> windows::core::Result<Host> {
         larp_shader::emit::set_host_rdna1(rdna1);
         // Halves rounded by the adder in the listed programs (`LARP_HALF_ADDER`), for cards that
         // round by the remainder, once this one has shown the same bits.
-        if rdna1
+        if larp_shader::emit::host_is_amd_now()
             && larp_shader::emit::half_adder_asked() != Some(false)
             && larp_shader::emit::host_half_convert(false) == larp_shader::emit::half_check::CardHalf::Remainder
         {
@@ -3222,6 +3265,9 @@ pub(crate) struct HostList {
     /// `LARP_LIST_OPEN_LATE`: the reset left the host list closed, on no allocator; its first
     /// host command opens it ([`HostList::first_command`]).
     unopened: std::sync::atomic::AtomicBool,
+    /// Its commands go to what stands for the host list, and another thread carries them out (`crate::carry`), until
+    /// [`HostList::carried_through`].
+    carried: std::sync::atomic::AtomicBool,
     /// Its draws, dispatches and drops not yet in the totals.
     pub(crate) counts: crate::drawcount::Counts,
     /// Whether it picks buffers of the view heap by index, and whether it brings them up to date.
@@ -3305,6 +3351,10 @@ pub(crate) struct HostList {
     /// later (`LARP_TWIN_LATE`, [`LateBack`]); `has_late`: any.
     late: Mutex<Vec<LateBack>>,
     has_late: std::sync::atomic::AtomicBool,
+    /// The depth texture whose dispatch this list left out (`crate::upscaledepth`), and its twin, until
+    /// either is cleared; `has_upscale`: there is one.
+    upscale: Mutex<Option<(std::sync::Arc<crate::resource::HostTexture>, std::sync::Arc<crate::resource::Twin>)>>,
+    has_upscale: std::sync::atomic::AtomicBool,
     /// The pass that draws a depth plane's twin into the plane was
     /// recorded and left the list with its own heap, graphics root
     /// signature, pipeline, target, viewport, scissor and topology
@@ -3339,7 +3389,7 @@ pub(crate) struct HostList {
     /// back: it holds nothing to run then.
     leases: Mutex<[Option<crate::allocators::Lease>; 4]>,
     /// The pipelines the list binds, for reports of slow submissions.
-    pipelines: Mutex<std::collections::BTreeSet<String>>,
+    pipelines: Mutex<crate::listnames::Names>,
     /// The work its indirect executions may still do (`indirect`): a
     /// shader-writable word, zeroed when the list is submitted, and after
     /// it what the clamp notes about mesh records. In memory the CPU maps.
@@ -4582,7 +4632,7 @@ pub fn dred_after_crash() {
 /// Indirect mesh dispatches since the last frame line: the largest group
 /// count a record asked for, and the groups asked in all (from the lists'
 /// budget buffers, a run late).
-static MESH_GROUPS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+static MESH_GROUPS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
 
 /// The indirect budget the lists spent since the last frame line (a run
 /// late, as [`MESH_GROUPS`]): the most one list's run spent, and the runs
@@ -5587,6 +5637,8 @@ struct Deferred {
     /// Host copies whose card buffer is the layer's that the list's commands
     /// read or write, each once, by pointer ([`HostList::hold_copy`]).
     copies_held: FastMap<usize, std::sync::Arc<crate::shadow::Shadow>>,
+    /// More of them, those the heap pass's lists share (`crate::heappass`, [`HostList::hold_set`]).
+    sets_held: Vec<std::sync::Arc<crate::heappass::HeldSet>>,
     /// What else the list's commands need alive until it has run: a DLSS
     /// feature it evaluated (`crate::dlss`).
     held: Vec<Box<dyn std::any::Any + Send>>,
@@ -5672,6 +5724,7 @@ impl Deferred {
             kept,
             kept_ids,
             copies_held,
+            sets_held,
             held,
             refreshed,
             textures,
@@ -5703,6 +5756,7 @@ impl Deferred {
         kept.reuse();
         kept_ids.reuse();
         copies_held.reuse();
+        sets_held.reuse();
         held.reuse();
         refreshed.reuse();
         textures.reuse();
@@ -6321,6 +6375,8 @@ struct Touch {
     /// Copies of memory the GPU owns and buffer objects the lists name
     /// (read or written: not told apart).
     held: FastSet<usize>,
+    /// More of those, by the sets the heap pass's lists share (`crate::heappass`).
+    held_sets: Vec<std::sync::Arc<crate::heappass::HeldSet>>,
     /// The host copies the compare in the card's memory reads.
     card: FastSet<usize>,
     /// The host copies the fills of [`fill_late`] read in the preludes.
@@ -6362,6 +6418,7 @@ impl Touch {
                 for &key in deferred.copies_held.keys() {
                     t.held.insert(key);
                 }
+                t.held_sets.extend(deferred.sets_held.iter().cloned());
             }
             for (shadow, address, len) in list.card_declared.lock().unwrap_or_else(|e| e.into_inner()).iter() {
                 add(&mut t.writes, Arc::as_ptr(shadow) as usize, *address, *address + *len);
@@ -6388,9 +6445,15 @@ impl Touch {
         t
     }
 
+    /// Every host copy held ([`Touch::held`], [`Touch::held_sets`]).
+    fn held_all(&self) -> impl Iterator<Item = usize> {
+        self.held.iter().copied().chain(self.held_sets.iter().flat_map(|set| set.keys()))
+    }
+
     /// Whether the submission names host copy `shadow` at all.
     fn names(&self, shadow: usize) -> bool {
         self.held.contains(&shadow)
+            || self.held_sets.iter().any(|set| set.has(shadow))
             || self.reads.contains_key(&shadow)
             || self.writes.contains_key(&shadow)
             || self.steps.contains_key(&shadow)
@@ -6467,8 +6530,13 @@ fn meet(a: &Touch, b: &Touch) -> Shared {
     if !a.card.is_empty() && !b.card.is_empty() {
         s.order = true;
     }
-    s.held = a.held.iter().any(|k| b.names(*k)) || b.held.iter().any(|k| a.names(*k));
+    s.held = shares_a_set(a, b) || a.held_all().any(|k| b.names(k)) || b.held_all().any(|k| a.names(k));
     s
+}
+
+/// Whether both name a copy by a set they share.
+fn shares_a_set(a: &Touch, b: &Touch) -> bool {
+    a.held_sets.iter().any(|set| !set.is_empty() && b.held_sets.iter().any(|other| std::sync::Arc::ptr_eq(set, other)))
 }
 
 /// The textures of submission `t` that the layer takes to a copy layout
@@ -7390,7 +7458,7 @@ fn say_blocked_copy(list: &HostList, dst: usize, src: usize, len: usize, by_copy
         .filter(|&&(_, a, b)| a < src + len && src < b || a < dst + len && dst < b)
         .map(|&(o, a, b)| format!("{a:#x}..{b:#x} by {o:#x}"))
         .collect();
-    let pipelines: Vec<String> = list.pipelines.lock().unwrap_or_else(|e| e.into_inner()).iter().take(4).cloned().collect();
+    let pipelines: Vec<String> = list.pipelines.lock().unwrap_or_else(|e| e.into_inner()).all().into_iter().take(4).collect();
     tracing::debug!(
         dst = format_args!("{dst:#x}"),
         src = format_args!("{src:#x}"),
@@ -8126,7 +8194,7 @@ fn relay_worker() {
                 // SAFETY: the flight's queue's fence and this thread's event.
                 let waited = unsafe {
                     host.fences[queue].SetEventOnCompletion(target, event).map(|()| {
-                        wait_card(event, "the relay");
+                        wait_card(event, crate::longwait::For { what: "the relay", queue, fence: &host.fences[queue], value: target });
                     })
                 };
                 if waited.is_err() {
@@ -8719,6 +8787,7 @@ impl Host {
                 raw: Renewed::new(None),
                 unused: std::sync::atomic::AtomicBool::new(true),
                 unopened: std::sync::atomic::AtomicBool::new(false),
+                carried: std::sync::atomic::AtomicBool::new(false),
                 heap_pass: Default::default(),
                 deferred: Mutex::default(),
                 held_lately: Default::default(),
@@ -8745,6 +8814,8 @@ impl Host {
                 has_twin_kept: std::sync::atomic::AtomicBool::new(false),
                 late: Mutex::default(),
                 has_late: std::sync::atomic::AtomicBool::new(false),
+                upscale: Mutex::default(),
+                has_upscale: std::sync::atomic::AtomicBool::new(false),
                 pass_state: std::sync::atomic::AtomicBool::new(false),
                 heaps_state: std::sync::atomic::AtomicBool::new(false),
                 uses_changed: std::sync::atomic::AtomicU64::new(0),
@@ -8812,6 +8883,11 @@ impl Host {
             })
             .as_ref()?;
         WATCH.call_once(|| {
+            crate::cardawake::start(&self.device, move || {
+                let sent = clock.state.lock().unwrap_or_else(|e| e.into_inner()).sent;
+                // SAFETY: plain queries.
+                (0..2).any(|q| unsafe { clock.fences[q].GetCompletedValue() } < sent[q])
+            });
             for queue in [crate::queues::GRAPHICS, crate::queues::COMPUTE] {
                 let name = format!("larp-card-clock-{}", crate::queues::name(queue));
                 if let Err(e) = std::thread::Builder::new().name(name).spawn(move || card_clock_watch(clock, queue)) {
@@ -9472,6 +9548,7 @@ impl Host {
     /// under the lock of [`Host::copy_waited`], so that whatever any thread
     /// sends to the queue after it returns is behind the copies.
     fn behind_copies(&self, queue: usize) {
+        crate::cardspace::before(&self.queues[queue]);
         if COPIES_UNSIGNALLED.swap(false, Ordering::Relaxed) {
             let value = self.copy_sent.load(Ordering::Acquire) + 1;
             // SAFETY: our queue and its fence.
@@ -10378,7 +10455,7 @@ impl Host {
                 for (_, t) in &live {
                     match (t, named.as_mut()) {
                         (Some(t), Some(n)) => n.extend(
-                            t.held.iter().chain(t.reads.keys()).chain(t.writes.keys()).chain(t.steps.keys()).chain(t.card.iter()).copied(),
+                            t.held_all().chain(t.reads.keys().chain(t.writes.keys()).chain(t.steps.keys()).chain(t.card.iter()).copied()),
                         ),
                         _ => named = None,
                     }
@@ -10828,7 +10905,10 @@ impl Host {
                 self.card_sent(crate::queues::GRAPHICS);
                 fence.SetEventOnCompletion(sent, event)?;
                 let _waiting = larp_tracy::zone!("wait: the card (a level read back)");
-                wait_unfed(event, "a level read back");
+                wait_unfed(
+                    event,
+                    crate::longwait::For { what: "a level read back", queue: crate::queues::GRAPHICS, fence, value: sent },
+                );
                 // (A removal sets the event too: the level was not copied then.)
                 self.device.GetDeviceRemovedReason()
             })()
@@ -10993,7 +11073,10 @@ impl Host {
                 self.card_sent(crate::queues::GRAPHICS);
                 fence.SetEventOnCompletion(sent, event)?;
                 let waiting = larp_tracy::zone!("wait: the card (card copies fetched)");
-                wait_unfed(event, "the relay's fetch");
+                wait_unfed(
+                    event,
+                    crate::longwait::For { what: "the relay's fetch", queue: crate::queues::GRAPHICS, fence: &fence, value: sent },
+                );
                 drop(waiting);
                 // A removal sets the event too, and nothing was fetched then.
                 self.device.GetDeviceRemovedReason()?;
@@ -11001,9 +11084,10 @@ impl Host {
             })()
         });
         let after = match ran {
+            // The landing names its flights and ends the run ([`Host::relay_land`]). (The wait ends
+            // with the fences of a lost card, which the driver may not call removed yet.)
+            _ if card_removed() => return,
             Ok(after) => after,
-            // The landing names its flights and ends the run ([`Host::relay_land`]).
-            Err(_) if card_removed() => return,
             Err(e) => fail(format_args!("what shaders wrote to the card's memory could not be fetched ({e})")),
         };
         if tries > 1 {
@@ -11446,7 +11530,15 @@ impl Host {
                     let value = self.signal(submitted, crate::queues::GRAPHICS)?;
                     self.fences[crate::queues::GRAPHICS].SetEventOnCompletion(value, self.event)?;
                     let was_working = working(false);
-                    wait_card(self.event, "a submission waited for at once");
+                    wait_card(
+                        self.event,
+                        crate::longwait::For {
+                            what: "a submission waited for at once",
+                            queue: crate::queues::GRAPHICS,
+                            fence: &self.fences[crate::queues::GRAPHICS],
+                            value,
+                        },
+                    );
                     stood(waiting);
                     working(was_working);
                     // (A removal sets the event too: nothing was fetched then.)
@@ -12176,6 +12268,9 @@ impl Host {
         after: [u64; 2],
     ) -> Option<(std::sync::MutexGuard<'a, [u64; 2]>, Sent)> {
         let queue = if late { queue } else { crate::queues::GRAPHICS };
+        for run in runs {
+            run.carried_through();
+        }
         let mut delivery = crate::submitgap::Trace::begin(runs, own, late);
         // Diagnostics, with the fed heap's check: the lists' host queue,
         // for its lines (`crate::heapfeed::Reads::check`).
@@ -12624,6 +12719,8 @@ impl Host {
         // what the lists of this submission and later ones use, on the
         // graphics queue ahead of them.
         crate::sparse::send(self);
+        // The title's address space (`crate::cardspace`): likewise.
+        crate::cardspace::before(&self.queues[queue]);
         // (Behind the pieces' copies taken above: what those bring is another mesh's number by now.)
         for run in runs {
             run.fullest.settle();
@@ -12746,10 +12843,11 @@ impl Host {
             unsafe {
                 let waited = self.send_lists(&mut submitted, crate::queues::GRAPHICS, &lists[..to], cuts, &firsts, from, this_submission).and_then(|value| {
                     self.card_sent(crate::queues::GRAPHICS);
-                    self.fences[crate::queues::GRAPHICS].SetEventOnCompletion(value, self.event)
+                    self.fences[crate::queues::GRAPHICS].SetEventOnCompletion(value, self.event).map(|()| value)
                 });
                 match waited {
-                    Ok(()) => {
+                    #[cfg_attr(feature = "diagnostics", allow(unused_variables))]
+                    Ok(value) => {
                         working(false);
                         #[cfg(feature = "diagnostics")]
                         let _waiting = crate::submitzones::within(crate::submitzones::Kind::Landings);
@@ -12763,7 +12861,7 @@ impl Host {
                             let held = if timing() { &runs[i..=i] } else { &runs[..] };
                             tracing::warn!(lists = held.len(), submission = this_submission, "host submission: not finished after 5 s; its lists follow");
                             for (n, run) in held.iter().enumerate() {
-                                let pipelines = run.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                                let pipelines = run.pipelines.lock().unwrap_or_else(|e| e.into_inner()).all();
                                 let notes = run.notes.lock().unwrap_or_else(|e| e.into_inner());
                                 tracing::warn!("  unfinished list {n}: {} commands, pipelines {pipelines:?}", notes.len());
                                 // (all of them: the one the card stopped in may be the
@@ -12778,7 +12876,15 @@ impl Host {
                         #[cfg(not(feature = "diagnostics"))]
                         {
                             let _waiting = crate::submitzones::within(crate::submitzones::Kind::Landings);
-                            wait_unfed(self.event, "a host submission");
+                            wait_unfed(
+                                self.event,
+                                crate::longwait::For {
+                                    what: "a host submission",
+                                    queue: crate::queues::GRAPHICS,
+                                    fence: &self.fences[crate::queues::GRAPHICS],
+                                    value,
+                                },
+                            );
                         }
                         stood(started);
                         working(true);
@@ -12837,7 +12943,7 @@ impl Host {
         crate::copystat::card_waited(gpu.as_micros() as u64, || {
             let pipelines: std::collections::BTreeSet<String> = runs
                 .iter()
-                .flat_map(|l| l.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone())
+                .flat_map(|l| l.pipelines.lock().unwrap_or_else(|e| e.into_inner()).all())
                 .collect();
             let text = format!("{} lists, pipelines {pipelines:?}", runs.len());
             text.chars().take(1200).collect()
@@ -12846,12 +12952,11 @@ impl Host {
         if gpu > std::time::Duration::from_millis(250) {
             let pipelines: std::collections::BTreeSet<String> = runs
                 .iter()
-                .flat_map(|l| l.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone())
+                .flat_map(|l| l.pipelines.lock().unwrap_or_else(|e| e.into_inner()).all())
                 .collect();
             tracing::warn!(ms = gpu.as_millis(), lists = runs.len(), ?pipelines, "host submission: slow, over 250 ms");
         }
-        // SAFETY: a plain query.
-        if unsafe { self.device.GetDeviceRemovedReason() }.is_err() {
+        if card_removed() {
             // Flights sent ahead were settled before this submission was
             // sent: the card stood in one of these lists.
             // (The report names them, [`removal_lines`].)
@@ -13340,9 +13445,12 @@ impl HostList {
     }
 
     #[inline]
-    fn opened(&self) -> &crate::listpool::Object {
+    fn opened(&self) -> &crate::listpool::Faces {
         match &*self.raw {
-            Some(object) if !self.unused.load(Ordering::Relaxed) => object,
+            Some(object) if !self.unused.load(Ordering::Relaxed) => match self.carried.load(Ordering::Relaxed) {
+                false => object,
+                true => object.stand().expect("it was begun").faces(),
+            },
             _ => self.first_command(),
         }
     }
@@ -13360,15 +13468,48 @@ impl HostList {
         self.raw.as_ref().map(|object| &object.list)
     }
 
+    /// The host list itself, for who calls it without the methods [`HostList::list`] has: a library that is given it. All
+    /// commands so far are in it.
+    pub(crate) fn plain_list(&self) -> &ID3D12GraphicsCommandList {
+        self.opened();
+        if self.carried.swap(false, Ordering::Relaxed)
+            && let Some(stand) = self.raw.as_ref().and_then(|object| object.stand())
+        {
+            stand.plain();
+        }
+        self.object()
+    }
+
+    /// Before a closed list is sent, or one is reset or let go: its commands are in it, and it is closed in truth
+    /// (`crate::carry`). By the thread that has the list now.
+    pub(crate) fn carried_through(&self) {
+        if !self.carried.load(Ordering::Relaxed) {
+            return;
+        }
+        let done = self.raw.as_ref().and_then(|object| object.stand()).and_then(|stand| stand.done());
+        self.carried.store(false, Ordering::Relaxed);
+        // (None: it was never closed, and is open still.)
+        if let Some(closed) = done {
+            self.closed_object(closed);
+        }
+    }
+
     /// The first host command since the list's reset.
     #[cold]
-    fn first_command(&self) -> &crate::listpool::Object {
+    fn first_command(&self) -> &crate::listpool::Faces {
         if self.unopened.swap(false, Ordering::Relaxed) || self.raw.is_none() {
             self.open();
         }
         // (After the open, which leaves a list unused.)
         self.unused.store(false, Ordering::Relaxed);
-        self.raw.as_ref().expect("an open list has its object")
+        let object = self.raw.as_ref().expect("an open list has its object");
+        if self.title && crate::carry::begins() {
+            match object.stand() {
+                Some(stand) => self.carried.store(stand.begin(), Ordering::Relaxed),
+                None => crate::carry::not_begun(),
+            }
+        }
+        self.opened()
     }
 
     /// Whether the list's reset left it closed and no host command has opened it since
@@ -13380,6 +13521,8 @@ impl HostList {
     pub(crate) fn close(&self) {
         crate::query::close(self);
         self.card_budget_out();
+        // (No barrier of the title's came for it in this list.)
+        self.fill_upscale();
         // The fills held for the close (`crate::fillclose`), on the thread
         // that closes the list.
         self.deferred().at_close.run(true);
@@ -13417,8 +13560,22 @@ impl HostList {
             self.counts.settle();
             return;
         }
+        if self.carried.load(Ordering::Relaxed) {
+            // (Noted: how it went is told to who sends it, `HostList::carried_through`.)
+            // SAFETY: our list.
+            let _ = unsafe { self.list().Close() };
+            self.works.store(self.counts.settle(), Ordering::Relaxed);
+            return;
+        }
         // SAFETY: our list.
-        let closed = unsafe { self.object().Close() }.and_then(|()| crate::shortmem::injected(crate::shortmem::Point::Close));
+        let closed = unsafe { self.object().Close() };
+        self.works.store(self.counts.settle(), Ordering::Relaxed);
+        self.closed_object(closed);
+    }
+
+    /// The host list was closed, with this said.
+    fn closed_object(&self, closed: windows::core::Result<()>) {
+        let closed = closed.and_then(|()| crate::shortmem::injected(crate::shortmem::Point::Close));
         if let Err(e) = closed {
             if !crate::shortmem::for_want_of_memory(&e) {
                 fail(format_args!(
@@ -13427,7 +13584,6 @@ impl HostList {
             }
             self.closed_without_memory();
         }
-        self.works.store(self.counts.settle(), Ordering::Relaxed);
         self.closed_side(LEASE_LIST);
     }
 
@@ -13479,6 +13635,7 @@ impl HostList {
     pub(crate) fn reset(&self) {
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
+        self.carried_through();
         self._alive.used();
         self.names_pieces.end();
         self.fullest.clear();
@@ -13492,6 +13649,7 @@ impl HostList {
 
     /// The end of a reset, and the start of a title list just made: open for the title's calls.
     pub(crate) fn begin(&self) {
+        self.carried_through();
         if self.title && open_late::on() {
             // The last recording's allocator goes back now, as an open does first, and its list
             // object (that of a recording never sent); what the list defers from here on is
@@ -13535,6 +13693,7 @@ impl HostList {
     /// (`crate::listpool`): once it was sent, or if it is not to be. The card may still run what
     /// was sent, from the allocators whose leases stay here.
     pub(crate) fn give_objects(&mut self) {
+        self.carried_through();
         let leases = self.leases.get_mut().unwrap_or_else(|e| e.into_inner());
         give_closed(self.raw.get_mut().take(), leases[LEASE_LIST].as_ref());
         // (Kept only closed: [`HostList::record_side`].)
@@ -13551,6 +13710,7 @@ impl HostList {
     /// allocators back. It stays closed and holds nothing to run
     /// ([`HostList::released`]) until it is opened again.
     pub(crate) fn release(&self) {
+        self.carried_through();
         self.unopened.store(false, Ordering::Relaxed);
         self.clear();
         *self.leases.lock().unwrap_or_else(|e| e.into_inner()) = [None, None, None, None];
@@ -13561,6 +13721,7 @@ impl HostList {
     /// asked before the leases, which know it, are gone, and the next list to take it could not
     /// open it.
     pub(crate) fn release_whole(&mut self) {
+        self.carried_through();
         let leases = self.leases.get_mut().unwrap_or_else(|e| e.into_inner());
         let open = leases[LEASE_LIST].as_ref().is_some_and(crate::allocators::Lease::recording);
         self.release();
@@ -13650,7 +13811,7 @@ impl HostList {
         }
         {
             let named = self.named.lock().unwrap_or_else(|e| e.into_inner());
-            crate::freedtex::list_reset(self.id(), || named.values().map(|n| &n._copy.texture).collect());
+            crate::freedtex::list_reset(self.id(), named.values().map(|n| (&n._copy.texture, &n._copy.last_list)));
         }
         self.id.store(fresh_id(), Ordering::Relaxed);
         self.delivery.reset();
@@ -13683,6 +13844,7 @@ impl HostList {
         self.twin_forget(None);
         self.late.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.has_late.store(false, Ordering::Relaxed);
+        drop(self.take_upscale());
         self.pass_state.store(false, Ordering::Relaxed);
         self.heaps_state.store(false, Ordering::Relaxed);
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -13745,6 +13907,9 @@ impl HostList {
             && copy.flags() & DEPTH_STENCIL_FLAG != 0
         {
             self.twin_use(copy, wanted);
+        }
+        if copy.flags() & DEPTH_STENCIL_FLAG != 0 {
+            self.upscale_used(copy, wanted);
         }
         let legal = legal_for(copy.flags(), wanted);
         if copy.rest().is_some() {
@@ -13859,6 +14024,12 @@ impl HostList {
     ) {
         if self.has_late.load(Ordering::Relaxed) {
             self.late_named(copy, discard);
+        }
+        if copy.left_out.load(Ordering::Relaxed) && copy.left_out.swap(false, Ordering::Relaxed) {
+            const UNDEFINED: u32 = crate::barriers::LAYOUT_UNDEFINED;
+            if !discard && from != UNDEFINED && to != UNDEFINED {
+                crate::upscaledepth::read(format_args!("a barrier takes it from layout {from} to {to}"));
+            }
         }
         {
             let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
@@ -14202,6 +14373,75 @@ impl HostList {
         }
     }
 
+    /// The dispatch that would write the twin of depth texture `copy` is left out
+    /// (`crate::upscaledepth`): the texture is cleared where the title takes it to a depth target
+    /// ([`HostList::clear_upscale`]); the twin is, ahead of anything else ([`HostList::fill_upscale`]).
+    pub(crate) fn leave_upscale(&self, copy: std::sync::Arc<crate::resource::HostTexture>, twin: std::sync::Arc<crate::resource::Twin>) {
+        // (One left out before it, of another texture: made good first.)
+        self.fill_upscale();
+        self.holds_twin(&twin);
+        *self.upscale.lock().unwrap_or_else(|e| e.into_inner()) = Some((copy, twin));
+        // (A read of it from here on makes it good: none stands from before.)
+        self.texture_writes.fetch_add(1, Ordering::Relaxed);
+        self.has_upscale.store(true, Ordering::Relaxed);
+        crate::upscaledepth::left_out();
+    }
+
+    /// Whether [`HostList::leave_upscale`] waits for `copy`.
+    pub(crate) fn upscale_left(&self, copy: &std::sync::Arc<crate::resource::HostTexture>) -> bool {
+        self.has_upscale.load(Ordering::Relaxed)
+            && self.upscale.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|u| std::sync::Arc::ptr_eq(&u.0, copy))
+    }
+
+    fn take_upscale(&self) -> Option<(std::sync::Arc<crate::resource::HostTexture>, std::sync::Arc<crate::resource::Twin>)> {
+        if !self.has_upscale.load(Ordering::Relaxed) {
+            return None;
+        }
+        self.has_upscale.store(false, Ordering::Relaxed);
+        self.upscale.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+
+    /// Behind the title's barrier that makes the depth texture left out a depth target: all of it is
+    /// cleared to the far end, in place of the twin's copy.
+    pub(crate) fn clear_upscale(&self) {
+        let Some((copy, _)) = self.take_upscale() else { return };
+        self.twin_forget(Some(&copy));
+        self.named.lock().unwrap_or_else(|e| e.into_inner()).entry(std::sync::Arc::as_ptr(&copy) as usize).or_insert_with(|| Named::of(&copy)).write =
+            true;
+        copy.left_out.store(true, Ordering::Relaxed);
+        let Some(host) = host() else { return };
+        crate::cardzones::own(self, "layer: depth textures and their twins");
+        let view = D3D12_DEPTH_STENCIL_VIEW_DESC {
+            Format: DXGI_FORMAT_D32_FLOAT,
+            ViewDimension: D3D12_DSV_DIMENSION_TEXTURE2D,
+            ..Default::default()
+        };
+        let target = host.dsv(&copy.texture, Some(&view));
+        // SAFETY: an open direct list, a live texture in the depth-write layout and its view.
+        unsafe { self.list().ClearDepthStencilView(target, D3D12_CLEAR_FLAG_DEPTH, 0.0, 0, None) };
+    }
+
+    /// The twin of the depth texture left out is cleared to the far end, for what comes next: another
+    /// barrier than [`HostList::clear_upscale`] is for, a command that names it, the list's end.
+    pub(crate) fn fill_upscale(&self) {
+        const R32_FLOAT: u32 = 41;
+        let Some((_, twin)) = self.take_upscale() else { return };
+        crate::cardzones::own(self, "layer: depth textures and their twins");
+        crate::barriers::zero_unordered(self, &twin.colour.texture, R32_FLOAT);
+        crate::upscaledepth::filled();
+    }
+
+    /// A command uses depth texture `copy` in state `wanted`: one left out in this list is made good
+    /// ahead of it, and one that was cleared for good has a reader.
+    fn upscale_used(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) {
+        if self.upscale_left(copy) {
+            self.fill_upscale();
+        }
+        if copy.left_out.load(Ordering::Relaxed) && copy.left_out.swap(false, Ordering::Relaxed) {
+            crate::upscaledepth::read(format_args!("a command uses it in state {wanted:#x}"));
+        }
+    }
+
     /// `LARP_TWIN_LATE`, ahead of a barrier of the title's out of unordered
     /// access whose copy back is to be made: whether it is left for later
     /// ([`LateBack`]): a whole texture of one plane, its colour twin copied by
@@ -14230,6 +14470,8 @@ impl HostList {
         late.retain(|l| !std::sync::Arc::ptr_eq(&l.depth, depth));
         late.push(LateBack { depth: depth.clone(), twin: twin.clone(), layout });
         self.has_late.store(true, Ordering::Relaxed);
+        // (A read of it from here on makes that copy: none stands from before.)
+        self.texture_writes.fetch_add(1, Ordering::Relaxed);
         crate::resource::TWINS_LATE[0].fetch_add(1, Ordering::Relaxed);
         true
     }
@@ -14721,6 +14963,7 @@ impl HostList {
                 && deferred.uploads.is_empty()
                 && deferred.kept.is_empty()
                 && deferred.copies_held.is_empty()
+                && deferred.sets_held.iter().all(|set| set.is_empty())
                 && deferred.held.is_empty()
                 && deferred.textures.is_empty()
                 && deferred.writes.is_empty()
@@ -14746,11 +14989,8 @@ impl HostList {
     }
 
     /// Notes a pipeline the list binds.
-    pub(crate) fn used_pipeline(&self, name: &str) {
-        let mut pipelines = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
-        if !pipelines.contains(name) {
-            pipelines.insert(name.to_owned());
-        }
+    pub(crate) fn used_pipeline(&self, name: &'static str) {
+        self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).note(name);
     }
 
     /// [`HostList::used_pipeline`] for a pipeline known by its pointer `id` (the host object's),
@@ -14759,7 +14999,7 @@ impl HostList {
     /// noted before costs one load, with no lock and no hashing of the name. The name is put in
     /// `pipelines` as before whenever the filter does not know the pipeline (the first time, or
     /// after a collision), so the report lists the same names.
-    pub(crate) fn used_pipeline_by(&self, id: usize, name: &str) {
+    pub(crate) fn used_pipeline_by(&self, id: usize, name: &'static str) {
         let fast = crate::bindhead::fast();
         if fast && self.pipelines_seen.contains(id) {
             return;
@@ -15017,6 +15257,22 @@ impl HostList {
             }
         }
         held
+    }
+
+    /// Holds the copies of `set` until the list is reset, as [`HostList::defer_heap`] holds each that
+    /// is only held: the buffer objects among them whose lock is open are noted as used.
+    #[cfg(not(feature = "diagnostics"))]
+    pub(crate) fn hold_set(&self, set: std::sync::Arc<crate::heappass::HeldSet>) {
+        let mut d = self.deferred();
+        let d = &mut *d;
+        for object in set.open() {
+            if !d.open_uses.iter().any(|o| std::sync::Arc::ptr_eq(o, object)) {
+                d.open_uses.push(object.clone());
+            }
+        }
+        if !d.sets_held.iter().any(|held| std::sync::Arc::ptr_eq(held, &set)) {
+            d.sets_held.push(set);
+        }
     }
 
     /// [`HostList::defer_refresh`] of each of `asks` (copy, address, length,
@@ -15336,6 +15592,9 @@ impl HostList {
                 // Words 5 and 6, but in a diagnostics build: triangles launched and left out.
                 #[cfg(not(feature = "diagnostics"))]
                 crate::pieces::fullest::launched(words.add(5).read_volatile(), words.add(6).read_volatile());
+                // Words 18 and 19: the look at the records themselves (`crate::pieces::fullest::look`).
+                crate::pieces::fullest::looked(words.add(18).read_volatile(), words.add(19).read_volatile());
+                crate::meshempty::take(words);
                 #[cfg(feature = "diagnostics")]
                 for (k, note) in CLAMP_NOTES.iter().enumerate() {
                     note.fetch_add(u64::from(words.add(5 + k).read_volatile()), Ordering::Relaxed);
@@ -15356,10 +15615,13 @@ impl HostList {
                 MESH_GROUPS[2].fetch_add(u64::from(words.add(10).read_volatile()), Ordering::Relaxed);
                 // Word 3: those that ran after their batch instead (`crate::meshrecords::again_now`).
                 MESH_GROUPS[4].fetch_add(u64::from(words.add(3).read_volatile()), Ordering::Relaxed);
+                // Word 21: batched records larger than the whole buffer, cut to it.
+                MESH_GROUPS[5].fetch_add(u64::from(words.add(21).read_volatile()), Ordering::Relaxed);
                 // Word 11: the most one batch asked of the records buffer, in 256 bytes.
                 let asked = u64::from(words.add(11).read_volatile()) << 8;
                 MESH_GROUPS[3].fetch_max(asked, Ordering::Relaxed);
-                crate::meshrecords::asked(asked);
+                crate::meshrecords::no_room(words.add(10).read_volatile().max(words.add(3).read_volatile()));
+                crate::meshrecords::asked(asked, u64::from(words.add(20).read_volatile()) << 8);
                 crate::meshrecords::groups_asked(largest);
                 // Words 12 to 17: draws bounded alone that were left out, the first one's words, and whose it was.
                 crate::indirect::left_out(
@@ -15381,6 +15643,13 @@ impl HostList {
             Some(card) => card.gpu(),
             None => unsafe { words.buffer.GetGPUVirtualAddress() + words.offset },
         })
+    }
+
+    /// A batch of `executions` mesh executions in phase `phase` is in this list, which has a budget (`crate::meshempty`).
+    pub(crate) fn note_mesh_batch(&self, phase: u32, executions: u32) {
+        let Some(at) = self.budget.get().map(|words| words.data) else { return };
+        // SAFETY: the list's own mapped words, at its submission, behind the step that takes the last run's counts.
+        self.deferred().copies.push(Step::Host(Box::new(move || unsafe { crate::meshempty::note(at as *mut u32, phase, executions) })));
     }
 
     /// The budget's words in the card's own memory, if the list can zero
@@ -15533,12 +15802,16 @@ impl HostList {
             false
         } else {
             let mut deferred = self.deferred();
-            let first = match deferred.copies_held.entry(copy) {
-                std::collections::hash_map::Entry::Vacant(v) => {
-                    v.insert(shadow.clone());
-                    true
+            let first = if deferred.sets_held.iter().any(|set| set.has(copy)) {
+                false
+            } else {
+                match deferred.copies_held.entry(copy) {
+                    std::collections::hash_map::Entry::Vacant(v) => {
+                        v.insert(shadow.clone());
+                        true
+                    }
+                    std::collections::hash_map::Entry::Occupied(_) => false,
                 }
-                std::collections::hash_map::Entry::Occupied(_) => false,
             };
             lately.store(copy, Ordering::Relaxed);
             first
@@ -15557,7 +15830,9 @@ impl HostList {
     /// Diagnostics (the repeat check): whether the list holds `shadow`.
     #[cfg(feature = "diagnostics")]
     pub(crate) fn holds_copy(&self, shadow: &std::sync::Arc<crate::shadow::Shadow>) -> bool {
-        self.deferred().copies_held.contains_key(&(std::sync::Arc::as_ptr(shadow) as usize))
+        let copy = std::sync::Arc::as_ptr(shadow) as usize;
+        let d = self.deferred();
+        d.copies_held.contains_key(&copy) || d.sets_held.iter().any(|set| set.has(copy))
     }
 
     /// Keeps `object` alive until the list is reset.
@@ -15615,7 +15890,12 @@ impl HostList {
         // every change of pipeline, and one hold keeps them.
         let inserted = deferred.kept_ids.insert(id);
         crate::meshsteps::keep(false, !inserted);
-        if inserted
+        if inserted && crate::lent::keep_plain() {
+            // SAFETY: the pointer of a live COM object, whose table begins with IUnknown's: a count more
+            // through it holds the object as one through the interface asked for by name would.
+            let raw = object.as_raw();
+            deferred.kept.extend(unsafe { windows::core::IUnknown::from_raw_borrowed(&raw) }.cloned());
+        } else if inserted
             && let Ok(object) = object.cast::<windows::core::IUnknown>()
         {
             deferred.kept.push(object);
@@ -15627,7 +15907,7 @@ impl HostList {
 
     #[cfg(test)]
     pub(crate) fn pipelines_for_test(&self) -> Vec<String> {
-        self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).iter().cloned().collect()
+        self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).all().into_iter().collect()
     }
 
     /// The copies held, and the refreshes asked (copy, address, bytes) in order.
@@ -15638,7 +15918,7 @@ impl HostList {
             Step::Refresh(shadow, at, len, _) => Some((std::sync::Arc::as_ptr(shadow) as usize, *at, *len)),
             _ => None,
         });
-        (d.copies_held.keys().copied().collect(), steps.collect())
+        (d.copies_held.keys().copied().chain(d.sets_held.iter().flat_map(|set| set.keys())).collect(), steps.collect())
     }
 
     #[cfg(test)]
@@ -15729,6 +16009,7 @@ impl HostList {
                 && deferred.uploads.is_empty()
                 && deferred.kept.is_empty()
                 && deferred.copies_held.is_empty()
+                && deferred.sets_held.iter().all(|set| set.is_empty())
                 && deferred.held.is_empty()
                 && deferred.textures.is_empty()
                 && deferred.writes.is_empty()
@@ -16410,7 +16691,7 @@ fn say_flights(flights: &[&Flight], what: &str, noted: usize, error: bool) {
         }
         for (k, &n) in f.order.iter().enumerate() {
             let Some(list) = f.lists.get(n).map(crate::list::Detached::host) else { continue };
-            let pipelines = list.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let pipelines = list.pipelines.lock().unwrap_or_else(|e| e.into_inner()).all();
             let notes = list.notes.lock().unwrap_or_else(|e| e.into_inner());
             let count = format!("{} commands noted, ", notes.len());
             say!(
@@ -16446,10 +16727,11 @@ fn unfinished_flights() {
     say_flights(&flights, "unfinished", 1, false);
 }
 
-/// Whether the host device is removed.
+/// Whether the host device is removed, for who waited for the card and is to tell the title that
+/// its work is done: as [`is_lost`], as a lost card's fences read as reached before the driver
+/// calls it removed.
 fn card_removed() -> bool {
-    // SAFETY: a plain query.
-    host().is_some_and(|host| unsafe { host.device.GetDeviceRemovedReason() }.is_err())
+    is_lost()
 }
 
 /// How a wait for the card in slices came out ([`wait_slices`]).
@@ -16506,25 +16788,34 @@ fn set_within(event: HANDLE, ms: u32) -> bool {
     came != windows::Win32::Foundation::WAIT_TIMEOUT
 }
 
+/// [`card_removed`], after what is due to be said of the wait ([`crate::longwait`]): the driver may
+/// keep the thread that asks it.
+fn looked_removed() -> bool {
+    crate::longwait::look();
+    card_removed()
+}
+
 /// The rest of a wait for the card that already took long, in 1 s slices; a
 /// removed host device ends the run here. With vkd3d-proton's fault report or
 /// breadcrumbs on (`VKD3D_CONFIG=fault`, `breadcrumbs`) a removed device's
 /// fences stay where they were (its `command.c`,
 /// `d3d12_device_removed_unblocks_fences`), so the wait would never end.
 fn wait_long(event: HANDLE, what: &str) {
-    if wait_slices(None, |ms| set_within(event, ms), card_removed) == Slices::Removed {
+    if wait_slices(None, |ms| set_within(event, ms), looked_removed) == Slices::Removed {
         fail(format_args!("host GPU device removed while {what} waited for the card"));
     }
 }
 
 /// Waits for `event` as [`wait_card`] does, with the title's watchdog left as
 /// it is: its 30 s end a run whose card does not come back.
-fn wait_unfed(event: HANDLE, what: &'static str) {
+fn wait_unfed(event: HANDLE, of: crate::longwait::For) {
+    let what = of.what;
     let started = std::time::Instant::now();
     if set_within(event, CARD_WAIT_FEED_AFTER_MS) {
         return;
     }
     tracing::warn!(what, "card wait: not ended after 5 s");
+    let _long = crate::longwait::begin(of, started);
     wait_long(event, what);
     tracing::warn!(what, ms = started.elapsed().as_millis() as u64, "card wait: ended after all");
 }
@@ -16535,7 +16826,8 @@ fn wait_unfed(event: HANDLE, what: &'static str) {
 /// line then shows whether the card is what it waits for (a shader that
 /// does not end, a fence nothing signals) or not. In every build a removed
 /// device found after the first seconds ends the run ([`wait_long`]).
-fn wait_card(event: HANDLE, what: &'static str) {
+fn wait_card(event: HANDLE, of: crate::longwait::For) {
+    let what = of.what;
     let _noted = crate::stall::doing(crate::stall::Doing::CardWait, 0);
     #[cfg(feature = "diagnostics")]
     {
@@ -16545,12 +16837,14 @@ fn wait_card(event: HANDLE, what: &'static str) {
             return;
         }
         tracing::warn!(what, "card wait: not ended after 10 s");
+        let _long = crate::longwait::begin(of, started);
         unfinished_flights();
         wait_long(event, what);
         tracing::warn!(what, ms = started.elapsed().as_millis() as u64, "card wait: ended after all");
     }
     #[cfg(not(feature = "diagnostics"))]
     {
+        let begun = std::time::Instant::now();
         if set_within(event, CARD_WAIT_FEED_AFTER_MS) {
             return;
         }
@@ -16559,7 +16853,8 @@ fn wait_card(event: HANDLE, what: &'static str) {
         if feed.is_some() {
             tracing::warn!(what, "card wait: not ended after 5 s; the title's watchdog is fed while it lasts, 60 s at most");
         }
-        let came = wait_slices(Some(CARD_WAIT_FEED_MOST_S), |ms| set_within(event, ms), card_removed);
+        let _long = crate::longwait::begin(of, begun);
+        let came = wait_slices(Some(CARD_WAIT_FEED_MOST_S), |ms| set_within(event, ms), looked_removed);
         drop(feed);
         if came == Slices::Removed {
             fail(format_args!("host GPU device removed while {what} waited for the card"));
@@ -17199,6 +17494,7 @@ impl Meter {
             crate::seat::frame(us);
             self.stutter.frame(us);
         }
+        larp_core::turns::frame_ended();
         #[cfg(feature = "diagnostics")]
         tracing::trace!(target: "larp_gpu::frame", token = crate::frame::current(), "present: counted");
         #[cfg(feature = "diagnostics")]
@@ -17268,9 +17564,11 @@ impl Meter {
         crate::entrysteps::report(frames);
         crate::thin::report(frames);
         crate::draw::published::report(frames);
+        crate::draw::flat::kinds::report(frames);
         crate::submitwork::report(frames);
         crate::scopes::report();
         crate::tabledirect::report(frames);
+        crate::tabledirect::kinds::report(frames);
         crate::slotscan::report(frames);
         crate::descriptor::stage::rest_report();
         crate::meshsteps::report(frames);
@@ -17279,6 +17577,14 @@ impl Meter {
         let batch_dropped = MESH_GROUPS[2].swap(0, Ordering::Relaxed);
         let batch_most = MESH_GROUPS[3].swap(0, Ordering::Relaxed);
         let batch_again = MESH_GROUPS[4].swap(0, Ordering::Relaxed);
+        let batch_cut = MESH_GROUPS[5].swap(0, Ordering::Relaxed);
+        if batch_cut > 0 {
+            tracing::warn!(
+                batch_cut,
+                largest = mesh_largest,
+                "mesh records: batched records larger than the records' buffer were drawn in part since the last report (LARP_MESH_RECORDS_MB)"
+            );
+        }
         // Each time the most of the run grows by a sixteenth of the room, and with every loss.
         static BATCH_TOLD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let step = batch_most >> 23;
@@ -17615,18 +17921,22 @@ impl Meter {
             crate::rtbooks::window(window_frames);
             crate::rthold::window();
             crate::spared::window(window_frames);
+            crate::upscaledepth::window(window_frames);
             crate::meshrecords::window(window_frames);
             crate::pieces::fullest::window(window_frames);
+            crate::meshempty::window(window_frames);
+            crate::cardawake::line(window_frames);
+            crate::texevents::arenas_window();
             twins_behind_line(window_frames);
             crate::timeline::window();
-            let callbacks = ON_EVERY_REPORT.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let callbacks = lgx_gpu_common::registry::every_report();
             for report in callbacks {
                 report();
             }
             #[cfg(feature = "diagnostics")]
             {
                 crate::copystat::log(window_frames);
-                let reports = ON_REPORT.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                let reports = lgx_gpu_common::registry::reports();
                 for report in reports {
                     report();
                 }
@@ -18393,6 +18703,14 @@ pub(crate) fn fill_at_call(dst: *mut u8, src: *const u8, len: usize) {
 /// The window the swap chain shows the picture in; 0 before there is one.
 static SHOWN_IN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// The title's window, where the Vulkan layer shows the picture in it: Alt+Enter, the menu's borderless option and the
+/// display mode asked for at the start hold there too. The first one counts.
+pub fn shown_by_vulkan(hwnd: usize) {
+    if SHOWN_IN.compare_exchange(0, hwnd, Ordering::AcqRel, Ordering::Acquire).is_ok() && borderless_at_start().is_some() {
+        post_borderless(HWND(hwnd as *mut _));
+    }
+}
+
 /// Client-area dimensions (`[width, height]`) of the window the swap chain presents into.
 pub(crate) fn shown_client_size() -> Option<[u32; 2]> {
     let hwnd = HWND(SHOWN_IN.load(Ordering::Acquire) as *mut _);
@@ -18479,44 +18797,9 @@ fn in_monitor_pixels<T>(ask: impl FnOnce() -> T) -> T {
     }
 }
 
-/// The DPI of the monitor the picture's window is on, and the height of the
-/// window's client area in that monitor's pixels: for the size of what the
-/// layer draws over the picture (`crate::overlay`). Asked as a thread that
-/// knows each monitor's DPI, whatever the process declared of itself (one
-/// that declared nothing is told 96 and a client area scaled to match).
-pub(crate) fn shown_dpi() -> Option<(u32, u32)> {
-    use windows::Win32::Foundation::RECT;
-    use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
-    use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
-    #[link(name = "user32")]
-    unsafe extern "system" {
-        fn SetThreadDpiAwarenessContext(context: isize) -> isize;
-    }
-    #[link(name = "shcore")]
-    unsafe extern "system" {
-        fn GetDpiForMonitor(monitor: *mut std::ffi::c_void, kind: u32, x: *mut u32, y: *mut u32) -> i32;
-    }
-    /// `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2`.
-    const PER_MONITOR: isize = -4;
-    /// `MDT_EFFECTIVE_DPI`.
-    const EFFECTIVE: u32 = 0;
-    let hwnd = HWND(SHOWN_IN.load(Ordering::Acquire) as *mut _);
-    if hwnd.0.is_null() {
-        return None;
-    }
-    // SAFETY: plain queries of a window of this process; the thread's
-    // context is put back as it was.
-    unsafe {
-        let was = SetThreadDpiAwarenessContext(PER_MONITOR);
-        let (mut x, mut y) = (0u32, 0u32);
-        let asked = GetDpiForMonitor(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST).0, EFFECTIVE, &mut x, &mut y);
-        let mut client = RECT::default();
-        let sized = GetClientRect(hwnd, &mut client);
-        if was != 0 {
-            SetThreadDpiAwarenessContext(was);
-        }
-        (asked >= 0 && y > 0 && sized.is_ok() && client.bottom > client.top).then(|| (y, (client.bottom - client.top) as u32))
-    }
+/// The window the picture is shown in, as a number (0: none yet).
+pub(crate) fn shown_in() -> usize {
+    SHOWN_IN.load(Ordering::Acquire)
 }
 
 /// The result of a swap chain's Present: one other than plain success is
