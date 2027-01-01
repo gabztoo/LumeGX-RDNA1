@@ -14,6 +14,7 @@ pub mod constants;
 pub mod gate;
 pub mod memory;
 pub mod mips;
+mod mvfg;
 pub mod upscale;
 
 use larp_core::render::Layer;

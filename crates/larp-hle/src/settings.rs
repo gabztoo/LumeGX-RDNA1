@@ -760,8 +760,7 @@ fn few_processors() -> bool {
 /// pictures only with the generator that makes it.
 fn offered(def: &Setting, i: usize) -> bool {
     match (def.target, &def.choices[i]) {
-        // (The Vulkan layer has FSR's alone.)
-        (Target::FrameGenerator, c) if larp_gpu::dlssfg::on_vulkan() => c.text == "fsr",
+        (Target::FrameGenerator, c) if larp_gpu::dlssfg::on_vulkan() => matches!(c.text, "fsr" | "mvfg"),
         (Target::FrameGenerator, c) if c.text == "helixsr" => larp_gpu::dlssfg::helix_found(),
         (Target::FrameGenerator, c) if c.text == "dlss" => extra::nvidia() || !dlss_generation_not_here(),
         (Target::FrameGeneration, c) if c.value.fract() != 0.0 || c.value >= 10.0 => larp_gpu::dlssfg::makes_rate(c.value),

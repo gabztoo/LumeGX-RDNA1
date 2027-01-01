@@ -1,6 +1,5 @@
-//! Shows pictures in their time, on a thread of its own: a generated one as soon as the card has made both, the title's own
-//! half a frame behind it. The title's thread hands them over and goes on; it never waits for a picture to be shown, only
-//! for a free image of the swapchain, as ever.
+//! Shows a present's pictures in their time, on a thread of its own.
+//! The title hands them over and goes on, waiting only for a free swapchain image.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,8 +11,8 @@ use lgx_vk::submit::Timeline;
 
 /// Frames further apart than this have no rhythm: a loading screen, a hitch.
 const APART: Duration = Duration::from_millis(150);
-/// The longest the title's own picture is held back.
-const LONGEST: Duration = Duration::from_millis(40);
+/// The longest a frame is taken to last.
+const LONGEST: Duration = Duration::from_millis(80);
 /// How long the card may take for a present's work before its pictures go out all the same.
 const PATIENCE_NS: u64 = 2_000_000_000;
 /// Shown pictures between two lines in the log.
@@ -27,7 +26,7 @@ struct Rhythm {
 }
 
 impl Rhythm {
-    /// A frame was done at `at`: how long its own picture is held behind the generated one.
+    /// A frame was done at `at`: the usual time between frames.
     fn done(&mut self, at: Instant) -> Duration {
         let gap = self.last.replace(at).map(|last| at.saturating_duration_since(last));
         self.usual = match gap {
@@ -35,14 +34,14 @@ impl Rhythm {
             Some(gap) if gap <= APART => (self.usual * 3 + gap) / 4,
             _ => Duration::ZERO,
         };
-        (self.usual / 2).min(LONGEST)
+        self.usual.min(LONGEST)
     }
 }
 
 /// One present's pictures, in the order they are shown, and the point at which the card has made them.
 struct Frame {
-    between: Option<Ticket>,
-    own: Ticket,
+    pictures: Vec<(Ticket, f32)>,
+    start: f32,
     point: u64,
 }
 
@@ -100,11 +99,9 @@ impl Shared {
         while let Some(frame) = self.next() {
             self.timeline.wait(frame.point, PATIENCE_NS);
             let done = Instant::now();
-            let held = rhythm.done(done);
-            if let Some(between) = &frame.between {
-                self.show(between);
-                told.shown(Instant::now(), true);
-                let until = done + held;
+            let usual = rhythm.done(done);
+            for (ticket, moment, delay) in order(frame.pictures, frame.start, usual) {
+                let until = done + delay;
                 while let Some(left) = until.checked_duration_since(Instant::now()).filter(|l| !l.is_zero()) {
                     if self.pressed() {
                         told.late += 1;
@@ -112,11 +109,16 @@ impl Shared {
                     }
                     std::thread::sleep(left.min(Duration::from_millis(1)));
                 }
+                self.show(&ticket);
+                told.shown(Instant::now(), moment < 1.0);
             }
-            self.show(&frame.own);
-            told.shown(Instant::now(), false);
         }
     }
+}
+
+/// The time of each picture from the card's completion of the frame.
+fn order<T>(pictures: Vec<(T, f32)>, start: f32, usual: Duration) -> impl Iterator<Item = (T, f32, Duration)> {
+    pictures.into_iter().map(move |(ticket, moment)| (ticket, moment, usual.mul_f32(moment - start)))
 }
 
 /// What the log says of how evenly the pictures come.
@@ -168,8 +170,8 @@ impl Paced {
         Some(Paced { shared, thread: Some(thread) })
     }
 
-    pub(super) fn show(&self, between: Option<Ticket>, own: Ticket, point: u64) {
-        self.shared.line().frames.push_back(Frame { between, own, point });
+    pub(super) fn show(&self, pictures: Vec<(Ticket, f32)>, start: f32, point: u64) {
+        self.shared.line().frames.push_back(Frame { pictures, start, point });
         self.shared.told.notify_all();
     }
 
@@ -202,14 +204,33 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_title_s_picture_is_held_half_a_frame() {
+    fn the_usual_time_follows_the_title() {
         let (mut r, start) = (Rhythm::default(), Instant::now());
         let ms = Duration::from_millis;
         assert_eq!(r.done(start), Duration::ZERO, "nothing is known of the first");
-        assert_eq!(r.done(start + ms(24)), ms(12));
-        assert_eq!(r.done(start + ms(48)), ms(12));
+        assert_eq!(r.done(start + ms(24)), ms(24));
+        assert_eq!(r.done(start + ms(48)), ms(24));
         // One slow frame moves it by a quarter of what it was late.
-        assert_eq!(r.done(start + ms(48 + 40)), ms(14));
+        assert_eq!(r.done(start + ms(48 + 40)), ms(28));
+    }
+
+    #[test]
+    fn pictures_follow_their_moments() {
+        let ms = Duration::from_millis;
+        let delays = |moments: &[f32]| order(moments.iter().copied().enumerate().collect(), moments[0], ms(40)).map(|(i, _, d)| (i, d)).collect::<Vec<_>>();
+        assert_eq!(delays(&[0.5, 1.0]), [(0, ms(0)), (1, ms(20))]);
+        assert_eq!(delays(&[0.25, 0.5, 0.75, 1.0]), [(0, ms(0)), (1, ms(10)), (2, ms(20)), (3, ms(30))]);
+        assert_eq!(delays(&[0.125, 0.625]), [(0, ms(0)), (1, ms(20))]);
+        assert_eq!(delays(&[1.0]), [(0, ms(0))]);
+    }
+
+    #[test]
+    fn uneven_counts_keep_even_times_across_frames() {
+        let ms = Duration::from_millis;
+        let a = order(vec![(0, 2.0 / 3.0)], 0.0, ms(30));
+        let b = order(vec![(1, 1.0 / 3.0), (2, 1.0)], 0.0, ms(30));
+        let times: Vec<_> = a.map(|(_, _, d)| d.as_millis()).chain(b.map(|(_, _, d)| (ms(30) + d).as_millis())).collect();
+        assert_eq!(times, [20, 40, 60]);
     }
 
     #[test]
@@ -219,7 +240,7 @@ mod tests {
         r.done(start);
         r.done(start + ms(20));
         assert_eq!(r.done(start + ms(520)), Duration::ZERO);
-        assert_eq!(r.done(start + ms(540)), ms(10), "the rhythm behind it is found anew");
+        assert_eq!(r.done(start + ms(540)), ms(20), "the rhythm behind it is found anew");
         let mut slow = Rhythm::default();
         slow.done(start);
         assert_eq!(slow.done(start + ms(140)), LONGEST);

@@ -1,5 +1,5 @@
-//! Frame generation: a picture between the title's last one and this, made by another library ([`offer`]) in the present's
-//! own command buffer, and shown before it ([`super::paced`]).
+//! Pictures between two of the title's frames, made in the present's own command buffer ([`offer`])
+//! and shown in their time ([`super::paced`]).
 //!
 //! What it goes by is copied where the title's upscaler ran ([`upscaled`]): depth and motion vectors, which later passes
 //! may write again, and what the title told of the frame. It belongs to the next present behind the submission of that
@@ -15,13 +15,14 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant};
 
 use ash::vk;
 use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 
 use crate::obj::{This, once};
-use crate::rec::foreign::{self, Texture};
+use crate::rec::foreign::{self, Texture, Viewed};
 use crate::tex::CardImage;
 
 /// What the title told its upscaler, as the library's side wants it.
@@ -29,11 +30,11 @@ pub type Told = Arc<dyn Any + Send + Sync>;
 
 /// The textures of one generation, all in the GENERAL layout, in which they are to be left.
 pub struct Textures {
-    pub depth: Texture,
-    pub vectors: Texture,
-    pub picture: Texture,
+    pub depth: Viewed,
+    pub vectors: Viewed,
+    pub picture: Viewed,
     /// Of the picture's size and format, written: one for each moment.
-    pub outputs: Vec<Texture>,
+    pub outputs: Vec<Viewed>,
     /// The title gives its interface on a plane of its own: `picture` has none of it.
     pub apart: bool,
 }
@@ -52,14 +53,28 @@ pub trait Generator: Send {
     fn generate(&mut self, commands: *mut c_void, textures: &Textures, told: &Told, moments: &[f32], reset: bool) -> Result<(), String>;
 }
 
+/// Which generator a present belongs to.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Fsr,
+    Mvfg,
+}
+
+/// The moments to show (1 for the title's own), and the moment at which the card finishes the frame.
+pub type Planner = Box<dyn FnMut(Duration, bool) -> (Vec<f32>, f32) + Send>;
+
 /// Who generates, and when.
 pub struct Offer {
     /// Makes a generator for a picture.
-    pub make: fn(picture: &Texture, told: &Told) -> Result<Box<dyn Generator>, String>,
+    pub make: fn(kind: Kind, picture: &Texture, told: &Told) -> Result<Box<dyn Generator>, String>,
     /// Whether pictures are asked for now. Read at every present: the presenter goes over at the next one.
-    pub asked: fn() -> bool,
-    /// None are made for the rest of the run, and why.
-    pub gave_up: fn(why: &str),
+    pub asked: fn() -> Option<(Kind, u32)>,
+    /// The moments of each frame, from the time between presents and whether this is a cut.
+    pub plan: fn(Kind) -> Planner,
+    /// The pictures besides the one counted for every present.
+    pub extra: fn(Kind, usize),
+    /// This generator is given up for the rest of the run, and why.
+    pub gave_up: fn(kind: Kind, why: &str),
 }
 
 static OFFER: OnceLock<Offer> = OnceLock::new();
@@ -71,7 +86,11 @@ pub fn offer(offer: Offer) {
 
 /// Whether it is asked for now.
 pub fn on() -> bool {
-    OFFER.get().is_some_and(|o| (o.asked)())
+    asked().is_some()
+}
+
+pub(super) fn asked() -> Option<(Kind, u32)> {
+    (OFFER.get()?.asked)()
 }
 
 /// A frame's inputs, from its upscaling to its present.
@@ -169,50 +188,61 @@ fn taken_in(format: vk::Format) -> bool {
 pub(super) struct Between {
     generator: Option<Box<dyn Generator>>,
     making: Option<Receiver<Result<Box<dyn Generator>, String>>>,
-    output: Option<Arc<CardImage>>,
+    outputs: Vec<Arc<CardImage>>,
+    kind: Option<Kind>,
+    plan: Option<Planner>,
+    last: Option<Instant>,
     /// The last present was given to the library.
     follows: bool,
-    /// Given up for the run.
-    off: bool,
 }
 
 impl Between {
     fn give_up(&mut self, why: &str) {
         tracing::warn!("lgx: frame generation is off for the rest of the run: {why}");
-        self.off = true;
+        self.making = None;
         self.retire();
         if let Some(offer) = OFFER.get() {
-            (offer.gave_up)(why);
+            (offer.gave_up)(self.kind.unwrap(), why);
         }
     }
 
-    /// Turned off: what it holds on the card goes, and the next picture begins anew. (One still being made is taken when it is
-    /// turned on again.)
-    pub(super) fn rests(&mut self) {
-        self.follows = false;
-        self.retire();
+    pub(super) fn choose(&mut self, kind: Option<Kind>) {
+        if self.kind != kind {
+            self.retire();
+            self.making = None;
+            self.follows = false;
+            self.last = None;
+            self.kind = kind;
+            self.plan = kind.map(|k| (OFFER.get().unwrap().plan)(k));
+        }
     }
 
     /// Lets go what the card may still use.
     fn retire(&mut self) {
-        let gone = (self.generator.take(), self.output.take());
-        if gone.0.is_some() || gone.1.is_some() {
+        let gone = (self.generator.take(), std::mem::take(&mut self.outputs));
+        if gone.0.is_some() || !gone.1.is_empty() {
             foreign::later(Box::new(move || drop(gone)));
         }
     }
 
     /// What to do with a present of `picture`, all of which is shown, unconverted. None: it is shown alone.
-    pub(super) fn ready(&mut self, picture: &Arc<CardImage>, whole: bool, given: Option<&Given>) -> Option<Step> {
+    pub(super) fn ready(&mut self, picture: &Arc<CardImage>, whole: bool, given: Option<&Given>, now: Instant) -> (Option<Step>, Vec<f32>, f32) {
+        let gap = self.last.replace(now).map_or(Duration::ZERO, |last| now.saturating_duration_since(last));
         let step = self.can(picture, whole, given).map(|reset| step(self.follows, reset));
         self.follows = step.is_some();
-        step
+        let (moments, start) = match (step, &mut self.plan) {
+            (Some(step), Some(plan)) => plan(gap, step.anew),
+            _ => (vec![1.0], 1.0),
+        };
+        if moments.is_empty() {
+            return (step, vec![1.0], 1.0);
+        }
+        (step, moments, start)
     }
 
     /// Whether the library can take this frame, and if so whether the title calls it a cut.
     fn can(&mut self, picture: &Arc<CardImage>, whole: bool, given: Option<&Given>) -> Option<bool> {
-        if self.off {
-            return None;
-        }
+        let kind = self.kind?;
         let given = given?;
         if !whole || !taken_in(picture.format) {
             once!(warn, format = ?picture.format, whole, "lgx: frame generation: not for this kind of picture (HDR, a part of a texture, or another format)");
@@ -229,7 +259,7 @@ impl Between {
                 let (done, making) = channel();
                 let (make, told) = (OFFER.get()?.make, given.told.clone());
                 let started = std::thread::Builder::new().name("lgx frame generation".to_owned()).spawn(move || {
-                    let _ = done.send(make(&as_texture, &told));
+                    let _ = done.send(make(kind, &as_texture, &told));
                 });
                 match started {
                     Ok(_) => self.making = Some(making),
@@ -242,9 +272,9 @@ impl Between {
                 Ok(Err(why)) => self.give_up(&why),
                 Ok(Ok(made)) => {
                     self.making = None;
-                    match output(picture) {
+                    match (0..made.most()).map(|_| output(picture)).collect::<Result<Vec<_>, _>>() {
                         // (Used from the next frame on, if it still fits.)
-                        Ok(output) => (self.generator, self.output) = (Some(made), Some(output)),
+                        Ok(outputs) => (self.generator, self.outputs) = (Some(made), outputs),
                         Err(why) => self.give_up(&why),
                     }
                 }
@@ -253,21 +283,43 @@ impl Between {
         None
     }
 
-    /// Records the generation, between full barriers. The picture to show before `picture`.
-    pub(super) fn record(&mut self, d: &ash::Device, cb: vk::CommandBuffer, picture: &CardImage, given: &Given, step: Step) -> Option<Arc<CardImage>> {
-        let (generator, output) = (self.generator.as_mut()?, self.output.clone()?);
-        let textures = Textures { depth: foreign::texture(&given.depth), vectors: foreign::texture(&given.vectors), picture: foreign::texture(picture), outputs: vec![foreign::texture(&output)], apart: false };
+    /// Records all the pictures of a frame between full barriers.
+    pub(super) fn record(&mut self, d: &ash::Device, cb: vk::CommandBuffer, picture: &Arc<CardImage>, given: &Given, step: Step, moments: &[f32], apart: bool) -> Vec<Arc<CardImage>> {
+        let textures = || Some(Textures {
+            depth: viewed(&given.depth)?,
+            vectors: viewed(&given.vectors)?,
+            picture: viewed(picture)?,
+            outputs: self.outputs.iter().map(viewed).collect::<Option<_>>()?,
+            apart,
+        });
+        let Some(textures) = textures() else {
+            self.give_up("no view of a texture");
+            return Vec::new();
+        };
         crate::tex::image::full_barrier(d, cb);
-        let made = generator.generate(ash::vk::Handle::as_raw(cb) as *mut c_void, &textures, &given.told, &[0.5], step.anew);
+        let made = self.generator.as_mut().unwrap().generate(ash::vk::Handle::as_raw(cb) as *mut c_void, &textures, &given.told, moments, step.anew);
         crate::tex::image::full_barrier(d, cb);
         match made {
-            Ok(()) => step.shows().then_some(output),
+            Ok(()) if step.shows() => self.outputs[..moments.len()].to_vec(),
+            Ok(()) => Vec::new(),
             Err(why) => {
                 self.give_up(&why);
-                None
+                Vec::new()
             }
         }
     }
+
+    pub(super) fn extra(&self, count: usize) {
+        if let Some(kind) = self.kind && self.generator.is_some() {
+            (OFFER.get().unwrap().extra)(kind, count);
+        }
+    }
+}
+
+pub(crate) fn viewed(image: &Arc<CardImage>) -> Option<Viewed> {
+    use ash::vk::Handle;
+    let key = crate::tex::image::ViewKey { format: vk::Format::UNDEFINED, view_type: vk::ImageViewType::TYPE_2D, mip: 0, mips: 1, layer: 0, layers: 1, depth_only: true, stencil: false };
+    Some(Viewed { view: image.view(key)?.as_raw(), texture: foreign::texture(image) })
 }
 
 /// A texture the library writes the picture into.

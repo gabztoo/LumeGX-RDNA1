@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use larp_gpu::ffx::{self, Resource, ResourceDescription};
 use larp_gpu::fsrfg_vulkan as generation;
-use larp_gpu::{dlss, xess};
+use larp_gpu::{dlss, dlssfg, xess};
 use lgx_gpu::obj::present::between;
 use lgx_gpu::rec::foreign::{self, Texture, Viewed};
 
@@ -43,19 +43,32 @@ pub fn prepare() -> Result<String, String> {
 
 const GENERATION: &str = "LGX_FSR_FG";
 
-/// Loads AMD's frame generation for an upscaler of [`readied`], where its folder is given and `camera` finds the title's.
-/// Whether it generates is the setting's to say ([`larp_gpu::dlssfg::asked_on_vulkan`]). Ok: the line to print; Err: why there
-/// is none, which the menu says too.
+/// Both generators take the title's camera. FSR also needs AMD's library.
 pub fn prepare_generation(camera: impl FnOnce() -> Result<(), String>) -> Result<String, String> {
+    let camera = camera();
     let folder = std::env::var(GENERATION).ok().map(|f| f.trim().to_owned()).filter(|f| !f.is_empty());
-    let line = folder
-        .ok_or_else(|| format!("AMD's library for it is not there ({})", generation::LIBRARY))
-        .and_then(|folder| camera().and_then(|()| generation::prepare(&folder)));
-    larp_gpu::dlssfg::found_on_vulkan(line.as_ref().map(drop).map_err(Clone::clone));
-    if line.is_ok() {
-        between::offer(between::Offer { make, asked: larp_gpu::dlssfg::asked_on_vulkan, gave_up: larp_gpu::dlssfg::gave_up_on_vulkan });
+    let line = camera.clone().and_then(|()| folder.ok_or_else(|| format!("AMD's library for it is not there ({})", generation::LIBRARY)))
+        .and_then(|folder| generation::prepare(&folder));
+    dlssfg::found_on_vulkan(camera.clone(), line.as_ref().map(drop).map_err(Clone::clone));
+    camera?;
+    between::offer(between::Offer {
+        make,
+        asked: || dlssfg::asked_on_vulkan().map(|(g, n)| (if g == dlssfg::Generator::Mvfg { between::Kind::Mvfg } else { between::Kind::Fsr }, n)),
+        plan: |kind| Box::new(dlssfg::plan_on_vulkan(generator(kind))),
+        extra: |kind, n| dlssfg::extra_on_vulkan(generator(kind), n),
+        gave_up: |kind, why| dlssfg::gave_up_on_vulkan(generator(kind), why),
+    });
+    Ok(match line {
+        Ok(line) => format!("MVFG and {line}"),
+        Err(why) => format!("MVFG (without FSR: {why})"),
+    })
+}
+
+fn generator(kind: between::Kind) -> dlssfg::Generator {
+    match kind {
+        between::Kind::Fsr => dlssfg::Generator::Fsr,
+        between::Kind::Mvfg => dlssfg::Generator::Mvfg,
     }
-    line
 }
 
 fn upscaled(title_list: usize, depth_and_vectors: [usize; 2], told: &dyn Fn() -> generation::Told) {
@@ -65,7 +78,11 @@ fn upscaled(title_list: usize, depth_and_vectors: [usize; 2], told: &dyn Fn() ->
     }
 }
 
-fn make(picture: &Texture, told: &between::Told) -> Result<Box<dyn between::Generator>, String> {
+/// A generator for pictures like `picture`.
+pub fn make(kind: between::Kind, picture: &Texture, told: &between::Told) -> Result<Box<dyn between::Generator>, String> {
+    if kind == between::Kind::Mvfg {
+        return super::mvfg::make(picture, told);
+    }
     let told = told.downcast_ref().ok_or("the frame's values are not FSR's")?;
     let made = generation::Generator::make(&resource(picture, false).ok_or("no name for the picture's format")?, told)?;
     tracing::info!(version = %made.version, mib = made.memory >> 20, picture = ?picture.extent, "FSR frame generation: made, one picture to each of the title's");
@@ -82,7 +99,7 @@ impl between::Generator for Amds {
 
     fn generate(&mut self, commands: *mut std::ffi::c_void, t: &between::Textures, told: &between::Told, _moments: &[f32], reset: bool) -> Result<(), String> {
         let told = told.downcast_ref().ok_or("the frame's values are not FSR's")?;
-        let name = |t, written| resource(t, written).ok_or("a texture in a format AMD's library has no name for");
+        let name = |t: &Viewed, written| resource(&t.texture, written).ok_or("a texture in a format AMD's library has no name for");
         let textures = [name(&t.depth, false)?, name(&t.vectors, false)?, name(&t.picture, false)?, name(t.outputs.first().ok_or("no texture for the picture")?, true)?];
         // SAFETY: the present's recording command buffer, outside a pass and between full barriers; the layer keeps the
         // textures until the card is done with it, in the GENERAL layout that both states are.

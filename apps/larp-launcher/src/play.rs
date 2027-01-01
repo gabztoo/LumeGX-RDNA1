@@ -434,13 +434,17 @@ pub fn upscales(s: &Settings, layer: &Layer) -> bool {
     !crate::backend::vulkan(s) && menu_choices(s, Some(layer)).0.iter().any(|(k, v)| *k == "upscaler" && v != "off" && v != TAA_NATIVE)
 }
 
-/// What the frame generation chosen runs as on the Vulkan layer, which has FSR's at 2x alone: by AMD's file for Vulkan, with
-/// one of the layer's upscalers. `None`: on DirectX 12, where [`fg_actual`] says it.
-pub fn fg_on_vulkan(s: &Settings, layer: Option<&Layer>) -> Option<&'static str> {
-    let runs = s.get("frame_generation") != "off" && with_upscaler(s.get("upscaler")) && has_fsr_vk(layer);
-    crate::backend::vulkan(s).then_some(if runs { FG_VULKAN } else { "off" })
+/// On Vulkan MVFG takes every rate. Other choices run as FSR 2x where AMD's file is there.
+pub fn fg_on_vulkan<'a>(s: &'a Settings, layer: Option<&Layer>) -> Option<&'a str> {
+    crate::backend::vulkan(s).then(|| match s.get("frame_generation") {
+        "off" => "off",
+        _ if !with_upscaler(s.get("upscaler")) => "off",
+        choice if choice.starts_with("mvfg ") => choice,
+        _ if has_fsr_vk(layer) => FG_VULKAN,
+        _ => "off",
+    })
 }
-/// The one frame generation of the Vulkan layer.
+/// FSR on the Vulkan layer.
 pub const FG_VULKAN: &str = "fsr 2x";
 
 /// Whether `bin\D3D12` has the D3D12Core.dll that `larp.exe` asks for: with none there, with one of
@@ -3186,7 +3190,7 @@ mod tests {
     }
 
     #[test]
-    fn vulkan_has_fsrs_frame_generation_alone_and_off_by_default() {
+    fn vulkan_offers_mvfg_without_amd_and_both_are_off_by_default() {
         let d = scratch("backend-fg");
         let layer = layer_in(&d, false, false);
         let mut s = Settings::parse("graphics_api = vulkan\nupscaler = fsr quality\n");
@@ -3196,6 +3200,11 @@ mod tests {
             let set = file.iter().rev().find(|(k, _)| *k == "frame_generation").unwrap().1.clone();
             (set, env("LGX_FSR_FG").is_some(), env("LARP_FG_LAUNCHER_CHOICE"))
         };
+        for rate in FG_TENTHS.map(fg_times).chain(FG_TARGETS.map(|n| format!("auto {n}"))) {
+            s.set("frame_generation", format!("mvfg {rate}"));
+            assert_eq!(gets(&s), (rate, false, None));
+            assert!(menu_choices(&s, Some(&layer)).0.contains(&("frame_generator", "mvfg".into())));
+        }
         s.set("frame_generation", "fsr 2x");
         assert_eq!(gets(&s), ("off".into(), false, Some("fsr 2x".into())), "AMD's file is not there");
         std::fs::create_dir_all(layer.bin.join("fsr")).unwrap();
@@ -3203,10 +3212,9 @@ mod tests {
         assert_eq!(gets(&s), ("2x".into(), true, None));
         s.set("upscaler", "xess quality");
         assert_eq!(gets(&s).0, "2x", "with either upscaler");
-        // One that Vulkan does not have runs as FSR's, and the game says so.
         s.set("frame_generation", "mvfg 3x");
-        assert_eq!(gets(&s), ("2x".into(), true, Some("mvfg 3x".into())));
-        assert!(menu_choices(&s, Some(&layer)).0.contains(&("frame_generator", "fsr".into())));
+        assert_eq!(gets(&s), ("3x".into(), true, None));
+        assert!(menu_choices(&s, Some(&layer)).0.contains(&("frame_generator", "mvfg".into())));
         s.set("upscaler", TAA_NATIVE);
         assert_eq!(gets(&s), ("off".into(), true, Some("mvfg 3x".into())), "no upscaler; F10 can still turn it on");
         s.set("upscaler", "fsr quality");

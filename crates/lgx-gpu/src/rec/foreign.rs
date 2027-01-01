@@ -14,6 +14,7 @@ use crate::obj::{This, list, resource};
 use crate::tex::CardImage;
 
 mod heal;
+pub mod mvfg;
 mod pass;
 mod shared_exponent;
 

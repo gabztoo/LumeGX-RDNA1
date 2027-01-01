@@ -84,6 +84,9 @@ Texture2D<float4> depthA : register(t4);
 Texture2D<float4> mvA : register(t5);
 Texture2D<float4> shown : register(t6);  // F_BARE: B with the title's interface
 RWTexture2D<float4> dil : register(u0);
+#ifdef __spirv__
+[[vk::image_format("r32ui")]] // (Or nothing could be added to it at once.)
+#endif
 RWBuffer<uint> keys : register(u1);
 RWTexture2D<float4> lvl[7] : register(u2);
 RWTexture2D<float4> outImg : register(u9);
