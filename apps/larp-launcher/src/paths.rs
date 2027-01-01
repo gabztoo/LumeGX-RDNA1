@@ -176,27 +176,6 @@ fn version_data(file: &Path) -> Option<Vec<u64>> {
     }
 }
 
-/// The product `file`'s version resource names, in its first language.
-pub fn product_name(file: &Path) -> Option<String> {
-    use windows_sys::Win32::Storage::FileSystem::VerQueryValueW;
-    let data = version_data(file)?;
-    let (mut at, mut len) = (std::ptr::null_mut(), 0u32);
-    // SAFETY: the resource read above, terminated names; each pointer returned lies in it, with `len` bytes
-    // (the languages) or characters (the name).
-    unsafe {
-        if VerQueryValueW(data.as_ptr().cast(), wide(r"\VarFileInfo\Translation").as_ptr(), &mut at, &mut len) == 0 || len < 4 {
-            return None;
-        }
-        let [lang, page] = at.cast::<[u16; 2]>().read_unaligned();
-        let name = format!(r"\StringFileInfo\{lang:04x}{page:04x}\ProductName");
-        if VerQueryValueW(data.as_ptr().cast(), wide(&name).as_ptr(), &mut at, &mut len) == 0 || len == 0 {
-            return None;
-        }
-        let text = std::slice::from_raw_parts(at.cast::<u16>(), len as usize);
-        Some(String::from_utf16_lossy(text).trim_end_matches('\0').trim().to_owned())
-    }
-}
-
 /// The four parts of the version in `file`'s version resource; None where it has none.
 pub fn file_version(file: &Path) -> Option<[u16; 4]> {
     use windows_sys::Win32::Storage::FileSystem::{VS_FIXEDFILEINFO, VerQueryValueW};

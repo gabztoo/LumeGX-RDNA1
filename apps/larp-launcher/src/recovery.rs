@@ -236,7 +236,7 @@ fn players(rel: &str) -> bool {
 /// What the launcher fetches into `bin`: a release may bring it, over nothing that is there.
 fn fetched(rel: &str) -> bool {
     let rel = rel.to_ascii_lowercase();
-    ["bin/d3d12", "bin/fsr", "bin/dlss", "bin/xess", "bin/rdnative"].contains(&rel.as_str()) || rel.starts_with("bin/helixsr")
+    ["bin/d3d12", "bin/fsr", "bin/dlss", "bin/xess"].contains(&rel.as_str()) || rel.starts_with("bin/helixsr")
 }
 
 /// What a package has at its top and in `bin` besides [`FILES`], which a later release may.
@@ -396,7 +396,7 @@ fn port(
 ) -> Result<bool> {
     validate(src, version)?;
     // Another version may know nothing of these DLLs beside `larp.exe`: none is left for it.
-    ensure!(root.layer.as_ref().is_none_or(|l| crate::rdnative::put_away(&l.bin)), "RDNative · d3d12.dll");
+    ensure!(root.layer.as_ref().is_none_or(|l| crate::rdnative::put_away(&l.bin)), "d3d12.dll");
     // A damaged folder is what an update puts right; there is then no version to go back to.
     let whole = validate(&root.dir, &root.version).is_ok();
     let brought = extras(src, &root.dir)?;
@@ -960,30 +960,6 @@ mod recovery_tests {
         ] {
             assert_eq!(fs::read_to_string(dir.join(f))?, "local")
         }
-        Ok(())
-    }
-    #[test]
-    fn no_version_is_left_with_the_driver_extensions_dlls() -> Result<()> {
-        let t = Sandbox::new()?;
-        let dir = t.package("installed", "1.0.7")?;
-        let next = t.package("update", "1.0.8")?;
-        let bin = dir.join("bin");
-        crate::rdnative::tests::installed_with(&bin, "cmd");
-        let left = || {
-            crate::rdnative::place(&bin).unwrap();
-            crate::rdnative::release(&bin);
-            assert!(bin.join("d3d12.dll").is_file());
-        };
-        let gone = || crate::rdnative::DLLS.iter().all(|dll| !bin.join(dll).exists());
-        // To a newer one, then back.
-        left();
-        port(&Root::at(&dir), &next, "1.0.8", &t.0.join("step1"), None)?;
-        assert!(gone());
-        left();
-        let root = Root::at(&dir);
-        let backup = previous(&root, false).unwrap().restore.unwrap();
-        port(&root, &backup, "1.0.7", &t.0.join("step2"), None)?;
-        assert!(gone() && crate::rdnative::installed(&bin).is_some(), "the download stays where nothing loads it");
         Ok(())
     }
     #[test]

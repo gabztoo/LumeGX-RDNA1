@@ -13,6 +13,7 @@
 //! there); `--updated` (the window, opened again by an update); `--get-deps` (no window: the DLLs a new folder is offered, fetched and checked).
 #![windows_subsystem = "windows"]
 
+mod backend;
 mod cachesize;
 mod community;
 mod configs;
@@ -87,7 +88,7 @@ fn main() -> eframe::Result<()> {
     }
     // What a run cut short left beside `larp.exe` (the PC went down): before anything is started from there.
     if let Some(layer) = &root.layer {
-        rdnative::after_run(layer, rdnative::data().as_deref());
+        rdnative::clear(layer);
     }
     if root.packaged {
         shared::lay_down(&root.dir);
@@ -116,7 +117,6 @@ fn main() -> eframe::Result<()> {
         centered: true,
         ..Default::default()
     };
-    let dir = root.dir.clone();
     let closed = eframe::run_native(
         "LumeGX",
         options,
@@ -135,10 +135,6 @@ fn main() -> eframe::Result<()> {
             Ok(Box::new(app))
         }),
     );
-    // (As the folder is now: `larp.exe` may have been put back meanwhile.)
-    if let Some(layer) = &paths::Root::at(&dir).layer {
-        rdnative::stop(&layer.bin);
-    }
     waiter::leave();
     if closed.is_err() {
         no_window();
@@ -204,13 +200,6 @@ fn play_now(root: &paths::Root) -> Option<i32> {
     if !ready {
         return None;
     }
-    // Its check before every start: whatever it has to say needs the window.
-    if rdnative::on(&s, Some(layer))
-        && (rdnative::loss(&s, layer).is_some() || rdnative::check(layer, rdnative::Ask::Start).map_or(true, |c| c.verdict == rdnative::Verdict::No))
-    {
-        rdnative::put_away(&layer.bin);
-        return None;
-    }
     // (Where the game's files cannot be written the window says so first. The preset in use goes by the card, which takes
     // seconds to read: the log says that it is not known.)
     let game = play::start(&mut s, layer, play::Go::default(), None);
@@ -226,7 +215,6 @@ fn play_now(root: &paths::Root) -> Option<i32> {
         let (logs, id) = (layer.home.join("logs"), game.borrow().id());
         larp_core::runlog::process_ended(&logs, id, code);
         services::record_from_windows(&logs, paths::title_id(s.get("game_dir")).as_deref(), id, code);
-        rdnative::after_run(layer, rdnative::data().as_deref());
     }
     Some(code.unwrap_or(1))
 }

@@ -159,19 +159,10 @@ impl Driver {
     }
 }
 
-/// Whether this is the version RDNative gives itself (35.0.65535.65535), which stands in place of AMD's
-/// and says nothing of the driver under it: higher than any of AMD's, it is newer than none.
-pub fn is_rdnative(version: &str) -> bool {
-    version.trim().ends_with(".65535.65535")
-}
-
 /// Whether AMD's driver `version` is [`AMD_RUNS`] or later: "24.3.1", the PRO edition's "23.Q4" (the
 /// last month of its quarter), or Windows' own number, whose four parts do not grow with AMD's: only
 /// its first part tells, 32 being that of the drivers since 2024.
 pub fn amd_runs(version: &str) -> bool {
-    if is_rdnative(version) {
-        return false;
-    }
     let parts: Vec<&str> = version.trim().split('.').collect();
     let number = |i: usize| parts.get(i).and_then(|p| p.parse::<u32>().ok());
     let Some(first) = number(0) else { return false };
