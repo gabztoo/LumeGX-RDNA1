@@ -181,6 +181,12 @@ pub fn tick_ends() {
     TICK.store(0, Relaxed);
 }
 
+/// How long ago the tick began that the update thread is in (µs); none outside one.
+pub fn into_tick() -> Option<u64> {
+    let tick = TICK.load(Relaxed);
+    (tick != 0).then(|| now().saturating_sub(tick))
+}
+
 /// The update thread flips the frame heaps.
 pub fn frame_built() {
     if let Some(age) = age().as_mut() {

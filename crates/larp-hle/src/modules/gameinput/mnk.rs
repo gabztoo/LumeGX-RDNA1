@@ -32,9 +32,8 @@
 //! auto-center bypass and the F1 settings rows. The keyboard keeps pressing
 //! the pad when a host pad is in use as well.
 
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{LazyLock, Mutex, MutexGuard};
-use std::time::Instant;
 
 use super::events::Clicks;
 
@@ -46,7 +45,7 @@ use super::{
     A, B, DOWN, KeyState, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PadState, RIGHT, RIGHT_SHOULDER,
     RIGHT_STICK, UP, VIEW, X, Y,
 };
-use crate::mousehook::{self, VehicleSeat};
+use crate::mousehook::{self, Turns, VehicleSeat};
 
 const DEFAULT_MOUSE_SENS: f32 = 0.0015;
 const MIN_MOUSE_SENS: f32 = 0.00005;
@@ -162,11 +161,6 @@ pub fn adjust_mouse_sensitivity(factor: f32) -> f32 {
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-fn now_us() -> u64 {
-    static START: LazyLock<Instant> = LazyLock::new(Instant::now);
-    START.elapsed().as_micros() as u64
 }
 
 // ---------------------------------------------------------------------------
@@ -627,8 +621,8 @@ fn table_and_bound_pad(keys: &[KeyState], b: &Bindings, driving: bool) -> PadSta
 // ---------------------------------------------------------------------------
 
 static GAME_HWND: AtomicUsize = AtomicUsize::new(0);
-static RAW_DX: AtomicI32 = AtomicI32::new(0);
-static RAW_DY: AtomicI32 = AtomicI32::new(0);
+/// The mouse's motion no look has had yet.
+static TURNS: LazyLock<Turns> = LazyLock::new(Turns::default);
 static CAPTURED: AtomicBool = AtomicBool::new(false);
 /// The player has not let the mouse go with F6.
 static USER_WANTS: AtomicBool = AtomicBool::new(true);
@@ -636,9 +630,6 @@ static USER_WANTS: AtomicBool = AtomicBool::new(true);
 static LATCHED: Clicks = Clicks::new();
 /// Buttons held when the mouse was taken: not given to the title until let go.
 static SWALLOWED: AtomicU32 = AtomicU32::new(0);
-/// The block and time of the last delta handed out, and the delta: both of
-/// the title's look cameras may ask within one frame.
-static BLEND_LATCH: Mutex<(usize, u64, i32, i32)> = Mutex::new((0, 0, 0, 0));
 /// The weapon wheel's stick, from the mouse, and whether the wheel was open.
 static WHEEL: Mutex<(f32, f32, bool)> = Mutex::new((0.0, 0.0, false));
 
@@ -646,24 +637,17 @@ pub fn mouse_captured() -> bool {
     CAPTURED.load(Ordering::Relaxed)
 }
 
-/// The mouse's motion since the last call, for the look hook; repeated for
-/// the second camera that asks within 1.5 ms.
-pub fn take_mouse_delta_for_block(block: usize) -> (i32, i32) {
+/// The mouse's motion for a look of the camera `block` ([`Turns::look`]).
+pub(crate) fn take_mouse_motion(block: usize) -> [f64; 2] {
     if !mouse_captured() {
-        RAW_DX.store(0, Ordering::Relaxed);
-        RAW_DY.store(0, Ordering::Relaxed);
-        return (0, 0);
+        TURNS.clear();
+        return [0.0; 2];
     }
-    let now = now_us();
-    let mut latch = lock(&BLEND_LATCH);
-    let (last_block, last_us, last_dx, last_dy) = *latch;
-    if block != 0 && last_block != 0 && block != last_block && now.saturating_sub(last_us) < 1_500 {
-        return (last_dx, last_dy);
-    }
-    let dx = RAW_DX.swap(0, Ordering::AcqRel);
-    let dy = RAW_DY.swap(0, Ordering::AcqRel);
-    *latch = (block, now, dx, dy);
-    (dx, dy)
+    TURNS.look(block, crate::inputage::into_tick())
+}
+
+pub(crate) fn turns() -> &'static Turns {
+    &TURNS
 }
 
 /// The title's window, and with it the mouse's raw input.
@@ -689,10 +673,14 @@ pub(crate) fn on_motion(hwnd: HWND, message: u32, lparam: isize) {
     }
 }
 
+/// A `WM_INPUT` of the captured mouse on its own thread (`rawmouse`).
+pub(super) fn on_raw(lparam: isize) {
+    on_motion(GAME_HWND.load(Ordering::Relaxed) as HWND, wm::WM_INPUT, lparam);
+}
+
 /// The captured mouse's motion, for the look hook.
 pub(super) fn moved(dx: i32, dy: i32) {
-    RAW_DX.fetch_add(dx, Ordering::Relaxed);
-    RAW_DY.fetch_add(dy, Ordering::Relaxed);
+    TURNS.add(dx, dy);
 }
 
 /// The window moved or changed its size.
@@ -725,8 +713,7 @@ fn apply_capture(capture: bool) {
         return;
     }
     super::positions::forget();
-    RAW_DX.store(0, Ordering::Relaxed);
-    RAW_DY.store(0, Ordering::Relaxed);
+    TURNS.clear();
     let hwnd = GAME_HWND.load(Ordering::Relaxed) as HWND;
     if capture {
         // Buttons already down (the click that took it) stay the player's own.
@@ -799,10 +786,7 @@ fn mouse_pad(seat: VehicleSeat) -> PadState {
     {
         let mut w = lock(&WHEEL);
         if wheel {
-            let (dx, dy) = (
-                RAW_DX.swap(0, Ordering::AcqRel),
-                RAW_DY.swap(0, Ordering::AcqRel),
-            );
+            let [dx, dy] = TURNS.all();
             let (mut x, mut y) = (w.0 + dx as f32 * *WHEEL_SENS, w.1 - dy as f32 * *WHEEL_SENS);
             let len = (x * x + y * y).sqrt();
             if len > 1.0 {
@@ -816,8 +800,7 @@ fn mouse_pad(seat: VehicleSeat) -> PadState {
         } else if w.2 {
             // The wheel closed: what the mouse did on it does not turn the camera.
             *w = (0.0, 0.0, false);
-            RAW_DX.store(0, Ordering::Relaxed);
-            RAW_DY.store(0, Ordering::Relaxed);
+            TURNS.clear();
         }
     }
     if !mouse_captured() {

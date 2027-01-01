@@ -35,6 +35,7 @@ mod host;
 pub mod fov;
 pub mod modules;
 pub mod mousehook;
+mod mousepath;
 pub mod population;
 pub mod inputnames;
 pub mod mapmouse;

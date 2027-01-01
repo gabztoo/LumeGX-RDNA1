@@ -983,7 +983,7 @@ impl Hub {
         std::thread::spawn(move || {
             larp_gpu::threadpol::name("gameinput: poll");
             super::placement::title_thread();
-            host::above_the_title();
+            host::above_the_title("the poll");
             loop {
                 std::thread::sleep(POLL);
                 hub.poll();
@@ -2039,17 +2039,17 @@ mod host {
         state < 0 || followed && state & 1 != 0
     }
 
-    /// Puts the calling thread, the poll's, above the title's threads (`LARP_INPUT_PRIORITY`,
+    /// Puts the calling thread, the poll's or the mouse's (`name`), above the title's threads (`LARP_INPUT_PRIORITY`,
     /// on; `0` leaves it): it works a fraction of a millisecond every 8, and at normal priority
     /// waited for a processor while the title kept all of them busy.
-    pub(super) fn above_the_title() {
+    pub(super) fn above_the_title(name: &str) {
         use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL};
         if std::env::var("LARP_INPUT_PRIORITY").is_ok_and(|v| v.trim() == "0") {
             return;
         }
         // SAFETY: the calling thread's own pseudo-handle.
         let raised = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL) } != 0;
-        tracing::info!(raised, "input: the poll runs above the title's threads (LARP_INPUT_PRIORITY)");
+        tracing::info!(raised, "input: {name} runs above the title's threads (LARP_INPUT_PRIORITY)");
     }
 
     #[cfg(test)]

@@ -2383,6 +2383,42 @@ fn os_raw_mouse_delta(lparam: isize) -> Option<(i32, i32)> {
     super::rawmouse::read(lparam)
 }
 
+/// A `WM_INPUT` on the mouse's own thread (`rawmouse`): what [`handle_window_message`] and Darner's
+/// do with one that comes to the window. The mouse is not taken or let go here: that is for the
+/// window's thread, which the poll wakes. Until it has done so the motion is left out all the same.
+#[cfg(windows)]
+pub(super) fn on_raw(lparam: isize) {
+    use super::{mnk, rawmouse};
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+    if mnk::enabled() {
+        let captured = mnk::mouse_captured();
+        rawmouse::came(std::ptr::null_mut(), wm::WM_INPUT, (!captured).then_some(Free::LetGo));
+        if captured {
+            mnk::on_raw(lparam);
+        }
+        return;
+    }
+    let owner = capture_hwnd();
+    let free = free_for(if owner != 0 { owner } else { mouse_hwnd() }, map_open_for_raw());
+    rawmouse::came(owner as HWND, wm::WM_INPUT, free);
+    if free.is_none() && owns_capture(owner) {
+        rawmouse::keep(owner as HWND, false);
+        if let Some((dx, dy)) = os_raw_mouse_delta(lparam) {
+            moved(dx, dy);
+        }
+    }
+}
+
+/// Whether the map is open, for the many `WM_INPUT` of a captured mouse: by the poll's word of 8 ms
+/// ago, where it has one, and not by [`crate::mapmouse::is_map_active`] each time.
+#[cfg(windows)]
+fn map_open_for_raw() -> bool {
+    let last = LAST_MAP_POLL_US.load(Ordering::Acquire);
+    let fresh = last != 0 && super::now().saturating_sub(last) <= MAP_HINT_MAX_AGE_US;
+    if fresh && !MAP_OPEN_HINT.load(Ordering::Relaxed) { false } else { crate::mapmouse::is_map_active() }
+}
+
 /// The captured mouse's relative motion, for everything that reads it.
 pub(super) fn moved(dx: i32, dy: i32) {
     RAW_MOTION.add(dx, dy);
@@ -2679,18 +2715,8 @@ pub fn handle_window_message(
         let _ = give_to(target);
     }
 
-    // Fast path for high-rate captured `WM_INPUT` packets: skip `mapmouse::is_map_active()`
-    // when the 8 ms poll recently confirmed the map is closed.
-    let hint_fresh = {
-        let last = LAST_MAP_POLL_US.load(Ordering::Acquire);
-        last != 0 && super::now().saturating_sub(last) <= MAP_HINT_MAX_AGE_US
-    };
-    let on_map = if message == wm::WM_INPUT
-        && owns_capture(target)
-        && hint_fresh
-        && !MAP_OPEN_HINT.load(Ordering::Relaxed)
-    {
-        false
+    let on_map = if message == wm::WM_INPUT && owns_capture(target) {
+        map_open_for_raw()
     } else {
         crate::mapmouse::is_map_active()
     };
@@ -4838,6 +4864,30 @@ mod tests {
         MockOsGuard::set_raw_mouse_delta(Some((18, -11)));
         handle_window_message(hwnd, wm::WM_INPUT, 0, 0xCAFE);
         assert_eq!(RAW_MOTION.now(), (18, -11));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_mouses_own_thread_gives_its_motion_only_while_the_game_has_the_mouse() {
+        let _guard = MOUSE_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _mock = MockOsGuard::install();
+        let _reset = CaptureStateReset::save_and_reset(false);
+        const HWND: usize = 0x7201;
+        let hwnd = HWND as windows_sys::Win32::Foundation::HWND;
+        MockOsGuard::set_raw_mouse_delta(Some((5, -2)));
+        RAW_MOTION.clear();
+
+        on_raw(0xCAFE);
+        assert_eq!(RAW_MOTION.now(), (0, 0), "no window has it");
+        to_front(hwnd);
+        on_raw(0xCAFE);
+        on_raw(0xCAFE);
+        assert_eq!(RAW_MOTION.now(), (10, -4));
+        // Another program is in front, and the window's thread has not let the mouse go yet.
+        MockOsGuard::set(|mock| mock.front = 0x999);
+        on_raw(0xCAFE);
+        assert!(owns_capture(HWND), "that is for the window's thread");
+        assert_eq!(RAW_MOTION.now(), (10, -4));
     }
 
     #[cfg(windows)]

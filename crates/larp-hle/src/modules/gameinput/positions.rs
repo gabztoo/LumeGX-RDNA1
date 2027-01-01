@@ -86,8 +86,13 @@ pub(crate) fn camera_asked() {
 }
 
 /// The camera was given the mouse's motion.
-pub(crate) fn camera_turned(dx: i32, dy: i32) {
-    TURNED.fetch_add(dx.unsigned_abs() + dy.unsigned_abs(), Relaxed);
+pub(crate) fn camera_turned(dx: f64, dy: f64) {
+    // (Parts of a count too: whole ones are noted, and the rest waits for the next.)
+    static REST: Mutex<f64> = Mutex::new(0.0);
+    let mut rest = REST.lock().unwrap_or_else(PoisonError::into_inner);
+    *rest += dx.abs() + dy.abs();
+    TURNED.fetch_add(rest.floor() as u32, Relaxed);
+    *rest = rest.fract();
 }
 
 /// Motion that came while no camera could take it: the weapon wheel or the key for the right stick
@@ -123,6 +128,7 @@ pub(super) fn say(on: bool, free: Option<&str>) {
         return;
     }
     SAID.fetch_add(1, Relaxed);
+    crate::mousehook::say_evenness();
     let take = |n: &AtomicU32| n.swap(0, Relaxed);
     let [raw, moves, clicks] = [0, 1, 2].map(|n| take(&rawmouse::CAME[n]));
     let left: Vec<String> = (Free::ALL.iter().zip(&rawmouse::LEFT_OUT))
