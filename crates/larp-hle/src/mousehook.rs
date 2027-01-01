@@ -18,9 +18,12 @@
 //! 0x30]`, `[block + 0x34]`), is added to the deltas `[block + 0x00]`
 //! (heading) and `[block + 0x04]` (pitch). Every read of the title's data
 //! waits for the hook's prologue to match that build's bytes.
+//!
+//! Which motion a call gets goes by the title's tick, not by when in it the call
+//! comes ([`Turns`], `LARP_MOUSE_EVEN`).
 
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::Instant;
 
@@ -28,7 +31,8 @@ use larp_loader::callhook::{self, Regs};
 
 use crate::modules::gameinput::mnk;
 use crate::modules::gameinput::mouse;
-use crate::modules::gameinput::positions;
+use crate::modules::gameinput::{positions, rawmouse};
+use crate::mousepath::{Evenness, Look, Pace, Path};
 
 const PREFERRED: usize = 0x1_4000_0000;
 const LOOK_PULL: usize = 0x00e4_e3d0;
@@ -68,6 +72,7 @@ const VEH_SEAT_COMP_SLOT_OFF: usize = 0x77;
 const HUD_QUICK_SELECT: u32 = 0x2c79_0e9c; // joaat("hud_quick_select"): weapon / equipment / radio wheel
 const HUD_PAUSE_MENU: u32 = 0x01c4_6ad2; // joaat("pause_menu")
 const HUD_SHOP_MENU: u32 = 0x4ce0_2008; // joaat("shop_menu")
+const HUD_CELLPHONE: u32 = 0xc44a_10d7; // joaat("cellphone")
 
 /// Radians per mouse count at `sensitivity = 1.0` (Darner's default).
 const DEFAULT_CAMERA_SENS: f32 = 0.0015;
@@ -75,6 +80,11 @@ const DEFAULT_CAMERA_SENS: f32 = 0.0015;
 /// than a hitch: motion of the mouse during one belongs to the look after it
 /// (with 100 ms, a frame longer than that lost it).
 const LIVE_US: u64 = 250_000;
+/// With the mouse read as it comes ([`rawmouse::as_it_comes`]) the motion of a hitch is here before the look
+/// after it, where it used to lie in Windows' queue: no longer without a look than this, and so few
+/// of the title's ticks begun since, and the camera still counts as live.
+const HITCH_US: u64 = 1_000_000;
+const HITCH_TICKS: u32 = 2;
 /// A second look camera that asks within this time gets the same motion.
 const BLEND_US: u64 = 1_500;
 /// Maximum age of the cached radial-wheel hint before falling back to a live HUD check.
@@ -90,22 +100,123 @@ static LAST_LOGGED_SEAT: AtomicU8 = AtomicU8::new(0);
 /// walking the HUD table on the camera thread.
 static RADIAL_WHEEL_CACHED: AtomicBool = AtomicBool::new(false);
 static RADIAL_WHEEL_CACHED_US: AtomicU64 = AtomicU64::new(0);
-/// Mouse counts not yet given to the camera.
-static CAM_DX: AtomicI32 = AtomicI32::new(0);
-static CAM_DY: AtomicI32 = AtomicI32::new(0);
+/// The built-in mouse's motion not yet given to the camera.
+static CAMERA: LazyLock<Turns> = LazyLock::new(Turns::default);
 /// When the title last asked for the camera (µs since [`START`]; 0: never).
 static LAST_LOOK_US: AtomicU64 = AtomicU64::new(0);
+/// The title's ticks begun by then ([`crate::inputage::ticks`]).
+static LAST_LOOK_TICK: AtomicU32 = AtomicU32::new(0);
 /// The title asked for the camera since [`load_over`] last looked.
 static LOOKED: AtomicBool = AtomicBool::new(false);
 /// When the title's look last came back, and when last with a turn of its own, the pad's
 /// (µs since [`START`]; 0: never).
 static PAD_LOOK_US: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
-/// `(block, when, dx, dy)` of the last hand-out, for the second camera.
-static BLEND_LATCH: Mutex<(usize, u64, i32, i32)> = Mutex::new((0, 0, 0, 0));
 static START: LazyLock<Instant> = LazyLock::new(Instant::now);
 
 pub(crate) fn now_us() -> u64 {
     START.elapsed().as_micros() as u64 + 1
+}
+
+/// `LARP_MOUSE_EVEN`: on; `0` gives each look all the motion there is, as up to 1.0.17.
+fn even() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| larp_core::switch::on_or("LARP_MOUSE_EVEN", true));
+    *ON
+}
+
+/// A mouse's motion on its way to the title's look cameras: the built-in mouse and keyboard and
+/// Darner's have one each.
+#[derive(Default)]
+pub(crate) struct Turns(Mutex<Turning>);
+
+#[derive(Default)]
+struct Turning {
+    path: Path,
+    pace: Pace,
+    evenness: Evenness,
+    /// `(block, when, motion)` of the last hand-out, for the second camera.
+    last: (usize, u64, [f64; 2]),
+}
+
+impl Turns {
+    fn turning(&self) -> std::sync::MutexGuard<'_, Turning> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Motion of the mouse, as it comes.
+    pub(crate) fn add(&self, dx: i32, dy: i32) {
+        if (dx, dy) == (0, 0) {
+            return;
+        }
+        // (Before the lock: a wait for it is not the mouse's time. The path keeps its reports in order.)
+        let (now, came) = (now_us(), crate::inputage::mouse_came(rawmouse::waited()));
+        self.turning().path.add(now, dx, dy, came);
+    }
+
+    /// Drops what no camera had yet, and says how much it was.
+    pub(crate) fn clear(&self) -> [i32; 2] {
+        crate::inputage::mouse_dropped();
+        self.turning().path.clear()
+    }
+
+    /// The motion no look has had yet, left where it is.
+    pub(crate) fn waiting(&self) -> [f64; 2] {
+        self.turning().path.waiting()
+    }
+
+    /// All there is, for another use than the camera.
+    pub(crate) fn all(&self) -> [f64; 2] {
+        crate::inputage::mouse_dropped();
+        let mut turning = self.turning();
+        turning.path.ages();
+        turning.path.take(now_us())
+    }
+
+    /// The motion for a look of the camera `block`, repeated for the second camera that asks within
+    /// [`BLEND_US`]. `tick`: how long ago the title's tick began, where it is in one.
+    pub(crate) fn look(&self, block: usize, tick: Option<u64>) -> [f64; 2] {
+        let mut turning = self.turning();
+        let Turning { path, pace, evenness, last } = &mut *turning;
+        let now = now_us();
+        if last.0 != 0 && block != last.0 && now.saturating_sub(last.1) < BLEND_US {
+            return last.2;
+        }
+        let tick = tick.map(|into| now.saturating_sub(into));
+        let moment = tick.filter(|_| even()).map_or(now, |tick| pace.moment(tick, now, path.apart()));
+        let by = path.take(moment);
+        if let Some(tick) = tick {
+            evenness.frame(Look { tick, now, moment, clock_ms: engine_time_ms() }, by);
+        }
+        *last = (block, now, by);
+        let ages = path.ages();
+        drop(turning);
+        // (Part of a report is motion too, whose age is told with the rest of it.)
+        crate::inputage::mouse_taken(|now| ages.mean(now).or((by != [0.0; 2]).then_some(0)));
+        by
+    }
+
+    fn line(&self) {
+        // (Made up with the lock let go: a look may wait for it.)
+        let taken = self.turning().evenness.taken();
+        let text = taken.map(Evenness::text);
+        if let Some(text) = text {
+            tracing::info!("{text}; LARP_MOUSE_EVEN {}", if even() { "on" } else { "off" });
+        }
+    }
+}
+
+/// Now and then: how evenly the mouse turned the view.
+pub(crate) fn say_evenness() {
+    CAMERA.line();
+    mnk::turns().line();
+}
+
+/// The title's clock; 0 without the hook.
+fn engine_time_ms() -> u32 {
+    match BASE.load(Ordering::Relaxed) {
+        0 => 0,
+        // SAFETY: `BASE` is set only for the known build; the RVA lies in its `.data`.
+        base => unsafe { ((base + ENGINE_TIME_MS) as *const u32).read_unaligned() },
+    }
 }
 
 fn parse_direct_camera(value: Option<&str>) -> bool {
@@ -216,14 +327,51 @@ unsafe fn note_look(block: u64) {
 /// Raw mouse motion (counts), from `WM_INPUT` while the mouse is captured.
 pub fn add_motion(dx: i32, dy: i32) {
     if BASE.load(Ordering::Relaxed) != 0 {
-        CAM_DX.fetch_add(dx, Ordering::Relaxed);
-        CAM_DY.fetch_add(dy, Ordering::Relaxed);
+        CAMERA.add(dx, dy);
+        larp_gpu::latecam::moved(dx, dy);
     }
+}
+
+/// The mouse's counts the camera has not been given yet, while it takes them (`larp_gpu::latecam`); `None` where it does
+/// not: out of play, on the weapon wheel, while a cutscene's or a script's camera is shown, or with the mouse let go.
+fn waiting_for_pictures() -> Option<[f64; 2]> {
+    let base = BASE.load(Ordering::Acquire);
+    if base == 0 || now_us().saturating_sub(looked().0) >= LIVE_US || cached_radial_wheel_active() {
+        return None;
+    }
+    // SAFETY: `BASE` is set only for the known build.
+    if unsafe { crate::vehicle::gameplay_camera(base) } != Some(true) {
+        return None;
+    }
+    if mnk::enabled() {
+        return (mnk::native_mouse_enabled() && mnk::mouse_captured()).then(mnk::waiting_motion);
+    }
+    if !*WANTED || !mouse::mouse_captured() || mouse::right_stick_mouse_active() {
+        return None;
+    }
+    Some(waiting())
+}
+
+/// The motion the camera has not had yet.
+pub fn waiting() -> [f64; 2] {
+    CAMERA.waiting()
 }
 
 /// Drops motion not yet given to the camera (the mouse was let go).
 pub fn clear_motion() {
-    positions::camera_dropped(CAM_DX.swap(0, Ordering::Relaxed), CAM_DY.swap(0, Ordering::Relaxed));
+    let [dx, dy] = CAMERA.clear();
+    positions::camera_dropped(dx, dy);
+}
+
+/// Whether the camera, asked for `ago` microseconds before and `ticks` of the title's ticks (none
+/// known: `None`), is live still. `thread`: a thread that does nothing else reads the mouse.
+fn live_after(ago: u64, ticks: Option<u32>, thread: bool) -> bool {
+    ago < LIVE_US || thread && ago < HITCH_US && ticks.is_some_and(|n| n <= HITCH_TICKS)
+}
+
+/// The title's ticks begun since the one with the number `then`; none where they are not counted.
+fn ticks_since(then: u32) -> Option<u32> {
+    Some(crate::inputage::ticks()).filter(|n| *n != 0).map(|n| n.wrapping_sub(then))
 }
 
 /// Whether the mouse turns the camera directly now: the hook is in, the
@@ -234,30 +382,21 @@ pub fn camera_live() -> bool {
         return false;
     }
     let last = LAST_LOOK_US.load(Ordering::Relaxed);
-    last != 0 && now_us().saturating_sub(last) < LIVE_US && !cached_radial_wheel_active()
+    let live = || live_after(now_us().saturating_sub(last), ticks_since(LAST_LOOK_TICK.load(Ordering::Relaxed)), rawmouse::as_it_comes());
+    last != 0 && live() && !cached_radial_wheel_active()
 }
 
 /// The motion since the last hand-out; repeated for the second camera that
 /// asks within [`BLEND_US`]. Motion gathered while the camera was not asked
 /// for (menus, the map) is dropped, so the view does not jump afterwards.
-fn take_motion(block: usize) -> (i32, i32) {
+fn take_motion(block: usize) -> [f64; 2] {
     let now = now_us();
     let last = LAST_LOOK_US.swap(now, Ordering::Relaxed);
-    let mut latch = BLEND_LATCH.lock().unwrap_or_else(|e| e.into_inner());
-    let (last_block, last_us, last_dx, last_dy) = *latch;
-    if block != last_block && last_block != 0 && now.saturating_sub(last_us) < BLEND_US {
-        return (last_dx, last_dy);
+    let ticks = ticks_since(LAST_LOOK_TICK.swap(crate::inputage::ticks(), Ordering::Relaxed));
+    if last == 0 || !live_after(now.saturating_sub(last), ticks, rawmouse::as_it_comes()) {
+        clear_motion();
     }
-    let dx = CAM_DX.swap(0, Ordering::AcqRel);
-    let dy = CAM_DY.swap(0, Ordering::AcqRel);
-    let (dx, dy) = if last == 0 || now.saturating_sub(last) >= LIVE_US {
-        positions::camera_dropped(dx, dy);
-        (0, 0)
-    } else {
-        (dx, dy)
-    };
-    *latch = (block, now, dx, dy);
-    (dx, dy)
+    CAMERA.look(block, crate::inputage::into_tick())
 }
 
 unsafe extern "C" fn look_entered(regs: *mut Regs) {
@@ -286,11 +425,11 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     // only one of them takes the mouse at a time (the window's messages go to
     // Darner's while it is on).
     let darner = mnk::enabled();
-    let (dx, dy) = if darner {
+    let [dx, dy] = if darner {
         if !mnk::native_mouse_enabled() || is_radial_wheel_active() {
             return;
         }
-        mnk::take_mouse_delta_for_block(block as usize)
+        mnk::take_mouse_motion(block as usize)
     } else {
         if !*WANTED {
             return;
@@ -298,6 +437,7 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
         if !mouse::mouse_captured() {
             clear_motion();
             LAST_LOOK_US.store(now_us(), Ordering::Relaxed);
+            LAST_LOOK_TICK.store(crate::inputage::ticks(), Ordering::Relaxed);
             return;
         }
         if cached_radial_wheel_active() || mouse::right_stick_mouse_active() {
@@ -306,7 +446,8 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
         }
         take_motion(block as usize)
     };
-    if dx == 0 && dy == 0 {
+    if dx == 0.0 && dy == 0.0 {
+        larp_gpu::latecam::looked(block as usize, [0.0; 2], None);
         return;
     }
     positions::camera_turned(dx, dy);
@@ -342,6 +483,8 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
             // (-heading), the mouse up (-dy) raises the pitch.
             let dh = -(dx as f32) * sens * sx;
             let dp = if invert_y { dy as f32 } else { -(dy as f32) } * sens * sy;
+            let each = [-sens * sx, if invert_y { sens * sy } else { -sens * sy }];
+            larp_gpu::latecam::looked(block as usize, [dh, dp], Some(each));
             let heading_ptr = (block as *mut u8).cast::<f32>();
             let pitch_ptr = (block as *mut u8).add(0x04).cast::<f32>();
             let cur_h = heading_ptr.read_unaligned();
@@ -447,6 +590,40 @@ pub fn is_radial_wheel_active() -> bool {
     false
 }
 
+/// A screen of the title's that is worked from the vehicle's seat.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SeatScreen {
+    /// None, another build, or the HUD cannot be read.
+    #[default]
+    None,
+    Phone,
+    /// A shop's menu (a workshop's too).
+    Shop,
+}
+
+/// The screen the title shows over the wheel, read from its HUD's components.
+pub fn seat_screen() -> SeatScreen {
+    let base = READ_BASE.load(Ordering::Acquire);
+    if base == 0 {
+        return SeatScreen::None;
+    }
+    // SAFETY: `READ_BASE` is set only for the known build.
+    unsafe { seat_screen_in(base) }
+}
+
+/// # Safety
+/// `base` is the known build's image, or a test's stand-in for it.
+unsafe fn seat_screen_in(base: usize) -> SeatScreen {
+    // SAFETY: the caller's promise; `hud_table` checks the table.
+    unsafe {
+        match hud_table(base) {
+            Some((entries, count)) if hud_comp_visible(base, entries, count, HUD_SHOP_MENU) => SeatScreen::Shop,
+            Some((entries, count)) if hud_comp_visible(base, entries, count, HUD_CELLPHONE) => SeatScreen::Phone,
+            _ => SeatScreen::None,
+        }
+    }
+}
+
 /// Whether the title is on a pause menu, the map, a front-end or modal
 /// screen, or before the world (no local player yet): the mouse is then
 /// let go. Never true for another build.
@@ -488,7 +665,7 @@ fn load_over() -> bool {
 
 /// Whether the title's loading screen is up, by its own state ([`EXTRA_PAUSE`]): not in the main
 /// menu.
-fn loading() -> bool {
+pub(crate) fn loading() -> bool {
     let base = READ_BASE.load(Ordering::Acquire);
     // SAFETY: `READ_BASE` is set only for the known build; the RVA lies in its `.data`.
     base != 0 && unsafe { ((base + EXTRA_PAUSE) as *const u32).read_unaligned() } != 0
@@ -800,6 +977,7 @@ pub unsafe fn install(base: usize) {
         }
     };
     AFTER.store(stub, Ordering::Relaxed);
+    larp_gpu::latecam::set_waiting(waiting_for_pictures);
     BASE.store(base, Ordering::Release);
     // SAFETY: the caller's promise; `hook_entry` checks the 8-byte prologue again.
     match unsafe { callhook::hook_entry(base + LOOK_PULL, &LOOK_PULL_PROLOGUE, look_entered) } {
@@ -818,7 +996,19 @@ pub unsafe fn install(base: usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::{entered, parse_direct_camera};
+    use super::{entered, live_after, parse_direct_camera};
+
+    #[test]
+    fn a_hitch_keeps_its_motion_and_a_menu_does_not() {
+        // A frame of 400 ms: the next tick asks at once.
+        assert!(live_after(400_000, Some(1), true));
+        // A menu or the map: the title ticked on and never asked.
+        assert!(!live_after(400_000, Some(13), true));
+        // A load, or a title whose ticks are not seen.
+        assert!(!live_after(1_500_000, Some(1), true) && !live_after(400_000, None, true));
+        // Without the thread, by the time alone.
+        assert!(live_after(249_999, None, false) && !live_after(250_000, Some(1), false));
+    }
 
     #[test]
     fn the_world_is_in_play_from_the_players_camera_to_the_next_load() {
@@ -831,6 +1021,55 @@ mod tests {
             is
         });
         assert_eq!(seen, [false, false, false, true, true, false, false]);
+    }
+
+    #[test]
+    fn the_phone_and_a_shop_menu_are_read_from_the_hud() {
+        use super::*;
+        let mut image = vec![0u8; UI_HUD_MGR + 16];
+        let base = image.as_ptr() as usize;
+        // SAFETY (here and below): the stand-in covers the manager's slot.
+        assert_eq!(unsafe { seat_screen_in(base) }, SeatScreen::None, "no manager");
+
+        // The components, sorted by hash, each hidden at first.
+        let mut hashes = [HUD_PAUSE_MENU, HUD_QUICK_SELECT, HUD_SHOP_MENU, HUD_CELLPHONE];
+        hashes.sort_unstable();
+        let mut vtable = [0u64; 8];
+        vtable[5] = (base + HUD_STD_STATE_VFN) as u64;
+        let mut comps = [[0u64; 8]; 4];
+        // `+0x34` visibility, `+0x3a` the state (2: ready).
+        let set = |comp: &mut [u64; 8], state: u64, visible: u64| {
+            comp[6] = visible << 32;
+            comp[7] = state << 16;
+        };
+        for comp in &mut comps {
+            comp[0] = vtable.as_ptr() as u64;
+            set(comp, 2, 1);
+        }
+        let mut entries = [[0u64; 2]; 4];
+        for (i, hash) in hashes.iter().enumerate() {
+            entries[i] = [u64::from(*hash), comps[i].as_ptr() as u64];
+        }
+        let mut manager = [0u64; 6];
+        manager[4] = entries.as_ptr() as u64;
+        manager[5] = entries.len() as u64;
+        image[UI_HUD_MGR..UI_HUD_MGR + 8].copy_from_slice(&(manager.as_ptr() as u64).to_ne_bytes());
+        let at = |hash| hashes.iter().position(|&h| h == hash).unwrap();
+        let screen = |comps: &[[u64; 8]; 4]| {
+            std::hint::black_box((comps, &entries, &manager, &vtable, &image));
+            unsafe { seat_screen_in(base) }
+        };
+        assert_eq!(screen(&comps), SeatScreen::None, "all hidden");
+        set(&mut comps[at(HUD_QUICK_SELECT)], 2, 2);
+        assert_eq!(screen(&comps), SeatScreen::None, "the radio wheel is no such screen");
+        for (hash, shown) in [(HUD_CELLPHONE, SeatScreen::Phone), (HUD_SHOP_MENU, SeatScreen::Shop)] {
+            set(&mut comps[at(hash)], 1, 2);
+            assert_eq!(screen(&comps), SeatScreen::None, "not ready yet");
+            set(&mut comps[at(hash)], 2, 2);
+            assert_eq!(screen(&comps), shown);
+            set(&mut comps[at(hash)], 2, 1);
+            assert_eq!(screen(&comps), SeatScreen::None);
+        }
     }
 
     #[test]

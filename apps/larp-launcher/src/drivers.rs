@@ -169,6 +169,21 @@ fn level(d: &Driver) -> Level {
     }
 }
 
+/// Whether the driver is `least` or later, a release of AMD's whose driver is dated `day`. By the date where its version
+/// is not one of those. `None` where [`level`] would not judge it either, another maker's among them.
+pub fn reaches(d: &Driver, least: [u32; 3], day: Day) -> Option<bool> {
+    if level(d) == Level::Unknown {
+        return None;
+    }
+    let is_late = d.date.map(|its| days(its) >= days(day));
+    match release(&d.version) {
+        Some(r) if r >= least => Some(true),
+        // Windows Update may have changed the driver under an old version's name.
+        Some(_) => (is_late != Some(true)).then_some(false),
+        None => d.date.map(|its| days(its) >= days(day) - DAYS_AHEAD),
+    }
+}
+
 /// How long the message is not shown again after it was, in seconds.
 const QUIET: i64 = 7 * 86400;
 
@@ -238,6 +253,28 @@ mod tests {
         for (version, date) in [("32.0.21045.35002", ""), ("", ""), ("10.0.26100.1", "6-21-2006"), ("?", "18.11.2026")] {
             assert_eq!(of(version, date), Level::Unknown, "{version} {date}");
         }
+    }
+
+    #[test]
+    fn a_driver_reaches_a_release_by_its_version_or_its_date() {
+        let of = |version, date| reaches(&driver(CARDS[0], version, date), [26, 11, 2], [2026, 11, 18]);
+        for (version, date, want) in [
+            ("26.11.2", "11-18-2026", Some(true)),
+            ("26.12.1", "", Some(true)),
+            ("26.9.1", "9-10-2026", Some(false)),
+            ("26.9.1", "", Some(false)),
+            ("24.3.1", "3-13-2024", Some(false)),
+            // Left behind by another driver.
+            ("26.9.1", "12-15-2026", None),
+            ("26.Q3.1", "11-20-2026", Some(true)),
+            ("25.Q4", "11-20-2025", Some(false)),
+            ("32.0.21045.35002", "12-14-2026", Some(true)),
+            ("32.0.21045.35002", "3-1-2026", Some(false)),
+            ("", "", None),
+        ] {
+            assert_eq!(of(version, date), want, "{version} {date}");
+        }
+        assert_eq!(reaches(&driver("AMD Radeon RX 580 Series", "21.5.2", ""), [26, 11, 2], [2026, 11, 18]), None);
     }
 
     #[test]

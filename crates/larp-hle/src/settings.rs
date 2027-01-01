@@ -36,8 +36,8 @@ use larp_game::hooks::SettingsManager;
 use larp_game::settings::{BLOCK_SIZE, Kind, SETTINGS, Setting, Target, WITHDRAWN, When, Withdrawn, hidden, size, size_of};
 
 pub use menu::{
-    BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RESET, RESET_ALL, RIGHT, TOGGLE, UP, from_pad,
-    input_with_state, is_open,
+    BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RESET, RESET_ALL, RIGHT, TOGGLE, UP, ask_open,
+    from_pad, input_with_state, is_open,
 };
 pub(crate) use file::inline_comment;
 #[cfg(test)]
@@ -330,6 +330,35 @@ fn state() -> std::sync::MutexGuard<'static, Option<State>> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+#[cfg(test)]
+pub(crate) use look::NativeSection;
+pub(crate) use look::{NativeRow, NativeTab, Tone};
+
+/// The menu's tabs that have a row for the title's own settings page (`crate::pausepage`): their keys and names.
+/// None before the settings are loaded.
+pub(crate) fn native_names() -> Vec<(&'static str, String)> {
+    state().as_ref().map(look::native_names).unwrap_or_default()
+}
+
+/// The tab `name` of [`native_names`] as the title's page shows it.
+pub(crate) fn native_tab(name: &str) -> Option<NativeTab> {
+    look::native_tab(state().as_mut()?, name)
+}
+
+/// The row `id` of a [`NativeTab`] given the value `to` of its list, as the menu gives it.
+pub(crate) fn native_set(id: u32, to: usize) {
+    if let Some(s) = state().as_mut() {
+        look::native_set(s, id, to);
+    }
+}
+
+/// The row `id` of a [`NativeTab`] back to its default.
+pub(crate) fn native_reset(id: u32) {
+    if let Some(s) = state().as_mut() {
+        look::native_reset(s, id);
+    }
+}
+
 fn output_size_alias(text: &str) -> &str {
     let t = text.trim();
     if t.eq_ignore_ascii_case("4k") || t.eq_ignore_ascii_case("2160p") {
@@ -401,6 +430,17 @@ fn parse(s: &Setting, value: &str) -> Option<Pick> {
     // One of two, whatever an older file has.
     if s.target == Target::Lighting {
         return Some(light(value).map(usize::from));
+    }
+    // (On, with no word how far.)
+    if s.target == Target::CameraReprojection && matches!(value.to_ascii_lowercase().as_str(), "on" | "1") {
+        return parse(s, "medium");
+    }
+    // (A percentage as a plain number, the next step there is.)
+    if s.target == Target::TurningRate
+        && let Ok(percent) = value.trim_end_matches(['%', ' ']).parse::<f64>()
+    {
+        let off = |i: &usize| (s.choices[*i].value - percent).abs();
+        return Some((0..s.choices.len()).min_by(|a, b| off(a).total_cmp(&off(b))));
     }
     let value = withdrawn(s, value).map_or(value, |w| w.now);
     let lookup = if matches!(s.target, Target::OutputSize { .. }) {
@@ -501,8 +541,9 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "0" if s.target == Target::Upscaler => Some(0.0),
             "1" => Some(1.0),
             "2" => Some(2.0),
-            // The numbers the layer itself uses: XeSS 4, MVFG 3.
+            // The numbers the layer itself uses: XeSS 4, TAA (Native) 5, MVFG 3.
             "4" if s.target == Target::Upscaler => Some(4.0),
+            "5" if s.target == Target::Upscaler => Some(5.0),
             "3" if s.target == Target::FrameGenerator => Some(3.0),
             // HelixSR's own frame generation.
             "4" if s.target == Target::FrameGenerator => Some(4.0),
@@ -529,13 +570,16 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         // The same, or its number.
         Target::Lighting => Some(f64::from(u8::from(light(&text) == Some(true)))),
         Target::ShaderNotice => parse(s, text.trim()).flatten().map(|i| s.choices[i].value),
+        // `auto`, `1` or `0`, as the layer itself reads it.
+        Target::ManagedLoading => larp_gpu::threadpol::streaming::managed_by_variable(&text).map(|on| f64::from(u8::from(on))),
         Target::RealFrameCap => match text.trim() {
             "0" => Some(0.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
         // Also the switch's old numbers, which the documented variable
         // takes: 0 off, 1 on.
-        Target::AntiLag2 => match text.trim() {
+        Target::CameraReprojection | Target::TurningRate => parse(s, text.trim()).flatten().map(|i| s.choices[i].value),
+        Target::AntiLag2 | Target::LateStart | Target::SmallTurns => match text.trim() {
             "0" => Some(0.0),
             "1" => Some(1.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
@@ -605,7 +649,12 @@ fn ours(target: Target, value: Option<f64>) {
             _ => Mode::On,
         }),
         Target::AntiLag2 => larp_gpu::antilag::set(value == Some(1.0)),
+        Target::CameraReprojection => larp_gpu::latecam::ask(value.unwrap_or(0.0) as u32),
+        Target::TurningRate => larp_gpu::betweens::ask(value.unwrap_or(0.0) as u32),
+        Target::LateStart => larp_gpu::latetick::ask(value == Some(1.0)),
+        Target::SmallTurns => larp_gpu::smallturns::ask(value == Some(1.0)),
         Target::RealFrameCap => larp_gpu::frame::real::set(value.unwrap_or(0.0) as u32),
+        Target::ManagedLoading => larp_gpu::threadpol::streaming::choose_managed(value == Some(1.0)),
         Target::FrameGeneration => {
             larp_gpu::dlssfg::ask_rate(value.unwrap_or(0.0));
         }
@@ -615,7 +664,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::Exposure => larp_gpu::planes::ask_exposure(value.unwrap_or(0.0)),
         Target::Borderless => larp_gpu::ask_borderless(value.map(|v| v >= 0.5)),
         Target::FrameGenerator => larp_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
-        Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
+        Target::TextureDetail => crate::modules::d3d12x::layer().ask_texture_drop(value.unwrap_or(0.0) as u32),
         Target::TextureMemory => larp_gpu::pager::limit::ask(value.unwrap_or(0.0)),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
         Target::FieldOfView => crate::fov::set(value.map(|v| v as f32)),
@@ -691,12 +740,28 @@ fn small_card() -> bool {
     SMALL_CARD.get()
 }
 
+/// Whether the game may run on few processors only, for which `managed_loading` is.
+#[cfg(not(test))]
+fn few_processors() -> bool {
+    larp_gpu::threadpol::streaming::managed_offered()
+}
+
+/// (As [`MOST_GENERATED`].)
+#[cfg(test)]
+thread_local!(static FEW_PROCESSORS: std::cell::Cell<bool> = const { std::cell::Cell::new(true) });
+#[cfg(test)]
+fn few_processors() -> bool {
+    FEW_PROCESSORS.get()
+}
+
 /// Whether the menus offer a choice: HelixSR's frame generation only where its DLL is, DLSS's not on another
 /// maker's card once it is known not to run (on an NVIDIA card the row says why: a driver, a file), no more
 /// generated frames than the chosen generator makes on this card, and a rate that is no whole number of
 /// pictures only with the generator that makes it.
 fn offered(def: &Setting, i: usize) -> bool {
     match (def.target, &def.choices[i]) {
+        // (The Vulkan layer has FSR's alone.)
+        (Target::FrameGenerator, c) if larp_gpu::dlssfg::on_vulkan() => c.text == "fsr",
         (Target::FrameGenerator, c) if c.text == "helixsr" => larp_gpu::dlssfg::helix_found(),
         (Target::FrameGenerator, c) if c.text == "dlss" => extra::nvidia() || !dlss_generation_not_here(),
         (Target::FrameGeneration, c) if c.value.fract() != 0.0 || c.value >= 10.0 => larp_gpu::dlssfg::makes_rate(c.value),
@@ -741,6 +806,7 @@ fn display_choice(target: Target, text: &str) -> String {
         "normal" => Some("menu.choice.ray_light"),
         "simple" => Some("menu.choice.simple"),
         "helixsr" => Some("menu.choice.helixsr_fg"),
+        larp_game::settings::TAA_NATIVE => return larp_game::settings::TAA_NATIVE_NAME.to_owned(),
         _ => None,
     };
     key.map_or_else(|| text.to_owned(), |k| larp_core::i18n::text(k).to_owned())
@@ -752,21 +818,26 @@ fn ours_status(target: Target) -> String {
     match target {
         Target::Reflex => larp_gpu::reflex::status(),
         // The menu's line for Anti-Lag 2 comes with its status text.
-        Target::AntiLag2 | Target::RealFrameCap => String::new(),
+        Target::AntiLag2 | Target::RealFrameCap | Target::ManagedLoading => String::new(),
         Target::FrameGeneration => larp_gpu::dlssfg::status(),
         Target::Upscaler | Target::UpscalerScale => larp_gpu::dlss::status(),
         Target::Sharpening => larp_gpu::sharpen::status(),
         Target::Exposure => larp_gpu::planes::exposure_status(),
         Target::Borderless => larp_gpu::borderless_status(),
         Target::FrameGenerator => larp_gpu::dlssfg::status(),
-        Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
+        Target::TextureDetail => crate::modules::d3d12x::layer().texture_drop_status(),
         Target::TextureMemory => match larp_gpu::pager::limit::now() {
             Some((used, Some(limit))) => larp_core::i18n::format("status.texture_memory", &[&used, &limit]),
             Some((used, None)) => larp_core::i18n::format("status.texture_memory_free", &[&used]),
             None => String::new(),
         },
         Target::CrowdDensity | Target::TrafficDensity => crate::population::status(),
+        Target::Lighting if crate::lgx::on() => crate::lgx::light_status(),
         Target::Lighting => larp_gpu::lighting::status(),
+        Target::CameraReprojection => larp_gpu::dlssfg::reprojection_status(),
+        Target::TurningRate => larp_gpu::dlssfg::turning_status(),
+        Target::LateStart => larp_gpu::latetick::status(),
+        Target::SmallTurns => larp_gpu::dlssfg::small_turns_status(),
         Target::DarnerMouse if crate::nativekeys::chosen() => "stays off: LARP_CONTROLS=native has the keys and the mouse".to_owned(),
         Target::DarnerMouse => String::new(),
         Target::Language
@@ -1158,8 +1229,16 @@ pub fn load(path: PathBuf) {
     };
     // What this session started with, before any change in the menu.
     loaded.launch = restore::read(&loaded);
+    menu::read_perf_pad(&loaded);
     *state() = Some(loaded);
-    larp_gpu::on_presenter_message(Some(presenter_message));
+    crate::modules::d3d12x::on_presenter_message(Some(presenter_message));
+}
+
+/// The render size this run begins with, as a part of each side of the output, where the player or the environment chose
+/// one.
+pub fn render_part() -> Option<f64> {
+    let s = state();
+    s.as_ref()?.opts.iter().find(|o| o.def.key == "upscaler_mode").and_then(Opt::written).filter(|p| (1.0 / 3.0..=1.0).contains(p))
 }
 
 /// What the run begins with of the upscaler, its render size and the title's
@@ -1565,7 +1644,12 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::FilmGrain
             | Target::LensFlares
             | Target::ShaderNotice
-            | Target::Lighting => None,
+            | Target::CameraReprojection
+            | Target::TurningRate
+            | Target::LateStart
+            | Target::SmallTurns
+            | Target::Lighting
+            | Target::ManagedLoading => None,
         }
     }
 }
@@ -1616,7 +1700,12 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::FilmGrain
             | Target::LensFlares
             | Target::ShaderNotice
-            | Target::Lighting => {}
+            | Target::CameraReprojection
+            | Target::TurningRate
+            | Target::LateStart
+            | Target::SmallTurns
+            | Target::Lighting
+            | Target::ManagedLoading => {}
         }
     }
 }
@@ -1883,6 +1972,12 @@ pub unsafe fn asking(manager: usize) {
     if !QUEUED.load(Ordering::Acquire) {
         return;
     }
+    // While the title's Settings screen shows the layer's page, a set would have the title ask on the way out whether
+    // its settings are to be saved, and a no there would take ours back while the file keeps them: given once the
+    // page is left.
+    if crate::pausepage::shown() {
+        return;
+    }
     #[cfg(feature = "diagnostics")]
     if QUEUED.load(Ordering::Acquire) {
         count::waiting();
@@ -2019,13 +2114,20 @@ mod close_tests {
             larp_gpu::on_presenter_message(Some(super::presenter_message));
             // The low four bits are the system's own.
             let (message, wparam) = if how == "button" { (WM_SYSCOMMAND, SC_CLOSE as usize | 2) } else { (WM_CLOSE, 0) };
+            if how == "borrowed" {
+                crate::modules::d3d12x::select(larp_core::render::Layer::Lgx).unwrap();
+            }
             for _ in 0..2 {
-                assert!(larp_gpu::dispatch_presenter_message(std::ptr::null_mut(), message, wparam, 0));
+                if how == "borrowed" {
+                    assert_eq!(crate::modules::lifecycle::window_proc(std::ptr::null_mut(), message, wparam, 0), 0);
+                } else {
+                    assert!(larp_gpu::dispatch_presenter_message(std::ptr::null_mut(), message, wparam, 0));
+                }
             }
             std::thread::sleep(std::time::Duration::from_secs(20));
             panic!("the title was not ended");
         }
-        for how in ["button", "message"] {
+        for how in ["button", "message", "borrowed"] {
             let out = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "settings::close_tests::closing_the_layers_own_window_suspends_the_title_once_and_ends_it", "--nocapture"])
                 .env(CHILD, how)
@@ -2322,6 +2424,23 @@ mod tests {
         assert_eq!(parse(s, "0"), Some(Some(0)));
         assert_eq!(parse(s, "1"), Some(Some(1)));
         assert_eq!(parse(s, "boost"), None);
+    }
+
+    #[test]
+    fn camera_reprojection_switched_on_is_the_middle_one() {
+        let s = SETTINGS.iter().find(|s| s.key == "camera_reprojection").expect("the option");
+        for (text, want) in [("off", 0), ("0", 0), ("low", 1), ("on", 2), ("1", 2), ("medium", 2), ("high", 3)] {
+            assert_eq!(parse(s, text), Some(Some(want)), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_turning_rate_is_the_nearest_step() {
+        let s = SETTINGS.iter().find(|s| s.key == "turning_rate").expect("the option");
+        for (text, want) in [("off", 0.0), ("0", 0.0), ("50%", 50.0), ("50", 50.0), ("73 %", 75.0), ("100", 100.0), ("200", 100.0)] {
+            assert_eq!(parse(s, text).flatten().map(|i| s.choices[i].value), Some(want), "{text}");
+        }
+        assert_eq!(parse(s, "fast"), None);
     }
 
     /// A width of the view from a file of 1.0.14 to 1.0.16, in percent, is the step next to it.

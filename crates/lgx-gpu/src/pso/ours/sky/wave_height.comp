@@ -1,0 +1,32 @@
+#version 460
+// OceanWaveSim:CS_ApplyDisplacement: the water's height straight above each of 256 x 256 places. The waves push the surface
+// sideways, so the point that ends up there is sought: each look goes half the way.
+// program: e1e251b1577b583ffb4d7b66f0bcd08b 64
+// sampler: 0x0 0xc00000 0x18500000 0
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_image_load_formatted : require
+#include "title.glsl"
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(set = 0, binding = 0) uniform texture2D images[];
+layout(set = 0, binding = 0) uniform writeonly image2D pictures[];
+layout(set = 2, binding = 0) uniform sampler samplers[];
+
+// Looks after the first. The title's 11 by default; each one less halves the accuracy.
+#ifndef LOOKS
+#define LOOKS 11
+#endif
+#define OWN(at) slot(4, (at) / 32)
+#define LOOK(at) textureLod(sampler2D(images[OWN(0)], samplers[OWN_SAMPLER(0)]), at, 0.0).xy
+
+void main()
+{
+    const uint own = OWN(0x60), size = constant(own, 1);
+    const ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    const float push_ = -0.15915494 * constantf(own, 4 + (size == 1u ? 1 : size == 2u ? 2 : 0));
+    const vec2 to = (vec2(pixel) + 0.5) * 0.00390625, half_ = 0.5 * to;
+    vec2 at = fma(LOOK(to), vec2(push_), to);
+    [[unroll]] for (int n = 0; n < LOOKS; ++n)
+        at = fma(LOOK(at), vec2(0.5 * push_), fma(at, vec2(0.5), half_));
+    imageStore(pictures[OWN(0x40)], pixel, vec4(textureLod(sampler2D(images[OWN(0x20)], samplers[OWN_SAMPLER(0)]), at, 0.0).x));
+}

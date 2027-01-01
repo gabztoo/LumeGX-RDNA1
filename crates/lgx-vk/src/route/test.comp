@@ -1,0 +1,19 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+#extension GL_EXT_nonuniform_qualifier : require
+#extension GL_EXT_samplerless_texture_functions : require
+layout(local_size_x = 1) in;
+// One 32-byte slot an index, whatever lies there.
+layout(set = 0, binding = 0, std430) readonly buffer Raw { uint w[]; } raw[];
+layout(set = 0, binding = 0) uniform utextureBuffer typed[];
+// The same slots from their second half.
+layout(set = 1, binding = 0, std430) readonly buffer Plain { uint w[]; } plain[];
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer Words { uint w[]; };
+layout(push_constant) uniform P { uvec2 dst; uint slot; uint typed_slot; } p;
+void main() {
+    Words o = Words(p.dst);
+    o.w[0] = raw[p.slot].w[5];
+    o.w[1] = plain[p.slot].w[5];
+    o.w[2] = texelFetch(typed[p.typed_slot], 7).x;
+}

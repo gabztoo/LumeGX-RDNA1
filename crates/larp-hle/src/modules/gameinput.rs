@@ -26,10 +26,13 @@ use crate::{HleExport, HleModule};
 
 pub mod mnk;
 pub mod mouse;
+pub(crate) mod combo;
 mod haptics;
 mod taps;
 mod events;
+pub(crate) use events::Motion;
 mod playstation;
+mod profiles;
 pub(crate) mod positions;
 pub(crate) mod rawmouse;
 mod ps5_trigger;
@@ -88,6 +91,25 @@ pub fn xinput_pad_present() -> bool {
 /// none with neither.
 pub fn prompt_keys() -> Option<Vec<(larp_core::pad::PadControl, Vec<u8>)>> {
     mnk::prompt_keys().or_else(|| mouse::mnk_enabled().then(mouse::bound_keys))
+}
+
+/// The keys that do the job of `controls` where the player is now, for a prompt that names
+/// the input `input` (`crate::promptkeys`); `None` with no key for one of them, or with
+/// mouse and keyboard off. Darner's (`bindings.ini`) are the same everywhere.
+pub fn keys_here(controls: &[larp_core::pad::PadControl], input: &str) -> Option<Vec<u8>> {
+    match mnk::prompt_keys() {
+        Some(bound) => mouse::first_shown(&bound, controls),
+        None => mouse::mnk_enabled().then(|| mouse::keys_here(controls, input))?,
+    }
+}
+
+/// The sets of keys that do the job of `controls`, several of one icon, in one vehicle or
+/// another (`larp_game::prompts::use_joint_keys`).
+pub fn joint_keys(controls: &[larp_core::pad::PadControl]) -> Vec<Vec<u8>> {
+    match mnk::prompt_keys() {
+        Some(_) => Vec::new(),
+        None => mouse::joint_keys(controls),
+    }
 }
 
 /// Installs the DualSense adaptive-trigger, R2 vehicle notch, PS5 rumble curve,
@@ -525,6 +547,16 @@ fn perf_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
     keys
 }
 
+/// The buttons of a pad that together do as F9 does, where the player chose some ([`combo`]). The title
+/// is not given them while they are held together.
+fn perf_combo(pads: &mut [Option<PadState>; PADS], blocked: bool) {
+    static HELD: std::sync::Mutex<Option<combo::Held>> = std::sync::Mutex::new(None);
+    let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
+    if held.get_or_insert_default().step(pads, combo::chosen(), blocked) {
+        larp_gpu::overlay::perf::toggle();
+    }
+}
+
 /// Diagnostics: F7 captures the next frame with its targets
 /// (`larp_gpu::capture::key`); F8, while the pass recorder is on
 /// (`larp_gpu::passrec`), starts or stops its continuous recording. The
@@ -595,11 +627,7 @@ fn menu_poll_state(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> (u32, 
     for pad in pads.iter().flatten() {
         // Controller toggle for the F10 settings menu (Issue #32):
         // View + Menu (Back+Start / Create+Options) or LB + RB + View.
-        const CHORD_VIEW_MENU: u32 = VIEW | MENU;
-        const CHORD_BUMPERS_VIEW: u32 = LEFT_SHOULDER | RIGHT_SHOULDER | VIEW;
-        if (pad.buttons & CHORD_VIEW_MENU) == CHORD_VIEW_MENU
-            || (pad.buttons & CHORD_BUMPERS_VIEW) == CHORD_BUMPERS_VIEW
-        {
+        if combo::opens_menu(pad.buttons) {
             held |= menu::TOGGLE;
         }
         held |= BUTTONS.iter().filter(|(bit, _)| pad.buttons & bit != 0).fold(0, |all, (_, action)| all | action);
@@ -689,20 +717,25 @@ fn menu_poll_state_boundary_between_analog_drift_and_digital_close_button() {
     assert!(sw_deflected.active(held_past, btns_past, &vks_past, t1));
     assert!(!sw_deflected.active(held_past, btns_past, &vks_past, t0 + menu::SWALLOW_MAX));
 
-    // Controller close chord (View+Menu) with analog drift stays swallowed
+    // Controller close chord (LB+RB+View) with analog drift stays swallowed
     // across a slow (~1 s) hold while either chord button is held, then
     // releases despite ongoing drift (or at SWALLOW_MAX if held past the cap).
-    let chord_close = PadState { buttons: VIEW | MENU, left_x: 0.35, ..Default::default() };
+    let chord_close = PadState { buttons: LEFT_SHOULDER | RIGHT_SHOULDER | VIEW, left_x: 0.35, ..Default::default() };
     let (ch, cb, cv) = menu_poll_state(&[Some(chord_close), None, None, None], &[]);
-    assert_eq!((ch, cb), (menu::TOGGLE, VIEW | MENU));
+    assert_eq!((ch & menu::TOGGLE, cb), (menu::TOGGLE, LEFT_SHOULDER | RIGHT_SHOULDER | VIEW));
+    // (So does View + Menu; the performance panel's buttons do not.)
+    let both = PadState { buttons: VIEW | MENU, ..Default::default() };
+    assert_eq!(menu_poll_state(&[Some(both), None, None, None], &[]).0 & menu::TOGGLE, menu::TOGGLE);
+    let panel = PadState { buttons: combo::DEFAULT, ..Default::default() };
+    assert_eq!(menu_poll_state(&[Some(panel), None, None, None], &[]).0 & menu::TOGGLE, 0);
     let sw_chord = menu::Swallow::start(ch, cb, &cv, t0);
     let at_1s = t0 + Duration::from_secs(1);
     assert!(sw_chord.active(ch, cb, &cv, at_1s));
     let view_only = PadState { buttons: VIEW, left_x: 0.35, ..Default::default() };
     let (vh, vb, vv) = menu_poll_state(&[Some(view_only), None, None, None], &[]);
     assert!(sw_chord.active(vh, vb, &vv, at_1s));
-    let menu_only = PadState { buttons: MENU, left_x: 0.35, ..Default::default() };
-    let (mh, mb, mv) = menu_poll_state(&[Some(menu_only), None, None, None], &[]);
+    let bumper_only = PadState { buttons: LEFT_SHOULDER, left_x: 0.35, ..Default::default() };
+    let (mh, mb, mv) = menu_poll_state(&[Some(bumper_only), None, None, None], &[]);
     assert!(sw_chord.active(mh, mb, &mv, at_1s));
     assert!(!sw_chord.active(held_drift, btns_drift, &vks_drift, at_1s + Duration::from_millis(50)));
     assert!(!sw_chord.active(ch, cb, &cv, t0 + menu::SWALLOW_MAX));
@@ -978,12 +1011,12 @@ impl Hub {
     fn start(source: Box<dyn Source>) -> &'static Hub {
         let hub = Hub::new(source);
         larp_gpu::on_every_report(stats::report);
-        larp_gpu::queue::on_present(stats::presented);
+        crate::modules::d3d12x::on_present(stats::presented);
         hub.poll();
         std::thread::spawn(move || {
             larp_gpu::threadpol::name("gameinput: poll");
             super::placement::title_thread();
-            host::above_the_title();
+            host::above_the_title("the poll");
             loop {
                 std::thread::sleep(POLL);
                 hub.poll();
@@ -1017,7 +1050,7 @@ impl Hub {
     /// Reads the host once; device callbacks run on the calling thread.
     fn poll(&self) {
         stats::poll_begins();
-        let (pads, keys) = {
+        let (mut pads, keys) = {
             let asked = Instant::now();
             let mut source = lock(&self.source);
             let wait = asked.elapsed();
@@ -1045,7 +1078,8 @@ impl Hub {
         let keys = perf_key(keys);
         // Neutralise mapped mouse buttons as well as host keys/pads while
         // the settings overlay or pipeline prewarm owns input.
-        let blocked = menu_input(&pads, &keys) || larp_gpu::pipeline::holding_input();
+        let blocked = menu_input(&pads, &keys) || crate::modules::d3d12x::holding_input();
+        perf_combo(&mut pads, blocked);
         crate::nativekeys::block(blocked);
         crate::nativekeys::tick();
         let darners = mnk::mouse_captured();
@@ -1958,7 +1992,7 @@ mod host {
                         | (u32::from(state.Gamepad.bRightTrigger >= TRIGGER_DOWN) << 17);
                     let pad = convert(&state.Gamepad);
                     self.packets.read(slot, state.dwPacketNumber, down, &pad);
-                    return Some(pad);
+                    return Some(super::profiles::mapped(pad, false));
                 }
                 CONNECTED[slot].store(false, Ordering::Relaxed);
                 self.packets.gone(slot);
@@ -1971,7 +2005,7 @@ mod host {
                 ps_slot(slot, ps_id);
                 ACTIVITY.observe(slot, &ps_pad, now());
                 pad_seen(&ps_pad);
-                return Some(ps_pad);
+                return Some(super::profiles::mapped(ps_pad, true));
             }
             ps_slot(slot, u64::MAX);
             None
@@ -2039,17 +2073,17 @@ mod host {
         state < 0 || followed && state & 1 != 0
     }
 
-    /// Puts the calling thread, the poll's, above the title's threads (`LARP_INPUT_PRIORITY`,
+    /// Puts the calling thread, the poll's or the mouse's (`name`), above the title's threads (`LARP_INPUT_PRIORITY`,
     /// on; `0` leaves it): it works a fraction of a millisecond every 8, and at normal priority
     /// waited for a processor while the title kept all of them busy.
-    pub(super) fn above_the_title() {
+    pub(super) fn above_the_title(name: &str) {
         use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL};
         if std::env::var("LARP_INPUT_PRIORITY").is_ok_and(|v| v.trim() == "0") {
             return;
         }
         // SAFETY: the calling thread's own pseudo-handle.
         let raised = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL) } != 0;
-        tracing::info!(raised, "input: the poll runs above the title's threads (LARP_INPUT_PRIORITY)");
+        tracing::info!(raised, "input: {name} runs above the title's threads (LARP_INPUT_PRIORITY)");
     }
 
     #[cfg(test)]

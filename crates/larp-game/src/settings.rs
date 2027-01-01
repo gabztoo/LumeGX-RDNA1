@@ -90,8 +90,18 @@ pub enum Target {
     /// The notice in play that shaders are being compiled (`larp_gpu::pipeline::notice`): 0 off,
     /// 1 while the picture waits for one, 2 also while they are compiled in the background.
     ShaderNotice,
+    /// MVFG's pictures turned on with the mouse's newest motion (`larp_gpu::latecam`): 0 off, 1 to 3 how far.
+    CameraReprojection,
+    /// Pictures between MVFG's while the camera turns (`larp_gpu::betweens`): percent of the screen's refresh rate.
+    TurningRate,
+    /// The game's ticks begin as late as the card allows (`larp_gpu::latetick`): 0 off, 1 on.
+    LateStart,
+    /// Small turns of the mouse are shown as they are made (`larp_gpu::smallturns`): 0 off, 1 on.
+    SmallTurns,
     /// Our light without ray queries (`larp_gpu::lighting`): 0 the traced one with the lighting set, 1 the simple one.
     Lighting,
+    /// The title's loading managed while it is late, on few processors (`larp_gpu::threadpol::streaming`): 0 off, 1 on.
+    ManagedLoading,
 }
 
 impl Target {
@@ -107,7 +117,7 @@ impl Target {
             Target::Exposure => Some("0.0 EV"),
             Target::Borderless => Some("as the window is (Alt+Enter switches)"),
             Target::Reflex => Some("on"),
-            Target::AntiLag2 | Target::RealFrameCap => Some("off"),
+            Target::AntiLag2 | Target::RealFrameCap | Target::ManagedLoading | Target::CameraReprojection | Target::TurningRate | Target::LateStart | Target::SmallTurns => Some("off"),
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("DLSS where it can generate, else FSR, else MVFG"),
             Target::TextureDetail => Some("full"),
@@ -151,7 +161,12 @@ impl Target {
             | Target::FilmGrain
             | Target::LensFlares
             | Target::ShaderNotice
-            | Target::Lighting => false,
+            | Target::CameraReprojection
+            | Target::TurningRate
+            | Target::LateStart
+            | Target::SmallTurns
+            | Target::Lighting
+            | Target::ManagedLoading => false,
         }
     }
 }
@@ -273,7 +288,7 @@ const REAL_FRAME_CAP: &[Choice] = {
 };
 /// The upscaler's render size as a part of each side of the output's, the largest first: the five modes by name, and
 /// between them every whole percentage that is none of theirs.
-const RENDER_SCALE: &[Choice] = {
+pub(crate) const RENDER_SCALE: &[Choice] = {
     macro_rules! parts {
         ($($mode:literal = $part:expr, $($n:literal)*;)*) => {
             &[$(c($mode, $part), $(c(concat!($n, "%"), $n as f64 / 100.0),)*)*]
@@ -289,6 +304,16 @@ const RENDER_SCALE: &[Choice] = {
 };
 /// The render sizes there are, in percent of each side.
 pub const RENDER_PERCENTS: std::ops::RangeInclusive<u32> = 33..=100;
+
+/// The choice of `upscaler` that is the title's own anti-aliasing at the output's size.
+pub const TAA_NATIVE: &str = "taa native";
+/// Its name in the menus, the same in every language.
+pub const TAA_NATIVE_NAME: &str = "TAA (Native)";
+
+/// Whether a value of `upscaler` is the title's own and none of the layer's: no sharpening, no frame generation.
+pub fn titles_own_upscaler(value: f64) -> bool {
+    value == 0.0 || value == 5.0
+}
 
 /// Whether a choice of `upscaler_mode` is one of the modes, not a percentage of its own.
 pub fn is_mode(choice: &Choice) -> bool {
@@ -464,9 +489,9 @@ pub const SETTINGS: &[Setting] = &[
         key: "upscaler",
         page: Page::Picture,
         label: "Upscaler",
-        about: "What upscales the picture: NVIDIA DLSS, or AMD FSR (FSR 4 on the AMD cards that have it, else FSR 3.1) or Intel XeSS (any card, with libxess.dll in xess\\), in place of the title's own, which renders at two thirds of the output size (off).",
+        about: "What upscales the picture: NVIDIA DLSS, or AMD FSR (FSR 4 on the AMD cards that have it, else FSR 3.1) or Intel XeSS (any card, with libxess.dll in xess\\), in place of the title's own, which renders at two thirds of the output size (off), or at all of it and only smooths edges (taa native: no sharpening, no frame generation).",
         target: Target::Upscaler,
-        choices: &[c("off", 0.0), c("dlss", 1.0), c("fsr", 2.0), c("xess", 4.0)],
+        choices: &[c("off", 0.0), c(TAA_NATIVE, 5.0), c("dlss", 1.0), c("fsr", 2.0), c("xess", 4.0)],
         when: When::Reset,
         env: Some("LARP_UPSCALER"),
     },
@@ -616,6 +641,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("off", 0.0), c("on", 1.0)],
         when: When::Now,
         env: Some("LARP_ANTILAG2"),
+    },
+    Setting {
+        key: "managed_loading",
+        page: Page::Picture,
+        label: "World loading first",
+        about: "For processors with few threads: when the world loads too slowly, loading goes first for a while. Streets, buildings and people are then there in time more often, but the frame rate is lower. Off by default.",
+        target: Target::ManagedLoading,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LARP_STREAM_MANAGED"),
     },
     Setting {
         key: "texture_detail",
@@ -853,6 +888,47 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("1", 1.0), c("2", 2.0), c("3", 3.0), c("4", 4.0)],
         when: When::Reset,
         env: None,
+    },
+    // The layer's own; first of the menu's "Quality" under "Advanced", until it is known how it does on players' PCs.
+    Setting {
+        key: "camera_reprojection",
+        page: Page::Untested,
+        label: "Camera reprojection (MVFG)",
+        about: "Turns each picture frame generation shows with the mouse's newest motion, so looking around feels quicker. The mouse only, not the pad. Needs MVFG at Auto or a step such as 1.5x. The higher, the quicker it feels in fast turns, and the more the picture's edges are stretched there.",
+        target: Target::CameraReprojection,
+        choices: &[c("off", 0.0), c("low", 1.0), c("medium", 2.0), c("high", 3.0)],
+        when: When::Now,
+        env: Some("LARP_CAMERA_REPROJECTION"),
+    },
+    Setting {
+        key: "turning_rate",
+        page: Page::Untested,
+        label: "Turning rate (experimental)",
+        about: "How many pictures a second are shown while you turn the camera, in percent of your screen's refresh rate. Between those of frame generation the last one is shown again, turned on with the mouse: only the turn is smoother, not what moves by itself. Needs camera reprojection, and the separate queue for frame generation. It goes lower by itself where the graphics card cannot keep up.",
+        target: Target::TurningRate,
+        choices: &[c("off", 0.0), c("40%", 40.0), c("45%", 45.0), c("50%", 50.0), c("55%", 55.0), c("60%", 60.0), c("65%", 65.0), c("70%", 70.0), c("75%", 75.0), c("80%", 80.0), c("85%", 85.0), c("90%", 90.0), c("95%", 95.0), c("100%", 100.0)],
+        when: When::Now,
+        env: Some("LARP_TURNING_RATE"),
+    },
+    Setting {
+        key: "small_turns",
+        page: Page::Untested,
+        label: "Match small turns while aiming (experimental)",
+        about: "While you aim a weapon each picture is turned with your newest mouse movement right before it is shown, so small turns, slow or quick, go with your hand. Looking around without aiming stays as it is. Mouse only. Needs camera reprojection, and the separate queue for frame generation.",
+        target: Target::SmallTurns,
+        choices: &[c("off", 0.0), c("on", 1.0)],
+        when: When::Now,
+        env: Some("LARP_SMALL_TURNS"),
+    },
+    Setting {
+        key: "late_start",
+        page: Page::Untested,
+        label: "Shorter input delay (experimental)",
+        about: "Each frame of the game begins as late as the graphics card can take it, so the mouse, keys and pad in it are newer. It follows your frame rate by itself, with no cap to set. Helps where the graphics card is the limit; does nothing where the processor is, or with a real frame cap.",
+        target: Target::LateStart,
+        choices: &[c("off", 0.0), c("on", 1.0)],
+        when: When::Now,
+        env: Some("LARP_LATE_START"),
     },
     untested("desired_fps", "Desired frame rate", "The game stores this target separately from the frame rate cap. No game code was found that uses this setting.", 0x49c, Kind::U32, &[c("30", 30.0), c("40", 40.0), c("60", 60.0)], When::Now),
     untested("directional_shadow_quality", "Sun shadow quality", "How sharp and detailed shadows from the sun are, such as those of buildings, trees and people.", 0x4a0, Kind::I32, QUALITY, When::Reset),

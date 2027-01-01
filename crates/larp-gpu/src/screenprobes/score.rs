@@ -75,6 +75,9 @@ fn after_for(on: bool, hash: &str) -> bool {
 pub(crate) fn after_wanted(hash: &str) -> bool {
     after_for(on(), hash)
 }
+pub(super) fn touches(hash: &str) -> bool {
+    after_for(true, hash)
+}
 
 /// The lit scene's texture, as the tiled light's draw last bound it (0: none seen).
 static LIT_TARGET: AtomicU64 = AtomicU64::new(0);

@@ -1,0 +1,17 @@
+#version 460
+// A picture of halves into one of the same size with three 9-bit colours and one exponent a texel, written as words.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0, rgba16f) uniform readonly image2D from;
+layout(set = 0, binding = 1, r32ui) uniform writeonly uimage2D to;
+
+void main() {
+    ivec2 at = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(at, imageSize(to)))) return;
+    vec3 c = imageLoad(from, at).rgb;
+    c = clamp(mix(c, vec3(0.0), isnan(c)), 0.0, 65408.0);
+    // The brightest colour's power of two gives the exponent; one more where it rounds up to 512.
+    int e = max(int(floatBitsToUint(max(c.r, max(c.g, c.b))) >> 23) - 126, -15);
+    if (uint(max(c.r, max(c.g, c.b)) * uintBitsToFloat(uint(9 - e + 127) << 23) + 0.5) == 512u) e++;
+    uvec3 m = uvec3(c * uintBitsToFloat(uint(9 - e + 127) << 23) + 0.5);
+    imageStore(to, at, uvec4(m.r | m.g << 9 | m.b << 18 | uint(e + 15) << 27, 0u, 0u, 0u));
+}

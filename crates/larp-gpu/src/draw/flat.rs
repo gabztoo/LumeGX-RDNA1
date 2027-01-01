@@ -31,11 +31,13 @@ use crate::descriptor::{View, stage};
 use crate::pipeline::host::{Plan, TablePlan};
 use crate::tabledirect::{self as td, Why};
 use crate::tablefill::{self, Described};
+use larp_native::context::Class;
+use larp_native::row::Row;
 use larp_shader::ResourceType;
 
 /// 64 entries of a table, a bit each.
 #[derive(Clone, Copy, Default)]
-struct Row {
+struct Row64 {
     /// Those a list may have work for, and of them those the layout names as unordered access and
     /// as constants.
     member: u64,
@@ -54,7 +56,7 @@ fn any(sets: &[u64; 4]) -> u64 {
     sets[0] | sets[1] | sets[2] | sets[3]
 }
 
-impl Row {
+impl Row64 {
     fn add(&mut self, bit: u64, kind: ResourceType) {
         self.member |= bit;
         match kind {
@@ -126,7 +128,26 @@ pub(super) struct Flat {
     words: Vec<u32>,
     /// Entries named by their bytes' place.
     bytes: Vec<u64>,
-    rows: Vec<Row>,
+    rows: Vec<Row64>,
+}
+
+/// Rows and bytes' bits of a table being filled.
+#[derive(Default)]
+pub(super) struct Row64s {
+    rows: Vec<Row64>,
+    bytes: Vec<u64>,
+}
+
+impl Row64s {
+    /// Those of `kept`, emptied, for a table of `len` slots.
+    fn take(kept: &mut Row64s, len: usize) -> Row64s {
+        let mut new = std::mem::take(kept);
+        new.rows.clear();
+        new.rows.resize(len.div_ceil(64), Row64::default());
+        new.bytes.clear();
+        new.bytes.resize(len.div_ceil(64), 0);
+        new
+    }
 }
 
 /// Words and rows of memory a root slot keeps from one list to the next (2 KB, 0.7 KB).
@@ -281,6 +302,139 @@ impl State {
         Ok((flat.offset, flat.words.len()))
     }
 
+    /// The words of the native recorder's table `i` of `row`, just filled, written and held, as [`State::flat_fill`] writes those
+    /// of a table the title filled: with no record read again, and no look for a view whose word the row knows. Whether
+    /// `flat` was these words already, and stands with the work done for it. Where they cannot be written the table is not
+    /// known: the bind makes its pass.
+    pub(super) fn own_words(&mut self, list: &HostList, flat: &mut Flat, row: &mut Row, i: usize, layout: u64) -> bool {
+        let written = self.own_words_or(list, flat, row, i, layout);
+        if written.is_none() {
+            flat.forget();
+        }
+        written.unwrap_or(false)
+    }
+
+    fn own_words_or(&mut self, list: &HostList, flat: &mut Flat, row: &mut Row, i: usize, layout: u64) -> Option<bool> {
+        if !(td::on() && td::flat() && crate::cardspace::settles()) || self.heaps[0] == 0 {
+            return None;
+        }
+        let heap = crate::descriptor::heap(self.heaps[0] as super::This);
+        let host = heap.host()?;
+        if !stage::region_in(&host.heap) {
+            return None;
+        }
+        // The state live, then the count of moved slots, then the looks: in the order of a bind.
+        let live = self.live.begin();
+        self.seen.begin(list, live);
+        let (moved, frame) = (stage::moved(), stage::use_frame());
+        let heap_key = std::ptr::from_ref(heap) as usize;
+        // (By the frame too: a view no look finds for some frames is let go.)
+        row.under([moved, frame, heap_key as u64]);
+        let of = Of { list, host, heap, heap_key, table: row.address(i), first: 0, layout };
+        let (mut words, mut own) = std::mem::take(&mut self.direct.flat_scratch);
+        words.clear();
+        own.clear();
+        let len = row.entries(i).1.max(1);
+        words.resize(len, host.title_null());
+        let key = Key { list: list.id(), live, part: self.part, heap: heap_key, table: of.table, layout, moved };
+        // (Bits for what is another table now: said by the words alone, before any is written.)
+        let mut fresh = Row64s::take(&mut self.direct.own_rows, len);
+        let mut fed = false;
+        for n in 0..row.entries(i).0.len() {
+            let entry = row.entries(i).0[n];
+            let k = usize::from(entry.at);
+            let (w, bit) = (k / 64, 1u64 << (k % 64));
+            let (class, kind) = match entry.class {
+                Class::View => (tablefill::SRV, ResourceType::Srv),
+                Class::Unordered => (tablefill::UAV, ResourceType::Uav),
+                Class::Constant => (tablefill::CBV, ResourceType::Cbv),
+            };
+            if let Some((word, work)) = row.word(entry) {
+                words[k] = word;
+                if work {
+                    fresh.rows[w].add(bit, kind);
+                }
+                continue;
+            }
+            let record = *row.record(i, entry.at);
+            let word = match crate::descriptor::staged_of(&record) {
+                Some(r) => match stage::carried_bytes(&r) {
+                    Some((at, bytes)) => self.flat_fed(&mut fed, &of, at, bytes, Who::TableSrv).map(|units| {
+                        fresh.bytes[w] |= bit;
+                        larp_shader::emit::BYTES_IN_HEAP | units
+                    }),
+                    None => stage::looked(&r, &self.live, frame).map(|q| {
+                        if !q.settled {
+                            fresh.rows[w].add(bit, kind);
+                        }
+                        // (A slot of a thread's set for the frame goes by its record, not by the count of moved ones.)
+                        if !q.carried {
+                            row.found(entry, q.index, !q.settled);
+                        }
+                        q.index
+                    }),
+                },
+                None => match crate::descriptor::view_of(&record) {
+                    None => continue,
+                    Some(View::Constant(at, size)) if at != 0 && size != 0 => {
+                        self.flat_fed(&mut fed, &of, at, size, Who::TableCbv).map(|units| larp_shader::emit::CONSTANTS_IN_HEAP | units)
+                    }
+                    Some(View::Constant(..)) => host.zeros(),
+                    Some(_) => None,
+                },
+            };
+            match word {
+                Some(word) => words[k] = word,
+                None => own.push((entry.at as u32 | class << tablefill::CLASS_SHIFT, record)),
+            }
+        }
+        let stands = own.is_empty() && flat.whole && flat.key == key && flat.words == words;
+        let mut written = Some(stands);
+        if !stands {
+            std::mem::swap(&mut flat.words, &mut words);
+            std::mem::swap(&mut flat.rows, &mut fresh.rows);
+            std::mem::swap(&mut flat.bytes, &mut fresh.bytes);
+            flat.forget();
+            flat.whole = false;
+            if self.own_words_written(flat, &of, &own, len).is_some() {
+                (flat.key, flat.whole) = (key, true);
+            } else {
+                written = None;
+            }
+        }
+        self.direct.own_rows = fresh;
+        self.direct.flat_scratch = (words, own);
+        written
+    }
+
+    /// The entries `own` that the list has for itself, then all words of the recorder's table into the buffer of published
+    /// lists.
+    fn own_words_written(&mut self, flat: &mut Flat, of: &Of<'_>, own: &[(u32, [u64; 4])], len: usize) -> Option<()> {
+        self.arena_view(of.heap_key, of.host)?;
+        flat.counts = [self.seen.buffers_emptied, self.seen.textures_emptied, self.seen.objects_emptied];
+        for (e, record) in own {
+            let (k, kind) = (e & tablefill::INDEX, entry_kind(*e));
+            // (No stage reads it yet: its memory is made readable at the bind of one that does.)
+            let entry = self.list_entry(of.list, Some(k), of.host, of.heap_key, true, of.handle(k), kind, false, None, Some(record))?;
+            flat.words[k as usize] = entry.word;
+            let (row, bit) = (&mut flat.rows[k as usize / 64], 1u64 << (k % 64));
+            row.add(bit, kind);
+            if !entry.owed {
+                row.done(bit, false, entry.lasts);
+            }
+        }
+        self.flat_counts(flat, of.list);
+        let (span, to) = td::thread_room(len)?;
+        if !self.direct_hold(of.list, &span) {
+            return None;
+        }
+        // SAFETY: room for these words in a page of this thread's, named by nothing yet.
+        unsafe { std::ptr::copy_nonoverlapping(flat.words.as_ptr(), to, len) };
+        flat.offset = span.offset;
+        td::add(td::C::Flat, 1);
+        Some(())
+    }
+
     /// The table's rows under `list`'s counts as they are now.
     fn flat_counts(&mut self, flat: &mut Flat, list: &HostList) {
         self.seen.refreshes_now(list);
@@ -311,7 +465,7 @@ impl State {
         flat.words.clear();
         flat.words.resize(len, of.host.title_null());
         flat.rows.clear();
-        flat.rows.resize(len.div_ceil(64), Row::default());
+        flat.rows.resize(len.div_ceil(64), Row64::default());
         flat.bytes.clear();
         flat.bytes.resize(len.div_ceil(64), 0);
         let mut fed = false;
@@ -351,6 +505,8 @@ impl State {
                     Some(View::Constant(at, size)) if at != 0 && size != 0 => {
                         self.flat_fed(&mut fed, of, at, size, Who::TableCbv).map(|units| larp_shader::emit::CONSTANTS_IN_HEAP | units)
                     }
+                    // (No address or no bytes: zeros, for every list the same slot.)
+                    Some(View::Constant(..)) if crate::cardspace::settles() => of.host.zeros(),
                     Some(_) => None,
                 },
             };
@@ -387,6 +543,9 @@ impl State {
         flat.offset = span.offset;
         td::add(td::C::Flat, 1);
         td::add(td::C::AtPublication, own.len() as u64);
+        if kinds::on() {
+            kinds::count(of, entries, len, reads);
+        }
         Ok(())
     }
 
@@ -402,6 +561,12 @@ impl State {
         Some(units)
     }
 }
+
+pub(crate) mod kinds;
+#[cfg(test)]
+pub(super) mod source;
+#[cfg(test)]
+pub(super) mod row;
 
 #[cfg(test)]
 mod tests {
@@ -440,7 +605,7 @@ mod tests {
                 .map(|(slot, member, unordered)| GroupEntry { slot, unordered, member })
                 .collect();
             let group = AccessGroup::of(&entries);
-            let mut flat = Flat { rows: vec![Row::default(); 2], ..Default::default() };
+            let mut flat = Flat { rows: vec![Row64::default(); 2], ..Default::default() };
             for e in entries.iter().filter(|e| e.member) {
                 let kind = if e.unordered { ResourceType::Uav } else { ResourceType::Srv };
                 flat.rows[e.slot as usize / 64].add(1 << (e.slot % 64), kind);

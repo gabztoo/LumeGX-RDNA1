@@ -231,6 +231,17 @@ impl Persistent {
 
 static PERSISTENT: OnceLock<Persistent> = OnceLock::new();
 
+/// The device's copies under way that began before the persistent tables were known ([`writing`]): where each writes.
+///
+/// The tables become known with this locked, and what is in it is under way in them from the first look on. A copy that
+/// found none known looks again with this locked, before it writes a byte. Whichever had the lock first: the tables' count
+/// has the copy, or the copy finds the tables and counts itself. So no publisher reads a table such a copy is writing.
+static EARLY: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+
+fn early() -> std::sync::MutexGuard<'static, Vec<(u64, u64)>> {
+    EARLY.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// The persistent tables, read from the title's array once the title has
 /// made its objects; none before (or without the front end's place of it).
 fn persistent() -> Option<&'static Persistent> {
@@ -267,7 +278,14 @@ fn persistent() -> Option<&'static Persistent> {
     let (low, high) = (tables.first().map_or(0, |t| t.start), tables.iter().map(|t| t.end).max().unwrap_or(0));
     let writes = (0..count).map(|_| AtomicU64::new(0)).collect();
     let busy = (0..count).map(|_| std::sync::atomic::AtomicU32::new(0)).collect();
-    let p = PERSISTENT.get_or_init(|| Persistent { tables, layouts, writes, busy, low, high });
+    let p = {
+        let early = early();
+        PERSISTENT.get_or_init(|| {
+            let p = Persistent { tables, layouts, writes, busy, low, high };
+            early.iter().for_each(|&(dst, len)| p.copies(dst, len, true));
+            p
+        })
+    };
     tracing::debug!(
         tables = p.tables.len(),
         "descriptor tables: the persistent ones read from the title's table objects, {:#x} to {:#x}",
@@ -291,19 +309,31 @@ pub(crate) fn written(dst: u64, len: u64) {
 }
 
 /// Calls `f` with each persistent table `[dst, dst + len)` meets.
-fn meeting(dst: u64, len: u64, mut f: impl FnMut(&Persistent, usize)) {
-    let Some(p) = PERSISTENT.get() else {
-        return;
-    };
-    let end = dst + len;
-    if end <= p.low || dst >= p.high {
-        return;
+fn meeting(dst: u64, len: u64, f: impl FnMut(&Persistent, usize)) {
+    if let Some(p) = PERSISTENT.get() {
+        p.meeting(dst, len, f);
     }
-    // Tables are disjoint: from the last that begins at or before `dst`.
-    let from = p.tables.partition_point(|t| t.start <= dst).saturating_sub(1);
-    for t in p.tables[from..].iter().take_while(|t| t.start < end) {
-        if t.end > dst {
-            f(p, t.index as usize);
+}
+
+impl Persistent {
+    /// A copy into `[dst, dst + len)` begins, or is over.
+    fn copies(&self, dst: u64, len: u64, begins: bool) {
+        self.meeting(dst, len, |p, i| {
+            if begins { p.busy[i].fetch_add(1, SeqCst) } else { p.busy[i].fetch_sub(1, SeqCst) };
+        });
+    }
+
+    fn meeting(&self, dst: u64, len: u64, mut f: impl FnMut(&Persistent, usize)) {
+        let end = dst + len;
+        if end <= self.low || dst >= self.high {
+            return;
+        }
+        // Tables are disjoint: from the last that begins at or before `dst`.
+        let from = self.tables.partition_point(|t| t.start <= dst).saturating_sub(1);
+        for t in self.tables[from..].iter().take_while(|t| t.start < end) {
+            if t.end > dst {
+                f(self, t.index as usize);
+            }
         }
     }
 }
@@ -312,25 +342,50 @@ fn meeting(dst: u64, len: u64, mut f: impl FnMut(&Persistent, usize)) {
 /// drop, which comes after [`written`] (`crate::descriptor::copy_simple`): a publisher that
 /// reads a table while one is under way, or whose table's count moved while it read, does
 /// not take what it read as the table's ([`mark`]). One add and one subtract per table met;
-/// nothing waits.
+/// nothing waits, once the tables are known.
 pub(crate) fn writing(dst: u64, len: u64) -> Writing {
-    meeting(dst, len, |p, i| {
-        p.busy[i].fetch_add(1, SeqCst);
-    });
-    Writing { dst, len }
+    let mut tables = PERSISTENT.get();
+    // (Without the front end's place of them they never are.)
+    let mut noted = false;
+    if tables.is_none() && OBJECTS[0].load(Relaxed) != 0 {
+        #[cfg(test)]
+        tests::between();
+        let mut early = early();
+        tables = PERSISTENT.get();
+        if tables.is_none() {
+            early.push((dst, len));
+            noted = true;
+        }
+    }
+    if let Some(p) = tables {
+        p.copies(dst, len, true);
+    }
+    Writing { tables, noted, dst, len }
 }
 
 /// [`writing`]'s guard.
 pub(crate) struct Writing {
+    /// The tables it was added to: none if they were not known yet. They may be by its drop, and
+    /// a count that nothing was added to would go below 0: its table never without a copy again.
+    tables: Option<&'static Persistent>,
+    /// It is among the [`EARLY`]: added as the tables became known, if they have since.
+    noted: bool,
     dst: u64,
     len: u64,
 }
 
 impl Drop for Writing {
     fn drop(&mut self) {
-        meeting(self.dst, self.len, |p, i| {
-            p.busy[i].fetch_sub(1, SeqCst);
-        });
+        if self.noted {
+            let mut early = early();
+            self.tables = PERSISTENT.get();
+            if let Some(at) = early.iter().position(|&e| e == (self.dst, self.len)) {
+                early.swap_remove(at);
+            }
+        }
+        if let Some(p) = self.tables {
+            p.copies(self.dst, self.len, false);
+        }
     }
 }
 
@@ -586,4 +641,76 @@ pub(crate) fn report(frames: f64) {
         "descriptor tables from the title's fills (LARP_CARD_TIMES), per frame over {frames:.0} frames: {}",
         text(&since(&SEEN, frames))
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Two tables of the title's, of 4 and 2 slots: the array of its objects, and the byte that says they are made.
+    struct Title {
+        tables: [u64; 2],
+        layouts: Box<[[u16; 8]; 2]>,
+        objects: Box<[[u64; 2]; 2]>,
+        array: Box<[usize; 2]>,
+        made: Box<AtomicU64>,
+    }
+
+    impl Title {
+        fn new() -> Title {
+            let layouts = Box::new([[0, 0, 0, 0, 4, 0, 0, 0], [0, 0, 0, 0, 2, 0, 0, 0u16]]);
+            let tables = [0x7b00_0000_0000u64, 0x7b00_0000_1000];
+            let objects = Box::new(std::array::from_fn(|i| [std::ptr::from_ref(&layouts[i]) as u64, tables[i]]));
+            let array = Box::new(std::array::from_fn(|i| std::ptr::from_ref::<[u64; 2]>(&objects[i]) as usize));
+            Title { tables, layouts, objects, array, made: Box::default() }
+        }
+
+        fn place(&self) {
+            assert!(self.layouts.len() == self.objects.len());
+            persistent_tables(self.array.as_ptr() as usize, 2, self.made.as_ptr() as usize, 0, 8);
+        }
+    }
+
+    thread_local! {
+        /// What runs once between this thread's next look for the tables, that finds none, and the look under the lock.
+        static BETWEEN: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    }
+
+    pub(super) fn between() {
+        if let Some(run) = BETWEEN.take() {
+            run();
+        }
+    }
+
+    /// The title makes its tables while a copy into the first is under way; they become known while another, into the
+    /// second, has found none and is not noted yet. Both are under way in their table until they end, so that nothing read
+    /// meanwhile is taken; then the count is at 0 and not below. A copy after it is counted the same.
+    #[test]
+    fn a_copy_that_began_before_the_tables_were_known_is_under_way_until_it_ends() {
+        let title = Box::leak(Box::new(Title::new()));
+        title.place();
+        let gone = writing(title.tables[0], 32);
+        let copy = writing(title.tables[0], 64);
+        drop(gone);
+        assert!(persistent().is_none());
+        title.made.store(1, SeqCst);
+        let first = title.tables[0];
+        BETWEEN.set(Some(Box::new(move || assert_eq!(unfilled(first), Described::Persistent(0)))));
+        let other = writing(title.tables[1], 32);
+        assert_eq!(mark(0), (0, true), "the copy noted before");
+        assert_eq!(mark(1), (0, true), "the copy that looked before and had not noted itself");
+        // A publisher whose looks before and after its reading both fall into the copy takes nothing.
+        let read = crate::tabledirect::coherent(|| mark(0), |_| Ok(()));
+        assert_eq!(read, Err(crate::tabledirect::Why::Written));
+        written(title.tables[0], 64);
+        drop(copy);
+        assert_eq!(mark(0), (1, false), "a copy is under way for good");
+        drop(other);
+        assert_eq!(mark(1), (0, false));
+        assert!(early().is_empty());
+        let copy = writing(title.tables[0] + 96, 64);
+        assert_eq!((mark(0).1, mark(1).1), (true, false));
+        drop(copy);
+        assert!(!mark(0).1);
+    }
 }

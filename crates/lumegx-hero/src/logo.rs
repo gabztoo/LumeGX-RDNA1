@@ -167,6 +167,8 @@ pub struct LgxLogo {
     glow: f32,
     fixed_width: bool,
     flare: f32,
+    sunlight: Option<f32>,
+    take: crate::light::Take,
 }
 
 impl LgxLogo {
@@ -182,6 +184,8 @@ impl LgxLogo {
             glow: 1.0,
             fixed_width: true,
             flare: 0.0,
+            sunlight: None,
+            take: crate::light::Take::Within,
         }
     }
 
@@ -232,6 +236,21 @@ impl LgxLogo {
     }
 
     /// Reserve the open width so nothing beside the logo moves (default true).
+    /// The opening's light: `t` is seconds since the sun began to open (negative before).
+    /// The sun becomes the one light in the dark: its light spreads with a soft falloff, it runs
+    /// hotter (gold-white, never pale), and LUME, dark until then, is lit from the sun's side,
+    /// letter by letter, with a warm edge toward the sun, and keeps the light. Replaces `flare`.
+    pub fn sunlight(mut self, t: f32) -> Self {
+        self.sunlight = Some(t);
+        self
+    }
+
+    /// How LUME comes on in the opening's light (see [`crate::light::Take`]); `Within` by default.
+    pub fn lume(mut self, take: crate::light::Take) -> Self {
+        self.take = take;
+        self
+    }
+
     pub fn fixed_width(mut self, fixed: bool) -> Self {
         self.fixed_width = fixed;
         self
@@ -288,15 +307,23 @@ impl LgxLogo {
         }
 
         if ui.is_rect_visible(rect) {
-            let painter = ui.painter().with_clip_rect(rect.expand(icon).intersect(ui.clip_rect()));
+            // The opening's light reaches far past the logo: it is clipped only by the screen.
+            let painter = if self.sunlight.is_some() { ui.painter().clone() } else { ui.painter().with_clip_rect(rect.expand(icon).intersect(ui.clip_rect())) };
             let icon_rect = Rect::from_min_size(pos2(rect.left(), rect.center().y - icon * 0.5), Vec2::splat(icon));
-            paint_icon(&painter, icon_rect, self.style, &anim, now, self.glow, self.flare);
             let text_top = rect.center().y - text_h * 0.5;
-            paint_wordmark(&painter, pos2(icon_rect.right() + gap, text_top), [&g_l, &g_ume, &g_gx], self.style, &anim, now, fs, self.glow, self.flare);
+            if let Some(st) = self.sunlight {
+                let light = Sunlight::with(st, self.take);
+                paint_icon_lit(&painter, icon_rect, &anim, now, &light);
+                paint_wordmark_lit(&painter, pos2(icon_rect.right() + gap, text_top), [&g_l, &g_ume, &g_gx], &anim, now, fs, icon_rect, &light);
+            } else {
+                paint_icon(&painter, icon_rect, self.style, &anim, now, self.glow, self.flare);
+                paint_wordmark(&painter, pos2(icon_rect.right() + gap, text_top), [&g_l, &g_ume, &g_gx], self.style, &anim, now, fs, self.glow, self.flare);
+            }
         }
 
         ctx.data_mut(|d| d.insert_temp(self.id, anim));
-        response.on_hover_text_at_pointer("LumeGX")
+        // (Not over the opening: a pointer that rests there would cover the name with its own.)
+        if self.sunlight.is_some() { response } else { response.on_hover_text_at_pointer("LumeGX") }
     }
 }
 
@@ -381,11 +408,13 @@ fn paint_icon(painter: &Painter, r: Rect, style: LogoStyle, a: &LogoAnim, now: f
         let rs = a.ring_scale.value(now);
         let n = 120;
         let (r_in, r_out) = ((34.0 - 3.0) * rs, (34.0 + 3.0) * rs);
+        // Both rims one pixel soft: egui's glow painter does not smooth a plain mesh.
+        let soft = 0.5 / painter.pixels_per_point() / u;
         let mut mesh = Mesh::default();
         for i in 0..=n {
             let ang = std::f32::consts::TAU * i as f32 / n as f32;
             let (s, co) = ang.sin_cos();
-            for rr in [r_in, r_out] {
+            for (rr, on) in [(r_in - soft, 0.0), (r_in + soft, 1.0), (r_out - soft, 1.0), (r_out + soft, 0.0)] {
                 let (x, y) = (50.0 + co * rr, 50.0 + s * rr);
                 // gradient along the diagonal of the ring's box
                 let lo = 50.0 - 37.0 * rs;
@@ -393,13 +422,15 @@ fn paint_icon(painter: &Painter, r: Rect, style: LogoStyle, a: &LogoAnim, now: f
                 let tt = (((x - lo) / span) + ((y - lo) / span)) * 0.5;
                 let col = if tt < 0.5 { lerp_color(colors::SUN_TOP, colors::SUN_MID, tt * 2.0) } else { lerp_color(colors::SUN_MID, colors::SUN_BOTTOM, tt * 2.0 - 1.0) };
                 let dim = if y > 62.0 { 0x4a as f32 / 255.0 } else { 1.0 };
-                mesh.colored_vertex(at(x, y), col.gamma_multiply(ro * dim));
+                mesh.colored_vertex(at(x, y), col.gamma_multiply(ro * dim * on));
             }
         }
-        for i in 0..n {
-            let b = (i * 2) as u32;
-            mesh.add_triangle(b, b + 1, b + 2);
-            mesh.add_triangle(b + 2, b + 1, b + 3);
+        for i in 0..n * 4 {
+            if i % 4 < 3 {
+                let b = i as u32;
+                mesh.add_triangle(b, b + 1, b + 4);
+                mesh.add_triangle(b + 4, b + 1, b + 5);
+            }
         }
         painter.add(mesh);
     }
@@ -552,4 +583,127 @@ impl OverrideOpt for Shape {
             other => other,
         }
     }
+}
+
+// ---------------------------------------------------------------------- the opening's light
+
+use crate::light::{self, Sunlight};
+
+
+fn paint_icon_lit(painter: &Painter, r: Rect, a: &LogoAnim, now: f64, l: &Sunlight) {
+    light::paint_sun_lit(painter, r, a.sun_opacity.value(now), a.sun_scale.value(now), l);
+    // the eclipse's ring and horizon, as before
+    if a.ring_opacity.value(now) > 0.003 || a.hz_opacity.value(now) > 0.003 {
+        // (painted by the plain icon with no glow, no flare and no sun)
+        let mut quiet = a.clone();
+        quiet.glow_opacity = Tween::at(0.0);
+        quiet.sun_opacity = Tween::at(0.0);
+        paint_icon(painter, r, LogoStyle::EclipseToSun, &quiet, now, 0.0, 0.0);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_wordmark_lit(painter: &Painter, pos: Pos2, [g_l, g_ume, g_gx]: [&Arc<Galley>; 3], a: &LogoAnim, now: f64, fs: f32, icon: Rect, l: &Sunlight) {
+    let p = a.drawer.value(now);
+    let x_ume = pos.x + g_l.size().x;
+    let cell = g_ume.size().x * p;
+    let x_gx = x_ume + cell;
+    let gx_w = g_gx.size().x + 0.14 * fs;
+    let sun_edge = icon.center().x + icon.width() * 0.48 * a.sun_scale.value(now);
+    let span = (x_gx + gx_w - sun_edge).max(1.0);
+    let d = |x: f32| (x - sun_edge).max(0.0);
+
+    if l.take != light::Take::Sweep {
+        let ume_x = x_ume - g_ume.size().x * (1.0 - a.ume_shift.value(now));
+        return paint_lume_own(painter, pos, ume_x, [g_l, g_ume, g_gx], a, now, fs, sun_edge, l);
+    }
+    // LUME holds the light: a soft glow behind L and UME, from the moment the light reaches them.
+    light::paint_held_glow(painter, pos.x, x_ume + cell, pos.y + g_l.size().y * 0.54, fs, l, l.reach(d(pos.x) + fs * 0.6, fs));
+
+    let ume_x = x_ume - g_ume.size().x * (1.0 - a.ume_shift.value(now));
+    let ume_clip = painter.with_clip_rect(Rect::from_x_y_ranges(x_ume..=x_ume + cell + 0.16 * fs, (pos.y - fs)..=(pos.y + 2.0 * fs)).intersect(painter.clip_rect()));
+    let op = a.ume_opacity.value(now);
+    let ume_on = cell > 0.01 || a.drawer.target() > 0.0;
+    // The edge that faces the sun catches it warm: the same letters in gold, a hair toward the
+    // sun, under the white ones.
+    let edge = vec2(light::RIM_OFFSET[0], light::RIM_OFFSET[1]) * fs;
+    let rim = |x: f32| light::rim_color(l, d(x), span, fs);
+    painter.add(Shape::galley(pos + edge, tinted(g_l, pos + edge, rim), Color32::WHITE));
+    if ume_on {
+        let at = pos2(ume_x, pos.y) + edge;
+        ume_clip.add(Shape::galley(at, tinted(g_ume, at, |x| rim(x).gamma_multiply(op)), Color32::WHITE));
+    }
+    let lume = |x: f32| light::lume_color(l, d(x), span, fs);
+    painter.add(Shape::galley(pos, tinted(g_l, pos, lume), Color32::WHITE));
+    if ume_on {
+        let at = pos2(ume_x, pos.y);
+        ume_clip.add(Shape::galley(at, tinted(g_ume, at, |x| lume(x).gamma_multiply(op)), Color32::WHITE));
+    }
+    let gx_pos = pos2(x_gx, pos.y);
+    painter.add(Shape::galley(gx_pos, tinted(g_gx, gx_pos, |x| light::gx_color(l, d(x), (x - x_gx) / gx_w, fs)), Color32::WHITE));
+}
+
+/// Catch and Within: LUME's own light, letter by letter.
+#[allow(clippy::too_many_arguments)]
+fn paint_lume_own(painter: &Painter, pos: Pos2, ume_x: f32, [g_l, g_ume, g_gx]: [&Arc<Galley>; 3], a: &LogoAnim, now: f64, fs: f32, sun_edge: f32, l: &Sunlight) {
+    let x_ume = pos.x + g_l.size().x;
+    let cell = g_ume.size().x * a.drawer.value(now);
+    let x_gx = x_ume + cell;
+    let gx_w = g_gx.size().x + 0.14 * fs;
+    let h = g_l.size().y;
+    // Where each of U, M and E sits in UME, and when it is (mostly) out from behind L: UME slides
+    // out from under L, so a letter is out once its left part has passed L's right side.
+    let w_ume = g_ume.size().x.max(1.0);
+    let glyphs: Vec<(f32, f32)> = g_ume.rows.first().map_or(Vec::new(), |r| r.row.glyphs.iter().map(|g| (r.pos.x + g.pos.x, g.advance_width)).collect());
+    let opened = now - l.t as f64; // when the sun began to open
+    let out_at = |frac: f32| -> f32 {
+        // the time the drawer passes `frac`, by halving (it only grows while opening)
+        if a.drawer.target() < 0.5 {
+            return 9.0;
+        }
+        let (mut lo, mut hi) = (0.0f32, 1.5f32);
+        for _ in 0..14 {
+            let mid = (lo + hi) * 0.5;
+            if a.drawer.value(opened + mid as f64) >= frac { hi = mid } else { lo = mid }
+        }
+        hi
+    };
+    let mut boxes: Vec<(Rect, light::Letter)> = Vec::with_capacity(4);
+    let span = (x_gx + gx_w - sun_edge).max(1.0);
+    let near = |x: f32| (1.0 - (x - sun_edge) / span).clamp(0.0, 1.0);
+    boxes.push((Rect::from_min_size(pos, vec2(g_l.size().x, h)), light::letter(l, 0, 0.0)));
+    let mut outs = [0.0f32; 4];
+    for (i, &(gx0, adv)) in glyphs.iter().enumerate().take(3) {
+        let out = out_at(1.0 - (gx0 + 0.6 * adv) / w_ume);
+        outs[i + 1] = out;
+        let r = Rect::from_min_size(pos2(ume_x + gx0, pos.y), vec2(adv, h));
+        boxes.push((r, light::letter(l, i + 1, out)));
+    }
+    // the letter under a point of the word
+    let which = |x: f32| -> usize {
+        let mut k = 0;
+        for (i, (r, _)) in boxes.iter().enumerate() {
+            if x >= r.left() - 0.02 * fs {
+                k = i;
+            }
+        }
+        k
+    };
+    // what each letter throws, under the letters
+    let shown: Vec<(Rect, light::Letter)> = boxes.iter().filter(|(r, _)| r.right() > x_ume || r.left() < x_ume).map(|&(r, c)| (r.intersect(Rect::from_x_y_ranges(pos.x..=x_ume + cell + 0.16 * fs, r.y_range())), c)).filter(|(r, _)| r.width() > 0.5).collect();
+    light::paint_cast(painter, l, &shown, fs);
+    light::paint_spark(painter, l, sun_edge, pos.x + 0.1 * fs, pos.y + h * 0.55, fs);
+
+    let ume_clip = painter.with_clip_rect(Rect::from_x_y_ranges(x_ume..=x_ume + cell + 0.16 * fs, (pos.y - fs)..=(pos.y + 2.0 * fs)).intersect(painter.clip_rect()));
+    let op = a.ume_opacity.value(now);
+    let edge = vec2(light::RIM_OFFSET[0], light::RIM_OFFSET[1]) * fs;
+    let rim = |x: f32| light::letter_rim(l, boxes[which(x)].1, near(x));
+    let fill = |x: f32| light::letter_color(l, boxes[which(x)].1, near(x));
+    painter.add(Shape::galley(pos + edge, tinted(g_l, pos + edge, rim), Color32::WHITE));
+    ume_clip.add(Shape::galley(pos2(ume_x, pos.y) + edge, tinted(g_ume, pos2(ume_x, pos.y) + edge, |x| rim(x).gamma_multiply(op)), Color32::WHITE));
+    painter.add(Shape::galley(pos, tinted(g_l, pos, fill), Color32::WHITE));
+    ume_clip.add(Shape::galley(pos2(ume_x, pos.y), tinted(g_ume, pos2(ume_x, pos.y), |x| fill(x).gamma_multiply(op)), Color32::WHITE));
+    let k = light::gx_lit(l, boxes.last().map_or(light::Letter::default(), |b| b.1), outs[3]);
+    let gx_pos = pos2(x_gx, pos.y);
+    painter.add(Shape::galley(gx_pos, tinted(g_gx, gx_pos, |x| light::gx_color_k(k, (x - x_gx) / gx_w)), Color32::WHITE));
 }

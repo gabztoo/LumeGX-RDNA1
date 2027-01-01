@@ -21,7 +21,7 @@ mod pages;
 static TABLE: OnceLock<(HeapEvents, usize)> = OnceLock::new();
 
 /// The functions as they were, one per hook, by the indices below.
-static ORIGINALS: [AtomicUsize; 25] = [const { AtomicUsize::new(0) }; 25];
+static ORIGINALS: [AtomicUsize; 27] = [const { AtomicUsize::new(0) }; 27];
 const WRITEBACK: usize = 0;
 const FLIP: usize = 1;
 const ENQUEUE_LISTS: usize = 2;
@@ -48,6 +48,7 @@ const PAGE_TAKE: usize = 21;
 const PAGE_TAKE_COMPUTE: usize = 22;
 const LIST_CLOSE: usize = 23;
 const CONTEXT_CLOSE: usize = 24;
+const RECORD_JOBS: [usize; 2] = [25, 26];
 
 /// # Safety
 /// Slot `row` of [`ORIGINALS`] holds the function as it was, of type `F`
@@ -202,8 +203,19 @@ impl Marks {
 ///   another address; the fence behind the stores there is the feed's own (`written_through`);
 /// - a processor without `clwb` never ran it: the loader puts a jump over it at its first fault
 ///   (`larp_loader::console_insn`), and what was left was the empty loop.
+///
+/// Under lgx it is run: that layer's card reads the title's memory itself. There chunks in card memory
+/// are told of the range too, whether the heap is fed or not ([`crate::stream_writes`], which has this
+/// function to itself only where these hooks are not placed).
 extern "system" fn written_back(address: usize, len: usize) -> u64 {
-    let answer = write_back_answer(address, len);
+    static LGX: OnceLock<bool> = OnceLock::new();
+    let answer = if *LGX.get_or_init(larp_hle::lgx::on) {
+        crate::stream_writes::told(address, len);
+        // SAFETY: the function as it was, two arguments.
+        unsafe { original::<extern "system" fn(usize, usize) -> u64>(WRITEBACK)(address, len) }
+    } else {
+        write_back_answer(address, len)
+    };
     if !heapfeed::on() {
         return answer;
     }
@@ -214,7 +226,7 @@ extern "system" fn written_back(address: usize, len: usize) -> u64 {
         }
         // SAFETY: the table of this image.
         if len > 0 && !(pool_narrow() && unsafe { pool_region_written(t, *image, address, len) }) {
-            heapfeed::written(address, len, Event::WriteBack);
+            told(address, len);
         }
         let f = &t.frame_heaps;
         for (i, &heap) in f.written_back.iter().enumerate() {
@@ -1654,6 +1666,47 @@ extern "system" fn records_swapping() -> u64 {
     original()
 }
 
+/// `LARP_FEED_JOB_END`: what a job that builds draw records announces, some hundred bytes at a
+/// time and thousands of times a frame, is told once, as the job ends. Each announcement took a
+/// lock over 128 KB that the other such jobs wanted too.
+static JOB_END: larp_core::turns::Switch = larp_core::turns::Switch::new("LARP_FEED_JOB_END", false);
+/// So many are told at once at the most.
+const TOLD_AT_ONCE: usize = 4096;
+thread_local! {
+    /// This thread is in such a job, and what it has announced there.
+    static IN_JOB: Cell<bool> = const { Cell::new(false) };
+    static OF_JOB: std::cell::RefCell<Vec<(usize, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// A write-back of `len` bytes at `address`, told now or as the job this thread is in ends.
+fn told(address: usize, len: usize) {
+    if !IN_JOB.get() {
+        heapfeed::written(address, len, Event::WriteBack);
+        return;
+    }
+    OF_JOB.with_borrow_mut(|of_job| {
+        of_job.push((address, address.saturating_add(len)));
+        if of_job.len() >= TOLD_AT_ONCE {
+            heapfeed::written_together(of_job, Event::WriteBack);
+        }
+    });
+}
+
+/// In place of the jobs that build draw records (`HeapEvents::record_jobs`): the job, then what it
+/// announced. Nobody can count on a record before the job that writes it is over: its followers are
+/// let go after this returns.
+extern "system" fn record_job<const N: usize>(job: usize) -> u64 {
+    // SAFETY: the function as it was.
+    let original: extern "system" fn(usize) -> u64 = unsafe { original(RECORD_JOBS[N]) };
+    if !JOB_END.on() || !heapfeed::on() || IN_JOB.replace(true) {
+        return original(job);
+    }
+    let result = original(job);
+    IN_JOB.set(false);
+    OF_JOB.with_borrow_mut(|of_job| heapfeed::written_together(of_job, Event::WriteBack));
+    result
+}
+
 /// In place of `drawpacket_build(item, model, a, b, e)` (the fifth on the
 /// stack, passed on there): the function, then the item's 92-byte draw
 /// record, which it writes on every path after its write-backs.
@@ -1671,7 +1724,7 @@ extern "system" fn drawpacket_built(item: usize, model: usize, a: u64, b: u64, e
         // call, so it is alive at the return.
         let record: usize = unsafe { load(item + t.draw_record_at) };
         if record != 0 {
-            heapfeed::written(record, t.draw_record, Event::WriteBack);
+            told(record, t.draw_record);
         }
     }
     result
@@ -1937,6 +1990,30 @@ extern "system" fn view_finished(vis: usize) -> u64 {
     result
 }
 
+/// For a render layer that hears none of the heap's writes (lgx): only what keeps the title's record
+/// pool from running dry and a rebuild from writing at address 0 with it empty ([`arena_laid_out`],
+/// [`record_rebuilt`]). Neither the feed nor the hold on records given back is told of a hook, so
+/// both stay off. Call before the title runs.
+pub fn record_pool_kept(blake3_hex: &str, base: usize) {
+    let Some(events) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.heap_events) else {
+        tracing::warn!("hook: none for this build (record pool): with it empty the title writes at address 0");
+        return;
+    };
+    let _ = TABLE.set((events, base));
+    let laid_out = &events.record_pool.room.laid_out;
+    // SAFETY: the table is for this exact image, mapped at `base`, and no
+    // title code runs yet; the function called returns to its caller.
+    if let Err(e) = unsafe { larp_loader::call_after(base + laid_out.rva, &laid_out.bytes, arena_laid_out, base) } {
+        tracing::warn!("hook: the first graphics arena's layout at title+{:#x} not placed: {e}; the record pool keeps its size", laid_out.rva);
+    }
+    let f = &events.record_rebuild;
+    // SAFETY: as above.
+    match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, record_rebuilt as *const () as usize, &ORIGINALS[RECORD_REBUILD]) } {
+        Ok(()) => tracing::info!("hook: gpupool_record48_rebuild_q at title+{:#x}: a rebuild waits while the record pool is empty", f.rva),
+        Err(e) => tracing::warn!("hook: gpupool_record48_rebuild_q at title+{:#x} not placed: {e}; with the record pool empty the title writes at address 0", f.rva),
+    }
+}
+
 /// Detours the title's statements that a range of its graphics heap is
 /// written, in the image at `base`, if it is a build we have them for, and
 /// tells the feed when all are in (`larp_gpu::heapfeed::hooked`):
@@ -1945,6 +2022,7 @@ extern "system" fn view_finished(vis: usize) -> u64 {
 pub fn heap_events(blake3_hex: &str, base: usize) {
     let Some(events) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.heap_events) else {
         tracing::warn!("hook: none for this build (heap events); the graphics heap is not fed");
+        crate::stream_writes::not_heard();
         return;
     };
     let _ = TABLE.set((events, base));
@@ -2009,9 +2087,19 @@ pub fn heap_events(blake3_hex: &str, base: usize) {
                      graphics heap is not fed (heap events)",
                     f.rva
                 );
+                if ORIGINALS[WRITEBACK].load(Ordering::Acquire) == 0 {
+                    crate::stream_writes::not_heard();
+                }
                 return;
             }
         }
+    }
+    if larp_hle::lgx::on() {
+        // (The hold on records given back counts the other layer's submissions. The constant pages, whose used part the
+        // hooks of `pages` tell, lie in card memory in place.)
+        heapfeed::hooked();
+        tracing::info!("hook: heap events: all 17 hooks in; the frame heaps' writes are heard");
+        return;
     }
     // Records given back wait for the lists in flight. All three or none:
     // until the layer is told, each only calls its function.
@@ -2030,6 +2118,14 @@ pub fn heap_events(blake3_hex: &str, base: usize) {
         Some((name, rva, e)) => tracing::warn!(
             "hook: {name} at title+{rva:#x} not placed: {e}; graphics records go back to the title's pools as the title gives them back"
         ),
+    }
+    // Nothing rests on these two: without them each announcement is told as it comes.
+    let jobs = [record_job::<0> as *const () as usize, record_job::<1> as *const () as usize];
+    for ((f, hook), row) in e.record_jobs.iter().zip(jobs).zip(RECORD_JOBS) {
+        // SAFETY: as above.
+        if let Err(e) = unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, &ORIGINALS[row]) } {
+            tracing::warn!("hook: a job of draw records at title+{:#x} not placed: {e}; its records are told one by one", f.rva);
+        }
     }
     // Diagnostics: the hit records' builder, for the slots their material
     // tables name (`larp_gpu` `tableslots`). Nothing rests on it.

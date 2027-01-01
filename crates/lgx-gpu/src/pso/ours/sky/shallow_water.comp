@@ -1,0 +1,38 @@
+#version 460
+// ShallowWaterSim:CS_UpscaleForRendering: the water of small ponds for the picture: this step's mixed into the one before, which
+// has moved; dry land where a cell has no water, and at the rim.
+// program: 39502a188783d8d2917b7608ec5c167d 64
+// sampler: 0x12 0xc00000 0x18500000 0
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_image_load_formatted : require
+#include "title.glsl"
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(set = 0, binding = 0) uniform texture2D images[];
+layout(set = 0, binding = 0) uniform utexture2D marks[];
+layout(set = 0, binding = 0) uniform writeonly image2D pictures[];
+layout(set = 2, binding = 0) uniform sampler samplers[];
+
+#define OWN(at) slot(4, (at) / 32)
+#define LOOK(at, place) textureLod(sampler2D(images[OWN(at)], samplers[OWN_SAMPLER(0)]), place, 0.0)
+
+void main()
+{
+    const uint own = OWN(0x80), fine = constant(OWN(0xc0), 0);
+    const ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    const uvec2 size = uvec2(constant(own, 4), constant(own, 5));
+    const float low = constantf(own, 0x34 / 4);
+    const vec2 place = vec2(pixel) + 0.5, over = 1.0 / vec2(size);
+    vec4 water = vec4(low, 0.0, 0.0, max(-low, -low));
+    // (Whole numbers divided as floats: half a pixel from the next.)
+    [[branch]] if (all(notEqual(pixel, ivec2(0))) && all(notEqual(pixel, ivec2(fine * size) - 1))
+        && (texelFetch(marks[OWN(0)], ivec2(place * (1.0 / float(fine))), 0).x & 1u) != 0u) {
+        const vec2 at = place * (1.0 / float(fine)) * over, then = at + vec2(constantf(OWN(0xa0), 2), constantf(OWN(0xa0), 3)) * over;
+        const vec4 now = LOOK(0x20, at);
+        vec3 before = vec3(low, 0.0, 0.0);
+        if (all(greaterThanEqual(then, vec2(0.0))) && all(lessThanEqual(then, vec2(1.0))))
+            before = LOOK(0x40, then).xyz;
+        water = vec4(mix(before, now.xyz, clamp(constantf(own, 0x20 / 4), 0.0, 1.0)), max(now.w, -low));
+    }
+    imageStore(pictures[OWN(0x60)], pixel, water);
+}

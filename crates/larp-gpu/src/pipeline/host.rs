@@ -190,12 +190,13 @@ fn name_settings_with(cascades_share: bool) -> String {
     let parts: String = larp_shader::emit::parts::on().iter().map(|(switch, _)| format!("{switch}, ")).collect();
     parts + &format!(
         "constants first {}, unused stages denied {}, cables {:?}, records' barycentrics {}, records indexed {}, \
-         shadow cascades' bias at the bind {cascades_share}",
+         unread outputs left out {}, shadow cascades' bias at the bind {cascades_share}",
         constants_first(true),
         deny_unused_stages(true),
         cable_asked(),
         records_barycentrics(),
-        crate::meshrecords::indexed_on()
+        crate::meshrecords::indexed_on(),
+        super::readoutputs::on()
     )
 }
 
@@ -1033,6 +1034,10 @@ pub(crate) struct HostPipeline {
     held: super::live::HeldPipeline,
     /// Vertex, then pixel stage, or the compute stage.
     pub(crate) stages: Vec<Stage>,
+    /// Whether a bind of it may go the short way (`crate::draw`'s `builder`).
+    pub(crate) short: std::sync::OnceLock<bool>,
+    /// What a bind of it sends, laid out once (`crate::draw`'s `native`); none: it goes the long way.
+    pub(crate) native: std::sync::OnceLock<Option<crate::draw::native::Layout>>,
     /// The vertex buffer slots it reads (bit per slot).
     pub(crate) slots: u32,
     pub(crate) inputs: Vec<Input>,
@@ -1041,7 +1046,7 @@ pub(crate) struct HostPipeline {
     /// as the title gives them, three vertices a rectangle.
     pub(crate) rects: bool,
     /// Its shaders, for reports of slow submissions.
-    pub(crate) name: String,
+    pub(crate) name: &'static str,
     /// Its depth, stencil, cull and blend state in short, for the frame
     /// listing (empty for compute).
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
@@ -1114,6 +1119,75 @@ impl Stage {
             quad: false,
             plan,
         }
+    }
+}
+
+#[cfg(test)]
+impl Stage {
+    /// The stage of a program with the bindings of `host`: its root views at the parameters 0 and on, then its user data.
+    pub(crate) fn of_host_for_test(host: larp_shader::emit::HostShader, stores: bool, stores_by_address: bool) -> Stage {
+        let shader = own_pixel(b"a test's");
+        let empty = shader.translated().unwrap();
+        let translated = Translated { code: super::kept::Code::fixed(Vec::new()), host, used: Vec::new(), stores, stores_by_address, ..*empty };
+        let plan = Plan::of(&translated);
+        let host = &translated.host;
+        let numbered = |slots: &[u8], first: usize| slots.iter().zip(first as u32..).map(|(&slot, param)| (slot, param)).collect::<Vec<_>>();
+        let (srvs, uavs) = (numbered(&host.root_srvs, 0), numbered(&host.root_uavs, host.root_srvs.len()));
+        let words = host.user_data.iter().map(|u| u.index + 1).max();
+        Stage {
+            user_data: words.map(|n| ((srvs.len() + uavs.len()) as u32, n)),
+            root_cbvs: Vec::new(),
+            root_srvs: srvs,
+            root_uavs: uavs,
+            walks_listed: false,
+            heap_structures: false,
+            quad: false,
+            plan,
+            shader: Arc::new(Shader {
+                stage: "compute",
+                hash: "a test's".to_owned(),
+                container: super::kept::Container::new(&[]),
+                name: std::sync::OnceLock::new(),
+                translated: std::sync::OnceLock::from(Some(translated)),
+                quad: std::sync::OnceLock::new(),
+            }),
+        }
+    }
+
+    /// The stage of a program that reads `used` of the title's tables, with the root views (slot, parameter) and the user
+    /// data given: its parameter and dwords.
+    pub(crate) fn of_tables_for_test(
+        used: Vec<larp_shader::UsedResource>,
+        root_srvs: Vec<(u8, u32)>,
+        user_data: (Vec<larp_shader::emit::UserData>, u32, u32),
+    ) -> Stage {
+        let shader = own_pixel(b"a test's");
+        let empty = shader.translated().unwrap();
+        let host = larp_shader::emit::HostShader { root_srvs: root_srvs.iter().map(|v| v.0).collect(), user_data: user_data.0, ..empty.host.clone() };
+        let translated = Translated { code: super::kept::Code::fixed(Vec::new()), host, used, ..*empty };
+        Stage {
+            user_data: (user_data.2 != 0).then_some((user_data.1, user_data.2)),
+            root_cbvs: Vec::new(),
+            root_srvs,
+            root_uavs: Vec::new(),
+            walks_listed: false,
+            heap_structures: false,
+            quad: false,
+            plan: Plan::of(&translated),
+            shader: Arc::new(Shader {
+                stage: "pixel",
+                hash: "a test's".to_owned(),
+                container: super::kept::Container::new(&[]),
+                name: std::sync::OnceLock::new(),
+                translated: std::sync::OnceLock::from(Some(translated)),
+                quad: std::sync::OnceLock::new(),
+            }),
+        }
+    }
+
+    /// The bindings of a program that has none.
+    pub(crate) fn nothing_for_test() -> larp_shader::emit::HostShader {
+        own_pixel(b"nothing").translated().unwrap().host.clone()
     }
 }
 
@@ -1194,7 +1268,9 @@ impl HostPipeline {
             root: held.1.clone(),
             held,
             stages: vec![stage],
-            name,
+            short: std::sync::OnceLock::new(),
+            native: std::sync::OnceLock::new(),
+            name: crate::listnames::kept(&name),
             slots: 0,
             inputs: Vec::new(),
             rects: false,
@@ -1238,6 +1314,7 @@ fn own_pixel(dxil: &[u8]) -> Arc<Shader> {
         stores_images: false,
         threads: None,
         replaced: false,
+        records_keep: None,
     };
     let digest = larp_shader::emit::container_digest(dxil);
     Arc::new(Shader {
@@ -1318,12 +1395,10 @@ impl HostPipeline {
         if shaders.iter().any(|s| !matches!(s.stage, "mesh" | "pixel")) {
             return refuse("mesh records: a mesh pipeline with a stage other than mesh and pixel", shaders);
         }
-        let layout = match larp_shader::emit::mesh_record_layout(&ms.container.bytes()) {
-            Ok(layout) => layout,
-            Err(e) => {
-                tracing::warn!(error = %e, ?shaders, "mesh records: no layout, the pipeline's draws are dropped");
-                return None;
-            }
+        let layout_of = |keep| {
+            larp_shader::emit::with_records_keep(keep, || larp_shader::emit::mesh_record_layout(&ms.container.bytes()))
+                .inspect_err(|e| tracing::warn!(error = %e, ?shaders, "mesh records: no layout, the pipeline's draws are dropped"))
+                .ok()
         };
         // `LARP_SKINNED_RECORDS=ps`: a pixel program of the tester's in place of the title's.
         let own_ps = super::make::skinned_own_pixel(shaders).map(own_pixel);
@@ -1342,8 +1417,29 @@ impl HostPipeline {
             }
             None => None,
         };
-        let writes_indices = ms.translated()?.host.root_uavs.contains(&larp_shader::emit::SLOT_MESH_INDICES);
         let ps_dxil = ps_code.as_ref().map(|(_, code)| &code[..]);
+        // The records may leave out what no pixel program was found to read (`super::readoutputs`):
+        // if this one reads such an output, its mesh program stores them all.
+        let keep = ms.translated()?.records_keep;
+        let (ms, layout) = match (keep, layout_of(keep)?) {
+            (None, layout) => {
+                super::readoutputs::made(super::readoutputs::Made::NotListed);
+                (ms.clone(), layout)
+            }
+            (Some(_), less) => {
+                let whole = layout_of(None)?;
+                if larp_shader::emit::records_read(&whole, ps_dxil).is_ok_and(|read| less.holds(read)) {
+                    super::readoutputs::made(super::readoutputs::Made::Less(whole.planes() - less.planes()));
+                    (ms.clone(), less)
+                } else {
+                    super::readoutputs::made(super::readoutputs::Made::ReadsMore);
+                    tracing::debug!(?shaders, "mesh records: the pixel program reads an output that is left out; all are stored");
+                    (ms.with_all_outputs()?, whole)
+                }
+            }
+        };
+        let ms = &ms;
+        let writes_indices = ms.translated()?.host.root_uavs.contains(&larp_shader::emit::SLOT_MESH_INDICES);
         let indexed_vs = if writes_indices && crate::meshrecords::indexed_on() {
             match crate::shader_cache::records_vs(&layout, ps_dxil, crate::shader_cache::Form::RecordsVsIndexed) {
                 Ok(vs) => Some(vs),
@@ -1395,6 +1491,7 @@ impl HostPipeline {
                 stores_images: false,
                 threads: None,
                 replaced: false,
+                records_keep: None,
             })),
             quad: std::sync::OnceLock::new(),
         });
@@ -1414,7 +1511,7 @@ impl HostPipeline {
             .then(|| super::fullest::header(&ms.hash, &translated.used, constants.map(|u| u.slot)))
             .flatten();
         draw.mesh = true;
-        draw.name = format!("{shaders:?} as records");
+        draw.name = crate::listnames::kept(&format!("{shaders:?} as records"));
         draw.records = Some(Box::new(MeshRecords {
             cs,
             record_bytes: layout.record_bytes(),
@@ -1722,7 +1819,9 @@ impl HostPipeline {
                 root: held.1.clone(),
                 held,
                 stages: bound,
-                name: format!("{shaders:?}"),
+                short: std::sync::OnceLock::new(),
+                native: std::sync::OnceLock::new(),
+                name: crate::listnames::kept(&format!("{shaders:?}")),
                 slots: 0,
                 inputs: Vec::new(),
                 rects: false,
@@ -1808,7 +1907,9 @@ impl HostPipeline {
                 root: held.1.clone(),
                 held,
                 stages: bound,
-                name: format!("{shaders:?}"),
+                short: std::sync::OnceLock::new(),
+                native: std::sync::OnceLock::new(),
+                name: crate::listnames::kept(&format!("{shaders:?}")),
                 slots: 0,
                 inputs: Vec::new(),
                 rects: false,
@@ -1963,7 +2064,9 @@ impl HostPipeline {
             root: held.1.clone(),
             held,
             stages: bound,
-            name: format!("{shaders:?}"),
+            short: std::sync::OnceLock::new(),
+            native: std::sync::OnceLock::new(),
+            name: crate::listnames::kept(&format!("{shaders:?}")),
             slots: g.slots(),
             inputs: g.elements(),
             rects: rect_gs.is_some(),
@@ -2561,6 +2664,7 @@ mod plan_block_tests {
             stores_images: false,
             threads: None,
             replaced: false,
+            records_keep: None,
         };
         let plan = Plan::of(&t);
         let slots: Vec<u8> = plan.tables.iter().map(|t| t.slot).collect();
@@ -2709,3 +2813,5 @@ mod name_tests {
 #[cfg(test)]
 #[path = "dynbias_tests.rs"]
 mod dynbias_tests;
+#[cfg(test)]
+pub(crate) use dynbias_tests::draws_for_test;

@@ -1,6 +1,7 @@
 //! What is done for a title that has stopped making frames before its own watchdog ends it.
 //!
-//! The thread that watches for stalls (`larp_gpu::stall`) calls [`look`] while no frame begins.
+//! The thread that watches for stalls (`larp_gpu::stall`; under lgx, which does not start it, one of
+//! ours: [`watch`]) calls [`look`] while no frame begins.
 //! From three seconds on, once a second:
 //! - title threads that turn in a table lookup without an end are let out of it
 //!   (`larp_loader::spin`; `LARP_PROBE_FREE=0` only tells of them);
@@ -45,6 +46,32 @@ pub fn install(blake3_hex: &str, base: usize) {
     let join = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.job_join);
     let _ = TITLE.set(Title { image: base..base + size, pools, join });
     larp_hle::modules::d3d12x::look_at_stall(look);
+    if larp_hle::lgx::on() && on("LARP_STALL_S") {
+        let started = std::thread::Builder::new().name("larp-stall".into()).spawn(watch);
+        if let Err(e) = started {
+            tracing::warn!(%e, "stall: no thread to look at a title that has stopped");
+        }
+    }
+}
+
+/// Calls [`look`] ten times a second while no frame begins, from the first frame on, by the frames
+/// of the layer in use. Never returns.
+fn watch() {
+    larp_core::stack::commit();
+    let mut frame = 0;
+    let mut since = std::time::Instant::now();
+    loop {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let now = larp_hle::modules::d3d12x::current_frame();
+        if now != frame || now == 0 {
+            (frame, since) = (now, std::time::Instant::now());
+            continue;
+        }
+        let quiet = since.elapsed().as_millis() as u64;
+        if quiet >= 100 {
+            look(quiet);
+        }
+    }
 }
 
 /// When (in ms since the first look) and how a look is due.

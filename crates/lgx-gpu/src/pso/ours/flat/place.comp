@@ -1,0 +1,73 @@
+#version 460
+// The probes of each tile of the screen, for the simple light: one near a point that moves from frame to frame, and up to
+// three more at the centres of its quarters where that one stands for nothing there (another plane, another direction).
+// program: 3fec567b239f1d474f81745f6f0de1c2 64 when Flat(true)
+#extension GL_GOOGLE_include_directive : require
+#include "../gi/common.glsl"
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer Out { uint w[]; };
+
+const uint CAMERA = 1, RECORDS = 5, KINDS = 6, PASS = 8, DEPTH = 86; // table 5; the last of table 4
+#define CAM(k) F(5, CAMERA, 4 * (k))
+
+float raw(ivec2 c) { return texelFetch(images[slot(4, DEPTH)], c, 0).r; }
+float lin(float d) { return CAM(2) / (CAM(3) + 1.0 - d); }
+vec3 place(vec2 pixel, float z, vec2 size) {
+    vec2 n = vec2(2.0 * (pixel.x + 0.5) / size.x - 1.0, 1.0 - 2.0 * (pixel.y + 0.5) / size.y);
+    return z * vec3(CAM(4) * n.x + CAM(5) * n.y + CAM(6), CAM(7) * n.x + CAM(8) * n.y + CAM(9), CAM(10) * n.x + CAM(11) * n.y + CAM(12));
+}
+// From the depth beside it, on the nearer side; towards the camera.
+vec3 normal_at(ivec2 c, vec3 q, float z, vec2 size) {
+    ivec2 hi = ivec2(size) - 1;
+    float l = lin(raw(clamp(c - ivec2(1, 0), ivec2(0), hi))), e = lin(raw(clamp(c + ivec2(1, 0), ivec2(0), hi)));
+    float u = lin(raw(clamp(c - ivec2(0, 1), ivec2(0), hi))), d = lin(raw(clamp(c + ivec2(0, 1), ivec2(0), hi)));
+    vec3 dx = abs(e - z) < abs(l - z) ? place(c + vec2(1, 0), e, size) - q : q - place(c - vec2(1, 0), l, size);
+    vec3 dy = abs(d - z) < abs(u - z) ? place(c + vec2(0, 1), d, size) - q : q - place(c - vec2(0, 1), u, size);
+    vec3 n = cross(dy, dx);
+    float len = length(n);
+    n = len > 0.0 ? n / len : -normalize(q);
+    return dot(n, q) > 0.0 ? -n : n;
+}
+
+void main() {
+    View records = view(5, RECORDS), kinds = view(5, KINDS);
+    if (records.at == uvec2(0)) return;
+    uvec2 tiles = uvec2(U(5, PASS, 64), U(5, PASS, 68)), tile = gl_GlobalInvocationID.xy;
+    uint side = U(5, PASS, 72), sets = min(U(5, PASS, 500), 4), all = tiles.x * tiles.y, t = tile.y * tiles.x + tile.x;
+    if (tile.x >= tiles.x || tile.y >= tiles.y || side == 0) return;
+    Out to = Out(records.at), kind = Out(kinds.at);
+    uint room_for = records.count / (records.stride == 12 ? 1 : 12);
+    vec2 size = vec2(CAM(17), CAM(18));
+    vec2 moved = fract(vec2(0.7548777, 0.5698403) * float(U(5, PASS, 40) & 1023) + vec2(t % 61, t % 53) * vec2(0.618034, 0.414214));
+    vec3 ps[4], ns[4];
+    uint have = 0;
+    for (uint k = 0; k < 5 && have < max(sets, 1); k++) {
+        vec2 in_tile = k == 0 ? moved : vec2(0.25 + 0.5 * float((k - 1) & 1), 0.25 + 0.5 * float((k - 1) >> 1));
+        ivec2 at = ivec2(tile * side) + ivec2(in_tile * side);
+        if (any(greaterThanEqual(at, ivec2(size)))) continue;
+        float d = raw(at);
+        if (!(d > 0.0)) continue;
+        float z = lin(d);
+        vec3 q = place(at, z, size), n = normal_at(at, q, z, size);
+        bool covered = false;
+        for (uint j = 0; j < have; j++) covered = covered || (abs(dot(ns[j], q - ps[j])) < 0.03 * z && dot(n, ns[j]) > 0.9);
+        uint i = t + all * have;
+        if (covered || i >= room_for) continue;
+        uvec3 b = uvec3(round(clamp(n * 0.5 + 0.5, 0.0, 1.0) * 255.0));
+        to.w[i * 3] = uint(at.x) | uint(at.y) << 13 | (have == 0 ? 0x80000000u : 0xA0000000u);
+        to.w[i * 3 + 1] = floatBitsToUint(z);
+        to.w[i * 3 + 2] = b.x | b.y << 8 | b.z << 16;
+        ps[have] = q;
+        ns[have] = n;
+        have++;
+    }
+    for (uint k = 0; k < sets; k++) {
+        uint i = t + all * k;
+        if (k >= have && i < room_for) {
+            to.w[i * 3] = 0;
+            to.w[i * 3 + 1] = floatBitsToUint(-1.0);
+            to.w[i * 3 + 2] = 0x007F7F7Fu;
+        }
+        if (kinds.at != uvec2(0) && i < kinds.count) kind.w[i] = 0;
+    }
+}

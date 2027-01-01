@@ -42,14 +42,15 @@
         ],
         every_host: true,
     },
-    // CS_FinalGather_0_1_1_0: the picture of half the size: from columns alone, for a row is taken every second frame
+    // CS_FinalGather_0_1_1_0: the picture of half the size: from columns alone, for a row is taken every second frame,
+    // and the row without the 1 the title has added to it for a read: it halves that sum, of an even row only
     Code {
         len: 10_816,
         fnv: 0x638bdce25f4823f6,
         from: 0x27fc,
         to: 0x2800,
         words: &[
-            0x7E00_0300,
+            0x4A34_34C1,
         ],
         every_host: true,
     },
@@ -81,14 +82,15 @@
         ],
         every_host: true,
     },
-    // CS_FinalGather_1_1_1_0: the picture of half the size: from columns alone, for a row is taken every second frame
+    // CS_FinalGather_1_1_1_0: the picture of half the size: from columns alone, for a row is taken every second frame,
+    // and the row without the 1 the title has added to it for a read: it halves that sum, of an even row only
     Code {
         len: 14_208,
         fnv: 0x7afdb391ad4c18ce,
         from: 0x3504,
         to: 0x3508,
         words: &[
-            0x7E00_0300,
+            0x4A3A_3AC1,
         ],
         every_host: true,
     },

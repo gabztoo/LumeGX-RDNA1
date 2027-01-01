@@ -29,7 +29,8 @@
 //! made makes it itself, and a dispatch dropped meanwhile loses what later
 //! passes and frames read ([`Pending::lasting`]). With
 //! `LARP_COMPUTE_KEPT=dispatched` only those earlier runs dispatched, or the
-//! shipped list has ([`computes_kept`]).
+//! shipped list has ([`computes_kept`]), with `quick` also those not known to come
+//! from their blob at once ([`KeptCompute`]).
 //!
 //! With `LARP_PIPELINE_HOLD=drawn` ([`hold_drawn`]) the title is held only
 //! for the pipelines draws and dispatches of earlier runs asked for (the
@@ -111,6 +112,8 @@ pub(crate) struct Pending {
     making: Making,
     /// The host had no memory for it ([`Lack`]).
     lack: Lack,
+    /// It is left out on purpose ([`left_out`]).
+    unwanted: AtomicBool,
 }
 
 /// A pipeline the host had no memory for. That is no answer to keep, as one
@@ -268,7 +271,16 @@ impl Pending {
             by_list: AtomicBool::new(false),
             making: Making::default(),
             lack: Lack::default(),
+            unwanted: AtomicBool::new(false),
         }
+    }
+
+    /// One that is made: `made`.
+    #[cfg(test)]
+    pub(crate) fn made_for_test(shaders: Vec<Arc<Shader>>, key: String, made: HostPipeline) -> Pending {
+        let pending = Pending::keyed(shaders, None, key);
+        let _ = pending.made.set(Some(Box::new(made)));
+        pending
     }
 
     /// What the quad mask variant of `base`'s host pipeline is made from
@@ -303,6 +315,7 @@ impl Pending {
             by_list: AtomicBool::new(false),
             making: Making::default(),
             lack: Lack::default(),
+            unwanted: AtomicBool::new(false),
         }
     }
 
@@ -391,6 +404,7 @@ impl Pending {
         }
         if let Some(why) = left_out(&self.shaders) {
             tracing::info!(pipeline = %self.key, reason = why, "pipeline: left out");
+            self.unwanted.store(true, Ordering::Relaxed);
             let _ = self.made.set(None);
             let (lock, done) = &DONE;
             let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -423,7 +437,10 @@ impl Pending {
         // recently drawn of them, the others as those nothing asked for
         // ([`kept_from_the_start`]).
         let drawn = !self.computes() && self.keys().any(kept_from_the_start);
-        let lasts = self.computes() && computes_kept(only_dispatched(), dispatched_list(), &self.key);
+        let mode = kept_compute();
+        let listed = self.computes() && (BROUGHT_BACK.load(Ordering::Relaxed) || computes_kept(mode != KeptCompute::All, dispatched_list(), &self.key));
+        let learns = self.computes() && learns_first(mode, listed, || super::quick::known(&self.key));
+        let lasts = listed || learns;
         let warming = !lasts && !drawn && self.asked.load(Ordering::Relaxed) == u64::MAX;
         // (while the driver has the code those blobs are for, `super::lost`)
         super::blobs::lacked();
@@ -487,6 +504,12 @@ impl Pending {
         let compute = made.is_some() && self.computes();
         if drawn && made.is_some() {
             KEPT_DRAWN.fetch_add(1, Ordering::Relaxed);
+        }
+        if learns && made.is_some() {
+            KEPT_SLOW.fetch_add(1, Ordering::Relaxed);
+            if quick_again(super::lost::here_so_far(), began.elapsed()) {
+                super::quick::note(&self.key, true);
+            }
         }
         let keep = made.is_none() || lasts || drawn || {
             let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
@@ -570,6 +593,11 @@ impl Pending {
     /// Whether it is not to be asked for now, for want of memory ([`Lack`]).
     fn held_back(&self) -> bool {
         self.lack.holds(crate::shortmem::now_ms)
+    }
+
+    /// Whether it is a compute pipeline that is not left out on purpose.
+    pub(super) fn wants_compute(&self) -> bool {
+        self.computes() && !self.unwanted.load(Ordering::Relaxed)
     }
 
     /// Whether it is a compute pipeline.
@@ -1151,19 +1179,123 @@ fn dispatched_list() -> &'static HashSet<String> {
 /// The title creates 2,614 with its own ray-traced light, 980 of them the hits' shading, one for each kind of material; a
 /// drive through the city dispatched 1,026. Each kept one holds its driver code in the card's memory, some 0.17 MB. One
 /// let go is made from its blob at its first dispatch, which waits for it: a millisecond or so where the driver still has
-/// the code, a whole compile where it has lost it unnoticed ([`KEPT_6GB`]'s RX 7600). So it is asked for, not the default.
-fn only_dispatched() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = std::env::var("LARP_COMPUTE_KEPT").is_ok_and(|v| v.trim().eq_ignore_ascii_case("dispatched"));
-        if on {
+/// the code, a whole compile where it has lost it unnoticed (another project's report of an RX 7600, [`KEPT_6GB`]). So it is
+/// asked for, not the default.
+///
+/// `LARP_COMPUTE_KEPT=quick`: of the others only those are left to their first dispatch that an earlier start had from their
+/// blob in [`QUICK`] (`super::quick`), while the blob is there; all else is made and kept. So the first start with it
+/// keeps all and learns; so does one after a new driver or another translation, whose blobs are not there yet. (Chosen
+/// before the making: what is made and let go again gives the card no memory back.)
+/// With either, a frame in play that waited longer than [`REMADE_FRAME`] for ones let go has all of them made again
+/// beside the title and kept for the rest of the run ([`note_remade`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum KeptCompute {
+    All,
+    Dispatched,
+    Quick,
+}
+
+fn kept_compute() -> KeptCompute {
+    static MODE: OnceLock<KeptCompute> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = parse_kept_compute(std::env::var("LARP_COMPUTE_KEPT").ok().as_deref());
+        if mode != KeptCompute::All {
             tracing::info!(
+                ?mode,
                 listed = dispatched_list().len(),
-                "pipelines: of the compute ones only those dispatched before are kept from the start (LARP_COMPUTE_KEPT)"
+                "pipelines: of the compute ones only those dispatched before are kept from the start, with Quick also \
+                 those that take long to make again (LARP_COMPUTE_KEPT)"
             );
         }
-        on
+        mode
     })
+}
+
+fn parse_kept_compute(set: Option<&str>) -> KeptCompute {
+    match set.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("dispatched") => KeptCompute::Dispatched,
+        Some("quick") => KeptCompute::Quick,
+        _ => KeptCompute::All,
+    }
+}
+
+/// The longest the making of one let go may have taken: a fifth of a frame at 60.
+const QUICK: Duration = Duration::from_millis(3);
+
+/// Whether a pipeline made `how` in `took` can be let go: from its blob, and at once. (None: it was alive already, for
+/// another pipeline of the title's, and nothing is known of it.)
+fn quick_again(how: Option<super::lost::How>, took: Duration) -> bool {
+    how == Some(super::lost::How::Blob) && took <= QUICK
+}
+
+/// Compute pipelines kept with `quick` as they were not known to come at once.
+static KEPT_SLOW: AtomicU64 = AtomicU64::new(0);
+/// Those let go are made again and kept ([`note_remade`]).
+static BROUGHT_BACK: AtomicBool = AtomicBool::new(false);
+/// One that a dispatch waited longer for is made and kept from the next start on, for good.
+const REMADE_LONG: Duration = Duration::from_millis(5);
+/// What the waits of one frame for such pipelines may come to.
+const REMADE_FRAME: Duration = Duration::from_millis(16);
+
+/// A frame's waits for compute pipelines let go: the frame, how long and how many.
+struct Remade(u64, Duration, u32);
+
+impl Remade {
+    /// Another, in `frame`, of `waited`: whether that is more than a frame may wait.
+    fn more(&mut self, frame: u64, waited: Duration) -> bool {
+        // (One still recorded for the frame before counts with this one: it must not end this one's sum.)
+        if frame > self.0 {
+            *self = Remade(frame, Duration::ZERO, 0);
+        }
+        (self.1, self.2) = (self.1 + waited, self.2 + 1);
+        self.1 > REMADE_FRAME
+    }
+}
+
+/// The first dispatch with `p` in `frame`, a compute pipeline let go at the start, `waited` for it.
+#[cold]
+fn note_remade(p: &Pending, frame: u64, waited: Duration) {
+    static NOW: Mutex<(Remade, u64)> = Mutex::new((Remade(0, Duration::ZERO, 0), 0));
+    let (over, in_frame, all_waited, nth) = {
+        let (remade, ever) = &mut *NOW.lock().unwrap_or_else(|e| e.into_inner());
+        *ever += 1;
+        (remade.more(frame, waited), remade.2, remade.1, *ever)
+    };
+    if said_each(nth) || waited > QUICK {
+        tracing::info!(
+            nth,
+            waited_ms = waited.as_secs_f64() * 1e3,
+            how = p.making.how(),
+            pipeline = %p.key,
+            shaders = %p.named(),
+            "pipeline: a compute one that was not kept is dispatched, and made again for it (LARP_COMPUTE_KEPT)"
+        );
+    }
+    if waited > REMADE_LONG && kept_compute() == KeptCompute::Quick {
+        super::quick::note(&p.key, false);
+    }
+    if !over || !in_play() || BROUGHT_BACK.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let gone: Vec<Arc<Pending>> = {
+        let shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+        let let_go = |p: &&Arc<Pending>| p.computes() && p.warmed.load(Ordering::Relaxed) && p.made.get().is_none();
+        shared.iter().flat_map(|all| all.values()).filter(let_go).cloned().collect()
+    };
+    tracing::warn!(
+        frame_waited_ms = all_waited.as_secs_f64() * 1e3,
+        in_frame,
+        brought_back = gone.len(),
+        "pipelines: a frame waited too long for compute pipelines that were not kept: all are made again beside the game and \
+         kept from now on (LARP_COMPUTE_KEPT)"
+    );
+    gone.iter().for_each(|p| start(p, QUEUED));
+}
+
+/// Whether a compute pipeline that is not `listed` is made and kept for this run all the same, and how long that takes noted for
+/// the next start: with `quick` one not `known` to come at once.
+fn learns_first(mode: KeptCompute, listed: bool, known: impl FnOnce() -> bool) -> bool {
+    mode == KeptCompute::Quick && !listed && !known()
 }
 
 /// Whether the compute pipeline with `key` is kept once made though nothing has asked for it. With nothing listed, all are.
@@ -1511,7 +1643,11 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         }
         note_made(p);
         if let Some(asked) = asked {
-            note_first_draw(p, Some(asked.elapsed()));
+            let waited = asked.elapsed();
+            if p.computes() && p.warmed.load(Ordering::Relaxed) {
+                note_remade(p, frame, waited);
+            }
+            note_first_draw(p, Some(waited));
         }
     } else if first {
         note_first_draw(p, None);
@@ -4109,6 +4245,7 @@ fn say_drained() {
             kept_for_draws = KEPT_FOR_DRAWS.load(Ordering::Relaxed),
             kept_drawn_before = KEPT_DRAWN.load(Ordering::Relaxed),
             kept_compute = KEPT_COMPUTE.load(Ordering::Relaxed),
+            kept_not_known_quick = KEPT_SLOW.load(Ordering::Relaxed),
             released_unasked = RELEASED.load(Ordering::Relaxed),
             not_made_blob_on_disk = super::blobs::PASSED_OVER.load(Ordering::Relaxed),
             lasting_waits_kept = KEPT[0].load(Ordering::Relaxed),
@@ -5519,7 +5656,7 @@ mod glass_tests {
 
 #[cfg(test)]
 mod kept_cap_tests {
-    use super::{KEPT_4GB, KEPT_6GB, computes_kept, kept_cap, kept_of};
+    use super::{KEPT_4GB, KEPT_6GB, KeptCompute, QUICK, REMADE_FRAME, Remade, computes_kept, kept_cap, kept_of, learns_first, parse_kept_compute, quick_again};
     use crate::cardmem::CardSize::{Gb4, Gb6, Gb8, Larger};
     use std::collections::HashSet;
 
@@ -5537,11 +5674,45 @@ mod kept_cap_tests {
 
     #[test]
     fn compute_pipelines_are_kept_unless_only_the_dispatched_are_asked_for() {
+        assert_eq!([Some("dispatched"), Some(" Dispatched ")].map(parse_kept_compute), [KeptCompute::Dispatched; 2]);
+        assert_eq!([Some("quick"), Some(" Quick ")].map(parse_kept_compute), [KeptCompute::Quick; 2]);
+        assert_eq!([None, Some(""), Some("all"), Some("0"), Some("off")].map(parse_kept_compute), [KeptCompute::All; 5]);
         let listed: HashSet<String> = ["seen".to_owned()].into();
         assert!(computes_kept(false, &listed, "new") && computes_kept(true, &listed, "seen"));
         assert!(!computes_kept(true, &listed, "new"));
         // A first start without a list keeps all.
         assert!(computes_kept(true, &HashSet::new(), "new"));
+    }
+
+    /// With `quick` one is left to its first dispatch only where an earlier start had it from its blob at once: none at a first
+    /// start, and none where the driver compiles in spite of the blob.
+    #[test]
+    fn only_what_once_came_at_once_is_not_made_ahead() {
+        assert!(learns_first(KeptCompute::Quick, false, || false), "not known: made, kept and timed");
+        assert!(!learns_first(KeptCompute::Quick, false, || true), "known: left to its dispatch");
+        assert!(!learns_first(KeptCompute::Quick, true, || unreachable!()), "listed: kept anyway");
+        for mode in [KeptCompute::All, KeptCompute::Dispatched] {
+            assert!(!learns_first(mode, false, || unreachable!()));
+        }
+        use crate::pipeline::lost::How;
+        use std::time::Duration;
+        assert!(quick_again(Some(How::Blob), Duration::from_micros(900)) && quick_again(Some(How::Blob), QUICK));
+        assert!(!quick_again(Some(How::Blob), QUICK + Duration::from_micros(1)));
+        for how in [Some(How::New), Some(How::Refused), None] {
+            assert!(!quick_again(how, Duration::from_micros(10)));
+        }
+    }
+
+    #[test]
+    fn a_frames_waits_for_those_let_go_are_summed() {
+        use std::time::Duration;
+        let ms = Duration::from_millis;
+        let mut now = Remade(0, Duration::ZERO, 0);
+        assert!(!now.more(7, ms(9)) && !now.more(7, ms(7)));
+        assert!(!now.more(8, ms(9)), "another frame begins anew");
+        assert!(!now.more(7, ms(1)), "a list of the frame before does not end the sum");
+        assert!(now.more(8, ms(8)) && now.2 == 3);
+        assert!(now.more(9, REMADE_FRAME + ms(1)));
     }
 
     #[test]

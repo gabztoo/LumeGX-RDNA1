@@ -1,0 +1,236 @@
+#version 460
+// The rays of a probe of the screen, put into its 8 x 8 directions; the first 32 also gather the light of the ground below.
+// program: e5a3529ccbe1bee09f3073b35a92b332 32
+// sampler: 0x92 0xc00000 0x14500000 0x0
+// sampler: 0x92 0xc00000 0x18500000 0x0
+// sampler: 0x3092 0xc00000 0x18500000 0x0
+//
+// Cheaper than the title's: what was hit and how high the ground is, is only asked for the rays that use it, the height
+// once for the probe, and of its eight cells only those are looked at that can still be the best; a direction takes the
+// colours of the few rays beside it, not of all 128.
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_vote : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#include "common.glsl"
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform writeonly uimageBuffer writes[];
+
+const uint PROBES = 9, CAMERA = 8, SUN = 16, GROUND = 17, PASS = 18, EYE = 0; // table 5
+const uint FRAME = 28, SCENE = 31, LIGHT = 23, WEATHER = 123;                 // table 4
+#define CAM(k) F(5, CAMERA, 4 * (k))
+#define A(byte) F(5, SUN, byte)
+const float NONE = -1000.0;
+
+shared uint high, covered, lit, count, moving;
+shared vec4 rays[128];      // which way, how far
+shared uvec2 colours[128];  // halves
+
+uint own;
+uint halves(vec2 v) { return packFloat2x16(f16vec2(v)); } // to the nearest, as the title's
+vec3 here, normal;
+
+// The height the nearest of the world's light probes gives the ground, by the eight around here; the same for all rays.
+float ground_height() {
+    uint cascades = clamp(U(4, FRAME, 0x72c), 1, 16), k = 0;
+    vec3 c;
+    for (;; k++) {
+        float flat_scale = F(4, FRAME, 0x4bc + 16 * k);
+        c = F3(4, FRAME, 0x4b0 + 16 * k) + vec3(flat_scale, flat_scale, F(4, FRAME, 0x50c + 16 * k)) * here;
+        if (all(lessThanEqual(abs(c), vec3(1.0)))) break;
+        if (k + 1 >= cascades) break;
+    }
+    if (k + 1 == cascades && max(abs(c.x), max(abs(c.y), abs(c.z))) >= 1.0) return NONE;
+    ivec2 size = ivec2(U(4, FRAME, 0x408), U(4, FRAME, 0x40c)), used = ivec2(U(4, FRAME, 0x58c), U(4, FRAME, 0x590));
+    vec3 cells = vec3(size.xx, size.y), unit = 1.0 / cells;
+    ivec3 low = ivec3(floor((0.5 * c + 0.5) * cells - 0.5));
+    vec3 centre = F3(4, FRAME, 0x410 + 16 * k), extent = vec3(vec2(F(4, FRAME, 0x41c + 16 * k)), F(4, FRAME, 0x46c + 16 * k));
+    float best = 0.0, height = NONE;
+    for (uint i = 0; i < 8; i++) {
+        ivec3 at = low + ivec3(i >> 2, i >> 1 & 1, i & 1);
+        if (any(lessThan(at, ivec3(0))) || any(greaterThanEqual(at, used.xxy))) continue;
+        uint v = texelFetch(lists[slot(4, 50)], at.z + size.y * (at.y + size.x * (at.x + size.x * int(k)))).x;
+        if (v == ~0u || (v & 0x20000000u) != 0) continue;
+        uint age = bitfieldExtract(v, 17, 12);
+        if (int(v) >= 0 && age != 0 && age != 0x1FFD) continue;
+        vec3 e = ((vec3(at) + 0.5) * unit * 2.0 - 1.0) * extent + centre - here;
+        float far = length(e);
+        e /= far;
+        float w = max(dot(normal, e), 0.0);
+        if ((w < 0.2 ? 25.0 * w * w * w : w) <= best) continue;
+        float res = float(U(4, FRAME, 0x588));
+        vec2 p = res * (folded(-e.x, -e.y, -e.z) * 0.5 + 0.5), f = fract(p - 0.5);
+        uvec2 tile = uvec2(v & 127, bitfieldExtract(v, 7, 10)) * (U(4, FRAME, 0x588) + 2) + 1;
+        vec4 g = step(vec4(far), max(textureGather(sampler2D(images[slot(4, 57)], samplers[OWN_SAMPLER(1)]), (vec2(tile) + p) * F2(4, FRAME, 0x550)), vec4(0.0)));
+        w *= mix(mix(g.w, g.z, f.x), mix(g.x, g.y, f.x), f.y);
+        if (w < 0.2) w *= w * w * uintBitsToFloat(0x41C7FFFFu);
+        if (w > best) {
+            best = w;
+            height = unpackHalf2x16(texelFetch(lists[slot(5, 2)], int(v & 0x1FFFF)).x).x;
+        }
+    }
+    return height;
+}
+
+// How much of the sun comes to a place on the ground below: the clouds and the cascades.
+float sun_at(vec3 p) {
+    vec3 c = vec3(A(0x210) * p.x + A(0x214) * p.y + A(0x218) * p.z + A(0x21c), A(0x220) * p.x + A(0x224) * p.y + A(0x228) * p.z + A(0x22c), A(0x230) * p.x + A(0x234) * p.y + A(0x238) * p.z + A(0x23c));
+    vec2 e = abs(2.0 * c.xy - 1.0);
+    float fade = 1.0;
+    vec3 m = vec3(0.0);
+    if (max(e.x, e.y) <= 1.0) {
+        m = textureLod(sampler2D(images[slot(4, 89)], samplers[OWN_SAMPLER(0)]), c.xy, 1.0).xyz;
+        fade = clamp((max(e.x, e.y) - 0.9) * 10.0, 0.0, 1.0);
+    }
+    float l = clamp(exp2(-1.442695 * min(m.z, max(m.y * c.z - m.x, 0.0))) + F(4, FRAME, 0x248), 0.0, 1.0);
+    l += (F(4, FRAME, 0x244) - l) * fade;
+    if (l <= 0.0) return 0.0;
+    if (U(5, SUN, 0x3c) == 0) return 0.0;
+    vec3 s = vec3(A(0) * p.x + A(0x10) * p.y + A(0x20) * p.z, A(4) * p.x + A(0x14) * p.y + A(0x24) * p.z, A(8) * p.x + A(0x18) * p.y + A(0x28) * p.z);
+    float inside = 0.5 - A(0x48);
+#define CASCADE(k) (F3(5, SUN, 0x90 + 16 * (k)) * s + F3(5, SUN, 0xd0 + 16 * (k)))
+#define CHOSEN(k) at = q, n = float(k), bias = vec3(A(0x110 + 4 * (k)), A(0x120 + 4 * (k)), A(0x130 + 4 * (k)))
+    vec3 at, bias, q = CASCADE(0);
+    float n;
+    if (F(4, SCENE, 0x52c) == 1.0 && max(abs(q.x), abs(q.y)) < inside) CHOSEN(0);
+    else {
+        q = CASCADE(1);
+        if (max(abs(q.x), abs(q.y)) < inside) CHOSEN(1);
+        else {
+            q = CASCADE(2);
+            if (max(abs(q.x), abs(q.y)) < inside) CHOSEN(2);
+            else {
+                q = CASCADE(3);
+                CHOSEN(3);
+            }
+        }
+    }
+    float push_ = min(clamp(F(5, EYE, 0x118) + 1.0, 0.0, 1.0) / A(0x150) * bias.y + bias.x, bias.z);
+    return l * textureLod(sampler2DShadow(images[slot(4, 60)], samplers[OWN_SAMPLER(2)]), vec3(at.x + 0.5, (n + 0.5 + at.y) * 0.25, at.z - bias.x - 0.5 * push_), 0.0);
+}
+
+// Whether what a ray hit moves over the screen, 0 to 1.
+float moves(uint ray, uint hit, uint ids, vec3 to, float far) {
+    uint object = ids >> 17, first;
+    if ((hit & 0x20000000u) == 0) first = reads[slot(5, 7)].w[object * 16 + 13];
+    else first = reads[slot(5, 1)].w[object * 16 + 13];
+    uint m = (first + (ids & 0x3FF) & 0x3FFF) * 29, s = slot(4, 19), about = reads[s].w[m];
+    bool near = (about & 7) == 2;
+    if ((about & 3) != 1 && !near) return 0.0;
+    uint v = reads[s].w[m + 22];
+    vec3 p = here + far * to, by = vec3(v & 0x1FEu, v >> 9 & 0x1FEu, v >> 18 & 0x1FEu);
+    float least = near ? 2.0 : 1.0;
+    float speed = length(by) * exp2(float(int(v >> 27) - 24)) * F(5, GROUND, 0x54) * CAM(18) * (0.5 * inversesqrt(dot(p, p))) * 32.0 * CAM(19);
+    return clamp(speed, 0.0, 1.0) * clamp((least - far) * 2.0 / least, 0.0, 1.0);
+}
+
+void put(uint n, uvec4 v) { imageStore(writes[slot(5, n)], int(own), v); }
+
+void main() {
+    own = gl_WorkGroupID.x;
+    uint records = slot(5, PROBES), bits = reads[records].w[own * 3], turned = reads[records].w[own * 3 + 2];
+    float z = uintBitsToFloat(reads[records].w[own * 3 + 1]);
+    if (z < 0.0) return;
+    vec2 ndc = (vec2(bits & 0x1FFFu, bitfieldExtract(bits, 13, 13)) + 0.5) * 2.0 * vec2(CAM(19), CAM(20));
+    ndc = vec2(ndc.x - 1.0, 1.0 - ndc.y);
+    here = z * vec3(CAM(4) * ndc.x + CAM(5) * ndc.y + CAM(6), CAM(7) * ndc.x + CAM(8) * ndc.y + CAM(9), CAM(10) * ndc.x + CAM(11) * ndc.y + CAM(12));
+    normal = normal8(turned);
+    bool gives = (bits >> 26 & 1) != 0, level = (bits >> 27 & 1) != 0;
+    uint i = gl_LocalInvocationIndex;
+    if (i == 0) high = 0, covered = 0, lit = 0, count = 0, moving = texelFetch(lists[slot(5, 6)], int(own)).x;
+    barrier();
+
+    uint found = 0;
+    for (uint k = i; k < 128; k += 64) {
+        int ray = int(own * 128 + k);
+        uint at = texelFetch(lists[slot(4, 7)], ray).x;
+        if (int(at) < 0) continue;
+        found++;
+        vec3 to = unfolded(vec2(at & 0x1FFFu, bitfieldExtract(at, 13, 13)) * uintBitsToFloat(0x39800400u) - 1.0);
+        vec3 c = unpack9995(texelFetch(lists[slot(5, 4)], ray).x);
+        float far = uintBitsToFloat(texelFetch(lists[slot(5, 5)], ray).x);
+        if (gives && k >= 120) c *= clamp((far - 0.1) * 10.0, 0.0, 1.0);
+        c = min(c, vec3(65504.0));
+        rays[k] = vec4(to, float(float16_t(far)));
+        colours[k] = uvec2(halves(c.rg), halves(vec2(c.b, 0.0)));
+        if (k >= 32) continue;
+
+        uint hit = texelFetch(lists[slot(5, 3)], ray * 3 + 2).x, ids = texelFetch(lists[slot(5, 3)], ray * 3 + 1).x;
+        bool solid = int(hit) < 0 && (ids & 0x3FF) != 0x3FF;
+        uint kind = turned >> 24;
+        if (solid && (kind & 3) != 1 && (kind & 7) != 2) {
+            float m = moves(uint(ray), hit, ids, to, far);
+            if (m > 0.0) atomicAdd(moving, uint(255.0 * m));
+        }
+        float height = here.z - F(5, GROUND, 0xc8);
+        bool seen = level;
+        if (!level) {
+            bool open = !solid && to.z < 0.0;
+            height = NONE;
+            if (subgroupAny(open)) {
+                float h = ground_height();
+                if (open) height = h;
+            }
+            if (solid && to.z < 0.0) {
+                uint layer = texelFetch(lists[slot(5, 3)], ray * 3).x >> 27;
+                if (layer != 31) height = unpackHalf2x16(reads[slot(4, 21)].w[layer]).x;
+            }
+            seen = to.z < 0.0 && height != NONE;
+        }
+        if (!seen) continue;
+        float drop = max(here.z - height - F(5, GROUND, 0xc8), 0.0), t = max(drop / abs(to.z), 1e-4);
+        if (!(t < far)) continue;
+        vec3 p = here + t * to;
+        vec2 uv = (p.xy - F2(5, GROUND, 0xc0) - F2(4, SCENE, 0x344)) / (F(4, SCENE, 0x34c) - F(4, SCENE, 0x344));
+        atomicMax(high, uint(255.0 * max(F(4, WEATHER, 0xacc) - drop, 0.0)));
+        if (any(notEqual(uv, clamp(uv, vec2(0.0), vec2(1.0))))) continue;
+        float wet = clamp(textureLod(sampler2D(images[slot(4, 93)], samplers[OWN_SAMPLER(0)]), uv, 0.0).z * F(4, WEATHER, 0x760), 0.0, 1.0);
+        if (wet == 0.0) continue;
+        float g = F(5, PASS, 0x1dc), x = 1.0 + g * g - 2.0 * g * dot(F3(4, FRAME, 0xec), vec3(to.xy, -to.z));
+        float root = uintBitsToFloat(0x5F3759DFu - uint(floatBitsToInt(x * x * x) >> 1));
+        atomicAdd(covered, uint(255.0 * wet));
+        atomicAdd(lit, uint(255.0 * ((1.0 - g * g) * root * wet * sun_at(p))));
+    }
+    if (found != 0) atomicAdd(count, found);
+    barrier();
+
+    vec4 result = vec4(0.0);
+    vec3 light = vec3(0.0);
+    uint last = count;
+    if (last != 0) {
+        vec3 d = from_square((vec2(gl_LocalInvocationID.xy) + 0.5) * 0.25 - 1.0, normal);
+        last = min(gives ? last - 8 : last, 128);
+        float best = 0.0, sum = 0.0;
+        uint beside = 0;
+        for (uint k = 0; k < last; k++) {
+            float c = clamp(dot(rays[k].xyz, d), 0.0, 1.0);
+            if (c > best) best = c, beside = k;
+            if (c > 0.984375) {
+                float w = min((c - 0.984375) * 64.0, 1.0);
+                result += vec4(unpackHalf2x16(colours[k].x), unpackHalf2x16(colours[k].y).x, rays[k].w) * w;
+                sum += w;
+            }
+        }
+        if (sum > 0.0) result /= sum;
+        else if (best > 0.0) result = vec4(unpackHalf2x16(colours[beside].x), unpackHalf2x16(colours[beside].y).x, rays[beside].w);
+        if (i == 0 && gives) {
+            float dim = F(4, LIGHT, 0) * texelFetch(images[slot(4, 80)], ivec2(0), 0).x * 0.01, all = 0.0;
+            for (uint k = 120; k < 128; k++) {
+                vec3 c = vec3(unpackHalf2x16(colours[k].x), unpackHalf2x16(colours[k].y).x);
+                float w = 1.0 / (grey(c) * dim + 1.0);
+                light += c * w;
+                all += w;
+            }
+            light /= all;
+        }
+    }
+    ivec2 texel = ivec2(corner_of(own) + gl_LocalInvocationID.xy);
+    if (U(5, PASS, 0x2c) != 0) imageStore(ustores[slot(5, 15)], texel, uvec4(pack9995(result.rgb)));
+    else imageStore(stores[slot(5, 14)], texel, vec4(result.rgb, 0.0));
+    imageStore(stores[slot(5, 13)], texel, vec4(result.a, 0.0, 0.0, 0.0));
+    if (i != 0) return;
+    put(11, uvec4(uint(float(moving) * 0.03125), 0, 0, 0));
+    put(12, uvec4(pack9995(light)));
+    const float EACH = uintBitsToFloat(0x39008081u);
+    float over = clamp(1.0 - float(high) * uintBitsToFloat(0x3B808081u) / F(4, WEATHER, 0xacc), 0.0, 1.0);
+    put(10, uvec4(uint(min(float(lit) * EACH, 1.0) * 31.0) << 6 | uint(over * 63.0) | uint(min(float(covered) * EACH, 1.0) * 31.0) << 11));
+}

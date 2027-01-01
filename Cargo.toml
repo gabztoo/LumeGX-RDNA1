@@ -20,9 +20,15 @@ larp-shader = { path = "crates/larp-shader" }
 larp-formats = { path = "crates/larp-formats" }
 larp-pipeline = { path = "crates/larp-pipeline" }
 larp-game = { path = "crates/larp-game" }
+larp-native = { path = "crates/larp-native" }
 larp-tracy = { path = "crates/larp-tracy" }
 larp-net = { path = "crates/larp-net" }
 larp-achievements = { path = "crates/larp-achievements" }
+lgx-gpu = { path = "crates/lgx-gpu" }
+lgx-gpu-common = { path = "crates/lgx-gpu-common" }
+lgx-isa = { path = "crates/lgx-isa" }
+lgx-present = { path = "crates/lgx-present" }
+lgx-vk = { path = "crates/lgx-vk" }
 
 # External crates
 anyhow = "1.0.104"
@@ -83,7 +89,9 @@ lto = "thin"
 # Release with whole-program fat LTO in one codegen unit
 # (`cargo build --profile dist -p larp`, in target\dist), so that the
 # optimiser sees both sides of that line at once. Minutes on one thread: not
-# for everyday builds and tests. No script uses it yet.
+# for everyday builds and tests. The launcher's release build is made with it
+# (`scripts\build-windows.ps1 -Profile Dist -Package larp-launcher`): the same
+# program, about 1.7 MB smaller.
 [profile.dist]
 inherits = "release"
 lto = "fat"

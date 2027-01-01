@@ -1,0 +1,69 @@
+#version 460
+// The bloom's first step: the scene at half its size, by thirteen taps in five squares, each weighted down where it is bright.
+// program: 13407132e21b47a1cb87675d061344a4 64
+// program: 953b14b7b40a940a8a7952100a709fec 64 -DMASK=1
+// sampler: 0x92 0x00c00000 0x18500000 0
+//
+// Against the title's: each square of four taps is summed once and not by the four pixels that touch it; MASK: the lens'
+// share is worked out once a row and a column of the group.
+#include "post.glsl"
+#include "grade.glsl"
+
+layout(local_size_x = 16, local_size_y = 16) in;    // 14 x 14 pixels and a rim
+
+shared vec4 s_tap[256];       // colour * weight, weight: at the pixel's middle
+shared vec4 s_corner[256];    // the same at its first corner
+shared vec3 s_square[256];    // the mean of the four middles around that corner
+#ifdef MASK
+shared vec3 s_row[16], s_column[16];
+#endif
+
+vec4 tap(vec2 at, vec3 luma) {
+    vec3 c = SAMPLE(A, 1, 0, at).rgb;
+    float w = 1.0 / (dot(c, luma) + 1.0);
+    return vec4(w > 0.0 ? c * w : vec3(0.0), w);    // (an infinite colour counts for nothing)
+}
+
+void main() {
+    uvec2 own = gl_LocalInvocationID.xy;
+    uint n = gl_LocalInvocationIndex;
+    ivec2 pixel = ivec2(gl_WorkGroupID.xy * 14 + own) - 1;
+    vec4 size = ROW(A, 4, 1);
+    vec3 luma = WORD(B, 4, 0) * size.w * vec3(0.2125, 0.7154, 0.0721);
+    vec4 t = tap((vec2(pixel) + 0.5) * size.xy, luma), corner = tap(vec2(pixel) * size.xy, luma);
+    s_tap[n] = t;
+    s_corner[n] = corner;
+#ifdef MASK
+    [[branch]] if (n < 16) {
+        vec2 at = (vec2(ivec2(gl_WorkGroupID.xy * 14 + n) - 1) + 0.5) * size.xy;
+        s_row[n] = grade_row(slot(A, 4), 2, texelFetch(IMG(A, 0), ivec2(2, 0), 0).xyz, at.y);
+        s_column[n] = grade_column(slot(A, 4), 2, texelFetch(IMG(A, 0), ivec2(3, 0), 0).xyz, at.x);
+    }
+#endif
+    barrier();
+
+    vec3 square = vec3(0.0);
+    if (own.x > 0 && own.y > 0) {
+        t += s_tap[n - 1] + s_tap[n - 16] + s_tap[n - 17];
+#ifdef MASK
+        square = t.rgb / max(t.w, 1e-30);    // four infinite taps count as nothing, as in the title's
+#else
+        square = t.rgb / t.w;
+#endif
+        s_square[n] = square;
+    }
+    barrier();
+
+    if (own.x > 0 && own.y > 0 && own.x < 15 && own.y < 15) {
+        square += s_square[n + 1] + s_square[n + 16] + s_square[n + 17];
+        corner += s_corner[n + 1] + s_corner[n + 16] + s_corner[n + 17];
+        vec3 c = square * 0.125 + corner.rgb * (0.5 / max(corner.w, 1e-30));
+        bool good = !any(isnan(c)) && !any(isinf(c));
+        c = good ? clamp(c, 0.0, 65535.0) : vec3(0.0);
+#ifdef MASK
+        c *= s_row[own.y] * s_column[own.x];
+#endif
+        vec4 tint = ROW(A, 4, 0);
+        imageStore(OUT(A, 2), pixel, vec4(c * tint.rgb, tint.a));
+    }
+}

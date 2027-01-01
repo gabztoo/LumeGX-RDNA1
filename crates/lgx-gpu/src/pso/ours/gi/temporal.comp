@@ -1,0 +1,182 @@
+#version 460
+// The gathered light of each pixel over time: last frame's four pixels around where it was, those that still fit.
+// program: 53d74826c585f48c414d559079d17b6c 32
+// sampler: 0x92 0xc00000 0x14000000 0x0
+// sampler: 0x92 0xc00000 0x14500000 0x0
+//
+// Cheaper than the title's: the four are weighed as one vector with one division; directions are held against each other
+// without a root; a pixel none of them fits keeps its light untouched and reads no colours; the turn of the view is only
+// worked out where there is a reflection to keep.
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+layout(local_size_x = 8, local_size_y = 4) in;
+
+const uint PASS = 28, CAMERA = 0, VIEW = 27;                                      // table 5
+const uint LIGHT = 23, BEFORE = 38, WEATHER = 123, EXPOSED = 120, MOTION = 65;    // table 4
+#define K(byte) F(5, PASS, byte)
+#define CAM(k) F(5, CAMERA, 4 * (k))
+
+ivec2 px;
+vec2 corner;        // between the four pixels of last frame
+vec4 w = vec4(0.0); // their weights, as a gather gives them: 0 1, 1 1, 1 0, 0 0
+
+void put(uint n, vec4 v) { imageStore(stores[slot(5, n)], px, v); }
+void put(uint n, uint v) { imageStore(ustores[slot(5, n)], px, uvec4(v)); }
+void put(uint n, uint packed_n, bool pack, vec3 v) {
+    if (pack) put(packed_n, pack9995(v));
+    else put(n, vec4(v, 0.0));
+}
+void nothing() {
+    bool pack = U(5, PASS, 0x2c) != 0;
+    if (pack) put(23, 0u), put(20, 0u);
+    else put(22, vec4(0.0)), put(21, vec4(0.0));
+    put(16, vec4(CAM(14)));
+    put(18, vec4(0.0));
+}
+#define GATHER(n, c) textureGather(sampler2D(images[slot(5, n)], samplers[OWN_SAMPLER(1)]), corner, c)
+// A colour of last frame; what does not count is not touched, it may be no number.
+vec3 old(vec4 r, vec4 g, vec4 b, vec4 by) {
+    bvec4 on = greaterThan(by, vec4(0.0));
+    return vec3(dot(mix(vec4(0.0), r, on), by), dot(mix(vec4(0.0), g, on), by), dot(mix(vec4(0.0), b, on), by));
+}
+
+void main() {
+    px = ivec2(gl_GlobalInvocationID.xy);
+    vec2 size = F2(5, PASS, 0x10), unit = F2(5, PASS, 0x18);
+    if (any(greaterThan(vec2(px), size - 1.0))) return;
+    float depth = texelFetch(images[slot(4, 86)], px, 0).x;
+    bool dark = depth == 0.0;
+    if (U(4, WEATHER, 0x9d8) != 0 && U(4, WEATHER, 0x9dc) != 0) dark = dark || texelFetch(uimages[slot(4, 56)], px >> 4, 0).x != 0;
+    if (dark) {
+        nothing();
+        return;
+    }
+    vec2 uv = clamp((vec2(px) + 0.5) * unit, vec2(0.0), vec2(1.0)), ndc = vec2(2.0 * uv.x - 1.0, 1.0 - 2.0 * uv.y);
+    float z = CAM(2) / (CAM(3) + 1.0 - depth);
+    vec3 n = normal12(texelFetch(images[slot(5, 2)], px, 0).rgb);
+    uint about = texelFetch(uimages[slot(5, 6)], px, 0).x, kind = texelFetch(uimages[slot(4, 58)], px, 0).y;
+    vec3 light = texelFetch(images[slot(5, 15)], px, 0).rgb * F(4, LIGHT, 0);
+    float bare = float(bitfieldExtract(about, 4, 3)) * uintBitsToFloat(0x3E124925u), sure = float(about & 15) * uintBitsToFloat(0x3D888889u);
+    bool person = (kind & 3) == 1 || (kind & 7) == 2;
+    uint mine = (kind & 3) == 1 ? 1 : (kind & 7) == 2 ? 2 : (kind & 7) == 3 || (kind & 64) != 0 ? 3 : 0;
+    vec3 away = vec3(CAM(4) * ndc.x + CAM(5) * ndc.y + CAM(6), CAM(7) * ndc.x + CAM(8) * ndc.y + CAM(9), CAM(10) * ndc.x + CAM(11) * ndc.y + CAM(12));
+
+    vec2 was = uv + textureLod(sampler2D(images[slot(4, MOTION)], samplers[OWN_SAMPLER(0)]), uv, 0.0).xy * vec2(CAM(19), CAM(20));
+    vec2 from = size * was - 0.5, was_ndc = vec2(2.0 * was.x - 1.0, 1.0 - 2.0 * was.y);
+    corner = (floor(from) + 1.0) * unit;
+    float keep = 0.0, trust = 1.0, far = 0.0;
+    int frames = 1;
+    if (U(5, PASS, 0x20) != 0 && all(lessThan(abs(was_ndc), vec2(1.0)))) {
+#define NEAREST(t, n, c) textureGather(t(images[slot(5, n)], samplers[OWN_SAMPLER(0)]), corner, c)
+        vec4 d = abs(NEAREST(sampler2D, 1, 0)), a = NEAREST(sampler2D, 14, 0) * 2.0 - 1.0, b = NEAREST(sampler2D, 14, 1) * 2.0 - 1.0;
+        uvec4 state = textureGather(usampler2D(uimages[slot(5, 4)], samplers[OWN_SAMPLER(0)]), corner);
+        far = max(max(d.x, d.y), max(d.z, d.w));
+        // How far the surface itself moved.
+        vec3 p = away * z;
+#define M(k) F(5, VIEW, 0x1a0 + 4 * (k))
+        float over = 1.0 / (M(3) * p.x + M(7) * p.y + M(11) * p.z + M(15));
+        vec2 still = vec2(M(0) * p.x + M(4) * p.y + M(8) * p.z + M(12), -(M(1) * p.x + M(5) * p.y + M(9) * p.z + M(13))) * over * 0.5 + 0.5;
+        float moved = length(was - still), moves = clamp(moved * uintBitsToFloat(0x4479FFFFu), 0.0, 1.0);
+
+        vec2 f = fract(from), g = 1.0 - f;
+        ivec2 i = ivec2(from), e = ivec2(size - 1.0);
+        bvec2 lo = lessThan(uvec2(i), uvec2(e)), hi = lessThan(uvec2(i + 1), uvec2(e));
+        bvec4 there = bvec4(lo.x && hi.y && d.x != 0.0, hi.x && hi.y && d.y != 0.0, hi.x && lo.y && d.z != 0.0, lo.x && lo.y && d.w != 0.0);
+        vec4 off = min(abs(d - z), abs(d + K(0x10c) - z)) / max(z, 1e-5);
+        float strict = moves > 0.5 ? K(0x108) : K(0x7c), turn = K(0x8c);
+        vec4 fits = clamp(1.0 - off * strict, 0.0, 1.0);
+        bvec4 good = equal(state >> 6, uvec4(mine));
+        float clear = 0.0;
+        if (turn > 0.0) {
+            vec4 c = 1.0 - abs(a) - abs(b), t = clamp(-c, 0.0, 1.0);
+            a += mix(t, -t, greaterThanEqual(a, vec4(0.0)));
+            b += mix(t, -t, greaterThanEqual(b, vec4(0.0)));
+            vec4 s = a * a + b * b + c * c, same = a * n.x + b * n.y + c * n.z;
+            good = bvec4(uvec4(good) & uvec4(greaterThanEqual(same * abs(same), 0.5625 * s)));
+            clear = 1.0;
+            if (person) {
+                vec4 v = mix(vec4(0.0), clamp((same * inversesqrt(s) + (0.01 - turn * clamp(moved * 250.0, 0.0, 1.0))) * 100.0, 0.0, 1.0), there);
+                clear = max(max(v.x, v.y), max(v.z, v.w));
+            }
+        }
+        w = mix(vec4(0.0), vec4(g.x, f.x, f.x, g.x) * vec4(f.y, f.y, g.y, g.y) * fits, bvec4(uvec4(good) & uvec4(there)));
+        float sum = dot(w, vec4(1.0));
+        if (sum > 0.0) {
+            w /= sum;
+            int seen = int(dot(w, vec4(state & 15u)) + 0.5) + 1;
+            clear *= 1.0 - 0.5 * moves * dot(w, clamp(off * 64.0, 0.0, 1.0));
+            if (K(0xdc) > 0.0 && (kind & 23) != 3 && (about & 128) == 0 && (kind & 7) != 5) {
+                // Where the light falls apart from last frame's, fewer frames.
+                vec2 h = fract(F2(5, PASS, 0x200) * uv - 0.5);
+                vec4 o = abs(textureGather(sampler2D(images[slot(5, 7)], samplers[OWN_SAMPLER(1)]), uv, 1) - z);
+                o = mix(vec4(0.0), vec4(1.0 - h.x, h.x, h.x, 1.0 - h.x) * vec4(h.y, h.y, 1.0 - h.y, 1.0 - h.y), lessThan(o, vec4(0.05 * max(z, 0.001))));
+                float all = dot(o, vec4(1.0)), open = 1.0;
+                if (all > 0.0) open = clamp(dot(textureGather(sampler2D(images[slot(5, 7)], samplers[OWN_SAMPLER(1)]), uv, 0), o) / all, 0.0, 1.0);
+                open *= open;
+                float change = abs(bare - dot(w, vec4(state >> 4 & 3u)) * uintBitsToFloat(0x3EAAAAABu)) - K(0xbc), slope = 1.0 / (K(0xb8) - K(0xbc));
+                clear *= open * open * clamp(change * (isinf(slope) ? abs(slope) : slope), 0.0, 1.0) * (K(0x208) * (bare - 1.0) + 1.0);
+            }
+            if (person && K(0x190) > 0.0) sure = mix(sure, 1.0, K(0x194));
+            trust = K(0x1e8) * sure;
+            frames = min(int(max(16.0 * clear * trust, 1.0)), seen);
+            keep = 1.0 - 1.0 / float(min(int(person ? U(5, PASS, 0x88) : U(5, PASS, 0x84)), frames));
+            vec3 l = old(GATHER(9, 0), GATHER(9, 1), GATHER(9, 2), w) * F(4, BEFORE, 0);
+            light = unsqueeze(mix(squeeze(light), squeeze(l), keep));
+        }
+    }
+    uint what = texelFetch(uimages[slot(5, 8)], px, 0).y;
+    float back = F(4, LIGHT, 4);
+    put(22, 23, U(5, PASS, 0x2c) != 0, light * back);
+    vec3 s = n / (abs(n.x) + abs(n.y) + abs(n.z));
+    float under = clamp(-s.z, 0.0, 1.0);
+    put(16, vec4((what & 4) != 0 ? -z : z));
+    put(18, vec4(vec2(s.x + (s.x >= 0.0 ? under : -under), s.y + (s.y >= 0.0 ? under : -under)) * 0.5 + 0.5, 0.0, 0.0));
+    put(17, mine << 6 | uint(float(bitfieldExtract(about, 4, 3)) * uintBitsToFloat(0x3EDB6DB8u)) << 4 | uint(min(frames, 15)));
+
+    bool pack = U(4, EXPOSED, 0x2a0) != 0;
+    float much = 0.0, dim = 0.0;
+    if ((what & 12) != 0) {
+        vec3 v = vec3(K(0x150) * was_ndc.x + K(0x154) * was_ndc.y + K(0x158), K(0x160) * was_ndc.x + K(0x164) * was_ndc.y + K(0x168), K(0x170) * was_ndc.x + K(0x174) * was_ndc.y + K(0x178));
+        if (keep > 0.0 && far > 0.0) much = keep * trust * clamp((dot(v, away) * inversesqrt(dot(v, v) * dot(away, away)) - 0.995) * uintBitsToFloat(0x4348000Du), 0.0, 1.0);
+        dim = texelFetch(images[slot(4, 80)], ivec2(0), 0).x * F(4, EXPOSED, 0x90);
+    }
+    // The light along the reflections, mixed where bright things count for less.
+    if ((what & 4) != 0) {
+        vec3 c = texelFetch(images[slot(5, 11)], px, 0).rgb * F(4, LIGHT, 0);
+        if (much > 0.0) {
+            vec3 l = old(GATHER(5, 0), GATHER(5, 1), GATHER(5, 2), w) * F(4, BEFORE, 0);
+            c = mix(c / (grey(c) * dim + 1.0), l / (grey(l) * dim + 1.0), much);
+            c /= 1.0 - grey(c) * dim;
+        }
+        c *= back;
+        put(25, 19, pack, c);
+        put(24, vec4(c, 0.0));
+    }
+    if ((what & 8) != 0) {
+        vec3 c = texelFetch(images[slot(5, 3)], px, 0).rgb * F(4, LIGHT, 0);
+        if (much > 0.0) {
+            vec4 r = GATHER(13, 0), g = GATHER(13, 1), b = GATHER(13, 2), by = mix(vec4(0.0), w, greaterThan(r + g + b, vec4(0.0)));
+            vec3 l = old(r, g, b, by);
+            if (any(greaterThan(l, vec3(0.0)))) {
+                l *= F(4, BEFORE, 0) / dot(by, vec4(1.0));
+                c = mix(c / (grey(c) * dim + 1.0), l / (grey(l) * dim + 1.0), much);
+                c /= 1.0 - grey(c) * dim;
+            }
+        }
+        put(21, 20, pack, c * back);
+    } else if (pack) put(20, 0u);
+    else put(21, vec4(0.0));
+
+    if (((px.x | px.y) & 1) == 0) {
+        const vec3 TO = vec3(uintBitsToFloat(0x3C820821u), uintBitsToFloat(0x3D042108u), uintBitsToFloat(0x3D042108u));
+#define PARTS(v) clamp(vec3((v) & 63, bitfieldExtract(v, 6, 5), bitfieldExtract(v, 11, 5)) * TO, 0.0, 1.0)
+        uint v = texelFetch(uimages[slot(5, 12)], px >> 1, 0).x;
+        vec3 p = PARTS(v);
+        if (clamp(was, vec2(0.0), vec2(1.0)) == was) {
+            v = texelFetch(uimages[slot(5, 10)], ivec2(uvec2(roundEven(0.5 * from))), 0).x;
+            p = clamp(fma(PARTS(v) - p, vec3(keep), p), 0.0, 1.0);
+        }
+        uvec3 q = uvec3(p * vec3(63.0, 31.0, 31.0));
+        imageStore(ustores[slot(5, 26)], px >> 1, uvec4(q.x | q.y << 6 | q.z << 11));
+    }
+}

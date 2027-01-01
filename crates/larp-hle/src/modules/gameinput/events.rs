@@ -82,7 +82,7 @@ impl Clicks {
 
 /// Mouse motion since it was last taken. One word (right in the low half, down in the high), so
 /// that a poll takes both axes of a packet or neither.
-pub(super) struct Motion(AtomicU64);
+pub(crate) struct Motion(AtomicU64);
 
 fn pack(x: i32, y: i32) -> u64 {
     u64::from(y as u32) << 32 | u64::from(x as u32)
@@ -93,18 +93,18 @@ fn unpack(v: u64) -> (i32, i32) {
 }
 
 impl Motion {
-    pub(super) const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Motion(AtomicU64::new(0))
     }
 
-    pub(super) fn add(&self, dx: i32, dy: i32) {
+    pub(crate) fn add(&self, dx: i32, dy: i32) {
         let _ = self.0.fetch_update(Relaxed, Relaxed, |v| {
             let (x, y) = unpack(v);
             Some(pack(x.wrapping_add(dx), y.wrapping_add(dy)))
         });
     }
 
-    pub(super) fn take(&self) -> (i32, i32) {
+    pub(crate) fn take(&self) -> (i32, i32) {
         unpack(self.0.swap(0, Relaxed))
     }
 

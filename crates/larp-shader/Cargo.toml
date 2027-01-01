@@ -51,6 +51,8 @@ syn = { version = "2", features = ["full"] }
 host = ["dep:windows"]
 # Debugging switches (emitted-module dumps and the like).
 diagnostics = []
+# The module as SPIR-V (`emit::bitcode::spirv`), for the Vulkan layer. Not finished.
+spirv = []
 
 [lints]
 workspace = true

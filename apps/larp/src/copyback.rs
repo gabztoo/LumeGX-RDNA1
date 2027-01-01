@@ -34,8 +34,11 @@
 //!   `width * bytes` with nothing between, a block's lie on 256 bytes, so
 //!   the layout gets the block's.
 //!
-//! A buffer the layer cannot make is said and stops the process: there is
-//! no memory of the title's behind these addresses to fall back on.
+//! With no memory for a texture or its buffer the title gets zeros to read
+//! until there is some (`buffers`, whose comment says how). An address the
+//! layer cannot give at all (the card is lost, no memory for the zeros
+//! either) is said and stops the process: there is no memory of the title's
+//! to fall back on.
 //! In diagnostics builds the water's samplers and the query step judge the
 //! buffers they read (`larp_gpu::copyback` `check`); in a release build
 //! no reader is detoured.
@@ -139,6 +142,12 @@ impl At {
 /// `resource`, where the title asked `tex_cpu_address_of_q` for the
 /// texture's memory.
 fn buffer_of(resource: usize, case: Case) -> u64 {
+    if larp_hle::lgx::on() {
+        return match larp_hle::lgx::memory::cpu_view(resource) {
+            Some(address) => address as u64,
+            None => stop(&format!("no address for a texture the CPU reads ({case:?})"), "the Vulkan layer has neither a buffer nor title memory for it"),
+        };
+    }
     match buffers::texture_buffer(resource, case) {
         Ok(address) => address as u64,
         Err(why) => stop(&format!("no readback buffer for a texture the CPU reads by address ({case:?})"), why),
@@ -317,7 +326,9 @@ extern "system" fn query_item_create(item: u64, layout: u64) -> u64 {
 extern "system" fn query_target(_memory: u64, resource: u64) -> u64 {
     let address = buffer_of(resource as usize, Case::QueryTarget);
     #[cfg(feature = "diagnostics")]
-    larp_hle::copyback::check::read_buffer(address as usize);
+    if !larp_hle::lgx::on() {
+        larp_hle::copyback::check::read_buffer(address as usize);
+    }
     address
 }
 
@@ -345,7 +356,19 @@ extern "system" fn copy_from_texture(context: u64, item: u64) -> u64 {
             t.call1(t.c.calls.cmdlist_begin, (context + g.context_begin) as u64);
             list = get::<usize>(context + g.context_list);
         }
-        if buffers::item_copy(list, destination as usize) {
+        if larp_hle::lgx::on() {
+            // lgx: a texture the card writes is copied from its host texture (`larp_hle::lgx::memory`).
+            let texture = get::<usize>(item + 0x30);
+            let resource = if texture == 0 { 0 } else { get::<usize>(texture + 0x20) };
+            if larp_hle::lgx::memory::card_written(resource) {
+                let (level, slice) = (get::<u32>(item + 0x40), get::<u32>(item + 0x44));
+                let (pitch, room) = (get::<u32>(item + 0x58), get::<u32>(item + 0x24));
+                if let Some(rows) = larp_hle::lgx::memory::copyback(list, resource, [level, slice], destination, u64::from(room), pitch) {
+                    lgx_rows().insert(destination, (pitch, rows));
+                    return 0;
+                }
+            }
+        } else if buffers::item_copy(list, destination as usize) {
             return 0;
         }
         let size = u64::from(get::<u32>(item + 0x24));
@@ -356,6 +379,19 @@ extern "system" fn copy_from_texture(context: u64, item: u64) -> u64 {
         method(list, destination, source, size, 0);
     }
     0
+}
+
+/// Under lgx: the row pitch and rows of the blocks a texture the card writes was copied into, by the block's address, which
+/// the title frees and hands out again ([`forget`]).
+static LGX_ROWS: std::sync::Mutex<std::collections::BTreeMap<u64, (u32, u32)>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+fn lgx_rows() -> std::sync::MutexGuard<'static, std::collections::BTreeMap<u64, (u32, u32)>> {
+    LGX_ROWS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The title was given the block at `block` for another item.
+pub(crate) fn forget(block: u64) {
+    lgx_rows().remove(&block);
 }
 
 /// In place of `tex_readback_item_free_copy_dest_q(item)` 0x141F79130: the
@@ -388,10 +424,24 @@ extern "system" fn photo_layout(layout: u64, desc: u64) -> u64 {
     unsafe {
         let init: extern "system" fn(u64, u64) -> u64 = std::mem::transmute(t.f(t.c.calls.linear_layout_init));
         let result = init(layout, desc);
-        if let Some((pitch, rows)) = buffers::item_pitch_and_rows(get::<usize>(desc as usize + 0x10)) {
+        let block = get::<usize>(desc as usize + 0x10);
+        let made = if larp_hle::lgx::on() { lgx_rows().get(&(block as u64)).copied() } else { buffers::item_pitch_and_rows(block) };
+        if let Some((pitch, rows)) = made {
             rows_apart(layout as usize, pitch, rows);
         }
         result
+    }
+}
+
+/// The photo readers' calls of the layout's maker, in the image at `base`. Each reader stands alone: one not placed reads as it
+/// did.
+fn photo_readers(base: usize) {
+    for site in at().c.photo_layouts {
+        // SAFETY: direct calls of this exact image, whose bytes are compared before the write; no title code runs yet.
+        match unsafe { larp_loader::call_site(base + site.rva, &site.bytes, photo_layout as *const () as usize) } {
+            Ok(()) => tracing::debug!("hook: a photo reader's layout at title+{:#x} calls the layer (copies back)", site.rva),
+            Err(e) => tracing::warn!("copies back: a photo reader's layout at title+{:#x} not changed: {e}", site.rva),
+        }
     }
 }
 
@@ -596,6 +646,31 @@ pub fn install(blake3_hex: &str, base: usize) -> Result<(), String> {
         ));
     }
     let _ = AT.set(At { c, base });
+    // lgx: a readback item's block comes from `hooks.rs` `readback_dest` and the title frees it; the water's views are the
+    // layer's buffers (`larp_hle::lgx::memory::cpu_view`).
+    if larp_hle::lgx::on() {
+        let f = &at().c.copy_from_texture;
+        // SAFETY: as below; its entry was compared above.
+        match unsafe { larp_loader::replace(base + f.rva, f.entry, copy_from_texture as *const () as usize) } {
+            Ok(()) => tracing::info!("hook: gctx_copy_from_texture_memory_q at title+{:#x} replaced (copies back, lgx)", f.rva),
+            Err(e) => return Err(format!("gctx_copy_from_texture_memory_q at title+{:#x} not replaced: {e} (copies back, lgx)", f.rva)),
+        }
+        photo_readers(base);
+        if !larp_hle::lgx::memory::water_on() {
+            return Ok(());
+        }
+        // SAFETY: a direct call of this exact image, compared above; no title code runs yet.
+        unsafe { larp_loader::call_site(base + site.rva, &site.bytes, query_target as *const () as usize) }
+            .map_err(|e| format!("the water query step's call at title+{:#x} not changed: {e} (copies back, lgx)", site.rva))?;
+        // (All but the last two: a readback item's copy and its block.)
+        for (name, f, hook) in &replacements[..5] {
+            // SAFETY: as above; its entry was compared.
+            unsafe { larp_loader::replace(base + f.rva, f.entry, *hook) }
+                .map_err(|e| format!("{name} at title+{:#x} not replaced: {e} (copies back, lgx)", f.rva))?;
+        }
+        tracing::info!("hook: the water's textures are read from the layer's buffers (copies back, lgx)");
+        return Ok(());
+    }
     // SAFETY: a direct call of this exact image, compared above; the hook
     // has the called function's signature; no title code runs yet.
     match unsafe { larp_loader::call_site(base + site.rva, &site.bytes, query_target as *const () as usize) } {
@@ -605,14 +680,7 @@ pub fn install(blake3_hex: &str, base: usize) -> Result<(), String> {
         ),
         Err(e) => panic!("the water query step's call at title+{:#x} not changed after it was compared: {e}", site.rva),
     }
-    // Each reader stands alone: one not placed reads as it did.
-    for site in c.photo_layouts {
-        // SAFETY: as above; the call's bytes are compared before the write.
-        match unsafe { larp_loader::call_site(base + site.rva, &site.bytes, photo_layout as *const () as usize) } {
-            Ok(()) => tracing::debug!("hook: a photo reader's layout at title+{:#x} calls the layer (copies back)", site.rva),
-            Err(e) => tracing::warn!("copies back: a photo reader's layout at title+{:#x} not changed: {e}", site.rva),
-        }
-    }
+    photo_readers(base);
     for (name, f, hook) in replacements {
         // SAFETY: the table is for this exact image (its hash), mapped at
         // `base`, its entries compared above, and no title code runs yet.

@@ -1,0 +1,302 @@
+#version 460
+// CS_GeneratePrecisionVolume: for each cell of the view, a quarter of a march cell deep, the most that clouds, fog and lights can
+// be in it; and for each column where each kind first begins. A group is 2 x 2 columns of 8 x 4 cells.
+// program: 999f9e72076f6980499598b624238d7c 32
+// sampler: 0x0 0xc00000 0x14500000 0
+// sampler: 0x180 0xc00000 0x14500000 0
+// sampler: 0x92 0xc00000 0x14000000 0
+// sampler: 0x1b6 0xc00000 0x18500000 0
+// (Two samplers of neighbouring numbers that one block uses are fetched as one, as if their slots were neighbours too: the order
+// keeps those apart.)
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_image_load_formatted : require
+#include "title.glsl"
+layout(local_size_x = 2, local_size_y = 2, local_size_z = 8) in;
+
+layout(set = 0, binding = 0) uniform texture2D images[];
+layout(set = 0, binding = 0) uniform texture3D volumes[];
+layout(set = 0, binding = 0) uniform utexture3D marks[];
+layout(set = 0, binding = 0) uniform textureBuffer colours[];
+layout(set = 0, binding = 0) uniform utextureBuffer lists[];
+layout(set = 0, binding = 0) uniform writeonly image3D pictures[];
+layout(set = 0, binding = 0, r32ui) uniform uimage2D nearest[];
+layout(set = 2, binding = 0) uniform sampler samplers[];
+
+#define FRAME(at) slot(4, (at) / 32)
+#define OWN(at) slot(5, (at) / 32)
+#define WRAPPED samplers[OWN_SAMPLER(0)]
+#define LAYERED samplers[OWN_SAMPLER(1)]
+#define NEAREST samplers[OWN_SAMPLER(2)]
+#define BORDERED samplers[OWN_SAMPLER(3)]
+#define F1(buffer_, at) constantf(buffer_, (at) / 4)
+#define F2(buffer_, at) vec2(F1(buffer_, at), F1(buffer_, (at) + 4))
+#define F3(buffer_, at) vec3(F2(buffer_, at), F1(buffer_, (at) + 8))
+#define F4(buffer_, at) vec4(F2(buffer_, at), F2(buffer_, (at) + 8))
+
+const float FAR = 3.4028235e38;
+float unit(float v) { return clamp(v, 0.0, 1.0); }
+float most(vec3 v) { return max(max(v.x, v.y), v.z); }
+
+// One kind of cloud: how dense at most, where its map has `much`. Its numbers begin at `at`.
+float kind(uint fog, uint at, float much, float height, vec4 noise)
+{
+    if (!(much > 0.0))
+        return 0.0;
+    const float up = unit(fma(height, F1(fog, at + 44), F1(fog, at + 40)));
+    const vec4 shape = mix(F4(fog, at), F4(fog, at + 16), up);
+    float here = mix(F1(fog, at + 60), F1(fog, at + 76), much);
+    here = fma(fma(noise.z, F1(fog, at + 52), noise.w * F1(fog, at + 68)), shape.y, here);
+    here = fma(fma(noise.x, F1(fog, at + 48), noise.y * F1(fog, at + 64)), shape.x, here);
+    here = F1(fog, at + 96) * max(0.0, here * shape.w * unit(much * F1(fog, at + 32)));
+    const float rest = unit(fma(abs(much - here), F1(fog, 0x954), F1(fog, 0x950)));
+    return max(0.0, here * mix(F1(fog, 0x958), F1(fog, 0x95c), rest));
+}
+
+// Local lights, by the marks of 32 slices: at ten places along the cell the light at four corners; its mean by weight, less where
+// many lights meet.
+float lights(uint fog, vec2 uv, vec3 first, vec3 last, float from, float deep)
+{
+    const uint all = FRAME(0xc80), colour = FRAME(0x0a0), voxels = FRAME(0x740);
+    const ivec2 cell = ivec2(uvec2(F2(all, 8) * uv));
+    const float near = F1(all, 16), end = clamp(texelFetch(images[FRAME(0x6c0)], cell, 0).y, F1(OWN(0), 0x34), F1(all, 20)), over = 1.0 / (end - near);
+    uint seen[5] = uint[5](0u, 0u, 0u, 0u, 0u), lit[5] = uint[5](0u, 0u, 0u, 0u, 0u);
+    float squares = 0.0, cubes = 0.0;
+    [[dont_unroll]] for (int n = 0; n < 10; ++n) {
+        const float t = fma(float(n) * 0.1, deep, from), slice = unit((t - near) * over);
+        if (!(slice < 1.0))
+            continue;
+        const int base = int(32.0 * slice) * 6;
+        uint words = texelFetch(marks[voxels], ivec3(cell, base + 5), 0).x & 31u;
+        [[dont_unroll]] while (words != 0u) {
+            const uint word = uint(findLSB(words));
+            words &= words - 1u;
+            uint left = texelFetch(marks[voxels], ivec3(cell, base + int(word)), 0).x, touched = 0u;
+            const uint here = left;
+            [[dont_unroll]] while (left != 0u) {
+                const uint bit = uint(findLSB(left)), id = 32u * word + bit, at = 9u * id;
+                left &= left - 1u;
+#define ROW(n) constants[all].v[at + n]
+                const vec4 place = uintBitsToFloat(ROW(2)), x = uintBitsToFloat(ROW(7)), y = uintBitsToFloat(ROW(8)), z = uintBitsToFloat(ROW(9)), bend = uintBitsToFloat(ROW(10));
+                const uint ways = ROW(3).w;
+                const vec2 falls = unpackHalf2x16(floatBitsToUint(place.w));
+                const float fall_z = unpackHalf2x16(ways).y, strength = 0.003921569 * float(ROW(6).w & 255u);
+                const vec3 tint = texelFetch(colours[colour], int(2u * id)).xyz;
+                const float safe = bend.z != 0.0 ? bend.z : 1.0e-4;
+                const vec2 xs = vec2(first.x, last.x) * t - place.x, ys = vec2(first.y, last.y) * t - place.y;
+                const float dz = first.z * t - place.z;
+                [[unroll]] for (int corner = 0; corner < 4; ++corner) {
+                    const vec3 in_ = fma(vec3(xs[corner & 1]), x.xyz, fma(vec3(ys[corner >> 1]), y.xyz, dz * z.xyz));
+                    const float b = fma(-bend.z, in_.y, fma(bend.y, in_.z, 1.0)), q = (sqrt(fma(b, b, 4.0 * in_.y * safe)) - b) * (0.5 / safe);
+                    const float r = in_.z / fma(q, bend.z, 1.0);
+                    vec3 away = vec3(in_.x / fma(r, bend.x, fma(q, bend.w, 1.0)), q, r);
+                    away = (ways >> 2 & 1u) != 0u ? abs(away) : vec3(length(away));
+                    const vec3 w = vec3(x.w, y.w, z.w), edge = clamp(fma(-away, w, w), 0.0, 1.0);
+                    const vec3 share = min(exp2(log2(edge) * vec3(falls.y, falls.x, fall_z)), 1.0);
+                    const float bright = share.x * share.y * share.z * strength * most(tint);
+                    squares = fma(bright, bright, squares);
+                    cubes = fma(bright * bright, bright, cubes);
+                    if (bright > 0.0)
+                        touched |= 1u << bit;
+                }
+            }
+            [[unroll]] for (uint k = 0u; k < 5u; ++k)
+                if (k == word) {
+                    seen[k] |= here;
+                    lit[k] |= touched;
+                }
+        }
+    }
+    int count = -5, bright = 0;
+    [[unroll]] for (int k = 0; k < 5; ++k) {
+        count += bitCount(seen[k]);
+        bright += bitCount(lit[k]);
+    }
+    return squares > 0.0 ? F1(fog, 0x9f0) * unit(max(1.0, F1(fog, 0x9e0) / float(max(1, count))) * float(bright) * cubes / squares) : 0.0;
+}
+
+// Whether any light's mark is set in the cell of the list of lights.
+bool listed(vec2 uv, float t)
+{
+    const uint ranges = FRAME(0x060), own = OWN(0), tiles = slot(4, 0x120 / 32);
+    const float reach = unpackHalf2x16(texelFetch(lists[ranges], 1024).x).x;
+    const uvec2 range = texelFetch(lists[ranges], int(min(1023u, uint(1024.0 * unit(t / reach))))).xy >> 5;
+    const uint wide = constant(tiles, 0x510 / 4), deep = constant(tiles, 0x514 / 4), size = constant(tiles, 0x518 / 4);
+    const uvec2 tile = uvec2(F2(own, 0x44) * uv) / size;
+    const float end = clamp(texelFetch(images[FRAME(0x6c0)], ivec2(tile), 0).y, min(F1(own, 0x34), reach), max(F1(own, 0x34), reach));
+    const uint cell = deep * (tile.y + tile.x * wide) + min(deep - 1u, uint(float(deep) * unit(t / end)));
+    bool found = false;
+    [[dont_unroll]] for (uint word = range.x; word <= min(range.y, range.x + 255u) && !found; ++word)
+        found = texelFetch(lists[FRAME(0x1c0)], int(13u * cell + 1u + word)).x != 0u;
+    return found;
+}
+
+// Where a ray meets a sphere, as the nearest and furthest of several rays.
+void meet(float a, float b, float c, inout vec2 range)
+{
+    const float d = fma(b, b, -4.0 * a * c);
+    if (a != 0.0 && d >= 0.0) {
+        const float root = sqrt(d), over = 0.5 / a;
+        const vec2 at = vec2(-b - root, root - b) * over;
+        if (at != vec2(-1.0))
+            range = vec2(min(range.x, at.x), max(range.y, at.y));
+    }
+}
+
+void main()
+{
+    const uint fog = FRAME(0xca0), own = OWN(0);
+    const ivec3 column = ivec3(gl_WorkGroupID.xyz * uvec3(2u, 2u, 32u) + uvec3(gl_LocalInvocationID.xy, 4u * gl_LocalInvocationID.z));
+    const float end = texelFetch(images[OWN(0x20)], column.xy, 0).x;
+    const uint ways = constant(fog, 0x9d4 / 4);
+
+    // The rays through the two opposite corners of a cell.
+    const vec2 at = vec2(column.xy), size = F2(fog, 0x9c0), uv = size * (at + 0.5);
+    const vec2 near_ = fma(at * 2.0, vec2(size.x, -size.y), vec2(-1.0, 1.0)), far_ = fma(at * 2.0 + 2.0, vec2(size.x, -size.y), vec2(-1.0, 1.0));
+    const vec3 to_x = vec3(F1(own, 0x10), F1(own, 0x1c), F1(own, 0x28)), to_y = vec3(F1(own, 0x14), F1(own, 0x20), F1(own, 0x2c)), ahead = vec3(F1(own, 0x18), F1(own, 0x24), F1(own, 0x30));
+#define RAY(x, y) fma(to_x, vec3(x), fma(to_y, vec3(y), ahead))
+    const vec3 first = RAY(near_.x, near_.y), last = RAY(far_.x, far_.y), middle = RAY(fma(uv.x, 2.0, -1.0), fma(uv.y, -2.0, 1.0));
+    const vec3 eye = -F3(OWN(0xe0), 0xc0);
+    const float radius = F1(fog, 0x918), low = F1(fog, 0x3e0), scale = F1(fog, 0x3e8);
+    const vec3 centre = vec3(F2(FRAME(0x100), 0x258), -radius);
+    const float deep = F1(fog, 0x9bc) * F1(fog, 0x9c8), reach = F1(fog, 0x9d0);
+
+    // The most of each kind in this part of the column, and where it begins.
+    float clouds = 0.0, haze = 0.0, shade = 0.0, ground = 0.0;
+    vec4 begins = vec4(FAR);
+    bool any_ = false;
+    [[dont_unroll]] for (int step_ = 0; step_ < 4; ++step_) {
+        const float n = float(column.z + step_);
+        const float from = reach * (exp2(deep * n) - 1.0);
+        float result = 0.0;
+        [[branch]] if (from <= end) {
+            any_ = true;
+            const float t = reach * (exp2(deep * (n + 0.5)) - 1.0), to = reach * (exp2(deep * (n + 1.0)) - 1.0);
+            const vec3 place = fma(middle, vec3(t), eye), up = place - centre;
+            const float height = length(up) - radius, part = unit((height - low) * scale);
+            const vec3 a = fma(first, vec3(from), eye), b = fma(last, vec3(to), eye);
+
+            // The ground fog's map is read a little off.
+            vec2 off = vec2(0.0);
+            const float whirl = F1(fog, 0x7bc) * unit(fma(t, F1(fog, 0xa40), F1(fog, 0xa44)));
+            [[branch]] if (whirl > 0.0)
+                off = whirl * (textureLod(sampler3D(volumes[FRAME(0x300)], WRAPPED), fma(place, vec3(F1(fog, 0xa58)), F3(fog, 0x7f0)), 1.0).xy - 0.5);
+
+            // The cell as a box: how high its corners are.
+            const vec3 a2 = (a - centre) * (a - centre), b2 = (b - centre) * (b - centre), least = min(a2, b2), highest = max(a2, b2);
+            const float lowest = sqrt(least.x + least.y + least.z) - radius;
+
+            // The map of clouds at all its corners between the bottom and the top of the clouds.
+            vec4 cover = vec4(0.0);
+            [[branch]] if ((sqrt(highest.x + highest.y + highest.z) - radius - low) * scale > 0.0 && (lowest - low) * scale < 1.0) {
+                const vec4 flat_ = vec4(a2.x, b2.x, a2.x, b2.x) + vec4(a2.yy, b2.yy);
+                const vec4 under = clamp((sqrt(flat_ + a2.z) - radius - low) * scale, 0.0, 1.0), over = clamp((sqrt(flat_ + b2.z) - radius - low) * scale, 0.0, 1.0);
+                const vec4 map = fma(vec4(a.xy, b.xy), vec4(F1(fog, 0x3f0)), vec4(0.5));
+                const uint sheet = FRAME(0x340);
+#define CORNER(where_, h) { const vec4 m = textureLod(sampler3D(volumes[sheet], LAYERED), vec3(where_, h), 0.0); cover = max(cover, h > 0.0 && h < 1.0 ? m : vec4(0.0)); }
+                CORNER(map.xy, under.x)
+                CORNER(map.zy, under.y)
+                CORNER(map.xw, under.z)
+                CORNER(map.zw, under.w)
+                CORNER(map.xy, over.x)
+                CORNER(map.zy, over.y)
+                CORNER(map.xw, over.z)
+                CORNER(map.zw, over.w)
+            }
+
+            // Fog by height alone thins upwards: the lowest corner has the most.
+            const vec4 thin = F4(fog, 0x420), thin2 = F4(fog, 0x430);
+            const float one = unit(fma(thin.x - lowest, thin.y, 1.0)), two = unit(fma(thin2.x - lowest, thin2.y, 1.0));
+            const float fogged = max(0.0, fma(one * one * one, thin.z, thin2.z * (two * two * two)));
+
+            // And so does the ground fog above its map.
+            const vec2 field = F2(fog, 0x210), field_at = F2(fog, 0x220);
+            const vec4 g = fma(vec4(a.x, b.x, a.y, b.y) + off.xxyy, vec4(field.xx, -field.yy), vec4(field_at.xx, 1.0 - field_at.yy));
+            const uint soil = FRAME(0x320);
+            const float foot = -min(a.z, b.z) - off.x, over_soft = 1.0 / (F1(fog, 0xa7c) + 1.0e-7);
+#define GROUND(u, v) { const vec4 m = textureLod(sampler2D(images[soil], BORDERED), vec2(u, v), 0.0); dense = max(dense, unit((foot + m.x) * over_soft) * m.z); }
+            float dense = 0.0;
+            GROUND(g.x, g.z)
+            GROUND(g.y, g.z)
+            GROUND(g.x, g.w)
+            GROUND(g.y, g.w)
+
+            float cloudy = 0.0;
+            [[branch]] if (max(max(cover.x, cover.y), max(cover.z, cover.w)) > 0.0) {
+                const uint rough = FRAME(0xbc0);
+                const vec2 n1 = textureLod(sampler3D(volumes[rough], WRAPPED), fma(place, vec3(F1(fog, 0x960)), F3(fog, 0x7b0)), 0.0).xy;
+                const vec2 n2 = textureLod(sampler3D(volumes[rough], WRAPPED), fma(place, vec3(F1(fog, 0x964)), F3(fog, 0x7c0)), 0.0).xy;
+                const vec4 noise = fma(vec4(n1, n2), vec4(2.0), vec4(-1.0));
+                cloudy = max(max(kind(fog, 0xba0, cover.x, part, noise), kind(fog, 0xc10, cover.y, part, noise)), max(kind(fog, 0xc80, cover.z, part, noise), kind(fog, 0xcf0, cover.w, part, noise)));
+            }
+
+            // The shade below clouds, and the slope of the land it falls on.
+            float shaded = 0.0;
+            const float below = low != 0.0 ? unit(fma(-height, 1.0 / low, 1.0)) : 1.0;
+            const float sheet_above = textureLod(sampler2D(images[FRAME(0x400)], WRAPPED), fma(fma(F2(fog, 0x848), vec2(below), place.xy), vec2(F1(fog, 0x3f0)), vec2(0.5)), 0.0).x;
+            [[branch]] if (sheet_above != 0.0) {
+                shaded = F1(fog, 0xa9c) * (unit(fma(-20.0, part - (F1(fog, 0x83c) - 0.05), 1.0)) * sheet_above);
+                const float slope = F1(fog, 0xab0);
+                [[branch]] if (slope > 0.0 && shaded > 0.0) {
+                    const uint land = FRAME(0x100);
+                    const vec2 on = fma(F2(land, 0x94), place.xy, F2(land, 0xa0)), aside = abs(on - 0.5);
+                    const float inside = unit(-4.0 * (max(aside.x, aside.y) - 0.5));
+                    [[branch]] if (inside > 0.0)
+                        shaded += F1(fog, 0xab4) * (0.25 * shaded * inside) * unit(fma(textureLod(sampler2D(images[FRAME(0xb40)], NEAREST), on, 0.0).x - place.z, 1.0 / slope, 1.0));
+                }
+            }
+
+            clouds = max(clouds, cloudy);
+            haze = max(haze, fogged);
+            shade = max(shade, shaded);
+            ground = max(ground, dense);
+            begins = min(begins, mix(vec4(FAR), vec4(from), greaterThan(vec4(cloudy, fogged, shaded, dense), vec4(0.0))));
+
+            // What counts of it for the march.
+            if ((ways & 4u) != 0u)
+                result = max(0.0, unit(F1(fog, 0x9e4) * cloudy) * F1(fog, 0x9f4));
+            if ((ways & 32u) != 0u) {
+                const float all = most(F3(fog, 0x320)) * fogged;
+                result = max(result, unit(fma(-all, unit(0.005 * t), all) * F1(fog, 0x9ec)) * F1(fog, 0x9fc));
+            }
+            if ((ways & 16u) != 0u)
+                result = max(result, shaded);
+            if ((ways & 8u) != 0u)
+                result = max(result, unit(dense * (fma(t, F1(fog, 0x1f0), F1(fog, 0x1f4)) > 0.0 ? 5.0 : 1.0) * F1(fog, 0x9e8)) * F1(fog, 0x9f8));
+            [[branch]] if ((ways & 1u) != 0u)
+                if (listed(uv, t))
+                    result = unit(result + unit(0.02 * t));
+            [[branch]] if ((ways & 2u) != 0u)
+                result = max(result, lights(fog, uv, first, last, from, to - from));
+        }
+        imageStore(pictures[OWN(0x80)], ivec3(column.xy, column.z + step_), vec4(result));
+    }
+    if (!any_)
+        return;
+
+    // No cloud here: where the sheet of clouds begins for the rays through the column's corners.
+    bool begun = clouds > 0.0;
+    [[branch]] if (!begun) {
+        const vec3 from = eye - centre;
+        const float here = dot(from, from), inner = low + radius, outer = F1(fog, 0x3e4) + radius;
+        vec2 in_ = vec2(FAR, -FAR), out_ = vec2(FAR, -FAR);
+        [[unroll]] for (int n = 0; n < 4; ++n) {
+            const vec3 ray = RAY((n & 1) != 0 ? far_.x : near_.x, n >= 2 ? far_.y : near_.y);
+            const float a = dot(ray, ray), b = 2.0 * dot(from, ray);
+            meet(a, b, fma(-inner, inner, here), in_);
+            meet(a, b, fma(-outer, outer, here), out_);
+        }
+        const vec2 range = in_.x < in_.y ? vec2(min(in_.x, out_.x), max(in_.x, out_.x)) : out_;
+        if (range.x < range.y && range.x <= end && (F1(fog, 0x41c) <= range.x || F1(fog, 0x41c) <= range.y)) {
+            begun = true;
+            begins.x = range.x >= 0.0 ? range.x : range.y;
+        }
+    }
+    [[branch]] if (begun)
+        imageAtomicMin(nearest[OWN(0xc0)], column.xy, floatBitsToUint(begins.x));
+    [[branch]] if (shade > 0.0)
+        imageAtomicMin(nearest[OWN(0x60)], column.xy, floatBitsToUint(begins.z));
+    [[branch]] if (haze > 0.0)
+        imageAtomicMin(nearest[OWN(0xa0)], column.xy, floatBitsToUint(begins.y));
+    [[branch]] if (ground > 0.0)
+        imageAtomicMin(nearest[OWN(0x40)], column.xy, floatBitsToUint(begins.w));
+}

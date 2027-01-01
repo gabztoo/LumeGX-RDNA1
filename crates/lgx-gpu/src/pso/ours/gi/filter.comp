@@ -1,0 +1,194 @@
+#version 460
+// The light a probe of the screen gathered, its 8 x 8 directions, joined with its neighbours' and with last frame's.
+// program: bb91da8af5ff83f4574678b00b51d3be 32
+// sampler: 0x92 0xc00000 0x14500000 0x0
+//
+// Cheaper than the title's: a neighbour too near or too far to count is left at once, before its light is read; its
+// two axes are never built; one division weighs all of it; the 3 x 3 around a direction is only read where last frame's
+// light is there to be held against it, and what is alike for all of a sum is multiplied once, behind it.
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#include "common.glsl"
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform writeonly uimageBuffer writes[];
+
+const uint PASS = 16, CAMERA = 3, FRAME = 28, LIGHT = 23, BEFORE = 38; // tables 5, 5, 4, 4, 4
+const uint PROBES = 35, OLD_PROBES = 4;                                // tables 4, 5
+#define K(byte) F(5, PASS, byte)
+#define CAM(k) F(5, CAMERA, 4 * (k))
+
+shared uint moved[2];
+
+struct Probe { vec2 at; float z; vec3 n; uint bits; };
+Probe probe(uint buffer_slot, uint k) {
+    uint a = reads[buffer_slot].w[k * 3], c = reads[buffer_slot].w[k * 3 + 2];
+    return Probe((vec2(a & 0x1FFFu, bitfieldExtract(a, 13, 13)) + 0.5) * vec2(CAM(19), CAM(20)), uintBitsToFloat(reads[buffer_slot].w[k * 3 + 1]), normal8(c), a);
+}
+vec3 place(vec2 at, float z) {
+    vec2 n = vec2(2.0 * at.x - 1.0, 1.0 - 2.0 * at.y);
+    return z * vec3(CAM(4) * n.x + CAM(5) * n.y + CAM(6), CAM(7) * n.x + CAM(8) * n.y + CAM(9), CAM(10) * n.x + CAM(11) * n.y + CAM(12));
+}
+vec3 old_place(vec2 at, float z) {
+    vec2 n = vec2(2.0 * at.x - 1.0, 1.0 - 2.0 * at.y);
+    return z * vec3(K(0x150) * n.x + K(0x154) * n.y + K(0x158), K(0x160) * n.x + K(0x164) * n.y + K(0x168), K(0x170) * n.x + K(0x174) * n.y + K(0x178));
+}
+
+void main() {
+    uint own = gl_WorkGroupID.x, records = slot(4, PROBES);
+    Probe me = probe(records, own);
+    if (me.z < 0.0) return;
+    uvec2 t = gl_LocalInvocationID.xy, texel = corner_of(own) + t;
+    vec3 d = from_square((vec2(t) + 0.5) * 0.25 - 1.0, me.n), here = place(me.at, me.z);
+    float hit = texelFetch(images[slot(5, 6)], ivec2(texel), 0).x;
+    float deep = 1.0 / max(me.z, 1e-5);
+    uvec2 grid = uvec2(U(4, FRAME, 0x704), U(4, FRAME, 0x708)), at = uvec2(me.bits & 0x1FFFu, bitfieldExtract(me.bits, 13, 13));
+    uint all = grid.x * grid.y, planes = uint(clamp(int(U(5, PASS, 0x1f4)), 0, 16));
+    float exposure = texelFetch(images[slot(4, 80)], ivec2(0), 0).x;
+
+    // Last frame's: the four probes around where this one was.
+    vec4 old = vec4(0.0), old_light = vec4(0.0);   // sums, and their weights in w
+    float old_seen = 0.0, seen_weight = 0.0, old_age = 0.0, age_weight = 0.0;
+    vec2 was = me.at + texelFetch(images[slot(4, 65)], ivec2(at), 0).xy * vec2(CAM(19), CAM(20));
+    ivec2 cell = ivec2(vec2(grid) * was - 0.5);
+    float edge = K(0x70), slope = 1.0 / (1.0 - edge);
+    if (planes > 0) for (uint i = 0; i < 4; i++) {
+        ivec2 c = cell + ivec2(i >> 1, i & 1);
+        if (any(lessThan(c, ivec2(0))) || any(greaterThanEqual(uvec2(c), grid))) continue;
+        uint k = uint(c.y) * grid.x + uint(c.x);
+        for (uint j = 0; j < planes; j++, k += all) {
+            Probe p = probe(slot(5, OLD_PROBES), k);
+            if (p.z < 0.0) break;
+            float z = p.z + K(0x10c), w = clamp(1.0 - 4.0 * deep * min(abs(p.z - me.z), abs(z - me.z)), 0.0, 1.0);
+            if (w > 0.0) {
+                vec2 o = vec2(grid) * (me.at - p.at);
+                float alike = max(dot(p.n, me.n), 0.0), near = w / (0.25 * dot(o, o) + 1.0);
+                old_seen += float(texelFetch(lists[slot(5, 2)], int(k)).x) * w;
+                seen_weight += w;
+                old_age += float(texelFetch(lists[slot(5, 1)], int(k)).x) * (alike * w);
+                age_weight += alike * w;
+                if (j == 0 && (p.bits >> 26 & 1) != 0) {
+                    float a = near * alike;
+                    old_light += vec4(unpack9995(texelFetch(lists[slot(5, 0)], int(k)).x) * a, a);
+                }
+                float up = dot(d, p.n);
+                if (up > 0.0) {
+                    ivec2 q = ivec2(corner_of(k) + min(uvec2(in_square(d, p.n, up) * 4.0 + 4.0), uvec2(7)));
+                    vec3 to = old_place(p.at, z) - here + d * min(hit, texelFetch(images[slot(5, 9)], q, 0).x);
+                    float a = clamp((dot(to, d) * inversesqrt(dot(to, to)) - edge) * slope, 0.0, 1.0) * near;
+                    old += vec4(texelFetch(images[slot(5, 7)], q, 0).rgb * a, a);
+                }
+            }
+            if (int(p.bits) >= 0) break;
+        }
+    }
+    bool known = old.w > 0.0, lit = old_light.w > 0.0;
+    uint age = age_weight > 0.0 ? uint(old_age / age_weight + 0.5) : 0;
+
+    // This frame's: 5 x 5 probes around the first, 3 x 3 around the further ones.
+    float scale = F(4, LIGHT, 0), dim = exposure * K(0x54), curve = scale * dim;
+    vec3 raw = texelFetch(images[slot(5, 8)], ivec2(texel), 0).rgb;
+    vec4 sum = vec4(raw, 1.0) / (grey(raw) * curve + 1.0);
+    vec4 flat_sum = vec4(raw, 1.0);
+    vec3 squares = raw * raw;
+    vec4 light = vec4(0.0);
+    vec3 light_squares = vec3(0.0);
+    vec2 tight = (age == 0 ? 0.0625 : 0.5) * vec2(grid);
+    bool gives = (me.bits >> 26 & 1) != 0, more = int(me.bits) < 0;
+    ivec2 middle = ivec2(at / U(4, FRAME, 0x70c));
+    int wide = own < all ? 2 : 1;
+    vec2 atlas = F2(4, FRAME, 0x714);
+    if (planes > 0) for (int x = -wide; x <= wide; x++) for (int y = -wide; y <= wide; y++) {
+        ivec2 c = middle + ivec2(x, y);
+        if (any(lessThan(c, ivec2(0))) || any(greaterThanEqual(uvec2(c), grid))) continue;
+        uint k = uint(c.y) * grid.x + uint(c.x), last = (x | y) == 0 && more ? planes : 1;
+        for (uint j = 0; j < last; j++, k += all) {
+            Probe p = probe(records, k);
+            if (p.z < 0.0) break;
+            float w = clamp(1.0 - 4.0 * deep * abs(p.z - me.z), 0.0, 1.0);
+            if (w == 0.0) continue;
+            vec2 o = tight * (p.at - me.at);
+            float apart = dot(o, o) + 1.0;
+            if (j == 0 && gives && (p.bits >> 26 & 1) != 0) {
+                vec3 l = unpack9995(texelFetch(lists[slot(5, 5)], int(k)).x) * scale;
+                l /= grey(l) * dim + 1.0;
+                float a = clamp(dot(p.n, me.n), 0.0, 1.0) * w / apart;
+                light += vec4(l * a, a);
+                light_squares += l * l * a;
+            }
+            if (k == own) continue;
+            float up = dot(d, p.n);
+            if (up > 0.0) {
+                vec2 f = in_square(d, p.n, up) * 4.0 + 4.0, corner = vec2(corner_of(k));
+                vec3 l = textureLod(sampler2D(images[slot(5, 8)], samplers[OWN_SAMPLER(0)]), (clamp(f, vec2(0.5), vec2(7.5)) + corner) * atlas, 0.0).rgb;
+                float far = texelFetch(images[slot(5, 6)], ivec2(min(f, vec2(7.0))) + ivec2(corner), 0).x;
+                vec3 to = place(p.at, p.z) - here + d * min(hit, far);
+                float a = clamp((dot(to, d) * inversesqrt(dot(to, to)) - 0.95) * uintBitsToFloat(0x419FFFFEu), 0.0, 1.0) * w / (apart * (grey(l) * curve + 1.0));
+                sum += vec4(l * a, a);
+                vec3 m = l * w;
+                flat_sum += vec4(m, w);
+                squares += l * m;
+            }
+        }
+    }
+    vec3 now = sum.rgb * (scale / sum.w);
+
+    float mix_old = 0.0, held = 0.0;
+    uint length_ = 1;
+    if (U(5, PASS, 0x20) != 0) {
+        length_ = min(U(5, PASS, 0x1c8), age + 1);
+        mix_old = min(K(0x38), 1.0 - 1.0 / float(int(length_)));
+        if (known) {
+            // The title's 3 x 3 takes the middle again and leaves the first texel out, unless from the row over it.
+            vec4 s = flat_sum;
+            vec3 q = squares;
+            ivec2 i = ivec2(t);
+            [[unroll]] for (int x = -1; x <= 1; x++) [[unroll]] for (int y = -1; y <= 1; y++) {
+                ivec2 e = i + ivec2(x, y);
+                if ((uint(e.x) | uint(e.y)) - 1u < 7u) {
+                    vec3 l = texelFetch(images[slot(5, 8)], ivec2(texel) + ivec2(x, y), 0).rgb;
+                    s += vec4(l, 1.0);
+                    q += l * l;
+                }
+            }
+            float one = 1.0 / s.w;
+            vec3 mean = s.rgb * one * scale, off = sqrt(abs(q * one * (scale * scale) - mean * mean));
+            vec3 l = old.rgb * (F(4, BEFORE, 0) / old.w);
+            float seen = exposure * K(0x210) + K(0x214);
+            float jump = abs(squeeze(seen * grey(l)) - squeeze(seen * grey(mean))) - K(0x218) * squeeze(max(seen * grey(off), 0.01));
+            if (jump > 0.0) held = 1.0, l = clamp(l, mean - off, mean + off);
+            now = unsqueeze(mix(squeeze(now), squeeze(l), mix_old));
+        }
+    }
+    moved[gl_LocalInvocationIndex >> 5] = subgroupBallotBitCount(subgroupBallot(held > 0.0));
+    vec3 result = now * F(4, LIGHT, 4);
+    if (U(5, PASS, 0x2c) != 0) imageStore(ustores[slot(5, 14)], ivec2(texel), uvec4(pack9995(result)));
+    else imageStore(stores[slot(5, 13)], ivec2(texel), vec4(result, 0.0));
+    barrier();
+    if (gl_LocalInvocationIndex != 0) return;
+
+    // For the whole probe: how much of it changed, its light and how long it has been there.
+    uint both = moved[0] + moved[1];
+    float changed = 0.0;
+    if (both != 0) {
+        precise float part = clamp(float(both) * 0.015625 * K(0x1d4), 0.0, 1.0) - 0.1;
+        changed = exp2(0.15 * log2(clamp(part * uintBitsToFloat(0x3F8E38E4u), 0.0, 1.0)));
+    }
+    uvec4 state = texelFetch(lists[slot(5, 10)], int(own));
+    uint kind = reads[records].w[own * 3 + 2] >> 24;
+    float other = 0.0;
+    if (seen_weight > 0.0 && (kind & 3) != 1 && (kind & 7) != 2) other = clamp(abs(float(state.x) - old_seen / seen_weight) * uintBitsToFloat(0x3B808081u) * K(0x1e4), 0.0, 1.0);
+    float each = light.w > 0.0 ? 1.0 / light.w : 0.0;
+    vec3 total = light.rgb * each;
+    if (lit) {
+        vec3 l = old_light.rgb * (F(4, BEFORE, 0) / old_light.w);
+        l /= grey(l) * dim + 1.0;
+        // The title divides these by the count of the directions' sums, which the 3 x 3 has raised by three.
+        vec3 mean = light.rgb / (flat_sum.w + 3.0), off = sqrt(abs(light_squares * each - mean * mean));
+        total = mix(total, clamp(l, mean - off, mean + off), exp2(K(0x80) * log2(1.0 - changed)) * mix_old);
+        total /= 1.0 - grey(total) * dim;
+    }
+    state.y = uint(15.0 * other) << 4 | uint(15.0 * changed);
+    imageStore(writes[slot(5, 10)], int(own), state);
+    imageStore(writes[slot(5, 11)], int(own), uvec4(pack9995(total * F(4, LIGHT, 4)), 0, 0, 0));
+    imageStore(writes[slot(5, 12)], int(own), uvec4(max(int((1.0 - max(changed, other)) * float(int(length_))), 1)));
+}

@@ -1,0 +1,67 @@
+#version 460
+// OceanWaveSim:CS_GeneratePowerSpectrum: how high each of 256 x 256 waves of one of three sizes is, by the wind and by a swell.
+// The height is the root of c^2 / (9.81^2 k^4) times three factors of the wave's length and one of its direction.
+// program: b605c9640a88c50e1c04562acad07656 64
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_image_load_formatted : require
+#include "title.glsl"
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(set = 0, binding = 0) uniform texture2D images[];
+layout(set = 0, binding = 0) uniform writeonly image2D pictures[];
+
+#define OWN(at) slot(4, (at) / 32)
+#define F1(at) constantf(own, (at) / 4)
+
+uint mixed(uint a, uint b) { return (a & 0xFFFFFFu) * 0xC083C5u + b; }
+
+// `peak`: the angular speed of the highest waves. All in powers of 2, halved for the root.
+float height(vec2 k, float length_, float peak, float turn, float spread)
+{
+    const float speed2 = 9.81 * length_, ratio2 = peak * peak / speed2;
+    const float off = (inversesqrt(ratio2) - 1.0) * (ratio2 >= 1.0 ? 14.285714 : 11.111111);
+    const float along = clamp(dot(k, vec2(sin(turn), cos(turn))) / length_, 0.0, 1.0);
+    const float share = fma(fma(along * along, 0.63661975, -0.15915494), spread, 0.15915494);
+    return sqrt(share) / (length_ * length_) * exp2(fma(ratio2 * ratio2, -0.9016844, 0.861233 * exp2(-0.7213475 * off * off)));
+}
+
+void main()
+{
+    const uint own = OWN(0x40);
+    const ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    const vec2 noise = vec2(texelFetch(images[OWN(0)], pixel, 0).x, texelFetch(images[OWN(0)], pixel.yx, 0).x), from = vec2(pixel) - 128.0;
+    const uint size = min(constant(own, 1), 3u) % 3u;
+    const int sizes = int(constant(own, 7));
+    const float unit = F1(0x10 + 4 * size);
+
+    const float turn = F1(0x40 + 4 * size), spread = F1(0x50 + 4 * size);
+    vec2 sum = vec2(0.0);
+    [[branch]] if (F1(0x4c) != 0.0 && int(constant(own, 1)) < sizes) {
+        // Where sizes overlap, one wave in four of each.
+        bool kept = true;
+        [[branch]] if (sizes > 1) {
+            const uvec2 a = uvec2(pixel) * 0xC083C5u + 0x3C6EF35Fu;
+            uint x = mixed(a.y, a.x), y = mixed(x, a.y);
+            x ^= x >> 12;
+            y ^= y >> 12;
+            x = mixed(y, x);
+            kept = float(x & 0xFFFFFFu ^ x >> 12) * 5.9604645e-08 >= 0.75;
+        }
+        // Only the lengths that no other size has.
+        const vec3 units = vec3(F1(0x10), F1(0x14), F1(0x18));
+        const vec2 ends = size == 2u ? vec2(max(units.z, 64.0 * units.y), 128.0 * units.z) : size == 1u ? vec2(max(units.y, 51.968 * units.x), 64.0 * units.y) : vec2(max(units.x, 0.0), 51.968 * units.x);
+        const vec2 k = unit * from;
+        const float length_ = length(k);
+        [[branch]] if (kept && length_ != 0.0 && length_ == clamp(length_, ends.x, ends.y))
+            sum = abs(F1(0x3c)) * 0.10193679 * unit * height(k, length_, F1(0x2c), turn, spread) * noise;
+    }
+    [[branch]] if (sizes < 2) {
+        // A swell. The peak and the strength by the reach and the speed of its wind.
+        const float here = F1(0x68) * unit, slow = 1.0 / max(0.001, F1(0x64)), reach = log2(slow * slow * 9.81 * abs(F1(0x60)));
+        const vec2 k = here * from;
+        const float length_ = length(k);
+        [[branch]] if (length_ != 0.0)
+            sum += 0.27568042 * exp2(-0.11 * reach) * here * height(k, length_, 215.73318 * slow * exp2(-0.33333334 * reach), turn, spread) * noise.yx;
+    }
+    imageStore(pictures[OWN(0x20)], pixel, sum.xyxx);
+}

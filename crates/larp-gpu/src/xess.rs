@@ -45,6 +45,8 @@ use windows::core::Interface;
 
 use crate::object::This;
 
+pub mod vulkan;
+
 /// `LARP_XESS_SANITIZE` (default ON): runs a lightweight 1-pass compute shader
 /// before `xessD3D12Execute` that heals NaN/Inf/negative/FP16-overflow HDR texels
 /// so Intel XeSS DP4a's temporal feedback loop cannot blow them up into neon
@@ -445,7 +447,8 @@ type SetLogging = unsafe extern "C" fn(Handle, level: i32, Option<LogCallback>) 
 
 /// The runtime's exports.
 struct Api {
-    create: CreateContext,
+    /// For a D3D12 device ([`CreateContext`]), or for a Vulkan one.
+    create: usize,
     build: BuildPipelines,
     init: Init,
     execute: Execute,
@@ -514,7 +517,7 @@ pub fn prepare() -> Result<String, String> {
     static ANSWER: OnceLock<Result<String, String>> = OnceLock::new();
     // (asked before the host device is made: not answered for good, as
     // the next ask may come once it is)
-    if ANSWER.get().is_none() && crate::host::host().is_none() {
+    if crate::ffx::vulkan().is_none() && ANSWER.get().is_none() && crate::host::host().is_none() {
         return Err("no host D3D12 device yet".to_owned());
     }
     ANSWER.get_or_init(load).clone()
@@ -533,6 +536,10 @@ pub fn loaded() -> bool {
 }
 
 fn load() -> Result<String, String> {
+    // (No D3D12 device is to be made in a run on the Vulkan layer.)
+    if crate::ffx::vulkan().is_some() {
+        return vulkan::load();
+    }
     let host = crate::host::host().ok_or("no host D3D12 device")?;
     let path = library_path()?;
     let (api, version) = open(&host.device, &path)?;
@@ -556,7 +563,7 @@ fn open(device: &ID3D12Device, path: &str) -> Result<(Api, String), String> {
     // `xess_d3d12.h`).
     let api = unsafe {
         Api {
-            create: std::mem::transmute::<usize, CreateContext>(export(module, c"xessD3D12CreateContext")?),
+            create: export(module, c"xessD3D12CreateContext")?,
             build: std::mem::transmute::<usize, BuildPipelines>(export(module, c"xessD3D12BuildPipelines")?),
             init: std::mem::transmute::<usize, Init>(export(module, c"xessD3D12Init")?),
             execute: std::mem::transmute::<usize, Execute>(export(module, c"xessD3D12Execute")?),
@@ -578,7 +585,7 @@ fn open(device: &ID3D12Device, path: &str) -> Result<(Api, String), String> {
     // takes XeSS (an unsupported device or driver is refused at once).
     let mut probe: Handle = std::ptr::null_mut();
     // SAFETY: a live device and an out pointer.
-    let result = unsafe { (api.create)(device.as_raw(), &mut probe) };
+    let result = unsafe { std::mem::transmute::<usize, CreateContext>(api.create)(device.as_raw(), &mut probe) };
     if result < SUCCESS || probe.is_null() {
         return Err(format!("XeSS {version} at {path} takes no context on this card ({})", result_name(result)));
     }
@@ -697,6 +704,15 @@ pub(crate) struct Context {
     quality: i32,
 }
 
+/// On the Vulkan layer a context goes once the card is past the lists that recorded with it (on D3D12 each holds a share).
+impl Drop for Context {
+    fn drop(&mut self) {
+        if let (Some(layer), Some(runtime)) = (vulkan::layer(), self.runtime.take()) {
+            (layer.later)(Box::new(move || drop(runtime)));
+        }
+    }
+}
+
 /// The init flags for the title's create flags, with or without the
 /// title's exposure texture.
 fn init_flags(ffx_flags: u32, exposure_texture: bool) -> u32 {
@@ -721,11 +737,19 @@ fn init_flags(ffx_flags: u32, exposure_texture: bool) -> u32 {
     flags
 }
 
-/// A context of the runtime's on `device`, its messages into the log.
-fn new_runtime(api: &Api, device: &ID3D12Device) -> Result<Runtime, String> {
+/// A context of the runtime's on the run's device, its messages into the log.
+fn new_runtime(api: &Api) -> Result<Runtime, String> {
     let mut handle: Handle = std::ptr::null_mut();
-    // SAFETY: a live device and an out pointer.
-    let result = unsafe { guarded("making its context", api.create as usize, [device.as_raw(), (&raw mut handle).cast(), std::ptr::null(), std::ptr::null()]) };
+    let out = (&raw mut handle).cast::<c_void>().cast_const();
+    let arguments = match vulkan::layer() {
+        Some(layer) => {
+            let [instance, card, device] = (layer.device)().ok_or("no Vulkan device")?.map(|h| h as *const c_void);
+            [instance, card, device, out]
+        }
+        None => [crate::host::host().ok_or("no host device")?.device.as_raw().cast_const(), out, std::ptr::null(), std::ptr::null()],
+    };
+    // SAFETY: a live device and an out pointer, as the function for that kind of device takes them.
+    let result = unsafe { guarded("making its context", api.create, arguments) };
     if result < SUCCESS || handle.is_null() {
         return Err(format!("the runtime refused it ({})", result_name(result)));
     }
@@ -811,10 +835,10 @@ static WARMING: Warming<Runtime> = Warming::new();
 /// shaders compiled there no frame began for up to 38 s, and the title's watchdog ends the game
 /// after 30.
 pub(crate) fn warm() {
-    let (Some(api), Some(host)) = (API.get(), crate::host::host()) else { return };
+    let Some(api) = API.get() else { return };
     WARMING.begin(move || {
         let started = std::time::Instant::now();
-        let runtime = match new_runtime(api, &host.device) {
+        let runtime = match new_runtime(api) {
             Ok(runtime) => runtime,
             Err(why) => {
                 tracing::warn!("XeSS: no context to make its shaders ahead with: {why}");
@@ -853,8 +877,8 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
         REFUSED.fetch_add(1, Relaxed);
         tracing::error!("XeSS: the title's upscaler context was not made: {why}; its dispatches record nothing");
     };
-    let (Some(api), Some(host)) = (API.get(), crate::host::host()) else {
-        refused("no XeSS runtime or host device".to_owned());
+    let Some(api) = API.get() else {
+        refused("no XeSS runtime".to_owned());
         return (ctx, FFX_ERROR);
     };
     let started = std::time::Instant::now();
@@ -862,7 +886,7 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
     let warmed = WARMING.take();
     let waited_ms = started.elapsed().as_millis() as u64;
     let ahead = warmed.is_some();
-    let runtime = match warmed.map_or_else(|| new_runtime(api, &host.device), Ok) {
+    let runtime = match warmed.map_or_else(|| new_runtime(api), Ok) {
         Ok(runtime) => Arc::new(runtime),
         Err(why) => {
             refused(why);
@@ -924,20 +948,8 @@ fn negate_jitter() -> bool {
     *NEGATE.get_or_init(|| std::env::var("LARP_XESS_JITTER").as_deref() == Ok("negate"))
 }
 
-/// Records XeSS into the title's host list where its dispatch stands. Ok:
-/// recorded (the list then holds the context's share); the caller does the
-/// rest a recorded upscale is followed by.
-pub(crate) fn dispatch(
-    ctx: &Context,
-    list: &crate::host::HostList,
-    state: &mut crate::draw::State,
-    d: &Dispatch,
-) -> Result<(), ()> {
-    let _zone = larp_tracy::zone!("upscaler: XeSS execute");
-    let (Some(api), Some(runtime)) = (API.get(), ctx.runtime.as_ref()) else {
-        SKIPPED.fetch_add(1, Relaxed);
-        return Err(());
-    };
+/// Whether the context was made for the sizes of `d`.
+fn fits(ctx: &Context, d: &Dispatch) -> bool {
     if d.upscale != ctx.output || d.render[0] > ctx.max_render[0] || d.render[1] > ctx.max_render[1] {
         SKIPPED.fetch_add(1, Relaxed);
         static SAID: AtomicBool = AtomicBool::new(false);
@@ -952,6 +964,107 @@ pub(crate) fn dispatch(
                 "XeSS: a dispatch asks sizes the context was not made for; nothing recorded (said once; counted)"
             );
         }
+        return false;
+    }
+    true
+}
+
+/// Initialises the context at its first dispatch, when it is known whether the title hands an exposure texture; its init
+/// flags. (`xess_vk_init_params_t` is laid out as D3D12's, with handles where that has pointers.)
+fn initialised(api: &Api, runtime: &Runtime, s: &mut State, ctx: &Context, exposure: bool) -> Result<u32, ()> {
+    if let Some(flags) = s.initialised {
+        return Ok(flags);
+    }
+    let flags = init_flags(ctx.flags, exposure);
+    if s.init_failed == Some(flags) {
+        SKIPPED.fetch_add(1, Relaxed);
+        return Err(());
+    }
+    let params = InitParams {
+        output: ctx.output,
+        quality: ctx.quality,
+        flags,
+        creation_node_mask: 1,
+        visible_node_mask: 1,
+        temp_buffer_heap: std::ptr::null_mut(),
+        buffer_heap_offset: 0,
+        temp_texture_heap: std::ptr::null_mut(),
+        texture_heap_offset: 0,
+        pipeline_library: std::ptr::null_mut(),
+    };
+    let memory = |when| {
+        if vulkan::layer().is_none()
+            && let Some(host) = crate::host::host()
+        {
+            host.log_video_memory(when);
+        }
+    };
+    memory("right before the XeSS context is initialised");
+    // SAFETY: a context the runtime made and parameters alive for
+    // the call.
+    let initialise = || unsafe { guarded("initialising", api.init as usize, [runtime.handle as _, (&raw const params).cast(), std::ptr::null(), std::ptr::null()]) };
+    let result = vulkan::alone(initialise);
+    memory("right after the XeSS context is initialised");
+    if result < SUCCESS {
+        s.init_failed = Some(flags);
+        once_failed("initialising", result);
+        return Err(());
+    }
+    tracing::info!(
+        init_flags = format_args!("{flags:#x}"),
+        exposure_texture = flags & EXPOSURE_SCALE_TEXTURE != 0,
+        auto_exposure = flags & ENABLE_AUTOEXPOSURE != 0,
+        result = %result_name(result),
+        "XeSS: context initialised"
+    );
+    s.initialised = Some(flags);
+    Ok(flags)
+}
+
+/// Tells the context the scale of `d`'s motion vectors and its exposure, where they changed.
+fn scaled(api: &Api, runtime: &Runtime, s: &mut State, d: &Dispatch) -> Result<(), ()> {
+    let scale = [
+        if d.vectors_scale[0] == 0.0 { 1.0 } else { d.vectors_scale[0] },
+        if d.vectors_scale[1] == 0.0 { 1.0 } else { d.vectors_scale[1] },
+    ];
+    if s.velocity_scale != scale {
+        // SAFETY: an initialised context.
+        let result = unsafe { (api.velocity_scale)(runtime.handle, scale[0], scale[1]) };
+        if result < SUCCESS {
+            once_failed("setting the velocity scale", result);
+            return Err(());
+        }
+        s.velocity_scale = scale;
+    }
+    let multiplier =
+        if d.pre_exposure.is_finite() && d.pre_exposure > 0.0 { 1.0 / d.pre_exposure } else { 1.0 };
+    if s.exposure_multiplier != multiplier {
+        // SAFETY: an initialised context.
+        let result = unsafe { (api.exposure_multiplier)(runtime.handle, multiplier) };
+        if result < SUCCESS {
+            once_failed("setting the exposure multiplier", result);
+            return Err(());
+        }
+        s.exposure_multiplier = multiplier;
+    }
+    Ok(())
+}
+
+/// Records XeSS into the title's host list where its dispatch stands. Ok:
+/// recorded (the list then holds the context's share); the caller does the
+/// rest a recorded upscale is followed by.
+pub(crate) fn dispatch(
+    ctx: &Context,
+    list: &crate::host::HostList,
+    state: &mut crate::draw::State,
+    d: &Dispatch,
+) -> Result<(), ()> {
+    let _zone = larp_tracy::zone!("upscaler: XeSS execute");
+    let (Some(api), Some(runtime)) = (API.get(), ctx.runtime.as_ref()) else {
+        SKIPPED.fetch_add(1, Relaxed);
+        return Err(());
+    };
+    if !fits(ctx, d) {
         return Err(());
     }
     let found = (
@@ -977,76 +1090,8 @@ pub(crate) fn dispatch(
     };
     let exposure = crate::dlss::input_resource(list, d.exposure);
     let mut s = runtime.state.lock().unwrap_or_else(|e| e.into_inner());
-    let flags = match s.initialised {
-        Some(flags) => flags,
-        None => {
-            let flags = init_flags(ctx.flags, exposure.is_some());
-            if s.init_failed == Some(flags) {
-                SKIPPED.fetch_add(1, Relaxed);
-                return Err(());
-            }
-            let params = InitParams {
-                output: ctx.output,
-                quality: ctx.quality,
-                flags,
-                creation_node_mask: 1,
-                visible_node_mask: 1,
-                temp_buffer_heap: std::ptr::null_mut(),
-                buffer_heap_offset: 0,
-                temp_texture_heap: std::ptr::null_mut(),
-                texture_heap_offset: 0,
-                pipeline_library: std::ptr::null_mut(),
-            };
-            let memory = |when| {
-                if let Some(host) = crate::host::host() {
-                    host.log_video_memory(when);
-                }
-            };
-            memory("right before the XeSS context is initialised");
-            // SAFETY: a context the runtime made and parameters alive for
-            // the call.
-            let result = unsafe { guarded("initialising", api.init as usize, [runtime.handle as _, (&raw const params).cast(), std::ptr::null(), std::ptr::null()]) };
-            memory("right after the XeSS context is initialised");
-            if result < SUCCESS {
-                s.init_failed = Some(flags);
-                once_failed("initialising", result);
-                return Err(());
-            }
-            tracing::info!(
-                init_flags = format_args!("{flags:#x}"),
-                exposure_texture = flags & EXPOSURE_SCALE_TEXTURE != 0,
-                auto_exposure = flags & ENABLE_AUTOEXPOSURE != 0,
-                result = %result_name(result),
-                "XeSS: context initialised"
-            );
-            s.initialised = Some(flags);
-            flags
-        }
-    };
-    let scale = [
-        if d.vectors_scale[0] == 0.0 { 1.0 } else { d.vectors_scale[0] },
-        if d.vectors_scale[1] == 0.0 { 1.0 } else { d.vectors_scale[1] },
-    ];
-    if s.velocity_scale != scale {
-        // SAFETY: an initialised context.
-        let result = unsafe { (api.velocity_scale)(runtime.handle, scale[0], scale[1]) };
-        if result < SUCCESS {
-            once_failed("setting the velocity scale", result);
-            return Err(());
-        }
-        s.velocity_scale = scale;
-    }
-    let multiplier =
-        if d.pre_exposure.is_finite() && d.pre_exposure > 0.0 { 1.0 / d.pre_exposure } else { 1.0 };
-    if s.exposure_multiplier != multiplier {
-        // SAFETY: an initialised context.
-        let result = unsafe { (api.exposure_multiplier)(runtime.handle, multiplier) };
-        if result < SUCCESS {
-            once_failed("setting the exposure multiplier", result);
-            return Err(());
-        }
-        s.exposure_multiplier = multiplier;
-    }
+    let flags = initialised(api, runtime, &mut s, ctx, exposure.is_some())?;
+    scaled(api, runtime, &mut s, d)?;
     let jitter = if negate_jitter() { [-d.jitter[0], -d.jitter[1]] } else { d.jitter };
     let exposure_texture = if flags & EXPOSURE_SCALE_TEXTURE != 0 {
         match exposure {
@@ -1099,7 +1144,7 @@ pub(crate) fn dispatch(
     crate::cardzones::own(list, "layer: upscaler (XeSS)");
     // SAFETY: an initialised context, an open host list and live host
     // resources in the states the runtime asks.
-    let result = unsafe { guarded("executing", api.execute as usize, [runtime.handle as _, list.list().as_raw(), (&raw const params).cast(), std::ptr::null()]) };
+    let result = unsafe { guarded("executing", api.execute as usize, [runtime.handle as _, list.plain_list().as_raw(), (&raw const params).cast(), std::ptr::null()]) };
     if let Some(clean) = sanitized_color {
         unsafe {
             list.list().ResourceBarrier(&[sanitizer_transition(
@@ -1264,7 +1309,7 @@ mod tests {
         // SAFETY: the runtime's calls on a context it made, parameters alive for each; a list recorded, closed and
         // run, waited for before anything it names is released.
         unsafe {
-            assert!((api.create)(device.as_raw(), &mut handle) >= SUCCESS);
+            assert!(std::mem::transmute::<usize, CreateContext>(api.create)(device.as_raw(), &mut handle) >= SUCCESS);
             assert!((api.build)(handle, std::ptr::null_mut(), true, flags) >= SUCCESS);
             let params = InitParams {
                 output: out,

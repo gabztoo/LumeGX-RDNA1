@@ -74,6 +74,10 @@ impl<'a> Lower<'a> {
     /// a descriptor picked at run time, built in the code, or chosen by
     /// control flow.
     pub(super) fn table_place(&self, src: &Source) -> Option<(u8, u32)> {
+        #[cfg(feature = "spirv")]
+        if crate::emit::vulkan::on() {
+            return None;
+        }
         let Source::Loaded { load, first } = src else {
             return None;
         };

@@ -31,6 +31,7 @@ pub const QUERY_GET_VERSIONS: u64 = 4;
 pub const OVERRIDE_VERSION: u64 = 5;
 pub const QUERY_GET_PROVIDER_VERSION: u64 = 6;
 pub const CREATE_BACKEND_DX12: u64 = 0x0000_0002;
+pub const CREATE_BACKEND_VK: u64 = 0x0000_0003;
 pub const CREATE_UPSCALE: u64 = 0x0001_0000;
 pub const DISPATCH_UPSCALE: u64 = 0x0001_0001;
 pub const QUERY_UPSCALE_JITTER_PHASE_COUNT: u64 = 0x0001_0004;
@@ -216,6 +217,59 @@ pub struct BackendDx12 {
     pub device: *mut c_void,
 }
 
+/// `ffxCreateBackendVKDesc`: the same for a Vulkan device.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct BackendVk {
+    pub header: Header,
+    pub device: usize,
+    pub physical_device: usize,
+    pub get_device_proc_addr: usize,
+}
+
+/// The backend's description, chained to an effect's creation: of the
+/// Vulkan layer's device in a run on it, else of the host's.
+pub enum Backend {
+    Dx12(BackendDx12),
+    Vk(BackendVk),
+}
+
+impl Backend {
+    pub fn header(&mut self) -> &mut Header {
+        match self {
+            Backend::Dx12(b) => &mut b.header,
+            Backend::Vk(b) => &mut b.header,
+        }
+    }
+}
+
+/// What the upscaler needs of the Vulkan layer, in a run on it
+/// ([`on_vulkan`]). No D3D12 device is to be made there.
+pub struct Vulkan {
+    /// The device, its physical device and `vkGetDeviceProcAddr`.
+    pub device: fn() -> Option<[usize; 3]>,
+    /// Runs the call with the title list's command buffer and the title
+    /// textures as the runtime takes them, the last of them writable; or
+    /// says why nothing was recorded.
+    pub record: fn(title_list: usize, textures: &[usize; 7], call: &mut dyn FnMut(*mut c_void, &[Resource; 7])) -> Result<(), &'static str>,
+    /// Runs the closure once the card is done with what was recorded so far.
+    pub later: fn(Box<dyn FnOnce() + Send>),
+    /// A frame was upscaled on `title_list`: its depth and motion vectors, and what the title told of it, for frame
+    /// generation.
+    pub upscaled: fn(title_list: usize, depth_and_vectors: [usize; 2], told: &dyn Fn() -> crate::fsrfg::vulkan::Told),
+}
+
+static VULKAN: OnceLock<Vulkan> = OnceLock::new();
+
+/// The run is on the Vulkan layer, and the runtime is to record there. Before [`prepare`].
+pub fn on_vulkan(layer: Vulkan) {
+    let _ = VULKAN.set(layer);
+}
+
+pub(crate) fn vulkan() -> Option<&'static Vulkan> {
+    VULKAN.get()
+}
+
 /// `ffxQueryDescGetVersions`.
 #[repr(C)]
 struct GetVersions {
@@ -244,7 +298,7 @@ type Dispatch = unsafe extern "C" fn(*mut Context, *const Header) -> u32;
 
 /// Any of the runtime's calls: `ffxCreateContext` has three arguments, the
 /// others two and don't read the third.
-type Call = unsafe extern "C" fn(*mut c_void, *mut c_void, *const c_void) -> u32;
+pub(crate) type Call = unsafe extern "C" fn(*mut c_void, *mut c_void, *const c_void) -> u32;
 
 unsafe extern "C" {
     /// `d3d12ma/thrown.cpp`.
@@ -280,7 +334,7 @@ static RAW: OnceLock<[usize; 5]> = OnceLock::new();
 ///
 /// # Safety
 /// As `call`'s.
-unsafe fn caught(name: &str, call: Call, context: *mut c_void, description: *mut c_void, extra: *const c_void) -> u32 {
+pub(crate) unsafe fn caught(name: &str, call: Call, context: *mut c_void, description: *mut c_void, extra: *const c_void) -> u32 {
     let mut why = [0u8; 256];
     // SAFETY: the caller's; `why` is written within its size.
     let result = unsafe { larp_ffx_call(call, context, description, extra, ERROR, why.as_mut_ptr(), why.len()) };
@@ -339,7 +393,7 @@ pub(crate) unsafe fn create_frame_generation(context: *mut Context, description:
 ///
 /// # Safety
 /// As `call`'s.
-unsafe fn create_in(call: Call, library: usize, context: *mut c_void, description: *mut c_void) -> u32 {
+pub(crate) unsafe fn create_in(call: Call, library: usize, context: *mut c_void, description: *mut c_void) -> u32 {
     if faulted() {
         return ERROR;
     }
@@ -412,17 +466,21 @@ pub fn api() -> Option<&'static Api> {
     API.get()
 }
 
-/// A [`BackendDx12`] for the host device; `None` before the device is made.
-pub fn backend() -> Option<BackendDx12> {
+/// A [`Backend`] for the device of this run; `None` before the device is made.
+pub fn backend() -> Option<Backend> {
+    if let Some(vulkan) = vulkan() {
+        let [device, physical_device, get_device_proc_addr] = (vulkan.device)()?;
+        return Some(Backend::Vk(BackendVk { header: Header::new(CREATE_BACKEND_VK), device, physical_device, get_device_proc_addr }));
+    }
     let host = crate::host::host()?;
-    Some(BackendDx12 { header: Header::new(CREATE_BACKEND_DX12), device: host.device.as_raw() })
+    Some(Backend::Dx12(BackendDx12 { header: Header::new(CREATE_BACKEND_DX12), device: host.device.as_raw() }))
 }
 
-fn wide(s: &str) -> Vec<u16> {
+pub(crate) fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
 }
 
-fn export(module: usize, name: &std::ffi::CStr) -> Result<usize, String> {
+pub(crate) fn export(module: usize, name: &std::ffi::CStr) -> Result<usize, String> {
     use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
     // SAFETY: a loaded module and a terminated name.
     match unsafe { GetProcAddress(module as _, name.as_ptr().cast()) } {
@@ -432,8 +490,12 @@ fn export(module: usize, name: &std::ffi::CStr) -> Result<usize, String> {
 }
 
 /// The versions the runtime offers on the host device for an effect,
-/// newest first as the runtime lists them: (id, name).
+/// newest first as the runtime lists them: (id, name). None on Vulkan,
+/// where a library has one: a context says which ([`provider`]).
 pub fn versions(create_desc_type: u64) -> Vec<(u64, String)> {
+    if vulkan().is_some() {
+        return Vec::new();
+    }
     let (Some(api), Some(host)) = (api(), crate::host::host()) else { return Vec::new() };
     let mut count = 0u64;
     let mut q = GetVersions {
@@ -491,20 +553,38 @@ pub fn prepare() -> Result<String, String> {
     ANSWER.get_or_init(load).clone()
 }
 
+/// The libraries of the Vulkan runtime, each whole in itself: an upscaler
+/// alone goes before FSR 3.1's.
+const VULKAN_LIBRARIES: [&str; 2] = ["amd_fidelityfx_upscaler_vk.dll", "amd_fidelityfx_vk.dll"];
+
+/// The library to load from `folder`, by which of them `is` there.
+fn library(on_vulkan: bool, is: impl Fn(&str) -> bool) -> Result<&'static str, String> {
+    if !on_vulkan {
+        // (Its absence is said as it is loaded.)
+        return Ok("amd_fidelityfx_loader_dx12.dll");
+    }
+    VULKAN_LIBRARIES.into_iter().find(|name| is(name)).ok_or_else(|| format!("no {} there", VULKAN_LIBRARIES.join(" or ")))
+}
+
 fn load() -> Result<String, String> {
     use windows_sys::Win32::System::LibraryLoader::{LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW};
-    crate::host::host().ok_or("no host D3D12 device")?;
+    let on_vulkan = vulkan().is_some();
+    if !on_vulkan {
+        crate::host::host().ok_or("no host D3D12 device")?;
+    }
     let folder = std::env::var("LARP_FSR_PATH")
         .ok()
         .filter(|p| !p.trim().is_empty())
-        .ok_or("LARP_FSR_PATH unset (the folder of amd_fidelityfx_loader_dx12.dll)")?;
-    let path = format!(r"{}\amd_fidelityfx_loader_dx12.dll", folder.trim_end_matches(['\\', '/']));
+        .ok_or("LARP_FSR_PATH unset (the folder of AMD's FidelityFX files)")?;
+    let folder = folder.trim_end_matches(['\\', '/']);
+    let name = library(on_vulkan, |name| std::path::Path::new(folder).join(name).is_file()).map_err(|why| format!("{why}: {folder}"))?;
+    let path = format!(r"{folder}\{name}");
     let w = wide(&path);
     // SAFETY: a terminated path. The altered search finds the effect
     // libraries the loader loads from its own folder.
     let module = unsafe { LoadLibraryExW(w.as_ptr(), std::ptr::null_mut(), LOAD_WITH_ALTERED_SEARCH_PATH) };
     if module.is_null() {
-        return Err(format!("no FidelityFX loader at {path}"));
+        return Err(format!("no FidelityFX library that loads at {path}"));
     }
     let module = module as usize;
     let _ = RAW.set([
@@ -514,6 +594,11 @@ fn load() -> Result<String, String> {
         export(module, c"ffxQuery")?,
         export(module, c"ffxDispatch")?,
     ]);
+    if on_vulkan {
+        crate::upscalerlib::say(vec![path.clone().into()]);
+        let _ = API.set(Api { create, destroy, configure, query, dispatch });
+        return Ok(format!("FidelityFX for Vulkan, {path}"));
+    }
     let beside = |name: &str| std::path::Path::new(&path).with_file_name(name);
     crate::upscalerlib::say(vec![beside("amd_fidelityfx_upscaler_dx12.dll"), beside("amd_fidelityfx_framegeneration_dx12.dll")]);
     let _ = API.set(Api { create, destroy, configure, query, dispatch });
@@ -555,6 +640,17 @@ mod tests {
             assert!(faulted());
             assert_eq!(create_in(fine, own, null, null), ERROR);
         }
+    }
+
+    #[test]
+    fn vulkan_takes_the_upscaler_alone_before_the_older_library() {
+        let of = |files: &'static [&str]| library(true, move |n| files.contains(&n));
+        assert_eq!(of(&["amd_fidelityfx_vk.dll"]), Ok("amd_fidelityfx_vk.dll"));
+        assert_eq!(of(&["amd_fidelityfx_vk.dll", "amd_fidelityfx_upscaler_vk.dll"]), Ok("amd_fidelityfx_upscaler_vk.dll"));
+        assert!(of(&["amd_fidelityfx_loader_dx12.dll"]).is_err(), "DirectX's is no answer there");
+        assert_eq!(library(false, |_| false), Ok("amd_fidelityfx_loader_dx12.dll"));
+        // `ffx_api_vk.h`: the header, then three pointers.
+        assert_eq!((std::mem::offset_of!(BackendVk, device), std::mem::size_of::<BackendVk>()), (0x10, 0x28));
     }
 
     /// Only a fault near address 0, by the library's own code.

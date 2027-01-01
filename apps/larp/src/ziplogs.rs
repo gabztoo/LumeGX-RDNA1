@@ -1,6 +1,12 @@
 //! `larp zip-logs`: bundles the latest logs and settings into a single
 //! compressed `.zip` with the Windows user and computer names stripped out
 //! for safe bug reporting.
+//!
+//! For the launcher's automated upload ([`UPLOAD`]) the play logs are written as columns
+//! ([`crate::cols`]), each checked against its text before it is taken, a session that ended in order is
+//! thinned first ([`crate::logthin`]), and the old logs the intake has already are left out. Of the logs that
+//! mods and other programs wrote in the session a few go along, shortened ([`add_others`]). "Save logs as
+//! ZIP" is the whole plain text, as ever.
 
 use std::fs::{self, File};
 use std::io::Write;
@@ -137,7 +143,7 @@ const LZMA_FROM: usize = 2 << 20;
 /// under Discord's 10 MB and GitHub's 25 MB. Such an entry opens in 7-Zip
 /// and other full unzips, not in Windows' own. The bytes as they are (Store)
 /// when neither makes them smaller.
-fn packed(data: &[u8]) -> Packed {
+fn packed(data: &[u8], lzma_too: bool) -> Packed {
     let mut buf = vec![0u8; zlib_rs::compress_bound(data.len())];
     // Negative window bits: a raw deflate stream, with no zlib header.
     let config = zlib_rs::DeflateConfig {
@@ -150,7 +156,8 @@ fn packed(data: &[u8]) -> Packed {
     {
         best = Packed { method: 8, flags: 0, needs: 20, data: deflated.to_vec() };
     }
-    if best.data.len() > LZMA_FROM
+    if lzma_too
+        && best.data.len() > LZMA_FROM
         && let Some(lzma) = lzma(data)
         && lzma.len() < best.data.len()
     {
@@ -213,8 +220,8 @@ fn add_text_file(entries: &mut Vec<(String, Vec<u8>)>, private: &Private, zip_na
 }
 
 /// Writes a standard ZIP file of `(name, bytes)` entries, each deflated, or
-/// for a large one LZMA, where that makes it smaller ([`packed`]).
-fn write_zip(dest: &Path, entries: &[(String, Vec<u8>)]) -> Result<()> {
+/// for a large one LZMA, where that makes it smaller and `lzma_too` allows it ([`packed`]).
+fn write_zip(dest: &Path, entries: &[(String, Vec<u8>)], lzma_too: bool) -> Result<()> {
     let mut f = File::create(dest).with_context(|| format!("creating {}", dest.display()))?;
     let mut central = Vec::new();
     let mut offset = 0u32;
@@ -223,7 +230,7 @@ fn write_zip(dest: &Path, entries: &[(String, Vec<u8>)]) -> Result<()> {
         let name_bytes = name.as_bytes();
         let crc = zlib_rs::crc32::crc32(0, raw);
         let size = raw.len() as u32;
-        let Packed { method, flags, needs, data } = packed(raw);
+        let Packed { method, flags, needs, data } = packed(raw, lzma_too);
         let packed_size = data.len() as u32;
 
         // Local file header
@@ -322,6 +329,8 @@ struct Places {
     /// ([`built_here`]), which the launcher starts with them in
     /// `%LOCALAPPDATA%\larp` and not in `target`. Never a release's.
     home: Option<PathBuf>,
+    /// The folder of mods that is the Windows user's, for every LumeGX of theirs.
+    users_mods: Option<PathBuf>,
 }
 
 /// Whether a program in `bin` is where cargo made it: cargo marks its folder.
@@ -331,7 +340,8 @@ fn built_here(bin: &Path) -> bool {
 
 /// Whether `name` is a log that LumeGX writes into a `logs` folder: of a
 /// folder that is not the program's own nothing else is taken, whatever lies
-/// there. The zip may be sent without being looked at.
+/// there. In an automated upload these go whole and always; any other is a
+/// mod's or another program's, and goes under the rules of [`add_others`].
 fn own_log(name: &str) -> bool {
     use larp_core::runlog::valid;
     const OWN: [&str; 5] = ["play.log", "play-out.log", "rdnative.log", "rdnative-lost.log", "rdnative-check.log"];
@@ -347,7 +357,7 @@ impl Places {
             .parent()
             .filter(|home| built_here(bin) && *home != root && home.join("logs").join("play.log").is_file())
             .map(Path::to_path_buf);
-        Self { root, bin: bin.to_path_buf(), data, home }
+        Self { root, bin: bin.to_path_buf(), data, home, users_mods: None }
     }
 
     /// The folder the zip goes to.
@@ -357,9 +367,11 @@ impl Places {
     }
 }
 
-/// The files that go into the zip, decoded and redacted.
-fn gather(places: &Places, private: &Private) -> Vec<(String, Vec<u8>)> {
-    let Places { root, bin, data, home } = places;
+/// The files that go into the zip, decoded and redacted. Of the logs, for an automated upload (`own_only`), LumeGX's
+/// ([`own_log`]), and of the others those of this session, few and shortened ([`add_others`]). "Save logs as ZIP" has
+/// every log there.
+fn gather(places: &Places, private: &Private, own_only: bool) -> Vec<(String, Vec<u8>)> {
+    let Places { root, bin, data, home, .. } = places;
     let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
     // Two folders may each have a file of one name: the first, the last runs' own, is taken.
     let mut add_file = |zip_name: String, path: &Path| {
@@ -370,7 +382,7 @@ fn gather(places: &Places, private: &Private) -> Vec<(String, Vec<u8>)> {
 
     // 1. logs\*.log of the last runs
     for of in home.iter().chain([root, bin]) {
-        let all = home.as_ref() != Some(of);
+        let all = !own_only && home.as_ref() != Some(of);
         if let Ok(rd) = fs::read_dir(of.join("logs")) {
             for ent in rd.flatten() {
                 let p = ent.path();
@@ -414,20 +426,297 @@ fn gather(places: &Places, private: &Private) -> Vec<(String, Vec<u8>)> {
             }
         }
     }
+    if own_only {
+        add_others(&mut entries, places, private);
+    }
     entries
+}
+
+/// How many logs of mods and other programs go into an automated upload, and the size of each at most.
+const OTHERS: usize = 5;
+const OTHER_MOST: usize = 100 << 10;
+
+/// Of a larger file no more than this is read: its first and its last bytes.
+const HEAD_READ: u64 = 1 << 20;
+const TAIL_READ: u64 = 4 << 20;
+
+/// Of one kind of line this many are kept, and the last lines whatever their kind.
+const OF_A_KIND: u32 = 3;
+const LAST_LINES: usize = 200;
+
+/// Of a log still too large after that: this much of its start (which mod, which version, what it hooked). The rest is its end.
+const HEAD_KEPT: usize = 20 << 10;
+
+/// In a line of its own where lines are missing between a log's start and its end.
+const CUT: &str = "(cut)\n";
+
+/// Adds the logs that mods and other programs wrote while the session of `entries`' play log ran, or since: they run
+/// with the game, and can show what affected it. An older one says nothing of this session. From the `logs` folders but
+/// the one of a build's home, and from what lies directly in a folder of mods ([`crate::mods::load_mods`]); the newest
+/// [`OTHERS`] of all, each shortened ([`shortened`]). None where the play log does not say when its session began.
+fn add_others(entries: &mut Vec<(String, Vec<u8>)>, places: &Places, private: &Private) {
+    let Some(began) = entries.iter().find(|(name, _)| name == "logs/play.log").and_then(|(_, log)| session_began(log)) else { return };
+    let mut found: Vec<(SystemTime, String, PathBuf)> = Vec::new();
+    let own = [&places.root, &places.bin];
+    let logs = own.into_iter().filter(|of| places.home.as_ref() != Some(*of)).map(|of| ("logs", of.join("logs")));
+    let mods = own.into_iter().map(|of| of.join("mods")).chain(places.users_mods.clone()).map(|folder| ("mods", folder));
+    for (kind, folder) in logs.chain(mods) {
+        for ent in fs::read_dir(folder).into_iter().flatten().flatten() {
+            let (path, name) = (ent.path(), ent.file_name().to_string_lossy().into_owned());
+            let log = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("log")) && !(kind == "logs" && own_log(&name));
+            if log
+                && let Ok(meta) = fs::metadata(&path)
+                && meta.is_file()
+                && let Ok(written) = meta.modified()
+                && written.duration_since(UNIX_EPOCH).is_ok_and(|t| larp_core::runlog::name_at(t.as_secs()) >= began)
+            {
+                found.push((written, format!("{kind}/{name}"), path));
+            }
+        }
+    }
+    found.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let mut left = OTHERS;
+    for (_, name, path) in found {
+        if left == 0 {
+            break;
+        }
+        if !entries.iter().any(|(had, _)| had.eq_ignore_ascii_case(&name))
+            && let Some(text) = other_log(&path, private)
+        {
+            entries.push((name, text.into_bytes()));
+            left -= 1;
+        }
+    }
+}
+
+/// When the session of a play log began, as its run is named: the UTC time ([`larp_core::runlog::name_at`]), and such
+/// names sort by time.
+fn session_began(log: &[u8]) -> Option<String> {
+    let line = log.split(|b| *b == b'\n').find_map(|l| l.strip_prefix(b"run: started "))?;
+    std::str::from_utf8(line.get(..15)?).ok().filter(|run| larp_core::runlog::valid(run)).map(str::to_owned)
+}
+
+/// The log at `path`, redacted and then shortened; none of one that is empty, no text or cannot be read.
+fn other_log(path: &Path, private: &Private) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = File::open(path).ok()?;
+    let size = file.metadata().ok()?.len();
+    let whole = size <= HEAD_READ + TAIL_READ;
+    let mut head = Vec::new();
+    (&mut file).take(if whole { HEAD_READ + TAIL_READ } else { HEAD_READ }).read_to_end(&mut head).ok()?;
+    if head.is_empty() || head.iter().take(4 << 10).any(|b| *b == 0) {
+        return None;
+    }
+    let mut tail = Vec::new();
+    if !whole {
+        // Whole lines only: half a name would not be known for one.
+        head.truncate(head.iter().rposition(|b| *b == b'\n').map_or(0, |at| at + 1));
+        file.seek(SeekFrom::Start(size - TAIL_READ)).ok()?;
+        file.take(TAIL_READ).read_to_end(&mut tail).ok()?;
+        let line = tail.iter().position(|b| *b == b'\n').map_or(tail.len(), |at| at + 1);
+        tail.drain(..line);
+    }
+    let clean = |bytes: &[u8]| private.strip(&decode_text(bytes));
+    Some(shortened(&clean(&head), (!whole).then(|| clean(&tail)).as_deref(), size))
+}
+
+/// What two lines of one kind have in common: `line` with each `0x…` and each run of digits as `#`.
+fn kind_of(line: &str) -> String {
+    let (mut kind, mut rest) = (String::with_capacity(line.len()), line.trim_end());
+    while let Some(c) = rest.chars().next() {
+        let hex = rest.strip_prefix("0x").or_else(|| rest.strip_prefix("0X")).filter(|h| h.starts_with(|c: char| c.is_ascii_hexdigit()));
+        if let Some(hex) = hex {
+            kind.push('#');
+            rest = hex.trim_start_matches(|c: char| c.is_ascii_hexdigit());
+        } else if c.is_ascii_digit() {
+            kind.push('#');
+            rest = rest.trim_start_matches(|c: char| c.is_ascii_digit());
+        } else {
+            kind.push(c);
+            rest = &rest[c.len_utf8()..];
+        }
+    }
+    kind
+}
+
+/// A log of `size` bytes in at most [`OTHER_MOST`]: as it is where it fits. Else the first [`OF_A_KIND`] lines of each
+/// kind and the last [`LAST_LINES`]; and where that is still too much, its start and its end. A first line says so.
+/// `tail`: the end of one whose middle was not read, `head` being its start; the lines counted are those read.
+fn shortened(head: &str, tail: Option<&str>, size: u64) -> String {
+    if tail.is_none() && head.len() <= OTHER_MOST {
+        return head.to_owned();
+    }
+    let lines: Vec<&str> = head.split_inclusive('\n').chain(tail.unwrap_or_default().split_inclusive('\n')).collect();
+    // (Where the lines of the end begin, with what was not read before them.)
+    let gap = tail.map(|_| head.split_inclusive('\n').count());
+    let mut kinds: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
+    let mut kept: Vec<(usize, &str)> = Vec::new();
+    for (i, line) in lines.iter().enumerate() {
+        let seen = kinds.entry(kind_of(line)).or_default();
+        *seen += 1;
+        if *seen <= OF_A_KIND || i + LAST_LINES >= lines.len() {
+            kept.push((i, line));
+        }
+    }
+    // (Room for the first line and for a cut.)
+    let room = OTHER_MOST - 200;
+    let (mut start, mut end) = (kept.len(), kept.len());
+    if kept.iter().map(|(_, l)| l.len()).sum::<usize>() > room {
+        let fits = |lines: &mut dyn Iterator<Item = &(usize, &str)>, most: usize| {
+            let mut sum = 0;
+            lines.take_while(|(_, l)| { sum += l.len(); sum <= most }).count()
+        };
+        start = fits(&mut kept.iter(), HEAD_KEPT);
+        end = kept.len() - fits(&mut kept[start..].iter().rev(), room - HEAD_KEPT);
+    }
+    let mut out = format!("(shortened: {} of {} lines, {size} bytes before)\n", start + kept.len() - end, lines.len());
+    let mut cut = false;
+    for (n, (i, line)) in kept.iter().enumerate() {
+        if (start..end).contains(&n) {
+            continue;
+        }
+        if !cut && (n >= end && end > start || gap.is_some_and(|gap| *i >= gap)) {
+            out.push_str(CUT);
+            cut = true;
+        }
+        out.push_str(line);
+    }
+    if !cut && (end > start || gap.is_some()) {
+        out.push_str(CUT);
+    }
+    out
+}
+
+/// What was learned of the places where the card was lost ([`larp_gpu::losslearned`] writes it), for an upload of a crash
+/// or a freeze alone.
+const LOST_PLACES: &str = "lost-places.txt";
+
+/// How many of its last lines go along: the older ones are mostly when the game was started.
+const LOST_LINES: usize = 5;
+
+/// Its first line, which is what was learned, and the last [`LOST_LINES`]; none of a file with nothing in it.
+fn lost_places(text: &str) -> Option<String> {
+    let (first, rest) = text.trim_start().split_once('\n').unwrap_or((text, ""));
+    let runs: Vec<&str> = rest.lines().filter(|l| !l.trim().is_empty()).collect();
+    let kept = [first.trim_end()].into_iter().chain(runs[runs.len().saturating_sub(LOST_LINES)..].iter().copied());
+    (!first.trim().is_empty()).then(|| kept.map(|l| format!("{l}\n")).collect())
+}
+
+/// Adds that of each title in `data`, the names stripped as in the other files. One that is not there or
+/// cannot be read is left out, and the rest goes without it.
+fn add_lost_places(entries: &mut Vec<(String, Vec<u8>)>, data: &Path, private: &Private) {
+    for title in fs::read_dir(data).into_iter().flatten().flatten() {
+        if let Ok(bytes) = fs::read(title.path().join(LOST_PLACES))
+            && let Some(text) = lost_places(&decode_text(&bytes))
+        {
+            entries.push((format!("data/{}/{LOST_PLACES}", title.file_name().to_string_lossy()), private.strip(&text).into_bytes()));
+        }
+    }
+}
+
+/// Set by the launcher for an automated upload, to `thin` for a session that ended in order, to `crash` for one
+/// that ended in a crash or a freeze ([`LOST_PLACES`] goes along) and to `whole` for any other: the play logs go as columns ([`for_upload`]), and no file as LZMA, which
+/// saves little after that and which Windows' own unzip cannot open.
+const UPLOAD: &str = "LARP_ZIP_UPLOAD";
+
+/// With [`UPLOAD`]: the runs, with commas between, whose old logs (`play-<run>.log`) are left out,
+/// the intake having them.
+const LEFT_OUT: &str = "LARP_ZIP_LEFT_OUT";
+
+/// What a play log is named in the zip once it is written as columns.
+const COLUMNS: &str = ".cols1";
+
+/// A log larger than this is sent as its text, and so is one whose packing and checking takes longer
+/// than [`COLUMNS_TIME`] together with those before it: a slow PC must not work on this for minutes.
+const COLUMNS_MOST: usize = 300 << 20;
+const COLUMNS_TIME: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The run whose kept log `name` is in the zip (`logs/play-<run>.log`).
+fn kept_run(name: &str) -> Option<&str> {
+    name.strip_prefix("logs/play-")?.strip_suffix(".log").filter(|run| larp_core::runlog::valid(run))
+}
+
+/// A log's text, read a line at a time until `end`: past it, an error, which ends a packing or a check.
+struct Until<'a> {
+    text: &'a [u8],
+    end: std::time::Instant,
+    looks: u32,
+}
+
+impl std::io::Read for Until<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.text.read(buf)
+    }
+}
+
+impl std::io::BufRead for Until<'_> {
+    fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+        // (At the first line, and then every few thousand.)
+        self.looks += 1;
+        if self.looks % 4096 == 1 && std::time::Instant::now() > self.end {
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+        Ok(self.text)
+    }
+
+    fn consume(&mut self, n: usize) {
+        self.text = &self.text[n..];
+    }
+}
+
+/// `entries` as an automated upload takes them: without the kept logs of the runs in `left_out`; the
+/// session's log thinned where `thin` says so; and each play log as columns, where the columns give its
+/// text back to the byte (its colour codes apart) within `time`. One that does not stays as its text:
+/// a mistake in the format then costs space and never a log. The names of those that did not.
+fn for_upload(entries: &mut Vec<(String, Vec<u8>)>, thin: bool, left_out: &[&str], time: std::time::Duration) -> Vec<String> {
+    entries.retain(|(name, _)| !kept_run(name).is_some_and(|run| left_out.contains(&run)));
+    let end = std::time::Instant::now() + time;
+    let mut failed = Vec::new();
+    for (name, text) in entries.iter_mut().filter(|(name, _)| name == "logs/play.log" || kept_run(name).is_some()) {
+        // (A kept log is of a run that ended badly: whole.)
+        if thin
+            && name == "logs/play.log"
+            && let Some(thinned) = crate::logthin::thin(text)
+        {
+            *text = thinned;
+        }
+        let read = |text| Until { text, end, looks: 0 };
+        let mut columns = Vec::new();
+        if text.len() <= COLUMNS_MOST && crate::cols::pack(read(text), &mut columns).is_ok() && crate::cols::same(&columns, read(text)) {
+            name.push_str(COLUMNS);
+            *text = columns;
+        } else {
+            failed.push(name.clone());
+        }
+    }
+    failed
 }
 
 pub fn run() -> Result<()> {
     let exe = std::env::current_exe().context("locating larp.exe")?;
     let bin_dir = exe.parent().unwrap_or_else(|| Path::new("."));
-    let places = Places::of(bin_dir, std::env::var_os("LARP_DATA_DIR").map(PathBuf::from));
-    let entries = gather(&places, &Private::of_this_pc());
+    let mut places = Places::of(bin_dir, std::env::var_os("LARP_DATA_DIR").map(PathBuf::from));
+    places.users_mods = crate::mods::users_folder();
+    let upload = std::env::var(UPLOAD).ok().filter(|u| !u.is_empty());
+    // (The launcher starts this at idle priority. Not in Windows' background mode, which also takes the memory's
+    // priority down: with a large log held whole, packing it took ten times as long.)
+    let private = Private::of_this_pc();
+    let mut entries = gather(&places, &private, upload.is_some());
+    if let Some(upload) = &upload {
+        if upload == "crash" {
+            add_lost_places(&mut entries, &places.data, &private);
+        }
+        let left_out = std::env::var(LEFT_OUT).unwrap_or_default();
+        for name in for_upload(&mut entries, upload == "thin", &left_out.split(',').collect::<Vec<_>>(), COLUMNS_TIME) {
+            println!("not as columns: {name}");
+        }
+    }
 
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
     let zip_path = places.out().join(format!("larp-logs-{stamp}.zip"));
-    write_zip(&zip_path, &entries)?;
+    write_zip(&zip_path, &entries, upload.is_none())?;
 
     for (name, _) in &entries {
         println!("in the zip: {name}");
@@ -530,7 +819,11 @@ mod places_tests {
 
     /// The names in the zip, each file holding the path it was written to.
     fn packed(places: &Places) -> Vec<(String, String)> {
-        let mut got: Vec<_> = gather(places, &Private::of(None, None, None))
+        packed_for(places, false)
+    }
+
+    fn packed_for(places: &Places, own_only: bool) -> Vec<(String, String)> {
+        let mut got: Vec<_> = gather(places, &Private::of(None, None, None), own_only)
             .into_iter()
             .map(|(name, text)| (name, String::from_utf8(text).unwrap()))
             .collect();
@@ -584,6 +877,145 @@ mod places_tests {
             let crashes = format!("{data}/data/T/crashes.log");
             assert_eq!(packed(&places), pairs(&[("controls.ini", "Larp/controls.ini"), ("data/T/crashes.log", crashes.as_str()), ("logs/play.log", "Larp/logs/play.log")]));
             assert_eq!(places.out(), root.join("logs"));
+        }
+    }
+
+    /// What was learned of lost cards: its first line and the last five, names stripped, for each title that has it. Never
+    /// among the files every zip has.
+    #[test]
+    fn what_was_learned_of_lost_cards_goes_along_cut_short() {
+        let d = Dir::new("lost");
+        d.put(&["Larp/bin/larp.exe", "Larp/data/T/crashes.log", "Larp/data/U/settings.ini", "Larp/data/V/lost-places.txt/not-a-file"]);
+        let runs: String = (1..=9).map(|n| format!("start {n} boot=1 card=1002:731f on= hand=\r\n")).collect();
+        std::fs::write(d.0.join("Larp/data/T/lost-places.txt"), format!("learned card=1002:731f copies=on C:\\Users\\Maria\\x\r\n{runs}")).unwrap();
+        std::fs::write(d.0.join("Larp/data/U/lost-places.txt"), "").unwrap();
+        let places = Places::of(&d.0.join("Larp/bin"), None);
+        assert!(packed(&places).iter().all(|(name, _)| !name.contains("lost-places")), "not in every zip");
+        let mut entries = Vec::new();
+        super::add_lost_places(&mut entries, &places.data, &Private::of(Some(r"C:\Users\Maria".into()), Some("Maria".into()), None));
+        let last: String = (5..=9).map(|n| format!("start {n} boot=1 card=1002:731f on= hand=\n")).collect();
+        assert_eq!(entries.len(), 1, "an empty one and one that is no file are left out");
+        assert_eq!((entries[0].0.as_str(), String::from_utf8_lossy(&entries[0].1).into_owned()), ("data/T/lost-places.txt", format!("learned card=1002:731f copies=on C:\\Users\\<user>\\x\n{last}")));
+        // Short ones whole, and no line twice.
+        assert_eq!(super::lost_places("learned a\nstart 1\n").as_deref(), Some("learned a\nstart 1\n"));
+        assert_eq!(super::lost_places("learned a").as_deref(), Some("learned a\n"));
+        assert_eq!(super::lost_places(" \n"), None);
+    }
+
+    /// The play log of a session that began on 2026-12-31 at 10:00 UTC.
+    const PLAY: &str = "a line before it\nrun: started 20261231-100000, LumeGX 1.0.18 (commit 0123456789ab)\n";
+    const BEGAN: u64 = 1_798_711_200;
+
+    /// `text` in `file`, last written `after` seconds after the session began.
+    fn write(d: &Dir, file: &str, text: &str, after: i64) {
+        d.put(&[file]);
+        std::fs::write(d.0.join(file), text).unwrap();
+        let at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(BEGAN.checked_add_signed(after).unwrap());
+        std::fs::File::options().write(true).open(d.0.join(file)).unwrap().set_modified(at).unwrap();
+    }
+
+    /// An automated upload has LumeGX's own logs, whatever their time, and those of mods and other programs that were
+    /// written since the session began; "Save logs as ZIP" has them all.
+    #[test]
+    fn an_upload_takes_the_sessions_logs_of_mods_too() {
+        assert_eq!(larp_core::runlog::name_at(BEGAN), "20261231-100000");
+        let d = Dir::new("own");
+        let own = ["play-out.log", "play-20261222-084348.log", "rdnative.log", "rdnative-lost.log", "rdnative-check.log"];
+        d.put(&["Larp/bin/larp.exe", "Larp/data/T/crashes.log", "Larp/controls.ini"]);
+        write(&d, "Larp/logs/play.log", PLAY, 60);
+        for name in own {
+            write(&d, &format!("Larp/logs/{name}"), "own", -86_400);
+        }
+        write(&d, "Larp/logs/SomeMod.log", "in the session", 30);
+        write(&d, "Larp/bin/logs/another.log", "as it began", 0);
+        write(&d, "Larp/logs/larp_dxgi.log", "from before it", -1);
+        write(&d, "Larp/mods/beside.log", "beside its mod", 90);
+        write(&d, "Larp/bin/mods/exe.log", "beside its mod", 90);
+        write(&d, "user/mods/theirs.log", "beside its mod", 90);
+        write(&d, "user/mods/beside.log", "of one name with a newer", 80);
+        write(&d, "Larp/mods/old.log", "from before it", -90);
+        write(&d, "Larp/mods/deeper/more.log", "not looked at", 90);
+        write(&d, "Larp/mods/beside.txt", "no log", 90);
+        write(&d, "Larp/logs/picture.log", "BM\0\0", 90);
+        let mut places = Places::of(&d.0.join("Larp/bin"), None);
+        places.users_mods = Some(d.0.join("user/mods"));
+        let names = |own_only| packed_for(&places, own_only).into_iter().map(|(name, _)| name).collect::<Vec<_>>();
+        let ours = own.iter().chain(&["play.log"]).map(|n| format!("logs/{n}")).chain(["controls.ini".into(), "data/T/crashes.log".into()]);
+        let mut wanted: Vec<String> = ours.chain(["logs/SomeMod.log", "logs/another.log", "mods/beside.log", "mods/exe.log", "mods/theirs.log"].map(String::from)).collect();
+        wanted.sort();
+        assert_eq!(names(true), wanted);
+        assert!(names(false).contains(&"logs/larp_dxgi.log".to_owned()) && names(false).contains(&"logs/picture.log".to_owned()));
+        // With no word of when the session began, LumeGX's own alone.
+        write(&d, "Larp/logs/play.log", "no mark\n", 60);
+        assert!(names(true).iter().all(|n| !n.contains("SomeMod") && !n.contains("another") && !n.starts_with("mods/")));
+    }
+
+    /// The newest five of both folders, and none of LumeGX's own left out for them.
+    #[test]
+    fn an_upload_takes_the_newest_five_of_the_others() {
+        let d = Dir::new("five");
+        d.put(&["Larp/bin/larp.exe"]);
+        write(&d, "Larp/logs/play.log", PLAY, 900);
+        for n in 1..=7 {
+            write(&d, &format!("Larp/{}/m{n}.log", if n % 2 == 0 { "mods" } else { "logs" }), "x", n * 10);
+        }
+        for name in ["play-out.log", "rdnative.log", "play-20261222-084348.log"] {
+            write(&d, &format!("Larp/logs/{name}"), "own", 1);
+        }
+        let got: Vec<String> = packed_for(&Places::of(&d.0.join("Larp/bin"), None), true).into_iter().map(|(n, _)| n).collect();
+        assert_eq!(got, ["logs/m3.log", "logs/m5.log", "logs/m7.log", "logs/play-20261222-084348.log", "logs/play-out.log", "logs/play.log", "logs/rdnative.log", "mods/m4.log", "mods/m6.log"]);
+    }
+
+    /// Of a build made here the folder of its data gives LumeGX's own logs only, an upload's too.
+    #[test]
+    fn a_builds_home_gives_no_log_of_others() {
+        let d = Dir::new("home");
+        d.put(&["target/CACHEDIR.TAG", "target/release/larp.exe", "larp/data/T/settings.ini"]);
+        write(&d, "larp/logs/play.log", PLAY, 60);
+        write(&d, "larp/logs/bank.log", "x", 60);
+        write(&d, "target/logs/SomeMod.log", "x", 60);
+        let got = packed_for(&Places::of(&d.0.join("target/release"), Some(d.0.join("larp/data"))), true);
+        assert_eq!(got.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), ["data/T/settings.ini", "logs/SomeMod.log", "logs/play.log"]);
+    }
+
+    /// One that fits is not touched; a large one keeps its first and its last line and says what is missing; no name
+    /// of the player's is in any, nor half of one where a file was not read whole.
+    #[test]
+    fn a_mods_log_is_shortened_and_names_no_one() {
+        let d = Dir::new("short");
+        let private = Private::of(Some(r"C:\Users\Maria".into()), Some("Maria".into()), Some("MARIAS-PC".into()));
+        let other = |text: &str| {
+            write(&d, "a.log", text, 0);
+            let got = super::other_log(&d.0.join("a.log"), &private).expect("a text");
+            assert!(got.len() <= super::OTHER_MOST && !got.contains("Maria") && !got.contains("MARIAS"), "{} bytes", got.len());
+            got
+        };
+        // 90 KB: as it is.
+        let small: String = (0..).map(|n| format!("hook {n} at 0x{:x}\r\n", n * 77)).scan(0, |sum, l| { *sum += l.len(); (*sum < 90 << 10).then_some(l) }).collect();
+        assert_eq!(other(&small), small);
+        assert_eq!(other(r"loaded C:\Users\Maria\mods\x.dll on MARIAS-PC"), r"loaded C:\Users\<user>\mods\x.dll on <computer>");
+        // Few kinds of line: three of each and the last two hundred.
+        let many: String = (0..9000).map(|n| format!("frame {n} at 0x{n:X} took {}.{} ms\n", n % 40, n % 10)).collect();
+        let got = other(&format!("SomeMod 1.2\n{many}the end\n"));
+        assert!(got.starts_with(&format!("(shortened: 204 of 9002 lines, {} bytes before)\nSomeMod 1.2\nframe 0 at", many.len() + 20)) && got.ends_with("\nthe end\n"), "{}", &got[..200]);
+        assert!(got.contains("frame 2 ") && !got.contains("frame 3 ") && !got.contains("(cut)"));
+        // 3 MB of lines that are all different: its start and its end.
+        let word = |mut n: usize| { let mut w = String::new(); while n > 0 { w.push((b'a' + (n % 26) as u8) as char); n /= 26; } w };
+        let varied = |bytes: usize| { let mut t = "first line\n".to_owned(); let mut n = 1; while t.len() < bytes { t += &format!("{} C:\\Users\\Maria\\{}\n", word(n), "é".repeat(n % 40)); n += 1; } t + "last line" };
+        let got = other(&varied(3 << 20));
+        assert!(got.contains(")\nfirst line\n") && got.ends_with("\nlast line") && got.matches("\n(cut)\n").count() == 1);
+        assert!(got.len() > 90 << 10 && got.find("(cut)").is_some_and(|at| (19 << 10..21 << 10).contains(&at)));
+        // 7 MB, of which the middle is not read.
+        let got = other(&varied(7 << 20));
+        assert!(got.contains(")\nfirst line\n") && got.ends_with("\nlast line") && got.matches("\n(cut)\n").count() == 1);
+        let got = other(&format!("first line\n{}last line\n", "the same each time 12\n".repeat(400_000)));
+        assert!(got.contains("(cut)\n") && got.ends_with("last line\n"));
+        // One line without an end: nothing of it can be kept, and nothing goes wrong.
+        assert!(other(&"Maria ".repeat(1 << 20)).ends_with("(cut)\n"));
+        // No text, or nothing.
+        for bytes in [&b"MZ\0\0"[..], b""] {
+            std::fs::write(d.0.join("a.log"), bytes).unwrap();
+            assert!(super::other_log(&d.0.join("a.log"), &private).is_none());
         }
     }
 
@@ -731,7 +1163,7 @@ mod zip_tests {
             ("logs/debug.log".to_owned(), debug_log.clone()),
         ];
         let path = std::env::temp_dir().join(format!("larp-ziplogs-zip-{}.zip", std::process::id()));
-        write_zip(&path, &entries).expect("the zip written");
+        write_zip(&path, &entries, true).expect("the zip written");
         let zip = std::fs::read(&path).expect("the zip read");
         let _ = std::fs::remove_file(&path);
         assert!(zip.len() < log.len() / 10 + (2 << 20), "{} bytes for {} + {} bytes of logs", zip.len(), log.len(), debug_log.len());
@@ -788,3 +1220,149 @@ mod zip_tests {
     }
 }
 
+#[cfg(test)]
+mod upload_tests {
+    use super::*;
+
+    const TIME: std::time::Duration = std::time::Duration::from_secs(60);
+
+    fn line(second: u32, level: &str, said: &str) -> String {
+        format!("\u{1b}[2m2026-12-2{}T{:02}:{:02}:{:02}.{:06}Z\u{1b}[0m {level:>5} {said}\n", 8 + second / 3600, (23 + second / 3600) % 24, second / 60 % 60, second % 60, second * 7 % 1000)
+    }
+
+    /// Ten minutes across midnight: three lines a second that say little, a speed a second, a warning now and then.
+    fn session() -> String {
+        let mut log = "run: started 20261228-230000, LumeGX 1.0.17 (commit 0123456789ab)\n".to_owned();
+        for s in 3300..3900u32 {
+            for busy in ["larp_gpu::tabledirect: descriptor tables bound by offset: 0 of", "larp_gpu::submitwork: submission work per submission: 0.5 ms,", "larp_gpu::host: indirect mesh dispatches"] {
+                log += &line(s, "INFO", &format!("{busy} {}", s % 5));
+            }
+            log += &line(s, "INFO", &format!("larp_gpu::host: {}.3 fps, 16.7 ms/frame (1.2 ms preparing), 2400 draws/frame", 50 + s % 9));
+            if s % 10 == 0 {
+                log += &line(s, "WARN", &format!("larp_gpu::regions: title memory read inside a buffer the GPU owns {s}"));
+                log += &line(s, "ERROR", "larp_gpu::draw: dispatch: dropped, no host pipeline");
+            }
+        }
+        log
+    }
+
+    fn entries() -> Vec<(String, Vec<u8>)> {
+        let old = |run: &str| (format!("logs/play-{run}.log"), format!("run: started {run}, LumeGX\n{}", line(1, "INFO", "larp: an old run")).into_bytes());
+        vec![
+            ("logs/play.log".to_owned(), session().into_bytes()),
+            old("20261225-201010"),
+            old("20261225-234057"),
+            ("logs/play-out.log".to_owned(), b"what the game printed\n".to_vec()),
+            ("data/T/crashes.log".to_owned(), b"unix time 1, process 2\n".to_vec()),
+        ]
+    }
+
+    /// The text of a play log of `entries`, from its columns.
+    fn text(entries: &[(String, Vec<u8>)], name: &str) -> String {
+        let columns = &entries.iter().find(|(n, _)| n == name).unwrap_or_else(|| panic!("no {name}")).1;
+        let mut text = Vec::new();
+        crate::cols::read(columns, &mut text).expect("columns");
+        String::from_utf8(text).unwrap()
+    }
+
+    fn plain(text: &str) -> String {
+        text.replace("\u{1b}[2m", "").replace("\u{1b}[0m", "")
+    }
+
+    fn count(log: &str, words: &str) -> usize {
+        log.lines().filter(|l| l.contains(words)).count()
+    }
+
+    /// A crash goes whole: every line of every play log comes back from its columns, and the other files are as they were.
+    #[test]
+    fn an_upload_of_a_crash_has_every_line_as_columns() {
+        let (before, mut after) = (entries(), entries());
+        assert!(for_upload(&mut after, false, &[], TIME).is_empty());
+        let names: Vec<&str> = after.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, ["logs/play.log.cols1", "logs/play-20261225-201010.log.cols1", "logs/play-20261225-234057.log.cols1", "logs/play-out.log", "data/T/crashes.log"]);
+        for (was, now) in before.iter().zip(&after) {
+            match now.0.strip_suffix(COLUMNS) {
+                Some(_) => assert_eq!(text(&after, &now.0), plain(&String::from_utf8_lossy(&was.1)), "{}", now.0),
+                None => assert_eq!(was, now),
+            }
+        }
+        // Far smaller once deflated, which is what it is for.
+        let (text, columns) = (packed(&before[0].1, false).data.len(), packed(&after[0].1, false).data.len());
+        assert!(columns * 2 < text, "{columns} of {text}");
+    }
+
+    /// A session that ended in order is thinned, with every warning, error and speed still there; the kept logs of bad endings are not.
+    #[test]
+    fn an_upload_of_a_session_is_thinned_and_keeps_what_matters() {
+        let (before, mut after) = (entries(), entries());
+        assert!(for_upload(&mut after, true, &[], TIME).is_empty());
+        let (whole, thinned) = (plain(&String::from_utf8_lossy(&before[0].1)), text(&after, "logs/play.log.cols1"));
+        assert!(thinned.starts_with("log thinned for upload: ") && thinned.len() * 2 < whole.len());
+        for words in [" WARN ", "ERROR ", " fps, ", "run: started"] {
+            assert!(count(&whole, words) > 0 && count(&thinned, words) == count(&whole, words), "{words}");
+        }
+        assert!(count(&thinned, "descriptor tables bound") < count(&whole, "descriptor tables bound") / 3);
+        assert_eq!(text(&after, "logs/play-20261225-201010.log.cols1"), plain(&String::from_utf8_lossy(&before[1].1)));
+    }
+
+    #[test]
+    fn an_old_log_the_intake_has_is_left_out() {
+        let mut after = entries();
+        for_upload(&mut after, false, &["20261225-201010", "", "play", "20260101-000000"], TIME);
+        let names: Vec<&str> = after.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, ["logs/play.log.cols1", "logs/play-20261225-234057.log.cols1", "logs/play-out.log", "data/T/crashes.log"]);
+    }
+
+    /// Too large, or out of time: the text itself, and said. No log is lost to the format.
+    #[test]
+    fn a_log_that_cannot_go_as_columns_goes_as_its_text() {
+        let (before, mut after) = (entries(), entries());
+        let failed = for_upload(&mut after, false, &[], std::time::Duration::ZERO);
+        assert_eq!(failed, ["logs/play.log", "logs/play-20261225-201010.log", "logs/play-20261225-234057.log"]);
+        assert_eq!(after, before);
+        // Out of time in the middle of a long one: the same.
+        let mut long = vec![("logs/play.log".to_owned(), session().repeat(40).into_bytes())];
+        assert_eq!(for_upload(&mut long, false, &[], std::time::Duration::from_micros(300)), ["logs/play.log"]);
+        assert!(long[0].1.starts_with(b"run: started "));
+    }
+
+    /// What a log may hold: nothing, no line break at its end, a line cut off, the format's own marks, a time that cannot be.
+    #[test]
+    fn any_text_comes_back_from_its_columns() {
+        let whole = session();
+        let cut = &whole[..whole.len() - 40];
+        let odd = ["", "\n", "no line break at the end", "\u{1}\u{2}\u{3}\u{4}\u{5} marks 5a\n", "2026-12-28T25:61:61.000000Z  INFO a time that cannot be\n", "9".repeat(5000).as_str(), cut, "\r\n\r\n", "é 1.5 １２３ ٣\n"].map(str::to_owned);
+        for log in odd {
+            let mut one = vec![("logs/play.log".to_owned(), log.clone().into_bytes())];
+            assert!(for_upload(&mut one, false, &[], TIME).is_empty(), "{log:?}");
+            assert_eq!(text(&one, "logs/play.log.cols1"), plain(&log), "{:?}", &log[..log.len().min(60)]);
+        }
+        // Bytes that are no text at all, and every way of cutting a log short.
+        let mut seed = 0x9E37_79B9u32;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        const MARKS: &[u8] = b"0123456789.\n\x1b[m;:TZ- \x01\x03\x05a";
+        for round in 0..3000 {
+            let junk: Vec<u8> = (0..next() % 200).map(|_| if round % 2 == 0 { next() as u8 } else { MARKS[next() as usize % MARKS.len()] }).collect();
+            let mut columns = Vec::new();
+            crate::cols::pack(&junk[..], &mut columns).unwrap();
+            assert!(crate::cols::same(&columns, &junk[..]), "{junk:?}");
+            // (Columns that are junk themselves are refused or read, never a panic.)
+            let _ = crate::cols::read(&junk, &mut Vec::new());
+        }
+        for end in (0..whole.len()).step_by(997) {
+            let mut columns = Vec::new();
+            crate::cols::pack(&whole.as_bytes()[..end], &mut columns).unwrap();
+            assert!(crate::cols::same(&columns, &whole.as_bytes()[..end]), "{end}");
+        }
+        // The check does tell a difference.
+        let mut columns = Vec::new();
+        crate::cols::pack(whole.as_bytes(), &mut columns).unwrap();
+        assert!(!crate::cols::same(&columns, whole.replacen("50.3 fps", "51.3 fps", 1).as_bytes()));
+        assert!(!crate::cols::same(&columns, cut.as_bytes()));
+    }
+}

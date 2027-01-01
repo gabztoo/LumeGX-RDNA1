@@ -43,12 +43,12 @@ const MENU_SECTION: &str = "menu";
 const CONTROLS_SECTION: &str = "controls";
 
 /// Keys that are never exported and never imported: the memory budgets, which depend on the machine's
-/// card and memory; the menus' language and the output size, the player's own and their monitor's
+/// card and memory; `managed_loading`, for processors with few threads; the menus' language and the output size, the player's own and their monitor's
 /// (a shared file would put someone else's on them).
-const EXCLUDED: &[&str] = &["stream_budget", "card_budget", "fg_present_queue", "tearing", "texture_memory", "language", "resolution"];
+const EXCLUDED: &[&str] = &["stream_budget", "card_budget", "fg_present_queue", "tearing", "texture_memory", "managed_loading", "language", "resolution"];
 /// The options of `settings.ini` among them.
 #[cfg(test)]
-const PERSONAL: &[&str] = &["texture_memory", "language", "resolution"];
+const PERSONAL: &[&str] = &["texture_memory", "managed_loading", "language", "resolution"];
 
 /// Whether `key` is machine-specific: by name, or by looking like a folder,
 /// a path, a library or a device.
@@ -358,7 +358,7 @@ impl Outcome {
 }
 
 /// Whether a start option's change waits for the next start: not the display
-/// mode (set at once, as Alt+Enter does), not the panels' (read at their next
+/// mode (set at once, as Alt+Enter does), not the performance panel, not the panels' (read at their next
 /// painting), and not live DualSense controls (`ds_trigger_strength`,
 /// `ds_lightbar`, `haptics_gain`, or `ds_haptics` while the mixer hook is active).
 fn start_needs_restart(key: &str) -> bool {
@@ -366,7 +366,7 @@ fn start_needs_restart(key: &str) -> bool {
 }
 
 fn start_needs_restart_with_haptics(key: &str, haptics_live: bool) -> bool {
-    !matches!(key, "display_mode" | "ds_trigger_strength" | "ds_lightbar" | "haptics_gain")
+    !matches!(key, "display_mode" | "perf_overlay" | "ds_trigger_strength" | "ds_lightbar" | "haptics_gain")
         && !key.starts_with("panel_")
         && !(key == "ds_haptics" && haptics_live)
 }
@@ -953,6 +953,7 @@ mod tests {
     #[test]
     fn panels_and_the_display_mode_do_not_ask_for_a_restart() {
         assert!(!start_needs_restart("display_mode"));
+        assert!(!start_needs_restart("perf_overlay"));
         assert!(!start_needs_restart("ds_trigger_strength"));
         assert!(!start_needs_restart("panel_shown"));
         assert!(!start_needs_restart("panel_anything"));

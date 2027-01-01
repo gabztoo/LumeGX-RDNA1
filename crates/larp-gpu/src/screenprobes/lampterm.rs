@@ -44,7 +44,10 @@ pub(super) const fn tests_list() -> &'static str {
 
 /// Whether the views of a dispatch of `hash` are wanted.
 pub(super) fn watched(hash: &str) -> bool {
-    lamp_term() && hash.starts_with(LIST)
+    lamp_term() && touches(hash)
+}
+pub(super) fn touches(hash: &str) -> bool {
+    hash.starts_with(LIST)
 }
 
 /// The light list a dispatch binds, kept weakly; true where `hash` is its program.

@@ -600,7 +600,8 @@ fn run(
 pub fn status() -> String {
     let first = first_status();
     let ours = matches!(crate::dlss::upscaler(), crate::dlss::DLSS | crate::dlss::XESS | crate::dlss::FSR);
-    if more() > 0.0 && ours && GIVEN_UP.get().is_none() {
+    // (The second pass is the D3D12 layer's.)
+    if more() > 0.0 && ours && crate::ffx::vulkan().is_none() && GIVEN_UP.get().is_none() {
         return format!("{first} {}", larp_core::i18n::text("status.sharpen_more"));
     }
     first

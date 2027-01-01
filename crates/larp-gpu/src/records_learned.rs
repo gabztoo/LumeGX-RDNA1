@@ -27,7 +27,7 @@ static LEARNED: OnceLock<Vec<u64>> = OnceLock::new();
 /// first pipeline is made) and writes the programs of later removals there.
 pub fn use_dir(dir: &Path) {
     let path = dir.join(FILE);
-    let mut learned = parse(&std::fs::read_to_string(&path).unwrap_or_default());
+    let mut learned = read(&path);
     learned.sort_unstable();
     learned.dedup();
     if !learned.is_empty() {
@@ -109,10 +109,16 @@ fn parse(text: &str) -> Vec<u64> {
         .collect()
 }
 
+/// The programs the learned list at `path` names; none without a list. A line that is no text costs itself alone.
+pub(crate) fn read(path: &Path) -> Vec<u64> {
+    parse(&String::from_utf8_lossy(&std::fs::read(path).unwrap_or_default()))
+}
+
 /// Appends to the learned list at `path` the programs of `programs` it does not name yet, once
-/// each: their names (by commas) and whether they were written; none if none is new.
-fn note_new(path: &Path, programs: &[u64]) -> Option<(String, std::io::Result<()>)> {
-    let known = parse(&std::fs::read_to_string(path).unwrap_or_default());
+/// each: their names (by commas) and whether they were written; none if none is new. They begin a
+/// line of their own: a PC that stopped with its card can have left the last one cut short.
+pub(crate) fn note_new(path: &Path, programs: &[u64]) -> Option<(String, std::io::Result<()>)> {
+    let known = read(path);
     // (each list stopped at the same command names its program: once each)
     let mut new: Vec<u64> = Vec::new();
     for &h in programs {
@@ -123,7 +129,8 @@ fn note_new(path: &Path, programs: &[u64]) -> Option<(String, std::io::Result<()
     if new.is_empty() {
         return None;
     }
-    let text: String = new.iter().map(|h| format!("{h:016x}\n")).collect();
+    let cut_short = std::fs::read(path).is_ok_and(|was| was.last().is_some_and(|&b| b != b'\n'));
+    let text: String = cut_short.then(|| "\n".to_owned()).into_iter().chain(new.iter().map(|h| format!("{h:016x}\n"))).collect();
     let written = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -180,5 +187,20 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         assert_eq!(text, "95a773fcf109943d\n0984ba44a05fd0fb\n");
         assert_eq!(parse(&text), [0x95a7_73fc_f109_943d, 0x0984_ba44_a05f_d0fb]);
+    }
+
+    /// The PC stopped with the card while the list was written: its last line is cut short, or holds what was never written.
+    #[test]
+    fn a_list_cut_short_takes_the_next_program() {
+        for (n, tail) in [&b"0984ba44"[..], &[0; 17], &[0xff; 5]].into_iter().enumerate() {
+            let path = std::env::temp_dir().join(format!("larp-learned-cut-test-{}-{n}.txt", std::process::id()));
+            std::fs::write(&path, [b"95a773fcf109943d\n", tail].concat()).unwrap();
+            let kept = read(&path);
+            let _ = note_new(&path, &[0x95a7_73fc_f109_943d, 0x6895_4fce_6cd4_d34e]);
+            let after = read(&path);
+            let _ = std::fs::remove_file(&path);
+            assert_eq!(kept, [0x95a7_73fc_f109_943d], "{tail:?}");
+            assert_eq!(after, [0x95a7_73fc_f109_943d, 0x6895_4fce_6cd4_d34e], "{tail:?}");
+        }
     }
 }

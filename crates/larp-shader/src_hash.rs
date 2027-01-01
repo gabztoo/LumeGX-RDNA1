@@ -5,6 +5,12 @@
 //! larp-gpu (`shader_cache.rs`, `LARP_SHADER_CACHE_SOURCE`), and by the
 //! tests of larp-shader. A change to those parts alone keeps the
 //! translations on disk; any other change to a token gives a new key.
+//!
+//! Left out too: what is for SPIR-V alone (`src/emit/spirv*`, and items and
+//! statements under exactly `#[cfg(feature = "spirv")]`): without the feature
+//! the compiler drops it as well, and with it, it takes effect for a Vulkan
+//! target alone. Its translations are kept by a key of their own, made of all
+//! there is ([`digest_all`], `emit::vulkan::key`).
 
 use std::fmt::Write as _;
 use std::path::Path;
@@ -13,13 +19,19 @@ use proc_macro2::{Delimiter, Spacing, TokenStream, TokenTree};
 
 /// The canonical form of a Rust source file: its tokens, one a line,
 /// without comments (no token), doc comments (`#[doc]` attributes) and
-/// items, impl items and trait items under `#[cfg(test)]`. Whitespace and
-/// layout do not show. `Err` if the file does not parse.
+/// items, impl items and trait items under `#[cfg(test)]`, and items under
+/// `#[cfg(feature = "spirv")]` ([`spirv_part_len`]). Whitespace and layout do not show. `Err` if the file does not parse.
+#[allow(dead_code)] // The tests ask it.
 pub fn canonical(text: &str) -> Result<String, String> {
+    tokens_of(text, false)
+}
+
+/// [`canonical`], with what is for SPIR-V alone where `all`.
+fn tokens_of(text: &str, all: bool) -> Result<String, String> {
     let mut file = syn::parse_file(text).map_err(|e| e.to_string())?;
     strip_items(&mut file.items);
     let mut out = String::new();
-    write_tokens(&mut out, quote::ToTokens::to_token_stream(&file));
+    write_tokens(&mut out, quote::ToTokens::to_token_stream(&file), all);
     Ok(out)
 }
 
@@ -27,11 +39,24 @@ pub fn canonical(text: &str) -> Result<String, String> {
 /// with `/` and its canonical form ([`canonical`]); a file that does not
 /// parse goes in as its text, as a change to any byte of it would.
 pub fn digest(root: &Path, files: &[std::path::PathBuf]) -> std::io::Result<String> {
+    digest_of(root, files, false)
+}
+
+/// [`digest`] with what is for SPIR-V alone.
+#[allow(dead_code)] // (larp-gpu's build script has no use for it)
+pub fn digest_all(root: &Path, files: &[std::path::PathBuf]) -> std::io::Result<String> {
+    digest_of(root, files, true)
+}
+
+fn digest_of(root: &Path, files: &[std::path::PathBuf], all: bool) -> std::io::Result<String> {
     let mut hash = blake3::Hasher::new();
     for file in files {
         let text = std::fs::read_to_string(root.join(file))?;
         let name = file.to_string_lossy().replace('\\', "/");
-        let body = canonical(&text).unwrap_or_else(|_| format!("unparsed\n{text}"));
+        if !all && (name == "src/emit/spirv.rs" || name.starts_with("src/emit/spirv/")) {
+            continue;
+        }
+        let body = tokens_of(&text, all).unwrap_or_else(|_| format!("unparsed\n{text}"));
         for part in [name.as_bytes(), body.as_bytes()] {
             hash.update(&(part.len() as u64).to_le_bytes());
             hash.update(part);
@@ -111,11 +136,15 @@ fn strip_items(items: &mut Vec<syn::Item>) {
 /// without doc attributes ([`doc_attribute_len`]). Written token by token,
 /// not by `TokenStream`'s own printing, whose spacing may change with
 /// proc-macro2's version.
-fn write_tokens(out: &mut String, tokens: TokenStream) {
+fn write_tokens(out: &mut String, tokens: TokenStream, all: bool) {
     let trees: Vec<TokenTree> = tokens.into_iter().collect();
     let mut at = 0;
     while at < trees.len() {
         if let Some(len) = doc_attribute_len(&trees[at..]) {
+            at += len;
+            continue;
+        }
+        if !all && let Some(len) = spirv_part_len(&trees[at..]) {
             at += len;
             continue;
         }
@@ -128,7 +157,7 @@ fn write_tokens(out: &mut String, tokens: TokenStream) {
                     Delimiter::None => ("<none>", "</none>"),
                 };
                 let _ = writeln!(out, "{open}");
-                write_tokens(out, group.stream());
+                write_tokens(out, group.stream(), all);
                 let _ = writeln!(out, "{close}");
             }
             TokenTree::Ident(ident) => {
@@ -165,4 +194,43 @@ fn doc_attribute_len(trees: &[TokenTree]) -> Option<usize> {
         Some(TokenTree::Ident(ident)) if ident == "doc" => Some(at + 1),
         _ => None,
     }
+}
+
+/// The length of an item or a statement under exactly `#[cfg(feature = "spirv")]`, with that attribute, at the start
+/// of `trees`, if one is there. A `let` goes to its semicolon, a field to its comma; anything else to its first semicolon or braces,
+/// whichever comes first (a `match` arm or an `else` cannot stand under it).
+fn spirv_part_len(trees: &[TokenTree]) -> Option<usize> {
+    let bracket = |at: usize| match (trees.get(at)?, trees.get(at + 1)?) {
+        (TokenTree::Punct(p), TokenTree::Group(g)) if p.as_char() == '#' && g.delimiter() == Delimiter::Bracket => Some(g.stream()),
+        _ => None,
+    };
+    let is_spirv = match &bracket(0)?.into_iter().collect::<Vec<_>>()[..] {
+        [TokenTree::Ident(cfg), TokenTree::Group(of)] if cfg == "cfg" => {
+            matches!(&of.stream().into_iter().collect::<Vec<_>>()[..],
+                [TokenTree::Ident(f), TokenTree::Punct(p), TokenTree::Literal(l)]
+                    if f == "feature" && p.as_char() == '=' && l.to_string() == "\"spirv\"")
+        }
+        _ => false,
+    };
+    if !is_spirv {
+        return None;
+    }
+    let mut at = 2;
+    while bracket(at).is_some() {
+        at += 2;
+    }
+    // (`name: ...,`, a field or its value: no comma in its type but within brackets.)
+    let field = matches!(&trees[at..], [TokenTree::Ident(_), TokenTree::Punct(a), b, ..]
+        if a.as_char() == ':' && !matches!(b, TokenTree::Punct(b) if b.as_char() == ':'));
+    if field {
+        let comma = |t: &TokenTree| matches!(t, TokenTree::Punct(p) if p.as_char() == ',');
+        return Some(at + trees[at..].iter().position(comma)? + 1);
+    }
+    let bound = matches!(trees.get(at)?, TokenTree::Ident(i) if i == "let");
+    let ends = |t: &TokenTree| match t {
+        TokenTree::Punct(p) => p.as_char() == ';',
+        TokenTree::Group(g) => !bound && g.delimiter() == Delimiter::Brace,
+        _ => false,
+    };
+    Some(at + trees[at..].iter().position(ends)? + 1)
 }

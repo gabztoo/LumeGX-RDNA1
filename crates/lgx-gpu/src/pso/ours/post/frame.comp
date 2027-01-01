@@ -1,0 +1,53 @@
+#version 460
+// What the temporal resolve needs to know of each pixel: how long it was in sight, and the marks around it.
+// program: c0aaa49f8fafcf2f242dda4aeece3039 64
+// sampler: 0x92 0x00c00000 0x14500000 0
+//
+// Against the title's: 25 threads fill the group's memory by gathers (100 loads in two rounds there); the material bits are
+// added as whole numbers.
+#include "post.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+shared float s_hidden[100];
+
+void main() {
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    uint own = gl_LocalInvocationIndex;
+    if (own < 25) {
+        // (Outside the gather gives the rim's own texels again, the load gave 0: the largest is the same.)
+        ivec2 q = ivec2(own / 5, own % 5) * 2, at = ivec2(gl_WorkGroupID.xy) * 8 + q;
+        vec4 g = textureGather(sampler2D(IMG(A, 1), samplers[OWN_SAMPLER(0)]), vec2(at) / vec2(textureSize(IMG(A, 1), 0)));
+        uint to = q.x * 10 + q.y;
+        s_hidden[to] = g.w;
+        s_hidden[to + 1] = g.x;
+        s_hidden[to + 10] = g.z;
+        s_hidden[to + 11] = g.y;
+    }
+    barrier();
+
+    int corner = int(gl_LocalInvocationID.x * 10 + gl_LocalInvocationID.y);
+    float covered = 0.0;
+    [[unroll]] for (int i = 0; i < 9; i++) {
+        covered = max(covered, s_hidden[corner + i / 3 * 10 + i % 3]);
+    }
+
+    vec2 texel = vec2(WORD(A, 7, 2), WORD(A, 7, 3)), uv = (vec2(pixel) + 0.5) * texel;
+    vec4 g = textureGather(sampler2D(IMG(A, 3), samplers[OWN_SAMPLER(0)]), uv);
+    float change = max(largest(g.x, g.y, g.z), g.w);
+    vec2 motion = texelFetch(IMG(A, 2), pixel, 0).xy;
+    motion = any(greaterThan(abs(motion), vec2(0.01))) ? motion : vec2(0.0);
+    float age = (SAMPLE(A, 4, 0, uv + motion * texel).x + 1.0 / 3.0) * (1.0 - covered);
+    age += (min(WORD(A, 7, 43), age) - age) * change;
+
+    // Bits 5 and 6 of the material around: 4 parts for the pixel, 2 for its sides, 1 for two of its corners; both sums in one word.
+    uvec4 before = uvec4(textureGather(sampler2D(IMG(B, 15), samplers[OWN_SAMPLER(0)]), uv - 0.5 * texel, 3) * 255.0);
+    uvec4 after = uvec4(textureGather(sampler2D(IMG(B, 15), samplers[OWN_SAMPLER(0)]), uv + 0.5 * texel, 3) * 255.0);
+    uvec4 a = (before >> 5 & 1u) | (before & 64u) << 10, b = (after >> 5 & 1u) | (after & 64u) << 10;
+    uint sums = (a.y << 2) + ((a.x + a.z + b.x + b.z) << 1) + a.w + b.y;
+    uint shows = floatBitsToUint(WORD(A, 7, 23));
+    vec2 soft = vec2(sums & 0xFFFFu, sums >> 16) * (0.285714298 / 4.0);
+
+    imageStore(OUT(A, 5), pixel, vec4((shows & 1u) != 0 ? soft.x : 0.0, covered, change, (shows & 2u) != 0 ? soft.y : 0.0));
+    imageStore(OUT(A, 6), pixel, vec4(age));
+}

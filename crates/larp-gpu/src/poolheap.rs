@@ -145,6 +145,9 @@
 //! CPU reads by address is the exception ([`alone`]): the game cannot go on
 //! without it. `LARP_POOL_INSIST=0`: each member gets memory of its own.
 //!
+//! With `LARP_POOL_USED` a member that no play here has used has no place in the
+//! heap ([`used`]).
+//!
 //! Sharing is for a card that has no room for a host copy each
 //! (`crate::cardmem::share_pool`); with room, nothing here is used.
 //!
@@ -157,6 +160,7 @@
 //! was stored first) leaves nothing behind.
 
 mod packing;
+pub(crate) mod used;
 
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
@@ -206,6 +210,8 @@ struct Layout {
     placement: u64,
     heaps: Vec<ID3D12Heap>,
     places: HashMap<usize, Place>,
+    /// With `LARP_POOL_USED`: its name, and every member's number, kind and size by address.
+    named: Option<(String, HashMap<usize, (u32, u64, u64)>)>,
 }
 
 #[derive(Default)]
@@ -671,7 +677,7 @@ mod reset_tests {
     fn a_layout_is_kept_between_asks_while_members_and_pages_are_the_same() {
         let pages = vec![(0x10000, [1, 2]), (0x20000, [1, 3])];
         let making = || super::Making {
-            layout: super::Layout { range: (0, 1), placement: 2, heaps: Vec::new(), places: Default::default() },
+            layout: super::Layout { range: (0, 1), placement: 2, heaps: Vec::new(), places: Default::default(), named: None },
             asked: Vec::new(),
             free: Vec::new(),
             members: 2,
@@ -1394,6 +1400,11 @@ fn spot(address: usize, desc: &D3D12_RESOURCE_DESC, later: &mut bool) -> Option<
         }
     }
     let layout = g.as_ref()?.layouts.iter().find(|l| l.range == range && l.placement == placement)?;
+    if let Some((name, members)) = &layout.named
+        && let Some(&member) = members.get(&address)
+    {
+        used::wanted(name, member, layout.places.contains_key(&address), desc);
+    }
     let Some(place) = layout.places.get(&address) else {
         COUNT[LATE].fetch_add(1, Relaxed);
         return None;
@@ -1701,65 +1712,34 @@ fn copy_apart() -> bool {
     crate::perf_flags::env_bool(&ON, "LARP_ALIAS_OWN", "the scene's copy for water and glass shares no memory in the alias pool")
 }
 
-/// The layout of reservation `range`, the pool's `placement`th, for
-/// `members` (module comment).
-/// `free`: heaps of earlier placements that nothing of the title's lies in
-/// any more, the [`best`] of them taken. Its heaps are had after
-/// ([`Making::fill`]).
-fn lay_out(
-    host: &crate::host::Host,
-    members: &BTreeMap<usize, Member>,
-    range: (usize, usize),
-    placement: u64,
-    free: Vec<ID3D12Heap>,
-    pages: Vec<(usize, [usize; 2])>,
-    changes: u64,
-) -> Making {
-    // (The pages come in address order.)
-    let under = |from: usize, to: usize| {
-        let first = pages.partition_point(|p| p.0 < from & !(PAGE - 1));
-        pages[first..].iter().take_while(move |p| p.0 < to).map(|p| p.1)
-    };
-    struct One {
-        address: usize,
-        desc: D3D12_RESOURCE_DESC,
-        size: u64,
-        alignment: u64,
-        heap: usize,
-        title: usize,
-        pages: Vec<[usize; 2]>,
-    }
-    let one_heap = host.caps.resource_heap_tier >= D3D12_RESOURCE_HEAP_TIER_2.0;
-    let mut ones: Vec<One> = Vec::new();
+/// A member to be laid out ([`lay_out`]).
+#[derive(Clone)]
+struct One {
+    address: usize,
+    desc: D3D12_RESOURCE_DESC,
+    size: u64,
+    alignment: u64,
+    heap: usize,
+    title: usize,
+    pages: Vec<[usize; 2]>,
+}
+
+/// Members laid out together ([`pack_ones`]).
+struct Together {
+    by_page: HashMap<[usize; 2], Vec<usize>>,
+    /// The end of each heap, and of all with the largest placed first.
+    tops: Vec<u64>,
+    largest_first: u64,
+    offsets: Vec<Option<u64>>,
+}
+
+/// Where `ones` lie in their heaps, of which there are `heaps_n`; `said`: what is kept apart is said in the log.
+fn pack_ones(ones: &[One], heaps_n: usize, said: bool) -> Together {
     let mut by_page: HashMap<[usize; 2], Vec<usize>> = HashMap::new();
-    for (&address, m) in members.range(range.0..range.1) {
-        // One the title gave no pages has no memory of the pool's.
-        let mine: Vec<[usize; 2]> = under(address, m.end).collect();
-        if mine.is_empty() {
-            continue;
+    for (i, one) in ones.iter().enumerate() {
+        for &page in &one.pages {
+            by_page.entry(page).or_default().push(i);
         }
-        for &page in &mine {
-            by_page.entry(page).or_default().push(ones.len());
-        }
-        let (size, alignment) = if m.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
-            (m.desc.Width.next_multiple_of(PAGE as u64), PAGE as u64)
-        } else {
-            // SAFETY: a plain query on a live device.
-            let info = unsafe { host.device.GetResourceAllocationInfo(0, &[m.desc]) };
-            if info.SizeInBytes == u64::MAX || info.Alignment == 0 {
-                by_page.values_mut().for_each(|v| v.retain(|&i| i != ones.len()));
-                continue;
-            }
-            // What it takes made castable, where the host says: no less
-            // than that.
-            let castable = castable_info(host, &m.desc, &m.casts);
-            (
-                info.SizeInBytes.max(castable.map_or(0, |c| c.0)),
-                info.Alignment.max(castable.map_or(0, |c| c.1)).max(PAGE as u64),
-            )
-        };
-        let heap = if one_heap { 0 } else { kind(&m.desc) };
-        ones.push(One { address, desc: m.desc, size, alignment, heap, title: m.end - address, pages: mine });
     }
     let mut shares: Vec<Vec<bool>> = vec![vec![false; ones.len()]; ones.len()];
     for there in by_page.values() {
@@ -1780,7 +1760,7 @@ fn lay_out(
             })
             .collect();
         packing::keep_apart(&mut shares, &alone);
-        for one in ones.iter().zip(&alone).filter(|(_, alone)| **alone).map(|(one, _)| one) {
+        for one in ones.iter().zip(&alone).filter(|(_, alone)| **alone && said).map(|(one, _)| one) {
             tracing::info!(
                 "alias pool: a depth texture of the sun cascades' shape, {}x{}, shares its {} MB with nothing (LARP_CASCADE_TURNS)",
                 one.desc.Width,
@@ -1792,7 +1772,7 @@ fn lay_out(
     if copy_apart() {
         let alone = read_next_frame(&ones.iter().map(|o| o.desc).collect::<Vec<_>>());
         packing::keep_apart(&mut shares, &alone);
-        for one in ones.iter().zip(&alone).filter(|(_, alone)| **alone).map(|(one, _)| one) {
+        for one in ones.iter().zip(&alone).filter(|(_, alone)| **alone && said).map(|(one, _)| one) {
             tracing::info!(
                 "alias pool: the scene's copy for water and glass, {}x{} with {} levels, shares its {} MB with nothing (LARP_ALIAS_OWN)",
                 one.desc.Width,
@@ -1805,8 +1785,6 @@ fn lay_out(
     // In each heap the best of several orders, each member at the lowest
     // offset (0, or the end of one placed) where everything placed that it
     // would overlap shares a page with it.
-    let start = Instant::now();
-    let heaps_n = if one_heap { 1 } else { 3 };
     let mut tops = vec![0u64; heaps_n];
     let mut largest_first = 0u64;
     // (None: sizes no heap has; those members get memory of their own.)
@@ -1823,6 +1801,92 @@ fn lay_out(
                 offsets[i] = Some(at);
             }
         }
+    }
+    Together { by_page, tops, largest_first, offsets }
+}
+
+/// The layout of reservation `range`, the pool's `placement`th, for
+/// `members` (module comment).
+/// `free`: heaps of earlier placements that nothing of the title's lies in
+/// any more, the [`best`] of them taken. Its heaps are had after
+/// ([`Making::fill`]).
+fn lay_out(
+    host: &crate::host::Host,
+    members: &BTreeMap<usize, Member>,
+    range: (usize, usize),
+    placement: u64,
+    free: Vec<ID3D12Heap>,
+    pages: Vec<(usize, [usize; 2])>,
+    changes: u64,
+) -> Making {
+    // (The pages come in address order.)
+    let under = |from: usize, to: usize| {
+        let first = pages.partition_point(|p| p.0 < from & !(PAGE - 1));
+        pages[first..].iter().take_while(move |p| p.0 < to).map(|p| p.1)
+    };
+    let one_heap = host.caps.resource_heap_tier >= D3D12_RESOURCE_HEAP_TIER_2.0;
+    let mut ones: Vec<One> = Vec::new();
+    for (&address, m) in members.range(range.0..range.1) {
+        // One the title gave no pages has no memory of the pool's.
+        let mine: Vec<[usize; 2]> = under(address, m.end).collect();
+        if mine.is_empty() {
+            continue;
+        }
+        let (size, alignment) = if m.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
+            (m.desc.Width.next_multiple_of(PAGE as u64), PAGE as u64)
+        } else {
+            // SAFETY: a plain query on a live device.
+            let info = unsafe { host.device.GetResourceAllocationInfo(0, &[m.desc]) };
+            if info.SizeInBytes == u64::MAX || info.Alignment == 0 {
+                continue;
+            }
+            // What it takes made castable, where the host says: no less
+            // than that.
+            let castable = castable_info(host, &m.desc, &m.casts);
+            (
+                info.SizeInBytes.max(castable.map_or(0, |c| c.0)),
+                info.Alignment.max(castable.map_or(0, |c| c.1)).max(PAGE as u64),
+            )
+        };
+        let heap = if one_heap { 0 } else { kind(&m.desc) };
+        ones.push(One { address, desc: m.desc, size, alignment, heap, title: m.end - address, pages: mine });
+    }
+    let heaps_n = if one_heap { 1 } else { 3 };
+    // With `LARP_POOL_USED` those no play has used are left out, once that is known of this layout.
+    let mut whole = None;
+    let mut named = None;
+    if used::on() {
+        let kinds: Vec<u64> = ones.iter().map(|o| used::kind(&o.desc, o.size)).collect();
+        let name = used::mark(&kinds);
+        let textures = ones.iter().map(|o| o.desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER);
+        let used::Placed { now: placed, would } = used::placed(&name, placement, &textures.zip(kinds.iter().copied()).collect::<Vec<_>>());
+        named = Some((name, ones.iter().zip(&kinds).zip(0..).map(|((o, &kind), n)| (o.address, (n, kind, o.size))).collect()));
+        let heap_mb = |ones: &[One]| pack_ones(ones, heaps_n, false).tops.iter().sum::<u64>();
+        if let Some(would) = would {
+            let of_list: Vec<One> = ones.iter().zip(&would).filter(|(_, placed)| **placed).map(|(o, _)| o.clone()).collect();
+            tracing::info!(
+                "alias pool: with the list as it is now {} of {} members would have a place: {} MB of heap, {} with all (LARP_POOL_USED)",
+                of_list.len(),
+                ones.len(),
+                heap_mb(&of_list) >> 20,
+                heap_mb(&ones) >> 20
+            );
+        }
+        if placed.contains(&false) {
+            whole = Some((ones.len(), heap_mb(&ones)));
+            let mut placed = placed.into_iter();
+            ones.retain(|_| placed.next().unwrap_or(true));
+        }
+    }
+    let start = Instant::now();
+    let Together { by_page, tops, largest_first, offsets } = pack_ones(&ones, heaps_n, true);
+    if let Some((members, bytes)) = whole {
+        tracing::info!(
+            "alias pool: laid out for {} of its {members} members: {} MB of heap, {} with all (LARP_POOL_USED)",
+            ones.len(),
+            tops.iter().sum::<u64>() >> 20,
+            bytes >> 20
+        );
     }
     let sum = |of: &dyn Fn(&One) -> u64| ones.iter().map(of).sum::<u64>() >> 20;
     tracing::info!(
@@ -1889,7 +1953,7 @@ fn lay_out(
         .filter_map(|(o, at)| Some((o.address, Place { heap: o.heap, offset: (*at)?, desc: o.desc })))
         .collect();
     Making {
-        layout: Layout { range, placement, heaps: Vec::new(), places },
+        layout: Layout { range, placement, heaps: Vec::new(), places, named },
         asked,
         free,
         members: ones.len(),

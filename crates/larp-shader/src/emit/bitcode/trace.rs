@@ -27,6 +27,8 @@ pub(crate) enum End {
 }
 
 thread_local! {
+    /// Raw buffers give each dword by its place alone, whatever the load it is read in.
+    pub(crate) static BY_PLACE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(crate) static CONSTANT_WORD: std::cell::Cell<Option<(u32, u32)>> = const { std::cell::Cell::new(None) };
 }
 
@@ -388,6 +390,18 @@ impl Run<'_> {
                     parts[(word % 4) as usize] = Val::N(u64::from(value));
                     return Val::Parts(parts);
                 }
+                // (handle, byte, no element, mask, alignment)
+                if name.starts_with("rawBufferLoad") && BY_PLACE.get()
+                    && let TypeDef::Struct(_, parts) = &m.types[inst.ty.0 as usize]
+                {
+                    let place = |k: usize| mix(mix(seed, nums[0]), (nums[1] + 4 * k as u64) & 0xFFFF_FFFF);
+                    let part = |(k, &t): (usize, &Ty)| if nums[3] >> k & 1 != 0 { m.made(t, place(k)) } else { Val::N(0) };
+                    return Val::Parts(parts.iter().enumerate().map(part).collect());
+                }
+                #[cfg(feature = "spirv")]
+                if let Some(x) = super::spirv::tests::answered(self.num(args[0]), name, &nums) {
+                    return if let [x] = x[..] { Val::N(x) } else { Val::Parts(x.into_iter().map(Val::N).collect()) };
+                }
                 if let Some(x) = input(name, &nums) {
                     return match m.types[inst.ty.0 as usize].clone() {
                         TypeDef::Struct(_, parts) => Val::Parts(
@@ -410,6 +424,18 @@ impl Run<'_> {
                         Val::N(32) => return Val::N(u64::from((nums[0] as u32).trailing_zeros())),
                         _ => {}
                     },
+                    // (exact: the maximum and minimum of two native halves, of which one that is no number gives the other)
+                    "binary" if name == "binary.f16" => {
+                        let (x, y) = (f32::from_bits(half_bits(nums[0] as u16)), f32::from_bits(half_bits(nums[1] as u16)));
+                        let first = match self.get(args[0]) {
+                            Val::N(35) => Some(x >= y),
+                            Val::N(36) => Some(x < y),
+                            _ => None,
+                        };
+                        if let Some(first) = first {
+                            return keep(if y.is_nan() || !x.is_nan() && first { nums[0] } else { nums[1] });
+                        }
+                    }
                     "waveIsFirstLane" => return keep(1),
                     "waveGetLaneCount" => return keep(32),
                     "waveActiveBallot" => {

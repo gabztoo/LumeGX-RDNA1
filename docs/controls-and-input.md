@@ -54,8 +54,8 @@ The game maps every control to actions with names of their own (`INPUT_JUMP`, `I
 | **Phone / D-Pad** | `T` for phone, arrow keys for D-pad | D-Pad Up / Down / Left / Right |
 | **Map** | `M` or `V` | View |
 | **Pause** | `Esc` or `P` | Menu |
-| **Larp Settings Menu** | **`F10`** | — |
-| **Larp Performance Overlay** | **`F9`**: once for the compact meter, again within 5 seconds for the full panel, then off. While frame generation runs, both also show the rate the screen gets with the generated frames, in green (in the compact meter under the game's own rate, "With FG"). Both have a CPU row: how busy the whole PC keeps the processor (not only the game), and a small bar for each core, coloured by its load (blue, amber from 60%, red from 90%). A core with two threads shows the busier one; performance cores come first, then a gap and the efficiency cores. The graphics card's use is there too, as Windows' Task Manager shows it in the card's 3D graph (the whole PC's, not only the game's); near 100% is normal for a card | — |
+| **Larp Settings Menu** | **`F10`**, or the **LumeGX** row of the pause menu | **View + Menu** (Create + Options), **LB + RB + View**, or the **LumeGX** row of the pause menu |
+| **Larp Performance Overlay** | **`F9`** (or `F10` → More → **Performance panel**, which shows it at once; on a controller, **LB + RB + Menu** (L1 + R1 + Options), or the two or three buttons chosen in the row below it): once for the compact meter, again within 5 seconds for the full panel, then off. While frame generation runs, both also show the rate the screen gets with the generated frames, in green (in the compact meter under the game's own rate, "With FG"). Both have a CPU row: how busy the whole PC keeps the processor (not only the game), and a small bar for each core, coloured by its load (blue, amber from 60%, red from 90%). A core with two threads shows the busier one; performance cores come first, then a gap and the efficiency cores. The graphics card's use is there too, as Windows' Task Manager shows it in the card's 3D graph (the whole PC's, not only the game's); near 100% is normal for a card. The full panel's "light" row names the light that is drawn: "simple", or "ray traced", its rays traced by the card (with RT on) or by shaders | — |
 | **On-foot keys in vehicles** | **`F5`** (again: driving keys back) | — |
 | **Borderless Window Toggle** | **`Alt + Enter`** | — |
 
@@ -68,7 +68,7 @@ Use `profile = classic`, `profile = modern` or `profile = custom` in `controls.i
 `F10` → More → **Export settings** writes every `F10` setting to `larp-settings-export.ini` beside `settings.ini` and shows it in Explorer; **Import settings** (same section; on the Picture page in the classic panel) reads such a file chosen in the Windows file dialog and applies it through the menu's own save. The file has `[larp-settings]` (`format`, `version = 1`), `[settings]` (the `settings.ini` options), `[menu]` (the menu's own options and start options) and `[controls]` (profile, mouse options, keyboard driving and, for a Custom profile, every binding). Unknown keys are ignored; invalid values are skipped, and the result line says how many were applied, skipped and ignored and whether some wait for the next start. Never exported or imported: folders and paths (`pipeline_cache_dir`, anything `*_dir` / path / DLL / device-like), what depends on the machine (`stream_budget`, `card_budget`, `texture_memory`, `fg_present_queue`, `tearing`), and your own `language` and `resolution`. An option fixed by an environment variable or the command line is skipped.
 
 ### Vehicle Controls
-- **Keyboard driving** (on by default in Classic PC, configurable with `keyboard_driving` in `controls.ini`). At the wheel, `W` / `S` are gas / brake, `A` / `D` steer, `Space` is the handbrake, and `Shift` / `Ctrl` lean.
+- **Keyboard driving** (on by default in Classic PC, configurable with `keyboard_driving` in `controls.ini`). At the wheel, `W` / `S` are gas / brake, `A` / `D` steer, `Space` is the handbrake, and `Shift` / `Ctrl` lean. The keys the game shows on screen work there too: a quick tap of `Ctrl` is B (back), while holding it leans. A tap of `Shift` only leans, so a short lean never sounds the horn (`G`). With the phone open, `Ctrl`, `Shift` and `Q` press the button they are shown for at once, and gas, brake and steering stay. In a shop's or workshop's menu opened from the seat every key works as in a menu on foot. The prompts show the key that does the job where you are: `W` / `S` for the pedals at the wheel, your horn, radio and headlights keys, and the flight keys in the pilot's seat.
 - **Looking round with keys** (`I` `J` `K` `L`) pushes the right stick, as in every version. A key you give another action in `controls.ini` no longer looks round.
 - **Vehicle camera auto-center** (`vehicle_auto_center`, or `LARP_VEHICLE_AUTO_CENTER`): with `auto`, the default, the game turns the camera back behind the vehicle 1.5 seconds after you last moved the mouse; `1` leaves it to the game alone, `0` keeps the camera where you left it. With a gamepad `auto` is the same as `1`. `F8` changes it while you drive.
 
@@ -93,7 +93,7 @@ With `LARP_PROMPTS=auto` (the default) key caps are chosen at start when `LARP_C
 ```powershell
 $env:LARP_PROMPTS = 'keys'
 ```
-The key caps follow the built-in keyboard's bindings: a key changed in `F10` → Controls works at once, and the prompts show it from the next start. A control with several keys shows the one you chose.
+The key caps follow the built-in keyboard's bindings: a key changed in `F10` → Controls works at once, and the next prompt the game makes shows it. A prompt already on screen keeps its key until the game makes it anew, and one icon for several keys (`W A S D`) until the next start. A control with several keys shows the one you chose.
 
 ---
 
@@ -118,6 +118,8 @@ Enhanced `larp.exe` includes **native HID support** over **both USB and Bluetoot
    - **DualSense USB haptics & gain** (`LARP_DS_HAPTICS`, `LARP_HAPTICS_GAIN_DB`): turn USB actuator haptics off (`0`) and set their gain in dB (default `8`)
    - `$env:LARP_DS_TRIGGER_RUMBLE = 'wall'` (use rigid wall instead of 28–80 Hz vibration for scalar trigger rumble fallback)
    - `$env:LARP_PROMPTS = 'xbox'` (if you prefer Xbox ABXY icons on a PlayStation pad)
+
+6. **Buttons, dead zones and sensitivity** are changed in the launcher under **Controls**, which saves them to `Larp\gamepads.ini`; `larp` reads that file when the game starts. Each line names what it sets, for an `xbox` or a `dualsense` controller: `dualsense.a = b` makes Cross act as Circle, `xbox.left_stick_dead_zone = 10` is in percent. What the file does not name stays as it is by default. The game has a dead zone of its own on top, about a quarter of the stick's way.
 
 ---
 

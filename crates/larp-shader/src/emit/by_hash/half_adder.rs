@@ -3,12 +3,15 @@
 // Programs the game was seen to draw that round to halves so often that AMD's compiler for the
 // RX 5700 XT makes 3 % fewer vector instructions of the shorter way, or fewer still, with no more
 // registers. Not here: programs that run as files of ours.
+// CS_IrradianceCache_IntegrateIrradianceSH (0a5d4f9047b3dce4) and CS_VarianceFilterAlpha (5964b734c70b91eb)
+// need a few registers more and are faster all the same, timed on that card with the same output.
 // Left out: CS_LightMixer_SampleIrradianceCache (b957ea3d24638c72), the one dispatch that can run beside
 // one at which players' cards have hung; a hang there is to stay readable.
 &[
     0x006d_583a_371f_22ec,
     0x010a_50ce_68d0_2c16,
     0x098f_c28e_4434_7a00,
+    0x0a5d_4f90_47b3_dce4,
     0x0aa7_9340_9479_4dbf,
     0x0ea6_fac3_8d09_6770,
     0x1547_305c_505a_7559,
@@ -29,6 +32,7 @@
     0x4a39_9c41_7a23_9bc8,
     0x4e0a_71f8_c27a_9b74,
     0x4e42_5adf_8ede_b96f,
+    0x5964_b734_c70b_91eb,
     0x59b1_ba49_4f18_c894,
     0x5b6e_ed17_c131_f881,
     0x5da8_3868_971a_cee9,

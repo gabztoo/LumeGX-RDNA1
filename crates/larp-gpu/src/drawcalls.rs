@@ -93,6 +93,11 @@ pub(crate) fn flush() {
 #[inline(always)]
 pub(crate) fn timed<R>(call: Call, f: impl FnOnce() -> R) -> R {
     crate::meshsteps::dcall(call as usize);
+    #[cfg(test)]
+    let _part = {
+        crate::callparts::gave(|| crate::callparts::Gave::Kind(call as usize));
+        crate::callparts::part(crate::callparts::Part::Host)
+    };
     if !on() {
         return f();
     }

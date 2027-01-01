@@ -633,7 +633,7 @@ mod tests {
         assert!(last.is_some_and(|s| s.next > SHARED.given - 2 * (SMALL + ZEROS + GRID)), "filled to its end");
     }
 
-    /// The sizes of the copies alive in play (PC2, city: 251 of 24 KB, 3,031
+    /// The sizes of the copies alive in play (in the city: 251 of 24 KB, 3,031
     /// of 7,246 KB) with some made anew: no byte is two copies' or given out
     /// twice in a heap, views of every kind stay on their grid, and what they
     /// take is a tenth of 64 KiB each.

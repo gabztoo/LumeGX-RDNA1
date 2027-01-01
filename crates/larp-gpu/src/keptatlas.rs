@@ -24,8 +24,16 @@
 //! [`ready`] says whether what a frame drew is there for the next: only once the texture was
 //! given back twice since it was made, so that every first barrier recorded from then on was seen
 //! to keep it. [`generation`] changes with each new texture.
+//!
+//! With the Series X's settings the texture is one of 2048x8192 and no member of the pool (the one of half its
+//! size is). It has memory of its own, and the title never gives it back: no barrier takes it to
+//! UNDEFINED or out of it, so none is to be changed and what is drawn stays. That is known by what
+//! is seen, not by the setting: more than [`STEADY`] frames drew into it since the last such barrier
+//! ([`Kept::is_ready`]). Should one come after all, what the texture held counts as lost, and the count
+//! begins anew. The title asks unordered access for it there: a barrier that opens it to shaders' writes counts
+//! among the [`others`].
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 /// The least width of a texture that may be it. (Narrower ones of the shape are the particles'
 /// shadows at their lowest setting.)
@@ -33,6 +41,10 @@ const LEAST_WIDTH: u64 = 512;
 
 /// DXGI_FORMAT_R16_TYPELESS.
 const R16_TYPELESS: u32 = 53;
+
+/// Frames that draw into a texture before it counts as one the title never gives back. A frame's
+/// barriers are recorded before it is submitted, and the title is two frames ahead of that at most.
+const STEADY: u32 = 4;
 
 /// Whether the switch is on.
 pub fn on() -> bool {
@@ -55,6 +67,10 @@ pub(crate) struct Kept {
     /// begins there, whatever was recorded before it.
     begun: AtomicBool,
     generation: AtomicU32,
+    /// The last frame whose cascades were drawn into it, and how many were since an entry from or to no
+    /// layout was seen, of any part of it.
+    drawn: AtomicU64,
+    frames: AtomicU32,
 }
 
 /// What stands in place of one side of an entry.
@@ -70,7 +86,14 @@ pub(crate) enum Entry {
 
 impl Kept {
     const fn new() -> Self {
-        Self { texture: AtomicUsize::new(0), given_back: AtomicU32::new(0), begun: AtomicBool::new(false), generation: AtomicU32::new(1) }
+        Self {
+            texture: AtomicUsize::new(0),
+            given_back: AtomicU32::new(0),
+            begun: AtomicBool::new(false),
+            generation: AtomicU32::new(1),
+            drawn: AtomicU64::new(0),
+            frames: AtomicU32::new(0),
+        }
     }
 
     /// The entry of host texture `texture` that comes from (`from_none`) or goes to (`to_none`)
@@ -78,14 +101,20 @@ impl Kept {
     /// of a new texture's first frame can come here ahead of the first.
     pub(crate) fn barrier(&self, texture: usize, from_none: bool, to_none: bool) -> Entry {
         if self.texture.swap(texture, Ordering::AcqRel) != texture {
-            self.given_back.store(0, Ordering::Release);
-            self.begun.store(false, Ordering::Release);
-            self.generation.fetch_add(1, Ordering::AcqRel);
+            self.anew();
+        }
+        if from_none || to_none {
+            self.frames.store(0, Ordering::Release);
         }
         match (from_none, to_none) {
             (true, false) => {
                 let begun = self.begun.swap(true, Ordering::AcqRel);
-                if begun && self.given_back.load(Ordering::Acquire) > 0 { Entry::FromRest } else { Entry::AsIs }
+                if begun && self.given_back.load(Ordering::Acquire) > 0 {
+                    Entry::FromRest
+                } else {
+                    self.lost();
+                    Entry::AsIs
+                }
             }
             (false, true) => {
                 self.given_back.fetch_add(1, Ordering::AcqRel);
@@ -95,16 +124,33 @@ impl Kept {
         }
     }
 
-    /// The texture goes: nothing of it is to be counted on.
-    pub(crate) fn gone(&self) {
-        self.texture.store(0, Ordering::Release);
-        self.given_back.store(0, Ordering::Release);
-        self.begun.store(false, Ordering::Release);
+    /// An entry ends what the texture or a part of it holds.
+    pub(crate) fn lost(&self) {
+        self.frames.store(0, Ordering::Release);
         self.generation.fetch_add(1, Ordering::AcqRel);
     }
 
+    /// A cascade is drawn into it in `frame`. (One still told of a frame before counts no frame.)
+    fn drew(&self, frame: u64) {
+        if self.drawn.fetch_max(frame, Ordering::AcqRel) < frame {
+            self.frames.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    /// The texture goes: nothing of it is to be counted on.
+    pub(crate) fn gone(&self) {
+        self.texture.store(0, Ordering::Release);
+        self.anew();
+    }
+
+    fn anew(&self) {
+        self.given_back.store(0, Ordering::Release);
+        self.begun.store(false, Ordering::Release);
+        self.lost();
+    }
+
     fn is_ready(&self) -> bool {
-        self.given_back.load(Ordering::Acquire) >= 2
+        self.given_back.load(Ordering::Acquire) >= 2 || self.frames.load(Ordering::Acquire) > STEADY
     }
 }
 
@@ -122,6 +168,18 @@ pub(crate) fn is_it(resource: crate::object::This) -> bool {
 pub(crate) fn pool_gone() {
     ATLAS.store(0, Ordering::Release);
     KEPT.gone();
+}
+
+/// A barrier opens the texture to shaders' writes.
+pub(crate) fn opened() {
+    OTHERS.fetch_add(1, Ordering::AcqRel);
+}
+
+/// The title lets its texture `resource` go: another may get its address.
+pub(crate) fn released(resource: crate::object::This) {
+    if on() && ATLAS.compare_exchange(resource as usize, 0, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+        KEPT.gone();
+    }
 }
 
 static PAUSED: AtomicBool = AtomicBool::new(false);
@@ -187,7 +245,7 @@ static OTHERS: AtomicU32 = AtomicU32::new(0);
 /// where the thread records a call written down: [`named`] was told of it.
 pub(crate) fn written(resource: crate::object::This) {
     if on() && !crate::thin::recording_here() && crate::resource::cascade_atlas(resource) {
-        note(&ATLAS, &KEPT, &OTHERS, resource as usize, PASS.get());
+        note(&ATLAS, &KEPT, &OTHERS, resource as usize, PASS.get(), crate::frame::current());
     }
 }
 
@@ -230,13 +288,16 @@ pub fn known() -> bool {
     ATLAS.load(Ordering::Acquire) != 0
 }
 
-/// `texture` is written in `pass`: a cascade's makes it the atlas.
-fn note(atlas: &AtomicUsize, kept: &Kept, others: &AtomicU32, texture: usize, pass: Pass) {
+/// `texture` is written in `pass` of `frame`: a cascade's makes it the atlas.
+fn note(atlas: &AtomicUsize, kept: &Kept, others: &AtomicU32, texture: usize, pass: Pass, frame: u64) {
     let it_is = atlas.load(Ordering::Acquire) == texture;
     match pass {
-        Pass::Cascade if !it_is && atlas.swap(texture, Ordering::AcqRel) != texture => {
-            // (another one than before: nothing of it was kept)
-            kept.gone();
+        Pass::Cascade => {
+            if !it_is && atlas.swap(texture, Ordering::AcqRel) != texture {
+                // (another one than before: nothing of it was kept)
+                kept.gone();
+            }
+            kept.drew(frame);
         }
         // The texture stays and rests as before; what it held is lost.
         Pass::NoCascades if it_is => {
@@ -307,7 +368,7 @@ mod tests {
     #[test]
     fn the_cascades_passes_say_which_texture_it_is() {
         let (atlas, k, others) = (AtomicUsize::new(0), Kept::new(), AtomicU32::new(0));
-        let wrote = |texture, drawing| note(&atlas, &k, &others, texture, if drawing { Pass::Cascade } else { Pass::Other });
+        let wrote = |texture, drawing| note(&atlas, &k, &others, texture, if drawing { Pass::Cascade } else { Pass::Other }, 1);
         // The particles' shadows, before any cascade was drawn.
         wrote(9, false);
         wrote(7, true);
@@ -337,7 +398,7 @@ mod tests {
     #[test]
     fn a_frame_without_sun_shadows_loses_what_was_kept_and_is_no_alarm() {
         let (atlas, k, others) = (AtomicUsize::new(0), Kept::new(), AtomicU32::new(0));
-        let wrote = |texture, pass| note(&atlas, &k, &others, texture, pass);
+        let wrote = |texture, pass| note(&atlas, &k, &others, texture, pass, 1);
         wrote(7, Pass::NoCascades);
         assert_eq!(k.generation.load(Ordering::Relaxed), 1, "no cascade was drawn yet: not known as the atlas");
         wrote(7, Pass::Cascade);
@@ -352,6 +413,78 @@ mod tests {
         assert_ne!(k.generation.load(Ordering::Relaxed), before);
         assert!(k.is_ready());
         assert_eq!((others.load(Ordering::Relaxed), atlas.load(Ordering::Relaxed)), (0, 7));
+    }
+
+    /// Series S settings: a member of the pool, given back each frame. However many frames drew into it, it is
+    /// ready by what was seen of its barriers alone.
+    #[test]
+    fn a_texture_of_the_pool_is_ready_by_its_barriers() {
+        let (atlas, k, others) = (AtomicUsize::new(0), Kept::new(), AtomicU32::new(0));
+        for frame in 1..=2 {
+            assert!(!k.is_ready());
+            // (The first frame's begin comes before the texture is known by its drawing.)
+            if frame > 1 {
+                assert_eq!(k.barrier(7, true, false), Entry::AsIs);
+            }
+            (0..4).for_each(|_| note(&atlas, &k, &others, 70, Pass::Cascade, frame));
+            assert_eq!(k.barrier(7, false, true), Entry::ToRest);
+        }
+        assert!(k.is_ready());
+        assert_eq!(k.barrier(7, true, false), Entry::FromRest);
+        // Taken out of no layout each frame and never given back: what was drawn is lost each time.
+        k.gone();
+        for frame in 3..30 {
+            assert_eq!(k.barrier(7, true, false), Entry::AsIs);
+            note(&atlas, &k, &others, 70, Pass::Cascade, frame);
+            assert!(!k.is_ready(), "{frame}");
+        }
+    }
+
+    /// Series X settings: outside the pool, with barriers between layouts alone, or none at all.
+    #[test]
+    fn a_texture_never_given_back_is_ready_after_some_frames() {
+        for barriers in [true, false] {
+            let (atlas, k, others) = (AtomicUsize::new(0), Kept::new(), AtomicU32::new(0));
+            let draw = |frame: u64| {
+                for _ in 0..4 {
+                    note(&atlas, &k, &others, 70, Pass::Cascade, frame);
+                }
+                if barriers {
+                    assert_eq!(k.barrier(7, false, false), Entry::AsIs);
+                }
+            };
+            for frame in 1..=u64::from(STEADY) {
+                draw(frame);
+                draw(frame.saturating_sub(1).max(1));
+                assert!(!k.is_ready(), "{frame}");
+            }
+            // (The first barrier of a new texture starts the count.)
+            draw(10);
+            draw(11);
+            assert!(k.is_ready());
+            let held = k.generation.load(Ordering::Relaxed);
+            draw(12);
+            note(&atlas, &k, &others, 70, Pass::NoCascades, 13);
+            assert!(k.is_ready() && k.generation.load(Ordering::Relaxed) == held + 1, "emptied, and still kept");
+            // Something ends what it holds after all, in a part or by a begin from no layout (as the first of a new
+            // texture, recorded late): lost at once, and counted anew.
+            k.lost();
+            assert!(!k.is_ready() && k.generation.load(Ordering::Relaxed) == held + 2);
+            (14..20).for_each(draw);
+            assert!(k.is_ready());
+            assert_eq!(k.barrier(7, true, false), Entry::AsIs);
+            assert!(!k.is_ready() && k.generation.load(Ordering::Relaxed) > held + 2);
+            (20..26).for_each(draw);
+            assert!(k.is_ready());
+            // Given back from now on: at rest between two frames, by the first rule.
+            for _ in 0..2 {
+                assert_eq!(k.barrier(7, false, true), Entry::ToRest);
+            }
+            assert!(k.is_ready());
+            // Another texture begins anew.
+            note(&atlas, &k, &others, 71, Pass::Cascade, 41);
+            assert!(!k.is_ready());
+        }
     }
 
     #[test]

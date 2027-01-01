@@ -491,6 +491,43 @@ mod tests {
         keep_apart(&mut apart, &alone);
         let kept = pack(&items, &apart).unwrap();
         legal(&items, &apart, &kept);
+        // With a list of `LARP_POOL_USED` (`LARP_TEST_POOL_USED`: such a file, its first layout): what leaving out the others
+        // saves, and how much of it is left where their own memory, all of it wanted at once, must fit in what is saved and `room`.
+        if let Ok(list) = std::env::var("LARP_TEST_POOL_USED") {
+            let text = std::fs::read_to_string(list).unwrap();
+            let used: std::collections::HashSet<u64> = text.lines().nth(1).unwrap().split(' ').nth(3).unwrap().split(',')
+                .map(|u| u64::from_str_radix(&u[..16], 16).unwrap()).collect();
+            let kinds: Vec<u64> = descs.iter().zip(&items).map(|(d, i)| {
+                let mut d = *d;
+                d.SampleDesc.Count = 1;
+                super::super::used::kind(&d, i.size)
+            }).collect();
+            let top = |out: &[usize]| {
+                let ones: Vec<usize> = (0..items.len()).filter(|i| !out.contains(i)).collect();
+                let of: Vec<Item> = ones.iter().map(|&i| Item { ..items[i] }).collect();
+                let near: Vec<Vec<bool>> = ones.iter().map(|&i| ones.iter().map(|&j| apart[i][j]).collect()).collect();
+                pack(&of, &near).unwrap().top
+            };
+            let whole = top(&[]);
+            let unused = |i: &usize| descs[*i].Dimension.0 != 1 && !used.contains(&kinds[*i]);
+            let all: Vec<usize> = (0..items.len()).filter(unused).collect();
+            for room in [None, Some(0), Some(64), Some(128), Some(256)] {
+                let (mut out, mut saved) = (all.clone(), whole - top(&all));
+                let own = |out: &[usize]| out.iter().map(|&i| items[i].size).sum::<u64>();
+                while let Some(room) = room && own(&out) > saved + (room << 20) {
+                    // The one of the largest whose place costs the least of the saving for what it takes off the risk.
+                    out.sort_by_key(|&i| std::cmp::Reverse(items[i].size));
+                    let (n, left) = (0..out.len().min(10)).map(|n| {
+                        let mut some = out.clone();
+                        some.remove(n);
+                        (n, whole.saturating_sub(top(&some)))
+                    }).max_by_key(|&(n, left)| left + items[out[n]].size).unwrap();
+                    out.remove(n);
+                    saved = left;
+                }
+                println!("room {room:?} MB: {} of {} left out, {} MB saved of a heap of {}, their own {} MB", out.len(), all.len(), mb(saved), mb(whole), mb(own(&out)));
+            }
+        }
         // (The order that was the only one before 1.0.14: what overlaps now and did not then is new.)
         let largest_first = {
             let mut order: Vec<usize> = (0..items.len()).collect();
@@ -519,6 +556,30 @@ mod tests {
         }
         assert_eq!(alone.iter().filter(|a| **a).count(), 1);
         assert!(pairs(&kept.offsets, &|i| alone[i]).is_empty());
+        // With all buffers and part of the textures, picked by chance, as many as plays were seen to use of 516
+        // (`super::super::used`): which those are no log says.
+        let mut chance = 0x5EED_u64;
+        for used in [352, 377, 403] {
+            let mut tops = Vec::new();
+            for _ in 0..8 {
+                let mut textures: Vec<usize> = (0..items.len()).filter(|&i| descs[i].Dimension.0 != 1).collect();
+                for k in 0..used.min(textures.len()) {
+                    chance = chance.wrapping_mul(0x5851_F42D_4C95_7F2D).wrapping_add(0x1405_7B7E_F767_814F);
+                    let other = k + (chance >> 33) as usize % (textures.len() - k);
+                    textures.swap(k, other);
+                }
+                textures.truncate(used);
+                let mut here: Vec<usize> = (0..items.len()).filter(|&i| descs[i].Dimension.0 == 1).chain(textures).collect();
+                here.sort_unstable();
+                let (some, among): (Vec<Item>, Vec<Vec<bool>>) =
+                    here.iter().map(|&i| (items[i], here.iter().map(|&j| apart[i][j]).collect())).unzip();
+                let packed = pack(&some, &among).unwrap();
+                legal(&some, &among, &packed);
+                tops.push(mb(packed.top));
+            }
+            tops.sort_unstable();
+            println!("{used} textures used: {tops:?} MB");
+        }
         // The same with the title's sizes: the rest is the host's formats.
         let titles: Vec<Item> = title
             .iter()

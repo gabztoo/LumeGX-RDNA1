@@ -82,7 +82,7 @@ impl Turn {
     #[cold]
     fn take<R>(&self, bind: impl FnOnce() -> R) -> R {
         let _one = lock(&self.one);
-        let bound = bind();
+        let bound = crate::carry::first(bind);
         self.over.store(true, Release);
         bound
     }

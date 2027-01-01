@@ -1,0 +1,79 @@
+#version 460
+// The console's packed triangles and quantised positions, as the card builds trees from (decode.rs, whose functions are
+// the model of these).
+// After a change: glslc --target-env=vulkan1.3 -O -o decode.spv decode.comp, and SOURCE in decode.rs.
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+layout(local_size_x = 64) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer Words { uint w[]; };
+layout(push_constant) uniform Push {
+    Words src;
+    Words dst;
+    uint kind;
+    uint count;
+    uint arg;
+    uint most;
+} p;
+
+const uint INDICES = 0;
+const uint HEADER = 3, RECORD = 4;
+const uint HEAD = 8;
+
+// Nothing is read past the words the CPU found there.
+uint word(uint at) {
+    return at < p.most ? p.src.w[at] : 0;
+}
+
+uvec3 corners(uint t, uint first, uint triangles) {
+    if (t >= p.count || t >= triangles) {
+        return uvec3(0);
+    }
+    uint tri = word(first + t);
+    uint record = HEADER + RECORD * (tri >> 21);
+    uint base = (bitfieldExtract(word(record), 14, 1) << 16) | (word(record + 1) & 0xFFFF);
+    uvec3 at = base + uvec3(tri & 0x7F, (tri >> 7) & 0x7F, (tri >> 14) & 0x7F);
+    if (p.arg != 0) {
+        at = at.zyx;
+    }
+    uvec3 c;
+    for (uint k = 0; k < 3; k++) {
+        c[k] = bitfieldExtract(word(first + triangles + (at[k] >> 1)), int(at[k] & 1) * 16, 16);
+    }
+    return c;
+}
+
+// Two triangles are three words, so no two threads write the same one.
+void indices(uint pair) {
+    uint first = HEADER + RECORD * (word(0) & 0x1FFFF);
+    uint triangles = word(1);
+    uvec3 a = corners(2 * pair, first, triangles);
+    uvec3 b = corners(2 * pair + 1, first, triangles);
+    p.dst.w[3 * pair] = a.x | a.y << 16;
+    p.dst.w[3 * pair + 1] = a.z | b.x << 16;
+    p.dst.w[3 * pair + 2] = b.y | b.z << 16;
+}
+
+void position(uint v) {
+    vec3 offset = uintBitsToFloat(uvec3(word(0), word(1), word(2)));
+    uint order = word(3);
+    vec3 scale = uintBitsToFloat(uvec3(word(4), word(5), word(6)));
+    uint d0 = word(HEAD + p.arg * v);
+    uint d1 = word(HEAD + p.arg * v + 1);
+    precise vec3 q = vec3(d0 >> 8, (d1 & 0xFFFF) << 8 | (d0 & 0xFF), d1 >> 16) * scale + offset;
+    vec3 o = order == 0 ? q.zyx : order == 1 ? q.yzx : q;
+    for (uint k = 0; k < 3; k++) {
+        p.dst.w[3 * v + k] = floatBitsToUint(o[k]);
+    }
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (p.kind == INDICES) {
+        if (2 * i < p.count) {
+            indices(i);
+        }
+    } else if (i < p.count) {
+        position(i);
+    }
+}

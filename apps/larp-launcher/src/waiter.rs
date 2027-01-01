@@ -10,7 +10,7 @@
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
 
-use crate::{paths, play, rdnative, services};
+use crate::{paths, play, services};
 
 /// With the process id of the game to wait for.
 pub const WAIT: &str = "--wait-for";
@@ -55,7 +55,6 @@ pub fn wait(root: &paths::Root, id: Option<u32>) -> i32 {
             }
             continue;
         }
-        rdnative::after_run(layer, rdnative::data().as_deref());
         let Some(code) = code else { return 1 };
         let logs = layer.home.join("logs");
         larp_core::runlog::process_ended(&logs, id, code);

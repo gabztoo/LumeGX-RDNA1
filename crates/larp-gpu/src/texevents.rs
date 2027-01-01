@@ -937,7 +937,7 @@ impl Drop for Hosted {
         by[0].fetch_sub(1, Relaxed);
         by[1].fetch_sub(bytes, Relaxed);
         RETIRED[self.kind].fetch_add(1, Relaxed);
-        crate::freedtex::owner_let_go(&texture, self.last_slot.as_deref());
+        crate::freedtex::owner_let_go(&texture, self.last_slot.as_deref(), None);
         // A running submission may still read it.
         crate::host::retire(texture);
     }
@@ -1426,6 +1426,8 @@ struct Queue {
     /// Upload bytes waiting.
     bytes: u64,
     arena: Option<Arena>,
+    /// A thread is making the next arena, with this lock let go ([`upload_then`]).
+    making: bool,
     /// Uploads into title texture objects' host copies (the video planes),
     /// in event order, their bytes taken at the event ([`take_objects`]).
     objects: Vec<ObjectUpload>,
@@ -1478,11 +1480,11 @@ impl Queue {
     /// (the made arena, or the one it replaced) is handed back, to be let go
     /// after the lock.
     fn cut(&mut self, len: u64, made: Option<Made>) -> Result<(Cut, Option<Made>), Want> {
+        if let Some(Made::Own(buffer, data)) = made {
+            return Ok(((buffer, 0, data), None));
+        }
         if len > OWN_UPLOAD {
-            return match made {
-                Some(Made::Own(buffer, data)) => Ok(((buffer, 0, data), None)),
-                _ => Err(Want::Own(len)),
-            };
+            return Err(Want::Own(len));
         }
         let len = len.next_multiple_of(PLACEMENT);
         let spare = if self.arena.as_ref().is_none_or(|a| a.used + len > ARENA) {
@@ -1510,14 +1512,19 @@ impl Queue {
 /// ([`make_upload`]), so that the drains are not held up by a creation;
 /// then the lock is taken again, `may` decided again, and the cut made
 /// with the new memory, which replaces the arena only if it still lacks
-/// room (another cut may have made one meanwhile; the spare is let go after
-/// the lock).
+/// room.
+///
+/// One thread at a time makes an arena ([`Queue::making`]). Who finds the arena
+/// full meanwhile does not wait for it, nor makes another 32 MB to be thrown
+/// away, but gets a buffer of its own of `len` bytes, as a large request does.
+/// (`LARP_UPLOAD_ARENA_ONCE=0`: each makes one; the spares are let go after the
+/// lock.)
 fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut Queue, Cut) -> R) -> Option<R> {
     #[cfg(test)]
     if refusals::one() {
         return None;
     }
-    let want = {
+    let (want, makes_arena) = {
         let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
         let q = g.get_or_insert_with(Queue::default);
         if !may(q) {
@@ -1525,12 +1532,26 @@ fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut
         }
         match q.cut(len, None) {
             Ok((cut, _)) => return Some(then(q, cut)),
-            Err(want) => want,
+            Err(Want::Arena) if q.making && arena_once() => {
+                ARENAS[ARENAS_BESIDE].fetch_add(1, Relaxed);
+                (Want::Own(len.next_multiple_of(PLACEMENT)), false)
+            }
+            Err(Want::Arena) => {
+                q.making = true;
+                (Want::Arena, true)
+            }
+            Err(want) => (want, false),
         }
     };
-    let made = make_upload(want)?;
+    let made = make_upload(want);
     let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     let q = g.get_or_insert_with(Queue::default);
+    if makes_arena {
+        // (Also where there was no memory for it: the next one tries again.)
+        q.making = false;
+        ARENAS[ARENAS_MADE].fetch_add(u64::from(made.is_some()), Relaxed);
+    }
+    let made = made?;
     if !may(q) {
         drop(g);
         drop(made);
@@ -1539,8 +1560,45 @@ fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut
     let (cut, spare) = q.cut(len, Some(made)).ok()?;
     let r = then(q, cut);
     drop(g);
+    if matches!(&spare, Some(Made::Arena(a)) if a.used == 0) {
+        ARENAS[ARENAS_SPARE].fetch_add(1, Relaxed);
+    }
     drop(spare);
     Some(r)
+}
+
+/// `LARP_UPLOAD_ARENA_ONCE=0`: every thread that finds the arena full makes one, as before.
+fn arena_once() -> bool {
+    #[cfg(test)]
+    if let Some(on) = ARENA_ONCE_FOR_TEST.get() {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("LARP_UPLOAD_ARENA_ONCE").is_ok_and(|v| v.trim() == "0"))
+}
+
+#[cfg(test)]
+thread_local! {
+    static ARENA_ONCE_FOR_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Since the last line: arenas made, those of them thrown away unused, and cuts that got a buffer of
+/// their own because an arena was being made.
+static ARENAS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+const ARENAS_MADE: usize = 0;
+const ARENAS_SPARE: usize = 1;
+const ARENAS_BESIDE: usize = 2;
+
+/// The line of a window of the frame report, if threads met at a full arena in it.
+pub(crate) fn arenas_window() {
+    let [made, spare, beside] = ARENAS.each_ref().map(|c| c.swap(0, Relaxed));
+    if spare + beside != 0 {
+        tracing::info!(
+            "texture events: upload arenas of {} MB made {made}, of them thrown away unused {spare}; copies with a buffer of \
+             their own while one was made {beside} (LARP_UPLOAD_ARENA_ONCE)",
+            ARENA >> 20
+        );
+    }
 }
 
 static QUEUE: Mutex<Option<Queue>> = Mutex::new(None);

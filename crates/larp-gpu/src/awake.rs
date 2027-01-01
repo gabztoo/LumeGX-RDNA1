@@ -38,15 +38,34 @@ fn by_itself(processors: usize, battery: bool) -> usize {
 }
 
 /// Whether the PC has a battery; where Windows does not know, it has none.
-fn battery() -> bool {
+pub(crate) fn battery() -> bool {
+    power().is_some_and(|(_, flag)| has_battery(flag))
+}
+
+/// Whether the PC runs from its battery now.
+pub(crate) fn on_battery() -> bool {
+    power().is_some_and(|(line, flag)| from_battery(line, flag))
+}
+
+/// Windows' `ACLineStatus` and `BatteryFlag`.
+fn power() -> Option<(u8, u8)> {
     use windows_sys::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
-    /// `BatteryFlag`: no battery, and unknown.
-    const NONE: u8 = 128;
-    const UNKNOWN: u8 = 255;
     let mut status = SYSTEM_POWER_STATUS::default();
     // SAFETY: a plain query into a local.
     let known = unsafe { GetSystemPowerStatus(&mut status) } != 0;
-    known && status.BatteryFlag != UNKNOWN && status.BatteryFlag & NONE == 0
+    known.then_some((status.ACLineStatus, status.BatteryFlag))
+}
+
+fn has_battery(flag: u8) -> bool {
+    /// `BatteryFlag`: no battery, and unknown.
+    const NONE: u8 = 128;
+    const UNKNOWN: u8 = 255;
+    flag != UNKNOWN && flag & NONE == 0
+}
+
+/// (`line`: 0 off the mains, 1 on them, 255 not known.)
+fn from_battery(line: u8, flag: u8) -> bool {
+    line == 0 && has_battery(flag)
 }
 
 /// Starts the threads, for the whole run.
@@ -92,6 +111,13 @@ fn pass_time() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_battery_is_one_windows_knows_of_and_in_use_off_the_mains() {
+        // High, low, critical, charging, none of these; no battery; not known.
+        assert_eq!([1, 2, 4, 8, 0, 128, 255].map(has_battery), [true, true, true, true, true, false, false]);
+        assert_eq!([(0, 1), (1, 1), (255, 1), (0, 128), (0, 255)].map(|(line, flag)| from_battery(line, flag)), [true, false, false, false, false]);
+    }
 
     #[test]
     fn the_number_is_the_players_or_by_the_pc() {

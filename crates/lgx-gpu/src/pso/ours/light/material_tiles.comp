@@ -1,0 +1,147 @@
+#version 460
+// program: c9274a319595fa91a8fbf29d82837c83 64
+// sampler: 0x92 0xc00000 0x14000000 0
+// For each 16 x 16 pixels: the kinds of material in them, whether they are wet or under water, and their place in one of two
+// lists; for each 8 x 8: the slices of depth they fill and the first and last of the lights' ranges there.
+#include "title.glsl"
+layout(local_size_x = 8, local_size_y = 8) in;         // a lane is 2 x 2 pixels
+layout(set = 0, binding = 0) uniform texture2D images[];
+layout(set = 0, binding = 0) uniform utexture2D images_u[];
+layout(set = 0, binding = 0) uniform utextureBuffer texels_u[];
+layout(set = 0, binding = 0) uniform writeonly image2D stores[];
+layout(set = 0, binding = 0) uniform writeonly uimage2D stores_u[];
+layout(set = 0, binding = 0) uniform writeonly uimageBuffer lists[];
+layout(set = 1, binding = 0, std430) buffer Writes { uint w[]; } writes[];
+layout(set = 2, binding = 0) uniform sampler samplers[];
+
+#define A(o) slot(4, (o) / 32)
+#define B(o) slot(5, (o) / 32)
+#define F1(buf, o) constantf(buf, (o) / 4)
+#define U1(buf, o) constant(buf, (o) / 4)
+#define VIEW B(0x20)
+#define FRAME A(0x300)
+
+shared uint any_layered, drowned_pixels, wet_pixels, kinds;
+shared uint last_light[4], first_light[4], slices[4];
+
+#define K(n) (1u << (n))
+#define IS(set) (((set) >> kind & 1u) != 0u)
+const uint EYE = K(21) | K(22), HEIGHT = K(26) | K(27), FADES = K(8) | K(17) | HEIGHT;
+const uint LAYERED = K(5) | K(7) | K(18) | K(19) | K(20) | K(27) | K(28);
+
+float sat(float x) { return clamp(x, 0.0, 1.0); }
+
+// The same for the whole group
+bool rain, dry_far;
+float gloss_scale, to_range;
+vec2 range;
+// The same for the lane
+bool blank;
+uint lane_kinds = 0u, lane_drowned = 0u, lane_wet = 0u;
+bool lane_layered = false;
+
+void pixel(ivec2 at, float z, float kind_, float second, float layer, uint wet_row) {
+    uint kind = uint(255.0 * kind_) & 31u;
+    const float film = sat(gloss_scale * (1.0 - second));
+    const bool drowned = (wet_row >> (at.y & 15) & 1u) != 0u, wet = !drowned && (film > 0.0 || IS(EYE));
+    lane_drowned += uint(drowned); lane_wet += uint(wet);
+    bool plain = rain;
+    if (!plain && IS(FADES)) {
+        const float d = z * to_range;
+        plain = !(range.x <= d && d <= range.y);
+        if (!plain && IS(HEIGHT)) {
+            plain = drowned || blank && dry_far;
+            if (!plain && film > 0.3) {
+                const uint w = uint(255.0 * layer);
+                plain = U1(A(0x16a0), ((kind == 27u ? w & 15u : w) * 3 + 2) * 16 + 4) == 1u;
+            }
+        }
+    }
+    if (plain) {
+        kind = IS(K(5) | K(27)) ? 5u : 0u;
+        imageStore(stores[B(0xa0)], at, vec4(float(kind + (drowned ? 60u : wet ? 30u : rain ? 90u : 0u)) * 1.52590219e-05));
+    }
+    lane_kinds |= 1u << kind;
+    lane_layered = lane_layered || IS(LAYERED);
+}
+
+void main() {
+    const uvec2 lane = gl_GlobalInvocationID.xy, px = lane * 2, group = gl_WorkGroupID.xy, in_group = gl_LocalInvocationID.xy;
+    const bool leader = gl_LocalInvocationIndex == 0u, corner = ((in_group.x | in_group.y) & 3u) == 0u;
+    const uint cell = (in_group.x >> 2) * 2 + (in_group.y >> 2);
+    if (leader) { any_layered = 0; drowned_pixels = 0; wet_pixels = 0; kinds = 0; }
+    if (corner) { last_light[cell] = 0; first_light[cell] = 0xFFFF; slices[cell] = 0; }
+    barrier();
+
+    const vec2 size = vec2(F1(VIEW, 0x44), F1(VIEW, 0x48)), texel = vec2(F1(VIEW, 0x4c), F1(VIEW, 0x50));
+    const uvec2 groups = (uvec2(size) + 15u) >> 4;
+    const float near_ = F1(VIEW, 0x34), far = F1(VIEW, 0x38);
+    const uint slice_count = U1(FRAME, 0x514);
+    // (Half a pixel keeps a whole quotient whole.)
+    const ivec2 tile = ivec2((vec2(px) + 0.5) / float(U1(FRAME, 0x518)));
+    const vec2 uv = (vec2(lane) + 0.5) * 2.0 * texel;
+    #define GATHER(o, c) textureGather(sampler2D(images[A(o)], samplers[OWN_SAMPLER(0)]), uv, c)
+    const vec4 depth = abs(GATHER(0xf80, 0));
+    const vec4 z = near_ * far / ((far - near_) * depth + near_);
+
+    bvec4 live = greaterThan(depth, vec4(0.0));
+    if (U1(A(0x1620), 0x9d8) != 0u && texelFetch(images_u[A(0x680)], ivec2(group), 0).x != 0u) live = bvec4(false);
+    if (any(live)) {
+        rain = F1(FRAME, 0x648) < 0.999000013 || F1(FRAME, 0x64c) > 0.00100000005;
+        const float scale = 1.0 / (0.503921568 - unpackHalf2x16(U1(A(0x2c0), 0x1f8)).y);
+        gloss_scale = isinf(scale) ? abs(scale) : scale;
+        to_range = 1.0 / (size.y * F1(B(0x180), 0x54));
+        range = vec2(F1(FRAME, 0x668), F1(FRAME, 0x670));
+        blank = texelFetch(images_u[B(0x40)], tile, 0).x == 0u;
+        dry_far = F1(FRAME, 0x658) == 1.0 || int(F1(B(0x160), 0x8c)) == 0
+            || max(max(F1(B(0x0), 0x12c), F1(B(0x0), 0x130)), max(F1(B(0x0), 0x134), F1(B(0x0), 0x138))) < 9.99999975e-05;
+        if ((U1(B(0x1a0), 0x118) & 1u) != 0u)
+            dry_far = dry_far || (texelFetch(texels_u[A(0x80)], int(groups.x * group.y + group.x + groups.x * groups.y * 2)).x & 1u) == 0u;
+        const vec4 kind = GATHER(0x920, 3), second = GATHER(0xda0, 3), layer = GATHER(0xbc0, 3);
+        const uvec2 last = uvec2(U1(FRAME, 0x384), U1(FRAME, 0x388)) - 1u;
+        const uint row = min(last.y, group.y);
+        const uint wet0 = texelFetch(images_u[A(0x7a0)], ivec2(min(last.x, px.x), row), 0).x;
+        const uint wet1 = texelFetch(images_u[A(0x7a0)], ivec2(min(last.x, px.x + 1), row), 0).x;
+        const ivec2 at = ivec2(px);
+        if (live.x) pixel(at + ivec2(0, 1), z.x, kind.x, second.x, layer.x, wet0);
+        if (live.y) pixel(at + ivec2(1, 1), z.y, kind.y, second.y, layer.y, wet1);
+        if (live.z) pixel(at + ivec2(1, 0), z.z, kind.z, second.z, layer.z, wet1);
+        if (live.w) pixel(at, z.w, kind.w, second.w, layer.w, wet0);
+        atomicOr(kinds, lane_kinds);
+        if (lane_wet != 0u) atomicAdd(wet_pixels, lane_wet);
+        if (lane_drowned != 0u) atomicAdd(drowned_pixels, lane_drowned);
+        if (lane_layered) atomicOr(any_layered, 1u);
+    }
+    {
+        const float end = unpackHalf2x16(texelFetch(texels_u[A(0x180)], 1024).x).x;
+        const float reach = 1.0 / clamp(texelFetch(images[A(0xc00)], tile, 0).y, near_, end);
+        const uvec4 step_ = min(uvec4(clamp(z / end, 0.0, 1.0) * 1024.0), 1023u);
+        const uvec4 slice = min(uvec4(float(slice_count) * clamp(z * reach, 0.0, 1.0)), slice_count - 1u);
+        const uvec2 a = texelFetch(texels_u[A(0x180)], int(step_.x)).xy, b = texelFetch(texels_u[A(0x180)], int(step_.y)).xy;
+        const uvec2 c = texelFetch(texels_u[A(0x180)], int(step_.z)).xy, d = texelFetch(texels_u[A(0x180)], int(step_.w)).xy;
+        const uvec4 bits = uvec4(lessThanEqual(z, vec4(end))) << slice;
+        atomicOr(slices[cell], bits.x | bits.y | bits.z | bits.w);
+        atomicMax(last_light[cell], max(max(a.y, b.y), max(c.y, d.y)));
+        atomicMin(first_light[cell], min(min(a.x, b.x), min(c.x, d.x)));
+    }
+    barrier();
+
+    if (corner) {
+        const ivec2 to = ivec2(lane >> 2);
+        imageStore(stores_u[B(0xc0)], to, uvec4(slices[cell]));
+        imageStore(stores_u[B(0x100)], to, uvec4(first_light[cell]));
+        imageStore(stores_u[B(0x120)], to, uvec4(last_light[cell]));
+    }
+    if (leader) {
+        const uint wet = wet_pixels, drowned = drowned_pixels, layered = any_layered;
+        imageStore(stores_u[B(0xe0)], ivec2(group), uvec4(kinds));
+        uint about = 0u;
+        if (wet + drowned != 256u) about = F1(FRAME, 0x648) < 0.999000013 || F1(FRAME, 0x64c) > 0.00100000005 ? 8u : 1u;
+        if (wet != 0u) about |= 2u;
+        if (drowned != 0u) about |= 4u;
+        imageStore(stores_u[B(0x140)], ivec2(group), uvec4(about));
+        const uint size_log = U1(A(0x1640), 0xdc) != 0u ? 2u : 3u;
+        const uint place = atomicAdd(writes[B(0x60)].w[layered * 8], 1u << size_log) >> size_log;
+        imageStore(lists[B(0x80)], int(place + layered * groups.x * groups.y), uvec4(px.y << 16 | px.x));
+    }
+}

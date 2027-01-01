@@ -184,7 +184,7 @@ impl Pool {
 
     /// Queues a packet for thread `lane`; given back if there is none.
     pub(super) fn packet(&self, lane: usize, job: apu::Job) -> Result<(), apu::Job> {
-        let mut queues = self.queues();
+        let mut queues = super::mixer::lock(&self.0);
         let Some(of) = queues.lanes.get_mut(lane) else {
             return Err(job);
         };
@@ -224,8 +224,9 @@ impl Pool {
         use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST};
         // SAFETY: this thread's own pseudo handle.
         unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
-        // (`ranked` puts it at above normal, below the recording threads and above the title's
-        // job threads; `record` leaves it at highest, as the title's mixer waits for it.)
+        // (It stays there, level with the raised recording threads, as the title's mixer waits for
+        // it; `ranked` with `LARP_SOUND_HIGH=0` puts it at above normal, below them and above the
+        // title's job threads.)
         larp_gpu::threadpol::tag(larp_gpu::threadpol::Role::Opus);
         let _flushed = super::audio::Flushed::new();
         loop {

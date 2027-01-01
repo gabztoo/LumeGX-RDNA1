@@ -201,6 +201,18 @@ pub(crate) fn lights() -> bool {
     fast() && trace()
 }
 
+/// Whether something of ours goes ahead of a dispatch of `hash`, in its place or behind it, or notes what it binds, with some
+/// setting. (By the program alone: the settings may change from one frame to the next.)
+pub(crate) fn touches(hash: &str) -> bool {
+    [ACTIVATE, LAMPS, INJECT, FILTER, GATHER, RAY_MISS, RESOLVE, RESOLVE_PLAIN, smoke::LIGHTS].contains(&hash)
+        || OWN_UPSCALER.contains(&hash)
+        || lampterm::touches(hash)
+        || worldcache::touches(hash)
+        || score::touches(hash)
+        || raycap::touches(hash)
+        || mirrorroom::touches(hash)
+}
+
 /// Whether a dispatch of `hash` is one our pass writes for.
 pub(crate) fn replaced(hash: &str) -> bool {
     fast() && (hash == INJECT || hash == FILTER)

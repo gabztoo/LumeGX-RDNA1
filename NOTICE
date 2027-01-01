@@ -32,6 +32,10 @@ GPL.
 (End of the additional terms. They do not cover the parts that come from other
 projects, which stay under their authors' own terms.)
 
+Releases come with a Vulkan driver for Radeon RX 5000 cards in bin/lgxdrv: a build of Mesa's RADV with DirectMesh and
+changes made for LumeGX. It is not under LumeGX's license; its own are in LICENSE.txt beside it (docs/lgxdrv-LICENSE.txt
+in the repository).
+
 Builds made with the FidelityFX SDK's files (patches/README.md) contain changed
 versions of frame interpolation shaders of the AMD FidelityFX SDK, which is
 under this license:
@@ -69,11 +73,30 @@ times (crates/larp-hle/src/modules/gameinput/rawmouse.rs) follows Mandy (commit
 (crates/larp-hle/src/mouselook.rs), both GPL-3.0. The code was written for
 LumeGX.
 
+That the driver's part of the lighting's recording is done by another thread
+(crates/larp-gpu/src/carry.rs, and its tape, carry/tape.rs) is from Mandy
+(native/crates/leonida-native-pc/src/render/noted.rs, commit 455a48397, and
+crates/leonida-gpu/src/list/notes/tape.rs), GPL-3.0-or-later: much of the code
+is theirs. The copies of target views, the newer list's methods and the way it
+stands in LumeGX's lists were written for LumeGX.
+
 The inverse transform of the game's XMA sound with AVX2
 (crates/larp-formats/src/xma.rs) follows clancy-larp
 (https://github.com/ka1qux/clancy-larp, commit e21fbfc9) by ka1qux and
 contributors, GPL-3.0-or-later: the approach is theirs, and the loop over the
 four lanes matches theirs nearly line for line.
+
+That a pass of the XMA sound decoder ends once a voice was woken
+(crates/larp-hle/src/modules/audio.rs) follows Darner (commit d08434fd, by
+trustno1-coder) and its form in gamingwithhomie/larp (commit 8444517a), both
+GPL-3.0-or-later.
+
+Two parts follow PengVIn (https://git.gtahub.st/joshdude/PengVIn), GPL-3.0:
+the LumeGX row of the game's pause menu and its page (pauserow.rs, pauseicon.rs
+and pausepage.rs in crates/larp-hle/src), and, in the Vulkan backend, the
+records, read buffers and pieces of streamed textures (crates/lgx-gpu/src/stream)
+and the layout of the console's graphics objects
+(crates/lgx-gpu-common/src/object.rs).
 
 The second sharpening pass (crates/larp-gpu/src/sharpen_more.hlsl) follows the
 Robust Contrast Adaptive Sharpening of AMD's FidelityFX FSR 1, Copyright (c)

@@ -111,6 +111,8 @@ pub struct HeroScene {
     scene_t: f64,
     last_time: Option<f64>,
     textures: Option<Textures>,
+    /// Shown in place of the painting: the same place at another time of day.
+    picture: Option<TextureHandle>,
     grids: GridCache,
     #[cfg(feature = "wgpu")]
     gpu: bool,
@@ -131,6 +133,7 @@ impl HeroScene {
             scene_t: 0.0,
             last_time: None,
             textures: None,
+            picture: None,
             grids: GridCache::default(),
             #[cfg(feature = "wgpu")]
             gpu: false,
@@ -209,6 +212,20 @@ impl HeroScene {
         self
     }
 
+    /// The same place in another light, shown instead of the painting (any size, the painting's
+    /// shape); `None` for the painting itself. All that moves moves in it as in the painting.
+    pub fn set_picture(&mut self, picture: Option<TextureHandle>) {
+        if let (Some(_), Some(own)) = (&picture, &mut self.textures) {
+            own.base = None;
+        }
+        self.picture = picture;
+    }
+
+    /// What is on screen: the picture set, else the painting.
+    fn shown(&self) -> Option<egui::TextureId> {
+        self.picture.as_ref().or(self.textures.as_ref()?.base.as_ref()).map(|t| t.id())
+    }
+
     /// Scene time in seconds (only advances while motion is on).
     pub fn time(&self) -> f64 {
         self.scene_t
@@ -243,9 +260,9 @@ impl HeroScene {
                 let scale = (rect.width() / size.x).max(rect.height() / size.y);
                 let shown = size * scale;
                 let want = rect.center() - vec2(focus.x * shown.x, focus.y * shown.y);
-                let min = rect.max - shown;
-                // (Not `clamp`, which panics where rounding leaves the art a hair short of the rect.)
-                let origin = want.max(min).min(rect.min);
+                // In the direction the art fits exactly, rounding can put this a hair past `rect.min`.
+                let min = (rect.max - shown).min(rect.min);
+                let origin = pos2(want.x.clamp(min.x, rect.min.x), want.y.clamp(min.y, rect.min.y));
                 Placement { origin, scale, ref_scale: scale * iw / size.x }
             }
         }
@@ -270,6 +287,13 @@ impl HeroScene {
         if need_base && tex.base.is_none() {
             tex.base = Some(ctx.load_texture(format!("lumegx_hero_{}_base", self.id), a.base.to_color_image(), opts));
         }
+    }
+
+    /// The picture under the scene and where the whole of it lies once painted into `rect`:
+    /// for what is drawn over the scene's edges. None before it was painted.
+    pub fn picture(&self, rect: Rect) -> Option<(egui::TextureId, Rect)> {
+        let (base, pl) = (self.shown()?, self.placement(rect));
+        Some((base, Rect::from_min_size(pl.origin, self.assets.size() * pl.scale)))
     }
 
     /// Paint the hero into `rect` (nothing is allocated; use [`Self::show`] for that).
@@ -297,7 +321,7 @@ impl HeroScene {
         }
 
         let gpu = self.uses_wgpu();
-        self.ensure_textures(&ctx, !gpu);
+        self.ensure_textures(&ctx, !gpu && self.picture.is_none());
         let painter = ui.painter_at(rect);
         let pl = self.placement(rect);
         let t = self.scene_t as f32;
@@ -363,7 +387,7 @@ impl HeroScene {
         let ppp = painter.ctx().pixels_per_point();
         self.rebuild_grids(rect, pl, ppp);
         let size = self.assets.size();
-        let Some(tex) = self.textures.as_ref().and_then(|t| t.base.as_ref()).map(|t| t.id()) else { return };
+        let Some(tex) = self.shown() else { return };
         let tu = &self.tuning;
 
         // base layer: low-frequency sway for palms and clouds, applied to UVs
@@ -488,6 +512,7 @@ impl HeroScene {
             let size = vec2(spec.size[0], spec.size[1]);
             let offset_secs = -7.0 * i as f32;
             let draw = |at: Vec2, flap: f32, alpha: f32| {
+                let alpha = alpha * self.tuning.birds_seen;
                 if alpha <= 0.003 {
                     return;
                 }
@@ -662,18 +687,21 @@ pub(crate) fn h_gradient(painter: &Painter, r: Rect, stops: &[(f32, Color32)]) {
 mod tests {
     use super::*;
 
-    /// The art covers exactly one side of the rect, where rounding may leave it a hair short.
+    /// `Cover` leaves no gap in a window of any size, and its limits never cross.
     #[test]
-    fn cover_places_the_art_in_a_rect_of_any_size() {
+    fn cover_fills_a_window_of_any_size() {
         let mut scene = HeroScene::coast().unwrap();
-        scene.framing = Framing::Cover { focus: vec2(0.5, 0.5) };
-        for w in 1..2000 {
-            for h in [240.0, 447.0, 1080.0] {
-                let rect = Rect::from_min_size(pos2(13.3, 7.7), vec2(w as f32 * 1.1, h));
-                let p = scene.placement(rect);
-                let end = p.to_screen(scene.assets.size());
-                assert!(p.origin.x <= rect.min.x + 0.01 && p.origin.y <= rect.min.y + 0.01, "{rect:?}");
-                assert!(end.x >= rect.max.x - 0.01 && end.y >= rect.max.y - 0.01, "{rect:?}");
+        scene.framing = Framing::Cover { focus: vec2(0.75, 0.62) };
+        let size = scene.assets().size();
+        for scale in [1.0, 1.25, 1.5] {
+            for w in (600..3900).step_by(7) {
+                for h in (300..2200).step_by(13) {
+                    let rect = Rect::from_min_size(pos2(0.0, 64.0), vec2(w as f32, h as f32) / scale);
+                    let p = scene.placement(rect);
+                    let (a, b) = (p.to_screen(vec2(0.0, 0.0)), p.to_screen(size));
+                    assert!(a.x <= rect.min.x + 0.01 && a.y <= rect.min.y + 0.01, "{rect:?}");
+                    assert!(b.x >= rect.max.x - 0.01 && b.y >= rect.max.y - 0.01, "{rect:?}");
+                }
             }
         }
     }

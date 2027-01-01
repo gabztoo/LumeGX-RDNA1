@@ -1,0 +1,46 @@
+#version 460
+// The light of a probe of the screen, its 8 x 8 directions: the sky's that way outdoors, one even light in a room.
+// program: bb91da8af5ff83f4574678b00b51d3be 32 when Flat(true)
+// sampler: 0x92 0xc00000 0x14500000 0x0
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#include "flat.glsl"
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform writeonly uimageBuffer writes[];
+
+const uint PASS = 16, LIGHT = 23, PROBES = 35; // tables 5, 4, 4
+shared vec4 level;
+shared vec3 parts[8];
+
+void main() {
+    uint own = gl_WorkGroupID.x, records = slot(4, PROBES);
+    uint bits = reads[records].w[own * 3], turned = reads[records].w[own * 3 + 2];
+    bool none = !(uintBitsToFloat(reads[records].w[own * 3 + 1]) >= 0.0);
+    if (none) {
+        if (gl_LocalInvocationIndex == 0) {
+            imageStore(writes[slot(5, 10)], int(own), uvec4(0));
+            imageStore(writes[slot(5, 11)], int(own), uvec4(0));
+            imageStore(writes[slot(5, 12)], int(own), uvec4(16));
+        }
+        return;
+    }
+    bool inside = room(ivec2(bits & 0x1FFFu, bitfieldExtract(bits, 13, 13)));
+    if (gl_LocalInvocationIndex == 0) level = levels();
+    barrier();
+    uvec2 t = gl_LocalInvocationID.xy, texel = corner_of(own) + t;
+    vec3 light = inside ? in_room(level) : in_street(from_square((vec2(t) + 0.5) * 0.25 - 1.0, normal8(turned)), level, OPEN);
+    float unit = F(4, LIGHT, 4);
+    light *= unit > 0.0 && unit < 1e20 ? unit : 0.0;
+    if (!sound(light)) light = vec3(0.0);
+    if (U(5, PASS, 0x2c) != 0) imageStore(ustores[slot(5, 14)], ivec2(texel), uvec4(pack9995(light)));
+    else imageStore(stores[slot(5, 13)], ivec2(texel), vec4(light, 0.0));
+    vec3 sum = subgroupAdd(light);
+    if (subgroupElect()) parts[gl_SubgroupID & 7] = sum;
+    barrier();
+    if (gl_LocalInvocationIndex != 0) return;
+    vec3 total = vec3(0.0);
+    for (uint k = 0; k < min(gl_NumSubgroups, 8); k++) total += parts[k];
+    imageStore(writes[slot(5, 10)], int(own), uvec4(8, 0, 0, 0));
+    imageStore(writes[slot(5, 11)], int(own), uvec4(pack9995(total / 64.0), 0, 0, 0));
+    imageStore(writes[slot(5, 12)], int(own), uvec4(16));
+}

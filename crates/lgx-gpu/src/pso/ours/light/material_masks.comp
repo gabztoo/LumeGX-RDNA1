@@ -1,0 +1,416 @@
+#version 460
+// program: c0492072c633349e6b6c3a32138604e1 64
+// sampler: 0x0 0xc00000 0x18500000 0
+// What the lighting reads of a pixel's material: the normal and roughness the reflections go by, the second direction
+// (hair: along it), which layer reflects, whether a ray is cast, and the material's number for the tiles.
+#extension GL_KHR_shader_subgroup_quad : require
+#extension GL_KHR_shader_subgroup_vote : require
+#include "title.glsl"
+// An 8 x 8 tile along a curve: four lanes on end are a quad.
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) uniform texture2D images[];
+layout(set = 0, binding = 0) uniform utexture2D images_u[];
+layout(set = 0, binding = 0) uniform utextureBuffer texels_u[];
+layout(set = 0, binding = 0) uniform writeonly image2D stores[];
+layout(set = 0, binding = 0) uniform writeonly uimage2D stores_u[];
+layout(set = 2, binding = 0) uniform sampler samplers[];
+
+#define A(o) slot(4, (o) / 32)
+#define B(o) slot(5, (o) / 32)
+#define F1(buf, o) constantf(buf, (o) / 4)
+#define F2(buf, o) vec2(F1(buf, o), F1(buf, (o) + 4))
+#define F3(buf, o) vec3(F2(buf, o), F1(buf, (o) + 8))
+#define F4(buf, o) vec4(F2(buf, o), F2(buf, (o) + 8))
+#define VIEW B(0x0)
+#define FRAME A(0x300)
+#define SURFACE A(0x2c0)
+#define WATER A(0x1620)
+#define EYES A(0x15c0)
+#define RULES A(0x1580)
+
+float sat(float x) { return clamp(x, 0.0, 1.0); }
+vec3 sat(vec3 x) { return clamp(x, 0.0, 1.0); }
+float half_low(uint w) { return unpackHalf2x16(w).x; }
+float half_high(uint w) { return unpackHalf2x16(w).y; }
+float inverse_of(float x) { const float r = 1.0 / x; return isinf(r) ? abs(r) : r; }
+vec3 unit(vec3 v) { return v * inversesqrt(dot(v, v)); }
+
+// The number of the material's kind stands for a set of properties: a mask holds the kinds that have one.
+#define K(n) (1u << (n))
+#define IS(kinds) (((kinds) >> kind & 1u) != 0u)
+const uint THROUGH = K(7) | K(18) | K(19) | K(20), COATED = K(1) | K(13) | K(14) | K(15) | K(16) | K(17);
+const uint BRUSHED = K(2) | K(13) | K(18) | K(19);
+
+vec3 unfold(vec2 e) {
+    vec3 n = vec3(e, 1.0 - abs(e.x) - abs(e.y));
+    const float t = sat(-n.z);
+    n.xy += vec2(n.x >= 0.0 ? -t : t, n.y >= 0.0 ? -t : t);
+    return unit(n);
+}
+// Two coordinates of 12 bits in three bytes.
+vec3 unfold(vec3 bytes) {
+    const uvec3 b = uvec3(255.0 * bytes);
+    const uint w = b.x | b.y << 8 | b.z << 16;
+    return unfold(vec2(w & 0xFFFu, w >> 12 & 0xFFFu) * 0.000488400517 - 1.0);
+}
+vec3 fold(vec3 n) {
+    const float i = 1.0 / (abs(n.x) + abs(n.y) + abs(n.z)), t = sat(-n.z * i);
+    const vec2 p = n.xy * i;
+    const uvec2 u = uvec2(2047.5 * (p + vec2(p.x >= 0.0 ? t : -t, p.y >= 0.0 ? t : -t)) + 2047.5);
+    const uint w = u.y << 12 | u.x;
+    return vec3(w & 255u, w >> 8 & 255u, w >> 16 & 255u) * 0.00392156886;
+}
+// d in the plane across N.
+vec3 across(vec3 N, vec2 d) {
+    const float s = N.z >= 0.0 ? 1.0 : -1.0, a = 1.0 / (s + N.z), xy = a * N.y * N.x;
+    return vec3((s * N.x * N.x * a - 1.0) * d.x + xy * d.y, d.x * s * xy + (a * N.y * N.y - s) * d.y, d.x * s * N.x + d.y * N.y);
+}
+// A direction kept as its smaller part and which of the two that is.
+vec2 turned(float part, uint swapped) {
+    const float t = part * 0.707106769, q = sqrt(sat(1.0 - t * t));
+    return swapped != 0u ? vec2(q, t) : vec2(t, q);
+}
+vec3 detail(vec3 N, vec2 e) {
+    e = e * 2.0 - 1.0;
+    const float x = (e.x + e.y) * 0.5, y = (e.x - e.y) * 0.5;
+    const vec3 l = unit(vec3(x, y, 1.0 - abs(x) - abs(y)));
+    return across(N, l.xy) + l.z * N;
+}
+// A value of seven bits below a flag.
+uint flag(float v) { return uint(1.99218738 * v + 0.00392156886); }
+float below(float v, uint f) { return sat((v - 0.501960814 * float(f)) * 2.00787401); }
+
+vec3 linear5(uint w) {
+    const vec3 v = vec3(w & 31u, w >> 5 & 31u, w >> 10 & 31u);
+    return mix(0.00249675405 * v, exp2(2.4000001 * log2(v * 0.0305763651 + 0.0521327034)), greaterThan(v * 0.0322580636, vec3(0.0404499993)));
+}
+float noise(vec2 at, uint frame) {
+    at += 5.58823776 * float(frame);
+    return fract(52.9829178 * fract(0.0671105608 * at.x + 0.00583714992 * at.y));
+}
+// The reflectance at a surface under a film of water.
+vec3 filmed(vec3 f) {
+    const vec3 q = sqrt(f), r = sat((2.32999992 * q - 0.330000043) / (2.32999992 - 0.330000043 * q));
+    return r * r;
+}
+// How much rougher than its skin a person's oil layer is.
+float oil(uint stencil, vec4 more) {
+    const uint number = uint(255.0 * more.w) << 8 | uint(255.0 * more.z);
+    if ((stencil & 3u) != 1u || number == 0xFFFFu) return 0.0;
+    const uint person = reads[A(0x540)].w[number * 12 + 7] >> 16;
+    return uintBitsToFloat(reads[A(0x1e0)].w[reads[A(0x40)].w[person * 104 + 89] * 15 + 13]);
+}
+
+struct Pixel {
+    vec3 N, coat_n, second_n, other;     // the surface's normal, its coat's, the film's; the second direction
+    vec3 T, f0, through;
+    float rough, metal, gloss, coat, coat_f0, coat_rough, brush, rough2, body;
+    bool brushed, layered, tinted;
+};
+
+// Iris and white of an eye.
+void eye_of(inout Pixel p, vec4 colour, vec4 more, vec4 extra, vec3 albedo) {
+    const uvec2 k = uvec2(255.0 * extra.xy);
+    const uint gaze = k.y << 8 & 0x700u | k.x;
+    const float iris = (k.y & 8u) == 0u ? extra.z : 0.0, gloss = p.gloss;
+    const bool turned_eye = gaze != 0x7FFu;
+    const vec3 N = p.N;
+    vec3 side = vec3(1.0, 0.0, 0.0), up = vec3(0.0), ahead = vec3(0.0), n = N;
+    p.metal = 1.0 - colour.w;
+    if (turned_eye) {
+        const uint row = gaze * 6;
+        const uint table = A(0x3e0);
+        const vec3 a = uintBitsToFloat(uvec3(reads[table].w[row], reads[table].w[row + 1], reads[table].w[row + 2]));
+        ahead = uintBitsToFloat(uvec3(reads[table].w[row + 3], reads[table].w[row + 4], reads[table].w[row + 5]));
+        side = unit(a - ahead * dot(a, ahead));
+        up = unit(cross(a, ahead));
+        if (extra.z < 1.0) {
+            const vec2 waves = textureLod(sampler2D(images[A(0x5c0)], samplers[OWN_SAMPLER(0)]), F1(EYES, 0x3c) * colour.yz, 0.0).xy;
+            const vec2 e = (waves * 2.0 - 1.0) * F1(EYES, 0x38);
+            n = unit((e.x * side + e.y * up) * (1.0 - extra.z) + N);
+        }
+    }
+    p.coat_n = n;
+    p.second_n = unit((p.second_n - n) * gloss + n);
+    p.gloss = mix(F1(EYES, 0x30), F1(EYES, 0x34), gloss);
+    p.coat = 1.0; p.coat_rough = p.rough;
+    p.N = n;
+    vec3 f0 = p.f0.xxx;
+    if (iris > 0.0196078438 && turned_eye) {
+        const vec2 at = colour.yz * 2.0 - 1.0;
+        const vec4 bowl = F4(EYES, 0x50);
+        const float rim = pow(sat(bowl.x * sqrt(dot(at, at))), bowl.z);
+        const vec3 outward = unit(side * at.x + up * at.y);
+        const vec3 lean = bowl.y * (-outward - ahead), axis = unit(ahead + lean - rim * lean);
+        p.N = unit(N + (axis - N) * iris);
+        p.other = p.N;
+        p.T = unit(axis * dot(outward, axis) - outward);
+        p.rough = F1(EYES, 0x40); p.brush = F1(EYES, 0x44);
+        p.brushed = true;
+        const float light = dot(albedo, vec3(0.212500006, 0.715399981, 0.0720999986));
+        f0 = (f0 + F1(EYES, 0x48) * iris * (albedo - f0)) * sat(333.333344 * (light - 0.00200000009));
+    }
+    p.f0 = f0;
+    if ((uint(255.0 * more.x) >> 6 & 1u) != 0u) {
+        p.other = unit(p.other + gloss * (p.second_n - p.other));
+        p.N = unit(p.N + gloss * (p.second_n - p.N));
+    }
+}
+
+void main() {
+    uvec2 px = uvec2(gl_LocalInvocationID.x, gl_LocalInvocationID.x >> 1) & 0x55u;
+    px = (px | px >> 1) & 0x33u;
+    px = (px | px >> 2) & 0x0Fu;
+    px += gl_WorkGroupID.xy * 8;
+    const ivec2 at = ivec2(px);
+
+    const float near_depth = texelFetch(images[A(0xdc0)], at, 0).x;
+    bool empty = near_depth == 0.0;
+    if (constant(WATER, 0x9d8 / 4) != 0u) empty = empty || texelFetch(images_u[A(0x680)], at >> 4, 0).x != 0u;
+    if (empty) {
+        const ivec2 inside = ivec2(uvec2(min(vec2(px), F2(VIEW, 0x44) - 1.0)));
+        imageStore(stores[B(0x40)], at, vec4(1.0));
+        imageStore(stores[B(0xe0)], inside, vec4(0.0));
+        imageStore(stores[B(0x80)], inside, vec4(0.0));
+        imageStore(stores_u[B(0xc0)], at, uvec4(0));
+    }
+    if (subgroupAll(empty)) return;
+
+    const vec4 albedo_kind = texelFetch(images[A(0x920)], at, 0), second = texelFetch(images[A(0xda0)], at, 0);
+    const vec4 first = texelFetch(images[A(0x1240)], at, 0), colour = texelFetch(images[A(0xbc0)], at, 0);
+    const vec4 more = texelFetch(images[A(0xfa0)], at, 0), extra = texelFetch(images[A(0x13c0)], at, 0);
+    const uint stencil = texelFetch(images_u[A(0x6c0)], at, 0).y;
+    const uvec2 last = uvec2(constant(FRAME, 0x384 / 4), constant(FRAME, 0x388 / 4)) - 1u;
+    const ivec2 row = ivec2(min(last, uvec2(px.x, px.y >> 4)));
+    const uint row_bit = 1u << (px.y & 15u);
+    const bool drowned = (texelFetch(images_u[A(0x7a0)], row, 0).x & row_bit) != 0u;
+
+    const uint kind = uint(255.0 * albedo_kind.w) & 31u, group = stencil & 7u;
+    const bool hair = kind == 6u, eye = IS(K(21) | K(22)), skin = kind == 29u;
+    const float gloss_scale = inverse_of(0.503921568 - half_high(constant(SURFACE, 0x1f8 / 4)));
+    Pixel p;
+    p.gloss = 1.0 - second.w;
+    if (!empty) {
+        uint tile = kind;
+        if ((constant(A(0x1640), 0x3c / 4) & 2u) != 0u) {
+            if (drowned) tile += 60u;
+            else if (sat(gloss_scale * p.gloss) > 0.0 || eye) tile += 30u;
+            else if (F1(FRAME, 0x648) < 0.999000013 || F1(FRAME, 0x64c) > 0.00100000005) tile += 90u;
+        }
+        imageStore(stores[B(0x40)], at, vec4(float(tile) * 1.52590219e-05));
+    }
+
+    // ---- the place ----
+    const vec2 half_size = F2(VIEW, 0x4c), twice = 2.0 * (vec2(px) + 0.5);
+    const vec3 ndc = vec3(twice.x * half_size.x - 1.0, 1.0 - twice.y * half_size.y, 1.0);
+    const vec3 ray = vec3(dot(ndc, F3(VIEW, 0x10)), dot(ndc, F3(VIEW, 0x1c)), dot(ndc, F3(VIEW, 0x28)));
+    const vec2 planes = F2(VIEW, 0x34);
+    const float spread = planes.y - planes.x, product = planes.x * planes.y;
+    float under = 0.0;                                      // how far below the water's surface
+    if (drowned) {
+        float depth = near_depth;
+        if (constant(RULES, 0x188 / 4) != 0u) depth = abs(texelFetch(images[A(0xf80)], at, 0).x);
+        const float eye_z = F1(B(0x100), 0xc8), still = F1(WATER, 0x930);
+        float surface = still != -1.0 ? still : F1(WATER, 0x74c), here = -1000.0;
+        const float wave = texelFetch(images[A(0x1480)], at, 0).x, sheet = texelFetch(images[A(0xa60)], at, 0).x;
+        if (wave > 0.0 || sheet > 0.0) here = sheet > wave ? F1(FRAME, 0x370) : product / (spread * wave + planes.x) * ray.z - eye_z;
+        if (here != -1000.0) surface = here;
+        under = max(eye_z - product / (spread * depth + planes.x) * ray.z + surface, 9.99999975e-05);
+    }
+
+    // ---- what each kind keeps where ----
+    const vec3 N = unfold(first.yzw);
+    p.N = p.coat_n = p.other = N;
+    p.second_n = unfold(second.xyz);
+    p.T = vec3(0.0, 0.0, 1.0);
+    p.f0 = colour.rgb * colour.rgb * (2.0 - colour.rgb * colour.rgb);
+    p.rough = 1.0 - first.x; p.metal = 1.0 - more.y;
+    p.through = vec3(0.0);
+    p.coat = p.coat_rough = p.brush = p.rough2 = p.body = 0.0;
+    p.coat_f0 = 0.04;
+    p.brushed = IS(BRUSHED); p.tinted = false;
+    p.layered = IS(K(5) | K(27) | K(29)) || colour.w > 0.0 && IS(K(2) | K(3) | K(4) | K(7) | K(11) | K(12) | K(18) | K(19) | K(20) | K(28));
+    float shade = 0.0;
+    vec3 strand = vec3(0.0);
+    if (hair) {
+        shade = sat(21.5234489 * p.f0.x);
+        strand = unfold(extra.zw * 2.0 - 1.0);
+        p.f0 = vec3(drowned ? 0.00583526213 : 0.0464609563);
+    } else if (eye) {
+        eye_of(p, colour, more, extra, albedo_kind.rgb);
+    } else if (skin) {
+        const uint place = uint(float(px.x) + F1(VIEW, 0x44) * float(px.y));
+        p.metal = 1.0 - colour.w;
+        p.rough2 = oil(stencil, more) * (extra.y - p.rough) + p.rough;
+        if ((texelFetch(texels_u[A(0x1a0)], int(place >> 5)).x & 1u << (place & 31u)) != 0u) {
+            const float share = p.gloss;
+            p.second_n = unit(N + share * (p.second_n - N));
+            p.gloss = F1(EYES, 0x34) * share;
+            if ((uint(255.0 * more.x) >> 6 & 1u) != 0u) p.N = p.other = unit(N + share * (p.second_n - N));
+        }
+    } else if (IS(K(18) | K(19))) {
+        const uint f = flag(extra.y), w = (uint(255.0 * extra.w) << 8) + uint(255.0 * extra.z);
+        p.brush = below(extra.y, f) * 2.0 - 1.0;
+        p.T = across(N, turned(extra.x, f & 1u));
+        p.through = linear5(w);
+        p.tinted = w > 0x7FFFu;
+        p.body = colour.y;
+        if (kind == 19u) p.f0 = p.f0.xxx; else p.body = F1(SURFACE, 0x13c);
+    } else if (kind == 13u) {
+        const uint k = uint(3.98437476 * extra.x + 0.00392156886), f = flag(colour.w);
+        p.T = across(N, turned(sat((extra.x - 0.250980407 * float(k)) * 4.04761887), k & 1u));
+        p.brush = (k & 2u) != 0u ? -0.8 : 0.8;
+        p.coat_n = detail(N, extra.zw);
+        p.coat = below(colour.w, f); p.coat_f0 = f != 0u ? 0.08 : 0.04; p.coat_rough = extra.y;
+    } else if (IS(K(15) | K(16))) {
+        const uint w = uint(255.0 * colour.w);
+        p.coat_n = detail(N, extra.zw);
+        p.coat = float(w & 15u) * 0.0666666701; p.coat_rough = float(w >> 4 & 15u) * 0.0666666701;
+        p.coat_f0 = (kind == 15u ? uint(255.0 * extra.y) : flag(extra.y)) != 0u ? 0.08 : 0.04;
+    } else if (IS(COATED)) { // 1, 14, 17
+        const uint f = flag(colour.w);
+        p.coat = below(colour.w, f); p.coat_f0 = f != 0u ? 0.08 : 0.04;
+        if (kind == 1u) { p.coat_n = unfold(extra.yzw); p.coat_rough = extra.x; }
+        else if (kind == 17u) { p.coat_n = detail(N, extra.zw); p.coat_rough = extra.y; }
+        else p.coat_rough = extra.w;
+    } else if (kind == 2u) {
+        const uint f = flag(extra.y);
+        p.brush = below(extra.y, f) * 2.0 - 1.0;
+        p.T = across(N, turned(extra.x, f & 1u));
+    } else if (kind == 7u) {
+        p.through = extra.xyz; p.body = extra.w;
+    } else if (kind == 20u) {
+        p.through = extra.w * sqrt(albedo_kind.rgb);
+    }
+
+    // ---- roughness and reflectance of its layers ----
+    const vec3 V = -unit(ray);
+    const float bias = F1(RULES, 0x1a0), film = sat(gloss_scale * p.gloss) * (eye ? p.metal : 1.0);
+    const float coat_rough = sat(bias + p.coat_rough);
+    const bool see_through = IS(THROUGH), coated = IS(COATED) || eye;
+    vec3 through = vec3(1.0);
+    if (see_through) through = p.through * p.metal * (under <= 0.0 ? 1.0 - film : 1.0);
+    const float coat = coated ? p.coat * p.metal : 0.0;
+    if (hair) p.f0 *= max(0.5, shade);
+    float base = sat(bias + p.rough), spec = 0.0, rough = 0.0;
+    if (kind != 10u) {
+        if (see_through) {
+            spec = base;
+            if (kind == 20u) { p.body = base; spec = F1(SURFACE, 0x138); }
+            if (under <= 0.0) {
+                const uint ends = constant(SURFACE, 0x1c0 / 4);
+                const float t = sat(inverse_of(half_high(ends) - half_low(ends)) * (film - half_low(ends)));
+                p.body = 1.0 - min(0.9, 1.0 - p.body + F1(SURFACE, 0x1ac) * t);
+            }
+            base = (p.body - spec) * p.metal + spec;
+        } else if (!hair && !eye && !skin) {
+            const vec3 wear = F3(FRAME, 0x634);
+            base = sat(wear.x + base);
+            base += wear.z * (wear.y - base);
+        }
+        rough = base;
+    }
+    if (coated) rough += (max(rough, coat_rough) - rough) * coat;
+    float film_rough = 0.0;
+    if (!eye && film > 0.0) {
+        if (hair) film_rough = 1.0 - 0.399999976 * film;
+        else if (skin) {
+            const vec2 wet = F2(EYES, 0x1c);
+            film_rough = (wet.x - rough) * sat(wet.y * film * (wet.y * film)) + rough;
+        } else film_rough = rough - rough * film * film;
+    }
+
+    // ---- which layer reflects: 0 the surface, 1 what lies behind, 2 the coat, 3 the film ----
+    const bool two = group == 2u;
+    const float dice = noise(vec2(px), constant(FRAME, 0x5f0 / 4) + 18u & 63u);
+    int next = -1;
+    uint top_layer = 0u;
+    if (film > 0.0 && (eye || dice < sat(5.0 * film))) { next = two ? 3 : 0; top_layer = two ? 0u : 3u; }
+    if (IS(COATED) && coat > 0.0 && dice < sat(2.0 * coat)) {
+        if (next == -1) top_layer = 2u;
+        next = next == -1 ? 0 : 2;
+        if (two && film > 0.0) { next = 2; top_layer = 3u; }
+    }
+    const bool any_through = see_through && any(greaterThan(through, vec3(0.0)));
+    if (any_through && next == -1) top_layer = 1u;
+    const bool more_layers = next != -1 || any_through;
+
+    if (IS(K(18) | K(19))) {
+        vec3 a = sat(25.0 * through * p.f0);
+        const vec3 light = vec3(0.212500006, 0.715399981, 0.0720999986);
+        if (p.tinted) a += F1(SURFACE, 0x140) * (dot(a, light) - a);
+        float share = p.metal;
+        if (kind == 19u) {
+            const float m = sat(33.3333359 * max(max(through.x, through.y), through.z));
+            share *= m * m * (3.0 - 2.0 * m);
+        }
+        p.f0 += share * (a - p.f0);
+    }
+    if (coated) {
+        const float a = sqrt(p.coat_f0), k = (1.0 + a) / (1.0 - a);
+        const vec3 q = sqrt(p.f0), r = sat(((1.0 + k) * q + (1.0 - k)) / ((1.0 - k) * q + (1.0 + k)));
+        p.f0 += (r * r - p.f0) * coat;
+    }
+    if (!hair) {
+        if (film > 0.0) p.f0 += (filmed(p.f0) - p.f0) * (film * (1.0 - coat));
+        if (under > 0.0) p.f0 += (filmed(p.f0) - p.f0) * (1.0 - coat);
+    }
+    const float rough_out = skin ? p.rough2 : rough;
+
+    // ---- a person's pixels: a bit pair for each of a quad ----
+    const uint lane = px.y << 2 & 4u | px.x << 1 & 2u;
+    uint person = !empty && (stencil & 3u) == 1u ? 1u : 0u, pairs = empty ? 0u : ((hair ? 2u : eye ? 1u : 0u) ^ 1u) << lane;
+    person |= subgroupQuadSwapHorizontal(person); person |= subgroupQuadSwapVertical(person);
+    pairs |= subgroupQuadSwapHorizontal(pairs); pairs |= subgroupQuadSwapVertical(pairs);
+    if (lane == 0u && person != 0u) imageStore(stores_u[B(0x20)], at >> 1, uvec4(pairs));
+    if (empty) return;
+
+    vec3 n = top_layer == 3u ? p.second_n : top_layer == 2u ? p.coat_n : p.N;
+    const float seen = sat(bias + (top_layer == 0u ? rough_out : top_layer == 1u ? spec : top_layer == 2u ? (coated ? coat_rough : 0.0) : film_rough));
+    const float ray_rough = top_layer == 3u && p.gloss < 0.5 ? sat((seen + 0.1) * 0.909090877) : seen;
+
+    // ---- whether a ray is worth it ----
+    bool calm = true;
+    if (constant(RULES, 0x1fc / 4) != 0u) {
+        calm = !eye;
+        bool ask = calm && !hair && top_layer != 1u;
+        if (ask && constant(RULES, 0x2b8 / 4) != 0u) {
+            ask = group != 3u && !(group == 4u && p.layered && ray_rough > 0.0);
+            if (ask && drowned) ask = (texelFetch(images_u[A(0xfe0)], row, 0).x & row_bit) != 0u;
+        }
+        if (ask && group == 6u) {
+            const vec4 P = vec4(ray * (product / (spread * near_depth + planes.x)), 1.0);
+            const bool inside = abs(dot(P, F4(FRAME, 0x20c))) <= 0.1 && dot(P, F4(FRAME, 0x2f4)) > 0.0 && dot(P, F4(FRAME, 0x304)) > 0.0
+                && dot(P, F4(FRAME, 0x314)) > 0.0 && dot(P, F4(FRAME, 0x324)) > 0.0;
+            ask = !(inside && F1(FRAME, 0x160) == 1.0);
+        }
+        if (ask) {
+            const bool marked = (stencil & 8u) != 0u;
+            const vec4 ends = top_layer == 3u ? F4(RULES, 0xc0) : F4(RULES, 0x130), by_rough = F4(RULES, 0x100), scale = F4(RULES, 0x2e0);
+            const vec2 e = marked ? ends.xy : ends.zw, r = marked ? by_rough.xy : by_rough.zw, s = two ? scale.zw : scale.xy;
+            const float facing = sat((dot(V, n) + ray_rough) * e.x + e.y) * sat(s.x * ray_rough + s.y);
+            calm = max(sat(r.x * ray_rough + r.y), facing) > noise(vec2(px) + 0.5, (constant(RULES, 0x180 / 4) & 7u) + 4u);
+        }
+    }
+    const float brush = clamp(p.brush, -0.95, 0.95) * p.metal;
+    if (calm && p.brushed && top_layer == 0u) {
+        const vec3 along = brush < 0.0 ? p.T : unit(cross(p.T, p.N));
+        const float r2 = seen * seen;
+        n = unit(n + sat(5.0 * r2 * r2) * abs(brush) * (cross(cross(along, V), along) - n));
+    }
+    imageStore(stores[B(0x60)], at, vec4(fold(n), seen));
+
+    vec3 other = p.other;
+    if (hair) other = group == 5u ? unit(strand + 0.99 * p.N) : strand;
+    imageStore(stores[B(0xa0)], at, vec4(fold(other), float(uint(127.0 * rough_out) | (hair ? 128u : 0u)) * 0.00392156886));
+
+    uint code = top_layer << 4 | (more_layers ? 8u : 0u);
+    if (calm) code |= 4u;
+    else {
+        const uint tile = p.brushed && top_layer == 0u ? (push.user[6] != 1u ? kind : 30u) : 0u;
+        code |= tile == 30u || tile == 2u ? 2u : tile == 13u ? 3u : 1u;
+        const float shine = sat((max(max(p.f0.x, p.f0.y), p.f0.z) - 0.0799999982) * 2.70270276);
+        if (ray_rough < 0.0500000007 && shine == 1.0 && (top_layer == 0u || top_layer == 3u)) code |= 128u;
+    }
+    imageStore(stores_u[B(0xc0)], at, uvec4(code));
+}

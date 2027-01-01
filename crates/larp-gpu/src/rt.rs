@@ -2734,9 +2734,20 @@ fn title_scratch(dest: u64, at: u64, all: &[u64]) -> Option<(u64, u64)> {
 /// type said once).
 pub(crate) fn post_asks(d: u64) -> Vec<u64> {
     let (Some(n), Some(at)) = (read::<u32>(d + 0x30), read::<u64>(d + 0x38)) else { return Vec::new() };
+    post_asks_at(n, at, false)
+}
+
+/// [`post_asks`] of a description's count and list, read at once with `whole` (`crate::buildreads`).
+pub(crate) fn post_asks_at(n: u32, at: u64, whole: bool) -> Vec<u64> {
+    let n = n.min(16);
+    let ready = (whole && n != 0).then(|| crate::buildreads::records::<2>(at, n as usize)).flatten();
     let mut asks = Vec::new();
-    for p in 0..u64::from(n.min(16)) {
-        let (Some(dest), Some(kind)) = (read::<u64>(at + p * 16), read::<u32>(at + p * 16 + 8)) else { continue };
+    for p in 0..u64::from(n) {
+        let one = match &ready {
+            Some(all) => (Some(all[p as usize][0]), Some(all[p as usize][1] as u32)),
+            None => (read::<u64>(at + p * 16), read::<u32>(at + p * 16 + 8)),
+        };
+        let (Some(dest), Some(kind)) = one else { continue };
         if dest == 0 {
             continue;
         }
@@ -5970,7 +5981,7 @@ mod written_over_tests {
 
 /// A small buffer of the system's software device, which every PC has (under `crate::softdevice::one`).
 #[cfg(test)]
-fn software_buffer() -> ID3D12Resource {
+pub(crate) fn software_buffer() -> ID3D12Resource {
     use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
     use windows::Win32::Graphics::Direct3D12::{
         D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON, D3D12CreateDevice, ID3D12Device,

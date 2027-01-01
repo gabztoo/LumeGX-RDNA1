@@ -322,6 +322,8 @@ pub(crate) enum Facts {
     NotStaged,
     /// Constants, and their place in the heap view if the fed heap shows them there.
     Constants { address: u64, size: u32, place: Option<u32> },
+    /// Constants of no address or no bytes: the heap's slot that reads zeros.
+    Zeros(u32),
     /// Any other view.
     Other,
 }
@@ -333,6 +335,7 @@ pub(crate) fn resolve(facts: Facts, null: u32) -> Resolved {
     use larp_shader::emit::{BYTES_IN_HEAP, CONSTANTS_IN_HEAP};
     match facts {
         Facts::Nothing => Resolved::Word(null),
+        Facts::Zeros(index) => Resolved::Word(index),
         Facts::Bytes { at, len, place: Some(units) } => Resolved::Fed { word: BYTES_IN_HEAP | units, at, len, bytes: true },
         Facts::Staged { index, carried, entry, .. } if carried || !entry => Resolved::Verify(index),
         Facts::Staged { index, .. } => Resolved::Need(index),
@@ -461,6 +464,8 @@ pub(crate) struct Pub {
     /// entry reads that record, so a copy into the table that begins after the list was
     /// selected cannot pair this list's words with another view's work.
     pub(crate) records: Box<[(u32, [u64; 4])]>,
+    /// With `LARP_TABLE_KINDS`, a persistent table's: what its exceptions are ([`kinds`]).
+    pub(crate) kinds: Option<kinds::Kinds>,
     /// The views of a persistent table's entries, kept from being let go as idle.
     _pins: Vec<crate::descriptor::stage::Pin>,
     spans: &'static Spans,
@@ -515,6 +520,7 @@ pub(crate) fn test_pub(spans: &'static Spans, w: &mut Writer, words: &[u32], par
         looked: None,
         completed_at: None,
         records: Box::default(),
+        kinds: None,
         _pins: Vec::new(),
         spans,
     })
@@ -636,6 +642,10 @@ pub(crate) fn publish(
         // since, `Pub::records`). A transient table is not written after its fill: its binds
         // read its records in place.
         let mut records = Vec::new();
+        let mut kinds = match described {
+            Described::Persistent(table) if kinds::on() => Some(kinds::Kinds { table, of: Vec::new() }),
+            _ => None,
+        };
         // The staged slots looked at as a live list's: once for the list that binds the table.
         let live = completion.as_ref().filter(|_| !persistent && one_pass()).map(|c| c.list.live());
         let mut looked = Vec::new();
@@ -650,13 +660,20 @@ pub(crate) fn publish(
                 unsafe { (handle as *const [u64; 4]).read_unaligned() }
             };
             let mut settled = false;
+            let pinned = pins.len();
             let facts = facts(&record, handle, host, frame, persistent.then_some(&mut pins), live, &mut settled);
-            let resolved = resolve(facts, null);
+            let resolved = match facts {
+                Facts::Staged { index, .. } if stands(persistent, settled, pins.len() > pinned) => Resolved::Word(index),
+                facts => resolve(facts, null),
+            };
             if live.is_some() {
                 note_looked(&resolved, e, settled, &mut looked);
             }
             if persistent && matches!(resolved, Resolved::Need(_) | Resolved::Verify(_) | Resolved::Exception) {
                 records.push((k, record));
+            }
+            if let (Some(kinds), Resolved::Exception) = (&mut kinds, resolved) {
+                kinds.of.push(kinds::of(&record));
             }
             resolved
         });
@@ -686,6 +703,9 @@ pub(crate) fn publish(
             return Err(Why::Room);
         }
         add(C::Published, 1);
+        if persistent {
+            crate::cardspace::LASTING[usize::from(!parts.exceptions.is_empty())].fetch_add(1, Relaxed);
+        }
         let keep = !parts.exceptions.is_empty() || !parts.verify.is_empty();
         let group = group_for(parts, persistent, crate::access::groups());
         Ok(Arc::new(Pub {
@@ -706,6 +726,7 @@ pub(crate) fn publish(
             looked,
             completed_at,
             records: records.into(),
+            kinds,
             _pins: pins,
             spans,
         }))
@@ -727,6 +748,8 @@ fn facts(
     settled: &mut bool,
 ) -> Facts {
     use crate::descriptor::stage;
+    // (A lasting table's.)
+    let pinning = pins.is_some();
     match crate::descriptor::staged_of(record) {
         Some(r) => {
             if let Some((at, len)) = stage::carried_bytes(&r) {
@@ -737,6 +760,14 @@ fn facts(
         }
         None => match crate::descriptor::view(handle) {
             None => Facts::Nothing,
+            Some(View::Constant(address, size))
+                if (address == 0 || size == 0)
+                    && pinning
+                    && crate::cardspace::settles()
+                    && let Some(index) = host.zeros() =>
+            {
+                Facts::Zeros(index)
+            }
             Some(View::Constant(address, size)) => {
                 let place = (address != 0 && size != 0 && crate::heapfeed::holds(address, u64::from(size)))
                     .then(|| host.heap_view(address, size))
@@ -782,6 +813,14 @@ fn staged_facts(
     Facts::Staged { index: q.index, carried: q.carried, entry: crate::descriptor::of_entry(r) }
 }
 
+/// Whether a staged slot's word stands for every list as long as the published list does, looked at by none: of a lasting
+/// table, a view no list has work for (`settled`), kept from ending as idle (`pinned`). Every other end of a view moves
+/// [`crate::descriptor::stage::moved`], which ends the published list ([`Pub::current`]): a bind reads that count with its
+/// list live, and a slot a live list may name is given to no other view.
+fn stands(persistent: bool, settled: bool, pinned: bool) -> bool {
+    persistent && settled && pinned && crate::cardspace::settles()
+}
+
 /// Entry `e` as a live look resolved it: into `looked` if its list has work for it. An entry a
 /// list would look at again has none where its view is `settled`; one that needs a list's work
 /// always has.
@@ -809,7 +848,7 @@ static PERSISTENT: Mutex<Vec<Option<Arc<Pub>>>> = Mutex::new(Vec::new());
 /// `crate::descriptor::copy_simple` from before its byte copy to after its count moves).
 pub(crate) fn persistent(i: u32, table: u64, heap: &crate::descriptor::Heap, moved: u64) -> Result<Arc<Pub>, Why> {
     let key = std::ptr::from_ref(heap) as usize;
-    {
+    let cause = {
         let all = PERSISTENT.lock().unwrap_or_else(|e| e.into_inner());
         // (The mark whole: a copy under way is no current list's, [`Pub::current`].)
         if let Some(Some(p)) = all.get(i as usize)
@@ -817,18 +856,42 @@ pub(crate) fn persistent(i: u32, table: u64, heap: &crate::descriptor::Heap, mov
         {
             return Ok(p.clone());
         }
-    }
+        cause(all.get(i as usize).and_then(|p| p.as_deref()).map(|p| (p.writes, p.moved)), tablefill::writes(i), moved)
+    };
     let p = coherent(|| tablefill::mark(i), |writes| publish(Described::Persistent(i), table, heap, writes, true, None))?;
     add(C::Republished, 1);
+    add(cause, 1);
     let mut all = PERSISTENT.lock().unwrap_or_else(|e| e.into_inner());
     if all.len() <= i as usize {
         all.resize_with(i as usize + 1, || None);
     }
     // (Another thread's, published under a later count meanwhile, stays.)
     if all[i as usize].as_ref().is_none_or(|q| q.writes <= p.writes) {
+        if kinds::on() {
+            kinds::published(all[i as usize].as_deref(), &p);
+        }
         all[i as usize] = Some(p.clone());
     }
     Ok(p)
+}
+
+/// Why a persistent table is published: `before`, the counts (of writes, of moved slots) the list there is stands under;
+/// `writes` and `moved`, those now.
+fn cause(before: Option<(u64, u64)>, writes: u64, moved: u64) -> C {
+    match before {
+        Some((then, _)) if then != writes => C::AfterCopy,
+        Some((_, then)) if then != moved => C::AfterMove,
+        _ => C::First,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_list_is_published_for_a_copy_before_a_move() {
+    let of = |before, writes, moved| cause(before, writes, moved) as usize;
+    assert_eq!(of(Some((3, 9)), 4, 10), C::AfterCopy as usize);
+    assert_eq!(of(Some((3, 9)), 3, 10), C::AfterMove as usize);
+    assert_eq!([of(None, 3, 9), of(Some((3, 9)), 3, 9)], [C::First as usize; 2]);
 }
 
 /// `pass` run with the table's count as `mark` gives it before, its result taken only if the
@@ -874,6 +937,9 @@ pub(crate) struct Duties {
     /// unordered use), so the first bind does not read them again. Not an entry looked at
     /// again and found moved: it is read as before.
     seed: Vec<(u32, u8)>,
+    /// The last bind found no work for the entries its stage reads: the same bind again finds none while the list, its
+    /// part and the counts work stands under are the same.
+    pub(crate) idle: bool,
 }
 
 /// How long work done stands ([`Duties::done`]), as `crate::draw`'s `Lasts`.
@@ -1063,6 +1129,10 @@ pub(crate) trait Work {
     /// Entry `entry` resolved for the list (`list_entry`, read now or not): its word, whether
     /// its work is owed, how long the work done stands ([`UNTIL_COUNTS`]...).
     fn resolve(&mut self, entry: u32, read: bool, record: Option<&[u64; 4]>) -> Option<(u32, bool, u8)>;
+    /// Whether the view of the entry last resolved was refused a staged slot (for [`kinds`]).
+    fn refused(&self) -> bool {
+        false
+    }
     /// `words` written into memory of the list's own: their offset.
     fn copy(&mut self, words: &[u32]) -> Option<u32>;
     /// Entry `entry`'s owed work done for the list (`read_entry`): how long it stands, none if
@@ -1142,6 +1212,7 @@ pub(crate) fn bind<W: Work>(
             }
             d.seed.clear();
             let n = w.ask(group, reading.bits, reading.writes, reading.picks, &mut scratch.bits);
+            d.idle = n == 0;
             asked(w, p, d, reading, scratch, n, |k| group.unordered(k), |w, k, used, s| w.mark(group, k, used, s));
         }
         // A transient table's members: its list-local group, found by the members as this
@@ -1175,7 +1246,8 @@ pub(crate) fn bind<W: Work>(
         }
         _ => {
             d.counts_now(counts);
-            if d.owes() {
+            d.idle = !d.owes();
+            if !d.idle {
                 let mut todo = std::mem::take(&mut scratch.todo);
                 d.todo(reading.bits, reading.picks, &mut todo);
                 for &(e, word) in &todo {
@@ -1313,6 +1385,9 @@ fn begin<W: Work>(
         if !owed && i < exceptions {
             d.seed.push((k, lasts));
         }
+        if let Some(kinds) = p.kinds.as_ref().filter(|_| i < exceptions) {
+            kinds.resolved(i, k, w.refused());
+        }
     }
     add(C::Exceptions, own.len() as u64);
     d.offset = w.copy(words).ok_or(Why::Room)?;
@@ -1361,6 +1436,11 @@ pub(crate) enum C {
     LookedOnce,
     /// Transient tables filled in one flat pass ([`flat`]), their exceptions in `AtPublication`.
     Flat,
+    /// Persistent tables' lists published after a copy into the table, after a slot moved, and for want of one (the
+    /// first, or one read while its table was written).
+    AfterCopy,
+    AfterMove,
+    First,
     /// Binds of a table built as before, by why ([`Why`]).
     Fell,
 }
@@ -1449,13 +1529,21 @@ pub(crate) fn report(frames: f64) {
         at_publication,
         looked_once,
         flat,
+        after_copy,
+        after_move,
+        first,
     ] = std::array::from_fn(per);
     let fell: Vec<String> = (0..WHYS).map(|w| format!("{} {:.0}", WHY[w], per(C::Fell as usize + w))).collect();
     let (in_use, peak, words, refused) = spans().map_or((0, 0, 0, 0), Spans::counts);
+    static MOVED: AtomicU64 = AtomicU64::new(0);
+    let moved = crate::descriptor::stage::moved();
+    let moves = moved.wrapping_sub(MOVED.swap(moved, Relaxed)) as f64 / frames.max(1.0);
     tracing::info!(
         "descriptor tables bound by offset (LARP_TABLE_DIRECT), per frame: {direct:.0} binds ({worked:.0} entries' list \
          work done), built as before {}; exceptions resolved {exceptions:.0} ({copies:.0} copies of a list); looked at \
          again {verified:.0} ({verify_moved:.1} moved, {settled:.0} with nothing for a list to do), {looked_once:.0} at publication alone; lists published {published:.0}, again {republished:.0} ({torn:.1} read while written); \
+         of tables that last: after a copy into the table {after_copy:.1}, after a moved slot {after_move:.1}, others \
+         {first:.1}, with {moves:.1} slots moved; \
          access groups asked {idle:.0} with nothing to do, {asks:.0} with work ({members:.0} members worked, {every:.0} \
          of them left to every bind); access groups made (shared) {made:.0}, transient groups found in the list \
          {local_hit:.0}, made in the list {local_miss:.0}, lists published with no group {no_group:.0}; spans completed \
@@ -1474,5 +1562,6 @@ pub(crate) fn report(frames: f64) {
     }
 }
 
+pub(crate) mod kinds;
 #[cfg(test)]
 mod tests;

@@ -1,0 +1,387 @@
+#version 460
+// The light of the screen's probes, summed for each pixel of the listed tiles of 16 x 16 (8 groups a tile).
+// program: 82927626f086d981a347df7f13b01fb4 32 when GatherHalf(false)
+// program: f0ca8990f8cebdaa40a6fa2ec73a4f5c 32 -DTHIN=1 when GatherHalf(false)
+// program: 82927626f086d981a347df7f13b01fb4 32 -DHALF=1 when GatherHalf(true)
+// program: f0ca8990f8cebdaa40a6fa2ec73a4f5c 32 -DTHIN=1 -DHALF=1 when GatherHalf(true)
+// sampler: 0x92 0xc00000 0x14500000 0x0
+// sampler: 0x1b6 0xc00000 0x18500000 0x0
+//
+// THIN: the second list, with light through thin things (skin, leaves).
+// HALF: every second pixel in turn, its light for the one over or under it too. Where the title itself has every second
+// pixel lit (the word at 0x1f8, with half the groups), that is done as it asks.
+//
+// Cheaper than the title's: a probe's distance from the pixel's plane comes from three numbers a pixel, not from its place in
+// the world; one power for both of its falls, no divisions for the choice; the nearest probe is looked for only while none
+// counts; the first probes of the four cells are read at once, not one after the other; the material is only looked into
+// where light can come through.
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+layout(local_size_x = 8, local_size_y = 4) in;
+
+const uint PASS = 18, CAMERA = 3, VIEW = 17;                  // table 5
+const uint FRAME = 28, SCENE = 31, WEATHER = 123, LIGHT = 23; // table 4
+const uint PROBES = 35, HARMONICS = 33;
+#define K(byte) F(5, PASS, byte)
+#define CAM(k) F(5, CAMERA, 4 * (k))
+
+uvec2 px;
+#ifdef HALF
+bool both;
+#endif
+
+void put(uint n, vec3 v) {
+    imageStore(stores[slot(5, n)], ivec2(px), vec4(v, 0.0));
+#ifdef HALF
+    if (both) imageStore(stores[slot(5, n)], ivec2(px.x, px.y ^ 1u), vec4(v, 0.0));
+#endif
+}
+void put(uint n, uint v) {
+    imageStore(ustores[slot(5, n)], ivec2(px), uvec4(v, 0, 0, 0));
+#ifdef HALF
+    if (both) imageStore(ustores[slot(5, n)], ivec2(px.x, px.y ^ 1u), uvec4(v, 0, 0, 0));
+#endif
+}
+void put_light(vec3 v) {
+    if (U(5, PASS, 0x2c) != 0) put(15, pack9995(v));
+    else put(14, v);
+}
+
+vec2 ndc(vec2 p) { return vec2((p.x + 0.5) * 2.0 * CAM(19) - 1.0, 1.0 - (p.y + 0.5) * 2.0 * CAM(20)); }
+vec3 ray(vec2 n) {
+    return vec3(CAM(4) * n.x + CAM(5) * n.y + CAM(6), CAM(7) * n.x + CAM(8) * n.y + CAM(9), CAM(10) * n.x + CAM(11) * n.y + CAM(12));
+}
+float depth_at(uvec2 p) {
+    if ((U(5, PASS, 0x144) & 1) == 0) return texelFetch(images[slot(4, 86)], ivec2(p), 0).x;
+    return abs(texelFetch(images[slot(4, 94)], ivec2(p), 0).x);
+}
+
+// The pixel, for the probes.
+vec3 n;
+vec3 plane;       // how far a direction goes along the normal, by its pixel
+float own, near, z, reach, dice;
+vec2 per_cell, from;
+// What the probes add up to: the four kept, their weights, one by chance, the best while none counts.
+vec4 weight = vec4(0.0);
+uvec4 id = uvec4(0);
+uint kept = 0, chosen = ~0u;
+float total = 0.0, best = 0.0, best_far = 1.0;
+
+// A probe's weight (x), how alike the directions are (y) and how far apart the depths (z).
+vec3 term(uvec3 r) {
+    float far = uintBitsToFloat(r.y);
+    vec2 p = vec2(r.x & 0x1FFFu, bitfieldExtract(r.x, 13, 13));
+    vec3 b = vec3(r.z & 0xFFu, bitfieldExtract(r.z, 8, 8), bitfieldExtract(r.z, 16, 8)) - 127.5;
+    float c = max(dot(b, n) * inversesqrt(dot(b, b)), 0.0), off = abs(far - z);
+    vec2 o = p * per_cell + from;
+    float e = far * near * (plane.x * p.x + plane.y * p.y + plane.z) - own;
+    return vec3(c * c * max(1.0 - off * reach, 0.0) * exp2(-2.88539 * dot(o, o) - 500000.0 * e * e), c, off);
+}
+
+void take(vec3 t, uint k) {
+    float w = t.x;
+    if (w > 0.0) {
+        total += w;
+        uint h = (k + floatBitsToUint(dice) & 0xFFFFFFu) * 0xC083C5u + 0x3C6EF35Fu;
+        h ^= h >> 12;
+        h = (h & 0xFFFFFFu) * 0xC083C5u + 0x4CDF5A75u;
+        h ^= h >> 12;
+        h = (h & 0xFFFFFFu) * 0xC083C5u + 0x61C88639u;
+        float u = float((h & 0xFFFFFFu) ^ h >> 12) * uintBitsToFloat(0x33800000u);
+        if (u * total < w) chosen = k;
+        // Four are kept, by u to the power of 1 / w against the least weight kept.
+        uint at = kept;
+        float least = -126.0;
+        if (kept == 4) {
+            at = weight.y < weight.x ? 1 : 0;
+            float m = min(weight.x, weight.y);
+            at = weight.z < m ? 2 : at;
+            m = min(m, weight.z);
+            at = weight.w < m ? 3 : at;
+            least = max(log2(min(m, weight.w)), -126.0);
+        }
+        if (log2(u) > w * least) {
+            bvec4 is = equal(uvec4(at), uvec4(0, 1, 2, 3));
+            weight = mix(weight, vec4(w), is);
+            id = mix(id, uvec4(k), is);
+            kept = min(kept + 1, 4);
+        }
+    } else if (total == 0.0) {
+        float s = max(t.y, 0.5), far = t.z + 1.0;
+        if (s * best_far > best * far) best = s, best_far = far, chosen = k;
+    }
+}
+
+uvec3 probe(uint k) {
+    uint s = slot(4, PROBES);
+    return uvec3(reads[s].w[k * 3], reads[s].w[k * 3 + 1], reads[s].w[k * 3 + 2]);
+}
+
+// The probes of a cell, one plane behind the other; the first is read and weighed.
+void cell(uvec3 r, vec3 t, uint k, uint planes, uint all) {
+    if (uintBitsToFloat(r.y) < 0.0) return;
+    take(t, k);
+    for (uint i = 1; i < planes && int(r.x) < 0; i++) {
+        k += all;
+        r = probe(k);
+        if (uintBitsToFloat(r.y) < 0.0) break;
+        take(term(r), k);
+    }
+}
+
+vec3 radiance_from(vec3 v, vec3 axis, vec3 to, float rough, uint k) {
+    vec3 r = v - 2.0 * dot(v, to) * to;
+    vec2 at = in_square(r, axis, dot(r, axis)) * 0.5 + 0.5;
+    float lod = min(log2(max(K(0x104) * rough - 0.125, 0.0) * 8.0 + 1.0), 2.0);
+    float low = floor(lod);
+    vec2 square = vec2(k << 3 & 0x7F8u, k >> 5 & 0x7FFFFF8u), scale = F2(4, FRAME, 0x714);
+    vec2 edge = 0.5 * exp2(vec2(low) - vec2(3.0, 2.0));
+    vec2 p0 = clamp(at, vec2(edge.x), vec2(1.0 - edge.x)) * 8.0 + square, p1 = clamp(at, vec2(edge.y), vec2(1.0 - edge.y)) * 8.0 + square;
+    vec3 c0 = textureLod(sampler2D(images[slot(4, 79)], samplers[OWN_SAMPLER(0)]), p0 * scale, low).rgb;
+    vec3 c1 = textureLod(sampler2D(images[slot(4, 79)], samplers[OWN_SAMPLER(0)]), p1 * scale, low + 1.0).rgb;
+    return mix(c0, c1, fract(lod));
+}
+
+void main() {
+    uint gid = gl_WorkGroupID.x;
+    uvec2 grid = uvec2(U(4, FRAME, 0x704), U(4, FRAME, 0x708));
+#ifdef HALF
+    both = U(5, PASS, 0x1f8) == 0;
+    if (both && (gid & 4) != 0) return;
+    const bool field = true;
+    uint tile = gid >> (both ? 3 : 2);
+#else
+    bool field = U(5, PASS, 0x1f8) != 0;
+    uint tile = gid >> (field ? 2 : 3);
+#endif
+#ifdef THIN
+    tile += (uint(CAM(17)) + 15 >> 4) * (uint(CAM(18)) + 15 >> 4);
+#endif
+    uint corner = texelFetch(lists[slot(5, 1)], int(tile)).x;
+    px = uvec2((gid & 1) * 8, (gid & (field ? 2 : 6)) * 2) + gl_LocalInvocationID.xy;
+#ifdef HALF
+    px.y = px.y * 2 + (corner + px.x + (both ? U(5, PASS, 0x28) : 0) & 1);
+#else
+    if (field) px.y = px.y * 2 + (corner + px.x & 1);
+#endif
+    px += uvec2(corner & 0xFFFF, corner >> 16);
+    if (any(greaterThan(vec2(px), F2(5, PASS, 0x10) - 1.0))) return;
+
+    float sky = texelFetch(images[slot(4, 86)], ivec2(px), 0).x;
+#ifdef HALF
+    if (both && sky == 0.0) {
+        px.y ^= 1u;
+        sky = texelFetch(images[slot(4, 86)], ivec2(px), 0).x;
+    }
+#endif
+    bool dark = sky == 0.0;
+    if (U(4, WEATHER, 0x9d8) != 0 && U(4, WEATHER, 0x9dc) != 0) dark = dark || texelFetch(uimages[slot(4, 56)], ivec2(px >> 4), 0).x != 0;
+    if (dark) {
+        put_light(vec3(0.0));
+        return;
+    }
+
+    vec2 whole = clamp((vec2(px) + 0.5) * F2(5, PASS, 0x18), vec2(0.0), vec2(1.0)) * vec2(CAM(17), CAM(18));
+    uvec2 fp = uvec2(whole);
+    vec4 coat = texelFetch(images[slot(5, 5)], ivec2(px), 0);
+    uint kind = texelFetch(uimages[slot(4, 58)], ivec2(fp), 0).y;
+    uint noise = texelFetch(lists[slot(4, 48)], int(px.x & 127 | (px.y & 127) << 7 | (U(5, PASS, 0x28) & 7) << 14)).x;
+    z = CAM(2) / (CAM(3) + 1.0 - depth_at(fp));
+    near = 1.0 / z;
+    n = normal12(coat.rgb);
+    vec3 v = ray(ndc(vec2(fp)));
+    vec3 world = v * z - F3(5, VIEW, 0xc0);
+
+    // The probes around: a place moved by the frame's noise, by less where that leaves the pixel's plane.
+    vec2 turn = K(0x68) * ((vec2(noise & 0xFF, bitfieldExtract(noise, 8, 8)) + 0.5) * 0.0078125 - 1.0);
+    dice = (float(bitfieldExtract(noise, 16, 8)) + 0.5) * 0.00390625;
+    float side = float(U(4, FRAME, 0x70c));
+    plane = vec3(dot(n, vec3(CAM(4), CAM(7), CAM(10))), dot(n, vec3(CAM(5), CAM(8), CAM(11))), dot(n, vec3(CAM(6), CAM(9), CAM(12))));
+    plane.z += plane.x * (CAM(19) - 1.0) + plane.y * (1.0 - CAM(20));
+    plane.xy *= vec2(2.0 * CAM(19), -2.0 * CAM(20));
+    own = plane.x * float(fp.x) + plane.y * float(fp.y) + plane.z;
+    uvec2 moved = uvec2(whole + side * turn);
+    float beside = CAM(2) / (CAM(3) + 1.0 - depth_at(moved));
+    float off = beside * near * (plane.x * float(moved.x) + plane.y * float(moved.y) + plane.z) - own;
+    vec2 place = whole / side + (exp2(-10000.0 * off * off) * 0.75 + 0.25) * turn;
+    per_cell = vec2(grid) * vec2(CAM(19), CAM(20));
+    from = 0.5 * per_cell - place;
+    reach = 1.3333334 / max(z, 1e-5);
+
+    uint planes = uint(clamp(int(U(5, PASS, 0x1f4)), 0, 16)), all = grid.x * grid.y;
+    ivec2 last = ivec2(grid) - 1, first = ivec2(place - 0.5);
+    if (planes > 0) {
+        uvec2 lo = uvec2(clamp(first, ivec2(0), last)), hi = uvec2(clamp(first + 1, ivec2(0), last));
+        uvec4 k = uvec2(lo.y, hi.y).xyxy * grid.x + uvec2(lo.x, hi.x).xxyy;
+        uvec3 r0 = probe(k.x), r1 = probe(k.y), r2 = probe(k.z), r3 = probe(k.w);
+        vec3 t0 = term(r0), t1 = term(r1);
+        cell(r0, t0, k.x, planes, all);
+        cell(r1, t1, k.y, planes, all);
+        vec3 t2 = term(r2), t3 = term(r3);
+        cell(r2, t2, k.z, planes, all);
+        cell(r3, t3, k.w, planes, all);
+        // None: one cell further, across and then down.
+        for (uint i = 0; i < 2 && total == 0.0; i++) {
+            ivec2 c = ivec2(place), s = ivec2(sign(0.5 - fract(place)));
+            uvec2 g = uvec2(clamp(c + (i == 0 ? ivec2(s.x, 0) : ivec2(0, s.y)), ivec2(0), last));
+            uint k = g.y * grid.x + g.x;
+            uvec3 r = probe(k);
+            cell(r, term(r), k, planes, all);
+        }
+    }
+    bool none = total == 0.0;
+    if (kept == 0) weight.x = 1.0, id.x = chosen, kept = 1;
+    float held = dot(weight, vec4(1.0));
+
+    // Which way is open, with that of the four pixels beside it on this side of the plane.
+    vec3 open = texelFetch(images[slot(4, 100)], ivec2(px), 0).rgb * 2.0 - 1.0;
+    float len = length(open), parts = 1.0;
+    const ivec2 BESIDE[4] = { ivec2(1, 0), ivec2(-1, 0), ivec2(0, 1), ivec2(0, -1) };
+    [[unroll]] for (uint i = 0; i < 4; i++) {
+        vec3 o = texelFetch(images[slot(4, 100)], ivec2(px) + BESIDE[i], 0).rgb * 2.0 - 1.0;
+        float s = dot(n, o) > 0.0 ? 0.8 : 0.0;
+        open += s * o;
+        len += s * length(o);
+        parts += s;
+    }
+    float seen = max(len / parts, 1e-6), shade = seen, cone = -1.0;
+    vec3 axis = n;
+
+#ifdef THIN
+    vec3 through = vec3(0.0);
+    float thick = 0.0;
+    uint skin = 0;
+    bool thin = false;
+    if ((kind & 3) != 1 && (kind & 7) != 4) {
+        uint stuff = uint(texelFetch(images[slot(4, 70)], ivec2(fp), 0).w * 255.0) & 31;
+        float t = texelFetch(images[slot(4, 78)], ivec2(fp), 0).w;
+        // Always: 5, 7, 18, 19, 20, 27, 28; with a thickness: 2, 3, 4, 11, 12.
+        thin = ((t > 0.0 ? 0x181c18bcu : 0x181c00a0u) >> stuff & 1) != 0;
+        if (thin) {
+            skin = (kind & 7) == 3 ? 8 : 0;
+            if (stuff == 19) {
+                uvec2 u = uvec2(texelFetch(images[slot(4, 113)], ivec2(fp), 0).zw * 255.0);
+                uint m = (u.x + (u.y << 8) > 0x7FFF ? U(4, SCENE, 0x5e0) : U(4, SCENE, 0x5e4)) * 12, s = slot(4, 51);
+                vec3 d = 0.001 * uintBitsToFloat(uvec3(reads[s].w[m + 4], reads[s].w[m + 5], reads[s].w[m + 6]));
+                thick = t;
+                if (any(greaterThan(d, vec3(0.0)))) {
+                    vec3 a = uintBitsToFloat(uvec3(reads[s].w[m + 9], reads[s].w[m + 10], reads[s].w[m + 11]));
+                    through = exp2(-0.48089835 * mix(a.y, a.z, exp2(a.x * log2z(1.0 - t))) / max(d, vec3(1e-4)));
+                }
+            } else {
+                if (stuff == 27) t = float(bitfieldExtract(uint(t * 255.0), 4, 4)) * uintBitsToFloat(0x3D888889u);
+                thick = clamp((1.0 - texelFetch(images[slot(4, 95)], ivec2(fp), 0).y) * t, 0.0, 1.0);
+                float a = min(2.0 * thick, 1.0);
+                if (thick > 0.0) through = vec3(exp2((a * a * uintBitsToFloat(0x3DBB208Eu) - uintBitsToFloat(0x3DC4F9D9u)) / max(0.2 * thick, 1e-4)));
+            }
+            through *= 0.25 * uintBitsToFloat(0x3F747643u) * (through * through + 3.0);
+        }
+    }
+#endif
+
+    if (seen < 1.0) {
+        float a = clamp(0.05 * F(5, VIEW, 0x54) * CAM(18) * near, 0.0, 1.0);
+        a = mix(K(0xe0), (kind & 8) != 0 ? K(0xe4) : K(0x1fc), a);
+        shade = exp2(a * log2(seen));
+        float part = K(0xdc);
+#ifdef THIN
+        if (thin) part = mix(part, K(0xf8), min(2.0 * thick, 1.0));
+#endif
+        float wide = part * (shade - 1.0) + 1.0;
+        if (wide > 0.0) axis = normalize(mix(open * (inversesqrt(max(dot(open, open), 1e-20)) * seen / shade), n, wide));
+        cone = clamp(1.0 - wide, 0.0, 1.0);
+    }
+    float c2 = cone * cone, a0 = 1.0 - c2, a1 = 1.0 - c2 * cone, a2 = 3.0 * (1.0 - c2 * c2) - 2.0 * a0;
+    float l0 = 0.886227 * a0;
+    vec3 l1 = axis * (2.0943952 * 0.48860252 * a1);
+    vec4 l2 = vec4(axis.x * axis.z, axis.y * axis.z, axis.x * axis.y, axis.x * axis.x - axis.y * axis.y) * (vec4(0.8580855, 0.8580855, 0.8580855, 0.42904276) * a2);
+    float l3 = (0.7431239 * axis.z * axis.z - 0.24770796) * a2;
+
+    vec3 light = vec3(0.0);
+#ifdef THIN
+    vec3 behind = vec3(0.0);
+    bool lit = thin && any(greaterThan(through, vec3(0.0)));
+#endif
+    [[unroll]] for (uint i = 0; i < 4; i++) {
+        if (kept <= i) break;
+        uint s = slot(4, HARMONICS), h = id[i] * 14;
+#define H(k) unpackHalf2x16(reads[s].w[h + k])
+        vec2 h0 = H(0), h1 = H(1), h2 = H(2), h3 = H(3), h4 = H(4), h5 = H(5), h6 = H(6), h7 = H(7), h8 = H(8), h9 = H(9), h10 = H(10), h11 = H(11), h12 = H(12), h13 = H(13);
+        vec3 e = vec3(h0, h1.x) * l0 + vec3(h1.y, h3.y, h5.y) * l1.x + vec3(h2, h3.x) * l1.y + vec3(h4, h5.x) * l1.z;
+        e += vec3(h6, h7.x) * l2.x + vec3(h7.y, h9.y, h11.y) * l2.w + vec3(h8, h9.x) * l2.y + vec3(h10, h11.x) * l2.z + vec3(h12, h13.x) * l3;
+        e = max(e, vec3(0.0));
+        light += mix(e, sqrt(e), greaterThan(e, vec3(1.0))) * weight[i];
+#ifdef THIN
+        if (lit) behind += unpack9995(texelFetch(lists[slot(5, 4)], int(id[i])).x) * weight[i];
+#endif
+    }
+    light /= held;
+    light = mix(light, light * light, greaterThan(light, vec3(1.0))) * (0.31830987 * F(4, LIGHT, 0));
+#ifdef THIN
+    if (lit) light += behind / held * through * F(4, LIGHT, 0);
+#endif
+
+    // The title's own light of the weather and the ground.
+    float free = float(bitfieldExtract(kind, 3, 1));
+    float fade = mix(clamp(z * K(0x1a0) + K(0x1a4), 0.0, 1.0), clamp(z * K(0x1a8) + K(0x1ac), 0.0, 1.0), K(0x1d8));
+    light += F3(4, FRAME, 0x7e0) * (fade * free);
+    float bounce = F(4, FRAME, 0x744);
+    if (bounce > 0.0) {
+        float high = exp2(F(4, FRAME, 0x74c) * log2z(clamp(world.z * K(0x1b0) + K(0x1b4), 0.0, 1.0)));
+        vec3 c = textureLod(sampler2D(images[slot(4, 92)], samplers[OWN_SAMPLER(1)]), F2(4, WEATHER, 0x8b8) * world.xy + F2(4, WEATHER, 0x8b0), F(4, WEATHER, 0x8ac) * clamp(1.0 - high, 0.0, 1.0)).rgb;
+        float down = 0.1 - n.z, k = clamp(down, 0.0, 1.0) + clamp(1.0 - down, 0.0, 1.0) * high;
+        vec4 around = F4(4, WEATHER, 0x8d0);
+        if (around.z != -1.0) {
+            float t = clamp((around.z * length(world.xy - around.xy) - around.w) / (1.0 - around.w), 0.0, 1.0);
+            k *= t * t * (3.0 - 2.0 * t) + 1e-4;
+        }
+        light += (c * (bounce * fade * shade) + F3(4, WEATHER, 0xb44)) * F3(4, SCENE, 0x4fc) * k;
+    }
+    vec2 on = F2(4, SCENE, 0x6e0) * world.xy + F2(4, SCENE, 0x6ec);
+    float ground = textureLod(sampler2D(images[slot(4, 52)], samplers[OWN_SAMPLER(0)]), on, 0.0).x, under = textureLod(sampler2D(images[slot(4, 107)], samplers[OWN_SAMPLER(0)]), on, 0.0).x;
+    float base = F(4, SCENE, 0x6d0), rise = F(4, FRAME, 0x7a0);
+    float over = world.z - base - (F(4, SCENE, 0x6dc) - base) * ground - F(4, FRAME, 0x7c4) - rise * under;
+    over = rise == 0.0 ? (over > 0.0 ? 1.0 : 0.0) : clamp(over / rise, 0.0, 1.0);
+    vec3 tint = mix(F3(4, FRAME, 0x7a8), F3(4, FRAME, 0x7b4), max(1.0 - free - clamp(z * F(4, FRAME, 0x798) + F(4, FRAME, 0x79c), 0.0, 1.0), 0.0));
+    light *= ((tint - 1.0) * ((1.0 - over) * clamp(under * F(4, FRAME, 0x7a4), 0.0, 1.0)) + 1.0) * F(4, LIGHT, 4);
+    put_light(light);
+
+    // For the passes behind it: how open, how sure, and the light along the reflections of rough things.
+    uint what = texelFetch(uimages[slot(5, 8)], ivec2(px), 0).y;
+    float sure = exp2(K(0x80) * log2z(1.0 - float(texelFetch(lists[slot(4, 46)], int(chosen)).y) * uintBitsToFloat(0x3B808081u)));
+    float bare = clamp(1.1764705 * seen * dot(axis, n), 0.0, 1.0);
+    put(11, uint(15.0 * sure) | (none ? 0x80u : 0u) | uint(7.0 * bare) << 4);
+    vec3 glow = vec3(0.0);
+    uvec3 r = probe(chosen);
+    if ((what & 12) != 0) {
+        vec3 to = normalize(v), b = normalize(vec3(r.z & 0xFFu, bitfieldExtract(r.z, 8, 8), bitfieldExtract(r.z, 16, 8)) - 127.5);
+        if ((what & 4) != 0) {
+            vec4 top = texelFetch(images[slot(5, 10)], ivec2(px), 0);
+            float t = tanh(min(0.02 * z, 10.0));
+#ifdef THIN
+            float a = skin != 0 ? max(K(0xf0), K(0xf4) * t * t) : max(K(0xe8), K(0xec) * t * t);
+#else
+            float a = max(K(0xe8), K(0xec) * t * t);
+#endif
+            glow = radiance_from(to, b, normal12(top.rgb), max(top.a * top.a, 0.001), chosen) * exp2(a * log2z(bare));
+        }
+        if ((what & 8) != 0) {
+            float a = float(uint(coat.a * 255.0) & 0x7F) * uintBitsToFloat(0x3C010204u);
+            put(13, radiance_from(to, b, n, max(a * a, 0.001), chosen));
+        }
+    }
+    put(12, glow);
+
+#ifdef HALF
+    if (((both ? px.x : px.x | px.y) & 1) == 0) {
+#else
+    if (((px.x | px.y) & 1) == 0) {
+#endif
+        vec2 q = ndc(vec2(r.x & 0x1FFFu, bitfieldExtract(r.x, 13, 13)));
+        float far = uintBitsToFloat(r.y) * (CAM(10) * q.x + CAM(11) * q.y + CAM(12)), deep = F(4, WEATHER, 0xacc);
+        uint w = texelFetch(lists[slot(5, 0)], int(chosen)).x;
+        float d = clamp((z * v.z - far + deep * min(float(w & 63) * uintBitsToFloat(0x3C820821u), 1.0)) / deep, 0.0, 1.0);
+        uvec2 c = uvec2(min(vec2(bitfieldExtract(w, 6, 5), bitfieldExtract(w, 11, 5)) * uintBitsToFloat(0x3D042108u), vec2(1.0)) * 31.0);
+        imageStore(ustores[slot(5, 16)], ivec2(px >> 1), uvec4(uint(d * 63.0) | c.x << 6 | c.y << 11));
+    }
+}

@@ -147,6 +147,7 @@ fn vkd3d_host() -> Option<&'static str> {
 /// (`super::created::save`), and says so.
 pub(crate) fn save_created() {
     super::took::save();
+    super::quick::save();
     // (Before the list of what is made: a pipeline a later start passes over has its keys listed.)
     larp_pipeline::save_asked();
     super::madelist::save(false);

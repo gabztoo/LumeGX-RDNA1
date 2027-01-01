@@ -1,0 +1,65 @@
+#version 460
+// The openness of the sky, spread to the 9 x 9 pixels around it.
+// program: cadd3381a4897322b266e114d4f99372 32
+//
+// Cheaper than the title's: the picture is read once for the group (4 reads a pixel, not 81), what belongs to a texel alone
+// is worked out there, and the 81 places are taken by their 15 distances, with one division each.
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+layout(local_size_x = 8, local_size_y = 8) in;
+
+shared float away[256];  // 1 / depth
+shared vec2 open[256];   // weight, weight x openness
+
+uint own;
+float depth;
+vec2 tap(uint k) {
+    float w = clamp(1.0 - 20.0 * abs(1.0 - depth * away[own + k]), 0.0, 1.0);
+    return w * open[own + k];
+}
+#define AT(x, y) tap(uint((y) + 4) * 16 + uint((x) + 4))
+#define CROSS(a) (AT(a, 0) + AT(-(a), 0) + AT(0, a) + AT(0, -(a)))
+#define CORNERS(a, b) (AT(a, b) + AT(-(a), b) + AT(a, -(b)) + AT(-(a), -(b)))
+#define RING(a, b) (CORNERS(a, b) + CORNERS(b, a))
+
+void main() {
+    vec2 size = F2(5, 3, 0x200);
+    uint i = gl_LocalInvocationIndex;
+    ivec2 corner = ivec2(gl_WorkGroupID.xy * 8) - 4;
+    for (uint k = i; k < 256; k += 64) {
+        ivec2 at = corner + ivec2(k & 15, k >> 4);
+        vec2 v = texelFetch(images[slot(5, 0)], at, 0).xy;
+        bool in_ = all(greaterThanEqual(at, ivec2(0))) && all(lessThan(vec2(at), size)) && v.y > 0.0;
+        float e = exp2(uintBitsToFloat(0xC0B8AA3Bu) * v.x);
+        away[k] = in_ ? 1.0 / max(v.y, 0.001) : 1e30;
+        open[k] = vec2(e, e * v.x);
+    }
+    barrier();
+    uvec2 me = gl_LocalInvocationID.xy;
+    ivec2 at = ivec2(gl_GlobalInvocationID.xy);
+    depth = texelFetch(images[slot(5, 0)], at, 0).y;
+    float result = 1.0;
+    if (depth > 0.0) {
+        own = me.y * 16 + me.x;
+        float k = clamp(F(5, 2, 0x54) * size.y * 0.5 / depth, 0.0, 1.0);
+        vec2 sum = AT(0, 0);
+#define BY(d, s) sum += (s) / (1.0 + k * d)
+        BY(1.0, CROSS(1));
+        BY(1.41421356, CORNERS(1, 1));
+        BY(2.0, CROSS(2));
+        BY(2.23606798, RING(1, 2));
+        BY(2.82842712, CORNERS(2, 2));
+        BY(3.0, CROSS(3));
+        BY(3.16227766, RING(1, 3));
+        BY(3.60555128, RING(2, 3));
+        BY(4.0, CROSS(4));
+        BY(4.12310563, RING(1, 4));
+        BY(4.24264069, CORNERS(3, 3));
+        BY(4.47213595, RING(2, 4));
+        BY(5.0, RING(3, 4));
+        BY(5.65685425, CORNERS(4, 4));
+        if (sum.x > 0.0) result = sum.y / sum.x;
+    }
+    if (push.user[6] == 1) result = F(5, 3, 0x20c) * (result * result - 1.0) + 1.0;
+    imageStore(stores[slot(5, 1)], at, vec4(result, depth, 0.0, 0.0));
+}

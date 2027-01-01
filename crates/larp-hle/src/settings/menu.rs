@@ -5,12 +5,13 @@
 //! until everything is let go after it closes, the title is given no pad
 //! or keyboard input. Drawn by `larp_gpu::overlay`.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use larp_game::settings::{Page, Target, When};
 use larp_gpu::overlay::{self, Band, Panel, Row, Span, Tone};
 
-use crate::modules::gameinput::mouse;
+use crate::modules::gameinput::{combo, mouse};
 
 use super::{Pick, QUEUED, State, file, save, share, state};
 
@@ -31,6 +32,25 @@ pub const RESET: u32 = 0x400;
 /// Every option of the tab back to its default, asked first (Y on a pad, F).
 pub const RESET_ALL: u32 = 0x800;
 
+/// The title's pause menu row (`crate::pauserow`) was chosen: the next poll opens the menu.
+static ASKED: AtomicBool = AtomicBool::new(false);
+
+/// Asks for the menu to open at the next poll of the input, as F10 opens it. From any thread: the row is chosen
+/// on a thread of the title's, which must not wait for the menu's state.
+pub fn ask_open() {
+    ASKED.store(true, Ordering::Release);
+}
+
+/// What a poll makes of the menu being `open`: `toggled` (F10 or the pad's chord, pressed) switches it, `asked`
+/// (the pause menu row) opens it and leaves an open one as it is. `None` for no change.
+fn opening(open: bool, toggled: bool, asked: bool) -> Option<bool> {
+    match (toggled, asked) {
+        (true, _) => Some(!open),
+        (false, true) if !open => Some(true),
+        _ => None,
+    }
+}
+
 /// Whether the last press came from a pad (the new look shows its buttons).
 pub fn from_pad(pad: bool) {
     if let Some(s) = state().as_mut() {
@@ -43,7 +63,7 @@ const DIRECTIONS: u32 = UP | DOWN | LEFT | RIGHT;
 const REPEAT_AFTER: Duration = Duration::from_millis(350);
 const REPEAT_EVERY: Duration = Duration::from_millis(90);
 /// Upper bound on post-close / post-rebind input swallowing: long enough for
-/// a slow controller close chord (e.g. holding View+Menu for ~1 s so View does
+/// a slow controller close chord (e.g. holding LB+RB+View for ~1 s so View does
 /// not leak into the title and open the map), yet short enough that a genuinely
 /// stuck key or button cannot permanently lock out input devices (#1254).
 pub(crate) const SWALLOW_MAX: Duration = Duration::from_secs(2);
@@ -173,6 +193,67 @@ struct Rebind {
     wait_release: bool,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct PadBind {
+    /// The press that started it is to be let go first.
+    wait_release: bool,
+    /// The most held together so far.
+    seen: u32,
+    /// It ends by itself then: a pad has no button left to cancel with.
+    until: Instant,
+}
+
+/// How long the menu waits for the buttons.
+const PAD_BIND_FOR: Duration = Duration::from_secs(8);
+
+/// Listens for the two or three buttons of a pad that together show and hide the performance panel.
+pub(super) fn start_pad_bind(s: &mut State) {
+    s.menu.pad_bind = Some(PadBind { wait_release: true, seen: 0, until: Instant::now() + PAD_BIND_FOR });
+    s.menu.note = Some(larp_core::i18n::text("look.perf_pad.press").to_owned());
+}
+
+/// While those buttons are listened for: the ones held so far.
+pub(super) fn pad_binding(s: &State) -> Option<u32> {
+    s.menu.pad_bind.map(|b| b.seen)
+}
+
+/// The performance panel's buttons (0: the default), used from now on and kept.
+pub(super) fn set_perf_pad(s: &mut State, buttons: u32) {
+    combo::choose(buttons);
+    let own = Some(combo::chosen()).filter(|&b| b != combo::DEFAULT).map(combo::text);
+    set_value(s, combo::KEY, own.as_deref());
+}
+
+/// The performance panel's buttons as the menu's file has them.
+pub(super) fn read_perf_pad(s: &State) {
+    combo::choose(value(s, combo::KEY).map_or(0, |v| combo::parse(&v)));
+}
+
+/// What a poll means while the buttons are listened for: `None` to go on, else the note to end with.
+fn pad_bind_step(s: &mut State, bind: PadBind, pad_buttons: u32, raw_vks: &[u8], now: Instant) -> Option<String> {
+    if now >= bind.until || raw_vks.contains(&0x1B) {
+        return Some(larp_core::i18n::text("look.perf_pad.cancelled").to_owned());
+    }
+    if bind.wait_release {
+        if pad_buttons == 0 && raw_vks.is_empty() {
+            s.menu.pad_bind = Some(PadBind { wait_release: false, ..bind });
+        }
+        return None;
+    }
+    // Two are all there is once one of them is let go; with the most there can be, at once.
+    let more = pad_buttons & bind.seen == bind.seen;
+    let buttons = if more || bind.seen.count_ones() < 2 { pad_buttons } else { bind.seen };
+    if more && pad_buttons.count_ones() < combo::MOST as u32 || buttons.count_ones() < 2 {
+        s.menu.pad_bind = Some(PadBind { seen: buttons, ..bind });
+        return None;
+    }
+    if !combo::allowed(buttons) {
+        return Some(larp_core::i18n::text("look.perf_pad.refused").to_owned());
+    }
+    set_perf_pad(s, buttons);
+    Some(larp_core::i18n::format("look.perf_pad.set", &[&combo::shown(buttons)]))
+}
+
 #[derive(Default)]
 pub(super) struct Menu {
     open: bool,
@@ -185,6 +266,8 @@ pub(super) struct Menu {
     edit: Option<usize>,
     /// While waiting for the user to press a key to rebind.
     rebind: Option<Rebind>,
+    /// While waiting for the buttons of a pad for the performance panel.
+    pad_bind: Option<PadBind>,
     /// Ignore navigation keys until the bound key is released after a rebind finishes.
     rebind_swallow: Option<Swallow>,
     /// After the import's file dialog closed: `(started, until)` — the menu and
@@ -304,6 +387,7 @@ pub(super) fn on_page(s: &State, page: usize) -> Vec<usize> {
         .filter(|&i| s.opts[i].def.page == target && !larp_game::settings::hidden(s.opts[i].def.key))
         .filter(|&i| !super::look::without_effect(s.opts[i].def.key))
         .filter(|&i| s.opts[i].def.key != "field_of_view" || !crate::fov::left_out())
+        .filter(|&i| s.opts[i].def.target != Target::ManagedLoading || super::few_processors())
         .collect();
     // The first page ends with the menu's style (the way to the new look) and
     // the export and import of the settings.
@@ -411,6 +495,8 @@ fn post_close_step(
 /// stick/trigger drift), and `raw_vks` (currently held keyboard virtual keys).
 /// Returns true if the title is to get no input from this poll.
 pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
+    // Taken at every poll, so that a row chosen while the menu cannot open is not answered later.
+    let asked = ASKED.swap(false, Ordering::AcqRel);
     let mut guard = state();
     let Some(s) = guard.as_mut() else {
         return false;
@@ -518,6 +604,23 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
         return true;
     }
 
+    // While listening for the buttons of a pad.
+    if s.menu.open
+        && let Some(bind) = s.menu.pad_bind
+    {
+        s.menu.held = held;
+        if let Some(note) = pad_bind_step(s, bind, pad_buttons, raw_vks, now) {
+            s.menu.pad_bind = None;
+            s.menu.rebind_swallow = Some(Swallow::start(held, pad_buttons, raw_vks, now));
+            s.menu.note = Some(note);
+            show(s);
+        } else if s.menu.pad_bind.is_some_and(|b| b.seen != bind.seen) {
+            // Its box in the row fills as a button goes down.
+            show(s);
+        }
+        return true;
+    }
+
     if s.menu.open
         && let Some(ref sw) = s.menu.rebind_swallow
     {
@@ -541,16 +644,21 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
             show(s);
         }
     }
-    if pressed & TOGGLE != 0 {
-        if s.menu.open {
-            close(s);
-        } else {
+    // What chose the pause menu row (A, Enter, a click) is held already and is no press here; the title gets
+    // nothing from this poll on, so its pause menu stays as it is behind ours.
+    match opening(s.menu.open, pressed & TOGGLE != 0, asked) {
+        Some(true) => {
             s.menu.open = true;
             super::set_menu_open(true);
             s.menu.swallow = None;
             show(s);
+            return true;
         }
-        return true;
+        Some(false) => {
+            close(s);
+            return true;
+        }
+        None => {}
     }
     if !s.menu.open {
         let snapshot = s.menu.swallow.as_ref().map(|sw| (sw.actions, sw.pad_buttons));
@@ -626,6 +734,7 @@ fn takes_mouse(s: &State) -> bool {
     s.menu.open
         && !classic(s)
         && s.menu.rebind.is_none()
+        && s.menu.pad_bind.is_none()
         && s.menu.rebind_swallow.is_none()
         && s.menu.dialog_release.is_none()
         && !share::picking()
@@ -638,6 +747,7 @@ pub(super) fn close(s: &mut State) {
     super::set_menu_open(false);
     s.menu.edit = None;
     s.menu.rebind = None;
+    s.menu.pad_bind = None;
     s.menu.rebind_swallow = None;
     s.menu.dialog_release = None;
     mouse::set_capturing_rebind(false);
@@ -1036,8 +1146,10 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
         taa.queued = Some(None);
         QUEUED.store(true, std::sync::atomic::Ordering::Release);
     }
-    let off = |opt: &super::Opt| opt.wanted.is_some_and(|i| opt.def.choices[i].text == "off");
-    if def.target == Target::Upscaler && off(&s.opts[o]) {
+    let own = |pick: Pick| pick.is_some_and(|i| larp_game::settings::titles_own_upscaler(def.choices[i].value));
+    let off = |opt: &super::Opt| opt.wanted.is_some_and(|i| larp_game::settings::titles_own_upscaler(opt.def.choices[i].value));
+    // (Not one of the title's own two after the other: what comes back is one of the layer's.)
+    if def.target == Target::Upscaler && off(&s.opts[o]) && !own(before) {
         s.menu.upscaler_before = before;
     }
     // Its pictures are made from the upscaler's: with that off, frame generation was on and did nothing.
@@ -1542,6 +1654,27 @@ fn show_classic(s: &State) {
 }
 
 #[cfg(test)]
+mod opening_tests {
+    use super::opening;
+
+    #[test]
+    fn f10_switches_the_menu_and_the_pause_row_only_opens_it() {
+        // F10, closed and open.
+        assert_eq!(opening(false, true, false), Some(true));
+        assert_eq!(opening(true, true, false), Some(false));
+        // The pause menu row: opens a closed menu, leaves an open one open.
+        assert_eq!(opening(false, false, true), Some(true));
+        assert_eq!(opening(true, false, true), None);
+        // Both in one poll: the key's press decides, as without the row.
+        assert_eq!(opening(true, true, true), Some(false));
+        assert_eq!(opening(false, true, true), Some(true));
+        // Neither.
+        assert_eq!(opening(false, false, false), None);
+        assert_eq!(opening(true, false, false), None);
+    }
+}
+
+#[cfg(test)]
 mod release_tests {
     use super::*;
 
@@ -1690,4 +1823,63 @@ mod dialog_cap_tests {
             assert!(s.menu.dialog_release.is_none());
         }
     }
+}
+
+/// One test for all of it: the buttons in use are the whole program's.
+#[cfg(test)]
+#[test]
+fn buttons_pressed_together_are_taken_for_the_performance_panel() {
+    const LB: u32 = 0x400;
+    const RB: u32 = 0x800;
+    const VIEW: u32 = 0x2;
+    const MENU: u32 = 0x1;
+    const A: u32 = 0x4;
+    const Y: u32 = 0x20;
+    let dir = std::env::temp_dir().join(format!("larp-perf-pad-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("a scratch folder");
+    let mut s = super::test_state();
+    s.path = dir.join("settings.ini");
+    let now = Instant::now();
+    let step = |s: &mut State, buttons: u32, keys: &[u8], now: Instant| {
+        let bind = s.menu.pad_bind.expect("listening");
+        pad_bind_step(s, bind, buttons, keys, now)
+    };
+    // Nothing in the file: the default.
+    read_perf_pad(&s);
+    assert_eq!(combo::chosen(), LB | RB | MENU);
+
+    // The A that started it is let go first; one button alone is waited on.
+    start_pad_bind(&mut s);
+    assert!(step(&mut s, A | LB, &[], now).is_none());
+    assert!(step(&mut s, 0, &[], now).is_none());
+    assert!(step(&mut s, LB, &[], now).is_none());
+    assert!(step(&mut s, LB | Y, &[], now).is_none(), "a third may come");
+    assert!(step(&mut s, Y, &[], now).is_some());
+    assert_eq!((combo::chosen(), value(&s, combo::KEY).as_deref()), (LB | Y, Some("LB + Y")));
+
+    // A third is taken as it comes.
+    start_pad_bind(&mut s);
+    for buttons in [0, A, A | LB] {
+        assert!(step(&mut s, buttons, &[], now).is_none());
+    }
+    assert!(step(&mut s, A | LB | RB, &[], now).is_some());
+    assert_eq!(combo::chosen(), A | LB | RB);
+    set_perf_pad(&mut s, LB | Y);
+
+    // The menu's own, four at once, Esc and waiting too long leave it as it was.
+    for (buttons, keys, at) in [(LB | RB | VIEW, &[][..], now), (VIEW | MENU | A, &[], now), (LB | RB | A | MENU, &[], now), (0, &[0x1B], now), (0, &[], now + PAD_BIND_FOR * 2)] {
+        start_pad_bind(&mut s);
+        assert!(step(&mut s, 0, &[], now).is_none());
+        assert!(step(&mut s, buttons, keys, at).is_some());
+        assert_eq!(combo::chosen(), LB | Y);
+    }
+
+    // The next start reads them from the file; reset, its line is gone.
+    combo::choose(0);
+    s.menu.values = None;
+    read_perf_pad(&s);
+    assert_eq!(combo::chosen(), LB | Y);
+    set_perf_pad(&mut s, 0);
+    assert_eq!((combo::chosen(), value(&s, combo::KEY)), (LB | RB | MENU, None));
+    let _ = std::fs::remove_dir_all(&dir);
 }

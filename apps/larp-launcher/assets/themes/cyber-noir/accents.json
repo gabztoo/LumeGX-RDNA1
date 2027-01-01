@@ -1,0 +1,33 @@
+{
+ "note": "today -> Cyber noir. The last two digits, where there are eight, are the opacity and stay the same.",
+ "pairs": {
+  "#ff8a5e": "#66dcf7",
+  "#ff7e50": "#ff5a97",
+  "#e3a87c": "#e584a8",
+  "#8f3d27": "#8f274d",
+  "#5f2517": "#5f1731",
+  "#ffb797": "#ffa1c4",
+  "#fb8d67": "#fb71a4",
+  "#e06f4d": "#e25689",
+  "#fff1e6e0": "#fff0f5e0",
+  "#fff1e630": "#fff0f530",
+  "#7a2f1ab0": "#7a1a3db0",
+  "#ffd3bd66": "#ffc7dc66",
+  "#2b0f0a": "#2b0a16",
+  "#ffeadf": "#dff7ff",
+  "#ffe2d4": "#ffdeea",
+  "#ffb0a6": "#ffb0cd",
+  "#5a2f22cc": "#5a2237cc",
+  "#fff0ed": "#fff0f5"
+ },
+ "text_by_day": {
+  "headings": [
+   "#66dcf7",
+   "#dff7ff"
+  ],
+  "accent": [
+   "#ff5a97",
+   "#ffdeea"
+  ]
+ }
+}

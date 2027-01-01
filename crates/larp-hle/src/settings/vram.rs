@@ -293,6 +293,18 @@ fn seconds() -> f64 {
 /// Option `o` goes from what it has to `to` in this run.
 pub(super) fn changed(s: &State, o: usize, to: Pick, reset: bool) {
     let opt = &s.opts[o];
+    // Changed with the menu closed (on the title's own page, `crate::pausepage`): the memory is looked at
+    // while the menu is open only, so no measurement is begun, and none is said to have failed.
+    if !super::menu_open() {
+        let mut v = vram();
+        v.looks.clear();
+        v.run = None;
+        if v.dropped == Some(opt.def.key) {
+            v.dropped = None;
+        }
+        v.was_reset |= reset;
+        return;
+    }
     let c = Change { context: context(s, opt.def.key), key: opt.def.key, from: name(opt, opt.wanted), to: name(opt, to), reset };
     vram().change(c, seconds());
 }
@@ -327,7 +339,8 @@ pub(super) fn start(settings: &std::path::Path) {
                 let mb = |bytes: u64| bytes as f64 / (1 << 20) as f64;
                 let look = Look {
                     account: mb(larp_gpu::steady_card_bytes()),
-                    system: larp_gpu::steady_card_use().map(|s| s.map(mb)),
+                    // (Asked of the D3D12 layer's device, which must not be made for this where another layer draws.)
+                    system: if crate::lgx::on() { None } else { larp_gpu::steady_card_use().map(|s| s.map(mb)) },
                     texture_drop: larp_gpu::cardmem::texture_drop(),
                 };
                 let waits = super::QUEUED.load(std::sync::atomic::Ordering::Acquire) || larp_gpu::dlss::reset_waits();

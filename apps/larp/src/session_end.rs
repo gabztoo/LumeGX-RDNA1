@@ -11,7 +11,7 @@
 //! left even so. The stop itself does nothing: behind it the title takes the pool down all the same,
 //! its marks already cleared.
 //!
-//! `LARP_SESSION_END=1`: on. Not set: the title's own.
+//! On; `LARP_SESSION_END=0`: the title's own.
 //!
 //! In a diagnostics build the log says at every end of a session what was in the pools before the
 //! collection and after it, and there are three ways more, to see the stop and what is behind it:
@@ -34,14 +34,14 @@ struct Way {
     past: bool,
 }
 
-/// By `LARP_SESSION_END`; none: the title's own, untouched. `tests`: a diagnostics build.
-fn way(value: Option<&str>, tests: bool) -> Option<Way> {
-    match value?.trim() {
-        "1" => Some(Way { most: MOST, past: true }),
+/// By `LARP_SESSION_END`; none: the title's own, untouched. `tests`: a diagnostics build. `on`: the
+/// value read as a switch that is on where it is not set.
+fn way(value: Option<&str>, tests: bool, on: impl FnOnce() -> bool) -> Option<Way> {
+    match value.map_or("", str::trim) {
         "count" if tests => Some(Way { most: 1, past: false }),
         "skip" if tests => Some(Way { most: 0, past: false }),
         "skip-past" if tests => Some(Way { most: 0, past: true }),
-        _ => None,
+        _ => on().then_some(Way { most: MOST, past: true }),
     }
 }
 
@@ -99,7 +99,9 @@ extern "system" fn collect() -> usize {
 /// Changes the call and the stop in the image at `base`, if it is a build we have them for. Call
 /// before the title runs.
 pub fn place(blake3_hex: &str, base: usize) {
-    let Some(way) = way(std::env::var("LARP_SESSION_END").ok().as_deref(), cfg!(feature = "diagnostics")) else {
+    let on = || larp_core::switch::on_or("LARP_SESSION_END", true);
+    let Some(way) = way(std::env::var("LARP_SESSION_END").ok().as_deref(), cfg!(feature = "diagnostics"), on) else {
+        tracing::info!("title: left as it is (LARP_SESSION_END=0): the scripts' objects as a session ends");
         return;
     };
     let Some(e) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.session_end) else {
@@ -121,7 +123,7 @@ pub fn place(blake3_hex: &str, base: usize) {
     // runs yet.
     let stop = || if way.past { unsafe { larp_loader::patch(base + e.stop_at + e.int3, &[0xCC], &[0x90]) } } else { Ok(()) };
     match changed(call, stop) {
-        Changed::Both => tracing::debug!(?way, "hook: the session's end at title+{at:#x} (LARP_SESSION_END)"),
+        Changed::Both => tracing::info!(?way, "title: the scripts' objects are collected until none is left as a session ends (LARP_SESSION_END)"),
         Changed::CallAlone(why) => {
             tracing::warn!("hook: the session's end at title+{at:#x}: objects are collected again, but the title's stop at an object left stays: {why}");
         }
@@ -163,14 +165,16 @@ mod tests {
     /// A call that could not be changed leaves the title's stop in, and each outcome is told as it is.
     #[test]
     fn the_ways_that_end_the_game_are_a_diagnostics_builds() {
-        assert_eq!(way(None, true), None);
+        let on = Some(Way { most: MOST, past: true });
         for tests in [false, true] {
-            assert_eq!(way(Some(" 1 "), tests), Some(Way { most: MOST, past: true }));
-            assert_eq!((way(Some("0"), tests), way(Some("on"), tests)), (None, None));
+            assert_eq!(way(None, tests, || true), on);
+            assert_eq!(way(Some(" 1 "), tests, || true), on);
+            assert_eq!(way(Some("0"), tests, || false), None);
         }
         for (value, most, past) in [("count", 1, false), ("skip", 0, false), ("skip-past", 0, true)] {
-            assert_eq!(way(Some(value), true), Some(Way { most, past }));
-            assert_eq!(way(Some(value), false), None);
+            assert_eq!(way(Some(value), true, || panic!("not a switch")), Some(Way { most, past }));
+            // Any other build reads it as the switch's on.
+            assert_eq!(way(Some(value), false, || true), on);
         }
         assert_eq!(collected(0, || panic!("left out")), 0);
     }

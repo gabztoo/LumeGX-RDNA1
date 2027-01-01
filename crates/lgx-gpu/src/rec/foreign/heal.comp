@@ -1,0 +1,31 @@
+#version 460
+#extension GL_EXT_samplerless_texture_functions : require
+// The title's lit picture for an upscaler that keeps what it is given: a texel that is no number, infinite, negative or past
+// what a half holds becomes the mean of its sound neighbours, and the brightest are brought down to 1024, in their colour.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform texture2D from;
+layout(set = 0, binding = 1, rgba16f) uniform writeonly image2D to;
+
+bool sound(vec3 c) {
+    return !any(isnan(c)) && !any(isinf(c)) && all(greaterThanEqual(c, vec3(0.0))) && all(lessThanEqual(c, vec3(65000.0)));
+}
+
+void main() {
+    ivec2 at = ivec2(gl_GlobalInvocationID.xy), size = imageSize(to);
+    if (any(greaterThanEqual(at, size))) return;
+    vec4 c = texelFetch(from, at, 0);
+    if (!sound(c.rgb)) {
+        vec4 sum = vec4(0.0);
+        for (int y = -1; y <= 1; y++) {
+            for (int x = -1; x <= 1; x++) {
+                vec3 near = texelFetch(from, clamp(at + ivec2(x, y), ivec2(0), size - 1), 0).rgb;
+                if (sound(near)) sum += vec4(min(near, vec3(256.0)), 1.0);
+            }
+        }
+        c.rgb = sum.w > 0.0 ? sum.rgb / sum.w : vec3(0.0);
+    } else {
+        c.rgb *= 1024.0 / max(1024.0, max(c.r, max(c.g, c.b)));
+    }
+    if (isnan(c.a) || isinf(c.a)) c.a = 1.0;
+    imageStore(to, at, c);
+}

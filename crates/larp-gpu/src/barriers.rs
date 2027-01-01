@@ -1048,7 +1048,14 @@ impl Read {
             (depth_read(layout, depth), access, sync)
         });
         // The cascades' depth texture keeps its contents over the frame (`crate::keptatlas`).
-        if depth && crate::keptatlas::on() && r.sub == WHOLE && crate::keptatlas::is_it(resource) && crate::resource::cascade_atlas(resource) {
+        let atlas = depth && crate::keptatlas::on() && crate::keptatlas::is_it(resource) && crate::resource::cascade_atlas(resource);
+        if atlas && r.sub != WHOLE && r.layout.contains(&LAYOUT_UNDEFINED) {
+            crate::keptatlas::KEPT.lost();
+        }
+        if atlas && matches!(r.layout[1], LAYOUT_UNORDERED_ACCESS | LAYOUT_DIRECT_UNORDERED_ACCESS | LAYOUT_COMPUTE_UNORDERED_ACCESS) {
+            crate::keptatlas::opened();
+        }
+        if atlas && r.sub == WHOLE {
             let none = r.layout.map(|l| l == LAYOUT_UNDEFINED);
             let rest = (depth_read(LAYOUT_GENERIC_READ, true), ACCESS_COMMON, SYNC_ALL);
             match crate::keptatlas::KEPT.barrier(copy.texture.as_raw() as usize, none[0], none[1]) {
@@ -1222,9 +1229,12 @@ pub(crate) enum Wait {
     /// After the dispatch that clears the exposure's histograms, before the one that adds into
     /// them ([`after_dispatch`]).
     HistogramCleared,
-    /// Before a copy on the card (`crate::list` `copy_owned`, the texture
-    /// and buffer copies of memory the GPU owns).
+    /// Before a copy on the card out of or into buffers (`crate::list` `copy_owned`, the
+    /// copies of memory the GPU owns).
     CopyBefore,
+    /// Before a copy on the card out of a title texture: what wrote that is not known here (a
+    /// target, a clear, a resolve: the title's own barrier orders those), so it names nothing.
+    TextureCopyBefore,
     /// Between the two copies through a list buffer of `copy_owned`.
     CopyBetween,
     /// After a copy on the card.
@@ -1234,6 +1244,15 @@ pub(crate) enum Wait {
     Dump,
 }
 
+/// `LARP_COPY_NAMED` (off unless `1`): the wait before a copy on the card names the accesses it orders.
+static COPY_NAMED: larp_core::turns::Switch = larp_core::turns::Switch::new("LARP_COPY_NAMED", false);
+
+/// What shaders and copies wrote before, for a copy that reads or writes after.
+const NAMED_COPY: Global = Global {
+    sync: [SYNC_ALL_SHADING | SYNC_COPY, SYNC_COPY],
+    access: [ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST, ACCESS_COPY_SOURCE | ACCESS_COPY_DEST],
+};
+
 impl Wait {
     /// The global barrier it is: from the accesses that may have written
     /// what follows reads, to the access that follows.
@@ -1241,8 +1260,8 @@ impl Wait {
     /// - After a dispatch: its compute writes before; anything after (draws,
     ///   dispatches and indirect argument reads alike).
     /// - After the histograms' clear: its compute writes before; compute reads and writes of them after.
-    /// - Before a copy: shader accesses before (copies before it waited
-    ///   behind them already); the copy after, named by its sync alone.
+    /// - Before a copy: what shaders and copies wrote before; the copy's read
+    ///   and its write after.
     /// - Between the two copies through a list buffer: the first copy's
     ///   read of a range the second writes.
     /// - After a copy: its writes before; anything after.
@@ -1262,7 +1281,13 @@ impl Wait {
                 sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
                 access: [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS],
             },
-            Wait::CopyBefore => Global { sync: [SYNC_ALL_SHADING, SYNC_COPY], access: [ACCESS_COMMON, ACCESS_COMMON] },
+            Wait::TextureCopyBefore => Global { sync: [SYNC_ALL_SHADING, SYNC_COPY], access: [ACCESS_COMMON, ACCESS_COMMON] },
+            Wait::CopyBefore if !COPY_NAMED.on() => {
+                Global { sync: [SYNC_ALL_SHADING, SYNC_COPY], access: [ACCESS_COMMON, ACCESS_COMMON] }
+            }
+            // (Not from COMMON to COMMON: on NVIDIA that pair makes no write visible to a copy; found by the
+            // Clancy project. Shaders write through unordered access alone, and copies are named beside them.)
+            Wait::CopyBefore => NAMED_COPY,
             Wait::CopyBetween => Global { sync: [SYNC_COPY, SYNC_COPY], access: [ACCESS_COPY_SOURCE, ACCESS_COPY_DEST] },
             Wait::CopyAfter => Global { sync: [SYNC_COPY, SYNC_ALL], access: [ACCESS_COPY_DEST, ACCESS_COMMON] },
             #[cfg(feature = "diagnostics")]
@@ -1276,7 +1301,7 @@ impl Wait {
             Wait::ClampAfter => "after a clamp",
             Wait::AfterDispatch => "after a dispatch whose writes later work reads",
             Wait::HistogramCleared => "after the clear of the exposure's histograms",
-            Wait::CopyBefore => "before a copy on the card",
+            Wait::CopyBefore | Wait::TextureCopyBefore => "before a copy on the card",
             Wait::CopyBetween => "between the copies through a list buffer",
             Wait::CopyAfter => "after a copy on the card",
             Wait::Dump => "before the dump's copies of the draw above",
@@ -1288,7 +1313,7 @@ impl Wait {
         match self {
             Wait::ClampAfter => stats::SITE_CLAMP_AFTER,
             Wait::AfterDispatch | Wait::HistogramCleared => stats::SITE_AFTER_DISPATCH,
-            Wait::CopyBefore => stats::SITE_COPY_BEFORE,
+            Wait::CopyBefore | Wait::TextureCopyBefore => stats::SITE_COPY_BEFORE,
             Wait::CopyBetween => stats::SITE_COPY_BETWEEN,
             Wait::CopyAfter => stats::SITE_COPY_AFTER,
             Wait::Dump => stats::SITE_DUMP,
@@ -1400,6 +1425,12 @@ fn writes(access: u32) -> bool {
     access == ACCESS_COMMON || access != ACCESS_NO_ACCESS && access & WRITES != 0
 }
 
+#[cfg(feature = "diagnostics")]
+thread_local! {
+    /// Whether the last [`title_groups`] of this thread put nothing into its list (`crate::meshsteps` `CUT_BARRIER_NOTHING`).
+    pub(crate) static RECORDED_NOTHING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// A title call `(count, groups)` on `list`: read, and recorded as one
 /// `Barrier` call (two for some, [`Read::hand_over`]) of its buffer entries as global barriers (those
 /// ordering execute-indirect widened for the clamp's read,
@@ -1457,10 +1488,19 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             leaves_depth_target(&read.textures, &read.says, at) && crate::host::twin_behind(&read.copies[at], twin)
         };
         for (_, at, twin, sub, layout) in read.twins.iter().filter(|t| !t.0) {
+            // (Cleared behind the barrier, where that leaves it a depth target: `crate::upscaledepth`.)
+            if list.upscale_left(&read.copies[*at]) {
+                if leaves_depth_target(&read.textures, &read.says, *at) {
+                    continue;
+                }
+                list.fill_upscale();
+            }
             if !behind(*at, twin) {
                 list.twin_out(&read.copies[*at], twin, *sub, *layout);
             }
         }
+        #[cfg(feature = "diagnostics")]
+        RECORDED_NOTHING.set(read.kept.is_empty() && read.textures.is_empty() && read.twins.is_empty() && read.opens.is_empty());
         if !(read.kept.is_empty() && read.textures.is_empty()) {
             if !read.kept.is_empty() {
                 list.noted_barrier();
@@ -1474,6 +1514,11 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             }
             #[cfg(feature = "diagnostics")]
             recorded(list, stats::SITE_TITLE);
+        }
+        for (_, at, ..) in read.twins.iter().filter(|t| !t.0) {
+            if list.upscale_left(&read.copies[*at]) {
+                list.clear_upscale();
+            }
         }
         for (_, at, twin, ..) in read.twins.iter().filter(|t| !t.0 && behind(t.1, &t.2)) {
             list.twin_out_behind(&read.copies[*at], twin);
@@ -2176,6 +2221,19 @@ fn clear_rtv_range(list: &ID3D12GraphicsCommandList7, texture: &ID3D12Resource, 
             }
         }
     });
+}
+
+/// Clears all of `texture`, one of the layer's own in the unordered access state, to zero through a view
+/// of `format`, a format of floats; what follows on the list sees it. Whether it could.
+pub(crate) fn zero_unordered(list: &HostList, texture: &ID3D12Resource, format: u32) -> bool {
+    let Some(gpu) = clear_uav_gpu_heap() else { return false };
+    list.keep(&gpu.heap);
+    // SAFETY: an open list and a live shader-visible heap.
+    unsafe { list.list7().SetDescriptorHeaps(&[Some(gpu.heap.clone())]) };
+    list.note_heaps_left();
+    clear_uav_range(&list.list7(), gpu, texture, WHOLE, format, ClearValueKind::Float);
+    record(&list.list7(), &[FULL], &[]);
+    true
 }
 
 /// Clears subresource range `sub` of `texture` in `UNORDERED_ACCESS` to zero
@@ -3242,6 +3300,10 @@ mod tests {
             assert!(taken > 100 && refused > 100, "{taken} taken, {refused} refused");
             // What stands in for a refused pair closes, and the runtime does refuse the ones left out for depth writes.
             assert!(closes(FULL));
+            // The layer's own that name what they order.
+            for g in [NAMED_COPY, Wait::CopyBefore.global(), Wait::CopyBetween.global(), Wait::CopyAfter.global()] {
+                assert!(g.global_takes() && closes(g), "{:x?}", g);
+            }
             assert!(!closes(Global { sync: FULL.sync, access: [ACCESS_DEPTH_WRITE, ACCESS_COMMON] }));
             assert!(!closes(Global { sync: FULL.sync, access: [ACCESS_DEPTH_WRITE, ACCESS_INDIRECT_ARGUMENT] }));
         }
@@ -3262,6 +3324,15 @@ mod tests {
         // Other programs: none.
         assert!(after_dispatch("577248728544d74b").is_none());
         assert!(after_dispatch("").is_none());
+    }
+
+    /// A copy waits for what shaders and copies wrote before it, by name: no side of it is COMMON, which on NVIDIA makes
+    /// no write visible to a copy. It covers all the shader stages the wait covered before.
+    #[test]
+    fn a_copy_waits_for_named_writes() {
+        let (g, before) = (NAMED_COPY, Wait::TextureCopyBefore.global());
+        assert!(before.sync[0] & !g.sync[0] == 0 && before.sync[1] == g.sync[1]);
+        assert!(g.global_takes() && !g.access.contains(&ACCESS_COMMON));
     }
 
     /// The clear of the exposure's histograms is followed by a wait of the compute work behind it

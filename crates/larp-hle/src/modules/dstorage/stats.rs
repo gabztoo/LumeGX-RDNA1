@@ -59,7 +59,7 @@ impl Stamp {
     }
 }
 
-pub(super) use minute::{Drive, batch, drive, inflating, opened, served, unpacking, worker};
+pub(super) use minute::{Drive, batch, drive, inflating, opened, processor, served, unpacking, worker};
 
 /// The line every build says.
 mod minute {
@@ -172,7 +172,7 @@ mod minute {
     }
 
     /// The processor time all workers have had.
-    fn processor() -> Duration {
+    pub(crate) fn processor() -> Duration {
         use windows_sys::Win32::Foundation::FILETIME;
         use windows_sys::Win32::System::Threading::GetThreadTimes;
         let mut sum = 0u64;
@@ -279,7 +279,7 @@ mod minute {
         let had = processor();
         let sums = std::mem::replace(sums, Sums { processor: had, ..Sums::default() });
         drop(held);
-        tracing::info!("dstorage: {}", line(&sums, seconds, had));
+        tracing::info!("dstorage: {}{}{}", line(&sums, seconds, had), larp_gpu::threadpol::streaming::taken(), super::super::give_way::said());
         super::super::trace::minute();
         spent
     }

@@ -325,7 +325,7 @@ impl Drop for LetGo {
 /// the host buffers `stale`, whose title buffers are released, are taken
 /// back and the copies let go once the card is done with them. How many.
 pub(crate) fn let_go_of(stale: &std::collections::HashSet<usize>) -> usize {
-    let Ok(mut memory) = MEMORY.try_lock() else { return 0 };
+    let Ok(mut memory) = MEMORY.try_lock().map(Locked) else { return 0 };
     let gone = LetGo(memory.as_mut().map_or_else(Vec::new, |m| m.numbered_of(stale)));
     drop(memory);
     gone.0.len()
@@ -369,11 +369,47 @@ unsafe impl Send for Memory {}
 static MEMORY: Mutex<Option<Memory>> = Mutex::new(None);
 
 /// What a draw binds.
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Ready {
     pub(crate) directory: u64,
     pub(crate) faults: u64,
     /// The view heap slot of the null view; copy `n`'s view is `n` further.
     pub(crate) base: u32,
+    /// What it was found by: the frame, the numbers handed out by then and the parts of title memory its heap shows.
+    by: (u64, u64, u64),
+}
+
+/// What [`ready`] gave a list, for its next dispatch ([`again`]).
+#[derive(Clone, Copy)]
+pub(crate) struct Kept {
+    list: (u64, u64),
+    heap: usize,
+    writes: bool,
+    ready: Ready,
+}
+
+impl Kept {
+    pub(crate) fn new(list: &HostList, heap: &HostHeap, writes: bool, ready: Ready) -> Kept {
+        Kept { list: list.refresh_key(), heap: std::ptr::from_ref(heap) as usize, writes, ready }
+    }
+}
+
+/// `kept`, where [`ready`] would give the same again and leave nothing changed, whatever the dispatch names: the same list,
+/// heap and frame, no number handed out or given back since, and no page of the title's ray structures waiting. Everything
+/// [`ready`] does is once a frame, once a number and heap, or once a number and list. What a dispatch names matters only
+/// where windows are made for it ([`names_guessed`]); else it is the title's structures alone, whose pages are all shown.
+/// No lock is taken.
+pub(crate) fn again(kept: &Kept, list: &HostList, heap: &HostHeap, writes: bool) -> Option<Ready> {
+    use std::sync::atomic::Ordering::Acquire;
+    // (The pages first: [`Locked`]'s drop.)
+    let stands = !names_guessed()
+        && !crate::trees::pages_wait()
+        && !TREE_REFUSED.load(Acquire)
+        && kept.list == list.refresh_key()
+        && kept.heap == std::ptr::from_ref(heap) as usize
+        && (kept.writes || !writes)
+        && kept.ready.by == (crate::frame::current(), HANDED.load(Acquire), crate::trees::part_count());
+    stands.then_some(kept.ready)
 }
 
 impl Memory {
@@ -649,6 +685,7 @@ impl Memory {
             Some(&n) => usize::from(n),
             None => {
                 let Some(n) = self.number() else {
+                    TREE_REFUSED.store(true, std::sync::atomic::Ordering::Release);
                     static ONCE: std::sync::Once = std::sync::Once::new();
                     ONCE.call_once(|| tracing::error!("title memory by address: no number for the title's ray structures; they read zeros"));
                     return Err("no number left for another copy");
@@ -1054,8 +1091,37 @@ fn c_used(c: &Numbered, now: u64) {
     c.used.set(c.used.get().max(now));
 }
 
-fn memory() -> std::sync::MutexGuard<'static, Option<Memory>> {
-    MEMORY.lock().unwrap_or_else(|e| e.into_inner())
+fn memory() -> Locked {
+    Locked(MEMORY.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// [`Memory::handed`] of the table as its lock was last let go ([`again`]).
+static HANDED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// A page of the title's ray structures found no number ([`Memory::show_tree`]): each ask tries again.
+static TREE_REFUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// [`MEMORY`], locked.
+struct Locked(std::sync::MutexGuard<'static, Option<Memory>>);
+
+impl std::ops::Deref for Locked {
+    type Target = Option<Memory>;
+    fn deref(&self) -> &Option<Memory> {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Locked {
+    fn deref_mut(&mut self) -> &mut Option<Memory> {
+        &mut self.0
+    }
+}
+
+impl Drop for Locked {
+    fn drop(&mut self) {
+        HANDED.store(self.0.as_ref().map_or(0, |m| m.handed), std::sync::atomic::Ordering::Release);
+        // (After the count: who finds no page waiting reads the count that came with them.)
+        crate::trees::pages_shown();
+    }
 }
 
 /// Where the directory is (diagnostics): 0 not made yet, 1 the PC's
@@ -1161,8 +1227,25 @@ pub(crate) fn report(frames: f64) {
 /// in its models, 629 MB and a quarter of a second. A page a shader does touch is still noted, and has its copy from the
 /// next frame on ([`Memory::take_faults`]).
 fn names_guessed() -> bool {
+    #[cfg(test)]
+    if let Some(guessed) = GUESSED_FOR_TEST.get() {
+        return guessed;
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| !larp_shader::emit::lowered_walks() || std::env::var("LARP_RT_NAMES").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// Taken by the tests that hand out numbers of the one table, or compare what it gave: one at a time.
+#[cfg(test)]
+pub(crate) fn alone_for_test() -> std::sync::MutexGuard<'static, ()> {
+    static ALONE: Mutex<()> = Mutex::new(());
+    ALONE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`names_guessed`] for this thread's asks.
+    pub(crate) static GUESSED_FOR_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// Before a draw whose shader reads title memory by address: what its
@@ -1189,6 +1272,7 @@ pub(crate) fn ready(
     m.now = frame;
     Reading::note(&mut list.reading.lock().unwrap_or_else(|e| e.into_inner()), &READERS, frame);
     m.trees();
+    let parts_shown = crate::trees::part_count();
     let begins = m.frame != frame;
     if begins {
         m.frame = frame;
@@ -1344,7 +1428,7 @@ pub(crate) fn ready(
         list.keep(&m.directory.0);
         list.keep(&m.faults.0);
     }
-    Some(Ready { directory: m.directory.2, faults: m.faults.2, base })
+    Some(Ready { directory: m.directory.2, faults: m.faults.2, base, by: (frame, m.handed, parts_shown) })
 }
 
 /// The directory's entries (copy number, offset) of `n` pages from `start`, brought up to date.
@@ -1410,6 +1494,7 @@ mod tests {
     /// directory, whatever a program asks; a stand-in reaches the very copy a root view of it binds.
     #[test]
     fn a_stand_in_reaches_memory_only_the_card_has() {
+        let _alone = alone_for_test();
         let Some(host) = crate::host::host() else {
             assert!(std::env::var_os("LARP_WARP").is_none(), "LARP_WARP is set, and no software device was made");
             return;
@@ -1557,6 +1642,7 @@ mod tests {
     /// A copy with a stand-in in a list keeps its number, and the pages stay the list's, until the list is cleared.
     #[test]
     fn a_lists_stand_in_holds_its_pages_and_its_copys_number() {
+        let _alone = alone_for_test();
         let held = Arc::new(Held::default());
         let (place, pages) = (STANDS - 40, 3);
         let stood = Stood::new(place, pages, &held);
@@ -1573,6 +1659,7 @@ mod tests {
     /// byte through its stand-in, as is what lies just ahead of it; the title's address is told back.
     #[test]
     fn a_stand_in_reaches_its_range_byte_for_byte() {
+        let _alone = alone_for_test();
         let Some(host) = crate::host::host() else {
             assert!(std::env::var_os("LARP_WARP").is_none(), "LARP_WARP is set, and no software device was made");
             return;

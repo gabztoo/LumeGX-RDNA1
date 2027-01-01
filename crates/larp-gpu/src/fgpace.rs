@@ -89,6 +89,41 @@ impl Cadence {
     }
 }
 
+/// The times the pictures of frames with moments of their own are reckoned from, at even steps: the card makes the frames
+/// now sooner, now later, and pictures timed from that come unevenly. For a camera that is turned on with the mouse
+/// ([`crate::latecam`]), whose motion is even and shows it. It costs the few milliseconds that the card is uneven by.
+#[derive(Default)]
+struct Even {
+    /// When the frame before was made, and when its pictures end and the next one's start.
+    last: Option<(Instant, Instant)>,
+    /// How far a frame is made off the even step, in the mean; seconds.
+    off: f64,
+}
+
+impl Even {
+    /// The next frame is made at `made` and stands for `long`: what its pictures are reckoned from.
+    fn next(&mut self, made: Instant, long: Duration) -> Instant {
+        // (At 15 frames a second the card is uneven by more than at 40.)
+        let most_behind = (0.4 * long.as_secs_f64()).clamp(0.014, 0.03);
+        let after = |t: Instant, s: f64| if s < 0.0 { t - Duration::from_secs_f64(-s) } else { t + Duration::from_secs_f64(s) };
+        let step = long.as_secs_f64();
+        let from = match self.last {
+            Some((was, next)) if made.saturating_duration_since(was).as_secs_f64() < (2.2 * step).min(PAUSE.as_secs_f64()) => {
+                let took = made.saturating_duration_since(was).as_secs_f64();
+                self.off += ((took - step).abs() - self.off) / 12.0;
+                let behind = (1.5 * self.off).clamp(0.001, most_behind);
+                let short = if made > next { (made - next).as_secs_f64() } else { -(next - made).as_secs_f64() } + behind;
+                // (Slowly to where it should be, a twentieth of a step at most; what is not made yet cannot be shown.)
+                after(next, (0.1 * short).clamp(-0.05 * step, 0.05 * step)).clamp(made, after(made, 2.0 * most_behind))
+            }
+            // A start, or a hitch: from here on anew.
+            _ => after(made, (1.5 * self.off).min(most_behind)),
+        };
+        self.last = Some((made, from + long));
+        from
+    }
+}
+
 /// Whether the steps are timed from the first picture made
 /// (`LARP_FG_PACE_MADE`, on unless an off word turns it off), or from the
 /// title's present.
@@ -137,11 +172,13 @@ struct Frame<T> {
     held: bool,
     /// When the first was made: the others' steps start here.
     from: Option<Instant>,
+    /// The time from there to the next frame's, where it is reckoned at even steps ([`Even`]).
+    span: Option<Duration>,
     of: T,
 }
 
 /// A picture to show now.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Due<T> {
     pub(crate) shown: Shown,
     /// Our fence's value behind the list that makes it.
@@ -189,6 +226,9 @@ pub(crate) struct Told {
 pub(crate) struct Line<T> {
     frames: VecDeque<Frame<T>>,
     cadence: Cadence,
+    /// The pictures come at even steps, where they have moments of their own.
+    pub(crate) evenly: bool,
+    even: Even,
     /// When the frame before was made, if none was left out since and it was seen.
     before: Option<Instant>,
     /// The last look at what the card has made.
@@ -199,18 +239,25 @@ pub(crate) struct Line<T> {
     /// title's lists ([`crate::fgplace`]), which is reached before its time with the
     /// card behind. The clock then goes by when the first was made alone, however late.
     pub(crate) has_place: bool,
+    /// When the picture given out last was due, where it has a moment of its own.
+    pub(crate) timed: Option<Instant>,
     pub(crate) told: Told,
 }
 
 impl<T: Clone> Line<T> {
     pub(crate) fn new() -> Line<T> {
-        Line { frames: VecDeque::new(), cadence: Cadence::new(), before: None, looked: None, last: None, has_place: false, told: Told::default() }
+        Line { frames: VecDeque::new(), cadence: Cadence::new(), evenly: false, even: Even::default(), before: None, looked: None, last: None, has_place: false, timed: None, told: Told::default() }
     }
 
     /// The time between the pictures of the oldest frame that waits.
     pub(crate) fn step(&self) -> Duration {
         let shown = self.frames.front().map_or(1, |f| if f.phases.is_some() { f.each } else { f.each + 1 });
         self.cadence.interval() / shown.max(1)
+    }
+
+    /// The time between two of the title's frames.
+    pub(crate) fn interval(&self) -> Duration {
+        self.cadence.interval()
     }
 
     /// Whether one frame more needs the oldest shown out first ([`Line::out`]).
@@ -226,7 +273,7 @@ impl<T: Clone> Line<T> {
     /// A frame presented at `since` with `each` pictures generated to it. The
     /// steps start when it is made or, not `from_made`, at the present.
     pub(crate) fn push(&mut self, made_at: u64, since: Instant, each: u32, from_made: bool, of: T) {
-        self.frames.push_back(Frame { made_at, since, each, alone: None, phases: None, past: 0, held: false, from: (!from_made).then_some(since), of });
+        self.frames.push_back(Frame { made_at, since, each, alone: None, phases: None, past: 0, held: false, from: (!from_made).then_some(since), span: None, of });
     }
 
     /// A frame presented at `since` whose pictures have moments of their own: each is shown
@@ -242,7 +289,7 @@ impl<T: Clone> Line<T> {
     /// shown at once, or a step after the last picture if that one is less than half
     /// a step old. A step as with `each` pictures generated.
     pub(crate) fn push_alone(&mut self, made_at: u64, since: Instant, each: u32, of: T) {
-        self.frames.push_back(Frame { made_at, since, each: 0, alone: Some((each, None)), phases: None, past: 0, held: false, from: None, of });
+        self.frames.push_back(Frame { made_at, since, each: 0, alone: Some((each, None)), phases: None, past: 0, held: false, from: None, span: None, of });
     }
 
     /// The next frame does not follow the last one here: no step is taken between them.
@@ -279,6 +326,13 @@ impl<T: Clone> Line<T> {
                 break;
             }
             frame.from = Some(now);
+            if let Some(phases) = frame.phases.filter(|p| self.evenly && !p.long().is_zero()) {
+                let long = phases.long();
+                frame.from = Some(self.even.next(now, long));
+                frame.span = Some(long);
+            } else {
+                self.even = Even::default();
+            }
             self.told.made += 1;
             self.told.made_after += now.saturating_duration_since(frame.since);
             let seen = looked.map_or(frame.since, |at| at.max(frame.since));
@@ -290,6 +344,16 @@ impl<T: Clone> Line<T> {
             }
             self.before = exact.then_some(now);
         }
+    }
+
+    /// The picture that comes next, of a frame whose pictures have moments of their own: when it is due (of a frame not
+    /// made yet by the even steps so far), which it is, and what it is of.
+    pub(crate) fn coming(&self) -> Option<(Instant, usize, &T)> {
+        let frame = self.frames.front()?;
+        let phases = frame.phases?;
+        let from = frame.from.or(self.even.last.map(|(_, next)| next))?;
+        let long = frame.span.unwrap_or(phases.long());
+        Some((from + long.mul_f64(phases.at(frame.past)), frame.past as usize, &frame.of))
     }
 
     /// The picture that is shown next where the frame's first has been, by its place
@@ -361,6 +425,7 @@ impl<T: Clone> Line<T> {
                 *frame.from.insert(frame.since + took)
             }
         };
+        let interval = frame.span.unwrap_or(interval);
         let at = |k: u32| from + interval.mul_f64(phases.at(k));
         if at(frame.past) > now && !over {
             let left = at(frame.past) - now;
@@ -374,12 +439,14 @@ impl<T: Clone> Line<T> {
             }
             frame.past += 1;
         }
+        self.timed = Some(at(frame.past));
         self.phase().map_or(Next::Idle, Next::Show)
     }
 
     /// What to do `now`; `made` says whether our fence has reached a value. A
     /// picture returned is out of the line.
     pub(crate) fn next(&mut self, now: Instant, by_card: bool, made: impl Fn(u64) -> bool) -> Next<T> {
+        self.timed = None;
         let next = self.due(now, by_card, made);
         if matches!(next, Next::Show(_)) {
             self.last = Some(now);
@@ -395,7 +462,7 @@ impl<T: Clone> Line<T> {
             self.look(now, &made);
         }
         // (The card has the next frame, whose first picture follows this frame's last.)
-        let over = by_card && self.frames.get(1).is_some_and(|f| f.from.is_some());
+        let over = by_card && self.frames.get(1).is_some_and(|f| f.from.is_some_and(|from| from <= now));
         if self.frames.front().is_some_and(|f| f.phases.is_some()) {
             return self.due_phase(now, by_card, over, interval, made);
         }
@@ -911,5 +978,58 @@ mod tests {
         assert!(matches!(line.next(start + ms(100), true, |_| true), Next::Show(Due { shown: Shown::Kept, made_at: 1, .. })));
         assert!(matches!(line.next(start + ms(109), true, |_| true), Next::Show(Due { shown: Shown::Generated(0), made_at: 2, .. })));
         assert_eq!(line.cadence.interval(), ms(33));
+    }
+
+    /// The gaps between the pictures shown at a target of 60 where the card makes a frame in 47 ms, more or less `rough`
+    /// ms, with a hitch of 200 ms on the way: how far they are off 16.7 ms in the mean, how many of them are over 25 ms,
+    /// and how long after a frame was made its last picture was shown, in the mean.
+    fn gaps(evenly: bool, rough: f64) -> (f64, usize, f64) {
+        let (mut line, mut steps) = (Line::new(), crate::fgrate::Steps::new());
+        line.evenly = evenly;
+        let start = Instant::now();
+        let mut seed = 7u64;
+        let mut roll = || {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) as f64 / f64::from(1u32 << 31) * 2.0 - 1.0
+        };
+        let mut made = vec![60.0];
+        for n in 1..400 {
+            let took = if n == 200 { 200.0 } else { 47.0 + 6.0 * (f64::from(n) * 0.05).sin() + rough * roll() };
+            made.push(made[n as usize - 1] + took);
+        }
+        let (mut pushed, mut shown, mut after) = (0, Vec::new(), Vec::new());
+        for k in 0..80_000u32 {
+            let t = f64::from(k) * 0.25;
+            let now = start + Duration::from_secs_f64(t / 1e3);
+            while pushed < made.len() && made[pushed] - 50.0 <= t {
+                let took = if pushed == 0 { 47.0 } else { made[pushed] - made[pushed - 1] };
+                let phases = steps.next(crate::fgrate::Rate::Target(60), Duration::from_secs_f64(took / 1e3));
+                if line.full() {
+                    line.out(now);
+                }
+                line.push_phases(pushed as u64, now, phases, true, ());
+                pushed += 1;
+            }
+            if let Next::Show(due) = line.next(now, true, |n| made[n as usize] <= t) {
+                assert!(made[due.made_at as usize] <= t, "shown before it is made");
+                shown.push(t);
+                if due.last {
+                    after.push(t - made[due.made_at as usize]);
+                }
+            }
+        }
+        let gaps: Vec<f64> = shown.windows(2).map(|w| w[1] - w[0]).filter(|g| *g < 150.0).collect();
+        let off = gaps.iter().map(|g| (g - 1000.0 / 60.0).abs()).sum::<f64>() / gaps.len() as f64;
+        (off, gaps.iter().filter(|g| **g > 25.0).count(), after.iter().sum::<f64>() / after.len() as f64)
+    }
+
+    #[test]
+    fn pictures_at_even_steps_are_nearer_to_them() {
+        for rough in [2.0, 6.0, 10.0] {
+            let (as_made, evenly) = (gaps(false, rough), gaps(true, rough));
+            println!("{rough}: as made {as_made:.2?}, evenly {evenly:.2?}");
+            assert!(evenly.0 < 0.7 * as_made.0 && evenly.1 <= as_made.1, "{rough}: {as_made:?} {evenly:?}");
+            assert!(evenly.2 < as_made.2 + 18.0, "{rough}: {as_made:?} {evenly:?}");
+        }
     }
 }

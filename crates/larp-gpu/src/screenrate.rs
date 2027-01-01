@@ -143,6 +143,11 @@ fn setup() -> Setup {
     Setup { hz: HZ.load(Relaxed), tearing: tearing(), cap: crate::frame::cap(), generator, pictures }
 }
 
+/// The refresh rate of the screen the window is on, 0: not known.
+pub(crate) fn hz() -> u32 {
+    HZ.load(Relaxed)
+}
+
 /// The refresh rate Windows gives for a screen; 0 and 1 stand for the hardware's own.
 fn known(hz: u32) -> u32 {
     if hz > 1 { hz } else { 0 }

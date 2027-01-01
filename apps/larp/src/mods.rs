@@ -81,6 +81,17 @@ pub fn load_mfg() {
     }
 }
 
+/// The folder of mods that is the Windows user's, for every LumeGX of theirs.
+pub fn users_folder() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA").map(|local| PathBuf::from(local).join("larp").join("mods"))
+}
+
+/// The version `file` gives itself, as `1.2.0` or `1.2.0.4`; none where it gives none.
+fn version(file: &Path) -> Option<String> {
+    let [a, b, c, d] = larp_core::wine::file_version(file).filter(|v| *v != [0; 4])?;
+    Some(if d == 0 { format!("{a}.{b}.{c}") } else { format!("{a}.{b}.{c}.{d}") })
+}
+
 /// Loads `.dll` and `.asi` mods from `<larp-root>\mods`, `<exe-dir>\mods`, and `%LOCALAPPDATA%\larp\mods`.
 pub fn load_mods() {
     if std::env::var("LARP_NO_MODS").is_ok_and(|v| v.trim() == "1") {
@@ -95,9 +106,7 @@ pub fn load_mods() {
             dirs.push(bin_dir.join("mods"));
         }
     }
-    if let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
-        dirs.push(local.join("larp").join("mods"));
-    }
+    dirs.extend(users_folder());
 
     let mut seen_names: HashSet<String> = HashSet::new();
     let mut dlls: Vec<PathBuf> = Vec::new();
@@ -133,7 +142,8 @@ pub fn load_mods() {
             .unwrap_or_default();
         match load_library(&dll) {
             Ok(()) => {
-                tracing::info!(mod_name = %name, path = %dll.display(), "mod loaded");
+                // (The launcher reads these two lines for its summary.)
+                tracing::info!(mod_name = %name, version = version(&dll).map(tracing::field::display), path = %dll.display(), "mod loaded");
                 eprintln!("Mod {name} loaded ({}).", dll.display());
             }
             Err(code) => {
@@ -141,5 +151,18 @@ pub fn load_mods() {
                 eprintln!("Mod {name} did not load (Windows error {code}): running without it.");
             }
         }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_mods_version_is_its_files() {
+        let windows = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
+        let said = version(&windows.join("version.dll")).expect("a version");
+        assert!((3..=4).contains(&said.split('.').count()) && said.split('.').all(|part| part.parse::<u16>().is_ok()), "{said}");
+        assert_eq!(version(&windows.join("drivers/etc/hosts")), None);
     }
 }

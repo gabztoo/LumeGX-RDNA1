@@ -12,6 +12,9 @@ mod joins;
 pub(super) mod lanes;
 pub mod opt;
 mod pairs;
+#[cfg(feature = "spirv")]
+#[path = "spirv.rs"]
+pub mod spirv;
 #[cfg(test)]
 pub(crate) mod trace;
 

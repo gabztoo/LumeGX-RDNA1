@@ -1,0 +1,61 @@
+#version 460
+// One mip of a tiled console texture into rows (untile.rs, whose Place says what the words are): one thread a cell, 4 to
+// 16 bytes that lie together in both. Card addresses alone: no views, no descriptors, no tables.
+// After a change: glslc --target-env=vulkan1.3 -O -o untile.spv untile.comp, and SOURCE in untile.rs.
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer W1 { uint w; };
+layout(buffer_reference, std430, buffer_reference_align = 8) buffer W2 { uvec2 w; };
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer W4 { uvec4 w; };
+
+layout(push_constant) uniform Push {
+    uint64_t src;
+    uint64_t dst;
+    uint bits_x;
+    uint bits_y;
+    uint bits_z;
+    uint logs;
+    uint cells;
+    uint rows;
+    uint slices;
+    uint pitch;
+    uint from_x;
+    uint from_y;
+    uint from_z;
+    uint tail_z;
+    uint slab;
+    uint row;
+    uint plane;
+} p;
+
+// Bit i of c goes to the place that nibble i of `to` names.
+uint spread(uint c, uint to) {
+    uint o = 0;
+    for (uint i = 0; i < 8; i++) {
+        o |= ((c >> i) & 1) << ((to >> (4 * i)) & 15);
+    }
+    return o;
+}
+
+void main() {
+    uvec3 at = gl_GlobalInvocationID;
+    if (at.x >= p.cells || at.y >= p.rows || at.z >= p.slices) {
+        return;
+    }
+    uint x = at.x + p.from_x, y = at.y + p.from_y, z = at.z + p.from_z;
+    uint lx = p.logs & 15, ly = (p.logs >> 4) & 15, lz = (p.logs >> 8) & 15, block = (p.logs >> 12) & 31, cell = p.logs >> 17;
+    uint inside = spread(x & ((1u << lx) - 1), p.bits_x) | spread(y & ((1u << ly) - 1), p.bits_y)
+        | spread((z & ((1u << lz) - 1)) + p.tail_z, p.bits_z);
+    uint blocks = (y >> ly) * p.pitch + (x >> lx);
+    uint64_t src = p.src + uint64_t(z >> lz) * p.slab + (uint64_t(blocks) << block) + inside;
+    uint64_t dst = p.dst + uint64_t(at.z) * p.plane + uint64_t(at.y) * p.row + (at.x << cell);
+    if (cell == 4) {
+        W4(dst).w = W4(src).w;
+    } else if (cell == 3) {
+        W2(dst).w = W2(src).w;
+    } else {
+        W1(dst).w = W1(src).w;
+    }
+}

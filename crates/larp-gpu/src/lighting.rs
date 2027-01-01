@@ -237,6 +237,35 @@ pub fn standing() -> Standing {
     }
 }
 
+/// The light a picture has now, for the performance panel.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Drawn {
+    /// The game's own, its rays traced by the card.
+    RaysOfCard,
+    /// The game's own, its trace programs run as ordinary ones.
+    RaysOfShaders,
+    /// The flat fill.
+    Simple,
+    /// Our own full light: where the game's rays cannot run in shaders, or by variables set by hand.
+    Ours,
+    /// None of them ([`Standing::LeftOut`]).
+    LeftOut,
+}
+
+fn drawn_of(card: bool, shaders: bool, lights: bool, light: impl FnOnce() -> Light) -> Drawn {
+    match (card, shaders, lights) {
+        (true, ..) => Drawn::RaysOfCard,
+        (_, true, _) => Drawn::RaysOfShaders,
+        (.., false) => Drawn::LeftOut,
+        _ if light() == Light::Simple => Drawn::Simple,
+        _ => Drawn::Ours,
+    }
+}
+
+pub(crate) fn drawn() -> Drawn {
+    drawn_of(larp_shader::emit::host_ray_queries(), larp_shader::emit::lowered_walks(), crate::screenprobes::lights(), || CHOICE.drawn())
+}
+
 /// How it stands, as a line for the settings menu; empty where the choice is drawn.
 pub fn status() -> String {
     let key = match standing() {
@@ -415,6 +444,16 @@ mod tests {
     #[test]
     fn with_the_games_own_rays_the_default_light_is_drawn() {
         assert_eq!((with_its_rays(Light::Normal), with_its_rays(Light::Simple)), (Standing::Drawn, Standing::RayTracing));
+    }
+
+    #[test]
+    fn the_light_drawn_is_the_games_own_wherever_its_rays_run() {
+        let unasked = || -> Light { unreachable!() };
+        assert_eq!(drawn_of(true, false, true, unasked), Drawn::RaysOfCard);
+        assert_eq!(drawn_of(false, true, true, unasked), Drawn::RaysOfShaders);
+        assert_eq!(drawn_of(false, false, false, unasked), Drawn::LeftOut);
+        assert_eq!(drawn_of(false, false, true, || Light::Simple), Drawn::Simple);
+        assert_eq!(drawn_of(false, false, true, || Light::Normal), Drawn::Ours);
     }
 
     fn asked(c: &Choice, light: Light) -> Came {

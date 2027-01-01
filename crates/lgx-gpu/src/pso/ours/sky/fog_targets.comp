@@ -1,0 +1,62 @@
+#version 460
+// CS_DownsampleFarDistanceTargetDepth: how far the fog's march goes in each of its pixels, half the picture's size: by turns the
+// nearest and the furthest of 4 x 4 pixels; and the nearest of two other depths and the most of a mask there.
+// program: 0f177fa5e9d246a8d862884a162f9c05 32
+// sampler: 0x92 0xc00000 0x14000000 0
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_image_load_formatted : require
+#include "title.glsl"
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform texture2D images[];
+layout(set = 0, binding = 0) uniform writeonly image2D pictures[];
+layout(set = 2, binding = 0) uniform sampler samplers[];
+
+#define FRAME(at) slot(4, (at) / 32)
+#define OWN(at) slot(5, (at) / 32)
+#define F1(buffer_, at) constantf(buffer_, (at) / 4)
+#define F2(buffer_, at) vec2(F1(buffer_, at), F1(buffer_, (at) + 4))
+#define FOUR(at, x, y, part) textureGather(sampler2D(images[OWN(at)], samplers[OWN_SAMPLER(0)]), vec2(x, y), part)
+
+float least(vec4 v) { return min(min(v.x, v.y), min(v.z, v.w)); }
+float most(vec4 v) { return max(max(v.x, v.y), max(v.z, v.w)); }
+
+void main()
+{
+    const uint fog = FRAME(0xca0), own = OWN(0);
+    const ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    const vec2 uv = (vec2(pixel) + 0.5) * F2(fog, 0x1b0), size = 0.5 * F2(own, 0x44), middle = roundEven(uv * size), over = 1.0 / size;
+    const vec2 a = (middle - 0.5) * over, b = (middle + 0.5) * over;
+
+    // In a chequered way: of each four the nearest or the furthest, and the same of those, by turns.
+    const vec4 d0 = FOUR(0x80, a.x, a.y, 0), d1 = FOUR(0x80, b.x, a.y, 0), d2 = FOUR(0x80, a.x, b.y, 0), d3 = FOUR(0x80, b.x, b.y, 0);
+    // The first column and row have no texel before them, which breaks the pattern there.
+    const ivec2 a_at = max(ivec2(middle) - 1, 0), b_at = ivec2(middle);
+#define TURN(d, x, y) ((((x) ^ (y)) & 1) == 0 ? least(d) : most(d))
+    const vec4 fours = vec4(TURN(d0, a_at.x, a_at.y), TURN(d1, b_at.x, a_at.y), TURN(d2, a_at.x, b_at.y), TURN(d3, b_at.x, b_at.y));
+    const float depth = ((pixel.x ^ pixel.y) & 1) == 0 ? least(fours) : most(fours);
+
+    float far = F1(own, 8) / (F1(own, 12) + 1.0 - depth);
+    [[branch]] if (depth == 0.0) {
+        // Nothing there: to the edge of the world, a ball.
+        const float radius = F1(fog, 0x91c), eye = F1(OWN(0x100), 0xc8), up = radius + 1.0 + max(eye, 0.0) - eye;
+        const vec2 at = fma(uv, vec2(2.0, -2.0), vec2(-1.0, 1.0));
+        const vec3 ray = fma(at.xxx, vec3(F1(own, 0x10), F1(own, 0x1c), F1(own, 0x28)),
+            fma(at.yyy, vec3(F1(own, 0x14), F1(own, 0x20), F1(own, 0x2c)), vec3(F1(own, 0x18), F1(own, 0x24), F1(own, 0x30))));
+        const float aa = dot(ray, ray), bb = 2.0 * up * ray.z, d = fma(-4.0 * aa, fma(up, up, -radius * radius), bb * bb);
+        far = 2.0 * radius;
+        if (aa != 0.0 && d >= 0.0) {
+            const float root = sqrt(d), first = (-bb - root) * (0.5 / aa), second = (root - bb) * (0.5 / aa);
+            if (first > 0.0 && second > 0.0)
+                far = min(far, first);
+        }
+    }
+    imageStore(pictures[OWN(0xe0)], pixel, vec4(far, 0.0, 0.0, 0.0));
+
+#define MOST(at, part) max(max(FOUR(at, a.x, a.y, part), FOUR(at, b.x, a.y, part)), max(FOUR(at, a.x, b.y, part), FOUR(at, b.x, b.y, part)))
+    const float other = most(max(MOST(0x60, 1), MOST(0x20, 0)));
+    // Where there is nothing at all the title leaves a NaN.
+    const float second = other == 0.0 ? uintBitsToFloat(0xFFFFFFFFu) : F1(fog, 0x1a8) / (F1(fog, 0x1ac) + 1.0 - other);
+    imageStore(pictures[OWN(0xa0)], pixel, vec4(second, 0.0, 0.0, 0.0));
+    imageStore(pictures[OWN(0xc0)], pixel, vec4(most(max(max(FOUR(0x40, uv.x, uv.y, 0), FOUR(0x40, uv.x, uv.y, 1)), FOUR(0x40, uv.x, uv.y, 2))), 0.0, 0.0, 0.0));
+}

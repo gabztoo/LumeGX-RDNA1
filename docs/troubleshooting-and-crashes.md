@@ -49,6 +49,7 @@ unix time 1797926089, process 12152, LumeGX 1.0.12 (commit 0123456789ab), run 20
 
 ### C. `exit -1073740791` (`WaterTarget: no host copy of the texture; stopping`)
 - **Cause:** `larp` could not allocate the host D3D12 texture/readback copy for `WaterTarget` at startup. Up to 1.0.11 this was also how the game ended with no usable graphics card at all; since then it stops before that with `LumeGX cannot use this PC's graphics`, each card with what it lacks, and the D3D12 runtime in use. With `no D3D12 enhanced barriers` and the runtime `bin\D3D12\D3D12Core.dll`, the card or its driver cannot run LumeGX: see [Graphics cards that cannot run it](../README.md#graphics-cards-that-cannot-run-it).
+- **After 1.0.17 a lack of memory no longer ends the game here:** it reads flat water until there is memory for the texture, and `play.log` says so (`readback buffers: no memory for a texture the card writes and the CPU reads`). The card or the PC is short of memory all the same, so Fix 2 still helps.
 - **At the first cutscene, it was often a GPU hang:** a removed device refuses every texture made after it, and the water's was the first. Newer builds report that case as `host GPU failure` (with the device-removed data, and DRED on for the next run), and otherwise name the refused texture and its D3D12 error on the crash line. If the card's memory was over its budget before the crash (`card memory: full` in `play.log`), lower `texture_detail` and the output resolution.
 - **Fix 1 (90% of cases — Laptops & Desktop CPUs with iGPUs like Ryzen 7000/9000 or Intel non-F):**
   - Windows routed `larp.exe` to your integrated Radeon/Intel graphics instead of your dedicated GPU!
@@ -142,6 +143,10 @@ Match the **`+0x...`** offset after `dll` to the table below:
 ### `0xC00000FD`, `0xC0000374` or `0xC0000409` — Ends Without an Address in the Game
 - **What they are:** a full stack, a damaged heap, and a program's own emergency stop. Newer builds write a record for the first two, and the launcher takes the third from Windows' event log. A line `another program's file: ...` in the record names a mod or overlay the crash happened in: take it out or close that program first.
 - **`the report of it failed itself`** at the end of a record: LumeGX's own report of the crash could not be made on that thread, mostly because its memory was damaged. The record's second line is still the first fault, the one to look at.
+
+### `the PC's memory (RAM) may be faulty, test it` — Crashes at a Different Address Every Time
+- **What it is:** a pointer in the crash had one bit wrong, or its highest byte, and earlier runs on this PC crashed at other places with the same damage. A fault of the game or of LumeGX seldom looks like that; a bad or unstable memory module does. It is a sign, not a proof.
+- **Fix:** Test the memory with *Windows Memory Diagnostic* (Start menu) or MemTest86 (more thorough; let it run several passes). If the memory runs with XMP/EXPO or an overclock, turn that off in the BIOS first and see whether the crashes stop. With several modules, try them one at a time.
 
 ### `+0x2215c35` or `+0x23cf683` — Freeze for 30 Seconds Followed by Crash
 - **Exact Cause:** The title's 30-second hang watchdog fired because the main loop stalled (usually heavy first-time shader compilation or disk I/O stall).

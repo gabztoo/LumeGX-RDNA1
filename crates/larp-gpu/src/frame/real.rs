@@ -45,6 +45,11 @@ pub fn set(rate: u32) {
     }
 }
 
+/// The cap in frames a second; 0: none.
+pub(crate) fn set_to() -> u32 {
+    CAP.load(Relaxed)
+}
+
 /// The interval of the cap, if there is one.
 fn interval() -> Option<Duration> {
     interval_of(CAP.load(Relaxed))

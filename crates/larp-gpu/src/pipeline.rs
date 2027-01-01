@@ -144,6 +144,8 @@ pub(crate) struct Translated {
     pub(crate) threads: Option<[u32; 3]>,
     /// Its code is a replacement's (`crate::shader_replace`), not the translation's.
     pub(crate) replaced: bool,
+    /// Of a mesh program run as records that leave outputs out: what they keep ([`readoutputs`]).
+    pub(crate) records_keep: Option<u128>,
 }
 
 impl Shader {
@@ -341,6 +343,28 @@ impl Shader {
         )
     }
 
+    /// A mesh program run as records with all of its outputs, for a pixel program that reads one
+    /// this program's own translation leaves out ([`readoutputs`]).
+    fn with_all_outputs(&self) -> Option<Arc<Shader>> {
+        let container = self.container.bytes();
+        let form = crate::shader_cache::Form::MeshRecords;
+        let made = panic_as_error(|| from_cache(form, &container));
+        let _ = larp_shader::emit::live_quads_fell_back();
+        let (host, facts, hit) = made
+            .inspect_err(|error| tracing::warn!(hash = %self.hash, %error, "mesh records: the program with all of its outputs does not translate"))
+            .ok()?;
+        let translated = Translated::of(host, facts).sealed(Some((form, hit)));
+        translated.code.count();
+        Some(Arc::new(Shader {
+            stage: self.stage,
+            hash: self.hash.clone(),
+            container: self.container.shared(),
+            name: self.name.clone(),
+            translated: OnceLock::from(Some(translated)),
+            quad: OnceLock::new(),
+        }))
+    }
+
     /// The host code of `t`, one of this shader's translations: from memory, or read back from
     /// the shader cache if it was let go. Held for as long as a description points at it.
     pub(crate) fn code(&self, t: &Translated) -> Option<Arc<Vec<u8>>> {
@@ -449,6 +473,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         stores_images: false,
         threads: None,
         replaced: false,
+        records_keep: None,
     }));
     Some(Arc::new(Shader {
         stage: "pixel",
@@ -519,15 +544,28 @@ fn translate_unguarded(container: &[u8], quad_masked: bool, stage: &str) -> Resu
     // The translation depends on it (a view index past a capped heap).
     crate::descriptor::host::probe_view_limit();
     let records = mesh_records_on();
-    let form = Form::kept_for(quad_masked, records && stage == "mesh");
-    let first = from_cache(form, container);
+    let keep = if records { readoutputs::kept(container) } else { None };
+    let kept_for = |mesh: bool| match Form::kept_for(quad_masked, records && mesh) {
+        Form::MeshRecords if keep.is_some() => Form::MeshRecordsRead,
+        form => form,
+    };
+    let form = kept_for(stage == "mesh");
+    let first = match from_cache(form, container) {
+        // (No program is known to do this; its outputs are not worth its draws.)
+        Err(error) if form == Form::MeshRecordsRead => {
+            tracing::warn!(error, "mesh records: a program does not translate without its unread outputs; it stores them all");
+            let (host, facts, hit) = from_cache(Form::MeshRecords, container)?;
+            return Ok((Translated::of(host, facts), (Form::MeshRecords, hit)));
+        }
+        first => first,
+    };
     // The stage chose the form: the programs' facts (the entry's, or decoded when there is no
     // translation) confirm it, or the programs' own form is made.
     let mesh = match &first {
         Ok((_, facts, _)) => facts.mesh,
         Err(_) => Facts::of(&native_programs(container)?).mesh,
     };
-    let asked = Form::kept_for(quad_masked, records && mesh);
+    let asked = kept_for(mesh);
     let (host, facts, hit) = if asked == form {
         first?
     } else {
@@ -542,7 +580,9 @@ fn translate_unguarded(container: &[u8], quad_masked: bool, stage: &str) -> Resu
         }
         from_cache(asked, container)?
     };
-    Ok((Translated::of(host, facts), (asked, hit)))
+    let mut made = Translated::of(host, facts);
+    made.records_keep = keep.filter(|_| asked == Form::MeshRecordsRead);
+    Ok((made, (asked, hit)))
 }
 
 static MESH_RECORDS_ON: OnceLock<bool> = OnceLock::new();
@@ -578,7 +618,7 @@ impl Translated {
     pub(crate) fn of(host: larp_shader::emit::HostShader, facts: crate::shader_cache::Facts) -> Translated {
         let crate::shader_cache::Facts { used, stores, stores_by_address, stores_images, threads, .. } = facts;
         let code = kept::Code::fixed(Vec::new());
-        Translated { host, code, used, stores, stores_by_address, stores_images, threads, replaced: false }
+        Translated { host, code, used, stores, stores_by_address, stores_images, threads, replaced: false, records_keep: None }
     }
 
     /// Itself with the code taken out of `host`, to be let go and read back as `from` says.
@@ -733,6 +773,34 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     }
 }
 
+/// A title pipeline with host pipeline `made`, for a test, for good; and a number of the test's own kept beside it.
+#[cfg(test)]
+pub(crate) fn for_test(made: host::HostPipeline, beside: usize) -> This {
+    static NOTHING: object::Table<24> = object::Table([std::ptr::null(); 24]);
+    let key = made.name.to_owned();
+    let shaders: Vec<_> = made.stages.iter().map(|s| s.shader.clone()).collect();
+    let pipeline = Pipeline {
+        object: Object::new(&NOTHING),
+        packet: [0; 8],
+        shaders: shaders.clone(),
+        bound: std::sync::atomic::AtomicBool::new(true),
+        host: Arc::new(make::Pending::made_for_test(shaders, key, made)),
+        quad: OnceLock::new(),
+        builder: false,
+        builds_trees: false,
+        folded: None,
+    };
+    std::ptr::from_ref(&Box::leak(Box::new((pipeline, beside))).0).cast()
+}
+
+/// What [`for_test`] was given beside.
+#[cfg(test)]
+pub(crate) fn beside_for_test(this: This) -> usize {
+    let at = std::mem::offset_of!((Pipeline, usize), 1) - std::mem::offset_of!((Pipeline, usize), 0);
+    // SAFETY: one of [`for_test`]'s.
+    unsafe { this.cast::<u8>().add(at).cast::<usize>().read() }
+}
+
 /// Whether draws with a quad sample mask run quad mask variants ([`quad_pipeline`]):
 /// `LARP_QUAD_VARIANTS=0` draws them whole, as without the mask, and queues no variant at
 /// the start (for bisecting a hang: a variant's pixels killed at its start go on as helpers
@@ -833,6 +901,11 @@ fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
 
 pub(crate) fn is_skipped(this: This) -> bool {
     !this.is_null() && skipped_shader(&pipeline(this).shaders).is_some()
+}
+
+/// Whether `this` is a compute pipeline that ought to run: none that is left out on purpose.
+pub(crate) fn wants_compute(this: This) -> bool {
+    !this.is_null() && pipeline(this).host.wants_compute()
 }
 
 /// Counts a draw or dispatch of `this` intentionally skipped or dropped
@@ -1149,6 +1222,8 @@ pub(crate) mod live;
 mod lost;
 mod madelist;
 pub mod notice;
+mod quick;
+pub(crate) mod readoutputs;
 mod shipped;
 mod took;
 pub(crate) mod host;
@@ -1202,6 +1277,12 @@ pub fn use_pipeline_cache(dir: std::path::PathBuf) {
 /// the title creates its first.
 pub fn use_shipped_pipelines(text: &'static str) {
     shipped::use_list(text);
+}
+
+/// Takes the list of what pixel programs read of each mesh program's outputs (`readoutputs`),
+/// before the title creates its first pipeline.
+pub fn use_mesh_reads(text: &'static str) {
+    readoutputs::use_list(text);
 }
 
 /// The pipeline cache's folder, if the run keeps one (`crate::ours` keeps our

@@ -25,12 +25,14 @@ mod plan;
 mod title;
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
 use file::KeyFile;
 use keyset::{Bits, Keys};
+
+use crate::modules::gameinput::Motion;
 
 /// The build whose places [`addr`] names, by the start of its hash.
 const BUILD: &str = "b99f876b74d4a77f";
@@ -48,7 +50,7 @@ static WHEEL: Mutex<device::Wheel> = Mutex::new(device::Wheel::new());
 /// The virtual key each key's press came with, by its code: Windows knows it by that. 0 for one it
 /// cannot be asked for.
 static PRESSED_AS: [AtomicU8; 256] = [const { AtomicU8::new(0) }; 256];
-static MOTION: [AtomicI32; 2] = [const { AtomicI32::new(0) }; 2];
+static MOTION: Motion = Motion::new();
 /// The map's clicks as keys and buttons, as of the title's last read.
 static MAP: Mutex<(Bits, Bits)> = Mutex::new((Bits::new(), Bits::new()));
 
@@ -324,7 +326,7 @@ fn focus_lost() {
 pub(crate) fn mouse_let_go() {
     lock(&BUTTONS).clear();
     lock(&WHEEL).drop_waiting();
-    take_motion();
+    MOTION.take();
 }
 
 /// A button of the captured mouse, from 0 for the left one.
@@ -348,14 +350,9 @@ pub(crate) fn mouse_wheel(by: i32) {
 /// The captured mouse moved.
 pub(crate) fn mouse_motion(dx: i32, dy: i32) {
     if on() && (dx, dy) != (0, 0) {
-        MOTION[0].fetch_add(dx, Ordering::Relaxed);
-        MOTION[1].fetch_add(dy, Ordering::Relaxed);
+        MOTION.add(dx, dy);
         larp_game::prompts::live::use_keys(true);
     }
-}
-
-fn take_motion() -> (i32, i32) {
-    (MOTION[0].swap(0, Ordering::Relaxed), MOTION[1].swap(0, Ordering::Relaxed))
 }
 
 /// Whether a pad's value changed enough to make it the device in use. A stick at rest off its
@@ -375,7 +372,7 @@ pub(crate) fn block(blocked: bool) {
     lock(&BUTTONS).block(blocked);
     if blocked {
         lock(&WHEEL).drop_waiting();
-        take_motion();
+        MOTION.take();
     }
 }
 
@@ -430,7 +427,7 @@ fn moved() -> device::Moved {
     if notches != 0 {
         title::used(if notches > 0 { 0x1008 } else { 0x1009 });
     }
-    device::Moved { buttons: buttons.or(lock(&MAP).1), notches, by: take_motion() }
+    device::Moved { buttons: buttons.or(lock(&MAP).1), notches, by: MOTION.take() }
 }
 
 /// The keys for our own menu, which knows them by their virtual keys.
@@ -594,6 +591,27 @@ mod tests {
         assert_eq!([asked_as(b'W', 0x11, 0xE5), asked_as(0xE7, 0, 0xE7)], [0, 0]);
         assert_eq!([0, 1, 2, 3, 4].map(|b| button_key(b, false)), [1, 2, 4, 5, 6]);
         assert_eq!([0, 1, 2, 3, 4].map(|b| button_key(b, true)), [2, 1, 4, 5, 6]);
+    }
+
+    /// Each report moves right and down alike: an update of the title's that takes one axis of it is seen.
+    #[test]
+    fn the_title_takes_both_axes_of_a_report() {
+        const REPORTS: i32 = 200_000;
+        let (mut by, mut torn) = ((0, 0), None);
+        let mut update = |(x, y): (i32, i32)| {
+            by = (by.0 + x, by.1 + y);
+            if x != -y {
+                torn.get_or_insert((x, y));
+            }
+        };
+        std::thread::scope(|s| {
+            let mouse = s.spawn(|| (0..REPORTS).for_each(|_| MOTION.add(3, -3)));
+            while !mouse.is_finished() {
+                update(moved().by);
+            }
+        });
+        update(moved().by);
+        assert_eq!((torn, by), (None, (REPORTS * 3, -REPORTS * 3)));
     }
 
     #[test]

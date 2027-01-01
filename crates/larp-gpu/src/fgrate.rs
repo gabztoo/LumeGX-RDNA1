@@ -62,12 +62,13 @@ impl Rate {
         }
     }
 
-    /// The most pictures it shows to one frame. A target is held down to about 15 of the
-    /// title's frames a second; below, there is too little to make pictures from.
+    /// The most pictures it shows to one frame. A target of 30 is held down to 10 of the title's
+    /// frames a second. With two to a frame it was held to 15 alone, and in heavy places, at 14 to
+    /// 17 uneven ones, 30 became 27 or 28.
     pub(crate) fn most(self) -> u32 {
         match self {
             Rate::Tenths(n) => n.div_ceil(10),
-            Rate::Target(n) => n.div_ceil(15),
+            Rate::Target(n) => n.div_ceil(10),
         }
         .clamp(2, MOST as u32)
     }
@@ -90,6 +91,8 @@ pub(crate) struct Phases {
     n: usize,
     /// The last is the title's own picture.
     own: bool,
+    /// The time the frame stands for, ms: its pictures and the next one's come at even steps if it is shown for so long.
+    long: f32,
 }
 
 impl Phases {
@@ -100,6 +103,16 @@ impl Phases {
     /// Those to generate.
     pub(crate) fn generated(&self) -> &[f32] {
         &self.at[..self.n - usize::from(self.own)]
+    }
+
+    pub(crate) fn long(&self) -> Duration {
+        Duration::from_secs_f64(f64::from(self.long) / 1e3)
+    }
+
+    /// The same, the title's own picture made too where it is among them: turned on with the mouse ([`crate::latecam`]) it
+    /// is another than the title drew.
+    pub(crate) fn all_made(self) -> Phases {
+        Phases { own: false, ..self }
     }
 
     pub(crate) fn at(&self, k: u32) -> f64 {
@@ -145,11 +158,13 @@ pub(crate) struct Steps {
     /// The time between the title's frames, ms: a mean that keeps the sum of them, so
     /// that a target is met over time.
     frame: Option<f64>,
+    /// The same, a slow one, where the pictures are shown at even steps; and of how many frames it is.
+    even: Option<(f64, f64)>,
 }
 
 impl Steps {
     pub(crate) fn new() -> Steps {
-        Steps { owed: 1.0, frame: None }
+        Steps { owed: 1.0, frame: None, even: None }
     }
 
     /// The title's own picture is shown alone; the next follow it.
@@ -162,6 +177,28 @@ impl Steps {
         let step = step.as_secs_f64() * 1e3;
         let frame = self.frame.map_or(step, |was| was + (step - was) / 4.0);
         self.frame = Some(frame);
+        self.even = None;
+        self.pictures(rate, frame)
+    }
+
+    /// The same for pictures shown at even steps ([`crate::latecam`]). A title is seen to present its frames now 10 and now
+    /// 120 ms after one another, though the card makes them every 60: by [`Steps::next`]'s mean a turn went faster and slower
+    /// by a fifth. A new pace is taken once the quick mean is well off.
+    pub(crate) fn next_even(&mut self, rate: Rate, step: Duration) -> Phases {
+        let step = step.as_secs_f64() * 1e3;
+        let quick = self.frame.map_or(step, |was| was + (step - was) / 4.0);
+        self.frame = Some(quick);
+        const OF: f64 = 24.0;
+        let (frame, of) = match self.even {
+            Some((was, of)) if (quick - was).abs() < 0.3 * was => (was + (step - was) / of, (of + 0.5).min(OF)),
+            _ => (quick, 4.0),
+        };
+        self.even = Some((frame, of));
+        self.pictures(rate, frame)
+    }
+
+    /// Those of a frame that stands for `frame` ms.
+    fn pictures(&mut self, rate: Rate, frame: f64) -> Phases {
         let mut times = match rate {
             Rate::Tenths(n) => f64::from(n) / 10.0,
             Rate::Target(n) => f64::from(n) * frame / 1e3,
@@ -172,7 +209,7 @@ impl Steps {
             times = 1.0;
             self.owed = (self.owed + 0.05).min(1.0);
         }
-        let mut phases = Phases::default();
+        let mut phases = Phases { long: frame as f32, ..Phases::default() };
         // (Also one due just after the title's own is that one: made in the next frame it would be the same picture again.)
         let early = times * (1.0 - OWN);
         // (Not so far back that the next is the picture before it over again.)
@@ -197,6 +234,16 @@ mod tests {
         Duration::from_secs_f64(ms / 1e3)
     }
 
+    /// Shown at even steps a frame stands for as long as the others, though they are presented far from evenly; and a new
+    /// pace is taken within some frames.
+    #[test]
+    fn uneven_presents_stand_for_even_times() {
+        let mut steps = Steps::new();
+        (0..5).for_each(|_| drop(steps.next_even(Rate::Target(60), ms(240.0))));
+        let long: Vec<f64> = (0..60).map(|n| steps.next_even(Rate::Target(60), ms(if n % 2 == 0 { 25.0 } else { 100.0 })).long().as_secs_f64() * 1e3).collect();
+        assert!(long[20..].iter().all(|l| (55.0..70.0).contains(l)), "{long:.0?}");
+    }
+
     #[test]
     fn a_whole_number_is_no_rate_and_each_rate_is_kept() {
         for whole in [0.0, 1.0, 2.0, 3.0] {
@@ -209,7 +256,7 @@ mod tests {
             assert_eq!(Rate::unpacked(Rate::packed(rate)), rate);
         }
         assert_eq!([0.2, 1.5, 30.0].map(|v| Rate::of(v).unwrap().to_string()), ["1.2x", "2.5x", "auto 30"]);
-        assert_eq!([0.1, 1.5, 2.9, 30.0, 40.0, 60.0].map(|v| Rate::of(v).unwrap().most()), [2, 3, 4, 2, 3, 4]);
+        assert_eq!([0.1, 1.5, 2.9, 30.0, 40.0, 60.0].map(|v| Rate::of(v).unwrap().most()), [2, 3, 4, 3, 4, 4]);
     }
 
     /// Every multiplier shows that many pictures, each the same step on from the one before.
@@ -276,6 +323,25 @@ mod tests {
         }
     }
 
+    /// Heavy places: 13 to 17 uneven frames a second, and 30 shown in every stretch of three seconds.
+    #[test]
+    fn a_target_of_30_is_held_in_heavy_places() {
+        for rate in [13.0, 14.0, 15.0, 17.0] {
+            let mut steps = Steps::new();
+            let (mut time, mut shown) = (0.0, 0);
+            for n in 0..3000u32 {
+                let frame = 1e3 / rate * (1.0 + 0.3 * (f64::from(n * n % 101) / 50.0 - 1.0));
+                shown += steps.next(Rate::Target(30), ms(frame)).len();
+                time += frame;
+                if time > 3000.0 {
+                    let fps = f64::from(shown) / time * 1e3;
+                    assert!((29.0..31.0).contains(&fps), "{rate}: {fps:.1}");
+                    (time, shown) = (0.0, 0);
+                }
+            }
+        }
+    }
+
     /// A title at the target or over it gets no generated pictures.
     #[test]
     fn a_title_fast_enough_is_shown_as_it_is() {
@@ -306,7 +372,7 @@ mod tests {
     }
 
     /// The target is met in even steps; how many are the title's own goes by the two rates. What a late frame
-    /// does to that is for the steps to say; from 15 to 30 it does nothing.
+    /// does to that is for the steps to say; from 15 to 30 most stay the title's own.
     #[test]
     fn what_a_steady_cap_gives_with_a_target() {
         for target in [30, 40, 60] {
@@ -319,7 +385,7 @@ mod tests {
                 match (cap, target) {
                     (25, 30) => assert!((own - 5.0).abs() < 0.1, "{own}"),
                     (20, 30) => assert!((own - 10.0).abs() < 0.1, "{own}"),
-                    (15, 30) => assert!((own - 15.0).abs() < 0.1 && (late.1 - 15.0).abs() < 0.1, "{own}"),
+                    (15, 30) => assert!((own - 15.0).abs() < 0.1 && late.1 > 12.0, "{own}, {}", late.1),
                     (20, 40) => assert!((own - 20.0).abs() < 0.1, "{own}"),
                     _ => {}
                 }

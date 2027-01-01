@@ -88,6 +88,9 @@ pub fn bits(line: &str) -> Vec<Bit<'_>> {
                     _ => (Bit::Bold(&r[..n]), n + 4),
                 }
             })
+        } else if let Some(r) = rest.strip_prefix('*').filter(|r| !r.starts_with([' ', '*'])) {
+            // (Slanted on the page; here its words alone, with no marks.)
+            r.find('*').filter(|&n| n > 0 && !r[..n].ends_with(' ')).map(|n| (Bit::Text(&r[..n]), n + 2))
         } else if let Some(r) = rest.strip_prefix('`') {
             r.find('`').filter(|&n| n > 0).map(|n| (Bit::Code(&r[..n]), n + 2))
         } else if let Some(r) = rest.strip_prefix('[') {
@@ -153,6 +156,8 @@ mod tests {
             [Bold("Já."), Text(" use "), Code("a=1"), Text(" em "), Link("docs", "https://x.y/z"), Text(", "), Text("aqui")]
         );
         assert_eq!(bits("**[a](https://b)**"), [Link("a", "https://b")]);
+        assert_eq!(bits("now: *Ray traced* and **Simple**"), [Text("now: "), Text("Ray traced"), Text(" and "), Bold("Simple")]);
+        assert_eq!(bits("2 * 3 * 4, 5*"), [Text("2 * 3 * 4, 5*")]);
         assert_eq!(bits("2 ** 3 [x] ` é"), [Text("2 ** 3 [x] ` é")]);
         assert_eq!(bits("[x](file:///c:/a.exe)"), [Text("x")]);
         assert!(bits("").is_empty());

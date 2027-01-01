@@ -5,7 +5,7 @@ use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use windows_sys::Win32::System::Threading::{
-    CreateSemaphoreW, GetCurrentProcess, GetCurrentThread, ReleaseSemaphore, SetProcessAffinityMask, SetThreadPriority, THREAD_PRIORITY_HIGHEST, THREAD_PRIORITY_NORMAL, WaitForSingleObject,
+    CreateSemaphoreW, GetCurrentProcess, GetCurrentThread, INFINITE, ReleaseSemaphore, SetProcessAffinityMask, SetThreadPriority, THREAD_PRIORITY_HIGHEST, THREAD_PRIORITY_NORMAL, WaitForSingleObject,
 };
 
 const BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
@@ -94,6 +94,48 @@ fn a_running_thread_is_not_sent_to_the_end_of_the_line() {
         lock.give();
     });
     assert!(done.load(Ordering::Relaxed));
+    assert_eq!(lock.word.load(Ordering::Relaxed), NOBODY);
+}
+
+/// The lock is given and the wake goes to nobody (as to a sleeper that gets no processor): the others, more
+/// than there are processors, look for themselves and all have it in turn.
+#[test]
+fn sleepers_that_nobody_wakes_find_it_free() {
+    let lock = fresh();
+    let threads = 2 * std::thread::available_parallelism().map_or(8, |n| n.get());
+    let (coming, done) = (AtomicU64::new(0), AtomicU64::new(0));
+    std::thread::scope(|s| {
+        lock.take();
+        for _ in 0..threads {
+            s.spawn(|| {
+                coming.fetch_add(1, Ordering::Relaxed);
+                lock.take();
+                done.fetch_add(1, Ordering::Relaxed);
+                // Given without a wake as well: each finds it by its own clock.
+                assert_eq!(lock.times.swap(0, Ordering::Relaxed), 1);
+                assert_eq!(lock.word.swap(NOBODY, Ordering::Release) >> 32, u64::from(unsafe { GetCurrentThreadId() }));
+            });
+        }
+        while coming.load(Ordering::Relaxed) < threads as u64 || lock.word.load(Ordering::Relaxed) & LOW != AWAITED {
+            std::thread::yield_now();
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(done.load(Ordering::Relaxed), 0, "nobody has it while it is held");
+        assert_eq!(lock.times.swap(0, Ordering::Relaxed), 1);
+        assert_eq!(lock.word.swap(NOBODY, Ordering::Release) & LOW, AWAITED);
+        let since = Instant::now();
+        while done.load(Ordering::Relaxed) < threads as u64 && since.elapsed() < Duration::from_secs(20) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let had_it = done.load(Ordering::Relaxed);
+        // So that a failure ends the test instead of standing still.
+        // SAFETY: the address alone is used.
+        while done.load(Ordering::Relaxed) < threads as u64 {
+            unsafe { WakeByAddressSingle((&raw const lock.word).cast()) };
+            std::thread::yield_now();
+        }
+        assert_eq!(had_it, threads as u64, "sleepers were left behind");
+    });
     assert_eq!(lock.word.load(Ordering::Relaxed), NOBODY);
 }
 

@@ -43,6 +43,8 @@
 //! own picture is presented at once: AMD's swap chain generates the frame
 //! before it and shows both, paced by its own thread, as on Windows.
 
+pub mod vulkan;
+
 use std::ffi::c_void;
 use std::cell::RefCell;
 use std::sync::OnceLock;
@@ -893,10 +895,10 @@ impl Context {
                 constants: std::ptr::null(),
             };
             if fixes.moment {
-                backend.header.next = &mut allocators.header;
+                backend.header().next = &mut allocators.header;
             }
-            let mut over = OverrideVersion { header: Header { kind: ffx::OVERRIDE_VERSION, next: &mut backend.header }, id: pin.unwrap_or(0) };
-            let after: *mut Header = if pin.is_some() { &mut over.header } else { &mut backend.header };
+            let mut over = OverrideVersion { header: Header { kind: ffx::OVERRIDE_VERSION, next: backend.header() }, id: pin.unwrap_or(0) };
+            let after: *mut Header = if pin.is_some() { &mut over.header } else { backend.header() };
             let mut version = CreateVersion { header: Header { kind: ffx::CREATE_FRAMEGENERATION_VERSION, next: after }, version: HEADERS_VERSION };
             let mut desc = CreateDesc {
                 header: Header { kind: ffx::CREATE_FRAMEGENERATION, next: &mut version.header },

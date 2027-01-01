@@ -73,6 +73,8 @@ pub const DLSS: u32 = 1;
 pub const FSR: u32 = 2;
 /// (3 is kept for DittoSR.)
 pub const XESS: u32 = 4;
+/// The title's own at the output's size, where it only smooths edges ("TAA (Native)"): [`OWN`] in all else.
+pub const TAA_NATIVE: u32 = 5;
 /// Asked for: the default ([`ask_upscaler`]).
 const DEFAULT: u32 = u32::MAX;
 
@@ -86,6 +88,9 @@ static ASKED_SCALE: AtomicU32 = AtomicU32::new(0x3F00_0000);
 static TAKEN: AtomicU64 = AtomicU64::new(NOT_TAKEN);
 const NOT_TAKEN: u64 = u64::MAX;
 const UPSCALER_SHIFT: u32 = 32;
+
+/// The title's own upscaler can be given the output's size ([`full_size`] is called from its setting of it).
+static FULL_SIZE_HOOKED: AtomicBool = AtomicBool::new(false);
 
 /// Why DLSS and FSR, by their number less one, cannot answer in this run.
 static MISSING: [OnceLock<String>; 4] = [const { OnceLock::new() }; 4];
@@ -130,8 +135,14 @@ pub(crate) fn name(upscaler: u32) -> &'static str {
         DLSS => "DLSS",
         FSR => "FSR",
         XESS => "XeSS",
+        TAA_NATIVE => "the title's own at full size",
         _ => "the title's own",
     }
+}
+
+/// Whether the title's own upscaler runs, at whichever size, and none of the layer's.
+fn titles_own(upscaler: u32) -> bool {
+    matches!(upscaler, OWN | TAA_NATIVE)
 }
 
 /// The upscaler of what is asked or taken.
@@ -155,7 +166,7 @@ fn asked_upscaler() -> u32 {
 /// is missing and which answers).
 fn chosen(asked: u32, ready: impl Fn(u32) -> bool) -> u32 {
     match asked {
-        OWN => OWN,
+        OWN | TAA_NATIVE => asked,
         DLSS | FSR | XESS if ready(asked) => asked,
         _ => [DLSS, FSR].into_iter().find(|&u| ready(u)).unwrap_or(OWN),
     }
@@ -225,7 +236,8 @@ pub fn scale_waits() -> bool {
 /// which two parts next to each other can give.
 fn same_answer(a: u64, b: u64, output: Option<[u32; 2]>) -> bool {
     let size = |of: u64, [w, h]: [u32; 2]| render_size_at(f32::from_bits(of as u32), w as i32, h as i32);
-    a == b || upscaler_of(a) == upscaler_of(b) && output.is_some_and(|o| size(a, o) == size(b, o))
+    // (At full size whatever part was last asked for.)
+    a == b || upscaler_of(a) == upscaler_of(b) && (upscaler_of(a) == TAA_NATIVE || output.is_some_and(|o| size(a, o) == size(b, o)))
 }
 
 /// More changes may be on their way ([`reset_change_made`]), or the last
@@ -279,11 +291,11 @@ fn held_back(asked: u64, taken: u64, warming: impl Fn(u64) -> bool) -> u64 {
     if anew && warming(asked) { taken } else { asked }
 }
 
-/// Asks for an upscaler: [`OWN`], [`DLSS`] or [`FSR`]; `None` (or any other
+/// Asks for an upscaler: [`OWN`], [`TAA_NATIVE`], [`DLSS`], [`FSR`] or [`XESS`]; `None` (or any other
 /// number) for the default. From any thread, taken at the title's frame
 /// reset (module comment).
 pub fn ask_upscaler(which: Option<u32>) {
-    let which = which.filter(|w| matches!(*w, OWN | DLSS | FSR | XESS)).unwrap_or(DEFAULT);
+    let which = which.filter(|w| matches!(*w, OWN | DLSS | FSR | XESS | TAA_NATIVE)).unwrap_or(DEFAULT);
     ASKED_UPSCALER.store(which, Relaxed);
 }
 
@@ -404,6 +416,10 @@ pub fn status() -> String {
             .unwrap_or_else(|| larp_core::i18n::text("status.not_readied"));
         said.push(larp_core::i18n::format("status.upscaler_missing", &[&name(asked), &why]));
     }
+    if asked == TAA_NATIVE && !FULL_SIZE_HOOKED.load(Relaxed) {
+        said.push(larp_core::i18n::text("status.own_answers").to_owned());
+        return said.join(" ");
+    }
     if asked == XESS && crate::xess::warming() {
         said.push(larp_core::i18n::text("status.xess_readied").to_owned());
         return said.join(" ");
@@ -478,7 +494,7 @@ pub fn render_frame_begins() {
 /// The upscaler that answers as the title was last told, or as asked
 /// before it was told anything (for the settings menu): [`OWN`], [`DLSS`]
 /// or [`FSR`].
-pub(crate) fn upscaler() -> u32 {
+pub fn upscaler() -> u32 {
     upscaler_of(match TAKEN.load(Relaxed) {
         NOT_TAKEN => asked_for(),
         taken => taken,
@@ -488,19 +504,23 @@ pub(crate) fn upscaler() -> u32 {
 /// For the performance panel: [`upscaler`], but [`OWN`] in a run where
 /// neither DLSS nor FSR can answer ([`not_used`]).
 pub(crate) fn told() -> u32 {
-    if NOT_USED.get().is_some() { OWN } else { upscaler() }
+    match upscaler() {
+        TAA_NATIVE => TAA_NATIVE,
+        _ if NOT_USED.get().is_some() => OWN,
+        other => other,
+    }
 }
 
 /// DLSS or FSR answers as the title was last told, or as asked before it
 /// was told anything (for the settings menu).
 pub(crate) fn on() -> bool {
-    upscaler() != OWN
+    !titles_own(upscaler())
 }
 
 /// Whether an external PC upscaler (DLSS, FSR, or DittoSR) is enabled and
 /// ready to answer instead of the title's built-in temporal upscaler.
 pub fn external_active() -> bool {
-    NOT_USED.get().is_none() && upscaler_of(asked_for()) != OWN
+    NOT_USED.get().is_none() && !titles_own(upscaler_of(asked_for()))
 }
 
 /// The title's frame reset is about to set its output and render size, the
@@ -524,7 +544,50 @@ pub fn resetting() {
 /// DLSS or FSR answers in place of the title's own upscaler (for the
 /// detour of its pick): the layer answers the title's FidelityFX path.
 pub fn answers() -> bool {
-    upscaler_of(taken()) != OWN
+    !titles_own(upscaler_of(taken()))
+}
+
+/// The title's own upscaler's setting of its size is hooked ([`full_size`]).
+pub fn full_size_hooked() {
+    FULL_SIZE_HOOKED.store(true, Relaxed);
+}
+
+/// The part of the output the title's own upscaler renders at on the Vulkan layer, where a render size was chosen: as with
+/// one of the layer's. `None`: its own two thirds, as on D3D12.
+pub fn own_part() -> Option<f32> {
+    own_part_of(taken(), UNCHOSEN.load(Relaxed))
+}
+
+/// What [`ASKED_SCALE`] is with no render size chosen, once [`own_takes_parts`] was called; before, nothing is chosen.
+static UNCHOSEN: AtomicU64 = AtomicU64::new(NO_PARTS);
+const NO_PARTS: u64 = u64::MAX;
+
+/// The title's own upscaler takes the render size chosen ([`own_part`]). `chosen`: there is one at the start.
+pub fn own_takes_parts(chosen: bool) {
+    // (A number past an `f32`'s bits: any part is chosen.)
+    UNCHOSEN.store(if chosen { 1 << UPSCALER_SHIFT } else { u64::from(ASKED_SCALE.load(Relaxed)) }, Relaxed);
+}
+
+fn own_part_of(taken: u64, unchosen: u64) -> Option<f32> {
+    let scale = taken as u32;
+    (unchosen != NO_PARTS && upscaler_of(taken) == OWN && u64::from(scale) != unchosen).then(|| f32::from_bits(scale))
+}
+
+/// The title is about to ask its own upscaler for its sizes at an output of `width` x `height`: whether it renders at
+/// that size, by what the title is answered with ([`TAA_NATIVE`]).
+pub fn full_size(width: u32, height: u32) -> bool {
+    static SAID: AtomicU64 = AtomicU64::new(0);
+    let full = upscaler_of(taken()) == TAA_NATIVE;
+    if full || own_part().is_some() {
+        // (For what goes by the render size, [`rendered`]: nothing else tells the output on this path.)
+        ahead::output_is(width as i32, height as i32);
+    }
+    let now = if full { u64::from(width) << 32 | u64::from(height) } else { 0 };
+    if SAID.swap(now, Relaxed) != now {
+        let at = if full { "full size" } else { "the title's own render size" };
+        tracing::info!("upscaler: the title's own (TAA2) at {at}, output {width}x{height}; not sharpened, no frame generation");
+    }
+    full
 }
 
 /// The render size on the path DLSS or FSR answers for an output of `width` x
@@ -542,11 +605,21 @@ pub(crate) fn rendered() -> Option<[u32; 2]> {
         NOT_TAKEN => asked_for(),
         taken => taken,
     };
-    let scale = if upscaler_of(taken) == OWN { 2.0 / 3.0 } else { f32::from_bits(taken as u32) };
-    ahead::output().map(|[w, h]| {
-        let (w, h) = render_size_at(scale, w as i32, h as i32);
-        [w as u32, h as u32]
-    })
+    let own = own_part_of(taken, UNCHOSEN.load(Relaxed)).unwrap_or(2.0 / 3.0);
+    ahead::output().map(|output| rendered_at(taken, FULL_SIZE_HOOKED.load(Relaxed), own, output))
+}
+
+/// [`rendered`] with `taken` answered, at an `output` size; `hooked`: the title's own can be given full size; `own`: the
+/// part it renders at else.
+fn rendered_at(taken: u64, hooked: bool, own: f32, [w, h]: [u32; 2]) -> [u32; 2] {
+    let scale = match upscaler_of(taken) {
+        // The output's own size, not on the grid.
+        TAA_NATIVE if hooked => return [w, h],
+        OWN | TAA_NATIVE => own,
+        _ => f32::from_bits(taken as u32),
+    };
+    let (w, h) = render_size_at(scale, w as i32, h as i32);
+    [w as u32, h as u32]
 }
 
 /// The render size the title is given for an output of `width` x `height` with `part` asked ([`ask_scale`]), for the
@@ -1112,7 +1185,9 @@ pub fn mode_picked(picked: u32, answered: u32) {
     static SAID: AtomicU32 = AtomicU32::new(0);
     // (Asked many times a frame: said where the answer changes.)
     if SAID.load(Relaxed) != answered && SAID.swap(answered, Relaxed) != answered {
-        if answered == PICK_OWN {
+        if answered == PICK_OWN && upscaler() == TAA_NATIVE {
+            // ([`full_size`] says so.)
+        } else if answered == PICK_OWN {
             tracing::info!(picked, "upscaler: the title's own (TAA2) runs, at the title's own render size; not sharpened, no frame generation");
         } else {
             tracing::info!(picked, answered, upscaler = name(upscaler()), "upscaler: the title's FidelityFX path is taken, answered by the layer's upscaler");
@@ -1304,7 +1379,7 @@ pub(crate) fn last_upscale() -> (u64, u32, [u32; 4]) {
 pub fn upscaled_picture() -> Option<(u32, [u32; 4])> {
     let (count, kind, sizes) = last_upscale();
     let taken = TAKEN.load(Relaxed);
-    (count != 0 && taken != NOT_TAKEN && kind != OWN && kind == upscaler_of(taken) && NOT_USED.get().is_none()).then_some((kind, sizes))
+    (count != 0 && taken != NOT_TAKEN && !titles_own(kind) && kind == upscaler_of(taken) && NOT_USED.get().is_none()).then_some((kind, sizes))
 }
 
 /// The jitter passed since the last report: x and y, least and most.
@@ -1398,7 +1473,7 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         return FFX_UNKNOWN_DESCTYPE;
     }
     let upscaler = match upscaler_of(taken()) {
-        OWN => [DLSS, FSR, XESS].into_iter().find(|&u| ready(u)).unwrap_or(DLSS),
+        OWN | TAA_NATIVE => [DLSS, FSR, XESS].into_iter().find(|&u| ready(u)).unwrap_or(DLSS),
         u => u,
     };
     // (Its shaders may be compiled here, by the driver.)
@@ -1849,25 +1924,46 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         return crate::fsr::dispatch(fsr, ctx.flags, desc, reset, title_list);
     }
     if let Some(xess) = &ctx.xess {
+        let asked = crate::xess::Dispatch {
+            color,
+            depth,
+            vectors,
+            exposure,
+            output: out,
+            jitter,
+            vectors_scale: scale,
+            render,
+            upscale,
+            pre_exposure: pre_exposure_passed(pre_exposure),
+            reset,
+        };
+        if let (Some(layer), Some(vulkan)) = (crate::xess::vulkan::layer(), crate::ffx::vulkan()) {
+            if crate::xess::vulkan::dispatch(xess, layer, title_list as usize, &asked).is_err() {
+                return FFX_ERROR;
+            }
+            let (planes, fov) = ([read(desc, 0x19C), read(desc, 0x1A0)], read(desc, 0x1A4));
+            let depth_inverted = ctx.flags & FFX_DEPTH_INVERTED != 0;
+            (vulkan.upscaled)(title_list as usize, [depth as usize, vectors as usize], &|| crate::fsrfg::vulkan::Told {
+                render,
+                vectors_scale: scale,
+                jitter,
+                planes,
+                fov,
+                frame_ms,
+                reset,
+                depth_inverted,
+                vectors_jittered: ctx.flags & FFX_MV_JITTERED != 0,
+                vectors_at_output: ctx.flags & FFX_DISPLAY_RESOLUTION_MV != 0,
+                axes: crate::dlssfg::camera_axes(planes, fov, depth_inverted),
+            });
+            return FFX_OK;
+        }
         let mut code = FFX_ERROR;
         let mut ran = false;
         crate::list::with_state(title_list, |list, state| {
             ran = true;
             // The colour kept for the screen probes' bounce light.
             crate::screenprobes::lit(list, state, color, reset);
-            let asked = crate::xess::Dispatch {
-                color,
-                depth,
-                vectors,
-                exposure,
-                output: out,
-                jitter,
-                vectors_scale: scale,
-                render,
-                upscale,
-                pre_exposure: pre_exposure_passed(pre_exposure),
-                reset,
-            };
             if crate::xess::dispatch(xess, list, state, &asked).is_err() {
                 return;
             }
@@ -1937,7 +2033,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         if exposure.is_none() {
             NO_EXPOSURE.fetch_add(1, Relaxed);
         }
-        let raw = list.list().as_raw();
+        let raw = list.plain_list().as_raw();
         let wanted_render = [ctx.max_render[0].max(render[0]), ctx.max_render[1].max(render[1])];
         // The feature for these sizes, made on this list if it is not yet.
         // NGX's creation records into the list (`make_feature`), failed or
@@ -2331,20 +2427,46 @@ mod held_back_tests {
             } else {
                 OWN
             };
-            for asked in [DEFAULT, OWN, DLSS, FSR, XESS] {
+            for asked in [DEFAULT, OWN, DLSS, FSR, XESS, TAA_NATIVE] {
                 let expected = match asked {
-                    OWN => OWN,
+                    OWN | TAA_NATIVE => asked,
                     DLSS | FSR | XESS if ready(asked) => asked,
                     _ => default,
                 };
                 let answers = chosen(asked, ready);
                 assert_eq!(answers, expected, "asked {asked}, there {there:03b}");
                 for picked in [PICK_OWN, PICK_FIDELITYFX] {
-                    let told = mode_for(picked, true, answers != OWN);
-                    assert_eq!(told == PICK_OWN, expected == OWN, "asked {asked}, there {there:03b}, picked {picked}");
+                    let told = mode_for(picked, true, !titles_own(answers));
+                    assert_eq!(told == PICK_OWN, matches!(expected, OWN | TAA_NATIVE), "asked {asked}, there {there:03b}, picked {picked}");
                 }
             }
         }
+    }
+
+    /// "TAA (Native)" renders at the output's size, to the line; off stays at two thirds, and the part kept for DLSS and
+    /// FSR counts for neither.
+    #[test]
+    fn taa_native_is_the_titles_own_at_the_outputs_size() {
+        let of = |upscaler: u32, scale: f32| u64::from(scale.to_bits()) | u64::from(upscaler) << UPSCALER_SHIFT;
+        for output in [[1280, 720], [1664, 936], [1920, 1080], [2560, 1440], [3840, 2160]] {
+            for part in [0.5, 1.0] {
+                assert_eq!(rendered_at(of(TAA_NATIVE, part), true, 2.0 / 3.0, output), output);
+                assert_eq!(rendered_at(of(TAA_NATIVE, part), false, 2.0 / 3.0, output), rendered_at(of(OWN, part), true, 2.0 / 3.0, output), "no hook");
+            }
+        }
+        assert_eq!(rendered_at(of(OWN, 1.0), true, 2.0 / 3.0, [1920, 1080]), [1280, 720]);
+        // On the Vulkan layer a render size that was chosen is the title's own upscaler's too.
+        let half = of(OWN, 0.5);
+        assert_eq!(own_part_of(half, NO_PARTS), None, "D3D12");
+        assert_eq!(own_part_of(half, u64::from(0.5f32.to_bits())), None, "none was chosen");
+        assert_eq!(own_part_of(half, 1 << UPSCALER_SHIFT), Some(0.5));
+        assert_eq!(own_part_of(of(OWN, 0.75), u64::from(0.5f32.to_bits())), Some(0.75), "chosen while it runs");
+        assert_eq!(own_part_of(of(TAA_NATIVE, 0.75), 1 << UPSCALER_SHIFT), None);
+        assert_eq!(own_part_of(of(FSR, 0.75), 1 << UPSCALER_SHIFT), None);
+        assert_eq!(rendered_at(of(FSR, 1.0), true, 2.0 / 3.0, [1920, 1080]), [1920, 1072]);
+        // A reset between the two, none for a change of the part alone.
+        assert!(!same_answer(of(OWN, 0.5), of(TAA_NATIVE, 0.5), Some([1920, 1080])));
+        assert!(same_answer(of(TAA_NATIVE, 0.5), of(TAA_NATIVE, 1.0), None));
     }
 
     /// XeSS or HelixSR picked in play is answered with once its shaders are made, and

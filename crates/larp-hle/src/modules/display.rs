@@ -59,7 +59,14 @@ type This = *const Object;
 
 /// 1: enabled (HDR10 when `LARP_HDR=1` and the display is in HDR), 2: disabled (SDR).
 extern "system" fn try_enable_hdr(_: This, preference: u32, info: *mut c_void) -> u32 {
-    if let Some([min, max, max_full]) = larp_gpu::hdr::display_info() {
+    // lgx: only if its swapchain will be HDR10. It looks at the window's own screen, which may not be the one the
+    // luminances are read from; usual figures then.
+    let luminances = if super::d3d12x::lgx_chosen() {
+        lgx_gpu::obj::present::hdr10_offered().then(|| larp_gpu::hdr::display_info().unwrap_or([0.001, 1000.0, 1000.0]))
+    } else {
+        larp_gpu::hdr::display_info()
+    };
+    if let Some([min, max, max_full]) = luminances {
         if !info.is_null() {
             // XDisplayHdrModeInfo: { f32 minToneMapLuminance, maxToneMapLuminance, maxFullFrameToneMapLuminance }
             // SAFETY: title-provided out struct of 3 f32s.

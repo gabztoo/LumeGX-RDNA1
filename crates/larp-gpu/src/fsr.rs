@@ -108,7 +108,7 @@ pub fn prepare() -> Result<String, String> {
     PREPARED
         .get_or_init(|| {
             let line = ffx::prepare()?;
-            if ffx::versions(ffx::CREATE_UPSCALE).is_empty() {
+            if ffx::vulkan().is_none() && ffx::versions(ffx::CREATE_UPSCALE).is_empty() {
                 return Err(format!("the FidelityFX runtime offers no upscaler on this device ({line})"));
             }
             Ok(line)
@@ -134,7 +134,8 @@ pub fn version() -> Option<String> {
 /// The runtime's context. Destroyed when the last share goes: the title's
 /// context's, and each host list's that recorded a dispatch of it
 /// ([`crate::host::HostList::hold`]), let go once it has run: the runtime
-/// releases its resources at once.
+/// releases its resources at once. On Vulkan the title's is let go behind
+/// the lists recorded by then ([`Context`]'s drop).
 struct Runtime {
     /// One caller at a time (`crate::ffx::Api`).
     context: Mutex<ffx::Context>,
@@ -161,6 +162,14 @@ impl Drop for Runtime {
 /// The FSR side of a context the title made: the runtime's, if it made one.
 pub(crate) struct Context {
     runtime: Option<Arc<Runtime>>,
+}
+
+impl Drop for Context {
+    fn drop(&mut self) {
+        if let (Some(vulkan), Some(runtime)) = (ffx::vulkan(), self.runtime.take()) {
+            (vulkan.later)(Box::new(move || drop(runtime)));
+        }
+    }
 }
 
 /// Since the start: contexts made and destroyed, and refused.
@@ -250,15 +259,15 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
                 })
         });
     if version.is_some() {
-        backend.header.next = &mut version_desc.header;
+        backend.header().next = &mut version_desc.header;
         if let Some(ref mut ov) = override_desc {
             version_desc.header.next = &mut ov.header;
         }
     } else if let Some(ref mut ov) = override_desc {
-        backend.header.next = &mut ov.header;
+        backend.header().next = &mut ov.header;
     }
     let mut create = CreateUpscale {
-        header: Header { kind: ffx::CREATE_UPSCALE, next: &mut backend.header },
+        header: Header { kind: ffx::CREATE_UPSCALE, next: backend.header() },
         flags: title.flags,
         max_render: title.max_render,
         max_upscale: title.max_upscale,
@@ -268,7 +277,9 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
     // (What the context takes of the card is in no pool of the account:
     // the system's figures around its making say it.)
     let memory = |when| {
-        if let Some(host) = crate::host::host() {
+        if ffx::vulkan().is_none()
+            && let Some(host) = crate::host::host()
+        {
             host.log_video_memory(when);
         }
     };
@@ -363,6 +374,9 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, reset: bo
         SKIPPED.fetch_add(1, Relaxed);
         return ffx::ERROR;
     };
+    if let Some(vulkan) = ffx::vulkan() {
+        return dispatch_on_vulkan(vulkan, api, &runtime, title, ctx_flags, title_list as usize);
+    }
     let mut code = ffx::ERROR;
     let mut ran = false;
     crate::list::with_state(title_list, |list, state| {
@@ -398,7 +412,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, reset: bo
             }
             let mut d = title;
             d.header.next = std::ptr::null_mut();
-            d.command_list = list.list().as_raw();
+            d.command_list = list.plain_list().as_raw();
             for (i, resource) in d.resources.iter_mut().enumerate() {
                 let stated = if moved.iter().any(|m| m.0 == i) { needs(i) } else { title.resources[i].state };
                 *resource = match host[i] {
@@ -478,6 +492,66 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, reset: bo
         SKIPPED.fetch_add(1, Relaxed);
     }
     code
+}
+
+/// The same where the Vulkan layer draws: into the title list's command
+/// buffer, with the card's images of the title's textures.
+fn dispatch_on_vulkan(vulkan: &ffx::Vulkan, api: &ffx::Api, runtime: &Runtime, title: DispatchUpscale, ctx_flags: u32, title_list: usize) -> u32 {
+    let named = title.resources.map(|r| r.resource as usize);
+    let mut result = None;
+    let mut lacks = None;
+    let recorded = (vulkan.record)(title_list, &named, &mut |commands, textures| {
+        lacks = REQUIRED.into_iter().chain([OUTPUT]).find(|&i| textures[i].resource.is_null());
+        if lacks.is_some() {
+            return;
+        }
+        let mut d = title;
+        d.header.next = std::ptr::null_mut();
+        d.command_list = commands;
+        d.resources = *textures;
+        let sharpness = crate::sharpen::strength();
+        (d.sharpen, d.sharpness) = (u8::from(sharpness > 0.0), sharpness);
+        let mut context = runtime.context.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: the runtime's context, a recording command buffer outside a pass and live images in the layouts stated.
+        result = Some(unsafe { (api.dispatch)(&mut *context, &d.header) });
+    });
+    match (recorded, result) {
+        (Ok(()), Some(ffx::OK)) => {
+            EVALUATED.fetch_add(1, Relaxed);
+            let depth_inverted = ctx_flags & DEPTH_INVERTED != 0;
+            (vulkan.upscaled)(title_list, [named[1], named[2]], &|| crate::fsrfg::vulkan::Told {
+                render: title.render,
+                vectors_scale: title.vectors_scale,
+                jitter: title.jitter,
+                planes: title.planes,
+                fov: title.fov,
+                frame_ms: title.frame_ms,
+                reset: title.reset != 0,
+                depth_inverted,
+                vectors_jittered: ctx_flags & MV_JITTERED != 0,
+                vectors_at_output: ctx_flags & DISPLAY_RESOLUTION_MV != 0,
+                axes: crate::dlssfg::camera_axes(title.planes, title.fov, depth_inverted),
+            });
+            ffx::OK
+        }
+        (Ok(()), Some(failed)) => {
+            once_failed("dispatching", failed);
+            failed
+        }
+        (why, _) => {
+            SKIPPED.fetch_add(1, Relaxed);
+            static SAID: AtomicBool = AtomicBool::new(false);
+            if !SAID.swap(true, Relaxed) {
+                tracing::warn!(
+                    why = why.err().unwrap_or("a texture it needs has no image"),
+                    lacks,
+                    "FSR: a dispatch recorded nothing, and the output keeps what it had (colour 0, depth 1, motion vectors 2, output 6; \
+                     said once; counted)"
+                );
+            }
+            ffx::ERROR
+        }
+    }
 }
 
 /// The FSR part of the upscaler's report line (diagnostics builds).

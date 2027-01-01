@@ -16,7 +16,7 @@
 //! Changes put back came out at -0.3 %. It does not see the processor's time, and options that only cost near
 //! water or a mirror are left as not measured.
 //!
-//! The per-value estimates below use separate, direct comparisons from 1.0.16. Missing options are unmeasured.
+//! The per-value estimates below use comparisons from 1.0.16 and 1.0.17. Missing options are unmeasured.
 
 use std::cmp::Ordering;
 
@@ -126,6 +126,9 @@ pub const IMPACTS: &[Impact] = &[
     // docs/plano-fps-i3-10105-rx5700xt.md, "CompararAntiLag": 0.0025 ms a frame for the call itself; what the driver
     // does besides was not told apart, so no end is called the faster one.
     i("antilag2", Low, CPU, Unknown),
+    // Its `about`: loading takes more of the processor while it is late. Measured along one way with and without it on
+    // four cores: a few percent of the frame.
+    i("managed_loading", Low, CPU, Listed(&["off", "on"])),
     // The distance `draw_scale` scales. docs/plano-fps-i3-10105-rx5700xt.md, "Duas rodadas de LOD": 0.5 to 0.25 took
     // some 380 of 5650 draws and 0.7 ms off, so not high.
     i("lod_scale", Medium, CPU_GPU, Rising),
@@ -175,7 +178,8 @@ pub const IMPACTS: &[Impact] = &[
     i("sharpen_intensity", None, &[], Unknown),
 ];
 
-/// 3,263 non-crash logs of 1.0.16, 747 PCs with menu changes. Fit all changes of one
+/// 1.0.16 (747 PCs with changes) and 1.0.17 (752 single sessions with timings and a known
+/// light on 298 PCs). Compare within a run unless changing light. Fit changes of one
 /// setting together with Huber loss, equal initial weight per PC, GPU log ratios or MB.
 /// At least five PCs touching each endpoint and 98% of 3,000 PC resamples connecting them.
 /// Ranges are the central 90% against Native, Off, FSR or Low. Counts are for the fit.
@@ -183,7 +187,9 @@ pub const IMPACTS: &[Impact] = &[
 /// after the last change. Match actual sizes, upscaler and generation unless changing them.
 /// Exclude full cards, limit absolute log draw change to .22, subtract .32 times that
 /// signed change from log time. VRAM from steady menu readings, system for upscaling
-/// and generation, layer for lighting and shadows. Series S only except MVFG.
+/// and generation, layer for shadows. New memory estimates use the system count 12–35 s
+/// after a change less streamed textures and geometry, checked at 8 and 18 s. As before,
+/// offer memory figures on Series S only except for MVFG.
 type Values = &'static [(&'static str, Option<f32>, Option<i32>)];
 
 // 1080p RX 5000. 96 PCs, GPU savings 17–20, 20–24, 22–27, 28–34%.
@@ -203,13 +209,30 @@ const OTHER: Values = &[
     ("performance", Some(0.650), Option::None),
     ("ultra performance", Some(0.569), Option::None),
 ];
-// Radeon 1440p, 18 PCs, 19–30, 29–39, 34–43%. Only three PCs used Ultra Performance.
+// Radeon 1440p. GPU on 19 PCs, 24–29, 31–36, 34–40%. VRAM on 20 PCs, 764–1270,
+// 921–1371, 1005–1476 MB. Too few PCs used Ultra Performance.
 const RADEON_1440: Values = &[
-    ("native", Some(1.0), Option::None),
-    ("quality", Some(0.740), Option::None),
-    ("balanced", Some(0.658), Option::None),
-    ("performance", Some(0.618), Option::None),
+    ("native", Some(1.0), Some(0)),
+    ("quality", Some(0.735), Some(-855)),
+    ("balanced", Some(0.663), Some(-1030)),
+    ("performance", Some(0.629), Some(-1115)),
 ];
+
+/// On RX 5000 at 1080p interpolate GPU time by pixel count between the two measured
+/// modes. In 1.0.17 this got the direction right on 20/20 custom changes (10 PCs),
+/// median absolute log error .028. The two lights had similar slopes. VRAM did not fit.
+fn render_time(text: &str) -> Option<f32> {
+    let choice = |name: &str| crate::settings::RENDER_SCALE.iter().find(|c| c.text == name).map(|c| c.value.powi(2));
+    let area = choice(text)?;
+    for pair in RX5000.windows(2) {
+        let [(large, Some(high), _), (small, Some(low), _)] = pair else { continue };
+        let (a, b) = (choice(large)?, choice(small)?);
+        if (b..=a).contains(&area) {
+            return Some(low + (high - low) * ((area - b) / (a - b)) as f32);
+        }
+    }
+    Option::None
+}
 
 /// Relative to the set value. The caller excludes unknown cards and NVIDIA at 1440p.
 pub fn logged(key: &str, value: &str, base: &str, output: (u32, u32), rx5000: bool) -> (Option<i32>, Option<i32>) {
@@ -218,6 +241,12 @@ pub fn logged(key: &str, value: &str, base: &str, output: (u32, u32), rx5000: bo
         return missing;
     }
     let table: Values = match (key, output, rx5000) {
+        // (The two lights have no figure: the logs are of 1.0.17, and the ray-traced one costs less since.)
+        ("upscaler_mode", (1920, 1080), true) if value.ends_with('%') || base.ends_with('%') => {
+            let gpu = render_time(value).zip(render_time(base)).map(|(x, y)| ((x / y - 1.0) * 100.0).round() as i32);
+            // A small step can be below the error of the interpolation.
+            return (gpu.filter(|n| n.abs() >= 3), Option::None);
+        }
         ("upscaler_mode", (1920, 1080), true) => RX5000,
         ("upscaler_mode", (1920, 1080), false) => {
             // This particular difference crosses zero (−6.0 to +0.8%).
@@ -229,6 +258,9 @@ pub fn logged(key: &str, value: &str, base: &str, output: (u32, u32), rx5000: bo
         ("upscaler_mode", (2560, 1440), _) => RADEON_1440,
         // FSR 2x. 22 PCs, +9.6 to +16%. 30 PCs with confirmed FSR dispatch, +202 to +227 MB.
         ("frame_generation", (1920, 1080), true) if base == "off" && value == "2x" => return (Some(13), Some(215)),
+        // FSR Auto 60. GPU +12–17% (26 PCs, 5 using this target), memory +201–410 MB
+        // (44 PCs, 6 using it). Only 1.0.17 has FSR Auto. Other targets lack coverage.
+        ("frame_generation", (1920, 1080), true) if base == "off" && value == "auto 60" => return (Some(14), Some(275)),
         // MVFG, including fractional changes in the fit. RX 5000 time, 37 PCs,
         // 3x +10–26%, 4x +13–29%, Auto 60 +6–21%. Memory across cards, 26 PCs,
         // +86–149, +88–154, +98–164, +78–146 and +103–172 MB respectively.
@@ -237,6 +269,8 @@ pub fn logged(key: &str, value: &str, base: &str, output: (u32, u32), rx5000: bo
             "3x" => (rx5000.then_some(15), Some(120)),
             "4x" => (rx5000.then_some(19), Some(130)),
             "auto 30" => (Option::None, Some(115)),
+            // 43 PCs, 9 at Auto 40. +41–146 MB. GPU crosses zero with closer draw counts.
+            "auto 40" if rx5000 => (Option::None, Some(110)),
             "auto 60" => (rx5000.then_some(13), Some(145)),
             _ => missing,
         },
@@ -377,7 +411,9 @@ mod tests {
         let missing = (Option::None, Option::None);
         assert_eq!(mode("quality", "native", full, true), (Some(-19), Some(-470)));
         assert_eq!(mode("native", "quality", full, true), (Some(23), Some(470)));
-        assert_eq!(mode("balanced", "quality", (2560, 1440), false), (Some(-11), Option::None));
+        assert_eq!(mode("balanced", "quality", (2560, 1440), false), (Some(-10), Some(-175)));
+        assert_eq!(mode("performance", "native", (2560, 1440), true), (Some(-37), Some(-1115)));
+        assert_eq!(mode("ultra performance", "native", (2560, 1440), true), missing);
         assert_eq!(mode("quality", "native", full, false), (Some(-25), Option::None));
         for output in [(3840, 2160), (2560, 1080), (2560, 900), (1664, 936), (1280, 720), (0, 0)] {
             assert_eq!(mode("quality", "native", output, true), missing);
@@ -390,6 +426,25 @@ mod tests {
         assert_eq!(logged("mvfg", "2x", "off", full, true), (Option::None, Some(110)));
         assert_eq!(logged("mvfg", "4x", "off", full, true), (Some(19), Some(130)));
         assert_eq!(logged("frame_generation", "3x", "off", full, true), missing);
+    }
+
+    #[test]
+    fn the_light_custom_sizes_and_targets_only_have_supported_figures() {
+        let full = (1920, 1080);
+        let missing = (Option::None, Option::None);
+        assert_eq!(logged("lighting", "simple", "normal", full, true), missing);
+        assert_eq!(logged("frame_generation", "auto 60", "off", full, true), (Some(14), Some(275)));
+        assert_eq!(logged("frame_generation", "auto 40", "off", full, true), missing);
+        assert_eq!(logged("mvfg", "auto 40", "off", full, true), (Option::None, Some(110)));
+        assert_eq!(logged("mvfg", "auto 40", "off", full, false), missing);
+        let size = |v, b| logged("upscaler_mode", v, b, full, true);
+        assert_eq!(size("80%", "native"), (Some(-12), Option::None));
+        assert_eq!(size("native", "80%"), (Some(14), Option::None));
+        assert_eq!(size("80%", "81%"), missing);
+        assert_eq!(size("32%", "native"), missing);
+        assert_eq!(logged("upscaler_mode", "80%", "native", full, false), missing);
+        let times: Vec<_> = crate::settings::RENDER_SCALE.iter().map(|c| render_time(c.text).unwrap()).collect();
+        assert!(times.windows(2).all(|w| w[0] > w[1]));
     }
 
     #[test]

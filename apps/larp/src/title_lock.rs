@@ -17,13 +17,19 @@
 //! with somebody asleep for it. A free lock is always the same word, so it can be taken by one
 //! exchange by any of them. The semaphore at +8 is not used any more.
 //!
-//! `LARP_TITLE_LOCK=1`: on. Not set: the title's own.
+//! A giver wakes one sleeper, and where all processors are busy that one has to wait for its turn while the
+//! lock is free and the others sleep on. So nobody sleeps longer than about a millisecond (`LOOK_AGAIN_MS`)
+//! before it looks for itself: the thread that mixes the sound has the highest priority of the title's, gets a
+//! processor at once and must not be left to a job worker's turn.
+//!
+//! Not set: on with `FEW_PROCESSORS` or fewer for this process. `LARP_TITLE_LOCK=1`: on whatever the
+//! processor; `0`: the title's own.
 
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::Instant;
 
 use larp_game::hooks::TitleLock;
-use windows_sys::Win32::System::Threading::{GetCurrentThreadId, INFINITE, WaitOnAddress, WakeByAddressSingle};
+use windows_sys::Win32::System::Threading::{GetCurrentThreadId, WaitOnAddress, WakeByAddressSingle};
 
 /// A lock as the title lays it out.
 #[repr(C)]
@@ -45,6 +51,12 @@ const LOW: u64 = 0xFFFF_FFFF;
 /// At most this many looks before a thread sleeps: longer than the title holds its heap's lock, and
 /// far shorter than a sleep.
 const MOST_LOOKS: u32 = 100;
+
+/// The longest sleep before a thread looks for itself (the process asks Windows for 1 ms clocks at its start).
+const LOOK_AGAIN_MS: u32 = 1;
+
+/// With this many hardware threads or fewer for the process, the title's workers keep each other off them.
+const FEW_PROCESSORS: usize = 8;
 
 impl Lock {
     fn take(&self) {
@@ -75,10 +87,17 @@ impl Lock {
         let mut now = self.look();
         // One that has not slept leaves nobody behind that it knows of.
         let mut mine = me | HELD;
+        let mut slept_from = None;
         loop {
             if now == NOBODY {
                 match self.word.compare_exchange(NOBODY, mine, Ordering::Acquire, Ordering::Relaxed) {
-                    Ok(_) => return self.times.store(1, Ordering::Relaxed),
+                    Ok(_) => {
+                        self.times.store(1, Ordering::Relaxed);
+                        if let Some(since) = slept_from {
+                            SLEPT.count(since);
+                        }
+                        return;
+                    }
                     Err(other) => {
                         now = other;
                         continue;
@@ -92,13 +111,15 @@ impl Lock {
                 now = other;
                 continue;
             }
-            let since = Instant::now();
+            slept_from.get_or_insert_with(Instant::now);
             // SAFETY: the lock's word and a value to compare it with, eight bytes each.
-            unsafe { WaitOnAddress((&raw const self.word).cast(), (&raw const awaited).cast(), 8, INFINITE) };
-            SLEPT.count(since);
+            let woken = unsafe { WaitOnAddress((&raw const self.word).cast(), (&raw const awaited).cast(), 8, LOOK_AGAIN_MS) } != 0;
             // Others may still sleep: whoever slept takes it as awaited, so that its giver wakes one.
             mine = me | AWAITED;
             now = self.look();
+            if !woken && now == NOBODY {
+                SLEPT.by_itself.fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
 
@@ -113,16 +134,23 @@ impl Lock {
     }
 }
 
-/// Sleeps since the last line, their microseconds together and the longest; when the line was.
+/// Since the last line: how often a thread had to sleep until it had a lock, the microseconds from its first sleep
+/// until then, together and the longest, and how often one that nobody woke found the lock free; when the line was.
 struct Slept {
     times: AtomicU64,
     us: AtomicU64,
     longest_us: AtomicU64,
+    by_itself: AtomicU64,
     line_at_ms: AtomicU64,
 }
 
-static SLEPT: Slept =
-    Slept { times: AtomicU64::new(0), us: AtomicU64::new(0), longest_us: AtomicU64::new(0), line_at_ms: AtomicU64::new(0) };
+static SLEPT: Slept = Slept {
+    times: AtomicU64::new(0),
+    us: AtomicU64::new(0),
+    longest_us: AtomicU64::new(0),
+    by_itself: AtomicU64::new(0),
+    line_at_ms: AtomicU64::new(0),
+};
 
 impl Slept {
     fn count(&self, since: Instant) {
@@ -142,11 +170,12 @@ impl Slept {
         }
         let take = |of: &AtomicU64| of.swap(0, Ordering::Relaxed);
         tracing::info!(
-            "the title's own locks (LARP_TITLE_LOCK=1), in {} s: {} sleeps for one, {} ms together, {} ms at most",
+            "the title's own locks (LARP_TITLE_LOCK), in {} s: {} waits asleep for one, {} ms together, {} ms at most; {} times one that nobody woke found it free",
             (now - last) / 1000,
             take(&self.times),
             take(&self.us) / 1000,
-            take(&self.longest_us) / 1000
+            take(&self.longest_us) / 1000,
+            take(&self.by_itself)
         );
     }
 }
@@ -184,19 +213,22 @@ extern "system" fn give_made(at: usize) {
     }
 }
 
-/// Puts the functions above in place of the title's, if asked for and if it is a build we have them
-/// for. Call before the title runs.
+/// Puts the functions above in place of the title's, on a processor with few threads or if asked for, and if it is
+/// a build we have them for. Call before the title runs.
 pub fn install(blake3_hex: &str, base: usize) {
-    if !larp_core::switch::on_or("LARP_TITLE_LOCK", false) {
+    let processors = larp_gpu::threadpol::usable_processors();
+    if !larp_core::switch::on_or("LARP_TITLE_LOCK", processors <= FEW_PROCESSORS) {
         return;
     }
     let Some(of) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.title_lock.as_ref()) else {
-        tracing::warn!("hook: LARP_TITLE_LOCK=1 has nothing to do: the lock of this build is not known");
+        if larp_core::switch::is_set("LARP_TITLE_LOCK") {
+            tracing::warn!("hook: LARP_TITLE_LOCK has nothing to do: the lock of this build is not known");
+        }
         return;
     };
     // SAFETY: the table is for this exact image (its hash), mapped at `base`; no title code runs yet.
     match unsafe { place(of, base) } {
-        Ok(()) => tracing::info!("hook: the title's own lock goes to a thread that runs, not to the next in line (LARP_TITLE_LOCK=1)"),
+        Ok(()) => tracing::info!("hook: the title's own lock goes to a thread that runs, not to the next in line ({processors} hardware threads; LARP_TITLE_LOCK=0 leaves it as it was)"),
         Err(e) => tracing::warn!("hook: the title's own lock stays as it is: {e}"),
     }
 }

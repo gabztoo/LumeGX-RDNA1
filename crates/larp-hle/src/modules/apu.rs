@@ -164,6 +164,8 @@ struct State {
     ready: usize,
     commands: u32,
     dequeued: u32,
+    /// The title's mixer, which asks for the count of results once in each pass.
+    mixer: super::mixer::Clock,
 }
 
 /// The place of a command's result.
@@ -280,6 +282,11 @@ fn lock(c: &Connection) -> std::sync::MutexGuard<'_, State> {
     c.state.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// The same in a call of the title's: a wait is counted ([`super::mixer`]).
+fn lock_for_title(c: &Connection) -> std::sync::MutexGuard<'_, State> {
+    super::mixer::lock(&c.state)
+}
+
 pub extern "system" fn XApuConnect(
     input: *const ConnectInput,
     output: *mut ConnectOutput,
@@ -351,6 +358,7 @@ pub extern "system" fn XApuConnect(
             ready: 0,
             commands: 0,
             dequeued: 0,
+            mixer: super::mixer::Clock::default(),
         }),
     });
     // SAFETY: checked non-null.
@@ -419,7 +427,7 @@ pub extern "system" fn XApuEnqueueCommand(
         _ => return INVALID_COMMAND,
     };
     let threads = decoders();
-    let mut state = lock(connection);
+    let mut state = lock_for_title(connection);
     if state.queued[stream] >= connection.per_stream {
         return QUEUE_FULL;
     }
@@ -892,7 +900,7 @@ pub extern "system" fn XApuDequeueResult(handle: *mut Connection, out: *mut ApuR
         return E_INVALIDARG;
     }
     // SAFETY: a connection from `XApuConnect`.
-    let mut state = lock(unsafe { &*handle });
+    let mut state = lock_for_title(unsafe { &*handle });
     if state.ready == 0 {
         return PENDING_RESULTS;
     }
@@ -913,7 +921,8 @@ pub extern "system" fn XApuGetResultCount(handle: *mut Connection, total: *mut u
         return 0;
     }
     // SAFETY: a connection from `XApuConnect`.
-    let state = lock(unsafe { &*handle });
+    let mut state = lock_for_title(unsafe { &*handle });
+    state.mixer.pass();
     if !total.is_null() {
         // SAFETY: optional out parameter.
         unsafe { total.write(state.dequeued) };
@@ -1018,7 +1027,7 @@ mod tests {
     #[test]
     fn results_wait_for_the_ones_before_them() {
         let of = |n: u32| blank(&id(PROCESS, n));
-        let mut s = State { queued: vec![0; 3], thread: vec![None; 3], streams_of: Vec::new(), results: VecDeque::new(), ready: 0, commands: 3, dequeued: 0 };
+        let mut s = State { queued: vec![0; 3], thread: vec![None; 3], streams_of: Vec::new(), results: VecDeque::new(), ready: 0, commands: 3, dequeued: 0, mixer: Default::default() };
         s.results.extend([false, false, true].map(|signal| Slot { result: None, signal }));
         assert!(!s.done(2, of(2)), "the last one first: nothing to take yet");
         assert_eq!(s.ready, 0);
@@ -1027,7 +1036,7 @@ mod tests {
         assert!(s.done(1, of(1)), "now the one it was asked for can be taken");
         assert_eq!(s.ready, 3);
         // Numbers go on past where they wrap.
-        let mut s = State { queued: vec![0; 1], thread: vec![None; 1], streams_of: Vec::new(), results: VecDeque::new(), ready: 0, commands: 1, dequeued: u32::MAX };
+        let mut s = State { queued: vec![0; 1], thread: vec![None; 1], streams_of: Vec::new(), results: VecDeque::new(), ready: 0, commands: 1, dequeued: u32::MAX, mixer: Default::default() };
         s.results.extend([true, true].map(|signal| Slot { result: None, signal }));
         assert!(!s.done(0, of(0)) && s.done(u32::MAX, of(0)) && s.ready == 2);
     }

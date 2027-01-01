@@ -412,12 +412,21 @@ pub extern "system" fn CreateThread(
 ) -> *mut c_void {
     let create = host!("kernel32.dll", "CreateThread": extern "system" fn(*const c_void, usize, *const c_void, *mut c_void, u32, *mut u32) -> *mut c_void);
     if bound_to().is_none() {
-        return create(attributes, stack, start, parameter, flags, id);
+        let thread = create(attributes, stack, start, parameter, flags, id);
+        // (The title's own start routine begins suspended, so its parameter is there still; that of
+        // another is not looked at.)
+        if !thread.is_null() && flags & CREATE_SUSPENDED != 0 {
+            // SAFETY: the title's new thread and what it gave it.
+            unsafe { larp_gpu::threadpol::streaming::created(start as usize, parameter, thread) };
+        }
+        return thread;
     }
     let thread = create(attributes, stack, start, parameter, flags | CREATE_SUSPENDED, id);
     if thread.is_null() {
         return thread;
     }
+    // SAFETY: as above; suspended here in any case.
+    unsafe { larp_gpu::threadpol::streaming::created(start as usize, parameter, thread) };
     bind(thread, Side::Title);
     if flags & CREATE_SUSPENDED == 0 {
         host!("kernel32.dll", "ResumeThread": extern "system" fn(*mut c_void) -> u32)(thread);

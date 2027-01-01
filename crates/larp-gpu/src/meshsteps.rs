@@ -160,6 +160,33 @@ names! { Ctr, CTR_NAMES, NC,
     R_TARGETS = "flush reason: render targets set",
     R_STATE_CHANGE = "flush reason: a viewport, scissor, blend, stencil or depth bounds change",
     R_DIRECT = "flush reason: a direct mesh dispatch that could not join",
+    ORDER_CHANGES = "flush compute: times the program changes, in the order gathered",
+    ORDER_PROGRAMS = "flush compute: programs, each once a batch (the changes if sorted)",
+    // (These in a diagnostics build only.)
+    CUT_BARRIER = "cuts: barrier calls of the title's that found a batch open",
+    CUT_BARRIER_NOTHING = "  of those, calls that then recorded nothing",
+    CUT_BARRIER_ITEMS = "  the items gathered at those",
+    CUT_TARGETS = "cuts: render targets set while a batch was open",
+    CUT_TARGETS_SAME = "  of those, the targets set already",
+    CUT_TARGETS_ITEMS = "  the items gathered at those",
+}
+
+/// How often the compute half of a batch changes its program as it is, and if its items were sorted by it (the first one's
+/// counted in both): `programs`, each item's in the order gathered.
+pub(crate) fn program_changes(programs: &[usize]) -> (u64, u64) {
+    let changes = programs.iter().enumerate().filter(|&(k, p)| k == 0 || programs[k - 1] != *p).count();
+    let mut each = programs.to_vec();
+    each.sort_unstable();
+    each.dedup();
+    (changes as u64, each.len() as u64)
+}
+
+#[cfg(test)]
+#[test]
+fn a_batch_sorted_by_program_changes_it_once_for_each() {
+    assert_eq!(program_changes(&[]), (0, 0));
+    assert_eq!(program_changes(&[5, 5, 5]), (1, 1));
+    assert_eq!(program_changes(&[5, 7, 5, 7, 7, 9]), (5, 3));
 }
 
 /// Why a flush happens, as a [`Ctr`] of the `R_*` ones.

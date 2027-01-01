@@ -1,0 +1,23 @@
+[package]
+name = "lgx-gpu-common"
+description = "What every render layer shares: the console object header, root signature serialization, console model, thread policy, host capabilities."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+larp-core.workspace = true
+larp-tracy.workspace = true
+tracing.workspace = true
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Diagnostics_Debug", "Win32_System_LibraryLoader", "Win32_System_SystemInformation", "Win32_System_Threading"] }
+
+windows = { workspace = true, features = ["Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D12", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common"] }
+
+[features]
+# Debug-level logs and debugging switches.
+diagnostics = []
+
+[lints]
+workspace = true

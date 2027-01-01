@@ -25,9 +25,12 @@
 //!   priority the system also brings back by itself, in 3 to 5 s;
 //! - **asked, not assumed** ([`Probe`]): the card copies some MB out of the
 //!   new heap and times it against a buffer of its own memory and one of the
-//!   PC's. A heap in the PC's memory is kept and said: made again, with the
+//!   PC's. On a full card a heap in the PC's memory is kept and said: made again, with the
 //!   streamed textures evicted, it lay there again in each of 37 cases on an
-//!   RX 5700 XT, for a pause of 0.4 to 1.3 s ([`makes_most`]). An earlier
+//!   RX 5700 XT, for a pause of 0.4 to 1.3 s ([`makes_most`]). With room on the card for two of
+//!   them another is made while the bad one is still held ([`mend`]), for up to 5 s at the first
+//!   pool of a start, behind the loading picture: some starts on that card had their
+//!   first pool there with 5 GB free, and ran at 4 fps to their end. An earlier
 //!   placement's heap is taken again only if it is not there ([`keeps`]). Where the two known ones are read alike,
 //!   or the PC's far below what it was read at before ([`Bus`]), the check is blind: it
 //!   says so, and nothing is made again or moved on its word;
@@ -45,10 +48,11 @@
 //! and by [`draw_in`] with every queue run dry and none sent to.
 //! (1.0.12 and 1.0.13 read it once a second in play too.)
 //!
-//! A heap the system moves to the PC's memory while the card has room is so
-//! not moved back in play: slow frames then are only said ([`Act::Doubt`]).
+//! A heap the system moves to the PC's memory in play while the card has room is so
+//! not moved back: slow frames then are only said ([`Act::Doubt`]).
 //! It is at the title's next frame reset, with nothing in it: [`keeps`]
-//! refuses it, and a new one is made ([`make`]).
+//! refuses it, and a new one is made ([`make`]). One that was seen there as it was made is:
+//! frames of over 100 ms are enough then, full card or not, whatever they were before.
 //!
 //! **No list reads what is evicted.** Every submission of the layer's passes
 //! [`entering`], which holds [`GATE`] shared while the lists are handed over
@@ -478,6 +482,56 @@ fn create(host: &Host, desc: &D3D12_HEAP_DESC) -> windows::core::Result<ID3D12He
     heap.ok_or_else(windows::core::Error::empty)
 }
 
+/// What becomes of a heap found in the PC's memory as it was made, with nothing in it yet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mend {
+    /// It serves as it is.
+    Keep,
+    /// Another is made while it is held: the new one cannot get the same place.
+    Beside,
+    /// It goes first, and what may be evicted with it; then another is made.
+    After,
+}
+
+/// The most heaps made in all with room for one beside another, two of them alive at once.
+const MEND_MAKES: u32 = 3;
+/// How long such a pool is made again, the first of a start and one of a frame reset: the first
+/// is made behind the loading picture, before anybody plays.
+const MEND_FIRST: Duration = Duration::from_secs(5);
+const MEND_LATER: Duration = Duration::from_millis(800);
+
+/// `makes` heaps made in `spent`, the last in the PC's memory; `room`: the card and the PC have
+/// room for one more beside it; `most`: [`makes_most`].
+fn mend(makes: u32, spent: Duration, room: bool, first: bool, most: u32) -> Mend {
+    if room && makes < MEND_MAKES && spent < mend_for(first) {
+        Mend::Beside
+    } else if !room && makes < most {
+        Mend::After
+    } else {
+        Mend::Keep
+    }
+}
+
+fn mend_for(first: bool) -> Duration {
+    if first { MEND_FIRST } else { MEND_LATER }
+}
+
+/// What is rested before the make after `makes`, `None` if no time is left for it: the second comes at once.
+fn mend_rest(makes: u32, spent: Duration, first: bool) -> Option<Duration> {
+    let rest = if makes < 2 { Duration::ZERO } else { mend_for(first) / 4 };
+    (spent + rest < mend_for(first)).then_some(rest)
+}
+
+/// Whether the card has room for `size` more by its budget, and the PC for its commit.
+fn room_beside(host: &Host, size: u64) -> bool {
+    let own = host.video_memory_groups().map_or([0; 4], |g| g[0]);
+    fits_beside(own[0], own[1], size) && crate::shortmem::leaves_room(size)
+}
+
+fn fits_beside(budget: u64, used: u64, size: u64) -> bool {
+    budget != 0 && used + size <= target(budget)
+}
+
 /// [`make`]: the first heap `ranked` before it is placed (the later ones always are), made `most` times
 /// at the most, `movable` what may be evicted for a second.
 fn make_seated(
@@ -495,31 +549,104 @@ fn make_seated(
         }
         heap
     };
+    let created = std::cell::Cell::new(Duration::ZERO);
     let placed_ranked = || -> windows::core::Result<ID3D12Heap> {
         let desc = D3D12_HEAP_DESC { Flags: desc.Flags | D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT, ..*desc };
+        let start = Instant::now();
         let heap = rank(create(host, &desc)?);
+        created.set(start.elapsed());
         // SAFETY: a live heap.
         unsafe { host.device.MakeResident(&pages(std::slice::from_ref(&heap))) }?;
         Ok(heap)
     };
+    let first = crate::regions::pool_placements() <= 1;
+    let moved = || crate::demoted::now().map_or(-1, |bytes| (bytes / MB) as i64);
     let (mut makes, mut evicted) = (0, 0);
-    let (seat, at, rates) = loop {
-        makes += 1;
+    let mut refused = None;
+    let mut one = |makes: u32| -> windows::core::Result<(Seat, Option<bool>, String)> {
+        let (moved_before, start) = (moved(), Instant::now());
+        created.set(Duration::ZERO);
         let heap = if ranked || makes > 1 { placed_ranked() } else { create(host, desc).map(rank) };
-        let seat = Seat::new(host, heap.or_else(|_| create(host, desc).map(rank))?);
+        let mut placed = start.elapsed();
+        let mut plain = Duration::ZERO;
+        let heap = heap.or_else(|e| {
+            refused = Some(e);
+            let heap = create(host, desc).map(rank);
+            plain = start.elapsed() - placed;
+            placed += plain;
+            heap
+        })?;
+        let seat = Seat::new(host, heap);
         let (at, rates) = asked_about(host, &seat);
-        if at != Some(false) || makes >= most {
-            break (seat, at, rates);
+        if at != Some(true) {
+            // (Not the last word on the pool: that is the line below.)
+            tracing::info!(
+                makes,
+                first,
+                moved_mb = moved(),
+                moved_mb_before = moved_before,
+                create_ms = created.get().as_millis() as u64,
+                resident_ms = (placed - created.get() - plain).as_millis() as u64,
+                plain_ms = plain.as_millis() as u64,
+                asked_ms = (start.elapsed() - placed).as_millis() as u64,
+                "alias pool: make {makes} of {} MB, not the last word: {}{rates} (LARP_POOL_SEAT)",
+                desc.SizeInBytes / MB,
+                if at.is_none() { "not told" } else { "not on the card" },
+            );
         }
-        // (Nothing lies in it yet.)
-        drop(seat);
-        if makes == 1 {
-            let (away, _, mb) = evict(host, movable());
-            evicted = if away { mb } else { 0 };
-        }
+        Ok((seat, at, rates))
     };
+    // (Nothing lies in a heap that goes here; the check's list may read it still.)
+    let let_go = |seat: Seat| {
+        let mut state = lock(&STATE);
+        state.read.push(seat);
+        state.let_read_go();
+    };
+    makes += 1;
+    let (mut seat, mut at, mut rates) = one(makes)?;
+    while at == Some(false) {
+        match mend(makes, start.elapsed(), room_beside(host, desc.SizeInBytes), first, most) {
+            Mend::Keep => break,
+            Mend::Beside => {
+                let Some(rest) = mend_rest(makes, start.elapsed(), first) else { break };
+                std::thread::sleep(rest);
+                // (As it is after the rest; and no third heap while the check's list may hold a second.)
+                let gone = {
+                    let mut state = lock(&STATE);
+                    state.let_read_go();
+                    state.read.is_empty()
+                };
+                if !gone || mend(makes, start.elapsed(), room_beside(host, desc.SizeInBytes), first, most) != Mend::Beside {
+                    break;
+                }
+                makes += 1;
+                // (The PC's refusal of one more leaves the one there is.)
+                let Ok(made) = one(makes) else { break };
+                if made.1 == Some(true) {
+                    let_go(std::mem::replace(&mut seat, made.0));
+                    (at, rates) = (made.1, made.2);
+                } else {
+                    // (One not seen on the card is no better than the one known to lie wrong, which is looked after.)
+                    let_go(made.0);
+                }
+            }
+            Mend::After => {
+                let_go(seat);
+                if makes == 1 {
+                    let (away, _, mb) = evict(host, movable());
+                    evicted = if away { mb } else { 0 };
+                }
+                makes += 1;
+                (seat, at, rates) = one(makes)?;
+            }
+        }
+    }
+    if let Some(e) = &refused {
+        tracing::warn!(error = %e, "alias pool: a heap ranked before it is placed was refused, and made plainly instead");
+    }
     tracing::info!(
         makes,
+        first,
         evicted_mb = evicted,
         ms = start.elapsed().as_millis() as u64,
         "alias pool: its new heap of {} MB lies in {}{rates} (LARP_POOL_SEAT)",
@@ -527,7 +654,9 @@ fn make_seated(
         place(at),
     );
     let heap = seat.heap.clone();
-    lock(&STATE).pool.push(seat);
+    let mut state = lock(&STATE);
+    state.watch.placed(Instant::now(), at);
+    state.pool.push(seat);
     Ok(heap)
 }
 
@@ -611,6 +740,13 @@ pub(crate) fn frame(us: u32) {
     let Some(host) = crate::host::host().filter(|h| on(h)) else { return };
     let Some([own, _]) = host.video_memory_groups() else { return };
     let full = own[0] != 0 && own[1] > own[0] / 100 * 80;
+    if state.watch.misplaced {
+        // (Nothing of the whole process: then nothing of the pool.)
+        if crate::demoted::now() == Some(0) {
+            state.watch.misplaced = false;
+            tracing::info!("alias pool: Windows has moved all of it to the card's memory by itself (LARP_POOL_SEAT)");
+        }
+    }
     let median = state.watch.median();
     let act = state.watch.looked(now, full);
     let mut done = None;
@@ -619,7 +755,8 @@ pub(crate) fn frame(us: u32) {
         drop(held);
         let start = Instant::now();
         crate::host::settle_for_fence();
-        let heaps = crate::texheap::movable_heaps();
+        // (With room on the card nothing is in the pool's way.)
+        let heaps = if full { crate::texheap::movable_heaps() } else { Vec::new() };
         let mb = bytes(&heaps) / MB;
         let gate = GATE.write().unwrap_or_else(|e| e.into_inner());
         held = lock(&STATE);
@@ -701,6 +838,8 @@ struct Watch {
     seats: u32,
     /// The last seating left the pool in the PC's memory.
     away: bool,
+    /// A heap of the pool was seen in the PC's memory as it was made, and not since on the card.
+    misplaced: bool,
     /// Looks in a row with slow frames on a card with room; past two it was said.
     doubts: u32,
 }
@@ -722,6 +861,10 @@ fn look_for() -> Duration {
 }
 
 const SAY_AFTER: Duration = Duration::from_secs(5);
+/// A frame this long, in ms, with a pool known to lie in the PC's memory: that is why.
+const FAR: f64 = 100.0;
+/// After a seating that did not help such a pool, times the seatings so far.
+const AGAIN_AFTER: Duration = Duration::from_secs(10);
 /// The most times one reset's pool is seated again: each is a hitch of up to a second or two.
 const SEATS: u32 = 3;
 
@@ -736,6 +879,7 @@ impl Watch {
         bad: 0,
         seats: 0,
         away: false,
+        misplaced: false,
         doubts: 0,
     };
 
@@ -773,20 +917,38 @@ impl Watch {
         self.last.len() >= 5 && self.before > 0.0 && self.median() > (self.before * 2.5).max(self.before + 50.0)
     }
 
+    /// A heap of the pool was made or taken again, and lies there by the check. The first pool of a
+    /// start has no reset before it: the looks begin here where it lies wrong.
+    fn placed(&mut self, now: Instant, on_card: Option<bool>) {
+        if on_card == Some(false) {
+            self.misplaced = true;
+            self.from.get_or_insert(now);
+            self.next.get_or_insert(now + LOOK_EVERY);
+        }
+    }
+
+    /// Whether the frames are as long as with the pool in the PC's memory, where it is known to lie.
+    fn far(&self) -> bool {
+        self.misplaced && self.last.len() >= 5 && self.median() > FAR
+    }
+
     /// A look: `full` whether the card's memory is nearly full.
     fn looked(&mut self, now: Instant, full: bool) -> Act {
         let Some(from) = self.from else { return Act::Nothing };
-        self.next = (now - from < look_for()).then(|| now + LOOK_EVERY);
-        let bad = full && self.slow();
+        // (A pool that lies wrong is looked at until it is right or was tried for: the menu runs well
+        // with it, and the world may come minutes later.)
+        let wrong = self.misplaced && self.seats < SEATS;
+        self.next = (now - from < look_for() || wrong).then(|| now + LOOK_EVERY);
+        let bad = self.far() || full && self.slow();
         self.bad = if bad { self.bad + 1 } else { 0 };
         self.good = !bad;
         // (Slow frames may have another reason: tried for again only where a try left the pool in the
         // PC's memory.)
-        if self.bad >= 2 && self.seats < if self.away { SEATS } else { 1 } {
+        if self.bad >= 2 && self.seats < if self.away || self.misplaced { SEATS } else { 1 } {
             return Act::Seat;
         }
         if self.doubts < 2 {
-            self.doubts = if self.slow() && !full { self.doubts + 1 } else { 0 };
+            self.doubts = if self.slow() && !full && !self.misplaced { self.doubts + 1 } else { 0 };
             if self.doubts == 2 {
                 return Act::Doubt;
             }
@@ -802,7 +964,8 @@ impl Watch {
         self.seats += 1;
         self.bad = 0;
         self.last.clear();
-        self.next = Some(now + LOOK_EVERY);
+        self.misplaced &= on_card != Some(true);
+        self.next = Some(now + if self.misplaced { AGAIN_AFTER * self.seats } else { LOOK_EVERY });
         self.say = Some(now + SAY_AFTER);
         self.away = on_card == Some(false);
     }
@@ -1222,6 +1385,69 @@ mod tests {
     #[test]
     fn a_heap_is_made_once_unless_a_test_asks_for_more() {
         assert_eq!([None, Some(""), Some("0"), Some("4"), Some("x"), Some("1"), Some(" 3 ")].map(makes_of), [1, 1, 1, 1, 1, 1, 3]);
+    }
+
+    #[test]
+    fn a_misplaced_pool_is_made_again_beside_itself_while_there_is_room() {
+        let ms = Duration::from_millis;
+        // The first pool of a start: three in all within 5 s. As seen: 870 MB, 2,177 of 7,382 MB in use.
+        assert!(fits_beside(7382 * MB, 2177 * MB, 870 * MB));
+        assert_eq!([(1, 300), (2, 4999)].map(|(n, t)| mend(n, ms(t), true, true, 1)), [Mend::Beside; 2]);
+        assert_eq!([(3, 900), (2, 5000)].map(|(n, t)| mend(n, ms(t), true, true, 1)), [Mend::Keep; 2]);
+        assert_eq!([(1, 4999), (2, 3749), (2, 3750)].map(|(n, t)| mend_rest(n, ms(t), true)), [Some(ms(0)), Some(ms(1250)), None]);
+        assert_eq!([(1, 799), (2, 599), (2, 600)].map(|(n, t)| mend_rest(n, ms(t), false)), [Some(ms(0)), Some(ms(200)), None]);
+        // At a reset, in play: under a second.
+        assert_eq!([300, 799, 800].map(|t| mend(2, ms(t), true, false, 1)), [Mend::Beside, Mend::Beside, Mend::Keep]);
+        // A full card: as before, once, or as often as a test asks.
+        assert!(!fits_beside(6969 * MB, 5906 * MB, 1138 * MB) && !fits_beside(0, 0, MB));
+        assert_eq!(mend(1, ms(60), false, true, 1), Mend::Keep);
+        assert_eq!([1, 2, 3].map(|n| mend(n, ms(60), false, false, 3)), [Mend::After, Mend::After, Mend::Keep]);
+    }
+
+    /// The start of 30 December: no reset before it, a quick menu for minutes, then a world at 230 ms.
+    #[test]
+    fn a_first_pool_in_the_pcs_memory_is_seated_when_the_world_comes() {
+        let (mut w, t) = (Watch::NEW, Instant::now());
+        let at = |s: u64| t + Duration::from_secs(s);
+        let frames = |w: &mut Watch, us| (0..15).for_each(|_| w.frame(us));
+        w.placed(t, Some(false));
+        frames(&mut w, 17_000);
+        for s in 1..200 {
+            assert!(w.due(at(s)));
+            assert!(matches!(w.looked(at(s), false), Act::Nothing | Act::Say), "{s}");
+        }
+        frames(&mut w, 230_000);
+        assert_eq!([200, 201].map(|s| w.looked(at(s), false)), [Act::Nothing, Act::Seat]);
+        // It did not help: again after 10 s and after 20 more, then no more.
+        for (seated, next) in [(202, 212), (215, 235)] {
+            w.seated(at(seated), Some(false));
+            frames(&mut w, 230_000);
+            assert!(!w.due(at(next - 1)) && w.due(at(next)));
+            assert_ne!(w.looked(at(next), false), Act::Seat);
+            assert_eq!(w.looked(at(next + 1), false), Act::Seat);
+        }
+        w.seated(at(240), Some(false));
+        frames(&mut w, 230_000);
+        assert!((270..300).all(|s| w.looked(at(s), false) != Act::Seat));
+        assert!(!w.due(at(400)));
+    }
+
+    #[test]
+    fn a_pool_that_came_to_the_card_is_not_moved_for_long_frames() {
+        let t = Instant::now();
+        let at = |s: u64| t + Duration::from_secs(s);
+        let mut w = Watch::NEW;
+        w.placed(t, Some(true));
+        w.placed(t, None);
+        assert!(!w.due(at(100)));
+        w.placed(t, Some(false));
+        w.seated(at(5), Some(true));
+        (0..15).for_each(|_| w.frame(230_000));
+        assert!((6..60).all(|s| w.looked(at(s), false) != Act::Seat));
+        // A reset makes a new one: what was known of the old counts no more.
+        w.placed(t, Some(false));
+        w.reset(at(70));
+        assert!(!w.misplaced);
     }
 
     #[test]

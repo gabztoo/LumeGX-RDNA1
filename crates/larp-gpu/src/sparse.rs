@@ -7,7 +7,7 @@
 //! 64 KiB tiles (`ID3D12CommandQueue::UpdateTileMappings`, whose ranges count "in tiles (not
 //! bytes)"; a reserved resource may "have tiles from multiple heaps"). The memory of a chunk is
 //! a piece of a heap of `crate::heaps` (kind `Card`, or `Models` for the streamed geometry's with
-//! `LARP_MODEL_HEAPS=1` on a small card, [`crate::heaps::Tiles`]), counted in the
+//! `LARP_MODEL_HEAPS` on a small card, [`crate::heaps::Tiles`]), counted in the
 //! memory account (`crate::hostmem`, the pool of the buffer's [`Class`]) while the chunk holds
 //! it and back in the heaps when it does not. A buffer's layout is row-major, reserved or not, so its bytes
 //! are where a whole buffer's are.
@@ -547,6 +547,11 @@ fn zeros_wanted(set: Option<&str>, amd: bool, generation: Option<crate::amdgen::
         Some("0") => false,
         _ => amd && generation != Some(crate::amdgen::AmdGen::Rdna1),
     }
+}
+
+/// [`zeros_wanted`] of this run's card.
+pub(crate) fn zeros(host: &crate::host::Host) -> bool {
+    zeros_wanted(std::env::var("LARP_ZERO_TILE").ok().as_deref(), host.caps.amd(), host.caps.amd_generation)
 }
 
 struct Zeros(Option<ID3D12Heap>);

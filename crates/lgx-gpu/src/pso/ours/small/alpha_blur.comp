@@ -1,0 +1,75 @@
+#version 460
+// program: 5f4eefcd913da7b57a5fb05525c49a24 64 -DALONG_Y=0
+// program: e14b9091351e848007a22464cec9cfbf 64 -DALONG_Y=1
+// Blur of 13 texels along one axis, each weighted by its brightness. The game's program fetches its weights from memory in
+// every step of a loop; here they are constants, the loop is gone, all texels are read in one go, and a group with nothing
+// around it, as most of a screen has, is written without the blur.
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_vote : require
+#include "title.glsl"
+
+uint halves(vec2 v) { return packFloat2x16(f16vec2(v)); } // to the nearest, as the title's
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform texture2D images[];
+layout(set = 0, binding = 0) uniform writeonly image2D stores[];
+
+const uint BEFORE = 6;
+const uint LONG = 8 + 2 * BEFORE;
+shared uvec2 line[8 * LONG];
+
+const float16_t W[7] = float16_t[7](0.1824951171875hf, 0.1644287109375hf, 0.1201171875hf, 0.0711669921875hf, 0.034210205078125hf, 0.013336181640625hf, 0.00421905517578125hf);
+
+bool keep(uint to, vec3 c, float dark, vec2 exposure) {
+    c *= exposure.x;
+    float w = 1.0 / (dot(c, vec3(0.2125, 0.7154, 0.0721)) * dark + 1.0);
+    bool some = any(notEqual(c, vec3(0)));
+    c *= w * exposure.y;
+    line[to] = uvec2(halves(c.xy), halves(vec2(c.z, some ? w : 0.0)));
+    return some;
+}
+
+void main() {
+    uvec2 size = uvec2(constant(slot(5, 0), push.user[6] * 8), constant(slot(5, 0), push.user[6] * 8 + 1));
+    vec2 exposure = vec2(constantf(slot(4, 38), 0), constantf(slot(4, 38), 1));
+    float dark = 0;
+    if (constant(slot(5, 3), 0x38 / 4) != 0) dark = texelFetch(images[slot(4, 159)], ivec2(0), 0).x;
+
+    uvec2 l = gl_LocalInvocationID.xy;
+#if ALONG_Y
+    l = l.yx;
+#endif
+    // l.x: along the blur, l.y: across.
+    ivec2 last = ivec2(size) - 1, p = ivec2(gl_GlobalInvocationID.xy);
+    uint tex = slot(5, 1);
+#if ALONG_Y
+#define AT(d) clamp(ivec2(p.x, p.y + (d) - int(BEFORE)), ivec2(0), last)
+#else
+#define AT(d) clamp(ivec2(p.x + (d) - int(BEFORE), p.y), ivec2(0), last)
+#endif
+    bool third = l.x < LONG - 16;
+    vec3 a = texelFetch(images[tex], AT(0), 0).xyz, b = texelFetch(images[tex], AT(8), 0).xyz, c = vec3(0);
+    if (third) c = texelFetch(images[tex], AT(16), 0).xyz;
+    uint to = l.x * 8 + l.y;
+    bool some = keep(to, a, dark, exposure);
+    some = keep(to + 64, b, dark, exposure) || some;
+    if (third) some = keep(to + 128, c, dark, exposure) || some;
+    some = subgroupAny(some);  // a group is one wave
+    memoryBarrierShared();
+    barrier();
+
+    if (any(greaterThanEqual(gl_GlobalInvocationID.xy, size))) return;
+    if (!some) {
+        imageStore(stores[slot(5, 2)], p, vec4(0, 0, 0, 1));
+        return;
+    }
+    f16vec2 rg = f16vec2(0), ba = f16vec2(0);
+    [[unroll]] for (uint i = 0; i < 13; i++) {
+        uvec2 t = line[to + i * 8];
+        float16_t w = W[abs(int(i) - 6)];
+        rg = fma(unpackFloat2x16(t.x), f16vec2(w), rg);
+        ba = fma(unpackFloat2x16(t.y), f16vec2(w), ba);
+    }
+    float16_t over = 1.0hf / max(ba.y, unpackFloat2x16(0x068Eu).x);
+    imageStore(stores[slot(5, 2)], p, vec4(vec2(rg * over), float(ba.x * over), 1));
+}

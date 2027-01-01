@@ -8,6 +8,8 @@ use crate::descriptor::stage;
 use crate::pipeline::host::Plan;
 use crate::tabledirect as td;
 use crate::tablefill;
+use larp_native::context::Class;
+use larp_native::row::Row;
 use std::time::Instant;
 
 const SLOTS: usize = 6;
@@ -16,7 +18,7 @@ const LISTED: usize = 51;
 const REGION: u32 = 4096;
 const THREADS: usize = 6;
 // (As low as the title's memory: a record names a view of it whole.)
-const FED: (u64, u64) = (0x00f0_0000_0000, 0x00f0_4000_0000);
+pub(super) const FED: (u64, u64) = (0x00f0_0000_0000, 0x00f0_4000_0000);
 /// Mean 16.5, the captured words a published list. (Their spread is a guess.)
 const SIZES: [u32; 12] = [2, 4, 4, 8, 8, 12, 16, 16, 24, 32, 40, 32];
 
@@ -81,10 +83,10 @@ struct Table {
     binds: Vec<u8>,
 }
 
-struct Views {
-    entries: Vec<[u64; 4]>,
-    placed: Vec<[u64; 4]>,
-    every: Vec<[u64; 4]>,
+pub(super) struct Views {
+    pub(super) entries: Vec<[u64; 4]>,
+    pub(super) placed: Vec<[u64; 4]>,
+    pub(super) every: Vec<[u64; 4]>,
 }
 
 /// A layout as the title lays one out.
@@ -99,7 +101,7 @@ fn layout_of(slots: u32, srv: u32, cbv: u32) -> Box<[u32]> {
 }
 
 /// The staged views, once a process: kept textures of the device.
-fn views() -> &'static Views {
+pub(super) fn views() -> &'static Views {
     static V: std::sync::OnceLock<Views> = std::sync::OnceLock::new();
     V.get_or_init(|| {
         use crate::descriptor::{host::{TextureSide, TextureUse}, stage::tests as staged};
@@ -156,7 +158,7 @@ fn plan(srv: u32, cbv: u32, which: u32) -> &'static Plan {
     made
 }
 
-fn constant(at: u64, size: u32) -> [u64; 4] {
+pub(super) fn constant(at: u64, size: u32) -> [u64; 4] {
     let mut to = [0u64; 4];
     crate::descriptor::create_cbv(std::ptr::null_mut(), &[at as u32, (at >> 32) as u32, size, 0], (&raw mut to) as u64);
     to
@@ -221,6 +223,10 @@ enum Form {
     Neither,
     Today,
     Flat,
+    /// The native recorder's: its words written at the fill.
+    Own,
+    /// Its draws' own way (`super::native`), with none of the binds above.
+    Native,
 }
 
 impl State {
@@ -248,7 +254,7 @@ fn bind_one(
     picks: &[u32],
     form: Form,
 ) -> Result<(u32, usize), td::Why> {
-    let now = state.ready_for_test(list, heap, table).1;
+    let now = state.ready_for_test(list, heap, if form == Form::Own { heap.start } else { table }).1;
     bind_under(state, list, heap, table, slot, plan, picks, form, now)
 }
 
@@ -265,11 +271,11 @@ fn bind_under(
     form: Form,
     now: Counts,
 ) -> Result<(u32, usize), td::Why> {
-    let first = heap.index(table).unwrap();
+    let first = heap.index(table).unwrap_or(0);
     let described = state.table_slots[0][slot].described;
     let table_plan = &plan.tables[0];
     let reads = Reads { named: plan.named(table_plan), bits: plan.named_bits(table_plan), picks };
-    td::FLAT_HERE.set(Some(form == Form::Flat));
+    td::FLAT_HERE.set(Some(form != Form::Today));
     let heap_key = std::ptr::from_ref(heap) as usize;
     state.direct_table(list, heap.host().unwrap(), heap, heap_key, (table, first, described), (false, slot as u8), (plan, table_plan), &reads, now)
 }
@@ -330,18 +336,22 @@ impl Recorder {
     }
 }
 
-struct Bench {
-    heap: &'static crate::descriptor::Heap,
-    start: u64,
-    outside: u64,
+pub(super) struct Bench {
+    pub(super) heap: &'static crate::descriptor::Heap,
+    pub(super) start: u64,
+    pub(super) outside: u64,
 }
 
 // SAFETY: the threads read the heap's address and host side alone, as recording threads do.
 unsafe impl Sync for Bench {}
 
 fn bench() -> Bench {
+    bench_of(REGION * (THREADS as u32 + 1))
+}
+
+/// A bench whose heap has `count` records.
+pub(super) fn bench_of(count: u32) -> Bench {
     td::set_on(true);
-    let count = REGION * (THREADS as u32 + 1);
     let records: &'static mut [[u64; 4]] = Box::leak(vec![[0u64; 4]; count as usize].into_boxed_slice());
     let start = records.as_mut_ptr() as u64;
     let heap: &'static crate::descriptor::Heap = Box::leak(crate::descriptor::test_view_heap_of(start, count));
@@ -359,7 +369,7 @@ fn bench() -> Bench {
 }
 
 /// The state's bits of what it named and made ready.
-fn bits(s: &Seen) -> [Vec<(usize, u64)>; 7] {
+pub(super) fn bits(s: &Seen) -> [Vec<(usize, u64)>; 7] {
     let of = |b: &Bits| b.words.iter().enumerate().filter(|w| *w.1 != 0).map(|(k, w)| (k, *w)).collect::<Vec<_>>();
     [of(&s.named), of(&s.read), of(&s.write), of(&s.texture), of(&s.owned_read), of(&s.owned_write), of(&s.object_read)]
 }
@@ -463,7 +473,7 @@ fn benchmark_flat() {
 // ---- What the mixes leave out ----
 
 /// A view of memory the title placed: raw bytes, or typed ones.
-fn placed_buffer(unordered: bool, raw: bool, at: u64, bytes: u32) -> [u64; 4] {
+pub(super) fn placed_buffer(unordered: bool, raw: bool, at: u64, bytes: u32) -> [u64; 4] {
     let (lo, hi) = (at as u32, (at >> 32) as u32);
     let (mut resource, mut desc) = ([0u32; 14], [0u32; 16]);
     (resource[0], resource[4], resource[6], resource[7], resource[9], resource[11]) = (1, bytes, 1, 1 << 16 | 1, 1, 1);
@@ -579,12 +589,19 @@ enum Event {
 
 struct Case {
     slot: usize,
-    layout: Box<[u32]>,
+    layout: std::sync::Arc<[u32]>,
     records: Vec<([u64; 4], bool)>,
     /// A new list before it.
     anew: bool,
     binds: Vec<(Event, usize, Vec<u32>)>,
     plans: Vec<&'static Plan>,
+}
+
+impl Case {
+    /// The same table filled again, and bound as before, in the same list.
+    fn again(&self) -> Case {
+        Case { slot: self.slot, layout: self.layout.clone(), records: self.records.clone(), anew: false, binds: self.binds.clone(), plans: self.plans.clone() }
+    }
 }
 
 fn case(c: &Cases, rng: &mut Rng, refusing: bool) -> Case {
@@ -695,6 +712,7 @@ fn run_cases(b: &Bench, c: &Cases, all: &[Case], form: Form) -> Vec<Left> {
         }
     };
     r.state.set_heaps(&[std::ptr::from_ref(b.heap).cast_mut().cast()]);
+    let mut row = Row::default();
     let mut steps = 0;
     // The steps since the last call.
     let since = |list: &HostList, steps: &mut usize| {
@@ -716,12 +734,41 @@ fn run_cases(b: &Bench, c: &Cases, all: &[Case], form: Form) -> Vec<Left> {
             // SAFETY: records of the bench's heap, which this test alone uses now.
             unsafe { (table as *mut [u64; 4]).add(k).write(record.0) };
         }
-        tablefill::note(table, case.layout.as_ptr() as u64);
-        r.state.set_table(false, case.slot as u32, table);
+        let layout = case.layout.as_ptr() as u64;
+        let table = if matches!(form, Form::Own | Form::Native) {
+            td::FLAT_HERE.set(Some(true));
+            row.begin(case.slot, case.layout[2] as usize & 0xFFFF);
+            for e in {
+                let mut of = Vec::new();
+                tablefill::entries(tablefill::Described::Transient(layout), &mut of).unwrap();
+                of
+            } {
+                let (k, class) = (e & tablefill::INDEX, e >> tablefill::CLASS_SHIFT);
+                let class = [Class::View, Class::Unordered, Class::Constant][class as usize];
+                // (The slots of a context: a few, so that they hold the same view again, and another.)
+                row.put(case.slot, class, (k % 24) as u16, k as u16, case.records[k as usize].0);
+            }
+            if form == Form::Native {
+                // (A plan of the cases reads root slot 0.)
+                row.tables[case.slot] = (0, larp_native::row::Table::Own { layout });
+                r.state.fill_native(&r.list, false, 0, &mut row, case.slot, layout);
+            } else {
+                r.state.set_own_words(&r.list, false, case.slot as u32, &mut row, case.slot, layout);
+            }
+            row.address(case.slot)
+        } else {
+            tablefill::note(table, layout);
+            r.state.set_table(false, case.slot as u32, table);
+            table
+        };
         for (event, plan, picks) in &case.binds {
             happens(*event, &mut r, c, &mut other);
             CAST_USE.with_borrow_mut(CastUse::clear);
-            let bound = bind_one(&mut r.state, &r.list, b.heap, table, case.slot, case.plans[*plan], picks, form);
+            let bound = if form == Form::Native {
+                r.state.table_for_test(&r.list, &mut row, case.plans[*plan]).ok_or(td::Why::Single)
+            } else {
+                bind_one(&mut r.state, &r.list, b.heap, table, case.slot, case.plans[*plan], picks, form)
+            };
             let words = bound.map(|(offset, len)| {
                 let words = td::words_from(offset, len).to_vec();
                 named.push((offset, words.clone()));
@@ -815,6 +862,76 @@ fn the_flat_pass_does_todays_work_in_every_case() {
     }
     println!("{binds} binds; passes again, own slots, bytes, constants by place, steps {seen:?}; past the end, slot alone {fell:?}");
     assert!(seen.iter().chain(&fell).all(|&n| n > 20));
+}
+
+/// The words the native recorder writes as it fills a table are those the bind's own pass finds in the same records, with the
+/// same uses, steps and bits after each bind, whatever moves between.
+#[test]
+#[ignore = "the software device: LARP_WARP=1 LARP_NATIVE=1; run alone"]
+fn the_recorders_words_are_the_flat_passs() {
+    let _one = crate::softdevice::one();
+    assert!(crate::cardspace::settles());
+    let b = bench();
+    let c = cases(&b);
+    let mut rng = Rng(0x1357_9bdf_0246_8ace);
+    let mut binds = 0;
+    for round in 0..120 {
+        let mut all: Vec<Case> = (0..90).map(|_| case(&c, &mut rng, round >= 60)).filter(|c| c.slot < larp_native::row::TABLES).collect();
+        // (Tables filled again just as they were: left as they are.)
+        for n in (1..all.len()).step_by(3) {
+            if !all[n].anew {
+                all[n] = all[n - 1].again();
+            }
+        }
+        if round == 0 {
+            run_cases(&b, &c, &all, Form::Flat);
+        }
+        let flat = run_cases(&b, &c, &all, Form::Flat);
+        let own = run_cases(&b, &c, &all, Form::Own);
+        assert_eq!(flat.len(), own.len());
+        for (at, (flat, own)) in flat.iter().zip(&own).enumerate() {
+            assert_eq!(flat, own, "round {round}, bind {at}");
+        }
+        binds += own.len();
+    }
+    println!("{binds} binds");
+}
+
+/// The native recorder's own way to the list, against the published path of all other draws: the same words for the programs,
+/// the same last use of each texture and the same writes counted behind each bind, the same steps for the list's memory,
+/// whatever moves between.
+#[test]
+#[ignore = "the software device: LARP_WARP=1 LARP_NATIVE=1; run alone"]
+fn the_recorders_own_way_leaves_what_the_published_path_does() {
+    let _one = crate::softdevice::one();
+    assert!(crate::cardspace::settles());
+    let b = bench();
+    let c = cases(&b);
+    let mut rng = Rng(0x2468_ace0_1357_9bdf);
+    let mut binds = 0;
+    for round in 0..120 {
+        let mut all: Vec<Case> = (0..90).map(|_| case(&c, &mut rng, false)).filter(|c| c.slot < larp_native::row::TABLES).collect();
+        for n in (1..all.len()).step_by(3) {
+            if !all[n].anew {
+                all[n] = all[n - 1].again();
+            }
+        }
+        // (What a program picks by a constant it takes from the title's constants here.)
+        all.iter_mut().flat_map(|c| &mut c.binds).for_each(|b| b.2.clear());
+        if round == 0 {
+            run_cases(&b, &c, &all, Form::Flat);
+        }
+        let flat = run_cases(&b, &c, &all, Form::Flat);
+        let native = run_cases(&b, &c, &all, Form::Native);
+        assert_eq!(flat.len(), native.len());
+        for (at, (flat, native)) in flat.iter().zip(&native).enumerate() {
+            assert!(native.words.is_ok(), "round {round}, bind {at}");
+            assert_eq!(flat.words, native.words, "round {round}, bind {at}");
+            assert_eq!((flat.uses[1], &flat.last, flat.steps), (native.uses[1], &native.last, native.steps), "round {round}, bind {at}");
+        }
+        binds += native.len();
+    }
+    println!("{binds} binds");
 }
 
 /// Tables a stage of [`run_stages`] binds.
@@ -978,3 +1095,6 @@ fn a_table_read_before_and_written_in_the_stage_is_done_as_today() {
     println!("{} binds differ", failed.len());
     assert!(failed.is_empty(), "{:#?}", &failed[..failed.len().min(4)]);
 }
+
+#[path = "flatbench_source.rs"]
+mod source;

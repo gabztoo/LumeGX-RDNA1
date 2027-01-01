@@ -21,6 +21,10 @@
 //!    point on a thread with the stack size the image asks for; from then
 //!    on, pass every thread start and end on to the attached images.
 
+// `println!` and its like that end nothing where the log cannot be written (`larp_core::said`).
+#[cfg_attr(not(test), macro_use)]
+extern crate larp_core;
+
 pub mod clzero;
 mod console_insn;
 mod insn_counts;
@@ -52,7 +56,7 @@ pub use crash::{
 pub use after::call_after;
 pub use nullread::{BadRead, Call, Interpreter, NoFile, Places, Step, name_files_by, title_faults};
 pub use callhook::zero_when;
-pub use detour::{DetourError, call_site, call_stub, detour, near_data, patch, replace};
+pub use detour::{DetourError, call_past, call_site, call_stub, detour, near_data, patch, replace};
 pub use prepare::{PrepareError, PreparedImage, prepare};
 pub use relocate::{MoveError, Moved, function_ends, move_data};
 pub use replay::{MAX_ADDED, detour_found, replay_bytes, replay_dirty, replay_for, replay_install, replayed};

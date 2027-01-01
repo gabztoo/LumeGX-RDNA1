@@ -89,9 +89,13 @@
 //! (`crate::resource` `PLACED_TEXTURES`). A record whose entry ended names
 //! its view by the path below.
 //!
-//! Other views of placed memory that outlive a frame (placed buffers
-//! outside the graphics heap and the pieces' range, whose end nothing
-//! tells; a record that carries no entry, or one that ended) are kept in
+//! With `LARP_NATIVE_SETTLED`, views of placed buffers outside the graphics
+//! heap and the pieces' range are given entries too ([`named_loose`]). Nothing
+//! tells their memory's end: past [`LOOSE_ROOM`] of them, one that had no view
+//! for [`LOOSE_IDLE`] frames ends.
+//!
+//! Other views of placed memory that outlive a frame (those placed buffers
+//! without the switch; a record that carries no entry, or one that ended) are kept in
 //! maps by the record's words ([`SHARED`]), and a change finds those it
 //! meets by their range ([`RANGED_PLACED`]) and says so on the view. All
 //! let a view go that no list used for [`IDLE_FRAMES`] frames ([`sweep`]).
@@ -465,7 +469,12 @@ static ORDER: Mutex<Order> = Mutex::new(Order { serial: 0, live: BTreeSet::new()
 impl Order {
     /// Stamps and records `ended` under `ORDER`, returning any entries whose
     /// stamp is already below every live list's serial.
+    ///
+    /// Clear, raise, retire: a view found cleared may have been cleared by a thread that has not
+    /// raised [`MOVED`] for it yet, so that is made sure of here, once for them all
+    /// ([`Moves::settle`]). A list made live after this reads the count behind it.
     fn retire_batch(&mut self, ended: impl IntoIterator<Item = Ended>) -> Vec<Ended> {
+        MOVED.settle();
         let stamp = self.serial;
         for ended in ended {
             count(match ended {
@@ -717,6 +726,12 @@ pub(crate) fn changed(start: u64, end: u64) {
     // The kept views whose range it meets: their entries answer no more.
     // (After the count: a making that does not find this here sees it in
     // the log, [`take_kept`].)
+    // (KEEP THE RAISE UNDER THE LOCK, here and in the two below. Whoever
+    // retires a view with a range takes that lock after it found the view
+    // ended and before it retires it, to take the range out ([`end_entry`],
+    // [`put_kept`]'s callers, [`take_placed`], [`end_shared`]): it waits for
+    // the raise. So no [`Moves::end`] here. A raise moved behind the lock
+    // needs it.)
     if let Some(ranged) = RANGED.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
         let (looked, searched) = ranged.meeting(start, end, |i, &generation| {
             if let Some(e) = entry_made(i) {
@@ -776,6 +791,8 @@ pub(crate) fn changed(start: u64, end: u64) {
         let inner = set.inner.lock().unwrap_or_else(|e| e.into_inner());
         count_n(N::LookedFramed, inner.framed.len() as u64);
         for f in inner.framed.iter().filter(|f| f.range.0 < end && start < f.range.1) {
+            // (Raised while `sets` holds the set: it ends, and its slots are
+            // retired, only when nobody does.)
             if heap.owner[f.slot as usize].compare_exchange(set.serial, 0, AcqRel, Relaxed).is_ok() {
                 moved_now();
                 count(N::Cleared);
@@ -796,15 +813,62 @@ pub(crate) fn changed(start: u64, end: u64) {
 /// kept by address let go as idle ([`sweep`]) ends uncounted: a slot a live
 /// list named shows the same view until the list ends ([`Live`]), and
 /// nothing met it, so the list's word for it stands.
-static MOVED: AtomicU64 = AtomicU64::new(0);
+static MOVED: Moves = Moves { count: AtomicU64::new(0), clearing: AtomicU32::new(0) };
 
 fn moved_now() {
-    MOVED.fetch_add(1, Release);
+    MOVED.raise();
+}
+
+/// The count of [`MOVED`], and the clearings under way that it does not have yet.
+///
+/// The order is: clear, raise, retire. Raised before the clear, a publisher could read the new
+/// count and the old slot, and keep it. Retired before the raise, the slot could be given back
+/// and a list made live since read the old count and name it. The one that clears is not always
+/// the one that retires, so a clearing says that it is under way until it has raised.
+struct Moves {
+    count: AtomicU64,
+    clearing: AtomicU32,
+}
+
+impl Moves {
+    fn raise(&self) {
+        self.count.fetch_add(1, Release);
+        #[cfg(test)]
+        tests::RAISED.set(tests::RAISED.get() + 1);
+    }
+
+    /// `clear`, which says whether it ended a view, and the raise for it.
+    fn end(&self, clear: impl FnOnce() -> bool) -> bool {
+        // (Before the clear, which releases it: whoever finds the view cleared finds this too.)
+        self.clearing.fetch_add(1, Relaxed);
+        let ended = clear();
+        if ended {
+            #[cfg(test)]
+            tests::between();
+            self.raise();
+        }
+        self.clearing.fetch_sub(1, Release);
+        ended
+    }
+
+    /// Before views found cleared are retired: raised here if a clearing is still under way,
+    /// whichever view it is of. With none, each was counted: every raise ends every published
+    /// list, so none is added.
+    fn settle(&self) {
+        if self.clearing.load(Acquire) != 0 {
+            self.raise();
+        }
+    }
+}
+
+/// Entry `e`, whose key is `key`, answers no more, and that is counted. False if another ended it.
+fn end_key(e: &Entry, key: u64) -> bool {
+    MOVED.end(|| e.key.compare_exchange(key, 0, AcqRel, Relaxed).is_ok())
 }
 
 /// [`MOVED`], read before the [`quick`] loads it is to stand for.
 pub(crate) fn moved() -> u64 {
-    MOVED.load(Acquire)
+    MOVED.count.load(Acquire)
 }
 
 /// The count of changes told ([`changed`]): an answer of `crate::shadow`'s
@@ -910,6 +974,10 @@ pub(crate) struct Kept {
     /// refreshed. Found at its making after `stamp` was taken. The one way it can come to need
     /// work is an object made at its address, told like any change there ([`changed`]): the
     /// view answers no more and is made again, in another slot, and this is found anew.
+    ///
+    /// Or a view of a buffer whose copy `resolved` holds, where that is all a list would do
+    /// (`crate::shadow::Shadow::asks_nothing`): another copy there, and a write lock opened on
+    /// its object, are changes told as well.
     settled: bool,
     /// Kept by address: the frame of its last use plus one.
     used: AtomicU64,
@@ -1164,7 +1232,19 @@ struct Named {
     free: Vec<u32>,
     /// Entries never given out start here.
     next: u32,
+    /// The entries of memory whose end nothing tells ([`named_loose`]), oldest first: the entry, its generation, its record's
+    /// words, the place, and the frame it was last found with a view.
+    loose: VecDeque<Loose>,
 }
+
+struct Loose {
+    i: u32,
+    generation: u32,
+    key: u64,
+    place: u64,
+    frame: u64,
+}
+
 static NAMED: Mutex<Option<Named>> = Mutex::new(None);
 
 /// The entry of [`PLACED_TABLE`] for the record words `key` of a view of
@@ -1173,6 +1253,10 @@ static NAMED: Mutex<Option<Named>> = Mutex::new(None);
 /// generation. Called at the title's write of the
 /// view; none when the table is full.
 fn named(key: u64, place: u64) -> Option<(u32, u32)> {
+    named_as(key, place, false)
+}
+
+fn named_as(key: u64, place: u64, loose: bool) -> Option<(u32, u32)> {
     let mut named = NAMED.lock().unwrap_or_else(|e| e.into_inner());
     let named = named.get_or_insert_with(Named::default);
     if let Some(&found) = named.by_record.get(&key) {
@@ -1194,6 +1278,9 @@ fn named(key: u64, place: u64) -> Option<(u32, u32)> {
     e.generation.store(generation, Release);
     named.by_record.insert(key, (i, generation));
     named.by_place.entry(place).or_default().push((i, key));
+    if loose {
+        named.loose.push_back(Loose { i, generation, key, place, frame: crate::frame::current() });
+    }
     count(N::Named);
     Some((i, generation))
 }
@@ -1212,21 +1299,79 @@ pub(crate) fn left(start: u64, end: u64) {
     let places: Vec<u64> = named.by_place.range(start..end).map(|(place, _)| *place).collect();
     for place in places {
         for (i, key) in named.by_place.remove(&place).unwrap_or_default() {
-            named.by_record.remove(&key);
-            if let Some(e) = PLACED_TABLE.made(i) {
-                // The generation first: a making that stores its view after
-                // this looks at it again and clears what it stored
-                // ([`take_entry`]).
-                let generation = e.generation.load(Acquire);
-                e.generation.store(if generation >= super::GENERATIONS { 1 } else { generation + 1 }, Release);
-                if e.key.swap(0, AcqRel) != 0 {
-                    moved_now();
-                }
-            }
-            named.free.push(i);
-            count(N::NamedEnded);
+            named.end(i, key);
         }
     }
+}
+
+impl Named {
+    /// Entry `i`, given out for the record words `key`, ends. (Its place is the caller's to take out.)
+    fn end(&mut self, i: u32, key: u64) {
+        self.by_record.remove(&key);
+        if let Some(e) = PLACED_TABLE.made(i) {
+            // The generation first: a making that stores its view after
+            // this looks at it again and clears what it stored
+            // ([`take_entry`]).
+            let generation = e.generation.load(Acquire);
+            e.generation.store(if generation >= super::GENERATIONS { 1 } else { generation + 1 }, Release);
+            MOVED.end(|| e.key.swap(0, AcqRel) != 0);
+        }
+        self.free.push(i);
+        count(N::NamedEnded);
+    }
+
+    /// Of the entries of memory whose end nothing tells, up to `most` are looked at, the oldest first: with more than `room`
+    /// of them, one that had no view for `idle` frames ends. A record that still carries it names its view by its words.
+    fn end_idle(&mut self, now: u64, room: usize, idle: u64, most: usize) {
+        for _ in 0..most.min(self.loose.len()) {
+            if self.loose.len() <= room {
+                return;
+            }
+            let Some(mut l) = self.loose.pop_front() else { return };
+            // (Ended with its memory, another's by now.)
+            let Some(e) = PLACED_TABLE.made(l.i).filter(|e| e.generation.load(Acquire) == l.generation) else { continue };
+            if e.used.load(Relaxed) != 0 || e.pins.load(Relaxed) != 0 {
+                l.frame = now;
+            } else if l.frame + idle <= now {
+                if let Some(at) = self.by_place.get_mut(&l.place) {
+                    at.retain(|&(i, _)| i != l.i);
+                    if at.is_empty() {
+                        self.by_place.remove(&l.place);
+                    }
+                }
+                self.end(l.i, l.key);
+                continue;
+            }
+            self.loose.push_back(l);
+        }
+    }
+}
+
+/// Entries of memory whose end nothing tells that stand whatever their use, and the frames without a view past which one
+/// more ends.
+const LOOSE_ROOM: usize = 1 << 16;
+const LOOSE_IDLE: u64 = 600;
+
+/// [`named`] for a view of placed memory whose end nothing tells: a buffer outside the graphics heap and the pieces. The title
+/// writes such a view again at each use, so what a thread was given last is looked for first, with no lock.
+fn named_loose(key: u64, place: u64) -> Option<(u32, u32)> {
+    const PLACES: usize = 1 << 10;
+    thread_local! {
+        static LAST: std::cell::RefCell<Vec<(u64, u32, u32)>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    LAST.with_borrow_mut(|last| {
+        if last.is_empty() {
+            last.resize(PLACES, (0, 0, 0));
+        }
+        let at = &mut last[(key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 54) as usize];
+        // (A generation of an entry is one record's.)
+        if at.0 == key && PLACED_TABLE.made(at.1).is_some_and(|e| e.generation.load(Acquire) == at.2) {
+            return Some((at.1, at.2));
+        }
+        let (i, generation) = named_as(key, place, true)?;
+        *at = (key, i, generation);
+        Some((i, generation))
+    })
 }
 
 /// The kept views of placed memory, in [`SHARDS`] maps by the record's
@@ -1399,6 +1544,41 @@ fn published_at<'a>(
     Some(slot)
 }
 
+/// Where a look-up of `r` reads: its entry and its kept view (0: none), for a test that drops them from the caches.
+#[cfg(test)]
+pub(crate) fn lines_for_test(r: &Record) -> [usize; 2] {
+    let entry = if r.generation >> KIND_SHIFT == 0 { entry_made(r.i) } else { carried_entry(r).and_then(|(i, _)| PLACED_TABLE.made(i)) };
+    entry.map_or([0; 2], |e| [std::ptr::from_ref(e) as usize, e.view.load(Relaxed) as usize])
+}
+
+/// What a view's record names its slot by.
+pub(crate) enum Source {
+    Resource,
+    /// An entry of the placed views' table, or the slot of a frame's set.
+    Entry,
+    Frame,
+    Other,
+}
+
+pub(crate) fn source_of(r: &Record) -> Source {
+    match r.generation >> KIND_SHIFT {
+        0 => Source::Resource,
+        PLACED | MIP if carried_entry(r).is_some() => Source::Entry,
+        PLACED if carried(r).is_some() => Source::Frame,
+        _ => Source::Other,
+    }
+}
+
+/// Whether `r` names placed memory of the graphics heap, whose views [`take_placed`] makes in the binding thread's set.
+pub(crate) fn of_frame_memory(r: &Record) -> bool {
+    super::placed_address(r.i, r.generation).is_some_and(|at| {
+        with_mine(|m| {
+            m.begin();
+            within(&m.heap, at, at + 1)
+        })
+    })
+}
+
 /// Asks for what a look-up of `r` reads first (`crate::ahead`): its entry, or of a view of
 /// per-frame memory its slot's owner and place. By the record's words as they are, unchecked.
 #[inline]
@@ -1560,6 +1740,7 @@ pub(crate) enum Found {
 
 /// A staged view's slot as a live list takes it ([`take`], [`find`]), and
 /// what the view is. It is used within the bind that took it.
+#[derive(Clone, Copy)]
 pub(crate) struct Taken {
     shows: Shows,
     /// Where it was found ([`Found`]); whether it was made now.
@@ -1570,6 +1751,7 @@ pub(crate) struct Taken {
 /// What a taken slot shows: a kept view or a view of per-frame memory by
 /// where it lies, with no reference count taken. What a live list took is
 /// let go only after the list ends ([`Live`]).
+#[derive(Clone, Copy)]
 enum Shows {
     Kept(*const Kept),
     Framed(*const Framed),
@@ -1644,6 +1826,10 @@ impl Taken {
         }
         if settling() == 1 {
             return true;
+        }
+        // (The check is of textures.)
+        if k.texture.is_none() {
+            return false;
         }
         SETTLED_CHECK[0].fetch_add(1, Relaxed);
         // (A change told meanwhile: the next bind finds the view ended.)
@@ -1810,7 +1996,9 @@ fn kept_answering(e: &Entry, key: u64, generation: u32, words: Option<u64>) -> O
 /// Puts `kept`, made under entry `e`'s lock (`held`), in the entry under
 /// key `new`: its place first, then the key, so a bind that reads the key
 /// finds the place. The view it replaces, if any: it answers no more once
-/// this returns, and the caller retires it ([`retire`]).
+/// this returns, and the caller retires it ([`retire`]). (Its key may be 0
+/// already, cleared by a thread that raises for it: not raised here a second
+/// time, the retiring sees to it.)
 fn put_kept(e: &Entry, held: &mut Option<Arc<Kept>>, kept: &Arc<Kept>, new: u64, now: u64) -> Option<Arc<Kept>> {
     let old = held.replace(kept.clone());
     e.view.store(Arc::as_ptr(kept).cast_mut(), Release);
@@ -1894,8 +2082,8 @@ fn take_kept(i: u32, generation: u32) -> Got {
     }
     // Its resource released while it was made (`forgot` found its key
     // not yet there): forgotten here.
-    if view_at(i, generation).is_none() && e.key.compare_exchange(new, 0, AcqRel, Relaxed).is_ok() {
-        moved_now();
+    if view_at(i, generation).is_none() {
+        end_key(e, new);
     }
     Got::Staged(Taken::kept(&kept, Found::Table, true))
 }
@@ -1979,8 +2167,8 @@ fn take_entry(r: &Record, make: bool) -> Got {
     }
     // The entry ended while its view was made ([`left`] found its key not
     // yet there): forgotten here.
-    if e.generation.load(Acquire) != generation && e.key.compare_exchange(new, 0, AcqRel, Relaxed).is_ok() {
-        moved_now();
+    if e.generation.load(Acquire) != generation {
+        end_key(e, new);
     }
     Got::Staged(Taken::kept(&kept, Found::Table, true))
 }
@@ -2046,7 +2234,9 @@ fn take_placed(i: u32, generation: u32, make: bool) -> Got {
             touch(&found.used, now);
             return Got::Staged(Taken::kept(found, Found::Fallback, false));
         }
-        // Out of its map and its index, it ends.
+        // Out of its map and its index, it ends. (The change that met it
+        // counts it under the index's lock, which is taken here: retired
+        // behind the count.)
         let stale = shared.remove(&key);
         let ranged = unranged(key);
         if let Some(stale) = stale {
@@ -2188,7 +2378,17 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
             && t.side.copy.as_ref().is_none_or(|c| Some(windows::core::Interface::as_raw(&c.texture)) == shows)
     });
     // (After `stamp` too: an object made since is a change it does not see.)
-    let settled = texture.is_some() && super::host::unanswered(&view);
+    let written = matches!(view, View::Unordered(..) | View::Placed(true, ..));
+    let settled = match &resolved {
+        Some((copy, ..)) => {
+            let settled = crate::cardspace::settles() && copy.asks_nothing(written);
+            crate::cardspace::SETTLED.fetch_add(u64::from(settled), Relaxed);
+            settled
+        }
+        // (Of nothing: nothing to make readable, and no memory whose change could end it.)
+        None if null => crate::cardspace::settles(),
+        None => texture.is_some() && super::host::unanswered(&view),
+    };
     let staged = Staged {
         slot,
         null: null_after(&view, resource.as_deref()),
@@ -2224,13 +2424,14 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
 /// made (no staging region yet, no slot free, refused).
 pub(crate) fn carry(view: &View, i: u32, generation: u32) -> [u32; 5] {
     let View::Placed(unordered, resource, desc) = view else { return [0; 5] };
-    let entry = |place: u64| {
+    let entry_of = |place: u64, named: fn(u64, u64) -> Option<(u32, u32)>| {
         let r = Record { i, generation, carried: [0; 5] };
         match named(u64::from(generation) << 32 | u64::from(i), place) {
             Some((entry, at)) => entry_words(&r, entry, at),
             None => [0; 5],
         }
     };
+    let entry = |place: u64| entry_of(place, named);
     if resource[0] != BUFFER {
         let kind = generation >> KIND_SHIFT;
         return match range(view).filter(|_| !*unordered && (kind == PLACED || kind == MIP)) {
@@ -2263,9 +2464,12 @@ pub(crate) fn carry(view: &View, i: u32, generation: u32) -> [u32; 5] {
     };
     ways::add(way);
     let Some(heap) = heap() else { return [0; 5] };
-    with_mine(|m| {
+    let mut outside = false;
+    let carried = with_mine(|m| {
         m.begin();
         if !within(&m.heap, range.0, range.1) {
+            // (As [`take_placed`] tells them apart, by where the view begins.)
+            outside = !within(&m.heap, range.0, range.0 + 1);
             return [0; 5];
         }
         let Ok((framed, position)) = m.frame(heap, view.clone(), range) else {
@@ -2279,7 +2483,12 @@ pub(crate) fn carry(view: &View, i: u32, generation: u32) -> [u32; 5] {
             &r,
             &Carried { index: framed.index, slot: framed.slot, serial: m.set.serial, position },
         )
-    })
+    });
+    // Memory that outlives the frame: an entry, as for a piece, whose word gives the slot with no lock and no search.
+    if outside && crate::cardspace::settles() {
+        return entry_of(range.0, named_loose);
+    }
+    carried
 }
 
 /// A thread's own: the staging slots it took and has not used, its set of
@@ -2502,8 +2711,7 @@ pub(crate) fn forgot(i: u32, generation: u32) {
     count(N::Releases);
     if let Some(e) = entry_made(i) {
         let key = e.key.load(Acquire);
-        if answers(key, generation) && e.key.compare_exchange(key, 0, AcqRel, Relaxed).is_ok() {
-            moved_now();
+        if answers(key, generation) && end_key(e, key) {
             count(N::Cleared);
         }
     }
@@ -2557,7 +2765,8 @@ fn range(view: &View) -> Option<(u64, u64)> {
 }
 
 /// Entry `e` (number `i`), locked (`held`), lets go of its view into `retired` if it answers no
-/// more: its key cleared, then its place.
+/// more: its key cleared, then its place. (By whom it was cleared is not known, nor whether that
+/// one has raised [`MOVED`]: [`Order::retire_batch`] sees to it for all of `retired`.)
 fn end_entry(
     e: &Entry,
     held: &mut Option<Arc<Kept>>,
@@ -2622,6 +2831,8 @@ fn end_shared(over: impl Fn(&Kept) -> bool, retired: &mut Vec<Ended>) {
         if let Some(shared) = shared.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             let ended: Vec<u64> = shared.iter().filter(|(_, view)| over(view)).map(|(key, _)| *key).collect();
             gone.extend(ended.iter().filter_map(|key| shared.remove(key)));
+            // (The index's lock, before any of them is retired: a change that met one raises
+            // under it, so that raise is made by then. One met has a range.)
             if gone.iter().any(|view| view.range.is_some())
                 && let Some(ranged) = RANGED_PLACED.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
             {
@@ -2700,11 +2911,9 @@ fn sweep_table_incremental(
             if key != 0 && pinned && e.pins.load(Relaxed) != 0 {
                 continue;
             }
-            if key != 0 && (used + IDLE_FRAMES >= now || e.key.compare_exchange(key, 0, AcqRel, Relaxed).is_err()) {
+            // (Cleared before the entry is locked: a making may replace and retire it meanwhile.)
+            if key != 0 && (used + IDLE_FRAMES >= now || !end_key(e, key)) {
                 continue;
-            }
-            if key != 0 {
-                moved_now();
             }
             // (Busy: a making; looked at again next time.)
             let Ok(mut held) = e.kept.try_lock() else { continue };
@@ -2741,6 +2950,9 @@ pub(crate) fn sweep() {
         sweep_table_incremental(table, ranged, let_go, cursor, now, &mut retired);
     }
     end_shared(|view| view.used.load(Relaxed) + IDLE_FRAMES < now, &mut retired);
+    if let Some(named) = NAMED.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        named.end_idle(frame, LOOSE_ROOM, LOOSE_IDLE, 256);
+    }
     if !retired.is_empty() {
         retire_all(retired);
     }
@@ -3111,6 +3323,184 @@ pub(crate) fn line(frames: f64) {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    thread_local! {
+        /// The raises of [`MOVED`] by this thread.
+        pub(super) static RAISED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+        /// What runs once between the next clearing of this thread and its raise.
+        static BETWEEN: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    }
+
+    /// The pause between a clearing and its raise.
+    pub(super) fn between() {
+        if let Some(run) = BETWEEN.take() {
+            run();
+        }
+    }
+
+    /// `ended` retired as [`retire_all`] does, while a list lives (nothing is given back): how often
+    /// this thread raised for it.
+    fn raised_for(ended: Vec<Ended>) -> u64 {
+        assert_eq!(ended.len(), 1);
+        let before = RAISED.get();
+        let mut order = Order { serial: 5, live: BTreeSet::from([4]), ended: VecDeque::new() };
+        assert!(order.retire_batch(ended).is_empty());
+        // (A made-up view has no slot to give back.)
+        order.ended.into_iter().for_each(std::mem::forget);
+        RAISED.get() - before
+    }
+
+    /// A release clears entry `i` and pauses before it raises. Another thread (here: this one, in
+    /// the pause) finds the view cleared and `retires` it: the count has moved by then.
+    fn retired_in_the_pause_of_a_release(i: u32, retires: impl Fn(&'static Entry) -> Vec<Ended> + 'static) {
+        let e = entry(i).unwrap();
+        let key = u64::from(7u32) << 32 | 90;
+        put_kept(e, &mut e.kept.lock().unwrap(), &fake_kept(key, None), key, 1);
+        let ran = std::rc::Rc::new(std::cell::Cell::new(false));
+        let seen = ran.clone();
+        BETWEEN.set(Some(Box::new(move || {
+            assert_eq!(e.key.load(Acquire), 0);
+            assert_eq!(raised_for(retires(e)), 1, "retired with the count as it was");
+            seen.set(true);
+        })));
+        let before = RAISED.get();
+        forgot(i, 7);
+        assert!(ran.get());
+        // (The releasing thread's own comes too.)
+        assert_eq!(RAISED.get() - before, 2);
+        // (Left as it was found: a made-up view has no slot to give back.)
+        (e.key.store(0, Release), e.used.store(0, Relaxed));
+        e.view.store(std::ptr::null_mut(), Release);
+        std::mem::forget(e.kept.lock().unwrap().take());
+    }
+
+    #[test]
+    fn a_view_another_thread_cleared_is_swept_behind_a_raise() {
+        const I: u32 = 0x3F_F001;
+        retired_in_the_pause_of_a_release(I, |e| {
+            let mut gone = Vec::new();
+            end_entry(e, &mut e.kept.lock().unwrap(), I, &Mutex::new(None), N::LetGo, &mut gone);
+            gone
+        });
+    }
+
+    #[test]
+    fn a_view_another_thread_cleared_is_replaced_behind_a_raise() {
+        retired_in_the_pause_of_a_release(0x3F_F002, |e| {
+            let new = u64::from(7u32) << 32 | 91;
+            let old = put_kept(e, &mut e.kept.lock().unwrap(), &fake_kept(new, None), new, 1);
+            old.into_iter().map(Ended::Kept).collect()
+        });
+    }
+
+    /// The same of an entry of placed memory whose number is given back.
+    #[test]
+    fn an_entry_of_memory_with_no_told_end_ends_once_idle_and_only_past_the_room() {
+        let mut own = Named::default();
+        let give = |own: &mut Named, i: u32, key: u64, place: u64| {
+            // (Entries far from those the other tests are given.)
+            let e = PLACED_TABLE.entry(i).unwrap();
+            let generation = e.generation.load(Acquire).max(1);
+            e.generation.store(generation, Release);
+            own.by_record.insert(key, (i, generation));
+            own.by_place.entry(place).or_default().push((i, key));
+            own.loose.push_back(Loose { i, generation, key, place, frame: 10 });
+            generation
+        };
+        let base = (PAGES as u32 - 1) * PAGE as u32;
+        let g: Vec<u32> = (0..3).map(|k| give(&mut own, base + k, 100 + u64::from(k), 0x5000)).collect();
+        let at = |k: usize| PLACED_TABLE.made(base + k as u32).unwrap();
+        // Room for all: none ends. Not idle for long enough: none ends.
+        own.end_idle(1000, 3, 600, 8);
+        own.end_idle(609, 0, 600, 8);
+        assert_eq!(own.by_record.len(), 3);
+        // The first has a view, the second a published list's claim: the third ends alone.
+        at(0).used.store(5, Relaxed);
+        at(1).pins.store(1, Relaxed);
+        own.end_idle(610, 0, 600, 8);
+        assert_eq!((own.by_record.len(), own.free.as_slice(), own.by_place[&0x5000].len()), (2, &[base + 2][..], 2));
+        assert_eq!((at(0).generation.load(Acquire), at(2).generation.load(Acquire)), (g[0], g[2] + 1));
+        // Idle from when they were last found in use.
+        at(0).used.store(0, Relaxed);
+        at(1).pins.store(0, Relaxed);
+        own.end_idle(1209, 0, 600, 8);
+        assert_eq!(own.by_record.len(), 2);
+        own.end_idle(1210, 0, 600, 8);
+        assert!(own.by_record.is_empty() && own.by_place.is_empty() && own.loose.is_empty());
+    }
+
+    #[test]
+    fn a_thread_finds_its_entry_again_until_the_memory_goes() {
+        let (key, place) = (u64::from(PLACED << KIND_SHIFT | 7) << 32 | 0x0c55, 0x7a55_0000_0000);
+        let first = named_loose(key, place).unwrap();
+        assert_eq!((named_loose(key, place), named(key, place)), (Some(first), Some(first)));
+        left(place, place + 1);
+        assert_ne!(named_loose(key, place).unwrap(), first);
+        left(place, place + 1);
+    }
+
+    #[test]
+    fn a_placed_view_whose_memory_goes_is_retired_behind_a_raise() {
+        let place = 0x7a33_0000_0000;
+        let r = placed_record(0x0a33, place);
+        let (i, generation) = carried_entry(&r).unwrap();
+        let e = PLACED_TABLE.made(i).unwrap();
+        let key = u64::from(generation) << 32 | 90;
+        put_kept(e, &mut e.kept.lock().unwrap(), &fake_kept(key, None), key, 1);
+        BETWEEN.set(Some(Box::new(move || {
+            let mut gone = Vec::new();
+            end_entry(e, &mut e.kept.lock().unwrap(), i, &Mutex::new(None), N::LetGoPlaced, &mut gone);
+            assert_eq!(raised_for(gone), 1);
+        })));
+        left(place, place + 1);
+        assert!(BETWEEN.take().is_none());
+    }
+
+    /// Every raise ends every published list: none is added where the clearings are counted.
+    #[test]
+    fn a_retiring_raises_only_while_a_clearing_is_under_way() {
+        let moves = Moves { count: AtomicU64::new(0), clearing: AtomicU32::new(0) };
+        assert!(moves.end(|| true) && !moves.end(|| false));
+        moves.settle();
+        assert_eq!(moves.count.load(Relaxed), 1);
+        moves.end(|| {
+            moves.settle();
+            false
+        });
+        assert_eq!(moves.count.load(Relaxed), 2);
+    }
+
+    /// What a change ended it counts under its ranges' lock, which the retiring of a view with a
+    /// range takes: it cannot pass the count.
+    #[test]
+    fn a_view_with_a_range_is_not_let_go_while_a_change_holds_the_ranges() {
+        let e = Entry::default();
+        let mut ranges = Ranged::default();
+        ranges.insert(3, 7, 0x1000, 0x2000);
+        let ranged = Mutex::new(Some(ranges));
+        *e.kept.lock().unwrap() = Some(fake_kept(9, Some((0x1000, 0x2000))));
+        let (done, counted) = (AtomicBool::new(false), AtomicBool::new(false));
+        std::thread::scope(|s| {
+            let changing = ranged.lock().unwrap();
+            s.spawn(|| {
+                let mut gone = Vec::new();
+                end_entry(&e, &mut e.kept.lock().unwrap(), 3, &ranged, N::LetGo, &mut gone);
+                assert!(counted.load(Acquire));
+                done.store(true, Release);
+                gone.into_iter().for_each(std::mem::forget);
+            });
+            // (Until it is at the lock, its place cleared; then some time to pass it, if it could.)
+            while e.kept.try_lock().is_ok() && !done.load(Acquire) {
+                std::thread::yield_now();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            assert!(!done.load(Acquire));
+            counted.store(true, Release);
+            drop(changing);
+        });
+        assert!(done.load(Acquire));
+    }
+
 
     fn fake_kept(key: u64, range: Option<(u64, u64)>) -> Arc<Kept> {
         Arc::new(Kept {

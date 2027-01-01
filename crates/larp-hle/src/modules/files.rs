@@ -653,11 +653,11 @@ pub extern "C" fn fread(buffer: *mut u8, size: usize, count: usize, stream: File
         if n > 0 {
             // Opened before the copy; the consumers are told once the bytes
             // are in.
-            larp_gpu::kernel_write_begins(buffer as usize + done, n);
+            super::d3d12x::kernel_write_begins(buffer as usize + done, n);
             // SAFETY: the caller's buffer holds `size * count` bytes, and
             // `done + n` is at most that.
             unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), buffer.add(done), n) };
-            larp_gpu::kernel_wrote(buffer as usize + done, n);
+            super::d3d12x::kernel_wrote(buffer as usize + done, n);
             done += n;
         }
         if n < want {

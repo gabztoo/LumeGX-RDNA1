@@ -26,6 +26,8 @@
 //! is of no use yet. So those queues can share one turn, in which the oldest batch goes first
 //! (`LARP_DSTORAGE_OLDEST_FIRST`, on; `0` goes back: [`Lanes::ring_clock`]).
 //!
+//! On small processors more workers may read than unpack (`LARP_DSTORAGE_READERS`, off: [`readers`]).
+//!
 //! A BCPack request from a file is served from the decoded-result store
 //! when it holds the same request's bytes, and its decoded bytes are kept
 //! there when not ([`store`]); every other request is decoded.
@@ -42,16 +44,57 @@ use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use larp_formats::bcpack::{self, Tables};
-use larp_gpu::mips::Destination;
+/// Where a request's destination lies: the beta2 layer's answer, or (lgx with `LGX_STREAM`) the facade's. Both have
+/// the same three cases: title memory, a transient read buffer, or a refusal.
+pub enum Destination {
+    Layer(larp_gpu::mips::Destination),
+    Stream(lgx_gpu::stream::buffers::Destination),
+}
+
+/// What a destination asks of the writer.
+enum Where {
+    Title,
+    Buffer,
+    Refused,
+}
+
+impl Destination {
+    /// Title memory (lgx without the stream: no mip handles).
+    fn title() -> Self {
+        Destination::Layer(larp_gpu::mips::Destination::Title)
+    }
+
+    fn place(&self) -> Where {
+        use larp_gpu::mips::Destination as L;
+        use lgx_gpu::stream::buffers::Destination as S;
+        match self {
+            Destination::Layer(L::Title) | Destination::Stream(S::Title) => Where::Title,
+            Destination::Layer(L::Buffer(_)) | Destination::Stream(S::Buffer(_)) => Where::Buffer,
+            Destination::Layer(L::Refused) | Destination::Stream(S::Refused) => Where::Refused,
+        }
+    }
+
+    /// The request ended (before its status is written): the layer is told the bytes landed.
+    fn landed(self, ok: bool) {
+        match self {
+            Destination::Layer(d) => larp_gpu::mips::landed(d, ok),
+            Destination::Stream(d) => lgx_gpu::stream::facade::facade().landed(d, ok),
+        }
+    }
+}
 
 mod deflate;
 mod destinations;
+mod drive;
+mod give_way;
 mod past_cache;
+mod readers;
 mod readmem;
 mod stats;
 mod store;
 mod trace;
 
+use drive::seek_penalty;
 use stats::{Phase, Served, Stamp};
 
 use super::xasync::{E_INVALIDARG, E_NOTIMPL, E_PENDING};
@@ -178,6 +221,7 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
     let seeks = seek_penalty(&file);
     stats::opened(seeks);
+    readers::opened(seeks);
     tracing::debug!(path = name, iid = iid_text(iid), seek_penalty = ?seeks, "dstorage: file opened");
     let id = store::FileId::of(&name, &file);
     larp_loader::name_files_by(path_of);
@@ -415,67 +459,6 @@ impl File {
     }
 }
 
-/// Whether the drive under `file` pays for seeks (a spinning disk), where
-/// reads side by side could cost more seeks than they save. `None` if the
-/// host can't tell.
-fn seek_penalty(file: &std::fs::File) -> Option<bool> {
-    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
-    use windows_sys::Win32::Storage::FileSystem::{
-        CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFinalPathNameByHandleW, OPEN_EXISTING, VOLUME_NAME_GUID,
-    };
-    use windows_sys::Win32::System::IO::DeviceIoControl;
-    use windows_sys::Win32::System::Ioctl::{
-        DEVICE_SEEK_PENALTY_DESCRIPTOR, IOCTL_STORAGE_QUERY_PROPERTY, PropertyStandardQuery, STORAGE_PROPERTY_QUERY,
-        StorageDeviceSeekPenaltyProperty,
-    };
-    // `\\?\Volume{...}\the\path`: the volume is the part before the 4th `\`.
-    let mut path = vec![0u16; 512];
-    loop {
-        // SAFETY: `path` holds `path.len()` characters.
-        let n = unsafe {
-            GetFinalPathNameByHandleW(file.as_raw_handle(), path.as_mut_ptr(), path.len() as u32, VOLUME_NAME_GUID)
-        } as usize;
-        match n {
-            0 => return None,
-            n if n >= path.len() => path.resize(n + 1, 0),
-            n => break path.truncate(n),
-        }
-    }
-    let end = path.iter().enumerate().filter(|&(_, &c)| c == u16::from(b'\\')).nth(3)?.0;
-    path.truncate(end);
-    path.push(0);
-    // SAFETY: a NUL-terminated path; no access is asked, only queries.
-    let handle = unsafe {
-        CreateFileW(path.as_ptr(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE, std::ptr::null(), OPEN_EXISTING, 0, std::ptr::null_mut())
-    };
-    if handle == INVALID_HANDLE_VALUE {
-        return None;
-    }
-    // SAFETY: a handle we just opened and nobody else owns; closed on drop.
-    let volume = unsafe { std::fs::File::from_raw_handle(handle) };
-    let query = STORAGE_PROPERTY_QUERY {
-        PropertyId: StorageDeviceSeekPenaltyProperty,
-        QueryType: PropertyStandardQuery,
-        AdditionalParameters: [0],
-    };
-    let mut answer = DEVICE_SEEK_PENALTY_DESCRIPTOR::default();
-    let mut size = 0u32;
-    // SAFETY: both buffers are the sizes passed; the call is synchronous.
-    let ok = unsafe {
-        DeviceIoControl(
-            volume.as_raw_handle(),
-            IOCTL_STORAGE_QUERY_PROPERTY,
-            (&raw const query).cast(),
-            size_of_val(&query) as u32,
-            (&raw mut answer).cast(),
-            size_of_val(&answer) as u32,
-            &mut size,
-            std::ptr::null_mut(),
-        )
-    };
-    (ok != 0 && size as usize >= size_of_val(&answer)).then_some(answer.IncursSeekPenalty)
-}
-
 static FILE_VTABLE: Methods<8> = Methods([
     missing::<0> as *const (),
     add_ref_instance::<File> as *const (),
@@ -508,7 +491,9 @@ extern "system" fn status_result(this: Array, index: u32) -> HRESULT {
 /// The title polls this (entry 0, a `Sleep(1)` loop) and never
 /// reads the result itself.
 extern "system" fn is_complete(this: Array, index: u32) -> bool {
-    status_result(this, index) != E_PENDING
+    let done = status_result(this, index) != E_PENDING;
+    larp_gpu::threadpol::streaming::polled(!done);
+    done
 }
 
 static STATUS_VTABLE: Methods<5> = Methods([
@@ -541,6 +526,8 @@ struct Scheduler {
     work: Condvar,
     /// A request finished (for full queues and `close`).
     finished: Condvar,
+    /// Where the streamer's reads wait to be unpacked, with [`readers`].
+    places: Option<readers::Places>,
 }
 
 /// Priority weights per class (low, normal, high and real-time), as the
@@ -565,6 +552,8 @@ struct Lanes {
     /// Bytes of staging held by running requests, and the limit.
     staged: u64,
     staging: u64,
+    /// The file reads running, and whether one more may ([`readers`]).
+    more: readers::More,
     /// A start waited for staging space since the last finish.
     starved: bool,
     /// The read that waits for staging space at its turn, by its number, and the staging given to
@@ -624,6 +613,8 @@ unsafe impl Send for Lane {}
 struct Job {
     lane: u64,
     seq: u64,
+    /// Of one of the streamer's queues.
+    ring: bool,
     request: Queued,
     /// Its destination ([`Command::Read`]), taken when it has run.
     into: Option<Destination>,
@@ -645,7 +636,7 @@ fn scheduler() -> Option<&'static Scheduler> {
     static SCHEDULER: OnceLock<Option<Scheduler>> = OnceLock::new();
     static STARTED: std::sync::Once = std::sync::Once::new();
     let scheduler = SCHEDULER
-        .get_or_init(|| Some(Scheduler::new()))
+        .get_or_init(|| Some(Scheduler::of(readers::split())))
         .as_ref()?;
     STARTED.call_once(|| {
         let asked = std::env::var("LARP_DSTORAGE_WORKERS")
@@ -655,7 +646,8 @@ fn scheduler() -> Option<&'static Scheduler> {
             .map(|n| n.clamp(1, 64));
         let priority = std::env::var("LARP_DSTORAGE_PRIORITY").ok();
         let (workers, below_normal) =
-            storage_workers_for(larp_gpu::threadpol::usable_processors(), asked, priority.as_deref());
+            storage_workers_for(larp_gpu::threadpol::usable_processors(), asked.or(readers::split().map(|s| s.workers)), priority.as_deref());
+        let young_below = give_way::asked(larp_gpu::threadpol::usable_processors()) && !below_normal && give_way::begin(workers);
         let started = (0..workers)
             .filter(|&i| {
                 std::thread::Builder::new()
@@ -664,7 +656,8 @@ fn scheduler() -> Option<&'static Scheduler> {
                     .is_ok()
             })
             .count();
-        tracing::info!(workers = started, below_normal, "dstorage: workers");
+        tracing::info!(workers = started, below_normal, young_below, unpacking_at_most = ?readers::split().map(|s| s.places), "dstorage: workers");
+        larp_gpu::pager::needed::managed::install(stats::processor, crate::mousehook::loading);
         #[cfg(feature = "diagnostics")]
         larp_gpu::on_report(stats::report);
     });
@@ -672,8 +665,14 @@ fn scheduler() -> Option<&'static Scheduler> {
 }
 
 impl Scheduler {
+    #[cfg(test)]
     fn new() -> Scheduler {
+        Scheduler::of(None)
+    }
+
+    fn of(split: Option<readers::Split>) -> Scheduler {
         Scheduler {
+            places: split.map(|s| readers::Places::new(s.places, crate::mousehook::loading)),
             lanes: Mutex::new(Lanes {
                 lanes: HashMap::new(),
                 destinations: Default::default(),
@@ -681,6 +680,7 @@ impl Scheduler {
                 next_seq: 0,
                 staged: 0,
                 staging: staging_override().unwrap_or(STAGING),
+                more: readers::More::new(split.is_some()),
                 starved: false,
                 blocked: None,
                 pass: passes_blocked(std::env::var("LARP_DSTORAGE_PASS").ok().as_deref()),
@@ -787,6 +787,7 @@ fn work(scheduler: &'static Scheduler, index: usize, below_normal: bool) {
     larp_gpu::threadpol::tag(larp_gpu::threadpol::Role::Background);
     let counting = larp_gpu::storageworkers::counting();
     stats::worker();
+    give_way::worker();
     let mut lanes = scheduler.lock();
     loop {
         // The storage workers' experiment (`LARP_DSTORAGE_WORKERS_ALTERNATE`) may have this
@@ -815,9 +816,11 @@ fn work(scheduler: &'static Scheduler, index: usize, below_normal: bool) {
             stats::started(job.queued);
             job.queued.elapsed()
         });
+        give_way::runs(job.queued, waited);
         let began = Instant::now();
         let mut result = guarded(&job.request, "running the request", || {
-            execute(&job.request, job.into.as_ref(), &mut job.reading)
+            let place = || scheduler.places.as_ref().filter(|_| job.ring).map(|p| p.take(job.seq));
+            execute(&job.request, job.into.as_ref(), &mut job.reading, &place)
         });
         job.ran += began.elapsed();
         if let Some(delay) = job.reading.later.take() {
@@ -846,11 +849,11 @@ fn work(scheduler: &'static Scheduler, index: usize, below_normal: bool) {
         // (`Lanes::finish`): a view the title writes after the status never
         // names a level whose copy is not queued. Its hold on the buffer's
         // memory goes with it.
-        let texture = matches!(job.into, Some(Destination::Buffer(_)));
+        let texture = matches!(job.into.as_ref().map(Destination::place), Some(Where::Buffer));
         if let Some(into) = job.into.take() {
             let ok = result.is_ok();
             let landed = guarded(&job.request, "landing the mip level", || {
-                larp_gpu::mips::landed(into, ok);
+                into.landed(ok);
                 Ok(Served::Failed)
             });
             if landed.is_err() && ok {
@@ -873,6 +876,9 @@ fn work(scheduler: &'static Scheduler, index: usize, below_normal: bool) {
             ran: job.ran,
             spent,
         });
+        if crate::lgx::on() {
+            lgx_gpu::counters::bump(lgx_gpu::counters::Counter::StreamLanded);
+        }
         // Before the title can see the read complete, and outside the
         // scheduler's lock: a file it has let go of closes here.
         job.request.let_go();
@@ -954,6 +960,10 @@ impl Lanes {
             };
             id = other;
         }
+        if !self.more.may(buffer_bytes(&self.lanes.get(&id)?.reads.front()?.1)) {
+            self.starved = true;
+            return None;
+        }
         let lane = self.lanes.get_mut(&id)?;
         let class = lane.class;
         let staging = staging_bytes(&lane.reads.front()?.1);
@@ -963,6 +973,7 @@ impl Lanes {
         let (seq, request, queued, into) = lane.reads.pop_front()?;
         lane.running.insert(seq, request.address_destination());
         self.staged += staging;
+        self.more.begun(buffer_bytes(&request));
         let size = u64::from(request.destination_size.max(request.source_size)).max(1);
         self.now = self.clock[class];
         self.clock[class] += size * COST[class];
@@ -972,6 +983,7 @@ impl Lanes {
         Some(Job {
             lane: id,
             seq,
+            ring: lane.ring,
             request,
             into,
             staging,
@@ -1007,7 +1019,13 @@ impl Lanes {
             self.starved = true;
             return None;
         }
+        let buffer = buffer_bytes(&self.later[at].1.request);
+        if !self.more.may(buffer) {
+            self.starved = true;
+            return None;
+        }
         self.staged += staging;
+        self.more.begun(buffer);
         // (Reads that were not begun for so many may be: the next finish says so.)
         self.starved |= self.later.len() >= LATER_MOST;
         Some(self.later.swap_remove(at).1)
@@ -1026,6 +1044,7 @@ impl Lanes {
             return Err(Box::new(job));
         }
         self.staged -= job.staging;
+        self.more.over(buffer_bytes(&job.request));
         self.later.push((due, job));
         static SAID: Mutex<Option<Instant>> = Mutex::new(None);
         let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
@@ -1057,6 +1076,7 @@ impl Lanes {
 
     fn finish(&mut self, job: &Job, result: Result<(), HRESULT>) {
         self.staged -= job.staging;
+        self.more.over(buffer_bytes(&job.request));
         if let Some(lane) = self.lanes.get_mut(&job.lane) {
             if let Some(dest) = lane.running.remove(&job.seq) { self.destinations.remove(dest); }
             if let Err(hr) = result {
@@ -1075,6 +1095,7 @@ impl Lanes {
                 return;
             }
             self.ring.pop_front();
+            larp_gpu::threadpol::streaming::batch_done();
             stats::batch(submitted.elapsed());
             trace::batch(id, seq, submitted.elapsed());
         }
@@ -1172,6 +1193,9 @@ impl Lane {
                 .entry()
                 .store(first.unwrap_or(S_OK), Ordering::Release);
             stats::status_written(status.submitted);
+            if crate::lgx::on() {
+                lgx_gpu::counters::bump(lgx_gpu::counters::Counter::StreamCompleted);
+            }
         }
     }
 }
@@ -1193,13 +1217,21 @@ fn staging_bytes(request: &Request) -> u64 {
     }
 }
 
+/// The buffer a request's file is read into: every one has it, also what is not packed. 0: from memory.
+fn buffer_bytes(request: &Request) -> u64 {
+    if request.options & MEMORY_SOURCE == 0 { u64::from(request.source_size) } else { 0 }
+}
+
 /// Ends a queue: what was not started is dropped, and this waits for the
 /// reads already running (they write title memory). One that was put back to
 /// be tried again is dropped as well: nothing of it is written yet.
 fn close_lane(id: u64) {
-    let Some(scheduler) = scheduler() else {
-        return;
-    };
+    if let Some(scheduler) = scheduler() {
+        close_lane_of(scheduler, id);
+    }
+}
+
+fn close_lane_of(scheduler: &Scheduler, id: u64) {
     let mut lanes = scheduler.lock();
     let Lanes { lanes: queues, destinations, .. } = &mut *lanes;
     let Some(lane) = queues.get_mut(&id) else {
@@ -1237,9 +1269,9 @@ fn close_lane(id: u64) {
 
 /// A read that will never run, of a queue that was closed: a mip level that waits for its bytes
 /// is told that they do not come, or it would wait for good.
-fn not_run(into: Option<larp_gpu::mips::Destination>) {
+fn not_run(into: Option<Destination>) {
     if let Some(into) = into {
-        larp_gpu::mips::landed(into, false);
+        into.landed(false);
     }
 }
 
@@ -1382,9 +1414,21 @@ extern "system" fn enqueue_request(this: QueueRef, request: *const Request) {
     let Some(&request) = (unsafe { request.as_ref() }) else {
         return;
     };
-    let into = request
-        .address_destination()
-        .map(|(at, len)| larp_gpu::mips::destination(at, len));
+    // lgx: no mip handles; every address destination is title memory, unless the stream's handles are on.
+    let lgx = crate::lgx::on();
+    let stream = crate::lgx::stream_on();
+    if lgx {
+        lgx_gpu::counters::bump(lgx_gpu::counters::Counter::StreamIssued);
+    }
+    let into = request.address_destination().map(|(at, len)| {
+        if stream {
+            Destination::Stream(lgx_gpu::stream::facade::facade().destination(at, len))
+        } else if lgx {
+            Destination::title()
+        } else {
+            Destination::Layer(larp_gpu::mips::destination(at, len))
+        }
+    });
     queue(this, Command::Read(Queued::new(request), into));
 }
 
@@ -1561,8 +1605,14 @@ fn only_a_game_file_that_does_not_inflate_or_ends_early_is_called_damaged() {
 
 /// Reads, inflates and/or unpacks, and writes one request; how it was
 /// served. With `reading` to be gone on with later ([`Reading::later`])
-/// nothing is written and the failure is none: it is called again.
-fn execute(request: &Request, into: Option<&Destination>, reading: &mut Reading) -> Result<Served, HRESULT> {
+/// nothing is written and the failure is none: it is called again. What is to be unpacked waits for a
+/// `place` first, with its source read and nothing held.
+fn execute<'p>(
+    request: &Request,
+    into: Option<&Destination>,
+    reading: &mut Reading,
+    place: &dyn Fn() -> Option<readers::Place<'p>>,
+) -> Result<Served, HRESULT> {
     let _zone = larp_tracy::zone!("dstorage: request", "{} B", request.destination_size);
     let options = request.options;
     let fail = |hr: HRESULT, why: &str| fail(request, hr, why);
@@ -1600,7 +1650,7 @@ fn execute(request: &Request, into: Option<&Destination>, reading: &mut Reading)
         // at the failed request (runs amd-C and amd-C2, seconds after the
         // world's first frame). It is read beside and copied in: our copy
         // faults into the guard like the title's own writes.
-        let written = matches!(into, Some(Destination::Title | Destination::Buffer(_)));
+        let written = matches!(into.map(Destination::place), Some(Where::Title | Where::Buffer));
         let data = if written {
             match read_source(request, reading) {
                 Err(hr) if reading.later.is_some() => return Err(hr),
@@ -1627,8 +1677,8 @@ fn execute(request: &Request, into: Option<&Destination>, reading: &mut Reading)
         let bytes = stored.bytes();
         if store::check() {
             let mut decoded = vec![0; size];
-            let n = unpacked_source(request, bc, reading)
-                .and_then(|source| unpack(request, bc, tables, &source, &mut decoded))
+            let n = unpacked_source(request, bc, reading, place)
+                .and_then(|(source, _place)| unpack(request, bc, tables, &source, &mut decoded))
                 .ok();
             if reading.later.is_some() {
                 return Err(E_PENDING);
@@ -1644,17 +1694,21 @@ fn execute(request: &Request, into: Option<&Destination>, reading: &mut Reading)
         })?;
         return Ok(Served::Stored);
     }
-    let source = unpacked_source(request, bc, reading)?;
+    let (source, place) = unpacked_source(request, bc, reading, place)?;
     let mut kept = None;
     stats::timed(Phase::Write, || {
         into_destination(request, into, size, |out| {
-            let n = unpack(request, bc, tables, &source, out)?;
-            if let Some(wanted) = &wanted {
-                kept = stats::timed(Phase::Store, || wanted.keep(&out[..n]));
-            }
-            Ok(n)
+            let slow = lgx_gpu::mem::slow_to_read(out.as_ptr() as u64, out.len() as u64);
+            in_fast_memory(slow, out, |out| {
+                let n = unpack(request, bc, tables, &source, out)?;
+                if let Some(wanted) = &wanted {
+                    kept = stats::timed(Phase::Store, || wanted.keep(&out[..n]));
+                }
+                Ok(n)
+            })
         })
     })?;
+    drop(place);
     if let (Some(wanted), Some(kept)) = (wanted, kept) {
         wanted.put(kept);
     }
@@ -1667,6 +1721,55 @@ fn execute(request: &Request, into: Option<&Destination>, reading: &mut Reading)
     Ok(Served::Decoded)
 }
 
+/// Runs `make` on `out`, or, where the processor reads `out` slowly, on memory of this thread's, and what it made is
+/// written to `out` once. An unpacker copies most of its output from what it has just written: into card memory a
+/// thread unpacked 64 KiB in a second.
+fn in_fast_memory(slow: bool, out: &mut [u8], make: impl FnOnce(&mut [u8]) -> Result<usize, HRESULT>) -> Result<usize, HRESULT> {
+    /// The most a thread keeps for its next request; nearly all are of 64 KiB.
+    const KEPT: usize = 1 << 20;
+    thread_local! {
+        static OWN: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    if !slow {
+        return make(out);
+    }
+    OWN.with_borrow_mut(|own| {
+        if own.len() < out.len() {
+            own.resize(out.len(), 0);
+        }
+        let made = make(&mut own[..out.len()]);
+        if let Ok(n) = made {
+            out[..n].copy_from_slice(&own[..n]);
+        }
+        if own.len() > KEPT {
+            *own = Vec::new();
+        }
+        made
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn what_is_unpacked_beside_reaches_the_destination_once_whole() {
+    for len in [0usize, 5, 65_536, (1 << 20) + 7, 300] {
+        let mut out = vec![0xa5; len + 3];
+        let given = in_fast_memory(true, &mut out, |own| {
+            assert_eq!(own.len(), len + 3);
+            own[..len].fill(0x3c);
+            Ok(len)
+        });
+        assert_eq!(given, Ok(len));
+        assert!(out[..len].iter().all(|&b| b == 0x3c) && out[len..] == [0xa5; 3], "only what was made, {len}");
+    }
+    // A failure leaves the destination as it was.
+    let mut out = [7u8; 16];
+    assert_eq!(in_fast_memory(true, &mut out, |own| { own.fill(1); Err(INVALID_DATA) }), Err(INVALID_DATA));
+    assert_eq!(out, [7; 16]);
+    // Where reads are fast it is the destination itself.
+    let at = out.as_ptr();
+    assert_eq!(in_fast_memory(false, &mut out, |own| { assert_eq!(own.as_ptr(), at); Ok(16) }), Ok(16));
+}
+
 /// The store's name for a request's file (none for a memory source).
 fn file_id(request: &Request) -> Option<&store::FileId> {
     // SAFETY: a file object we created; the request holds a reference on it
@@ -1675,25 +1778,31 @@ fn file_id(request: &Request) -> Option<&store::FileId> {
 }
 
 /// A compressed request's source as the last stage takes it: read, and
-/// with zlib before BCPack (the console's order) inflated.
-fn unpacked_source(request: &Request, bc: u8, reading: &mut Reading) -> Result<Source, HRESULT> {
+/// with zlib before BCPack (the console's order) inflated; and the `place` its last stage is run at.
+fn unpacked_source<P>(
+    request: &Request,
+    bc: u8,
+    reading: &mut Reading,
+    place: &dyn Fn() -> Option<P>,
+) -> Result<(Source, Option<P>), HRESULT> {
     let source = match read_source(request, reading) {
         Err(hr) if reading.later.is_some() => return Err(hr),
         read => read.map_err(|hr| fail(request, hr, "reading the source"))?,
     };
+    let place = place();
     if bc != 0 && request.options & ZLIB != 0 {
         let mut packed = vec![0; request.intermediate_size as usize];
         let n = inflate_again(request, &source, &mut packed)?;
         packed.truncate(n);
-        return Ok(Source::Unpacked(packed));
+        return Ok((Source::Unpacked(packed), place));
     }
-    Ok(source)
+    Ok((source, place))
 }
 
 /// The last stage into `out` (the destination's size): BCPack with
 /// `tables`, else zlib. Returns the bytes it produced.
 fn unpack(request: &Request, bc: u8, tables: Option<&Tables>, source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
-    match tables {
+    give_way::unpacking(request.destination_size, || match tables {
         // (In pieces: the records of a whole texture would be twice its size.)
         Some(tables) => stats::timed(Phase::Unpack, || {
             stats::unpacking(|| bcpack::decode_chunked(bc, source, out, tables, UNPACK_BLOCKS))
@@ -1701,7 +1810,7 @@ fn unpack(request: &Request, bc: u8, tables: Option<&Tables>, source: &[u8], out
             .map(|()| out.len())
             .map_err(|e| fail(request, INVALID_DATA, &e.to_string())),
         None => inflate_again(request, source, out),
-    }
+    })
 }
 
 /// Blocks unpacked in one go ([`unpack`]): 64 KiB of BC7.
@@ -1980,6 +2089,19 @@ fn made_up() -> Option<Instant> {
     (ASKED.fetch_add(1, Ordering::Relaxed) % every == every - 1).then(|| Instant::now() + Duration::from_secs(5))
 }
 
+/// For tests on a PC with a fast drive (`LARP_TEST_READ_DELAY_US=N`): every read of a file takes so
+/// much longer, as many as run side by side.
+fn made_slow() {
+    static DELAY: OnceLock<Option<Duration>> = OnceLock::new();
+    let delay = *DELAY.get_or_init(|| {
+        let us = std::env::var("LARP_TEST_READ_DELAY_US").ok().and_then(|v| v.trim().parse().ok()).filter(|&n| n != 0);
+        us.map(|us: u64| Duration::from_micros(us.min(100_000)))
+    });
+    if let Some(delay) = delay {
+        std::thread::sleep(delay);
+    }
+}
+
 /// `size` bytes of the request's file from its offset, or on from where
 /// `reading` stands.
 fn read_file(request: &Request, size: usize, reading: &mut Reading) -> Result<readmem::Bytes, HRESULT> {
@@ -1993,6 +2115,7 @@ fn read_file(request: &Request, size: usize, reading: &mut Reading) -> Result<re
     let reader = if direct.is_none() { state.reader() } else { None };
     let file = reader.as_ref().unwrap_or(&state.file);
     let read = stats::drive(stats::Drive::Game, || {
+        made_slow();
         reading.go_on(
             size,
             request.offset,
@@ -2030,9 +2153,9 @@ fn into_destination(
     fill: impl FnOnce(&mut [u8]) -> Result<usize, HRESULT>,
 ) -> Result<(), HRESULT> {
     let _zone = larp_tracy::zone!("dstorage: into the destination");
-    match into {
-        Some(Destination::Title) => {}
-        Some(Destination::Buffer(_)) => {
+    match into.map(Destination::place) {
+        Some(Where::Title) => {}
+        Some(Where::Buffer) => {
             // SAFETY: the buffer holds the request's `destination_size`
             // bytes, at least `len`, and the request's hold keeps them until
             // it has run.
@@ -2040,12 +2163,12 @@ fn into_destination(
             return fill(out).map(drop);
         }
         // (None: a page destination, which `execute` fails before.)
-        Some(Destination::Refused) | None => return Err(E_INVALIDARG),
+        Some(Where::Refused) | None => return Err(E_INVALIDARG),
     }
     // Opens the guarded blocks. `fill` writes from user mode (a file read is
     // read beside first, see `execute`), so a block guarded again meanwhile
     // faults into the guard instead of failing the write.
-    larp_gpu::kernel_write_begins(request.destination as usize, len);
+    super::d3d12x::kernel_write_begins(request.destination as usize, len);
     // SAFETY: the title's destination holds `destination_size` bytes, at
     // least `len`, and nothing else writes it until completion.
     let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), len) };
@@ -2054,7 +2177,11 @@ fn into_destination(
     // the file and decodes, and told before it a submission or a texture
     // drain that began meanwhile took the destination half written, with
     // nothing to tell it again. (After a failure too: part may be written.)
-    larp_gpu::kernel_wrote(request.destination as usize, len);
+    super::d3d12x::kernel_wrote(request.destination as usize, len);
+    // lgx: textures in the bytes just landed go up (`mips_landed`, the title's own mip streaming).
+    if crate::lgx::on() {
+        crate::lgx::memory::storage_landed(request.destination as usize, len);
+    }
     done.map(drop)
 }
 
@@ -2292,13 +2419,18 @@ mod queue_tests {
     /// What a pool of workers does with what is queued, by the clock of a model: `cost` gives the time
     /// in ms of a request as it is begun. Each request's queue, number and the time it was done at.
     fn played(lanes: &mut Lanes, workers: usize, mut cost: impl FnMut(&Job) -> f64) -> Vec<(u64, u64, f64)> {
+        played_at(lanes, workers, |_, job| cost(job))
+    }
+
+    /// [`played`] with the time a request is begun at.
+    fn played_at(lanes: &mut Lanes, workers: usize, mut cost: impl FnMut(f64, &Job) -> f64) -> Vec<(u64, u64, f64)> {
         let start = Instant::now();
         let (mut now, mut running, mut done) = (0.0f64, Vec::<(f64, Job)>::new(), Vec::new());
         loop {
             while running.len() < workers
                 && let Some(job) = lanes.start(start)
             {
-                running.push((now + cost(&job), job));
+                running.push((now + cost(now, &job), job));
             }
             let Some(i) = (0..running.len()).min_by(|&a, &b| running[a].0.total_cmp(&running[b].0)) else { return done };
             let (at, job) = running.swap_remove(i);
@@ -2335,7 +2467,7 @@ mod queue_tests {
             options, destination: 0x1000 as *mut c_void, _page_offset: 0, destination_size: size,
             source: file.cast_const().cast(), offset, source_size: size, intermediate_size: 0, tag: 0, name: std::ptr::null(),
         };
-        Command::Read(Queued::new(request), Some(Destination::Title))
+        Command::Read(Queued::new(request), Some(Destination::title()))
     }
 
     /// When the title could take each of the streamer's `n` batches: all of its reads are in, and
@@ -2570,7 +2702,7 @@ mod queue_tests {
                 source: file.cast_const().cast(), offset: 8 * i as u64, source_size: 16, intermediate_size: 0, tag: 0,
                 name: std::ptr::null(),
             };
-            Command::Read(Queued::new(request), Some(Destination::Title))
+            Command::Read(Queued::new(request), Some(Destination::title()))
         };
         let array = array_for_test(3);
         let status = |index: u32| {
@@ -2662,7 +2794,7 @@ mod queue_tests {
             lanes.lanes.insert(id, Lane::new(0, 1000));
         }
         let mut send = |lanes: &mut Lanes, id: u64, options: u64| {
-            let read = Command::Read(Queued::new(request(options)), Some(Destination::Title));
+            let read = Command::Read(Queued::new(request(options)), Some(Destination::title()));
             lanes.lanes.get_mut(&id).unwrap().unsubmitted.push(read);
             lanes.submit(id);
         };
@@ -2713,7 +2845,7 @@ mod queue_tests {
             lanes.lanes.insert(id, Lane::new(0, 1000));
         }
         let send = |lanes: &mut Lanes, id: u64, options: u64, size: u32| {
-            let read = Command::Read(Queued::new(request(options, size)), Some(Destination::Title));
+            let read = Command::Read(Queued::new(request(options, size)), Some(Destination::title()));
             lanes.lanes.get_mut(&id).unwrap().unsubmitted.push(read);
             lanes.submit(id);
             lanes.next_seq - 1
@@ -2785,7 +2917,7 @@ mod queue_tests {
         close(queue);
         assert!(start.elapsed() < Duration::from_secs(10), "{:?}", start.elapsed());
         assert!(!destination_in_flight(at as usize, 64));
-        assert!(!matches!(larp_gpu::mips::destination(at as usize, 64), Destination::Buffer(_)), "the level is told");
+        assert!(!matches!(larp_gpu::mips::destination(at as usize, 64), larp_gpu::mips::Destination::Buffer(_)), "the level is told");
         REFUSED.lock().unwrap().clear();
         release(queue);
         assert_eq!(release(file), 0);
@@ -3010,7 +3142,7 @@ mod queue_tests {
         let _one = SCHEDULED.lock().unwrap_or_else(|e| e.into_inner());
         let queue = queue_for_test();
         let source = [1u8; 64];
-        let waits = |at: *mut u8| matches!(larp_gpu::mips::destination(at as usize, 64), Destination::Buffer(_));
+        let waits = |at: *mut u8| matches!(larp_gpu::mips::destination(at as usize, 64), larp_gpu::mips::Destination::Buffer(_));
         let read = |at: *mut u8| Request {
             options: MEMORY_SOURCE, destination: at.cast(), _page_offset: 0, destination_size: 64,
             source: source.as_ptr().cast(), offset: 0, source_size: 64, intermediate_size: 0, tag: 0, name: std::ptr::null(),
@@ -3033,6 +3165,143 @@ mod queue_tests {
         enqueue_request(queue, &read(buffers[2]));
         assert!(!buffers.iter().any(|&at| waits(at)));
         release(queue);
+    }
+
+    /// Sixteen batches of the streamer's on a drive that takes 2 or 3 ms for a read, several at once, with
+    /// 0.6 ms to unpack each: the last is of use to the title in little more than half the time with
+    /// eight that read and two that unpack, and none later. On a drive that seeks nothing changes.
+    #[test]
+    fn a_slow_drive_gives_eight_readers_their_batches_sooner() {
+        let play = |ms: f64, split: Option<readers::Split>, seeks: fn() -> bool| {
+            let file = a_file();
+            let batch = |id: u64| (0..32).map(move |n| read_of(file, ZLIB, (id << 30) + (n << 20), PIECE));
+            let scheduler = queues(true, (0..16).map(|id| (id, batch(id).collect())).collect());
+            let mut lanes = scheduler.lock();
+            if split.is_some() {
+                lanes.more = readers::More::seeking(seeks);
+            }
+            let (workers, places) = split.map_or((4, 4), |s| (s.workers, s.places));
+            let mut free = vec![0.0f64; places];
+            let done = played_at(&mut lanes, workers, |now, _| {
+                let place = free.iter_mut().min_by(|a, b| a.total_cmp(b)).unwrap();
+                *place = place.max(now + ms) + 0.6;
+                *place - now
+            });
+            assert_eq!(done.len(), 16 * 32);
+            assert_eq!((lanes.staged, lanes.more.may(u64::MAX >> 1)), (0, true), "all given back");
+            drop(lanes);
+            usable(&done, 16)
+        };
+        for ms in [2.0, 3.0] {
+            let before = play(ms, None, || false);
+            let after = play(ms, readers::split_for(true, 8), || false);
+            assert!(after[15] < 0.62 * before[15], "{ms}: {} and {} ms", before[15], after[15]);
+            assert!(before.iter().zip(&after).all(|(b, a)| a <= b), "{ms}: {before:?} {after:?}");
+            let seeks = play(ms, readers::split_for(true, 12), || true);
+            assert!(seeks.iter().zip(&before).all(|(a, b)| (a - b).abs() < 1e-6), "{ms}: {before:?} {seeks:?}");
+        }
+    }
+
+    /// The split with its own workers: with all places taken the sound's read is done and none of the
+    /// streamer's; a queue closed then ends once its reads had theirs; and all bytes are right, each
+    /// status after its reads.
+    #[test]
+    fn readers_that_wait_to_unpack_hold_up_no_sound_and_no_close() {
+        const READS: usize = 6;
+        let _one = SCHEDULED.lock().unwrap_or_else(|e| e.into_inner());
+        let plain: Vec<u8> = (0..40_000u32).map(|i| (i / 7 % 251) as u8).collect();
+        let packed = {
+            // Stored blocks: the header, blocks of 65,535 at most, the sum.
+            let (mut a, mut b) = (1u32, 0u32);
+            for &x in &plain {
+                a = (a + u32::from(x)) % 65521;
+                b = (b + a) % 65521;
+            }
+            let len = plain.len() as u16;
+            let mut out = vec![0x78, 0x01, 1];
+            out.extend(len.to_le_bytes());
+            out.extend((!len).to_le_bytes());
+            out.extend(&plain);
+            out.extend((b << 16 | a).to_be_bytes());
+            out
+        };
+        let path = std::env::temp_dir().join(format!("larp-dstorage-readers-{}", std::process::id()));
+        std::fs::write(&path, &packed).unwrap();
+        let state = File::new(std::fs::File::open(&path).unwrap(), Some(false), None);
+        let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), state).cast::<Instance<File>>();
+        let mut out = vec![vec![0u8; plain.len()]; 3 * READS + 1];
+        let to: Vec<*mut u8> = out.iter_mut().map(|o| o.as_mut_ptr()).collect();
+        let read = |i: usize| {
+            let request = Request {
+                options: ZLIB, destination: to[i].cast(), _page_offset: 0, destination_size: plain.len() as u32,
+                source: file.cast_const().cast(), offset: 0, source_size: packed.len() as u32, intermediate_size: 0, tag: 0,
+                name: std::ptr::null(),
+            };
+            Command::Read(Queued::new(request), Some(Destination::title()))
+        };
+        let array = array_for_test(3);
+        let status = |index: u32| {
+            add_ref_instance(array);
+            let status = Status { array, index, submitted: Stamp::now() };
+            status.entry().store(E_PENDING, Ordering::Release);
+            Command::Status(status)
+        };
+        let split = readers::split_for(true, 8).unwrap();
+        let scheduler: &'static Scheduler = Box::leak(Box::new(Scheduler::of(Some(split))));
+        scheduler.lock().more = readers::More::seeking(|| false);
+        for i in 0..split.workers {
+            std::thread::spawn(move || work(scheduler, i, false));
+        }
+        let send = |id: u64, commands: Vec<Command>| {
+            let mut lanes = scheduler.lock();
+            let mut lane = Lane::new(2, 4159);
+            lane.ring = id < RING_QUEUES;
+            for command in &commands {
+                if let Command::Read(r, _) = command {
+                    lanes.destinations.add(r.address_destination());
+                }
+            }
+            lane.unsubmitted = commands;
+            lanes.lanes.insert(id, lane);
+            let new = lanes.submit(id);
+            scheduler.wake(new);
+        };
+        let until = |what: &str, is: &dyn Fn() -> bool| {
+            let began = Instant::now();
+            while !is() {
+                assert!(began.elapsed() < Duration::from_secs(20), "{what}");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        let places = scheduler.places.as_ref().unwrap();
+        let held: Vec<_> = (0..split.places as u64).map(|n| places.take(n)).collect();
+        let batch = |k: usize| (k * READS..(k + 1) * READS).map(read).collect::<Vec<_>>();
+        send(0, batch(0).into_iter().chain([status(0)]).collect());
+        until("the first batch waits", &|| places.waiting() == READS);
+        send(RING_QUEUES, vec![read(3 * READS), status(2)]);
+        until("the sound's read", &|| is_complete(array, 2));
+        assert!(!is_complete(array, 0) && places.waiting() == READS);
+        send(1, batch(1).into_iter().chain([status(1)]).collect());
+        until("every worker waits", &|| places.waiting() == split.workers);
+        // Two of the second batch run; the other four go with the queue, and so does its status.
+        let closing = std::thread::spawn(move || close_lane_of(scheduler, 1));
+        until("the queue is closed", &|| scheduler.lock().lanes.get(&1).is_some_and(|l| l.closed && l.reads.is_empty()));
+        assert!(!closing.is_finished());
+        drop(held);
+        closing.join().unwrap();
+        until("the first batch", &|| is_complete(array, 0));
+        send(2, batch(2));
+        until("all of it", &|| scheduler.lock().lanes.values().all(|l| l.reads.is_empty() && l.running.is_empty()));
+        assert_eq!([status_result(array, 0), status_result(array, 1), status_result(array, 2)], [S_OK, E_PENDING, S_OK]);
+        // SAFETY: the test's own bytes; the workers wrote them by the same addresses.
+        let is = |i: usize| unsafe { std::slice::from_raw_parts(to[i].cast_const(), plain.len()) } == plain;
+        assert!((0..READS).chain(2 * READS..3 * READS + 1).all(is));
+        assert_eq!((READS..2 * READS).filter(|&i| is(i)).count(), split.workers - READS);
+        assert_eq!((scheduler.lock().staged, places.waiting()), (0, 0));
+        assert!(!to.iter().any(|&at| scheduler.lock().destinations.meets(at as usize, plain.len())));
+        release(array);
+        assert_eq!(release(file), 0);
+        std::fs::remove_file(&path).unwrap();
     }
 
     fn queue_for_test() -> *mut Instance<Queue> {

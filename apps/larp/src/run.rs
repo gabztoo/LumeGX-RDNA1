@@ -12,6 +12,7 @@ pub fn run(
     console: Option<Console>,
     stream_budget: Option<StreamBudget>,
     card_budget: Option<u64>,
+    layer: larp_core::render::Layer,
     title_args: &[String],
 ) -> Result<()> {
     use std::sync::Arc;
@@ -28,6 +29,11 @@ pub fn run(
         larp_gpu::on_card(larp_loader::crash_records_card);
     }
     let cfg = larp_core::Config::load()?;
+    // The render layer, before any import is bound (`main` has chosen it already: the same again is fine).
+    larp_hle::modules::d3d12x::select(layer)?;
+    if layer != larp_core::render::Layer::Beta2 {
+        println!("render         {layer}");
+    }
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let prepared = larp_loader::prepare(&original)?;
     let original_hash = prepared.original_hash.clone();
@@ -40,8 +46,10 @@ pub fn run(
 
     let images = cfg.cache_subdir("images")?;
     larp_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
-    // The pipelines play asks for on any PC.
+    // The pipelines play asks for on any PC: lgx's list and beta2's.
+    larp_hle::modules::d3d12x::use_hot_programs(larp_game::hot_programs(&hash));
     larp_hle::modules::d3d12x::use_shipped_pipelines(larp_game::hot_pipelines(&hash));
+    larp_hle::modules::d3d12x::use_mesh_reads(larp_game::mesh_reads());
     // Our replacement shaders, before the title starts.
     larp_hle::modules::d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
     // DirectStorage's decoded results, beside the translations.
@@ -154,6 +162,7 @@ pub fn run(
     //   LARP_PROMPTS=playstation|ps|dualsense: force PlayStation prompts
     //   LARP_PROMPTS=keys|keycaps|keyboard|kb: force PC keyboard key-cap prompts
     //   LARP_PROMPTS=xbox: keep stock Xbox prompts
+    let mut own_key_caps = false;
     {
         let prompts_env = std::env::var("LARP_PROMPTS").ok();
         let env_lc = prompts_env.as_deref().map(|s| s.trim().to_ascii_lowercase());
@@ -196,6 +205,8 @@ pub fn run(
             // stand-in pad's.
             if style == larp_game::prompts::Style::KeyCaps {
                 larp_game::prompts::use_bound_keys(larp_hle::modules::gameinput::prompt_keys);
+                larp_game::prompts::use_joint_keys(larp_hle::modules::gameinput::joint_keys);
+                own_key_caps = true;
             }
             if let Some(b) = build {
                 match unsafe { larp_game::prompts::hook::install(&image, b.key_prompts, style) } {
@@ -212,6 +223,13 @@ pub fn run(
     larp_hle::modules::xmem::reserve_low4g_cushion();
     // Which processors title threads run on, before anything starts one.
     larp_hle::modules::placement::start();
+    // Under lgx the host device is made now, after the address space the driver must not take is reserved and
+    // before the title runs: the driver's start is not timed by the title's hang watchdog.
+    if larp_hle::lgx::on() {
+        larp_hle::lgx::prepare_host();
+        // (Ahead of the settings, which ask for an upscaler.)
+        larp_hle::lgx::upscale::announce();
+    }
     // What the audio path counts, said with the frame-rate line when LARP_FRAME_THREADS is set.
     larp_gpu::threadpol::on_health(larp_hle::modules::audio::health);
     // The settings file before the hooks that read it.
@@ -261,95 +279,7 @@ pub fn run(
     diagnostics();
     // `LARP_SAMPLE`: where the processor's time goes, sampled (any build).
     larp_loader::sample_on_schedule();
-    // Before any hook: it aims the title's instructions at moved arrays, and a detour's copy of some would not follow.
-    crate::subrender::recording_threads(&hash, image.base());
-    // The title's clzero loops as native code on a host without clzero (an Intel one): no exception a loop.
-    // SAFETY: the title's image is mapped and nothing of it runs yet.
-    unsafe { larp_loader::clzero::run_zero_loops_natively(image.base()) };
-    if larp_shader::emit::lowered_walks() {
-        own_builder(&image, &hash)?;
-    } else {
-        bvh_builder(&image, &hash)?;
-    }
-    crate::cascadeturns::install(&hash, image.base());
-    // SAFETY: the title's image of this hash is mapped and nothing of it runs yet.
-    unsafe { larp_gpu::lowhistory::install(&hash, image.base()) };
-    // SAFETY: as above.
-    unsafe { larp_gpu::cachehalf::install(&hash, image.base()) };
-    crate::hooks::constant_uploads(&hash, image.base());
-    crate::hooks::fence_wait(&hash, image.base());
-    crate::hooks::audio_mix_unlock(&hash, image.base());
-    crate::hooks::capacities(&hash, image.base(), title_args);
-    crate::hooks::alias_lives(&hash, image.base());
-    crate::hooks::range_allocator(&hash, image.base());
-    crate::pieces::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
-    crate::hooks::stream_pager(&hash, image.base(), stream_budget.map(StreamBudget::bytes)).map_err(anyhow::Error::msg)?;
-    crate::mips::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
-    crate::hooks::streamed_final(&hash, image.base());
-    crate::hooks::render_phases(&hash, image.base());
-    crate::hooks::render_phases_create(&hash, image.base());
-    crate::hooks::watchdog(&hash, image.base());
-    crate::hooks::tint_lookup(&hash, image.base());
-    crate::title_lock::install(&hash, image.base());
-    crate::wait_pools::install(&hash, image.base());
-    crate::record_sets::install(&hash, image.base());
-    crate::stuck::install(&hash, image.base());
-    crate::hooks::reflex(&hash, image.base());
-    crate::hooks::frame_number(&hash, image.base());
-    crate::updatewaits::place(&hash, image.base());
-    crate::hooks::frame_reset_ask(&hash, image.base());
-    crate::hooks::global_tables(&hash, image.base());
-    crate::hooks::descriptor_tables(&hash, image.base());
-    crate::hooks::wcheap_final(&hash, image.base());
-    crate::hooks::light_records(&hash, image.base());
-    dlss(&hash, &image)?;
-    crate::hooks::view_pool_free(&hash, image.base());
-    crate::hooks::rt_scene_pass(&hash, image.base());
-    crate::rtbooks::install(&hash, image.base());
-    crate::hooks::bodies(&hash, image.base());
-    crate::hitloops::install(&hash, image.base());
-    // A box round characters' hair in the sun's shadow tiles (LARP_HAIR_SUN_SHADOWS), before the title runs.
-    crate::hairbox::install(&hash, image.base());
-    crate::hooks::stream_band_choice(&hash, image.base());
-    crate::hooks::settings(&hash, image.base());
-    crate::hooks::lod_scale(&hash, image.base());
-    crate::hooks::first_person(&hash, image.base());
-    crate::hooks::population(&hash, image.base());
-    crate::hooks::local_shadows(&hash, image.base());
-    crate::hooks::frame_counters(&hash, image.base());
-    crate::hooks::light_cut(&hash, image.base());
-    crate::hooks::rain_height_range(&hash, image.base());
-    crate::session_end::place(&hash, image.base());
-    // The mouse on the world map (build 1.0.2.1 only), before the title runs.
-    // SAFETY: the mapped title image; no title thread runs yet.
-    unsafe { larp_hle::mapmouse::install(image.base()) };
-    crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
-    #[cfg(feature = "diagnostics")]
-    crate::hooks::mip_counts(&hash, image.base());
-    #[cfg(feature = "diagnostics")]
-    crate::hooks::speech(&hash, image.base());
-    crate::hooks::video_planes(&hash, image.base());
-    crate::heap_events::heap_events(&hash, image.base());
-    crate::constant_heap::install(&hash, image.base());
-    // Mouse and keyboard (`LARP_MNK=1`): the mouse camera hook, before the title runs.
-    // SAFETY: the mapped title image; no title thread runs yet.
-    unsafe { larp_hle::mousehook::install(image.base()) };
-    // Keyboard driving, flight keys and the vehicle camera auto-center switch
-    // (`controls.ini`), after the camera hook it checks for.
-    // SAFETY: the mapped title image; no title thread runs yet.
-    unsafe { larp_hle::vehicle::install(&hash, image.base()) };
-    // Keys and mouse as sources of the title's own mapper (`LARP_CONTROLS=native`), after the
-    // mouse's hooks.
-    // SAFETY: the mapped title image; no title thread runs yet.
-    unsafe { larp_hle::nativekeys::install(image.base()) };
-    // The vignette, film grain and lens flares switches (F10), before the title runs.
-    // SAFETY: the mapped title image; no title thread runs yet.
-    unsafe { larp_hle::screenfx::install(&hash, image.base()) };
-    // The field of view (F10), before the title runs.
-    // SAFETY: the mapped title image; no title thread runs yet.
-    unsafe { larp_hle::fov::install(&hash, image.base()) };
-    // SAFETY: the mapped title image.
-    unsafe { larp_gpu::fgscope::install(&hash, image.base()) };
+    place_hooks(&image, &hash, layer, stream_budget, title_args, own_key_caps)?;
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),
@@ -362,10 +292,13 @@ pub fn run(
         late.load(file, show).map_err(|e| format!("{e:#}"))
     }));
     // Without a device nothing would be drawn, and the title would end at the first texture it
-    // reads back, with a message about that.
-    if let Some(why) = larp_gpu::no_device() {
-        larp_loader::log_crash(&format!("larp: {why}"));
-        anyhow::bail!(why);
+    // reads back, with a message about that. (Asking makes beta2's device: not under lgx, which has
+    // its own by now and traces the title's probe rays.)
+    if !larp_hle::lgx::on() {
+        if let Some(why) = larp_gpu::no_device() {
+            larp_loader::log_crash(&format!("larp: {why}"));
+            anyhow::bail!(why);
+        }
     }
     // With the device known: whether it traces the title's probe rays.
     crate::hooks::gi_low_probes(&hash, image.base());
@@ -384,6 +317,165 @@ pub fn run(
     drop(_title_watchdog);
     larp_core::runlog::ended();
     println!("title exited with {code}");
+    Ok(())
+}
+
+/// Places every hook in the mapped title image. Nothing of the title runs yet.
+fn place_hooks(
+    image: &larp_loader::LoadedImage,
+    hash: &str,
+    layer: larp_core::render::Layer,
+    stream_budget: Option<StreamBudget>,
+    title_args: &[String],
+    own_key_caps: bool,
+) -> Result<()> {
+    // Before any hook: it aims the title's instructions at moved arrays, and a detour's copy of some would not follow.
+    crate::subrender::recording_threads(hash, image.base());
+    // The title's clzero loops as native code on a host without clzero (an Intel one): no exception a loop.
+    // SAFETY: the title's image is mapped and nothing of it runs yet.
+    unsafe { larp_loader::clzero::run_zero_loops_natively(image.base()) };
+    // The hooks the chosen layer takes (beta2 takes every one): lgx drops the binding
+    // hooks, which serve beta2's own tables, pieces and heaps.
+    use larp_core::render::Hook;
+    let wants = |hook: Hook| {
+        let wanted = larp_hle::modules::d3d12x::layer().wants(hook);
+        if !wanted {
+            tracing::info!("hook: {hook:?} not installed (render layer {layer})");
+        }
+        wanted
+    };
+    if !larp_hle::lgx::on() && larp_shader::emit::lowered_walks() {
+        own_builder(image, hash)?;
+    } else {
+        bvh_builder(image, hash)?;
+    }
+    // (First: it compares the functions it takes with the title's code.)
+    crate::native::install(hash, image.base());
+    if !larp_hle::lgx::on() {
+        crate::cascadeturns::install(hash, image.base());
+        // SAFETY: the title's image of this hash is mapped and nothing of it runs yet.
+        unsafe { larp_gpu::lowhistory::install(hash, image.base()) };
+    }
+    // SAFETY: the title's image of this hash is mapped and nothing of it runs yet.
+    unsafe { larp_gpu::smallcasters::install(hash, image.base()) };
+    crate::jobworkers::install(hash, image.base());
+    if wants(Hook::ConstantUploads) {
+        crate::hooks::constant_uploads(hash, image.base());
+    }
+    crate::hooks::fence_wait(hash, image.base());
+    // lgx only: the gate store.
+    crate::hooks::gate_store(hash, image.base());
+    crate::hooks::view_slots(image.base());
+    crate::hooks::audio_mix_unlock(hash, image.base());
+    // SAFETY: the title's image of this hash is mapped and nothing of it runs yet.
+    unsafe { larp_hle::modules::soundring::install(hash, image.base()) };
+    crate::hooks::capacities(hash, image.base(), title_args);
+    crate::hooks::alias_lives(hash, image.base());
+    crate::hooks::range_allocator(hash, image.base());
+    if wants(Hook::Pieces) {
+        crate::pieces::install(hash, image.base()).map_err(anyhow::Error::msg)?;
+    }
+    crate::hooks::stream_pager(hash, image.base(), stream_budget.map(StreamBudget::bytes)).map_err(anyhow::Error::msg)?;
+    crate::mips::install(hash, image.base()).map_err(anyhow::Error::msg)?;
+    crate::hooks::streamed_final(hash, image.base());
+    crate::hooks::render_phases(hash, image.base());
+    crate::hooks::render_phases_create(hash, image.base());
+    crate::hooks::watchdog(hash, image.base());
+    crate::hooks::tint_lookup(hash, image.base());
+    crate::title_lock::install(hash, image.base());
+    crate::wait_pools::install(hash, image.base());
+    crate::record_sets::install(hash, image.base());
+    crate::stuck::install(hash, image.base());
+    crate::hooks::reflex(hash, image.base());
+    crate::hooks::frame_number(hash, image.base());
+    crate::updatewaits::place(hash, image.base());
+    crate::hooks::frame_reset_ask(hash, image.base());
+    if wants(Hook::GlobalTables) {
+        crate::hooks::global_tables(hash, image.base());
+    }
+    if wants(Hook::DescriptorTables) {
+        crate::hooks::descriptor_tables(hash, image.base());
+    }
+    if wants(Hook::WcheapFinal) {
+        crate::hooks::wcheap_final(hash, image.base());
+    }
+    if !larp_hle::lgx::on() {
+        crate::hooks::entity_buffer(hash, image.base());
+        crate::hooks::light_records(hash, image.base());
+    }
+    dlss(hash, &image)?;
+    if wants(Hook::ViewPoolFree) {
+        crate::hooks::view_pool_free(hash, image.base());
+    }
+    // (lgx: the title's own builder runs, and needs the pass that feeds it, but with the simple light nothing is built.)
+    if larp_hle::lgx::simple_light_at_start() {
+        crate::hooks::rt_scene_pass(hash, image.base());
+    }
+    if wants(Hook::Bvh) {
+        crate::hooks::rt_scene_pass(hash, image.base());
+        crate::rtbooks::install(hash, image.base());
+        crate::hooks::bodies(hash, image.base());
+        crate::hitloops::install(hash, image.base());
+        // A box round characters' hair in the sun's shadow tiles (LARP_HAIR_SUN_SHADOWS), before the title runs.
+        crate::hairbox::install(hash, image.base());
+    }
+    crate::taskbits::install(hash, image.base());
+    crate::hooks::stream_band_choice(hash, image.base());
+    crate::hooks::settings(hash, image.base());
+    crate::hooks::lod_scale(hash, image.base());
+    crate::hooks::first_person(hash, image.base());
+    crate::hooks::population(hash, image.base());
+    crate::hooks::local_shadows(hash, image.base());
+    crate::hooks::frame_counters(hash, image.base());
+    crate::hooks::light_cut(hash, image.base());
+    crate::hooks::rain_height_range(hash, image.base());
+    crate::session_end::place(hash, image.base());
+    crate::title_ends::install(hash, image.base());
+    // The mouse on the world map (build 1.0.2.1 only), before the title runs.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::mapmouse::install(image.base()) };
+    // A row of ours in the pause menu that opens the settings menu (build 1.0.2.1 only; `LARP_PAUSE_ROW=0`).
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::pauserow::install(image.base()) };
+    crate::copyback::install(hash, image.base()).map_err(anyhow::Error::msg)?;
+    #[cfg(feature = "diagnostics")]
+    crate::hooks::mip_counts(hash, image.base());
+    #[cfg(feature = "diagnostics")]
+    crate::hooks::speech(hash, image.base());
+    crate::hooks::video_planes(hash, image.base());
+    if wants(Hook::HeapEvents) {
+        crate::heap_events::heap_events(hash, image.base());
+    } else {
+        crate::heap_events::record_pool_kept(hash, image.base());
+        crate::stream_writes::install(hash, image.base());
+    }
+    crate::stream_writes::install_silent(hash, image.base());
+    crate::constant_heap::install(hash, image.base());
+    // Mouse and keyboard (`LARP_MNK=1`): the mouse camera hook, before the title runs.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::mousehook::install(image.base()) };
+    // Keyboard driving, flight keys and the vehicle camera auto-center switch
+    // (`controls.ini`), after the camera hook it checks for.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::vehicle::install(hash, image.base()) };
+    // Keys and mouse as sources of the title's own mapper (`LARP_CONTROLS=native`), after the
+    // mouse's hooks.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::nativekeys::install(image.base()) };
+    // The keys prompts show, by the bindings and the vehicle, before the title runs: only where the
+    // icons are key caps of ours (a pad's pictures, and `LARP_CONTROLS=native`'s, stay as they are).
+    if own_key_caps {
+        // SAFETY: the mapped title image; no title thread runs yet.
+        unsafe { larp_hle::promptkeys::install(hash, image.base()) };
+    }
+    // The vignette, film grain and lens flares switches (F10), before the title runs.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::screenfx::install(hash, image.base()) };
+    // The field of view (F10), before the title runs.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::fov::install(hash, image.base()) };
+    // SAFETY: the mapped title image.
+    unsafe { larp_gpu::fgscope::install(hash, image.base()) };
     Ok(())
 }
 
@@ -432,6 +524,10 @@ fn own_builder(image: &larp_loader::LoadedImage, hash: &str) -> Result<()> {
 /// as it was), and nothing builds the title's structures.
 fn bvh_builder(image: &larp_loader::LoadedImage, hash: &str) -> Result<()> {
     use larp_hle::bvh;
+    // lgx (C6: no host structures in v1): the title's own builder runs, observed (`larp_hle::lgx::bvh`).
+    if !larp_hle::modules::d3d12x::layer().wants(larp_core::render::Hook::Bvh) {
+        return lgx_bvh_observed(image);
+    }
     const DLL: &str = "xboxbvhbuilder";
     const PREBUILD: &str = "?GetRaytracingAccelerationStructurePrebuildInfo@XboxBvhBuilder@@";
     let imports = [
@@ -463,6 +559,25 @@ fn bvh_builder(image: &larp_loader::LoadedImage, hash: &str) -> Result<()> {
     Ok(())
 }
 
+/// Under lgx: the title's builder calls that carry addresses (and its constructor) go through
+/// `larp_hle::lgx::bvh`, which logs each address with its allocation (`lgx_gpu::diag::builder_call`)
+/// and calls the builder as it was. A symbol the title does not import, or that is bound to nothing,
+/// is left as it is (said).
+fn lgx_bvh_observed(image: &larp_loader::LoadedImage) -> Result<()> {
+    use larp_hle::lgx::bvh;
+    for (symbol, hook, original) in bvh::hooks() {
+        match image.bound_import(bvh::DLL, symbol) {
+            Some((_, at)) if at != 0 => {
+                let was = image.hook_import(bvh::DLL, symbol, hook)?.unwrap_or(0);
+                original.store(was, std::sync::atomic::Ordering::Release);
+                tracing::info!("hook: {symbol} observed (lgx bvh)");
+            }
+            _ => tracing::warn!("hook: {symbol} not observed: no bound import (lgx bvh)"),
+        }
+    }
+    Ok(())
+}
+
 /// Unless `LARP_UPSCALER=off`: the title's FidelityFX upscaler is answered
 /// by DLSS or FSR (`larp_gpu::dlss`, `larp_gpu::fsr`): the four
 /// FidelityFX imports go to the layer and the title's upscaler pick is
@@ -474,9 +589,37 @@ fn bvh_builder(image: &larp_loader::LoadedImage, hash: &str) -> Result<()> {
 /// do not translate and its picture would stay black.
 fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
     use larp_hle::dlss;
+    let lgx = larp_hle::lgx::on();
+    // On the Vulkan layer FSR and XeSS alone, each where it is switched on and there, and the one that was chosen.
+    let lgx_ours = lgx && dlss::wanted() && {
+        let mut ready = false;
+        for (upscaler, name, prepared) in larp_hle::lgx::upscale::readied() {
+            match prepared {
+                Ok(line) => {
+                    println!("dlss           {name}: {line}");
+                    ready = true;
+                }
+                Err(why) => {
+                    println!("dlss           {name} not there: {why}");
+                    dlss::missing(upscaler, &why);
+                }
+            }
+        }
+        ready
+    };
     // Whatever upscales now: the player can go over to the title's own while it runs.
     if let Some(mode) = larp_game::hooks::hooks(hash).and_then(|h| h.upscaler_mode) {
         crate::hooks::own_upscaler_mask_kept(image.base(), &mode);
+        // The title's own upscaler renders at two thirds of the output unless told otherwise, and on the Vulkan layer at
+        // the part chosen.
+        if lgx {
+            let part = larp_hle::settings::render_part();
+            dlss::own_takes_parts(part.is_some());
+            if let Some(part) = part.filter(|_| dlss::upscaler() == dlss::OWN) {
+                println!("upscaler       the title's own renders at {part:.3} of the output size each way (LARP_UPSCALER_SCALE)");
+            }
+        }
+        crate::hooks::own_upscaler_scale(image.base(), &mode);
     }
     let own_upscaler = || {
         if let Some(mode) = larp_game::hooks::hooks(hash).and_then(|h| h.upscaler_mode)
@@ -486,6 +629,11 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
         }
     };
     if !dlss::wanted() {
+        own_upscaler();
+        return Ok(());
+    }
+    if lgx && !lgx_ours {
+        println!("dlss           not used under lgx (render layer): the title's own upscaler");
         own_upscaler();
         return Ok(());
     }
@@ -506,6 +654,20 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
     ];
     if let Some((missing, _)) = imports.iter().find(|(symbol, _)| image.bound_import(DLL, symbol).is_none()) {
         not_used(&format!("no import {missing}"));
+        return Ok(());
+    }
+    if lgx_ours {
+        for (symbol, entry) in imports {
+            image.hook_import(DLL, symbol, entry)?;
+        }
+        if !crate::hooks::upscaler_mode(image.base(), &mode) {
+            own_upscaler();
+        }
+        let camera = || crate::hooks::camera_source(hash, image.base()).then_some(()).ok_or_else(|| "no hooks for this build (the title's camera)".to_owned());
+        match larp_hle::lgx::upscale::prepare_generation(camera) {
+            Ok(line) => println!("frame gen      {line}; on and off by the setting"),
+            Err(why) => println!("frame gen      not there: {why}"),
+        }
         return Ok(());
     }
     // Each upscaler readied by itself: one missing leaves the other.
@@ -878,8 +1040,12 @@ pub fn menu_choices(exe: &Path, stream: Option<StreamBudget>, card: Option<u64>)
     #[cfg(windows)]
     larp_hle::settings::shader_heap_is(crate::nvprofile::query_heap_mb("larp.exe"));
     let settings = settings_file(exe);
+    let simple = settings.as_deref().and_then(larp_hle::settings::light_chosen);
+    if larp_hle::lgx::on() {
+        larp_hle::lgx::light_preference(simple);
+    }
     // SAFETY: at the start, before any thread of ours reads the environment and anything the light's switches.
-    let light = unsafe { larp_gpu::twolights::choose(settings.as_deref().and_then(larp_hle::settings::light_chosen), || lowers(exe)) };
+    let light = unsafe { larp_gpu::twolights::choose(simple, || lowers(exe)) };
     println!("{light}");
     let Some(settings) = settings else { return (stream, card) };
     let value = |key: &str| larp_hle::settings::menu_value(&settings, key);
@@ -986,6 +1152,65 @@ fn last_crash_was_gpu_failure(text: &str, now: u64, ended: Option<u64>) -> bool 
         .and_then(|n| n.trim().parse::<u64>().ok());
     let failure = lines.get(at + 1).is_some_and(|l| l.contains("host GPU failure"));
     failure && when.is_some_and(|t| now.checked_sub(t).is_some_and(|age| age <= 3 * 24 * 3600) && ended.is_none_or(|e| e <= t))
+}
+
+#[cfg(test)]
+mod hook_tests {
+    use std::fmt::Write;
+    use std::sync::{Arc, Mutex};
+
+    /// Keeps the lines at `WARN` and above, and the placed hooks' count.
+    struct Lines(Arc<Mutex<(Vec<String>, usize)>>);
+
+    impl tracing::Subscriber for Lines {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut line = String::new();
+            event.record(&mut |field: &tracing::field::Field, value: &dyn std::fmt::Debug| {
+                let _ = write!(line, "{field}={value:?} ");
+            });
+            let mut kept = self.0.lock().unwrap();
+            if line.contains("title+0x") {
+                kept.1 += 1;
+            }
+            if *event.metadata().level() <= tracing::Level::WARN {
+                kept.0.push(line);
+            }
+        }
+    }
+
+    /// Every hook of the layer that is asked for finds its place in the title's executable, in the order of a start, and
+    /// the frame heaps are heard. None of the title's code runs. By itself, with the switches of the run it stands for:
+    /// `LARP_TITLE_EXE=<the executable> LUMEGX_RENDER=lgx ... --ignored every_hook`.
+    #[test]
+    #[ignore = "needs the title's executable (LARP_TITLE_EXE), and a process of its own"]
+    fn every_hook_finds_its_place_in_the_executable() {
+        let exe = std::env::var("LARP_TITLE_EXE").expect("LARP_TITLE_EXE");
+        let layer = std::env::var("LUMEGX_RENDER").ok().and_then(|n| larp_core::render::Layer::named(&n)).unwrap_or_default();
+        larp_hle::modules::d3d12x::select(layer).unwrap();
+        let prepared = larp_loader::prepare(&std::fs::read(exe).unwrap()).unwrap();
+        let dir = std::env::temp_dir().join(format!("larp-hooks-{}", std::process::id()));
+        let image = larp_loader::load(&prepared, &dir).unwrap();
+        let kept = Arc::new(Mutex::new((Vec::new(), 0)));
+        tracing::subscriber::with_default(Lines(kept.clone()), || {
+            super::place_hooks(&image, &prepared.original_hash.to_hex(), layer, None, &[], false).unwrap();
+        });
+        let (lines, placed) = std::mem::take(&mut *kept.lock().unwrap());
+        println!("{placed} lines name a place; warnings: {lines:#?}");
+        let failed: Vec<_> = lines.iter().filter(|l| l.contains("not placed") || l.contains("not the code") || l.contains("none for this")).collect();
+        assert!(failed.is_empty(), "{failed:#?}");
+        assert!(placed > 20, "the hooks were not asked for");
+        assert!(larp_gpu::heapfeed::on(), "the frame heaps are not heard");
+    }
 }
 
 #[cfg(test)]

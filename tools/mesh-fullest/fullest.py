@@ -10,9 +10,11 @@ A program is listed only if, on every path of its code, the triangles it asks th
 what the header says of one of its groups, each step of that checked:
 - the message is triangles << 12 | vertices, every value of the one shifted and the other under 1 << 12;
 - the group is one of the header's: its number is compared with their count, or the rest by it.
-Those for which that holds only where the first root constant's top four bits are 0 (no copies packed
-into a group, no list of groups) are listed apart. What the walk does not know keeps a program off. The programs
-are the game's: never keep the folder in a repository.
+Those that hold only in a wider sense are listed apart (`free`): the word may be read at any group's number (the title's
+culling writes the list it comes from, numbers under the header's count alone), and the triangles may be times the
+copies the first root constant's top three bits say (min(first + (1 << bits), limit) - first of them, which the title
+chooses so that vertices and triangles stay within 128). What the walk does not know keeps a program off. The
+programs are the game's: never keep the folder in a repository.
 """
 import collections
 import glob
@@ -34,7 +36,6 @@ SAME = {'s_add_i32': ('add', False), 's_add_u32': ('add', False), 'v_add_nc_u32'
         's_lshl_b32': ('shl', False), 'v_lshlrev_b32': ('shl', True), 's_lshr_b32': ('shr', False), 'v_lshrrev_b32': ('shr', True),
         's_mul_i32': ('mul', False), 'v_mul_lo_u32': ('mul', False), 's_mul_hi_u32': ('mulhi', False), 'v_mul_hi_u32': ('mulhi', False),
         's_min_u32': ('min', False), 'v_min_u32': ('min', False)}
-TRY = (0xe0000000, 0x10000000, 0xf0000000)
 ANY_ORDER = {'add', 'and', 'or', 'mul', 'mulhi', 'min', 'mul_f'}
 BOTH = {'s_and_b64', 's_or_b64'}
 
@@ -61,11 +62,12 @@ class Unknown(Exception):
 
 class Program:
     """A program's code, and what a register holds at an instruction as a node: `(name, operands...)`,
-    kept once each and named by a number. `either`: one of several, by the way the code came.
-    With `none`, an argument's register: as the program runs where its top three bits are 0."""
+    kept once each and named by a number. `either`: one of several, by the way the code came."""
+
+    free = False
 
     def __init__(self, text):
-        self.roots, self.used, self.code, self.none = [], [], [], None
+        self.roots, self.used, self.code = [], [], []
         at = {}
         for line in text.splitlines():
             m = re.match(r'root (\w+)(?:\(\d+\))? user (\d+) slot (\d+)$', line)
@@ -82,7 +84,7 @@ class Program:
                 self.code.append((m[2], [x.strip() for x in re.split(r',(?![^\[(]*[\])])', m[3])] if m[3] else []))
         n = len(self.code)
         self.behind = [[] for _ in range(n)]
-        self.writes, self.empty = [], set()
+        self.writes = []
         for i, (op, a) in enumerate(self.code):
             if op.startswith(('s_setpc', 's_swappc', 's_call', 's_rfe')) or 'movrel' in op or op == '?':
                 raise Unknown(op)
@@ -115,39 +117,6 @@ class Program:
                     self.reached.add(j)
                     todo.append(j)
         self.nodes, self.ids, self.held, self.asked = [], {}, {}, {}
-
-    def without(self, argument, bits):
-        """Leaves out the ways not gone where `bits` of `argument` are 0."""
-        self.none = (argument, bits)
-        self.ways()
-        for i in sorted(self.reached):
-            op, a = self.code[i]
-            if op not in ('s_cbranch_vccnz', 's_cbranch_vccz', 's_cbranch_scc0', 's_cbranch_scc1'):
-                continue
-            try:
-                holds = self.holds(self.node(i, ('scc', 0) if 'scc' in op else ('vcc', 0)), i)
-            except Unknown:
-                continue
-            if holds is not None:
-                taken = holds == (op in ('s_cbranch_vccnz', 's_cbranch_scc1'))
-                self.behind[i] = [self.behind[i][1 if taken else 0]]
-        self.ways()
-        # What then runs for no lane writes no lane's register.
-        for i in self.reached:
-            op, a = self.code[i]
-            if op == 'v_cmpx_lt_i32' and a[0] == 'exec':
-                x, y = (self.is_(self.operand(i, o)) for o in a[1:3])
-                if x is not None and y is not None and (x ^ 1 << 31) >= (y ^ 1 << 31):
-                    self.empty.add(i)
-        for i in self.reached:
-            if self.sources(i, ('exec', 0)) <= self.empty:
-                self.writes[i] = {w for w in self.writes[i] if w[0] != 'v'}
-        self.ways()
-        # (The program began with a lane.)
-        for i in self.reached:
-            if self.code[i][0] == 's_cbranch_execz' and self.every_lane(i):
-                self.behind[i] = [self.behind[i][0]]
-        self.ways()
 
     def sources(self, i, reg):
         """The instructions whose write of `reg` instruction `i` may read; -1: none on some path."""
@@ -299,12 +268,13 @@ class Program:
             if j < 0:
                 continue
             op, a = self.code[j]
-            # (All but none.)
-            but_none = op == 's_andn2_b64' and a[2] == 'exec' and self.sources(j, ('exec', 0)) <= self.empty
-            if op != 's_mov_b64' and not but_none or a[0] != 'exec':
+            if op != 's_mov_b64' or a[0] != 'exec':
                 return False
             if a[1] == '-1' or j in seen:
                 continue
+            halves = [self.sources(j, r) for r in regs(a[1])]
+            if len(halves) == 2 and halves[0] != halves[1]:
+                return False
             for q in self.sources(j, regs(a[1])[0]) if regs(a[1]) else [-1]:
                 if q < 0 or self.code[q][0] != 's_mov_b64' or self.code[q][1][1] != 'exec' or not self.every_lane(q, (*seen, j)):
                     return False
@@ -313,16 +283,7 @@ class Program:
     def is_(self, n):
         """The number `n` is, if it is one always."""
         what = self.nodes[n]
-        if what[0] == 'is':
-            return what[1]
-        if self.none and what[0] in ('shr', 'and'):
-            for x, y in (what[1:], what[:0:-1]) if what[0] == 'and' else (what[1:],):
-                by = self.nodes[y][1] if self.nodes[y][0] == 'is' else None
-                if by is not None and self.nodes[x] == ('argument', 's', self.none[0]):
-                    left = by if what[0] == 'and' else 0xffffffff << by & 0xffffffff
-                    if not left & ~self.none[1]:
-                        return 0
-        return None
+        return what[1] if what[0] == 'is' else None
 
     def holds(self, n, i):
         """Whether condition `n` holds (for a lane mask: for all lanes); None: it may or may not."""
@@ -357,6 +318,8 @@ class Program:
             return max(self.most(what[2]), self.most(what[3]))
         if what[0] in ('and', 'min'):
             return min(self.most(what[1]), self.most(what[2]))
+        if self.free and what[0] == 'mul' and any(map(self.copies, what[1:])):
+            return 128 * 8  # (vertices times copies: the title chooses for 128 at most)
         if what[0] in ('add', 'mul'):
             x, y = self.most(what[1]), self.most(what[2])
             return min(full, x + y if what[0] == 'add' else x * y)
@@ -413,10 +376,37 @@ class Program:
             c = self.holds(what[1], None)
             for x in what[2:] if c is None else [what[2 if c else 3]]:
                 self.triangles(x)
+        elif self.free and what[0] == 'mul' and any(map(self.copies, what[1:])):
+            self.triangles(what[1] if self.copies(what[2]) else what[2])
         elif what[0] == 'add' and 1 in map(self.is_, what[1:]):
             self.counted(what[1] if self.is_(what[2]) == 1 else what[2])
         else:
             raise Unknown('triangles by ' + what[0])
+
+    def copies(self, n):
+        """Every value `n` may have is 1, or the copies packed into a group: 2 to the power of the first constant's
+        top three bits, or what is left of them."""
+        what = self.nodes[n]
+        if what[0] == 'either':
+            return all(map(self.copies, what[1:]))
+        if self.is_(n) == 1:
+            return True
+        if what[0] != 'sub' or self.nodes[what[1]][0] != 'min':
+            return False
+        for x in self.nodes[what[1]][1:]:
+            last = self.nodes[x]
+            if last[0] == 'add' and what[2] in last[1:]:
+                many = self.nodes[last[1] if last[2] == what[2] else last[2]]
+                if many[0] == 'shl' and self.is_(many[1]) == 1:
+                    bits = self.nodes[many[2]]
+                    if bits[0] == 'shr' and self.is_(bits[2]) == 29 and self.nodes[bits[1]] == ('argument', 's', self.constant()):
+                        return True
+        return False
+
+    def constant(self):
+        """The register of the first root constant."""
+        users = {user for root, user, _ in self.roots if root == 'Constants'}
+        return min(users) + 8 if len(users) == 1 else None
 
     def counted(self, n):
         what = self.nodes[n]
@@ -470,6 +460,8 @@ class Program:
 
     def group(self, header, n, within):
         """`n` is the number of one of the header's groups."""
+        if self.free:
+            return
         what = self.nodes[n]
         if self.is_(n) == 0 or n == within:
             return
@@ -513,25 +505,16 @@ class Program:
             raise Unknown('header elsewhere')
 
     def walk(self):
-        """The bits of the first root constant that have to be 0 for that to hold: none, or all it takes;
-        `Unknown` where the walk ends in anything else."""
+        """Whether it holds in the wider sense alone (`free`); `Unknown` where the walk ends in anything else."""
         try:
             self.message()
-            return 0
+            return False
         except Unknown:
-            constants = {user for root, user, _ in self.roots if root == 'Constants'}
-            if len(constants) != 1:
+            if self.constant() is None:
                 raise
-        whole, why = self.behind, None
-        for bits in TRY:
-            self.behind = [list(b) for b in whole]
-            self.without(min(constants) + 8, bits)
-            try:
-                self.message()
-                return bits
-            except Unknown as e:
-                why = e
-        raise why
+        self.free = True
+        self.message()
+        return True
 
 
 def main(folder, out):
@@ -540,7 +523,7 @@ def main(folder, out):
         beginning = int(os.path.basename(f)[:8], 16)
         try:
             with open(f, encoding='utf-8') as text:
-                parts[Program(text.read()).walk() != 0].append(beginning)
+                parts[Program(text.read()).walk()].append(beginning)
         except Unknown as e:
             off[str(e)] += 1
             others.add(beginning)
@@ -551,7 +534,7 @@ def main(folder, out):
     assert not others & (set(parts[0]) | set(parts[1])), 'a program not listed begins as a listed one'
     with open(out, 'wb') as f:
         f.write(struct.pack('<I', len(parts[0])) + b''.join(struct.pack('<I', h) for part in parts for h in part))
-    print(f'{len(parts[0])} plain, {len(parts[1])} with the condition, not listed {sum(off.values())}: {dict(off)}')
+    print(f'{len(parts[0])} plain, {len(parts[1])} in the wider sense, not listed {sum(off.values())}: {dict(off)}')
 
 
 if __name__ == '__main__':

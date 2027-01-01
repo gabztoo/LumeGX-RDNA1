@@ -212,3 +212,41 @@ fn a_copy_ahead_of_the_draw_holds_what_was_there_before() {
     }
     assert!(!host.checked().1, "device removed");
 }
+
+#[test]
+#[ignore = "needs the card, alone in its process: cargo test --release -p larp-gpu --lib -- --ignored a_target_refused"]
+fn a_target_refused_at_first_reaches_its_reader_later() {
+    // SAFETY: before the device is made; no other thread of this test reads it.
+    unsafe { std::env::set_var("LARP_TEST_REFUSE", "water=1") };
+    let host = crate::host::host().expect("a host device on the card");
+    let pass = pass(host);
+    // (Rows that are not a multiple of 256 bytes.)
+    let width = 952u32;
+    let pitch = (width * 4).next_multiple_of(256);
+    let target = crate::resource::test_linear_target(width, HEIGHT);
+    let address = buffers::texture_buffer(target as usize, buffers::Case::WaterTarget).expect("an address all the same");
+    // SAFETY: inside the live texture's memory for its reader.
+    let had = |x: u32, y: u32| unsafe { ((address + (y * pitch + x * 4) as usize) as *const u32).read() };
+    let differ = |of: &dyn Fn(u32, u32) -> u32| {
+        (0..HEIGHT).map(|y| (0..width).filter(|&x| had(x, y) != of(x, y)).count()).sum::<usize>()
+    };
+    let drawn = |seed: u32| {
+        let list = crate::list::test_list_on_card();
+        if seed == 1 {
+            barrier(list, target, LAYOUT_GENERIC_READ, LAYOUT_RENDER_TARGET);
+        }
+        draw(host, &pass, list, target, width, seed);
+        let list = crate::list::host_list(list).unwrap();
+        list.close();
+        host.execute(&[list]);
+    };
+    drawn(1);
+    assert_eq!(differ(&|_, _| 0), 0, "zeros while it is refused");
+    std::thread::sleep(std::time::Duration::from_millis(1_100));
+    for seed in 2..=4 {
+        drawn(seed);
+        assert_eq!(differ(&|x, y| texel(x, y, width, seed)), 0, "picture {seed}");
+        assert_eq!(buffers::texture_buffer(target as usize, buffers::Case::WaterTarget), Ok(address), "the address stays");
+    }
+    assert!(!host.checked().1, "device removed");
+}

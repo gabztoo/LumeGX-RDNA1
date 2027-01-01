@@ -1,0 +1,217 @@
+#version 460
+// The reflections of a pixel held against those of the frames before, and the list of the tiles that still need spreading.
+// program: 71f8a28ebb68efd7caf58853aba5d2c4 64
+//
+// Cheaper than the title's: the place of the mirrored point needs no axes (the thin lens leaves a multiple of the view ray),
+// the three places it could have been are not looked at twice when they are one pixel, each takes one root instead of four,
+// and the pixels around lie in shared memory as they are used, an empty one too far away to count.
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_quad : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#include "common.glsl"
+
+uint halves(vec2 v) { return packFloat2x16(f16vec2(v)); } // to the nearest, as the title's
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 1, binding = 0, std430) buffer Writes { uint w[]; } writes[];
+layout(set = 0, binding = 0) uniform writeonly uimageBuffer writes_typed[];
+
+const uint PASS = 129;                                              // table 4
+const uint CAMERA = 1, NORMAL_BEFORE = 10, DEPTH_BEFORE = 9, VIEW = 19; // table 5
+#define P(byte) F(4, PASS, byte)
+#define CAM(byte) F(5, CAMERA, byte)
+
+shared vec4 around[64]; // brightness and two colours; where, as halves
+shared uint marked;
+
+vec2 full;
+bool inside(ivec2 p) { return all(greaterThanEqual(p, ivec2(0))) && all(lessThan(vec2(p), full)); }
+// The pixel a place was seen in, the frame before.
+ivec2 before(vec3 p) {
+#define M(k) F(5, VIEW, 0x1a0 + 4 * (k))
+    vec3 c = vec3(M(0) * p.x + M(4) * p.y + M(8) * p.z + M(12), M(1) * p.x + M(5) * p.y + M(9) * p.z + M(13), M(3) * p.x + M(7) * p.y + M(11) * p.z + M(15));
+    return ivec2(roundEven(full * (c.xy / c.z * vec2(0.5, -0.5) + 0.5) - 0.5));
+}
+// How far off the ray reflected in that pixel the point lies.
+float off_ray(ivec2 to, vec3 point) {
+    vec3 n = long12(bits12(texelFetch(images[slot(5, NORMAL_BEFORE)], to, 0).xyz));
+    float depth = abs(texelFetch(images[slot(5, DEPTH_BEFORE)], to, 0).x);
+    vec2 c = (vec2(to) + 0.5) * 2.0 * F2(4, PASS, 0x38);
+    c = vec2(c.x - 1.0, 1.0 - c.y);
+    vec3 ray = vec3(dot(F3(4, PASS, 0x1b0), vec3(c, 1.0)), dot(F3(4, PASS, 0x1c0), vec3(c, 1.0)), dot(F3(4, PASS, 0x1d0), vec3(c, 1.0)));
+    vec3 d = point - depth * ray;
+    float nn = dot(n, n), dd = dot(d, d);
+    float along = dot(ray, d) * nn - 2.0 * dot(ray, n) * dot(n, d);
+    return abs(dd - along * dd * inversesqrt(max(dot(ray, ray) * nn * nn * dd, 1e-30)));
+}
+// The change of the normal over the distance to another pixel of the four.
+float bend(vec3 n, vec3 p) {
+    float a = dot(n, n), b = max(dot(p, p), 4e-8);
+    return a * inversesqrt(max(a * b, 1e-30));
+}
+
+bool first, valid, flat_;
+uint n_quad;
+ivec2 at;
+void hold(ivec2 corner, uint ratio, float exposure) {
+    vec2 texel = F2(4, PASS, 0x38), uv = (vec2(at) + 0.5) * texel, size = F2(4, PASS, 0);
+    ivec2 small = ivec2(size * uv);
+    float Z = CAM(8) / (CAM(0xc) + 1.0 - texelFetch(images[slot(4, 94)], at, 0).x);
+    vec4 s = texelFetch(images[slot(5, 2)], small, 0);
+    float dist = abs(s.x);
+    vec3 motion = s.yzw;
+    // one of the pixels the small one stands for was traced
+    uvec2 even = uvec2(at) & ~1u, traced = even + traced_of(even, uvec2(U(4, PASS, 0x200), U(4, PASS, 0x204)));
+    ivec2 in_ = small - corner;
+    vec3 now = uvec2(at) == traced || full.x == size.x ? around[in_.x * 8 + in_.y & 63].xyz : vec3(0.0);
+    bool have = now != vec3(0.0);
+
+    vec4 g = texelFetch(images[slot(5, 11)], at, 0);
+    vec3 N = normal12(g.xyz);
+    vec3 eye = vec3(2.0 * uv.x - 1.0, 1.0 - 2.0 * uv.y, 1.0);
+    vec3 ray = vec3(dot(F3(5, CAMERA, 0x10), eye), dot(F3(5, CAMERA, 0x1c), eye), dot(F3(5, CAMERA, 0x28), eye)), here = Z * ray;
+
+    // mean and spread of the 25 small pixels around
+    vec3 mean = vec3(0.0), square = vec3(0.0);
+    float16_t sum16 = float16_t(0.0);
+    f16vec2 to16 = f16vec2(at);
+    [[unroll]] for (int i = 0; i < 25; i++) {
+        vec4 v = around[(in_.x + i / 5 - 2) * 8 + in_.y + i % 5 - 2 & 63];
+        f16vec2 d = unpackFloat2x16(floatBitsToUint(v.w)) - to16;
+        d *= d;
+        float16_t w16 = float16_t(1.0) / fma(d.x + d.y, float16_t(5.0), float16_t(1.0));
+        float w = float(w16);
+        vec3 wc = w * v.xyz;
+        mean += wc;
+        square += wc * v.xyz;
+        sum16 += w16;
+    }
+    float sum = float(sum16);
+    bool alone = !(sum > 0.0); // nothing around: the frame before is taken as it is
+    if (!alone) {
+        float r = 1.0 / sum;
+        mean *= r;
+        square = sqrt(abs(square * r - mean * mean));
+        if (!have) now = mean;
+    }
+    uint kind = texelFetch(uimages[slot(4, 56)], at, 0).y & 7;
+
+    vec3 nh = N - subgroupQuadSwapHorizontal(N), nv = N - subgroupQuadSwapVertical(N), nd = N - subgroupQuadSwapDiagonal(N);
+    vec3 ph = here - subgroupQuadSwapHorizontal(here), pv = here - subgroupQuadSwapVertical(here), pd = here - subgroupQuadSwapDiagonal(here);
+    float curve = flat_ ? 0.0 : (bend(nh, ph) + bend(nv, pv) + bend(nd, pd)) * uintBitsToFloat(0x3EAAAAABu);
+
+    vec3 V = normalize(ray);
+    float vn = dot(V, N);
+    vec3 R = V - 2.0 * vn * N, shift = F3(4, PASS, 0x1e0);
+    vec3 point = here - motion + shift + R * dist;
+    // the image in the curved mirror, moved back by the reflected motion
+    vec3 image = here + dist / (1.0 - 2.0 * curve * dist * vn) * V - (motion - 2.0 * dot(motion, N) * N);
+    ivec2 p = before(image), old = ivec2(-1);
+    float best = uintBitsToFloat(0x7F7FFFFFu);
+    bool mirrored = false;
+    if (inside(p)) {
+        best = off_ray(p, point);
+        old = p;
+        mirrored = true;
+    }
+    ivec2 q = ivec2(roundEven((texelFetch(images[slot(4, 66)], at, 0).xy * F2(5, CAMERA, 0x4c) + uv) * full - 0.5));
+    if (inside(q) && q != p) {
+        float d = off_ray(q, point);
+        if (d < best) best = d, old = q, mirrored = false;
+    }
+    ivec2 t = before(ray * (dist + Z));
+    if (inside(t) && t != p && t != q) {
+        float d = off_ray(t, point);
+        if (d < best) best = d, old = t, mirrored = false;
+    }
+
+    float keep = 1.0;
+    vec3 was = vec3(0.0);
+    uint state = 0;
+    bool fits = false, lost = false;
+    if (old.x >= 0) {
+        vec3 c = texelFetch(images[slot(5, 8)], old, 0).xyz;
+        if (c != vec3(0.0)) {
+            float far = texelFetch(images[slot(5, DEPTH_BEFORE)], old, 0).x;
+            lost = far < 0.0;
+            far = abs(far);
+            state = texelFetch(uimages[slot(5, 5)], old, 0).x;
+            was = pressed(c * F(4, 34, 0), exposure);
+            float toward = F(5, VIEW, 0xa0) * motion.x + F(5, VIEW, 0xa4) * motion.y + F(5, VIEW, 0xa8) * motion.z;
+            fits = (state >> 13 & 7) == kind && min(abs(far - Z), abs(far - Z + toward + P(0x304))) < 0.15 * max(Z, 1e-5);
+            if (fits && (mirrored || old.y == 0)) {
+                vec4 o = texelFetch(images[slot(5, NORMAL_BEFORE)], old, 0);
+                keep = clamp(1.0 - 50.0 * abs(g.w - o.w), 0.0, 1.0) * clamp((dot(N, normal12(o.xyz)) - 0.99) * uintBitsToFloat(0x42C8000Du), 0.0, 1.0);
+                if (dist != 10000.0) keep += clamp((best - 0.05 + clamp(5.0 * g.w, 0.0, 1.0)) * uintBitsToFloat(0x3F86BCA2u), 0.0, 1.0) * (1.0 - keep);
+            }
+        }
+    }
+
+    float noise = exposure * square.x, least = P(0x284);
+    uint age = 1;
+    vec3 result = mean;
+    if (!fits || U(4, PASS, 0x274) == 0) noise = max(P(0x194), max(max(noise, 0.4), least));
+    else {
+        int most = min(int(U(4, PASS, 0x80)), 31), n = most;
+        float noisy = 0.0;
+        if (!lost) {
+            n = int(state >> 10 & 7);
+            if (n == 0) n = most;
+            noisy = float(state & 127) * uintBitsToFloat(0x3C010204u);
+        }
+        n = min(most, n + 1);
+        age = uint(n);
+        noise = alone ? 0.0 : noise + 0.9 * (noisy - noise);
+        float off = abs(was.x - mean.x), wide = (1.0 + keep) * square.x;
+        float like = wide > 0.0 ? clamp(2.0 - off / wide, 0.0, 1.0) : off == 0.0 && !alone ? 1.0 : 0.0;
+        float w = max(0.25, like * (have ? 1.0 - 1.0 / float(min(most, 1 << n - 1)) : 0.98));
+        if (U(4, PASS, 0xa0) != 0 && !alone) {
+            float moved = distance((vec2(old) + 0.5) * texel, uv);
+            vec3 reach = (P(0x88) + (P(0x8c) - P(0x88)) * clamp(2.0 * noise, 0.0, 1.0)) * square;
+            vec3 held = clamp(was, mean - reach, mean + reach);
+            was = held + (was - held) * (clamp(1.0 - 50.0 * moved, 0.0, 1.0) * like);
+        }
+        result = now + (was - now) * w;
+    }
+    if (valid) {
+        vec3 c = vec3(result.x + result.y - result.z, result.x + result.z, result.x - result.y - result.z);
+        c *= F(4, 22, 4) / (1.0 - grey(c) * exposure);
+        if (U(4, PASS, 0x2a0) != 0) imageStore(ustores[slot(5, 18)], at, uvec4(pack9995(c)));
+        else imageStore(stores[slot(5, 16)], at, vec4(c, 0.0));
+        imageStore(ustores[slot(5, 17)], at, uvec4(min(age, 7) << 10 | kind << 13 | uint(clamp(noise, 0.0, 1.0) * 127.0)));
+    }
+    if ((n_quad & 4) == 0 && clamp((g.w - 0.01) * 200.0, 0.0, 1.0) * noise > least) marked = 1;
+}
+
+void main() {
+    uint k = gl_LocalInvocationIndex, tile = texelFetch(lists[slot(5, 0)], int(gl_WorkGroupID.x >> 2)).x;
+    at = ivec2(tile & 0xFFFF, tile >> 16) + 8 * ivec2(gl_WorkGroupID.x & 1, gl_WorkGroupID.x >> 1 & 1) + ivec2((k >> 2 & 3) * 2 + (k & 1), (k >> 4) * 2 + (k >> 1 & 1));
+    full = F2(4, PASS, 0x30);
+    ivec2 size = ivec2(F2(4, PASS, 0));
+    uint ratio = uint(roundEven(full.x / F(4, PASS, 0)));
+    ivec2 corner = ivec2((uvec2(at) & ~7u) / ratio) - 2;
+    float exposure = texelFetch(images[slot(4, 86)], ivec2(0), 0).x * P(0x90);
+    first = k == 0;
+    if (first) marked = 0;
+
+    ivec2 to = clamp(corner + ivec2(k & 7, k >> 3), ivec2(0), size - 1), from = to * int(ratio);
+    uint ray = texelFetch(uimages[slot(5, 6)], to, 0).x;
+    bool traced = ray != ~0u;
+    if (traced) from += ivec2(ray >> 24 & 1, ray >> 25 & 1);
+    else traced = texelFetch(images[slot(4, 94)], from, 0).x != 0.0;
+    vec3 c = traced ? texelFetch(images[slot(5, 13)], from, 0).xyz : vec3(0.0);
+    // infinitely far if there is nothing
+    around[(k & 7) * 8 + (k >> 3)] = vec4(pressed(c * F(4, 22, 0), exposure), uintBitsToFloat(c == vec3(0.0) ? 0x7C007C00u : halves(vec2(from))));
+    barrier();
+
+    n_quad = texelFetch(uimages[slot(5, 7)], at, 0).y;
+    valid = all(lessThan(vec2(at), full)) && n_quad != 0 && (n_quad & 4) == 0;
+    uint v = valid ? 1 : 0;
+    flat_ = (subgroupQuadSwapHorizontal(v) & subgroupQuadSwapVertical(v) & subgroupQuadSwapDiagonal(v)) == 0;
+    if (valid || first) hold(corner, ratio, exposure);
+    barrier();
+    if (!first) return;
+    uint mark = marked;
+    if (U(4, PASS, 0x288) != 0 && mark == 0) return;
+    uint n = atomicAdd(writes[slot(5, 14)].w[0], 1);
+    imageStore(writes_typed[slot(5, 15)], int(n), uvec4(mark << 24 | uint(at.x >> 3) + uint(0.125 * full.x) * uint(at.y >> 3)));
+}

@@ -1,0 +1,55 @@
+#version 460
+// CS_GenerateDiffusionHierarchy_Downscale: one level of the blurred picture: five overlapping boxes of four looks each, the looks
+// weighed against single bright texels.
+// program: f7c8935ac57230df223759afb7452062 64
+// sampler: 0x92 0xc00000 0x14500000 0
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_image_load_formatted : require
+#include "title.glsl"
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform texture2D images[];
+layout(set = 0, binding = 0) uniform writeonly image2D pictures[];
+layout(set = 0, binding = 0) uniform writeonly uimage2D packed_pictures[];
+layout(set = 2, binding = 0) uniform sampler samplers[];
+
+#define OWN(at) slot(5, (at) / 32)
+
+// Three colours as 9 9 9 5: a power of two shared by all.
+uint shared_power(vec3 v)
+{
+    v = clamp(v, 0.0, 65408.0);
+    const uint power = floatBitsToUint(max(max(1.52587890625e-05, v.x), max(v.y, v.z))) + 0x07804000u & 0x7F800000u;
+    const uvec3 bits = floatBitsToUint(v + uintBitsToFloat(power));
+    return (power << 4) + 0x10000000u | bits.z << 18 | (bits.y & 0x1FFu) << 9 | bits.x & 0x1FFu;
+}
+
+vec4 look(vec2 at)
+{
+    const vec3 c = textureLod(sampler2D(images[OWN(0)], samplers[OWN_SAMPLER(0)]), at, 0.0).xyz;
+    return vec4(c, 1.0) / (1.0 + dot(c, vec3(0.2125, 0.7154, 0.0721)));
+}
+
+void main()
+{
+    // Words 6 to 9: the sizes of this picture and of the one it is made from.
+    const ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    const vec2 at = (vec2(pixel) + 0.5) / vec2(push.user[6], push.user[7]);
+    const vec2 by = (push.user[8] > push.user[6] ? 2.0 : 1.0) / vec2(push.user[8], push.user[9]);
+#define LOOK(x, y) look(fma(vec2(x, y), by, at))
+    vec4 inner = LOOK(-0.5, -0.5);
+    inner += LOOK(-0.5, 0.5);
+    inner += LOOK(0.5, -0.5);
+    inner += LOOK(0.5, 0.5);
+    const vec4 middle = look(at), top = middle + LOOK(0.0, -1.0), bottom = middle + LOOK(0.0, 1.0), left = LOOK(-1.0, 0.0), right = LOOK(1.0, 0.0);
+    vec3 sum = 0.5 * inner.xyz / inner.w;
+#define BOX(half_, side, x, y) { const vec4 box = half_ + side + LOOK(x, y); sum += 0.125 * box.xyz / box.w; }
+    BOX(top, left, -1.0, -1.0)
+    BOX(top, right, 1.0, -1.0)
+    BOX(bottom, left, -1.0, 1.0)
+    BOX(bottom, right, 1.0, 1.0)
+    [[branch]] if ((constant(slot(4, 0xca0 / 32), 0x96c / 4) & 32u) == 0u)
+        imageStore(pictures[OWN(0x20)], pixel, vec4(sum, 0.0));
+    else
+        imageStore(packed_pictures[OWN(0x40)], pixel, uvec4(shared_power(sum), 0u, 0u, 0u));
+}

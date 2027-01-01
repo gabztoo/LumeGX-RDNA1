@@ -73,6 +73,12 @@ impl Told {
     }
 }
 
+/// What of this process lies in the PC's memory instead of the card's, in bytes; `None` where the
+/// system does not say.
+pub(crate) fn now() -> Option<u64> {
+    ask(crate::overlay::gpu::of_host()?).ok()
+}
+
 /// For the end of the card's memory line; empty before there is a card.
 pub(crate) fn text() -> String {
     static TOLD: Told = Told::new();

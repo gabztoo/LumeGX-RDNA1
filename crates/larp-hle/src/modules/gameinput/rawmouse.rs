@@ -2,8 +2,9 @@
 //! `rage::ioMouse`). The one place that asks Windows for raw input, reads it, keeps the pointer in
 //! the window and hides it; `mouse` and `mnk` say when.
 //!
-//! - Raw input is asked for, for the generic mouse, without flags and in the name of the window
-//!   that has the mouse. Windows sends a process's raw mouse to one window, the last that asked:
+//! - Raw input is asked for, for the generic mouse, without flags and in the name of a window of
+//!   its own thread ([`reader`]; `LARP_MOUSE_THREAD=0`: of the window that has the mouse, whose
+//!   thread is the title's and takes messages about once a frame). Windows sends a process's raw mouse to one window, the last that asked:
 //!   a plugin or an overlay in our process can take it, or let it go for everybody. So the
 //!   registration is looked at while the game has the mouse, and taken back ([`Watch`]).
 //! - While the game has the mouse the pointer is hidden and kept to the window's whole client
@@ -14,6 +15,7 @@
 
 use std::sync::{LazyLock, Mutex, Once, PoisonError};
 use super::mouse::Free;
+use super::super::windowthread;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
 use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
@@ -24,6 +26,88 @@ use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 fn watched() -> bool {
     static ON: LazyLock<bool> = LazyLock::new(|| larp_core::switch::on_or("LARP_MOUSE_WATCH", true));
     *ON
+}
+
+/// `LARP_MOUSE_THREAD`: on; `0` reads the mouse on the thread of the title's window, as up to 1.0.17, and
+/// `window` moves that window to a thread of ours, which then reads the mouse ([`windowthread`]).
+/// Without the looks at the registration (`LARP_MOUSE_WATCH=0`) it is read there too.
+fn threaded() -> bool {
+    watched() && windowthread::by() == windowthread::By::Reader
+}
+
+/// The window of [`reader`] is there.
+static READS: AtomicBool = AtomicBool::new(false);
+
+/// Whether a thread that does nothing else reads the mouse: motion is there as it comes, also in a hitch.
+pub(crate) fn as_it_comes() -> bool {
+    READS.load(Relaxed) || windowthread::on()
+}
+
+/// The window raw input is asked for in the name of: a message window whose thread does nothing
+/// else, above the title's threads. So each report is read when it comes, and not when the title's
+/// thread next looks at its messages: some frames then had no motion and the next ones that of two,
+/// and thousands of reports a second took that thread's time. Without flags Windows sends it the
+/// mouse while a window of this process is in front, as SDL's raw input thread has it.
+/// 0: there is none.
+fn reader() -> usize {
+    static WINDOW: LazyLock<usize> = LazyLock::new(|| {
+        let window = read_on_a_thread(|lparam| super::mouse::on_raw(lparam));
+        if window == 0 {
+            tracing::warn!("mouse: no thread of its own to read it: the title's window gets its raw input");
+        } else {
+            READS.store(true, Relaxed);
+            larp_gpu::inputage::mouse_as_it_comes(true);
+            tracing::info!("mouse: read on a thread of its own (LARP_MOUSE_THREAD)");
+        }
+        window
+    });
+    *WINDOW
+}
+
+/// Makes a message window with a thread that hands the `lparam` of each `WM_INPUT` to `read`; 0 if
+/// it could not.
+fn read_on_a_thread(read: impl Fn(isize) + Send + 'static) -> usize {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let thread = std::thread::Builder::new().name("larp-mouse".into()).spawn(move || {
+        let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+        let null = std::ptr::null_mut;
+        // SAFETY: a window without a picture, of a class Windows has.
+        let window = unsafe {
+            wm::CreateWindowExW(0, class.as_ptr(), std::ptr::null(), 0, 0, 0, 0, 0, wm::HWND_MESSAGE, null(), null(), std::ptr::null())
+        };
+        let _ = sender.send(window as usize);
+        if window.is_null() {
+            return;
+        }
+        super::host::above_the_title("the mouse's thread");
+        let mut message = wm::MSG::default();
+        // SAFETY: the standard message loop of this thread. The default handling of a `WM_INPUT`,
+        // which frees its data, comes with the dispatch.
+        unsafe {
+            while wm::GetMessageW(&mut message, null(), 0, 0) > 0 {
+                if message.message == wm::WM_INPUT {
+                    // (A panic must not end the thread: the mouse would be gone for good.)
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| read(message.lParam)));
+                }
+                wm::DispatchMessageW(&message);
+            }
+        }
+    });
+    if thread.is_err() {
+        return 0;
+    }
+    receiver.recv().unwrap_or(0)
+}
+
+/// In whose name raw input is asked for while `hwnd` has the mouse.
+fn target(hwnd: HWND) -> usize {
+    if hwnd.is_null() || !threaded() {
+        return hwnd as usize;
+    }
+    match reader() {
+        0 => hwnd as usize,
+        reader => reader,
+    }
 }
 
 /// How often the registration is looked at while the game has the mouse, and how long without a
@@ -318,7 +402,7 @@ pub(crate) fn give(hwnd: HWND) {
         return;
     }
     if watched() {
-        return WATCH.give(hwnd as usize);
+        return WATCH.give(target(hwnd));
     }
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
@@ -336,14 +420,14 @@ pub(super) fn taken(hwnd: HWND) {
     give(hwnd);
     WATCH.anew();
     if !cfg!(test) && watched() {
-        WATCH.check(hwnd as usize, false);
+        WATCH.check(target(hwnd), false);
     }
 }
 
 /// At each poll while the game has the mouse in `hwnd`: once a second a look at the registration.
 pub(super) fn look(hwnd: HWND) {
     if !cfg!(test) && watched() && !hwnd.is_null() && WATCH.due(super::now()) {
-        WATCH.check(hwnd as usize, false);
+        WATCH.check(target(hwnd), false);
     }
 }
 
@@ -360,7 +444,7 @@ fn click(hwnd: HWND) {
     // Touch and pen click without a mouse (the signature Windows gives their messages).
     // SAFETY: a plain query of this thread's last message.
     if unsafe { wm::GetMessageExtraInfo() } as u32 & 0xFFFF_FF00 != 0xFF51_5700 {
-        WATCH.check(hwnd as usize, true);
+        WATCH.check(target(hwnd), true);
     }
 }
 
@@ -403,6 +487,15 @@ pub(super) fn read(lparam: isize) -> Option<(i32, i32)> {
     WATCH.raw(super::now());
     // SAFETY: a mouse's data.
     super::positions::motion(unsafe { &raw.data.mouse })
+}
+
+/// How long the message the window's thread took last had lain in Windows' queue, in microseconds.
+/// Windows' clock for it goes in steps of 16 ms: right over many, not for one.
+pub(crate) fn waited() -> u64 {
+    // SAFETY: plain queries.
+    let ms = unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount().wrapping_sub(wm::GetMessageTime() as u32) };
+    // (A message of this very moment may be stamped ahead.)
+    if ms > i32::MAX as u32 { 0 } else { u64::from(ms) * 1000 }
 }
 
 /// Where raw input was refused or lost: the motion in a `WM_MOUSEMOVE` of the captured mouse.
@@ -624,6 +717,24 @@ mod tests {
         assert_eq!((pointer.moved((1310, 450)), pointer.vain), ((10, 0), 1));
         pointer.put((800, 450));
         assert_eq!((pointer.moved((805, 450)), pointer.vain), ((5, 0), 0));
+    }
+
+    #[test]
+    fn a_thread_of_its_own_reads_what_comes_to_its_window() {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let window = read_on_a_thread(move |lparam| {
+            let _ = sender.send((lparam, std::thread::current().name().map(str::to_owned)));
+            assert_ne!(lparam, 7, "a panic does not end it");
+        });
+        assert_ne!(window, 0);
+        for lparam in [7, 8] {
+            // SAFETY: a message to a window of this process; no raw input has such a handle.
+            assert_ne!(unsafe { wm::PostMessageW(window as HWND, wm::WM_INPUT, 1, lparam) }, 0);
+            let (came, thread) = receiver.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+            assert_eq!((came, thread.as_deref()), (lparam, Some("larp-mouse")));
+        }
+        // SAFETY: as above; its loop ends.
+        unsafe { wm::PostMessageW(window as HWND, wm::WM_QUIT, 0, 0) };
     }
 
     /// Windows' own registration, which is one for the process: all in one test.

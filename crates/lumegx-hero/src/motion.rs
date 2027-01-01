@@ -31,6 +31,8 @@ pub struct MotionTuning {
     pub shadows: f32,
     /// Birds glide and loop.
     pub birds: bool,
+    /// How much of them is seen (0 hides them, still or not).
+    pub birds_seen: f32,
     /// Faint idle pulse in the taillights (off by default: a parked car's lights don't pulse).
     pub taillight_idle: f32,
     /// Seconds to fade the motion in or out when it is switched on or off.
@@ -51,6 +53,7 @@ impl Default for MotionTuning {
             glint: 1.0,
             shadows: 1.0,
             birds: true,
+            birds_seen: 1.0,
             taillight_idle: 0.0,
             fade_secs: 0.6,
         }

@@ -13,19 +13,6 @@
 //! these buffers live as long as their list, which is kept for the run, and
 //! one in each of those heaps would keep it from going back.
 //!
-//! With `LARP_BUDGETS_SHARED=1` 256 lists have 256 bytes each of one buffer
-//! of 64 KiB: 900 lists take 256 KiB in place of 57 MB. That buffer has no
-//! resource state (`crate::host` `parts_buffer`), and nothing names it in a barrier: global ones ([`crate::barriers::Wait`]) stand where
-//! the changes of state do else, two of the three, as what the last leads to
-//! is a read. D3D12 lets one buffer be read by many and written by one kind
-//! of access at a time where the regions are apart ("Single-Queue
-//! Simultaneous Access"); a list's zeros, written as a copy, therefore wait
-//! for the shaders of the lists before. One queue writes: with the switch the
-//! title's compute queues' lists run on the graphics queue
-//! (`crate::queues`), and with its async compute asked for nothing is
-//! shared. (Until 23 December 2026 these were 256 buffers placed over one
-//! 64 KiB, which D3D12 forbids to use together: `crate::uppack`.)
-//!
 //! **In mapped memory** they are places of one buffer: no list names it in a
 //! barrier. It is promoted from the common state, to a copy's destination by
 //! the lists with words on the card and to unordered access by those without;
@@ -62,52 +49,28 @@ const PLACED: u64 = 64 << 10;
 const HEAP: u64 = 4 << 20;
 /// A list's place in mapped memory, and the buffer they are cut from: 256
 /// lists'.
-const PLACE: u64 = 256;
+pub(crate) const PLACE: u64 = 256;
 const MAPPED: u64 = 64 << 10;
 
-/// A list's words on the card: the buffer, and where they begin there.
+/// A list's words on the card: a buffer of its own.
 pub(crate) struct Card {
     pub(crate) buffer: ID3D12Resource,
-    pub(crate) base: u64,
-    /// The buffer is other lists' too: no barrier may name it.
-    pub(crate) shared: bool,
 }
 
 impl Card {
     /// The host address of its words.
     pub(crate) fn gpu(&self) -> u64 {
         // SAFETY: a live buffer.
-        unsafe { self.buffer.GetGPUVirtualAddress() + self.base }
+        unsafe { self.buffer.GetGPUVirtualAddress() }
     }
 }
 
-/// Whether lists share a buffer on the card (`LARP_BUDGETS_SHARED=1`; else each has its own). Not
-/// with the title's async compute (`LARP_ASYNC_COMPUTE=1`): one queue writes (module notes).
-pub(crate) fn shares() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let asked = std::env::var("LARP_BUDGETS_SHARED").is_ok_and(|v| v.trim() == "1");
-        let on = asked && std::env::var("LARP_ASYNC_COMPUTE").map_or(true, |v| v.trim() != "1");
-        if asked && !on {
-            tracing::warn!("indirect budgets: a buffer each: LARP_BUDGETS_SHARED=1 is not used with LARP_ASYNC_COMPUTE=1");
-        }
-        tracing::info!(on, "indirect budgets: 256 lists share one buffer of 64 KiB on the card (LARP_BUDGETS_SHARED)");
-        on
-    })
-}
-
-// (A list's words end before the next one's, and a place begins where any view may.)
-const _: () = assert!(crate::indirect::BUDGET_WORDS as u64 * 4 <= PLACE && PLACE.is_multiple_of(256) && PLACED.is_multiple_of(PLACE));
-
-/// The 256 lists' parts of `buffer`, of [`PLACED`] bytes.
-fn parts(buffer: &ID3D12Resource) -> Vec<Card> {
-    (0..PLACED / PLACE).map(|i| Card { buffer: buffer.clone(), base: i * PLACE, shared: true }).collect()
-}
+// (A list's words end before the next one's in mapped memory, and a place begins where any view may.)
+const _: () = assert!(crate::indirect::BUDGET_WORDS as u64 * 4 <= PLACE && PLACE.is_multiple_of(256));
 
 /// Records, before a list's first use of its words `card`, their zeroing: ahead of it a wait for what
 /// may write or read them, behind it all that follows waits.
 pub(crate) fn zeroed(list: &ID3D12GraphicsCommandList7, card: &Card) {
-    use crate::barriers::Wait;
     let (at, buffer) = (card.gpu(), &card.buffer);
     let zeros: [_; crate::indirect::BUDGET_WORDS] =
         std::array::from_fn(|k| D3D12_WRITEBUFFERIMMEDIATE_PARAMETER { Dest: at + k as u64 * 4, Value: 0 });
@@ -117,9 +80,9 @@ pub(crate) fn zeroed(list: &ID3D12GraphicsCommandList7, card: &Card) {
     // SAFETY: an open list; the words are the list's own, and a buffer of its own is in the common
     // state at the start of every recording.
     unsafe {
-        if card.shared { crate::barriers::wait_on(list, Wait::CopyBefore) } else { list.ResourceBarrier(&[state(common, copy)]) }
+        list.ResourceBarrier(&[state(common, copy)]);
         list.WriteBufferImmediate(zeros.len() as u32, zeros.as_ptr(), None);
-        if card.shared { crate::barriers::wait_on(list, Wait::CopyAfter) } else { list.ResourceBarrier(&[state(copy, unordered)]) }
+        list.ResourceBarrier(&[state(copy, unordered)]);
     }
 }
 
@@ -130,16 +93,10 @@ pub(crate) fn copied_out(list: &ID3D12GraphicsCommandList7, card: &Card, to: &ID
         (D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     // SAFETY: an open list; the words and the place in `to` are the list's own.
     unsafe {
-        if card.shared {
-            crate::barriers::wait_on(list, crate::barriers::Wait::CopyBefore);
-        } else {
-            list.ResourceBarrier(&[state(unordered, copy)]);
-        }
-        list.CopyBufferRegion(to, at, &card.buffer, card.base, crate::indirect::BUDGET_WORDS as u64 * 4);
+        list.ResourceBarrier(&[state(unordered, copy)]);
+        list.CopyBufferRegion(to, at, &card.buffer, 0, crate::indirect::BUDGET_WORDS as u64 * 4);
         // (Nothing waits for a read of these words but the list's next recording, once this has run.)
-        if !card.shared {
-            list.ResourceBarrier(&[state(copy, common)]);
-        }
+        list.ResourceBarrier(&[state(copy, common)]);
     }
 }
 
@@ -298,11 +255,6 @@ pub(crate) fn on_card() -> Option<Held<Card>> {
             // (Kept for the run, as the places are.)
             std::mem::forget(crate::truebytes::count(crate::truebytes::Of::Budgets, 4 * crate::indirect::BUDGET_WORDS as u64, taken));
         };
-        if shares() {
-            let Some(buffer) = host.parts_buffer(Pool::Bind, PLACED) else { return Vec::new() };
-            crate::host::name(&buffer, || "indirect budgets, shared".to_owned());
-            return parts(&buffer).into_iter().inspect(|_| counted(PLACE)).collect();
-        }
         let desc = D3D12_HEAP_DESC {
             SizeInBytes: HEAP,
             Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
@@ -323,7 +275,7 @@ pub(crate) fn on_card() -> Option<Held<Card>> {
         crate::hostmem::heap(Pool::Bind, &heap);
         crate::host::name(&heap, || "indirect budgets".to_owned());
         let places = (0..HEAP / PLACED)
-            .filter_map(|i| Some(Card { buffer: host.uav_buffer_from(&heap, i * PLACED, PLACED)?, base: 0, shared: false }))
+            .filter_map(|i| Some(Card { buffer: host.uav_buffer_from(&heap, i * PLACED, PLACED)? }))
             .inspect(|c| crate::host::name(&c.buffer, || "indirect budget".to_owned()))
             .inspect(|_| counted(PLACED))
             .collect();
@@ -480,134 +432,6 @@ mod tests {
         other.close();
         other.release_whole();
         assert!(super::line().contains("LARP_LIST_BUFFERS_BACK=1"));
-    }
-
-    /// On Windows' software device with the debug layer: 256 lists with parts of one buffer, in one
-    /// submission, each zeroing its own, counting there in a program and copying it out, by the layer's own
-    /// global barriers. No list finds another's words, and the layer finds nothing wrong.
-    #[test]
-    #[ignore = "sets the debug layer for the process; the software device or the card, by name"]
-    fn lists_that_share_a_buffer_keep_their_own_words() {
-        let _one = crate::softdevice::one();
-        use windows::Win32::Graphics::Direct3D::{D3D_FEATURE_LEVEL_12_0, Fxc::D3DCompile};
-        use windows::Win32::Graphics::Direct3D12::*;
-        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter, IDXGIFactory4};
-        use windows::core::{Interface, s};
-        const WORDS: usize = crate::indirect::BUDGET_WORDS;
-        const { assert!(WORDS as u64 * 4 <= super::PLACE) };
-        const SOURCE: &str = "
-            RWByteAddressBuffer own : register(u0);
-            cbuffer k : register(b0) { uint words; uint add; }
-            [numthreads(64, 1, 1)] void main(uint i : SV_DispatchThreadID) { own.InterlockedAdd(i % words * 4, add); }";
-        // SAFETY: plain creations on the adapter; everything lives until the fence is reached.
-        unsafe {
-            let mut debug: Option<ID3D12Debug> = None;
-            D3D12GetDebugInterface(&mut debug).expect("the debug layer");
-            debug.expect("the debug layer").EnableDebugLayer();
-            let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
-            let on_card = std::env::var("LARP_TEST_ON_CARD").is_ok_and(|v| v == "1");
-            let adapter: IDXGIAdapter =
-                if on_card { crate::uppack::largest_card(&factory) } else { factory.EnumWarpAdapter().unwrap() };
-            let mut device: Option<ID3D12Device> = None;
-            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).unwrap();
-            let device = device.unwrap();
-            let info: ID3D12InfoQueue = device.cast().unwrap();
-            let buffer = |kind, bytes, flags, state| {
-                let desc = D3D12_RESOURCE_DESC {
-                    Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-                    Width: bytes,
-                    Height: 1,
-                    DepthOrArraySize: 1,
-                    MipLevels: 1,
-                    SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                    Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-                    Flags: flags,
-                    ..Default::default()
-                };
-                let heap = D3D12_HEAP_PROPERTIES { Type: kind, ..Default::default() };
-                let Some(state) = state else { return crate::host::stateless_buffer(&device, &heap, &desc).unwrap() };
-                let mut made: Option<ID3D12Resource> = None;
-                device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut made).unwrap();
-                made.unwrap()
-            };
-            let uav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-            let cards = super::parts(&buffer(D3D12_HEAP_TYPE_DEFAULT, super::PLACED, uav, None));
-            assert!(cards.len() == 256 && cards.windows(2).all(|c| c[1].base - c[0].base == super::PLACE));
-            assert_eq!(cards[255].base + super::PLACE, super::PLACED);
-            let back = buffer(D3D12_HEAP_TYPE_READBACK, super::PLACED, D3D12_RESOURCE_FLAG_NONE, Some(D3D12_RESOURCE_STATE_COPY_DEST));
-            let params = [
-                D3D12_ROOT_PARAMETER { ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV, ..Default::default() },
-                D3D12_ROOT_PARAMETER {
-                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
-                    Anonymous: D3D12_ROOT_PARAMETER_0 {
-                        Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: 0, Num32BitValues: 2 },
-                    },
-                    ..Default::default()
-                },
-            ];
-            let desc = D3D12_ROOT_SIGNATURE_DESC { NumParameters: 2, pParameters: params.as_ptr(), ..Default::default() };
-            let mut blob = None;
-            D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None).unwrap();
-            let blob = blob.unwrap();
-            let bytes = std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
-            let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes).unwrap();
-            let mut code = None;
-            D3DCompile(SOURCE.as_ptr().cast(), SOURCE.len(), None, None, None, s!("main"), s!("cs_5_1"), 0, 0, &mut code, None).unwrap();
-            let code = code.unwrap();
-            let mut pso = D3D12_COMPUTE_PIPELINE_STATE_DESC {
-                pRootSignature: std::mem::ManuallyDrop::new(Some(root.clone())),
-                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.GetBufferPointer(), BytecodeLength: code.GetBufferSize() },
-                ..Default::default()
-            };
-            let pipeline: ID3D12PipelineState = device.CreateComputePipelineState(&pso).unwrap();
-            std::mem::ManuallyDrop::drop(&mut pso.pRootSignature);
-            let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default()).unwrap();
-            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
-            // Twice, so that the zeros have something to clear.
-            for turn in 0..2u32 {
-                let (mut kept, mut lists) = (Vec::new(), Vec::new());
-                for (i, card) in cards.iter().enumerate() {
-                    let kind = D3D12_COMMAND_LIST_TYPE_DIRECT;
-                    let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(kind).unwrap();
-                    let list: ID3D12GraphicsCommandList7 = device.CreateCommandList(0, kind, &allocator, None).unwrap();
-                    super::zeroed(&list, card);
-                    list.SetComputeRootSignature(&root);
-                    list.SetPipelineState(&pipeline);
-                    list.SetComputeRootUnorderedAccessView(0, card.gpu());
-                    let k = [WORDS as u32, i as u32 + 1 + turn];
-                    list.SetComputeRoot32BitConstants(1, 2, k.as_ptr().cast(), 0);
-                    list.Dispatch(WORDS as u32, 1, 1);
-                    super::copied_out(&list, card, &back, i as u64 * super::PLACE);
-                    list.Close().unwrap();
-                    lists.push(Some(list.cast::<ID3D12CommandList>().unwrap()));
-                    kept.push(allocator);
-                }
-                queue.ExecuteCommandLists(&lists);
-                queue.Signal(&fence, u64::from(turn) + 1).unwrap();
-                fence.SetEventOnCompletion(u64::from(turn) + 1, windows::Win32::Foundation::HANDLE::default()).unwrap();
-                device.GetDeviceRemovedReason().unwrap();
-                let mut from = std::ptr::null_mut();
-                back.Map(0, None, Some(&mut from)).unwrap();
-                for i in 0..cards.len() {
-                    let read = std::slice::from_raw_parts(from.cast::<u32>().add(i * super::PLACE as usize / 4), WORDS);
-                    // (64 times as many threads as words, 64 on each.)
-                    assert!(read.iter().all(|&w| w == 64 * (i as u32 + 1 + turn)), "turn {turn}, list {i}: {read:?}");
-                }
-            }
-            let said: Vec<String> = (0..info.GetNumStoredMessages())
-                .filter_map(|i| {
-                    let mut len = 0;
-                    info.GetMessage(i, None, &mut len).ok()?;
-                    let mut bytes = vec![0u64; len.div_ceil(8)];
-                    let m = bytes.as_mut_ptr().cast::<D3D12_MESSAGE>();
-                    info.GetMessage(i, Some(m), &mut len).ok()?;
-                    let m = &*m;
-                    (m.Severity.0 <= D3D12_MESSAGE_SEVERITY_WARNING.0)
-                        .then(|| std::ffi::CStr::from_ptr(m.pDescription.cast()).to_string_lossy().into_owned())
-                })
-                .collect();
-            assert!(said.is_empty(), "{}", said.join("\n"));
-        }
     }
 
     /// On the device: places apart in one buffer, zeroed; buffers on the card

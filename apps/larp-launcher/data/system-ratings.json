@@ -1,0 +1,82 @@
+# LumeGX system ratings
+#
+# IMPORTANT: the LumeGX launcher reads this file. The copy on GitHub is the official one: launchers look at it
+# from time to time and bring their own copy up to date. Keep the layout. With every change, raise "revision"
+# by one and set "updated" to the day.
+#
+# This is a work in progress. It is updated as we improve and expand the info. Launcher 4.0.0 and newer come
+# with the latest version of this file and fetch a newer one when there is one.
+#
+# Ratings:  good | okay | borderline | degraded | underpowered | unidentified
+# Presets:  optimized | balanced | high_quality
+#
+# In each list the first entry that matches is used. The lowest rated part sets the recommended preset.
+{
+  "name": "LumeGX system ratings",
+  "format": 1,
+  "revision": 11,
+  "updated": "2026-12-31",
+  "ratings": ["good", "okay", "borderline", "degraded", "underpowered", "unidentified"],
+  "gpu_unsupported": ["RX 460", "RX 470", "RX 480", "RX 550", "RX 560", "RX 570", "RX 580", "RX 590", "VEGA", "RADEON VII"],
+  "gpu": [
+    {"id": "rx_9000_7000_big", "match": {"names": ["RX 9", "RX 7"], "min_vram_gb": 12}, "rating": "good"},
+    {"id": "rx_6000_big", "match": {"names": ["RX 6"], "min_vram_gb": 10}, "rating": "good"},
+    {"id": "radeon_pro_5700", "match": {"names": ["PRO W5700", "PRO 5700"]}, "rating": "okay"},
+    {"id": "radeon_pro_5600", "match": {"names": ["PRO 5600M"]}, "rating": "borderline"},
+    {"id": "radeon_pro_5500", "match": {"names": ["PRO W5500", "PRO 5500M"]}, "rating": "degraded"},
+    {"id": "rx_5700_xt", "match": {"names": ["RX 5700 XT"]}, "rating": "good"},
+    {"id": "rx_5700", "match": {"names": ["RX 5700"]}, "rating": "okay"},
+    {"id": "rx_5600", "match": {"names": ["RX 5600"]}, "rating": "borderline"},
+    {"id": "rx_6600_family", "match": {"names": ["RX 6600", "RX 6650"]}, "rating": "borderline"},
+    {"id": "rx_6000_small", "match": {"names": ["RX 6"]}, "rating": "unidentified"},
+    {"id": "rx_5500_4gb", "match": {"names": ["RX 5500"], "max_vram_gb": 5}, "rating": "underpowered"},
+    {"id": "rx_5500", "match": {"names": ["RX 5500"]}, "rating": "degraded"},
+    {"id": "gtx_1080_ti", "match": {"names": ["GTX 1080 TI"]}, "rating": "degraded"},
+    {"id": "gtx", "match": {"names": ["GTX"]}, "rating": "underpowered"},
+    {"id": "rtx", "match": {"names": ["RTX"]}, "rating": "unidentified"},
+    {"id": "integrated", "match": {"names": ["RADEON GRAPHICS", "RADEON(TM) GRAPHICS", "INTEL(R) UHD", "INTEL(R) IRIS", "LLVMPIPE"]}, "rating": "unidentified"},
+    {"id": "unknown", "match": {"names": []}, "rating": "unidentified"}
+  ],
+  "cpu": [
+    {"id": "ryzen_5500_5600g", "match": {"names": ["RYZEN 5 5500", "5600G"]}, "rating": "borderline"},
+    {"id": "ryzen_4500_4600g", "match": {"names": ["RYZEN 5 4500", "4600G", "4650G"]}, "rating": "degraded"},
+    {"id": "ryzen_8_core_apu", "match": {"names": ["5700G", "4750G"]}, "rating": "unidentified"},
+    {"id": "ryzen_3", "match": {"names": ["RYZEN 3 "]}, "rating": "degraded"},
+    {"id": "xeon_e5_v3_v4", "match": {"names": ["XEON"], "and_names": [" V3", " V4"]}, "rating": "okay"},
+    {"id": "xeon_other", "match": {"names": ["XEON"]}, "rating": "unidentified"},
+    {"id": "ryzen_7000_up", "match": {"ryzen_series": [7000, 9000]}, "rating": "good"},
+    {"id": "ryzen_5000_3000", "match": {"ryzen_series": [3000, 5000]}, "rating": "okay"},
+    {"id": "ryzen_1000_2000", "match": {"ryzen_series": [1000, 2000]}, "rating": "degraded"},
+    {"id": "intel_10_to_14", "match": {"intel_generation": [10, 11, 12, 13, 14]}, "rating": "okay"},
+    {"id": "intel_8_9", "match": {"intel_generation": [8, 9]}, "rating": "degraded"},
+    {"id": "intel_4_to_7", "match": {"intel_generation": [4, 5, 6, 7]}, "rating": "degraded"},
+    {"id": "ryzen_8000", "match": {"ryzen_series": [8000]}, "rating": "unidentified"},
+    {"id": "ryzen_4000", "match": {"ryzen_series": [4000]}, "rating": "unidentified"},
+    {"id": "intel_other", "match": {"names": ["CORE ULTRA", "PENTIUM", "CELERON"], "intel_generation": [2, 3]}, "rating": "unidentified"},
+    {"id": "amd_fx", "match": {"names": ["FX-", "FX(TM)"]}, "rating": "unidentified"},
+    {"id": "unknown", "match": {"names": []}, "rating": "unidentified"}
+  ],
+  "ram": [
+    {"id": "ram_32_gb_up", "match": {"min_gb": 32}, "rating": "good"},
+    {"id": "ram_16_gb_up", "match": {"min_gb": 16}, "rating": "okay"},
+    {"id": "ram_other", "match": {"min_gb": 0}, "rating": "unidentified"}
+  ],
+  "memory_in_use": {
+    "restart_after_hours": 8,
+    "rows": [
+      {"ram_gb": 8, "want_free_gb": 7},
+      {"ram_gb": 16, "want_free_gb": 12},
+      {"ram_gb": 24, "want_free_gb": 19},
+      {"ram_gb": 32, "want_free_gb": 26},
+      {"ram_gb": 64, "want_free_gb": 48}
+    ]
+  },
+  "recommend": {
+    "good": "high_quality",
+    "okay": "balanced",
+    "borderline": "optimized",
+    "degraded": "optimized",
+    "underpowered": "optimized",
+    "unidentified": "balanced"
+  }
+}

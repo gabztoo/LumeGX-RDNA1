@@ -2669,6 +2669,13 @@ extern "system" fn wind_levels(entry: u64) -> u64 {
 /// names, is an error that stops the run. Call before the title runs, after
 /// [`crate::hooks::stream_pager`].
 pub fn install(blake3_hex: &str, base: usize) -> Result<(), String> {
+    // lgx: the title's own mip residency logic runs; its calls into the stream pool (charge, release, blocks,
+    // busy ranges) are lgx's (`larp_hle::lgx::mips`, placed by `crate::hooks::stream_pager`), and a storage read
+    // that lands announces its textures (`larp_hle::lgx::memory::storage_landed`). Nothing is replaced here.
+    if larp_hle::lgx::on() && !larp_hle::lgx::stream_on() {
+        tracing::info!("mips: the title's mip residency logic over lgx's mip memory; landed storage reads announce their textures");
+        return Ok(());
+    }
     let Some(m) = larp_game::mips::mips(blake3_hex) else {
         return Err("no table of mip streaming's functions for this build (mips): the layer serves mip levels only \
                     under handles, through their replacements"

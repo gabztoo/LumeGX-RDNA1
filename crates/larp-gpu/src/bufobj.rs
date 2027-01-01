@@ -148,6 +148,9 @@ pub(crate) struct Object {
     open: AtomicU32,
     /// Lock openings, closes and uploads so far (the check's generation).
     events: AtomicU64,
+    /// A view of it was made that asks nothing of a list ([`Object::rests`]); and a write lock opened after that.
+    judged: AtomicBool,
+    reopened: AtomicBool,
     /// Registered by the API's creation inside the title's call.
     by_api: bool,
     /// Its memory is the caller's (the creation's memory field), not
@@ -189,6 +192,8 @@ impl Object {
             left: AtomicU8::new(0),
             open: AtomicU32::new(0),
             events: AtomicU64::new(0),
+            judged: AtomicBool::new(false),
+            reopened: AtomicBool::new(false),
             by_api,
             borrowed,
             used: AtomicBool::new(false),
@@ -197,6 +202,16 @@ impl Object {
             #[cfg(feature = "diagnostics")]
             check: std::sync::Mutex::new(None),
         })
+    }
+
+    /// Whether a list has nothing to note for a read of it: no write lock is open, and none was opened again since a view
+    /// asked this. The next one that opens is told as a change of its memory, once, and the views made after that ask at
+    /// each list as ever ([`lock_opened`]).
+    pub(crate) fn rests(&self) -> bool {
+        use std::sync::atomic::Ordering::SeqCst;
+        // (Said first, and the lock's side counts first: one of the two sees the other.)
+        self.judged.store(true, SeqCst);
+        self.open.load(SeqCst) == 0 && !self.reopened.load(SeqCst)
     }
 
     /// Whether it is in the class still.
@@ -500,10 +515,15 @@ static OPENED: AtomicU64 = AtomicU64::new(0);
 /// A write lock (any mode but read) was opened on `object` (`tex_lock`
 /// returned true).
 pub(crate) fn lock_opened(object: &Object) {
-    object.open.fetch_add(1, Relaxed);
+    use std::sync::atomic::Ordering::SeqCst;
+    object.open.fetch_add(1, SeqCst);
     OPENED.fetch_add(1, std::sync::atomic::Ordering::Release);
     object.events.fetch_add(1, Relaxed);
     add(LOCKS, 1);
+    if object.judged.load(SeqCst) && !object.reopened.swap(true, SeqCst) {
+        crate::cardspace::REOPENED.fetch_add(1, Relaxed);
+        crate::descriptor::stage::changed(object.start as u64, (object.start + object.len) as u64);
+    }
 }
 
 /// Write locks opened on objects so far. Read before an object's
@@ -1093,4 +1113,33 @@ pub(crate) fn report(frames: f64) {
         ever[CHANGED],
         ever[UNREADABLE],
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_object_rests_until_it_is_written_again() {
+        let object = Object::new(0x7000_0000, 256, 0, 0, Heap::WcHeap, false, false);
+        // Its first bytes, before any view: they do not count.
+        lock_opened(&object);
+        lock_closing(&object);
+        assert!(object.rests());
+        // Written again: told once, and it rests no more, closed or not.
+        let before = crate::cardspace::REOPENED.load(Relaxed);
+        lock_opened(&object);
+        assert!(!object.rests());
+        lock_closing(&object);
+        lock_opened(&object);
+        lock_closing(&object);
+        assert!(!object.rests());
+        assert_eq!(crate::cardspace::REOPENED.load(Relaxed) - before, 1);
+        // A view made while a lock is open does not rest; one after its close does.
+        let object = Object::new(0x7100_0000, 256, 0, 0, Heap::WcHeap, false, false);
+        lock_opened(&object);
+        assert!(!object.rests());
+        lock_closing(&object);
+        assert!(object.rests());
+    }
 }

@@ -1,5 +1,5 @@
 //! How many triangles the fullest group of a mesh has, for the draws of mesh records
-//! (`LARP_MESH_FULLEST=1`; off, every group's full count is launched).
+//! (`LARP_MESH_FULLEST`, on for RX 5000 alone; off, every group's full count is launched).
 //!
 //! A card without mesh shaders draws a mesh group's record with a fixed number of vertices an
 //! instance: three for each triangle the program declares at most, 128 for the title's. Most of the
@@ -38,11 +38,21 @@
 //!
 //! Which programs take their count from the header, where the header's view is and what else has to
 //! hold is known for each by its hash (`crate::pipeline::fullest`): any other launches the full count.
+//! With copies packed into a group, it launches the number times the copies.
+//!
+//! `check` compares each number with the header, and looks on the card at the records themselves
+//! ([`look`]): whether any triangle that would be seen lies past what is launched.
+//!
+//! **Turns** (`LARP_MESH_FULLEST=turns`): the numbers are kept and ended all the time, and each execution
+//! asks at its gathering whether to use one ([`used_now`]). A batch may hold both kinds, as it always
+//! did where some meshes have no number.
 
 use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Mutex, OnceLock};
 
 use super::{LARGE, RANGE, UNIT, holds};
+
+pub(crate) mod look;
 
 /// A piece some view begins inside of: its number is not used.
 const UNEVEN: u8 = 255;
@@ -58,33 +68,63 @@ pub(crate) enum Mode {
     Check,
 }
 
-fn mode_by(value: Option<&str>) -> Mode {
+/// On an RX 5000 by itself: no triangle was lost there in any group looked at, and the mesh draws are
+/// shorter. Of other cards without mesh shaders nothing is measured.
+static SWITCH: larp_core::turns::Switch = larp_core::turns::Switch::by("LARP_MESH_FULLEST", || {
+    // (Tests make no host for this.)
+    !cfg!(test) && on_by_itself(crate::host::host().and_then(|h| h.caps.amd_generation))
+});
+
+fn on_by_itself(generation: Option<crate::amdgen::AmdGen>) -> bool {
+    generation == Some(crate::amdgen::AmdGen::Rdna1)
+}
+
+/// `ever`: whether [`SWITCH`] is on at any time, asked only where the word is not its own.
+fn mode_by(value: Option<&str>, ever: impl FnOnce() -> bool) -> Mode {
     match value.map(str::trim) {
-        Some("1" | "on") => Mode::On,
         Some("check") => Mode::Check,
+        _ if ever() => Mode::On,
         _ => Mode::Off,
     }
+}
+
+/// Whether an execution gathered now uses its mesh's number, where [`mode`] is not off.
+#[inline]
+pub(crate) fn used_now() -> bool {
+    #[cfg(test)]
+    match FOR_TEST.load(Relaxed) {
+        0 => {}
+        4 => return SWITCH.on(),
+        _ => return true,
+    }
+    mode() == Mode::Check || SWITCH.on()
+}
+
+/// Tests: what [`used_now`] says from here on, with [`FOR_TEST`] at 4.
+#[cfg(test)]
+pub(crate) fn turn_for_test(on: bool) {
+    SWITCH.set(on);
 }
 
 pub(crate) fn mode() -> Mode {
     #[cfg(test)]
     match FOR_TEST.load(Relaxed) {
         1 => return Mode::Off,
-        2 => return Mode::On,
+        2 | 4 => return Mode::On,
         3 => return Mode::Check,
         _ => {}
     }
     static MODE: OnceLock<Mode> = OnceLock::new();
     *MODE.get_or_init(|| {
-        let mode = mode_by(std::env::var("LARP_MESH_FULLEST").ok().as_deref());
+        let mode = mode_by(std::env::var("LARP_MESH_FULLEST").ok().as_deref(), || SWITCH.ever());
         if mode != Mode::Off && crate::pipeline::mesh_records_on() {
-            tracing::info!(?mode, "mesh records: a draw's vertices by the mesh's fullest group (LARP_MESH_FULLEST)");
+            tracing::info!(?mode, turns = mode == Mode::On && SWITCH.takes_turns(), "mesh records: a draw's vertices by the mesh's fullest group (LARP_MESH_FULLEST)");
         }
         mode
     })
 }
 
-/// Tests: [`mode`] from now on: 1 off, 2 on, 3 `check`, else as the switch says.
+/// Tests: [`mode`] from now on: 1 off, 2 on, 3 `check`, 4 on by turns ([`turn_for_test`]), else as the switch says.
 #[cfg(test)]
 pub(crate) static FOR_TEST: AtomicU8 = AtomicU8::new(0);
 
@@ -237,10 +277,11 @@ pub(crate) fn number(address: u64) -> Option<Number> {
 }
 
 impl Number {
-    /// The vertices to launch for a group of the mesh, of `all` at most.
+    /// The vertices to launch for a group of the mesh, or of up to 2^`copies` of it (7 at most), of
+    /// `all` at most.
     #[inline]
-    pub(crate) fn corners(self, all: u32) -> u32 {
-        (3 * u32::from(self.count)).min(all)
+    pub(crate) fn corners(self, copies: u32, all: u32) -> u32 {
+        (3 * u32::from(self.count) << copies).min(all)
     }
 }
 
@@ -350,10 +391,12 @@ fn settle(used: &[Used]) -> u64 {
 /// Counts since the last line: numbers noted; pieces viewed from inside; executions with a number and
 /// without; those set back at a submission; with `check`, headers another than their number; lists
 /// whose numbers were gone through at a submission; executions in full because their table is not one
-/// filled for the draw; with `check`, executions in full because the program takes its groups another
-/// way there.
-static COUNTS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+/// filled for the draw; with `check`, executions in full because their constant is none of the title's
+/// ways, those by a list of groups, and those with copies.
+static COUNTS: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
 const OTHER_WAY: usize = 8;
+const BY_LIST: usize = 9;
+const COPIES: usize = 10;
 const WALKED: usize = 6;
 const LASTING: usize = 7;
 const KNOWN: usize = 0;
@@ -364,6 +407,8 @@ const CHANGED: usize = 4;
 const WRONG: usize = 5;
 /// With `check`, on the card: triangles launched, and those left out.
 static LAUNCHED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// With `check`, on the card: live triangles past what was launched (none may be), and groups looked at.
+static LOOKED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// A batch had `with` executions with a number and `without`.
 pub(crate) fn batch(with: usize, without: usize) {
@@ -378,11 +423,18 @@ pub(crate) fn lasting_table() {
     COUNTS[LASTING].fetch_add(1, Relaxed);
 }
 
-/// An execution is launched in full because its program packs copies or takes its groups from a list
-/// (`crate::pipeline::fullest`). Counted with `check` alone: they may be many.
-pub(crate) fn other_way() {
+/// How an execution's program takes its groups, by its constant and the `copies` that says
+/// (`crate::pipeline::fullest::copies`). Counted with `check` alone: they are many.
+#[inline]
+pub(crate) fn way(constant: u32, copies: Option<u32>) {
     if mode() == Mode::Check {
-        COUNTS[OTHER_WAY].fetch_add(1, Relaxed);
+        let which = match copies {
+            None => OTHER_WAY,
+            Some(0) if constant >> 28 == 0 => return,
+            Some(0) => BY_LIST,
+            Some(_) => COPIES,
+        };
+        COUNTS[which].fetch_add(1, Relaxed);
     }
 }
 
@@ -390,6 +442,24 @@ pub(crate) fn other_way() {
 pub(crate) fn launched(with: u32, left_out: u32) {
     LAUNCHED[0].fetch_add(u64::from(with), Relaxed);
     LAUNCHED[1].fetch_add(u64::from(left_out), Relaxed);
+}
+
+/// With `check`: what a list's looks at its records found ([`look`]).
+pub(crate) fn looked(lost: u32, groups: u32) {
+    if lost != 0 {
+        tracing::error!(
+            lost,
+            "mesh records: triangles that would be seen lie past what is launched (LARP_MESH_FULLEST=check)"
+        );
+    }
+    LOOKED[0].fetch_add(u64::from(lost), Relaxed);
+    LOOKED[1].fetch_add(u64::from(groups), Relaxed);
+}
+
+/// Tests: [`LOOKED`] since the last call.
+#[cfg(test)]
+pub(crate) fn looked_for_test() -> [u64; 2] {
+    LOOKED.each_ref().map(|c| c.swap(0, Relaxed))
 }
 
 /// With `check`: the header at `address` as it is in the title's memory says the same as `number`.
@@ -428,7 +498,7 @@ pub(crate) fn window(frames: f64) {
     if !wanted() {
         return;
     }
-    let [known, inside, with, without, changed, wrong, walked, lasting, other_way] = COUNTS.each_ref().map(|c| c.swap(0, Relaxed));
+    let [known, inside, with, without, changed, wrong, walked, lasting, other_way, by_list, copies] = COUNTS.each_ref().map(|c| c.swap(0, Relaxed));
     let frames = frames.max(1.0);
     tracing::info!(
         "mesh records: executions a frame drawn up to their mesh's fullest group {:.0}, in full {:.0} (of them {:.0} for a \
@@ -440,13 +510,18 @@ pub(crate) fn window(frames: f64) {
     );
     if mode() == Mode::Check {
         let [now, left] = LAUNCHED.each_ref().map(|c| c.swap(0, Relaxed) as f64);
+        let [lost, groups] = LOOKED.each_ref().map(|c| c.swap(0, Relaxed));
         tracing::info!(
             "mesh records: triangles launched a frame {:.0}, left out {:.0} ({:.1} % of all); numbers that are not their \
-             header's {wrong}; executions a frame in full for packed copies or a list of groups {:.0} (LARP_MESH_FULLEST=check)",
+             header's {wrong}; executions a frame by a list of groups {:.0}, with packed copies {:.0}, in full for another \
+             constant {:.0}; groups looked at on the card {:.0} a frame, triangles lost {lost} (LARP_MESH_FULLEST=check)",
             now / frames,
             left / frames,
             100.0 * left / (now + left).max(1.0),
+            by_list as f64 / frames,
+            copies as f64 / frames,
             other_way as f64 / frames,
+            groups as f64 / frames,
         );
     }
 }
@@ -547,9 +622,12 @@ pub(crate) mod tests {
             assert_eq!(fullest(&bytes), Some(most as u8));
             // No group of it has more.
             let of = Number { byte: Box::leak(Box::new(AtomicU8::new(most as u8))), count: most as u8 };
-            let corners = of.corners(384);
+            let corners = of.corners(0, 384);
             assert!(groups.iter().all(|&n| corners >= 3 * n) && corners <= 384);
             assert_eq!(corners, 3 * most);
+            for copies in 1..8 {
+                assert_eq!(of.corners(copies, 384), 3 * (most << copies).min(128));
+            }
         }
     }
 
@@ -571,9 +649,12 @@ pub(crate) mod tests {
 
     #[test]
     fn the_switch() {
-        assert_eq!([Some("1"), Some(" 1 "), Some("on")].map(mode_by), [Mode::On; 3]);
-        assert_eq!([None, Some(""), Some("0"), Some("off")].map(mode_by), [Mode::Off; 4]);
-        assert_eq!(mode_by(Some("check")), Mode::Check);
+        for value in [None, Some("0"), Some("1"), Some("turns")] {
+            assert_eq!([true, false].map(|ever| mode_by(value, || ever)), [Mode::On, Mode::Off], "the switch says");
+        }
+        assert_eq!(mode_by(Some(" check"), || unreachable!()), Mode::Check);
+        use crate::amdgen::AmdGen;
+        assert!(on_by_itself(Some(AmdGen::Rdna1)) && !on_by_itself(Some(AmdGen::Rdna2)) && !on_by_itself(None));
     }
 
     #[test]

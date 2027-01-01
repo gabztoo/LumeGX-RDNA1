@@ -3,6 +3,209 @@
 Changes of this fork (`iceboerg00/larp-amd`) on top of [gamingwithhomie/larp](https://github.com/gamingwithhomie/larp).
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [1.0.18] - Unreleased
+
+### Stability
+
+#### Fixed
+- **No memory for one of the water's textures no longer ends the game** (`WaterTarget`). The water is flat to the game's own sums until there is memory, and the log says so. A photo of the phone's camera with no memory for it is black. By WikiDu.
+- **A program noted after a lost graphics card is not forgotten where the PC stopped while an earlier one was written down.** By WikiDu.
+- **The launcher opens where Windows' fonts are missing, as under Wine.** By WikiDu.
+- **A crash that looks like faulty memory (RAM) is told as one**, in its record and by the launcher, with how to test it. Two more signs of it are known now. By WikiDu.
+- **A crash while the world is cleared, as by a teleport or a load** (`+0x43b750`, `+0x15811f3`; `LARP_ENTRY_MADE_FIRST`, on; `0` goes back). The game counted a person or thing that stands around as there before it was made.
+- **A start that ran at a few frames a second to its end although the graphics card had room** (`LARP_POOL_SEAT`, on; `0` goes back). Windows had put the memory of the game's render targets in the PC's memory as it was first made. It is now made again behind the loading picture until it lies on the card, and where that fails it is moved in play, with a short stop, once frames are that long.
+- **A crash as a save is loaded while a scene's scripts are at work** (`+0x3dde8ad`). `LARP_SESSION_END`, there to try in 1.0.17, is now on; `0` goes back.
+- **Scenes with very many objects no longer write past the end of the game's list of what is drawn, or stop the game for good** (`LARP_DRAWN_LIST_ENDS`, on; `0` goes back). What has no place in the list is left out of that frame, and the log says so.
+- **More than 255 doors and windows in view are gone through once each** (`LARP_MANY_OPENINGS`, on; `0` goes back), where the game began again at the first and could go on without an end.
+- **A save or a photo is not given up as soon at a high frame rate** (`LARP_SAVE_WAIT`, on; `0` goes back). The game counts its wait for memory in frames, and now counts four times as many.
+- **A crash at the end of loading, where an entry of one of the game's packs has no type** (`+0x56edab`; `LARP_ENTRY_NO_TYPE`, on; `0` goes back). The game now passes the entry over, as it does others without a type, and the log says to check the game's files.
+- **Fewer gaps in the sound on processors with 8 threads or fewer** (`LARP_TITLE_LOCK`, on there; `0` goes back, `1` turns it on for any processor). The thread that mixes the sound could wait behind the game's other work for the lock of the game's main memory, as that lock went to threads that had no processor to run on. It now goes to a thread that runs.
+- **Cards without mesh shaders (RX 5000, GTX 10): a very large shape no longer writes past its place in the buffer such shapes are prepared in, or past the buffer's end** (`LARP_MESH_PART_ROOM`, now on; `0` goes back). Such a shape is now drawn whole as well.
+- **RX 5000: work whose size comes from a shader that could not be made is checked on the card before it runs** (`LARP_UNMADE_BOUND`, on there; `0` goes back, `1` turns it on for any card). With an old number there it could ask for billions and hang the card. It does nothing while every shader is there.
+- **A full drive no longer stops LumeGX's own watch over the game, or ends the game**, when a line of the log cannot be written. The line is passed over.
+
+#### Changed
+- **A lost graphics card is noticed sooner**, also where the driver does not say so yet, and its record is then complete.
+- **A long wait for the graphics card says in the log what it waits for** (`card wait:` lines after 5, 20 and 30 seconds), so that a card that stands still leaves something to go by.
+
+### Lighting
+
+#### Fixed
+- **Fewer pale or bright spots on the water, mostly along a shore** (`LARP_WATER_ASKS_RAYS`, on; `0` goes back; every card, both lights). The game's reflection on the water also looked at places no ray had been sent for, and took what was left in memory there. It now takes only what a ray brought. Found by TibixDev (larp-amd #720).
+
+#### Changed
+- **Four switches to try are gone:** `LARP_CACHE_HALF`, `LARP_GRID_HALF`, `LARP_RAY_STEPS` and `LARP_LIGHT_HALF`. They were off by default, and none made frames shorter.
+- **Going from *Simple* to *Ray traced* and back takes less waiting for shaders** (by Ticklect, #411). The shaders that are the same with either light are now kept once for both, so the first start with the other light makes only the rest. Going back finds everything as it was.
+- **Skin, hair, and surfaces that light comes through (leaves, curtains, lamp shades) are lit by programs of our own** (`LARP_SKIN_LIGHT`, `LARP_HAIR_LIGHT`, `LARP_SEE_THROUGH`; all on, `0` turns each off). They were there to try in 1.0.17. The picture is the same but for rounding, and the graphics card has less to do.
+
+### Frame rate
+
+#### Changed
+- **A little less work for the processor in each draw:** what a command list keeps alive is counted in one step (`LARP_KEEP_PLAIN`), and on cards without mesh shaders the draws of a batch are named without a count of their own (`LARP_MESH_LENT`). Both on; `0` goes back.
+- **Shaders are translated in less time, and come out the same** (by Ticklect, #410). This shortens the first start after an update, when all of them are made again. What the graphics driver needs for its part of the work is as before.
+- ***Ray traced* on cards that run the game's rays as ordinary shaders: less work for the card and the processor.** Each part of the game's ray structures is read once and the short way, also for reflections, the sun's far shadows, smoke, glass and leaves (`LARP_NODE_WALKS`, `LARP_LOADS_TOGETHER`, `LARP_NODE_ONCE`, `LARP_TREE_LOADS`), and building them takes fewer steps when much comes into view at once (`LARP_BUILD_READS`, `LARP_BUILD_BIND`). All on; `0` turns each off. What the rays hit is the same.
+- **The short way to choose the rays of the light probes is now used on every card** (`LARP_ROOM_CELLS`, on; `0` goes back), also with ray tracing by the card. The rays are the same.
+- **Cards without mesh shaders (RX 5000, GTX 10): shapes are prepared without the values that nothing reads afterwards** (`LARP_READ_OUTPUTS`, on; `0` goes back). The shaders concerned are made anew once.
+- **RX 5000: shorter rounding in two more programs of the ray-traced light** (`LARP_HALF_ADDER`, on as before; `0` goes back). **RX 6000 and later have it too now**, in listed programs. Your card is checked at the start, and keeps the longer way if it differs.
+- **RX 5000: textures and buffers are found in fewer steps in the dearest shaders** (`LARP_LIST_BASE`, on there; `0` goes back). The picture is the same.
+- **RX 5000: less drawing for nothing** (`LARP_MESH_FULLEST`, on there; `0` goes back). A shape is drawn with room for as many triangles as its fullest part has, and no longer with room for the most the game allows. The picture is the same. `1` turns it on for other cards without mesh shaders (GTX 10).
+- **RX 5000: steadier frames where the processor is the limit** (`LARP_CARD_AWAKE`, on there; `0` turns it off). After each moment without work the card ran slower for a while, so long and short frames took turns, most of all with few processor threads. It is now kept busy over such moments. There are not more frames, and the card draws a little more power. It rests in menus, on the map, in a pause, while loading, on battery power and while the frame-rate cap is reached, and is off by itself on a PC with a battery. `1` turns it on for other cards.
+- **Cards without mesh shaders (RX 5000, GTX 10) with 8 GB or more: less waiting while shapes are prepared** (`LARP_MESH_BATCH_ROOM`, on there; `0` goes back, `1` turns it on for smaller cards). They are prepared in larger groups, which are made smaller only where their buffer is about to run out.
+- **Cards with less than 10 GB: less card memory lies unused between the parts of streamed models** (`LARP_MODEL_HEAPS`, now on; `0` goes back). Each part has a small piece of memory of its own, which is given back when the part goes, where one part could hold on to 32 MB before.
+- **Less memory made for nothing while many textures stream in** (`LARP_UPLOAD_ARENA_ONCE`, on; `0` goes back). Threads that ran out of upload memory at the same moment each made 32 MB, and all but one of these were thrown away. Now one thread makes it, and no other waits for it.
+- **A little less work for the processor with the buffers that shaders choose for themselves** (`LARP_HEAP_HELD_ONCE`, on; `0` goes back). The work lists of a frame now share one record of them.
+- **Fewer waits and less bookkeeping for the processor while the world streams in** (all on; `0` turns each off). Sending work to the graphics card no longer waits for a loading thread to be done with the list of streamed buffers (`LARP_PIECES_TAKEN_APART`). The search for room for such a buffer passes over places known to be too small (`LARP_PIECES_FROM`). What a crash report says of a texture's last use is kept with the texture (`LARP_FREED_LISTS`), and views are looked up by a shorter sum (`LARP_SHAPE_PAIRS`). Most of this is for processors with few cores.
+- **Processors with more than 8 threads: unpacking of larger files gives way to the game for the first moments after the game asked for them** (`LARP_DSTORAGE_YOUNG_BELOW`, on there; `0` goes back). After that it goes on as before, so that nothing comes late for it.
+- **Threads that build the picture wait less for each other** (`LARP_GLOBAL_TABLE_LOCKS`, on; `0` goes back). They wait only for the same table of the game's, not for any of them.
+- **The game's buffer for the limbs of people and animals goes to the graphics card only as far as it is used** (`LARP_ENTITY_FRONT`, on; `0` goes back).
+- **Without ray tracing: three more loops of the game that record work nobody runs are passed by** (`LARP_RT_HIT_LOOPS`, now `all`; `1` goes back). The picture is the same.
+- **RX 5000: a shorter form of more of the fog and cloud programs** (`LARP_FOG_EXITS`, on there; `0` goes back). The picture is the same. These programs are made anew once.
+- **Cards without mesh shaders (RX 5000, GTX 10): what a shape's preparation needs is handed over once, not twice** (`LARP_MESH_ARGS_ONCE`, on; `0` goes back). A little less work for the processor.
+- **Two small savings for the processor** (`LARP_TASK_BITS`, `LARP_PIPELINE_NAMES_KEPT`; on, `0` turns each off). The game's own list of jobs that wait for each other is gone through in larger steps, and the names kept for crash reports are no longer copied for each list of work.
+
+#### Added
+- **"World loading first" in `F10`, on processors with 8 threads or fewer** (Performance; `managed_loading`, off). When the world loads too slowly for such a processor, loading goes first until it has caught up, with what matters most at the front. Streets, buildings and people are there in time more often, but the frame rate is lower. It takes effect at once. On other processors the choice is not there and nothing changes. `LARP_STREAM_MANAGED` (`auto`, `1`, `0`) goes before the menu.
+- **To try, all off:**
+  - `LARP_CASCADE_TURNS=1` (the sun's far shadows drawn in turns) now also works with the Series X's settings, where it did nothing.
+  - `LARP_DEPTH_UPSCALE_LEFT_OUT=1`: leaves out a depth picture that nothing was seen to read. If something does read it, LumeGX makes it again from then on, and the log says so.
+  - `LARP_DSTORAGE_READERS=1` (processors with 6 to 12 threads): more reads at once from drives that take long for each, as many SATA drives do.
+  - `LARP_FEED_JOB_END=1`: what the game's jobs write for the graphics card is handed over once a job, not piece by piece.
+
+### Streaming
+
+#### Fixed
+- **An SSD that is a dynamic disk is read as an SSD.** Windows does not say of such a disk whether it is slow to jump between places, so LumeGX read each of the game's files one read at a time, as on a hard disk, and the world came in late. The disks under it are now asked, and the log says once that they were. By gabztoo.
+
+#### Changed
+- **Cards of 6 and 8 GB: textures in full detail more often** (`LARP_POOL_GROWS`, on; `0` goes back). The game's texture budget now goes up by part of what the card was seen to have free over two minutes of play, and back down when the card runs short.
+
+### Sound
+
+#### Changed
+- **Processors with 12 threads or fewer: the threads that decode the game's sound no longer stand behind the threads that build the picture** (`LARP_SOUND_HIGH`, on; `0` goes back). They wait less for the processor when it is fully used. Sound can still break up now and then in dense places on 8 threads.
+- **A sound that begins while many others do has its turn sooner** (`LARP_XMA_WOKEN`, on; `0` goes back). What is decoded is the same. After a change by trustno1-coder in Darner.
+
+#### Added
+- **The log says whether the game's sound mixer kept up** (`mixer:`, after each frame rate line): how many blocks of sound were missing, how much was in hand at the least, and how long the game waited for us. It also says how many turns of the playback device went without sound, and how many of those for want of sound in the buffer.
+
+### Frame generation
+
+#### Changed
+- **MVFG: a cleaner picture** (Ticklect, #408). A second shoe or a doubled arm on your character is now rare and there are far fewer dots on them, turns and fast movement leave less ghosting, number plates and other writing stay sharper, and water breaks into dark patches less. Very fast movement can still leave rough edges. MVFG is also ready sooner after the start, as its shaders are compiled side by side.
+- ***Auto 30* holds 30 in heavy places too** (Ticklect, #409). It may now make two pictures to one of the game's where one was not enough, down to about 10 of the game's own frames a second; *Auto 40* may make one more as well. More of what you see is then generated, so fast movement looks rougher there. The game's own frame rate is the same.
+
+#### Fixed
+- **Generated pictures no longer come in pairs while the graphics card is simply busy** (Ticklect, #409). A long wait for the card was taken for a present that hangs.
+
+#### Added
+- **To try: camera reprojection for MVFG** (by Shoro123456789, #398; `F10` → Advanced → Quality, off; `LARP_CAMERA_REPROJECTION=medium`). Each picture is drawn from where the mouse has turned the camera by then, so looking around should feel quicker at a low frame rate. It needs MVFG at Auto or a step such as 1.5x, and does nothing for a pad. It rests where the camera is not the mouse's to turn: cutscenes, menus, the map and the weapon wheel. A turn is shown as your hand made it, on an even clock, though the game's frames come unevenly. Low is the calmest: it runs only a little ahead of the game, and next to nothing is made up at the picture's edges. Medium and high run ahead more: quicker, with more stretched at the edges.
+- **Experimental: a turning rate** (`F10` → Advanced → Quality, off; `LARP_TURNING_RATE=50`). While you turn the camera more pictures are shown than frame generation makes, up to the percentage of your screen's refresh rate you set: the last one again, turned on with the mouse. Only the turn is smoother, not what moves by itself. It needs camera reprojection and **Separate queue for frame generation**, and goes lower by itself, or rests, where the graphics card cannot keep up. With frame generation at Auto 30 or 40 the card makes fewer pictures and has more time for the game.
+- **Experimental: shorter input delay** (`F10` → Advanced → Quality, off; `LARP_LATE_START=1`). Each of the game's frames begins as late as the graphics card can take it, so what your mouse, keys and pad do is in a newer frame. It follows your frame rate wherever you are, with no cap to set, and works with frame generation.
+- **Experimental: match small turns while aiming** (`F10` → Advanced → Quality, off; `LARP_SMALL_TURNS=1`). While you aim a weapon each picture is turned with your newest mouse movement right before it is shown, so small turns go with your hand, slow or quick. Looking around without aiming stays as it is. It needs camera reprojection and **Separate queue for frame generation**.
+- The full `F9` panel shows, while camera reprojection is on, how old your mouse movement is in the game's own camera and in camera reprojection's, and the difference.
+
+### Controls and display
+
+#### Added
+- **A LumeGX row in the pause menu**, below Settings, opens the settings of `F10` as a page of the game's own Settings screen, so that they can be changed with a controller alone (`LARP_PAUSE_ROW=0` leaves the row out, `LARP_PAUSE_PAGE=0` has it open the `F10` menu; the game's build 1.0.2.1 only). What is done with a press, such as binding a key, stays in `F10`. By gabztoo, after PengVIn's menu.
+- **"TAA (Native)" as a choice of upscaler, in `F10` and in the launcher.** The game's own anti-aliasing, with the game drawn at the full resolution and nothing scaled. *Off* is as before: the game's own at two thirds of the resolution. Both go without sharpening and frame generation, which need DLSS, FSR or XeSS. It asks more of the graphics card and its memory than *Off*. Nothing changes unless you choose it.
+- **To try: the game's window on a thread of its own** (`LARP_MOUSE_THREAD=window`, off). Windows then does not call the game "not responding" while a frame takes long.
+- **The log says how old the mouse's motion was when the camera took it** (`input age`).
+- **Quit game** in `F10` → More, under *Restart game* (by Ticklect, #399). It takes two presses, and waits for a save that is being written.
+- **The performance overlay (`F9`) on a controller:** LB + RB + Menu (L1 + R1 + Options) does what F9 does, and `F10` → More lets you choose any two or three other buttons (by Ticklect, #399). F10 itself still opens with View + Menu, or LB + RB + View.
+
+#### Fixed
+- **With the mouse the camera turns more evenly where the PC is busy** (`LARP_MOUSE_THREAD` and `LARP_MOUSE_EVEN`, on; `0` turns each off). The mouse was read once a frame, and a frame got all the motion there was when the game happened to ask. The mouse is now read as it moves, and each frame gets the motion up to the same moment in it. Nothing is smoothed or lost; the view follows a millisecond or two later. By WikiDu.
+- **At the wheel the keys the game shows on screen work.** `Ctrl` and `Shift` only leaned there, so `Ctrl` did not close the phone although the phone showed it. A quick tap of `Ctrl` now goes back, and holding it leans. With the phone open, `Ctrl`, `Shift` and `Q` act as shown, and gas, brake and steering stay. In a shop's menu opened from the seat every key works as on foot. By gabztoo.
+- **A movement of the mouse reaches the camera whole.** If the camera asked at the very moment a slanted movement came in, it could take one direction and get the other only at its next turn.
+
+#### Changed
+- **The prompts on screen show the key that does the job where you are, as you have it bound.** They named one key a button, the one bound on foot at the start: at the wheel they showed the mouse for gas and brake. Now it is `W` / `S` there, your horn, radio, headlights and handbrake keys, and the flight keys in the pilot's seat. A key changed in `F10` shows in the next prompt; only icons of several keys at once (`W A S D`) wait for the next start. By gabztoo.
+- **The performance overlay (`F9`) names the light that is drawn:** *Simple*, or *Ray traced* and whether the card or shaders trace the rays. The row "RT" said "off" on a card without ray tracing with either light.
+- **The performance panel's row in `F10` → More shows and hides it at once**, not only from the next start (by Ticklect, #399).
+- **`F10` says of more settings what they cost, and says more clearly what they do** (by Ticklect, #393): among them the light, any render size, *Auto* frame generation and upscaling at 1440p. The figures are estimates from players' logs; what your own PC measured still comes first.
+
+### Vulkan backend (beta)
+
+For Radeon RX 5000 cards. DirectX 12 stays the default. With any other card, or a driver that cannot run it, the game starts with DirectX 12 and the log says why.
+
+#### Added
+- **A second graphics backend, chosen in the launcher** (*Graphics* > *Graphics backend*). It draws straight from the game's own state, runs the console's own code for many of the game's programs, and has programs written for these cards in place of the dearest ones. What these cards need is set by itself (`LGX_BY_CARD`; `0` leaves it out).
+- **A Vulkan driver of its own**, in `bin\lgxdrv`: a build of Mesa's RADV. Only the game uses it. Nothing is installed, and the PC's own driver stays (`LGX_DRIVER`; `0` plays with AMD's).
+- **Upscalers: FSR 3.1, HelixSR's FSR 4.1 Lite and XeSS**, by the files the launcher fetches. XeSS asks more of the card than FSR and has no sharpening there.
+- **Frame generation: FSR 3.1 at 2x**, off by default, with FSR or XeSS as the upscaler.
+
+What it does not have yet: DLSS, MVFG and other rates of frame generation. A change of the upscaler or its render size is for the next start; `F10` says so. Known: after a graphics setting is changed in play, the picture sometimes goes black and stays black until the game is started again. The *LumeGX* row of the pause menu opens the `F10` menu.
+
+### Launcher 4.0.0
+
+The launcher's window is new throughout (by icy), on the Controls page and the shorter list of tabs by Ticklect.
+
+#### Added
+
+**Finding and changing settings**
+- **A search for every setting.** Press `/` or `Ctrl+K`, or just start typing. It takes plain words ("laggy", "stick drift"), forgives a slip of the finger, and the setting can be changed right there with the arrow keys.
+- **Pinned settings on the side panel, on every page.** Almost any setting can be pinned. Hold one and drag it to another place, or move it with `Alt` and the arrow keys. A pinned setting's menu stays open while you try its choices. A new install starts with six of them; an update leaves yours as they are.
+- **Undo.** A change can be taken back from the page's corner for some seconds, or with `Ctrl+Z`; `Ctrl+Y` brings it back.
+- **Tooltips that explain**: what a setting does, when it helps and what it costs, in short lines. That goes for each upscaler, both of HelixSR's networks, *Sharpening*, *Real frame cap* and the consoles too.
+- **Keys**: `Alt+1` to `Alt+7` or `Ctrl+1` to `Ctrl+7` for the pages, `Shift+Enter` for PLAY, `N` for the newest note; `?` lists them.
+
+**Graphics backend: DirectX 12 or Vulkan**
+- **The Vulkan backend is a choice in the launcher** (*Graphics* > *Graphics backend*). Once Vulkan is chosen, the launcher asks the graphics driver whether this PC can run it and says why not; the game then starts with DirectX. It is a beta and marked as one: if it gives you trouble, go back to DirectX 12. Of the upscalers it has FSR and XeSS; DLSS chosen runs as FSR, and so does any other frame generation.
+- **The presets know RX 5000 cards** (5 GB or more): they set the Vulkan backend, the console and the output too. With 8 GB, *Balanced* is a Series X drawn at 864 lines and put out at 1440p, with ray-traced light; with 6 GB, *Optimized*, the one recommended there, is a Series S from 720p to 1080p with simple lighting. Nothing changes until a preset is applied.
+
+**Presets and profiles**
+- **Optimized, Balanced and High Quality side by side**, with the one recommended for this PC and what each would change. Nothing changes until one is applied. They are a starting point, not a promise of a frame rate.
+- **Profiles of your own**: up to 30 sets of settings, saved by name.
+- **A history of the last 25 changes**, with a way back to each.
+- **Ratings and presets are files** (`LumeVista.ratings.json` and `LumeVista.presets.json` beside the launcher). Newer ones are fetched. One you changed yourself is left alone, whatever its revision, until you delete it.
+
+**Your PC and the game's files**
+- **Your PC** rates the card, the processor and the memory, and looks at the driver, ReBAR, the drive, the page file, the memory in use and its speed (XMP, EXPO or DOCP off), a single stick of memory, power saving, the card's slot, memory integrity and Windows Defender. Each line says why it is looked at and what can be done. None of them keeps the game from starting, and what cannot be read is not guessed.
+- **A card LumeGX does not run on is told what it lacks**, and where a newer driver is the cure, which one.
+- **Components** lists what the game needs and what is optional: what each is, where it is and where it comes from. What is missing is fetched or repaired from its row, and a download under way can be cancelled there.
+- **A window of its own to choose the game's folder.** The folder that holds the game is marked and picked by itself, and one without the game cannot be taken by mistake.
+
+**Controls**
+- **The keyboard, the mouse, an Xbox controller and a DualSense as pictures, with every button to change.** Click a key or a button, or press it. Dead zones and stick sensitivity are set per controller, and layouts can be saved by name. The keyboard's keys go to `controls.ini` as before, a controller's to `gamepads.ini` beside it, which larp reads when the game starts.
+
+**Look and sound**
+- **Three themes: Original, Cyber noir and Icy**, each painted through the whole day and moving. The light goes by the clock or by a slider, and the car comes in six paints. The movement can be turned off, or left on in the background.
+- **A New Year's Eve** for each theme, with fireworks and a greeting in the launcher's language, from noon of December 31 to the end of January 2.
+- **Seven new songs**, which can be stepped through and left out one by one. The volume is beside the speaker.
+- **A UI scale from 80 to 150 %** (*Tools*).
+- **Thirty more languages, forty in all**, among them Arabic, Farsi, Hebrew and Urdu in a window that reads from the right. The new ones are translated by machine and not yet read by native speakers: corrections are welcome.
+
+#### Changed
+- **Seven tabs: Home, Game, Graphics, Tools, Controls, Achievements and Community.** Each setting has one place. *Display* and *Quality* are on *Graphics*, what was under *Advanced* is on *Graphics*, *Game* and *Tools*, and what is seldom needed is behind a row that opens more.
+- **PLAY is in the middle of the bottom bar, on every page.** To its left are the settings in use, to its right whether the game is ready, the version and an update there is. When something is missing, PLAY's place says what, and a press on it starts the fix.
+- **What the first start still needs is listed beside *Components***, in order and each with its button: the game's folder, the LumeGX Compatibility Layer, the DirectX, FSR and DLSS files, and then what is optional. Each step keeps its place and gets a tick when it is done, and a download shows how far it is right there. The list only comes when something needed is missing, and no window is in the way of a look around meanwhile.
+- **The *Graphics* page is shorter**: the card's and the processor's settings stand two beside each other, and what there is to know of a choice is in its "?" or under the lists instead of between them.
+- **Upscaling is one panel**: *Off*, *DLSS*, *FSR* and *XeSS* as buttons, and under them the modes and the render size's slider, which are the same for all three. Changing the upscaler keeps the size.
+- **FSR's version is switched in the upscaling list**, as Model E and Preset K are: AMD's FSR 3.1, or HelixSR's community port of FSR 4.1 on cards AMD doesn't offer FSR 4 on. That comes as *4.1 Lite* and, for the RX 5000, 6000 and 7000, *4.1 Full*: AMD's whole network, sharper and more demanding. One download brings both.
+- **Frame generation is a short list**: FSR, DLSS, XeSS or HelixSR, each with its rates as buttons beside it, or a switch where it only does 2×, and MVFG with its slider under it. One whose files are missing is gray, with *Get it* beside it.
+- **What there is to say is a note in the corner**, with a button that does something about it. "Installed" waits until you are back at the PC, then goes by itself. A window asks only where an answer is needed.
+- **The launcher can be updated without waiting for a release of the game.** Its own releases are offered under *Updates* on *Game*, checked by their SHA-256. An update of the game still brings its own launcher.
+- **A launcher alone in a folder can fetch LumeGX.** An install or an update that fails or is cut short leaves the folder as it was, to be tried again. The launcher itself is replaced in one step, also while it runs, so a power cut never leaves the folder without one (on a drive without hard links it still takes two).
+- **While the game runs the launcher keeps out of its way**: the music fades and the sound device is closed, and the hidden window draws nothing and gives its memory back.
+- ***Make every pipeline at the menu* is on** for a new install and after a reset: a longer first start, and less left to make while you play. A choice already made is kept.
+- ***Keep F10* is now called *F10 menu setting*, and shows its value.**
+- **"Automatic" and "Default" say what they come to.** *Output resolution* shows the size the console chosen gives, *Streaming budget* the MB for this card, and *World detail* that it goes with *Draw distance*. *FSR default* sharpening was none at all: it is now just *Off*.
+- **The launcher is called just that.** *Vista* is gone from the window's title and the texts. The files it keeps have their old names, so backups and settings stay where they are.
+- **Automated logs go where they went before**, still only after your yes, and PLAY still stops them at once. The zip now has a short `summary.json` as well: the run, the card and driver, the settings that are not the default, the speed, the commonest warnings, the mods that loaded and those that did not and, of a crash, its kind and place. It holds no path and no user or computer name.
+
+#### Removed
+- **RDNative.** The Vulkan backend takes its place on RX 5000 cards (*Graphics* > *Graphics backend*). What an earlier launcher fetched and put beside `larp.exe` is taken away at the first start; files it did not put there stay.
+- **The generated pictures** beside the settings, on Community and on the achievements. Without a connection a game put in Steam has Steam's plain tile until the store's own pictures are fetched.
+
+#### Fixed
+- **PLAY starts what the launcher shows.** With the game's `data` folder put in from another install, the settings in it could stay in force without a word: *FSR* was shown, and the game ran its own upscaler. A value of F10's that the launcher has no choice for still stays.
+- **Your own keys are no longer lost** when a key is changed while another keyboard scheme is chosen: they are kept beside `controls.ini`, and *Custom* has the last ones back. Earlier ones are never overwritten: the latest are in the editor's list of layouts, by their date.
+- **A script of yours in the folder stays.** One named `launcher.ps1`, `install-deps.ps1` or `install-deps.cmd` was taken for an old launcher's and deleted at the start.
+- **A controller's layout counts with `SDL3.dll` too.** With that optional file in `bin`, larp read the controller through it and passed the changed buttons and dead zones by.
+- **The Chinese names in the game's list of languages are readable.** They were boxes unless the launcher itself was in Chinese or its own list had been opened.
+- **Community no longer says "Partial refresh" after every check.** It asked GitHub each time for a repository that is gone, and compared the forks' branches with nothing new again each time. Now it goes on where it left off.
+
 ## [1.0.17] - 2026-12-28
 
 ### Stability
@@ -256,7 +459,7 @@ What follows is about the earlier lights, which run with `LARP_RT_LOWERED=0` or 
 ### Launcher
 
 #### Added
-- **RDNative (experimental driver), for RX 5000 cards only and off until you turn it on.** It takes the place of AMD's Direct3D driver, for this game alone. It is a separate closed-source program, not part of LumeGX and not in its ZIP: **Tools** > **Get it** downloads its latest release from [its own page](https://github.com/SonicRaT/RDNative/releases), checks the SHA-256 and asks whether to turn it on. One switch turns it off again, **Remove** deletes it, and a newer version is only named, never taken by itself. It can crash the game or lose the graphics card, which then needs a restart of the PC; the launcher turns it off after a lost card. The first start with it takes minutes, and more frames are not promised. Tried only on the RX 5700 XT with 8 GB. Its own logs go into the logs' zip. [How to get it, turn it off and remove it](docs/rdnative.md).
+- **RDNative (experimental driver), for RX 5000 cards only and off until you turn it on.** It takes the place of AMD's Direct3D driver, for this game alone. It is a separate closed-source program, not part of LumeGX and not in its ZIP: **Tools** > **Get it** downloads its latest release from [its own page](https://github.com/SonicRaT/RDNative/releases), checks the SHA-256 and asks whether to turn it on. One switch turns it off again, **Remove** deletes it, and a newer version is only named, never taken by itself. It can crash the game or lose the graphics card, which then needs a restart of the PC; the launcher turns it off after a lost card. The first start with it takes minutes, and more frames are not promised. Tried only on the RX 5700 XT with 8 GB. Its own logs go into the logs' zip.
 - **The launcher says how old an AMD graphics driver is.** The Game page shows the driver, its date and whether it is recent. With one that is more than a year old the launcher recommends an update at the start, once a week at most, with the version found and the one recommended; `Don't tell me again` ends it, and you can play all the same. It says nothing for laptop cards, whose drivers come from the PC's maker. An update may not solve everything: players' logs do not show that newer drivers lose the graphics card less often.
 
 #### Changed

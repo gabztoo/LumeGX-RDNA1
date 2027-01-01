@@ -202,12 +202,19 @@ impl Early {
     }
 }
 
-/// Passes made at a submission since the last line, their microseconds, and all of the run.
-static AGAIN: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// Passes made at a submission since the last line, their microseconds, and all of the run; since the
+/// last line, those of a frame whose pass a recording thread had taken already, the microseconds
+/// they waited for another thread's pass, and the slots they looked at.
+static AGAIN: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
-pub(crate) fn again(took: std::time::Duration) {
+/// One was made: `second`, the frame's pass was a recording thread's already; `waited` for a pass
+/// under way, within `took`; `slots` looked at.
+pub(crate) fn again(took: std::time::Duration, second: bool, waited: std::time::Duration, slots: usize) {
     AGAIN[0].fetch_add(1, Relaxed);
     AGAIN[1].fetch_add(took.as_micros() as u64, Relaxed);
+    AGAIN[3].fetch_add(u64::from(second), Relaxed);
+    AGAIN[4].fetch_add(waited.as_micros() as u64, Relaxed);
+    AGAIN[5].fetch_add(slots as u64, Relaxed);
     if AGAIN[2].fetch_add(1, Relaxed) == 0 {
         tracing::info!(
             frame = crate::frame::current(),
@@ -222,13 +229,16 @@ pub(crate) fn line() {
     if let Some(text) = EARLY.text(false) {
         tracing::info!("{text}");
     }
-    let [n, us] = [0, 1].map(|i| AGAIN[i].swap(0, Relaxed));
+    let [n, us, second, waited, slots] = [0, 1, 3, 4, 5].map(|i| AGAIN[i].swap(0, Relaxed));
     if n > 0 {
         tracing::info!(
             "buffer views picked by index: refresh made at the submission, ahead of lists that would have read the frame \
-             before's: {n} times since the last line, {:.2} ms each; {} in the run",
+             before's: {n} times since the last line, {:.2} ms each; {} in the run; {second} of them a frame's second, \
+             {:.2} ms each waiting for another thread's, {} slots each",
             us as f64 / 1e3 / n as f64,
-            AGAIN[2].load(Relaxed)
+            AGAIN[2].load(Relaxed),
+            waited as f64 / 1e3 / n as f64,
+            slots / n
         );
     }
 }

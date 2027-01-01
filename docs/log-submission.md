@@ -21,8 +21,13 @@ three earlier ones that ended badly, all of `crashes.log` and your settings. Wit
 it goes a short `about.txt`: the versions of
 LumeGX and the launcher, your graphics card, processor, memory and Windows
 version, how the session ended, and the file names of DLLs of FSR, DLSS, XeSS or
-Direct3D that were replaced by another build. Your Windows user and computer
-names are taken out. Nothing is sent while you play. It is kept for 7 days.
+Direct3D that were replaced by another build.
+
+A `summary.json` in the zip has the main facts in short: the run, your graphics
+card and driver, the speed, the commonest warnings, what is known of a crash, and
+the game's settings that are not the default.
+
+Your Windows user and computer names are taken out. Nothing is sent while you play. It is kept for 7 days.
 
 To get help from somebody, on Discord or GitHub, make the zip yourself:
 
@@ -53,7 +58,6 @@ To get help from somebody, on Discord or GitHub, make the zip yourself:
 | `logs\play.log` | The last session's main log: settings applied, card memory, warnings, the error at the end |
 | `logs\play-out.log` | The same session's standard output (launcher runs) |
 | any other `logs\*.log` | The logs kept of runs that ended badly (`play-<date>-<time>.log`), and e.g. a debug log, if one was made |
-| `logs\rdnative.log`, `logs\rdnative-lost.log`, `logs\rdnative-check.log` | Only after a session with [RDNative](rdnative.md): its own log, what it noted of a lost graphics card, and the log of its check |
 | `options.ini`, `controls.ini` | Launcher-level options, if present |
 | `data\<title id>\settings.ini` | Your current in-game/F10 settings |
 | `data\<title id>\crashes.log` | Crash history (appended over many sessions, newest last) |
@@ -70,10 +74,10 @@ Two honest limits to know about:
 Not in the zip, so add them yourself when they apply:
 
 - **Your LumeGX version and PC specs** — use the template below. The version
-  is under **Tools → Updates** ("Installed: v…") and in the `VERSION` file
+  is beside PLAY in the launcher and in the `VERSION` file
   in your LumeGX folder. If you built from source, give the commit instead.
-- **F10 settings export** (optional but helpful): **Tools → F10 settings →
-  Export...**, or in game **F10 → More → Export settings**. Attach the
+- **F10 settings export** (optional but helpful): **Tools → Export F10
+  settings**, or in game **F10 → More → Export settings**. Attach the
   `.ini` it makes. It leaves out folder paths and memory budgets.
 
 Do **not** send game files, your saves, the whole `cache\` folder, or the
@@ -167,7 +171,7 @@ compiles pipelines and is not comparable to later runs).
 ## Copy-paste template
 
 ```text
-LumeGX version:            (Tools > Updates "Installed", or the VERSION file; commit if built from source)
+LumeGX version:            (beside PLAY in the launcher, or the VERSION file; commit if built from source)
 GPU + VRAM:                (e.g. RX 5700 XT 8 GB; laptop/iGPU too, if any)
 Driver version:            (e.g. Adrenalin 26.11.2)
 CPU / RAM / Windows:       (e.g. Core i3-10105, 16 GB, Windows 11 24H2)

@@ -1,0 +1,14 @@
+#version 460
+// What a probe of the screen holds that no ray was sent from, for the simple light; its light comes with the next pass.
+// program: e5a3529ccbe1bee09f3073b35a92b332 32 when Flat(true)
+#extension GL_GOOGLE_include_directive : require
+#include "../gi/common.glsl"
+layout(local_size_x = 1) in;
+layout(set = 0, binding = 0) uniform writeonly uimageBuffer writes[];
+
+void main() {
+    int own = int(gl_WorkGroupID.x);
+    imageStore(writes[slot(5, 10)], own, uvec4(63, 0, 0, 0));
+    imageStore(writes[slot(5, 11)], own, uvec4(0));
+    imageStore(writes[slot(5, 12)], own, uvec4(0));
+}

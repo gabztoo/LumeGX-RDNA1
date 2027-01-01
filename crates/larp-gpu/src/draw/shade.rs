@@ -28,6 +28,11 @@ impl OnState {
         self.own.clear();
     }
 
+    /// Whether ours is bound: some words stand in the place of a list's.
+    pub(super) fn any(&self) -> bool {
+        !self.own.is_empty()
+    }
+
     /// The words that stand in the place of the list's for the table at root parameter `slot`: none but while ours is bound.
     pub(super) fn words(&self, slot: u8, compute: bool) -> Vec<(u32, u32)> {
         if self.own.is_empty() || slot != OWN_TABLE || !compute { Vec::new() } else { self.own.clone() }

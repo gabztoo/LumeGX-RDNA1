@@ -1,6 +1,7 @@
 // mvfg.hlsl - the layer's own frame generation from the title's motion vectors and depth (crate::mvfg). From
-// Larp-Navi (kazin1898/Larp-Navi, GPL-3.0-or-later), where Yve added it (8f9b63f), ported from a PS5 frame generator
-// of the same title. One source, compiled once per pass with PASS defined.
+// Larp-Navi (kazin1898/Larp-Navi, GPL-3.0-or-later), where Yve added it (8f9b63f), ported from the PS5 frame generator
+// ps5-mvfg (Swordpdf/ps5-mvfg, now ps5-fgng, GPL-3.0-or-later; native/m3b3/mvfg.comp) by Swordpdf and contributors.
+// Changed in LumeGX by SonicRaT, Ticklect and gabztoo. One source, compiled once per pass with PASS defined.
 //
 // Convention: motion vectors in render pixels after the title's scale, pointing from frame B (the newer, t = 1) to
 // frame A (the older, t = 0): A(p + m(p)) = B(p). Depth is kept as rz, 1 at the near plane and 0 at the far one
@@ -37,7 +38,7 @@ cbuffer Constants : register(b0)
     float2 jitA;    // A's
     // F_CAMERA: from one frame's clip space (no jitter) to another's: of x, y and w what each takes of a row vector.
     float4 cam[3];     // pass 1: B's to A's; pass 6: that at time t to A's
-    float4 camAt[3];   // passes 2 and 3: B's to that at time t; pass 6: that at time t to B's. The camera turns about
+    float4 camAt[3];   // pass 1: its first number how far off what the camera goes round is, where that is known (else 0); passes 2 and 3: B's to that at time t; pass 6: that at time t to B's. The camera turns about
                        // something (the player), so the way between is an arc
     float4 camOld[3];  // F_OLDER: A's to that of the frame before A
     uint bars;      // the title's black bars: rows at the top, and as many at the bottom, of A (the low half) and of B
@@ -69,8 +70,10 @@ bool barred(uint bar, int y) { return y < int(bar) || y >= int(osz.y - bar); }
 #define F_NOFLICK 262144u  // the title's vectors are never taken for lost in a hard turn
 #define F_NOWIDE 1048576u  // nor does a texel of A cover more than itself come nearer,
 #define F_NOWHEEL 4194304u // nor a wheel before the road by both frames
+#define F_LATE 16777216u   // camAt (cam in pass 6 too) leads to a camera turned on from that at time t
 #define F_PANES 524288u    // a pane of glass is looked for, and what lies on it moves with it
 #define F_ROAD 2097152u    // light and shadow on the road go by its look about a place and its colours
+#define F_APART 8388608u   // the title's interface is on a plane of its own, or in `shown`: the frames have none of it
 #define F_CROSS 131072u // LENS: frames A and B are without the scope's cross; B's alpha is how much of the picture it lets through
 
 Texture2D<float4> frameA : register(t0);
@@ -115,6 +118,14 @@ uint lens_at() { return bright(uint2(0u, 0u)) + 4u * blocks(osz, 8u); }
 // Behind that where the middle of the scope's cross is in A (0) and in B (1), and whether it was found in both (PASS 12).
 uint cross_at(uint of) { return lens_at() + 1u + 2u * of; }
 uint crossed() { return lens_at() + 5u; }
+// Without a scope that word says whether one goes over water (PASS 1).
+#ifdef LENS
+bool on_water() { return false; }
+#else
+bool on_water() { return keys[crossed()] == 3u; }
+#endif
+// cam as PASS 1 has it, B's to A's: 12.
+uint whole_way(uint i) { return lens_at() + 6u + i; }
 #ifdef LENS
 static const float lens = asfloat(keys[lens_at()]);
 #define jit (lens * jit)
@@ -210,6 +221,8 @@ float2 own_way(float2 q, float d)
     return length(own - said) < 0.8 + 0.02 * length(said) ? float2(0.0, 0.0) : said - own;
 }
 bool stands(float2 q, float d) { return all(own_way(q, d) == 0.0); }
+// The same without a limit below which it is none.
+float2 own_way_exact(float2 q, float d) { return by_camera(camOld, q, d, rszA, rszA).xy - q - mA(texA(q)); }
 // When the turn itself accounts for most of the motion, or close leaves go by fast, the other frame left a second edge.
 bool past_sky(float2 u, float2 to, float2 sky, float part)
 {
@@ -240,10 +253,25 @@ float2 place(float3 v, uint2 of) { return (v.xy / v.z * 0.5 + 0.5) * float2(of);
 
 // What the camera follows (the player, their limbs): it moves far less on the screen than what is far away. `m`: cam.
 bool follows(float4 m[3], float2 u, float2 own) { return length(own) < 0.5 * length(by_camera(m, u, 0.0, rsz, rsz).xy - u); }
+// The same over the whole way to A, `own` too. (F_LATE: what is turned on from time t says nothing of how the camera went.)
+bool follows_whole(float2 u, float2 own)
+{
+    float4 m[3];
+    [unroll] for (uint i = 0u; i < 3u; ++i)
+        m[i] = asfloat(uint4(keys[whole_way(i * 4u)], keys[whole_way(i * 4u + 1u)], keys[whole_way(i * 4u + 2u)], keys[whole_way(i * 4u + 3u)]));
+    return follows(m, u, own);
+}
 // How much farther what moves by itself was in A. A depth read off beside an outline is a hand's breadth out, in a flick
 // several pixels, of each texel another way (shreds of hair and arms): of a player who turned with the camera, as far as now.
 // `m`: B's to that at time t.
-bool goes_along(float4 m[3], float2 u, float4 v) { return v.w > 0.0 && keys[turns_too()] != 0u && follows(m, u, (1.0 - t) * v.xy); }
+bool goes_along(float4 m[3], float2 u, float4 v)
+{
+    if (v.w <= 0.0 || keys[turns_too()] == 0u)
+        return false;
+    [branch] if ((flags & F_LATE) != 0u)
+        return follows_whole(u, v.xy);
+    return follows(m, u, (1.0 - t) * v.xy);
+}
 float k_then(float4 m[3], float2 u, float4 v) { return goes_along(m, u, v) ? 1.0 : v.w; }
 // Where such a thing is at time t, as `carried`: it keeps its place before the camera, on whatever arc the two go.
 float4 kept(float2 u, float d, float2 m) { return float4(u + (1.0 - t) * m, meters(d), meters(d)); }
@@ -251,15 +279,33 @@ float4 kept(float2 u, float d, float2 m) { return float4(u + (1.0 - t) * m, mete
 // A limb swings, a plane rolls, a car goes round the camera: from how a thing went on the screen before and how it goes now, the
 // curve through its three places. Where A shows it, and it went about alike; what the camera does not follow only while the
 // camera's own way is as smooth. (`to`: as `carried`.)
-void bent(float4 toT[3], float2 u, float d, float2 m, inout float4 to)
+// Whose motion says how it went before, PASS 0 finds once (`by`): 0 the texel it leads to in A, 1 to 8 one beside that, 9 to 40 what is
+// beside it in B, NO_CURVE nobody. Level 1 holds it for PASS 2 and 3 by 2 x 2 texels, the low bits of level 0's k for PASS 6.
+#define NO_CURVE 63u
+int2 step_of(uint e) { return int2(e & 1u, (e & 1u) ^ 1u) * ((e & 2u) != 0u ? 1 : -1) * (1 + int(e >> 2)); }
+float2 ring_of(uint i)
 {
-    const float2 a = u + m;
-    if (any(a < 0.0) || any(a >= float2(rszA)) || (flags & F_OLDER) == 0u || (flags & F_CURVE) == 0u && !follows(toT, u, (1.0 - t) * m) && !(length((1.0 - t) * m) < 0.5 * length(by_camera(toT, u, d, rsz, rsz).xy - u)))
+    const float2 way = (i & 4u) == 0u ? float2(step_of(i & 3u)) : float2((i & 1u) != 0u ? 1.0 : -1.0, (i & 2u) != 0u ? 1.0 : -1.0);
+    return way * float(8u << (i >> 3)) * float(rsz.y) / 720.0;
+}
+void bent(float2 u, float2 m, uint by, inout float4 to)
+{
+    if (by == NO_CURVE)
         return;
-    const float zA = meters(rzA(texA(a)));
-    if (abs(zA - to.w) > 0.05 * to.w)
+    // (The curve is one on the screen, which the camera turned on leaves behind: only for what keeps its place there.)
+    if ((flags & F_LATE) != 0u && !(keys[turns_too()] != 0u && follows_whole(u, m)))
         return;
-    const float2 more = mA(texA(a)) - m;
+    int2 on = texA(u + m);
+    float2 from = m;
+    if (by > 8u)
+    {
+        const float2 ub = u + ring_of(by - 9u);
+        from = mB(texB(ub));
+        on = texA(ub + from);
+    }
+    else if (by > 0u)
+        on += step_of(by - 1u);
+    const float2 more = mA(on) - from;
     const float share = saturate(2.0 - length(more) / (0.5 * max(length(m), length(m + more)) + 4.0));
     to.xy = lerp(to.xy, u + (1.0 - t) * m + 0.5 * t * (t - 1.0) * more, share);
 }
@@ -445,13 +491,63 @@ groupshared float seen_[SIZES];
     keys[lens_at()] = asuint(now);
 }
 #elif PASS == 1 // ---------------- prep: dilate B's motion by nearest depth ----------------
+// Does A show another thing there, nearer or farther by a hand's breadth at arm's length?
+bool other_(float far_) { return far_ > 0.6 && far_ < 0.93 || far_ > 1.07 && far_ < 1.6; }
+uint2 pack(float3 v, bool on) { return uint2(f32tof16(v.x) | f32tof16(v.y) << 16, f32tof16(v.z) | (on ? 65536u : 0u)); }
+float3 step_of_(uint2 v) { return f16tof32(uint3(v.x & 65535u, v.x >> 16, v.y & 65535u)); }
+// A change of view about the eye maps one image plane to another. In this basis the fourth point is the sum of the first three.
+float3x3 basis_(float3 a, float3 b, float3 c, float3 d)
+{
+    return float3x3(a * dot(d, cross(b, c)), b * dot(d, cross(c, a)), c * dot(d, cross(a, b)));
+}
+float3x3 adj_(float3x3 m) { return transpose(float3x3(cross(m[1], m[2]), cross(m[2], m[0]), cross(m[0], m[1]))); }
+// In a turn the vectors may be right but for a turn of the view they point to. Test that on other points across the picture.
+bool realign()
+{
+    float3 a[4], b[4];
+    [unroll] for (int j = 0; j < 4; ++j)
+    {
+        const int2 q = int2((0.125 + 0.75 * float2(j & 1, j >> 1)) * float2(rsz));
+        const float2 u = float2(q) + 0.5 - jit;
+        a[j] = float3((u + mB(q)) / float2(rsz), 1.0);
+        b[j] = float3(by_camera(cam, u, rzB(q), rsz, rsz).xy / float2(rsz), 1.0);
+    }
+    const float3x3 h = mul(adj_(basis_(a[0], a[1], a[2], a[3])), basis_(b[0], b[1], b[2], b[3]));
+    // No horizon through either picture, nor close by.
+    if (!(abs(h[2].z) > 1e-8 && abs(h[0].z) + abs(h[1].z) < 0.5 * abs(h[2].z)))
+        return false;
+    uint fits = 0u;
+    [loop] for (int k = 0; k < 25; ++k)
+    {
+        const int2 q = int2((float2(k % 5, k / 5) + 0.5) * float2(rsz) / 5.0);
+        const float2 u = float2(q) + 0.5 - jit;
+        const float3 at = mul(float3((u + mB(q)) / float2(rsz), 1.0), h);
+        fits += length(at.xy / at.z * float2(rsz) - by_camera(cam, u, rzB(q), rsz, rsz).xy) < 0.5 ? 1u : 0u;
+    }
+    if (fits < 18u)
+        return false;
+    // Until CLEAR these words are free.
+    [unroll] for (uint i = 0u; i < 3u; ++i)
+    {
+        const uint base = rsz.x * rsz.y + 1u + 4u * i;
+        [unroll] for (uint l = 0u; l < 4u; ++l)
+            keys[base + l] = asuint(cam[i][l]);
+        [unroll] for (uint j = 0u; j < 3u; ++j)
+            keys[base + 12u + j] = asuint(h[i][j]);
+    }
+    return true;
+}
 [numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID)
 {
     const int2 o = int2(id.xy);
     if (all(id.xy == 0u))
     {
+        [unroll] for (uint c = 0u; c < 12u; ++c)
+            keys[whole_way(c)] = asuint(cam[c / 4u][c % 4u]);
         // Do the camera's matrices say what the title's own motion vectors say, over most of the picture?
         uint seen = 0u, same = 0u, fit = 0u;
+        uint4 waves = uint4(0u, 0u, 0u, 0u); // of so many places close by that go past so many go a little way by themselves, too: left, right
+        uint3 lit = uint3(0u, 0u, 0u); // of so many places so many are far brighter, and far darker, than in A
         for (uint i = 0u; i < 144u && (flags & F_CAMERA) != 0u; ++i)
         {
             const int2 q = int2((float2(i % 16u, i / 16u) + 0.5) / float2(16.0, 9.0) * float2(rsz));
@@ -465,20 +561,45 @@ groupshared float seen_[SIZES];
             fit += abs(meters(rzA(texA(to))) - z) < 0.06 * z + 0.03 ? 1u : 0u;
             ++seen;
             same += length(said - own) < 1.0 + 0.03 * length(own) ? 1u : 0u;
+            const float goes = length(said), off = length(said - own);
+            if (goes > float(rsz.x) / 160.0 && length(own) > 0.5 * goes && z < 20.0)
+            {
+                const uint wave = off > 0.3 + 0.005 * goes && off < 0.12 * goes + 2.0 ? 1u : 0u;
+                waves += i % 16u < 8u ? uint4(1u, wave, 0u, 0u) : uint4(0u, 0u, 1u, wave);
+            }
+#if !HDR
+            [branch] if (i % 3u == 0u && !barred(barA(), int(to.y / float(rsz.y) * float(osz.y))) && !barred(barB(), int(u.y / float(rsz.y) * float(osz.y))))
+            {
+                const float a = dot(frameA.SampleLevel(linearClamp, to / float2(rsz), 0.0).rgb, 1.0), b = dot(frameB.SampleLevel(linearClamp, u / float2(rsz), 0.0).rgb, 1.0);
+                lit += uint3(1u, b > 1.6 * a && b > a + 0.3 ? 1u : 0u, a > 1.6 * b && a > b + 0.3 ? 1u : 0u);
+            }
+#endif
         }
+        // All of the picture at once: a flash, a cut to black. What only the dark one shows stood as a black frame about the
+        // picture then, and as black outlines: B as it is.
+        const bool flash = lit.x >= 16u && max(lit.y, lit.z) * 10u > lit.x * 7u;
         // In a flick the vectors may be for another view, tearing the whole picture. Trust the camera where
         // depth agrees with it, but only in a turn about something close. Driving on, the car would split in two.
         const float2 middle = float2(rsz) * 0.5;
         const float turn = length(by_camera(cam, middle, 0.0, rsz, rsz).xy - middle);
         const float travel = abs(cam[2].z) * min(nearp, farp);
-        const bool pivot = length(float2(cam[0].z, cam[1].z)) * min(nearp, farp) < 4.0 * length(float2(cam[0].w, cam[1].w));
+        // (What the camera goes round is itself on its way, a player who walks: in one frame that looks like another distance.)
+        const float known = camAt[0].x;
+        const bool pivot = known > 0.0 ? known < 4.0 : length(float2(cam[0].z, cam[1].z)) * min(nearp, farp) < 4.0 * length(float2(cam[0].w, cam[1].w));
         const bool lost = (flags & F_NOFLICK) == 0u && same * 6u < seen && fit * 5u >= seen && turn > 0.1 * float(rsz.x) && pivot && travel < 3.0;
+        bool aligned = false;
+        [branch] if ((flags & F_NOFLICK) == 0u && !lost && same * 6u < seen && fit * 2u > seen && turn > 0.1 * float(rsz.x) && travel < 3.0 && all(rsz <= osz) && all(rsz == rszA))
+            aligned = realign();
         // (2: the two frames show next to nothing in common.)
-        keys[rsz.x * rsz.y] = (flags & F_CAMERA) != 0u && seen < 6u ? 2u : same * 2u > seen ? 1u : lost ? 3u : 0u;
+        keys[rsz.x * rsz.y] = (flags & F_CAMERA) != 0u && (seen < 6u || flash) ? 2u : same * 2u > seen ? 1u : lost ? 3u : aligned ? 5u : 0u;
+#ifndef LENS
+        keys[crossed()] = waves.x + waves.z >= 6u && waves.y * 16u > waves.x && waves.w * 16u > waves.z && (waves.y + waves.w) * 8u > waves.x + waves.z ? 3u : 0u;
+#endif
         // Did the player turn with the camera, or go on facing the same way while it went around them? By which of the two
         // the ways of all the parts of them are more alike.
         uint with_it = 0u;
-        [branch] if ((flags & F_CAMERA) != 0u && turn > 0.04 * float(rsz.x))
+        // (F_LATE: in a slow turn too, as they would lag behind what is turned on.)
+        [branch] if ((flags & F_CAMERA) != 0u && turn > ((flags & F_LATE) != 0u ? 0.008 : 0.04) * float(rsz.x))
         {
             float n = 0.0;
             float3 w = float3(0.0, 0.0, 0.0), e = w, w2 = w, e2 = w;
@@ -503,7 +624,7 @@ groupshared float seen_[SIZES];
             with_it = n > 7.0 && dot(e2 - e * e / n, 1.0) < dot(w2 - w * w / n, 1.0) ? 1u : 0u;
         }
         // With no vectors, the distance the camera goes round.
-        const float around = length(float2(cam[0].z, cam[1].z)) * min(nearp, farp) / max(length(float2(cam[0].w, cam[1].w)), 1e-5);
+        const float around = known > 0.0 ? known : length(float2(cam[0].z, cam[1].z)) * min(nearp, farp) / max(length(float2(cam[0].w, cam[1].w)), 1e-5);
         keys[turns_too()] = lost && all(rsz == rszA) ? asuint(around) : with_it;
     }
     if (o.x >= int(rsz.x) || o.y >= int(rsz.y))
@@ -527,31 +648,35 @@ groupshared float seen_[SIZES];
     float bd = -1.0;
     float2 bm = float2(0.0, 0.0);
     int2 bq = o;
-    for (int dy = -1; dy <= 1; ++dy)
-        for (int dx = -1; dx <= 1; ++dx)
+    float near9[9]; // (row by row)
+    [unroll] for (int i9 = 0; i9 < 9; ++i9)
+    {
+        const int2 q = o + int2(i9 % 3, i9 / 3) - 1;
+        near9[i9] = rzB(q);
+        if (near9[i9] > bd)
         {
-            const int2 q = o + int2(dx, dy);
-            const float d = rzB(q);
-            if (d > bd)
-            {
-                bd = d;
-                bq = q;
-            }
+            bd = near9[i9];
+            bq = q;
         }
+    }
     bm = mB(bq);
+    // Beside an outline: how what is farther moves.
+    float2 behind = bm;
+    bool rim_ = false;
     // An object's edge texels carry a mix of its motion and the background's; they scattered half-way into the gap
     // beside it as a streak in the object's color. Where something clearly farther is within 2 texels, take, of the
     // texels about as near as the nearest, the one whose motion differs most from that farther thing's.
     if (bd > 0.0 && (flags & F_NOEDGE) == 0u)
     {
         const int2 DIRS[8] = { int2(1, 0), int2(1, 1), int2(0, 1), int2(-1, 1), int2(-1, 0), int2(-1, -1), int2(0, -1), int2(1, -1) };
+        const int AT9[9] = { 4, 5, 8, 7, 6, 3, 0, 1, 2 };
         float ds[17];
         float fd = 1e30;
         int2 fq = o;
-        for (int i = 0; i < 17; ++i)
+        [unroll] for (int i = 0; i < 17; ++i)
         {
             const int2 q = o + (i == 0 ? int2(0, 0) : DIRS[(i - 1) & 7] * (1 + ((i - 1) >> 3)));
-            ds[i] = rzB(q);
+            ds[i] = i < 9 ? near9[AT9[i % 9]] : rzB(q);
             if (i > 0 && max(ds[i], 0.0) < fd)
             {
                 fd = max(ds[i], 0.0);
@@ -559,9 +684,11 @@ groupshared float seen_[SIZES];
             }
         }
         const float zn = meters(bd), zf = meters(fd);
-        [branch] if (zf > zn * 1.2 + 0.1)
+        [branch] if (zf > zn * 1.05)
         {
             const float2 fm = mB(fq);
+            behind = fm;
+            rim_ = true;
             float best = -1.0;
             for (int j = 0; j < 17; ++j)
                 [branch] if (ds[j] > bd * 0.9)
@@ -577,11 +704,43 @@ groupshared float seen_[SIZES];
         }
     }
     // Hair over a shoulder, an arm before the chest: all of it moves by itself, each its own way.
-    if (rzB(o) > 0.0 && meters(rzB(o)) < meters(bd) * (1.0 + 0.1))
+    if (near9[4] > 0.0 && meters(near9[4]) < meters(bd) * (1.0 + 0.1))
     {
-        bd = rzB(o);
+        bd = near9[4];
         bq = o;
         bm = mB(o);
+    }
+    [branch] if (rim_)
+    {
+        // (Not that mix, a quarter of the way to what is behind: in a turn the outline of an arm and the hairs on it stood beside
+        // it as a second, thin one. What is further in says how it goes; a limb's own swing changes by less across its edge.)
+        const float2 u_ = float2(o) + 0.5 - jit;
+        [branch] if (length(bm - behind) > 4.0 && length(by_camera(cam, u_, bd, rsz, rsz).xy - u_ - bm) > 2.0)
+        {
+            const int2 DIRS[8] = { int2(1, 0), int2(1, 1), int2(0, 1), int2(-1, 1), int2(-1, 0), int2(-1, -1), int2(0, -1), int2(1, -1) };
+            const float2 own = bm;
+            float2 inside_ = own;
+            float most = length(own - behind);
+            for (int l = 0; l < 16; ++l)
+            {
+                const int2 q = o + DIRS[l & 7] * (l < 8 ? 2 : 5);
+                const float d = rzB(q);
+                [branch] if (d > bd * 0.9 && d < bd * 1.1)
+                {
+                    const float2 ml = mB(q);
+                    const float e = length(ml - behind);
+                    if (e > most)
+                    {
+                        most = e;
+                        inside_ = ml;
+                    }
+                }
+            }
+            const float2 way_ = behind - inside_;
+            const float part_ = dot(own - inside_, way_) / max(dot(way_, way_), 1.0);
+            if (part_ > 0.2 && part_ < 0.85 && length(own - inside_ - part_ * way_) < 0.1 * length(way_))
+                bm = inside_;
+        }
     }
     // How much farther it was in A, where the camera's word for this texel is about the title's.
     float k = 1.0;
@@ -589,45 +748,87 @@ groupshared float seen_[SIZES];
     {
         const float2 u = float2(bq) + 0.5 - jit;
         const float3 was = by_camera(cam, u, max(bd, 0.0), rsz, rsz);
-        if (length(was.xy - u - bm) < 2.0 + 0.1 * length(bm))
+        // (Water behind a boat goes about as the camera says, and where it leads A shows the boat: the depth there is not its own.)
+        const bool as_said = length(was.xy - u - bm) < 2.0 + 0.1 * length(bm);
+        if (as_said)
             k = clamp(was.z, 0.25, 4.0);
+        bool covered = false;
+        [branch] if (as_said && bd > 0.0 && length(bm) > float(rsz.x) / 160.0)
+            covered = meters(rzA(texA(u + bm))) < 0.95 * was.z * meters(bd) && length(mB(texB(u + bm))) < 0.25 * length(bm);
         // What moves by itself was as deep as A is where its motion leads, if A shows it there and not another side of it.
         // The way most of the texels around agree on, of those that lead this one where its own motion does.
-        [branch] if (bd > 0.0)
+        [branch] if (bd > 0.0 && !covered)
         {
             const int2 RING[8] = { int2(1, 0), int2(-1, 0), int2(0, 1), int2(0, -1), int2(1, 1), int2(-1, -1), int2(1, -1), int2(-1, 1) };
-            float4 ways[17]; // w: 0 no vote, 1 a vote, 2 along the camera's line
+            uint2 ways[12]; // (as halves: twice as large it took the room of every other texel's work)
+            float own_ = 1.0, beside_ = 1e30; // how much farther A is where it leads, and of what is beside it where that is least
+            float2 turn_ = 0.0;               // how much more it went before
             const float3 line_ = float3(cam[0].z, -cam[1].z, cam[2].z);
             const float unit = float(rsz.y) / 720.0;
-            for (int i = 0; i < 17; ++i)
+            int n_ = 0; // (those that vote, first ones first)
+            int agree_ = 0;        // how many go as this one does: where nearly all beside it do, no more are asked
+            bool own_told = false;
+            [loop] for (int i = 0; i < 17; ++i)
             {
+                if (i == 5 && agree_ >= 3 || i == 9 && agree_ >= 4 || n_ == 12)
+                    break;
                 const int2 q = i == 0 ? bq : bq + int2(float2(RING[(i - 1) & 7]) * (i > 8 ? 80.0 : 40.0) * unit);
+                const float dq = max(rzB(q), 0.0), zq = meters(dq);
+                [branch] if (any(q < 0) || any(q >= int2(rsz)) || abs(zq - meters(bd)) >= 0.3 * zq)
+                    continue;
                 const float2 uq = float2(q) + 0.5 - jit, mq = i == 0 ? bm : mB(q), a = uq + mq;
-                const float dq = max(rzB(q), 0.0), zq = meters(dq), zA = meters(rzA(texA(a)));
-                const bool near_ = all(q >= 0) && all(q < int2(rsz)) && all(a >= 0.0) && all(a < float2(rszA)) && abs(zq - meters(bd)) < 0.3 * zq;
-                bool good = near_ && abs(zA - zq) < 0.4 * zq;
+                [branch] if (any(a < 0.0) || any(a >= float2(rszA)))
+                    continue;
+                float zA = meters(rzA(texA(a)));
+                // (An outline's texel leads a texel past the outline in A, to what is behind: an arm's stood off it as a dotted line,
+                // as if it had come from there.)
+                [branch] if (i == 0 && zA > 1.012 * zq)
+                {
+                    float beside = zA;
+                    [loop] for (int e = 0; e < 8; ++e)
+                    {
+                        const float z = meters(rzA(texA(a) + int2(e & 1, (e & 1) ^ 1) * ((e & 2) != 0 ? 1 : -1) * (1 + (e >> 2))));
+                        beside = abs(z - zq) < abs(beside - zq) ? z : beside;
+                    }
+                    zA = abs(beside - zq) < 0.15 * zq ? beside : zA;
+                }
                 const float3 to = by_camera(cam, uq, dq, rsz, rszA);
                 const float3 step_ = whole(a, zA, rszA) - whole(to.xy, to.z * zq, rszA);
                 // (A car close by that one passes was up to some times as far. It goes along the camera's own line.)
                 const bool on = length(step_ - line_ * (dot(step_, line_) / max(dot(line_, line_), 1e-12))) < 0.2 * length(step_) + 0.01 * zA;
-                good = good || near_ && on && to.z > 1.25 && zA > zq && zA < min(to.z + 0.2, 4.0) * zq;
-                ways[i] = float4(step_, good ? (on ? 2.0 : 1.0) : 0.0);
+                if (abs(zA - zq) < 0.4 * zq || on && to.z > 1.25 && zA > zq && zA < min(to.z + 0.2, 4.0) * zq)
+                {
+                    ways[min(n_++, 11)] = pack(step_, on);
+                    agree_ += own_told && length(step_ - step_of_(ways[0])) < 0.006 * meters(bd) ? 1 : 0;
+                    own_told = own_told || i == 0;
+                }
+                [branch] if (i == 0)
+                {
+                    own_ = zA / zq;
+                    [branch] if (other_(own_))
+                        turn_ = mA(texA(a)) - mq;
+                }
+                else [branch] if (other_(own_) && abs(zA / zq - 1.0) < min(abs(beside_ - 1.0), 0.05) && abs(zq - meters(bd)) < 0.05 * zq && length(mq - bm) < 8.0 + 0.2 * length(bm))
+                    [branch] if (length(mA(texA(a)) - mq - turn_) > 8.0)
+                        beside_ = zA / zq;
             }
             const float3 here = whole(was.xy, was.z * meters(bd), rszA);
             int most_ = 0;
             float2 way = bm;
-            for (int j = 0; j < 17; ++j)
-                if (ways[j].w > 0.0)
+            [branch] if (agree_ >= 3)
+                k = clamp((here.z + step_of_(ways[0]).z) / meters(bd), 0.25, 4.0);
+            else
+                [loop] for (int j = 0; j < min(n_, 12); ++j)
                 {
-                    const float3 then = here + ways[j].xyz;
+                    const float3 then = here + step_of_(ways[j]);
                     const float off = then.z <= 0.0 ? 1e30 : length(place(then, rszA) - u - bm);
                     // (A wheel of a car one passes turns as well: where nothing goes its way it goes with the car, not with the road.)
-                    const bool same = off <= 1.5 + 0.01 * length(bm), passed = ways[j].w == 2.0 && then.z > 1.25 * meters(bd), goes = length(ways[j].xyz) > 0.03 * then.z;
+                    const bool same = off <= 1.5 + 0.01 * length(bm), passed = (ways[j].y >> 16) != 0u && then.z > 1.25 * meters(bd), goes = length(step_of_(ways[j])) > 0.03 * then.z;
                     if (!same && (most_ >= 40 || !(passed && off < 0.2 * length(bm))))
                         continue;
                     int votes = 0;
-                    for (int l = 0; l < 17; ++l)
-                        votes += ways[l].w > 0.0 && length(ways[l].xyz - ways[j].xyz) < (passed ? 0.01 * then.z : 0.006 * meters(bd)) ? 1 : 0;
+                    [loop] for (int l = 0; l < min(n_, 12); ++l)
+                        votes += length(step_of_(ways[l]) - step_of_(ways[j])) < (passed ? 0.01 * then.z : 0.006 * meters(bd)) ? 1 : 0;
                     if (passed && votes < (goes ? 2 : 3))
                         continue;
                     votes += same ? 40 : goes ? 20 : 0;
@@ -639,6 +840,11 @@ groupshared float seen_[SIZES];
                     }
                 }
             bm = way;
+            // An arm was before the chest there, a hand's breadth nearer: not how deep the chest was. (It went off to one side
+            // by some pixels, a slit between it and the chest that both show.) What is beside it says that. (What went on before as it
+            // goes now is itself, a hand that swings to the camera.)
+            if (other_(own_) && abs(k - own_) < 0.02 && abs(beside_ - 1.0) < 0.05)
+                k = beside_;
         }
     }
     dil[o] = float4(bm, max(bd, 0.0), k);
@@ -664,11 +870,52 @@ bool body(bool a, int2 q, float z)
     return q.y <= u.y || abs(meters(a ? rzA(u) : rzB(u)) - z) < 0.5
         || abs(meters(a ? rzA(u + h) : rzB(u + h)) - z) < 0.5 || abs(meters(a ? rzA(u - h) : rzB(u - h)) - z) < 0.5;
 }
-[numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID)
+// By whom the curve is known (`bent`): where A shows it, and it went about alike; what the camera does not follow only while
+// the camera's own way is as smooth.
+uint curve_by(int2 o, float4 v)
 {
-    const int2 o = int2(id.xy);
+    const float2 u = float2(o) + 0.5 - jit, m = v.xy, a = u + m;
+    [branch] if (any(a < 0.0) || any(a >= float2(rszA)) || (flags & F_CURVE) == 0u && !follows(camAt, u, (1.0 - t) * m) && !(length((1.0 - t) * m) < 0.5 * length(by_camera(camAt, u, v.z, rsz, rsz).xy - u)))
+        return NO_CURVE;
+    // (as deep as it was there)
+    const float z = meters(farther(v.z, k_then(camAt, u, v)));
+    float off = abs(meters(rzA(texA(a))) - z), first = meters(rzA(texA(a)));
+    uint by = 0u;
+    // (B's outlines are a texel wider than what is in them: where such a texel was, A shows what is behind. The texel beside that
+    // is as deep as this one was says how it went. A dotted line stood off an arm before a shirt.)
+    [branch] if (off > 0.01 * z)
+        [loop] for (uint e = 0u; e < 8u; ++e)
+        {
+            const float off_ = abs(meters(rzA(texA(a) + step_of(e))) - z);
+            if (off_ < off - 0.005 * z)
+            {
+                off = off_;
+                by = e + 1u;
+            }
+        }
+    [branch] if (off <= 0.05 * z)
+        return by;
+    // (An arm was before it there: the chest beside it says. Of one half on the curve and one straight on a slit was left.)
+    [branch] if (first > 1.6 * z || first < 0.6 * z || meters(v.z) > 4.0)
+        return NO_CURVE;
+    [loop] for (uint n = 0u; n < 32u; ++n)
+    {
+        const float2 ub = u + ring_of(n);
+        const int2 qb = texB(ub);
+        const float db = rzB(qb);
+        if (any(ub < 0.0) || any(ub >= float2(rsz)) || abs(db - v.z) > 0.07 * v.z)
+            continue;
+        const float2 mb = mB(qb), ab = ub + mb;
+        if (all(ab >= 0.0) && all(ab < float2(rszA)) && abs(rzA(texA(ab)) - db) <= 0.05 * db && length(mb - m) <= 0.5 * length(m) + 8.0)
+            return n + 9u;
+    }
+    return NO_CURVE;
+}
+groupshared uint by_[64];
+void wipe(int2 o)
+{
     // (Pass 6 has no room for these.)
-    if (all(id.xy == 0u))
+    if (all(o == 0))
         [unroll] for (uint i = 0u; i < 12u; ++i)
         {
             keys[rsz.x * rsz.y + 1u + i] = asuint(camAt[i / 4u][i % 4u]);
@@ -689,6 +936,19 @@ bool body(bool a, int2 q, float z)
     }
     keys[i_] = 0u;
     lvl[0][o] = float4(0.0, 0.0, 0.0, 0.0);
+}
+[numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID, uint i : SV_GroupIndex)
+{
+    const int2 o = int2(id.xy);
+    uint by = NO_CURVE;
+    const float4 v = dil[o];
+    [branch] if (v.w > 0.0 && v.z > 0.0 && (flags & (F_OLDER | F_NOPATH)) == F_OLDER && camera_told() && !by_depth() && all(o < int2(rsz)))
+        by = curve_by(o, v);
+    by_[i] = by;
+    GroupMemoryBarrierWithGroupSync();
+    wipe(o);
+    if (((id.x | id.y) & 1u) == 0u && all(o < int2(rsz)))
+        lvl[1][o >> 1] = float4(by_[i], by_[i + 1u], by_[i + 8u], by_[i + 9u]);
 }
 #elif PASS == 2 || PASS == 3 // ---------------- scatter: B's texels to their place at time t ----------------
 // The nearest texel wins a place, but depth is B's, and the road just behind a car has come nearer since the time being
@@ -754,18 +1014,23 @@ bool is_in_both(int2 o)
     return (keys[in_both(uint2(o)) + (i >> 5)] >> (i & 31u) & 1u) != 0u;
 }
 // B's texel `o` was in A: notes where, if A shows it there.
-void note(int2 o)
+void note(int2 o, float4 is)
 {
-    const float d = max(rzB(o), 0.0), k = abs(k_then(camAt, float2(o) + 0.5 - jit, dil[o]));
-    const float2 was = float2(o) + 0.5 - jit + mB(o), at = was + jitA - 0.5;
-    if (any(was < 0.0) || any(was >= float2(rszA)))
+    const float d = max(rzB(o), 0.0), k = abs(k_then(camAt, float2(o) + 0.5 - jit, is));
+    const float2 ownB = camera_mode == 5u ? is.xy : mB(o);
+    const float2 was = float2(o) + 0.5 - jit + ownB, at = was + jitA - 0.5;
+    [branch] if (any(was < 0.0) || any(was >= float2(rszA)))
+        return;
+    // (At an outline a texel goes with what is before it, and does not show there what it is itself: A's is still wanted.)
+    const float2 with = is.xy - ownB;
+    [branch] if (is.w > 0.0 && dot(with, with) > 4.0)
         return;
     const float z = meters(d) * (k > 0.0 ? k : 1.0), zA = meters(rzA(texA(was)));
-    if (abs(zA - z) > 0.04 * z + 0.02)
+    [branch] if (abs(zA - z) > 0.04 * z + 0.02)
         return;
     // (A blade that has just left a cabin leads back into it, and took it along: the one goes, the other hardly.)
     // (Its own way in this frame: where the camera of time t has it from A, and from B.)
-    const float2 goes = float2(length(mA(texA(was))), length(mB(o)));
+    const float2 goes = float2(length(mA(texA(was))), length(ownB));
     [branch] if ((flags & F_OLDER) != 0u && max(goes.x, goes.y) > float(rsz.y) / 36.0 && min(goes.x, goes.y) < 0.25 * max(goes.x, goes.y))
     {
         const float2 own = float2(length(own_way(was, rzA(texA(was)))), length(by_camera(cam, was, rzA(texA(was)), rszA, rsz).xy - by_camera(camAt, float2(o) + 0.5 - jit, d, rsz, rsz).xy));
@@ -826,6 +1091,11 @@ bool place_a(int2 o, float2 u, float d, out float3 at, out float4 v, out bool wi
         // (After a cut nothing says yet what moves by itself: all that B shows as well may.)
         [branch] if ((moves || (flags & F_OLDER) == 0u) && is_in_both(o))
             return false;
+        // (Where hardly anything had moved on the screen before, the player looks like the world: a flick took them along with it, large
+        // and in pieces. Asked of what is around it too, for their outline.)
+        [branch] if (!moves && length(mA(o)) < 2.0 && length(to.xy - u) > 8.0)
+            if (is_in_both(o) || is_in_both(max(o - int2(5, 0), 0)) || is_in_both(min(o + int2(5, 0), int2(rszA) - 1)) || is_in_both(max(o - int2(0, 5), 0)) || is_in_both(min(o + int2(0, 5), int2(rszA) - 1)))
+                return false;
         // A limb that went behind the body, the side a body turned away: B does not show it, and at time t it is still there.
         // It went on with what is beside it in A and is in B, and as it went before.
         [branch] if (!by_depth() && d > 0.0 && (moves || inside && meters(rzB(texB(to.xy))) > meters(d) * to.z * 1.015 + 0.02))
@@ -839,20 +1109,20 @@ bool place_a(int2 o, float2 u, float d, out float3 at, out float4 v, out bool wi
             // (What the camera does not follow, a car that passes, goes as a whole: in the world, not on the screen.)
             const bool drives = moves && length(before + way) > 0.005 * float(rszA.x) && length(before) >= 0.5 * length(before + way);
             const float3 stood = whole(to.xy, zA * to.z, rsz);
-            for (int ring = 0; ring < 6 && best > 1e29; ++ring)
-                for (int n = 0; n < 8; ++n)
+            [loop] for (int ring = 0; ring < 6 && best > 1e29; ++ring)
+                [loop] for (int n = 0; n < 8; ++n)
                 {
                     const int2 qa = o + int2(float2(DIRS[n]) * (n < 4 ? 1.0 : 0.7) * float(2 << ring) * unit);
                     if (any(qa < 0) || any(qa >= int2(rszA)))
                         continue;
                     const uint p_ = keys[partner(uint2(qa))];
-                    if (p_ == 0u)
+                    [branch] if (p_ == 0u)
                         continue;
                     const int2 q = int2(p_ & 0x3FFFu, (p_ >> 14) & 0x3FFFu);
                     const float4 w = dil[q];
-                    const float2 uq = float2(q) + 0.5 - jit, was = uq + mB(q);
+                    const float2 uq = float2(q) + 0.5 - jit, was = uq + (camera_mode == 5u ? w.xy : mB(q));
                     const float zq = meters(rzA(texA(was)));
-                    if (w.w <= 0.0 || abs(zq - zA) > 0.15 * zA)
+                    [branch] if (w.w <= 0.0 || abs(zq - zA) > 0.15 * zA)
                         continue;
                     const float2 more = mA(texA(was)) - before;
                     if (length(more) > 30.0 * unit && !drives)
@@ -883,7 +1153,7 @@ bool place_a(int2 o, float2 u, float d, out float3 at, out float4 v, out bool wi
                 const float zB = zA * b.z;
                 // It is hidden there: behind the edge of what is in front, not beside it.
                 bool hidden = false;
-                for (int s = 0; s < 5 && !hidden; ++s)
+                [loop] for (int s = 0; s < 5 && !hidden; ++s)
                 {
                     const float2 x = lerp(u + b.xy, at_b, float(s) * 0.25);
                     if (any(x < 0.0) || any(x >= float2(rsz)) || meters(rzB(texB(x))) < zB * 1.03 + 0.02)
@@ -899,7 +1169,18 @@ bool place_a(int2 o, float2 u, float d, out float3 at, out float4 v, out bool wi
                     toT[i] = asfloat(uint4(keys[at_], keys[at_ + 1u], keys[at_ + 2u], keys[at_ + 3u]));
                 }
                 const float dB = farther(d, b.z);
-                const float4 x = carried(toT, camAt, uB, dB, u - uB, zA / zB);
+                // (On the same curve as what B shows of it: the side of an arm turned away stood off the arm in a flick. Not a car, that no turn of the camera explains.)
+                float4 x = carried(toT, camAt, uB, dB, u - uB, zA / zB);
+                // (F_LATE: with a body that keeps its place before the camera; else a second arm stood beside it.)
+                if ((flags & F_LATE) != 0u && keys[turns_too()] != 0u && follows_whole(uB, u - uB))
+                    x = float4(uB + (1.0 - t) * (u - uB), lerp(zA, zB, t), zA);
+                if (!drives || follows(toT, uB, (1.0 - t) * (u - uB)))
+                {
+                    const float2 mA_ = u - uB;
+                    if ((flags & F_OLDER) != 0u && ((flags & F_CURVE) != 0u || follows(toT, uB, (1.0 - t) * mA_) || length((1.0 - t) * mA_) < 0.5 * length(by_camera(toT, uB, dB, rsz, rsz).xy - uB))
+                        && abs(meters(rzA(o)) - x.w) <= 0.05 * x.w)
+                        bent(uB, mA_, 0u, x);
+                }
                 const float2 p = x.xy;
                 v = float4((u - p) / max(t, 0.01), farther(d, x.z / zA), FROM_A);
                 at = float3(p, x.z / zA);
@@ -966,54 +1247,113 @@ bool carry_a(int2 o)
         splat(at.xy - 0.5, key, v);
     return true;
 }
-void carry_b(int2 o)
+// Where B's texel is at time t (less half a texel), and what it leaves there. (Whether it goes anywhere.)
+bool place_b(int2 o, float4 is, out float3 at, out float4 v)
 {
-    float4 v;
-    v = dil[o];
+    at = 0.0;
+    uint by = NO_CURVE;
+    v = is;
     [branch] if (by_depth())
     {
         if (v.z >= 2.0)
-            return;
+            return false;
         v = float4(0.0, 0.0, max(rzB(o), 0.0), -1.0);
     }
     if (v.w == 0.0)
-        return;
+        return false;
+    bool with_us = false;
     if (!camera_told())
         v.w = abs(v.w);
     else
-        v.w = k_then(camAt, float2(o) + 0.5 - jit, v);
-    float3 at = float3(float2(o) - jit + (1.0 - along(abs(v.w))) * v.xy, (1.0 - t) * abs(v.w) + t);
+    {
+        with_us = goes_along(camAt, float2(o) + 0.5 - jit, v);
+        v.w = with_us ? 1.0 : v.w;
+    }
+    at = float3(float2(o) - jit + (1.0 - along(abs(v.w))) * v.xy, (1.0 - t) * abs(v.w) + t);
     [branch] if (v.w < 0.0)
         at = by_camera(camAt, float2(o) + 0.5 - jit, v.z, rsz, rsz) - float3(0.5, 0.5, 0.0);
     else if (camera_told() && v.z > 0.0 && (flags & F_NOPATH) == 0u)
     {
         const float2 u = float2(o) + 0.5 - jit;
-        float4 to = carried(camAt, cam, u, v.z, v.xy, v.w);
-        if (goes_along(camAt, u, dil[o]))
-            to = kept(u, v.z, v.xy);
-        bent(camAt, u, v.z, v.xy, to);
+        float4 to = kept(u, v.z, v.xy);
+        [branch] if (!with_us)
+            to = carried(camAt, cam, u, v.z, v.xy, v.w);
+        by = uint(lvl[1][o >> 1][(uint(o.y) & 1u) * 2u + (uint(o.x) & 1u)]);
+        bent(u, v.xy, by, to);
         at = float3(to.xy - 0.5, to.z / meters(v.z));
     }
     if (v.w > 0.0 && abs(at.z - 1.0) < 0.05)
         at.z = 1.0;
     v.z = farther(v.z, at.z); // (from here on as deep as it is at time t)
-    splat(at.xy, key_of(o, v), v);
+    if (v.w > 0.0 && camera_told())
+        v.w = f16tof32(f32tof16(v.w) & ~63u | by);
+    return true;
+}
+// (Of the 8 x 8 texels of a group each its own first, so that its neighbours need not find it again.)
+groupshared float4 is_[64], went_[64];
+groupshared float3 at_[64];
+void carry_b(int2 o, uint i)
+{
+    const float3 at = at_[i];
+    const float4 v = went_[i], is = is_[i];
+    [branch] if (v.w == 0.0)
+        return;
+    const uint key = key_of(o, v);
+    splat(at.xy, key, v);
+    // A side that turns away goes ever faster towards its edge, and what an arm hid is less well known: two texels beside
+    // each other land apart, and what is behind showed between them as holes and slits. So up to its neighbour to the right and
+    // below. (Farther by a little than either: whatever else is there goes first. Close by: farther off they land side by side.)
+    [branch] if (v.w > 0.0 && v.z > 0.0 && camera_told() && meters(v.z) < 4.0)
+        [loop] for (uint n = 0u; n < 2u; ++n)
+        {
+            const int2 q = min(o + int2(1u - n, n), int2(rsz) - 1);
+            const uint j = i + (n == 0u ? 1u : 8u);
+            const bool here_ = (n == 0u ? i & 7u : i >> 3) < 7u && any(q != o);
+            float4 w = is_[j & 63u], vn = went_[j & 63u];
+            float3 to = at_[j & 63u];
+            [branch] if (!here_)
+                w = dil[q];
+            [branch] if (w.w > 0.0 && abs(w.z - is.z) < 0.04 * w.z)
+            {
+                [branch] if (!here_)
+                    place_b(q, w, to, vn);
+                const float2 d = to.xy - at.xy;
+                const float far_ = max(abs(d.x), abs(d.y));
+                [branch] if (far_ > 1.4 && far_ < 7.0)
+                {
+                    const int steps = int(ceil(far_));
+                    const uint key_ = key_of(q, vn), under = min(key, key_) - (3u << 22);
+                    [loop] for (int s = 1; s < steps; ++s)
+                        splat(at.xy + d * float(s) / float(steps), under, float4(lerp(v.xy, vn.xy, float(s) / float(steps)), v.z, key < key_ ? v.w : vn.w));
+                }
+            }
+        }
 }
 [numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID, uint i : SV_GroupIndex)
 {
     const int2 o = int2(id.xy);
     const uint2 size = ofA != 0u ? rszA : rsz;
     const bool inside = id.x < size.x && id.y < size.y;
-    if (ofA == 0u && inside)
+    [branch] if (ofA == 0u)
     {
-        carry_b(o);
+        float4 v = 0.0;
+        float3 at = 0.0;
+        const float4 is = inside ? dil[o] : 0.0;
+        [branch] if (inside)
+            if (!place_b(o, is, at, v))
+                v = 0.0;
+        is_[i] = is;
+        at_[i] = at;
+        went_[i] = v;
+        GroupMemoryBarrierWithGroupSync();
+        [branch] if (inside)
+            carry_b(o, i);
 #if PASS == 2
-        if (dil[o].w > 0.0 && camera_told() && !by_depth())
-            note(o);
+        [branch] if (is.w > 0.0 && camera_told() && !by_depth())
+            note(o, is);
 #endif
-    }
-    if (ofA == 0u)
         return;
+    }
     // Hardly any of A's texels goes anywhere: pass 2 notes which, for pass 3.
     const uint noted = a_used(id.xy - (id.xy & 7u));
 #if PASS == 2
@@ -1030,6 +1370,74 @@ void carry_b(int2 o)
     [branch] if (ofA != 0u && inside && (keys[noted + (i >> 5)] >> (i & 31u) & 1u) != 0u)
         carry_a(o);
 #endif
+}
+#elif PASS == 14 // ---------------- spread: no made-up strip at the edges a camera turned on uncovers ----------------
+// Neither frame has what comes in there: it was the picture beside it, mirrored, a boat with two bows. What there is goes
+// out to the edge instead, wider the nearer to it, within a fifth of the picture or two and a half times what there is not. frameA: the picture as made.
+// cam[0]: how far in what there is ends at the left and at the right, each as a line down the picture (at its top, and by
+// how much more a pixel farther down); cam[1]: at the top and at the bottom, along it.
+// x: how far in; y: how many times as wide what is there gets.
+float2 inward(float from_edge, float ends, float size)
+{
+    ends = clamp(ends, 0.0, 0.2 * size);
+    if (ends < 0.5)
+        return float2(0.0, 1.0);
+    const float zone = clamp(2.5 * ends, 0.2 * size, 0.38 * size), k = saturate(1.0 - from_edge / zone), root = sqrt(k);
+    // (And a pixel and a half past the end, which is mixed. Not by k squared: at the edge itself it would get up to three
+    // times as wide, and as soft, instead of twice.)
+    const float by = ends + 1.5;
+    return float2(by * k * root, 1.0 / max(1.0 - 1.5 * by * root / zone, 0.25));
+}
+// The picture at `q`, spread `wide` times: with a bilinear sample it was soft all over, and the softer the wider. As sharp as
+// the picture (Catmull-Rom, as `sharp`), and from one of its pixels to the next no slower for being spread.
+float4 crisp(float2 q, float2 wide)
+{
+    const float2 c = floor(q - 0.5) + 0.5, size = 1.0 / float2(osz);
+    const float2 f = saturate((q - c - 0.5) * (1.0 + 1.5 * (wide - 1.0)) + 0.5), g = 1.0 - f;
+    if (HDR)
+        return frameA.SampleLevel(linearClamp, (c + f) * size, 0.0);
+    const float SH = 0.65;
+    const float2 w0 = -SH * f * g * g, w3 = -SH * g * f * f;
+    const float2 w2 = f * (SH + f * (3.0 - 2.0 * SH + (SH - 2.0) * f)), w12 = 1.0 - w0 - w3;
+    const float2 lo = (c - 1.0) * size, mid = (c + w2 / w12) * size, hi = (c + 2.0) * size;
+    const float4 a = frameA.SampleLevel(linearClamp, mid, 0.0) * (w12.x * w12.y)
+        + frameA.SampleLevel(linearClamp, float2(lo.x, mid.y), 0.0) * (w0.x * w12.y)
+        + frameA.SampleLevel(linearClamp, float2(hi.x, mid.y), 0.0) * (w3.x * w12.y)
+        + frameA.SampleLevel(linearClamp, float2(mid.x, lo.y), 0.0) * (w12.x * w0.y)
+        + frameA.SampleLevel(linearClamp, float2(mid.x, hi.y), 0.0) * (w12.x * w3.y);
+    return saturate(a / (w12.x * w12.y + (w0.x + w3.x) * w12.y + w12.x * (w0.y + w3.y)));
+}
+[numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id.xy >= osz))
+        return;
+    const float2 size = float2(osz);
+    float2 q = float2(id.xy) + 0.5;
+    const float2 left = inward(q.x, cam[0].x + cam[0].y * q.y, size.x), right = inward(size.x - q.x, cam[0].z + cam[0].w * q.y, size.x);
+    q.x += left.x - right.x;
+    const float2 top = inward(q.y, cam[1].x + cam[1].y * q.x, size.y), bottom = inward(size.y - q.y, cam[1].z + cam[1].w * q.x, size.y);
+    q.y += top.x - bottom.x;
+    if (any(abs(q - float2(id.xy) - 0.5) > 0.01))
+        outImg[id.xy] = crisp(q, float2(max(left.y, right.y), max(top.y, bottom.y)));
+}
+#elif PASS == 15 // ---------------- how deep a made picture is, for crate::betweens (outImg: a third of its size) ----------------
+// The nearest about each place: a thin rim goes with what is before it.
+[numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID)
+{
+    uint w, h;
+    outImg.GetDimensions(w, h);
+    if (id.x >= w || id.y >= h)
+        return;
+    const int2 o = int2((float2(id.xy) + 0.5) / float2(w, h) * float2(rsz));
+    float near_ = 0.0;
+    if ((flags & F_SHOW_B) == 0u)
+        for (int i = 0; i < 9; ++i)
+        {
+            const float4 v = lvl[0][clamp(o + int2(i % 3 - 1, i / 3 - 1), int2(0, 0), int2(rsz) - 1)];
+            if (v.w != 0.0)
+                near_ = max(near_, v.z);
+        }
+    outImg[id.xy] = float4(near_, 0.0, 0.0, 0.0);
 }
 #elif PASS == 4 // ---------------- pyramid down: each cell = its farthest valid child ----------------
 [numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID)
@@ -1129,6 +1537,26 @@ groupshared uint least_[3], most_[3], alike;
     if (i == 0u)
         alike = 0u;
     GroupMemoryBarrierWithGroupSync();
+    // PREP found a common turn. Correct B's vectors once, before either frame is scattered.
+    [branch] if (camera_mode == 5u && all(id.xy < rsz))
+    {
+        float4 m[3];
+        float3x3 h;
+        [unroll] for (uint j = 0u; j < 3u; ++j)
+        {
+            const uint base = rsz.x * rsz.y + 1u + 4u * j;
+            m[j] = asfloat(uint4(keys[base], keys[base + 1u], keys[base + 2u], keys[base + 3u]));
+            h[j] = asfloat(uint3(keys[base + 12u], keys[base + 13u], keys[base + 14u]));
+        }
+        const int2 q = int2(id.xy);
+        const float2 u = float2(q) + 0.5 - jit;
+        const float3 hq = mul(float3((u + mB(q)) / float2(rsz), 1.0), h);
+        const float2 a = abs(hq.z) > 0.1 * abs(h[2].z) ? hq.xy / hq.z * float2(rsz) : u;
+        const float d = rzB(q);
+        const float3 was = by_camera(m, u, d, rsz, rsz);
+        const float k = clamp(was.z, 0.25, 4.0);
+        dil[q] = float4(a - u, d, length(a - was.xy) < 0.8 ? -k : k);
+    }
     const float3 a = fetch(frameA, barA(), int2(id.xy)).rgb;
     [branch] if (all(id.xy < osz) && !barred(max(barA(), barB()), int(id.y)) && most(abs(a - fetch(frameB, barB(), int2(id.xy)).rgb)) < 2.5)
     {
@@ -1237,9 +1665,10 @@ bool is_text(int2 p, float3 darkest, float3 brightest)
     keys[bright(id.xy) + 1u] = b_.r | b_.g << 10 | b_.b << 20 | (b.w > 0.0 ? 1u : 0u) << 30;
 }
 #else
-bool text_block(float2 q) { return (keys[standing(uint2(clamp(q, 0.0, float2(osz) - 1.0)))] >> 24 & 1u) != 0u; }
+// (F_LATE: of a camera that stood still until now all of the picture is unchanged, and none of it is to stay where it is.)
+bool text_block(float2 q) { return (flags & F_LATE) == 0u && (keys[standing(uint2(clamp(q, 0.0, float2(osz) - 1.0)))] >> 24 & 1u) != 0u; }
 // (Letters fill a good part of a block; of a far window that happens to look alike in both hardly a pixel is marked.)
-bool much_text(float2 q) { return (keys[standing(uint2(clamp(q, 0.0, float2(osz) - 1.0)))] >> 25 & 1u) != 0u; }
+bool much_text(float2 q) { return (flags & F_LATE) == 0u && (keys[standing(uint2(clamp(q, 0.0, float2(osz) - 1.0)))] >> 25 & 1u) != 0u; }
 bool text_at(int2 q)
 {
     const uint2 p = uint2(clamp(q, int2(0, 0), int2(osz) - 1)), in_ = p & 7u;
@@ -1291,7 +1720,7 @@ float3 gain(uint of, float2 q)
     uint4 v;
     [unroll] for (int k = 0; k < 4; ++k)
         v[k] = keys[brighter(uint2(clamp(int2(floor(g)) + int2(k & 1, k >> 1), int2(0, 0), most_))) + of];
-    v = v >> 31 != 0u ? uint4(0u, 0u, 0u, 0u) : v; // (a pane's)
+    v = v >> 31 != 0u ? uint4(0u, 0u, 0u, 0u) : v & 0x3fffffffu; // (a pane's; and `beside_here`)
     if (all(v == 0u))
         return float3(1.0, 1.0, 1.0);
     float4 a = float4(0.0, 0.0, 0.0, 0.0);
@@ -1300,6 +1729,8 @@ float3 gain(uint of, float2 q)
     return a.w < 0.02 ? float3(1.0, 1.0, 1.0) : exp2((a.rgb / a.w - 512.0) / 146.0);
 }
 // How deep the pane of glass is that one looks through there, by PASS 10; 0 where there is none, or nothing on it.
+static bool hull_here = false; // (whether `hull_above` finds something for them)
+static bool beside_here = false; // (whether `by_mover` may find something for these four blocks' pixels: PASS 10's, in the same word)
 static bool pane_here = false; // (asked once for a group's pixels: a load for each of them showed in the time)
 float pane(float2 q)
 {
@@ -1338,14 +1769,14 @@ void put(int2 p, float4 c)
 }
 // is a texel next to this one clearly nearer than zP? (a background sample taken right beside something nearer
 // carries its color: soft edges)
-float3 near_edge(bool inA_, int2 q, float zP, bool close)
+float3 near_edge(bool inA_, int2 q, float zP, bool close, bool own)
 {
     float3 at = float3(0.0, 0.0, 0.0); // (which way that is; z: on how many sides, as two opposite ones are no way)
     for (int k = 0; k < 4; ++k)
     {
         const int2 d = k < 2 ? int2(k * 2 - 1, 0) : int2(0, k * 2 - 5);
         // (A bumper is hardly nearer than the road behind it. Far away the ground itself goes on by more from texel to texel.)
-        if (meters(inA_ ? rzA(q + d) : rzB(q + d)) < (close && zP < 12.0 ? zP * 0.95 - 0.03 : zP * 0.8 - 0.1))
+        if (meters(inA_ ? rzA(q + d) : rzB(q + d)) < (own ? zP * 0.97 - 0.01 : close && zP < 12.0 ? zP * 0.95 - 0.03 : zP * 0.8 - 0.1))
             at += float3(float2(d), 1.0);
     }
     return at;
@@ -1394,18 +1825,151 @@ float4 there_at(float2 u, float rz, float2 sc, float2 scA)
     const float4 v = lvl[0][int2(floor(u))];
     return v.w == -FROM_A ? sharp(frameA, barA(), by_camera(cam, u, rz, rsz, rszA).xy * scA) : sharp(frameB, barB(), by_camera(camAt, u, rz, rsz, rsz).xy * sc);
 }
+// How near what moves by itself stands in A to a place on the road, before it: beside it or above. 1 to 0, over 1 / 18 of the height.
+float by_mover(float2 u, float least, int by)
+{
+    const float step_ = float(rszA.y) / 180.0;
+    const float2 side = float2(u.x < 0.5 * float(rszA.x) ? step_ : -step_, 0.0);
+    float near_ = 0.0;
+    [loop] for (int e = 1; e <= 10 && near_ == 0.0; e += by)
+        [unroll] for (int k = 0; k < 2; ++k)
+        {
+            const float2 q = u + float(e) * (k == 0 ? side : float2(0.0, -step_));
+            const float d = rzA(texA(q));
+            [branch] if (near_ == 0.0 && all(q >= 0.0) && all(q < float2(rszA)) && meters(d) < least)
+                near_ = stands(q, d) ? 0.0 : 1.1 - 0.1 * float(e);
+        }
+    return near_ * near_ * (3.0 - 2.0 * near_);
+}
+// By how much a place is brighter than what is on both sides of it, as a painted line is.
+float stripe(Texture2D<float4> s, uint bar, float2 q, float3 here_)
+{
+    const float wide = float(osz.y) / 30.0;
+    const float it = dot(here_, 1.0), a = dot(lp5(s, bar, q - float2(wide, 0.0)), 1.0), b = dot(lp5(s, bar, q + float2(wide, 0.0)), 1.0);
+    const float c = dot(lp5(s, bar, q - float2(0.0, wide)), 1.0), d = dot(lp5(s, bar, q + float2(0.0, wide)), 1.0);
+    return (it - min(max(a, b), max(c, d))) / (it + 72.0);
+}
+// How far a place of B may stand for one of A, on the road. Not where they differ as sun and shade do, or one has paint: that has
+// gone on. Dust only makes A the brighter one.
+float stands_for(float2 a, float3 mine, float2 b)
+{
+    const float3 other = lp5(frameB, barB(), b), more = (other - mine) / (0.5 * (mine + other) + 24.0);
+    const float alike = saturate(6.0 - 10.0 * most(abs(more))) * saturate(2.0 - 10.0 * max(more.r, max(more.g, more.b)));
+    [branch] if (alike <= 0.0)
+        return 0.0;
+    return alike * saturate(2.0 - 10.0 * max(stripe(frameA, barA(), a, mine), stripe(frameB, barB(), b, other)));
+}
+// The hull of a boat goes on under the water. There the title's depth and motion are the water's, and the hull seen through it
+// was carried off with the waves in pieces. Close below what the camera follows it goes with that. z: how much, xy: its way.
+float3 hull_above(float2 here)
+{
+    const float unit = float(rsz.y) / 135.0;
+    const int2 last = int2(rsz) - 1;
+    float2 ride = float2(0.0, 0.0);
+    float far_ = -1.0;
+    [loop] for (int e = 0; e <= 16 && far_ < 0.0; ++e)
+    {
+        const float2 u = here - float2(0.0, float(e) * unit);
+        const int2 n = clamp(int2(u), int2(0, 0), last);
+        const float4 v = lvl[0][n];
+        if (u.y < 0.0 || v.w <= 0.0 || v.w == FROM_A || v.z <= 0.0 || meters(v.z) > 12.0 || keys[uint(n.y) * rsz.x + uint(n.x)] == 0u)
+            continue;
+        const float goes = length(by_camera(cam, u, v.z, rsz, rsz).xy - by_camera(camAt, u, v.z, rsz, rsz).xy);
+        if (goes > float(rsz.x) / 160.0 && length(v.xy) < (e == 0 ? 0.5 : 0.3) * goes) // (the boat itself, if e is 0)
+        {
+            far_ = float(e);
+            ride = v.xy;
+        }
+    }
+    const float2 a = here + t * ride, b = here - (1.0 - t) * ride;
+    const bool in_ = all(min(a, b) >= 0.0) && all(max(a, b) < float2(rsz));
+    return float3(ride, far_ <= 0.0 || !in_ ? 0.0 : saturate((16.5 - far_) / 5.0));
+}
+#if PASS == 10
+// Whether the eye has gone half a metre on since A (`travel` in PASS 0): on foot there is no dust to take out, and the search showed in the time.
+bool drives()
+{
+    return (abs(cam[2].z) + abs(camAt[2].z)) * min(nearp, farp) > 0.5;
+}
+// The ground right behind the car one drives at speed: what was under it in A and is out of the picture by B is in neither, and
+// is as in B (`same_ground`). Above that it came from B and below it from A, each moved: paint and kerbs were cut at two hard lines.
+// Whether `u` is in such a gap. (Not one between blades of grass or left by a post: the car stood before it in A and still stands there.)
+bool in_gap(float2 u)
+{
+    [branch] if (keys[uint(u.y) * rsz.x + uint(u.x)] != 0u || !stands_in_b(u))
+        return false;
+    const float d = rzB(texB(u));
+    const float3 was = by_camera(cam, u, d, rsz, rszA);
+    const float dA = rzA(texA(was.xy));
+    return d > 0.0 && by_camera(camAt, u, d, rsz, rsz).y >= float(rsz.y) && meters(d) < 12.0 && all(was.xy >= 0.0) && all(was.xy < float2(rszA)) && meters(dA) < 0.9 * meters(d) * was.z && lvl[0][int2(was.xy / float2(rszA) * float2(rsz))].w > 0.0;
+}
+// Whether one is on the way of the ground from `here`, along `go`, and the last place before it.
+bool at_gap(float2 here, float2 go, out float2 edge)
+{
+    const float step_ = float(rsz.y) / 90.0;
+    edge = here;
+    if (abs(go.y) < 0.3 * length(go))
+        return false;
+    // (At the same rows for all: else a thin gap was found from one row and missed from the next, a comb along its side.)
+    const float2 by = go / abs(go.y) * step_;
+    const float first = go.y > 0.0 ? 1.0 - frac(here.y / step_) : frac(here.y / step_);
+    [loop] for (int e = 0; e < 15; ++e)
+    {
+        const float2 u = here + (float(e) + first) * by;
+        [branch] if (any(u < 0.0) || any(u >= float2(rsz)))
+            break;
+        [branch] if (in_gap(u))
+            return true;
+        edge = u;
+    }
+    return false;
+}
+#endif
 #if PASS == 10
 // The shadow of the car one drives keeps its place on the screen, and so do dark corners of the picture, while the ground
 // goes by under them, and what is warped takes them along. Where it is as bright in both frames now, and also where the
 // ground here was, but not as bright as there: how much brighter it is here. For 8 x 8 pixels; 0 where no ground is.
-uint brighter_by(float4 there, float loose, float4 A0, float4 B0, float same)
+uint brighter_by(float4 there, float loose, float4 A0, float4 B0, float same, float2 stays)
 {
     const float3 by = lerp(A0.rgb, B0.rgb, t) / there.rgb;
     const float off = most(abs(log(by)));
     // (What the ground has in both is the ground's: paint, dirt.)
     const float k = saturate((off - 1.5 * max(loose, unlike(A0, B0)) - 0.15) / 0.15) * saturate(same / max(off, 1e-3) * 2.0 - 0.5);
-    const uint3 v = uint3(clamp(log2(lerp(float3(1.0, 1.0, 1.0), by, k)), -3.5, 3.5) * 146.0 + 512.5);
+    const float3 clear = lerp(float3(1.0, 1.0, 1.0), by * dot(there.rgb, 1.0) / dot(there.rgb * by, 1.0), stays.y); // (only its tint)
+    const uint3 v = uint3(clamp(log2(lerp(clear, by, max(k, stays.x))), -3.5, 3.5) * 146.0 + 512.5);
     return v.r | v.g << 10 | v.b << 20;
+}
+float tint(float4 a) { return 8.0 * (a.b - a.r) / (dot(a.rgb, 1.0) + 66.0); }
+float differ(float4 a, float4 b) { return most(abs(a.rgb - b.rgb) / (0.5 * (a.rgb + b.rgb) + 22.0)); }
+// How much brighter or bluer a is than b.
+float2 dusty(float4 a, float4 b)
+{
+    const float blue = tint(a) - tint(b);
+    return float2(max(dot(a.rgb, 1.0) > dot(b.rgb, 1.0) ? differ(a, b) : 0.0, blue), blue);
+}
+// The tyre dust and the shadow of the car one drives stay with the car, and the road goes by under them, whatever the title's
+// motion says. Road that is gone from the picture by B comes from A alone, and brought them along: streaks of dust, and a
+// lighter piece in the shadow, with hard edges. (On what lies: a truck's side got red dots.) How much of what comes from A is that, x: in all its look, y: in its tint
+// alone. This place looks alike in A and B, and what comes there is brighter or bluer all around, which paint is not.
+float2 stays(float2 qA, float2 qB, float4 A0, float4 B0, float4 a_)
+{
+    const float2 edge = min(qB, float2(osz) - qB);
+    const float leaves = saturate(1.0 - min(edge.x, edge.y) * 15.0 / float(osz.y));
+    if (leaves <= 0.0 || min(a_.w, min(A0.w, B0.w)) < 0.2)
+        return float2(0.0, 0.0);
+    const float cool = abs(tint(A0) - tint(B0)), loose = 1.2 * max(differ(A0, B0), cool) + 0.1;
+    const float2 by = dusty(a_, B0);
+    if (by.x < loose && by.y < cool + 0.03)
+        return float2(0.0, 0.0);
+    float2 least = by;
+    [unroll] for (int k = 0; k < 4; ++k)
+        least = min(least, dusty(light(0u, qA + float2(k < 2 ? k * 48 - 24 : 0, k < 2 ? 0 : k * 48 - 120)), B0));
+    // (Lit road between two shadows goes by. It is much brighter than dust in a shadow, and B has it no more at its place.)
+    const float4 b_ = light(1u, qA);
+    const float off = differ(a_, B0);
+    const float all_ = saturate((least.x - loose) / 0.1) * (b_.w >= 0.2 && dusty(b_, B0).x > 0.5 * by.x ? 1.0 : saturate(5.0 - 10.0 * off));
+    const float its = b_.w < 0.2 ? 0.0 : saturate((least.y - cool - 0.3 * abs(tint(a_) - tint(b_)) - 0.03) / 0.06) * saturate(4.5 - 10.0 * off);
+    return float2(all_, its) * leaves;
 }
 // How badly A and B agree around a place, were it `rz` deep: whatever the light, 24 x 24 pixels.
 float apart(float2 u, float rz, float2 sc, float2 scA)
@@ -1472,6 +2036,18 @@ float pane_at(float2 u, float2 sc, float2 scA)
     if (any(id.xy * 8u >= osz))
         return;
     uint2 out_ = uint2(0u, 0u);
+    [branch] if (on_water() && all((id.xy & 1u) == 0u) && camera_told())
+    {
+        bool hull = false;
+        [loop] for (int e = 0; e < 4 && !hull; ++e)
+            hull = hull_above((float2(id.xy * 8u) + float2(e & 1, e >> 1) * 15.0 + 0.5) * float2(rsz) / float2(osz)).z > 0.0;
+        [branch] if (hull)
+        {
+            keys[brighter(id.xy)] = 0xC0000000u;
+            keys[brighter(id.xy) + 1u] = 0u;
+            return;
+        }
+    }
     [branch] if ((flags & F_PANES) != 0u && all((id.xy & 1u) == 0u) && camera_told()) // (of each four blocks for all)
     {
         const float zg = pane_at((float2(id.xy * 8u) + 8.0) * float2(rsz) / float2(osz), float2(osz) / float2(rsz), float2(osz) / float2(rszA));
@@ -1490,6 +2066,64 @@ float pane_at(float2 u, float2 sc, float2 scA)
         return;
     }
     const float2 sc = float2(osz) / float2(rsz), scA = float2(osz) / float2(rszA);
+    // Whether some pixel of these four blocks is beside what moves by itself in A (`by_mover`), and the camera in no hard turn.
+    bool beside = false;
+    [branch] if ((flags & F_ROAD) != 0u && all((id.xy & 1u) == 0u) && camera_told() && drives())
+    {
+        // (One search for the four, from the first that is road; then whether they look alike in any of them: no line there.)
+        bool near_ = false;
+        [loop] for (int e = 0; e < 4 && !beside; ++e)
+        {
+            const float2 here = (float2(id.xy * 8u) + float2(e & 1, e >> 1) * 15.0 + 0.5) / sc;
+            const float4 v = lvl[0][clamp(int2(here), int2(0, 0), int2(rsz) - 1)];
+            const float zP = meters(v.z);
+            if (v.w >= 0.0 || v.z <= 0.0 || zP >= 40.0 || here.y <= 0.3 * float(rsz.y))
+                continue;
+            const float3 a = by_camera(cam, here, v.z, rsz, rszA);
+            if (any(a.xy < 0.0) || any(a.xy >= float2(rszA)) || length(a.xy * float(rsz.y) / float(rszA.y) - here) < float(rsz.y) / 90.0)
+                continue;
+            [branch] if (!near_)
+                near_ = by_mover(a.xy, zP * a.z * 0.9 - 0.05, 3) > 0.0;
+            if (!near_)
+                break;
+            beside = differ(light(0u, a.xy * scA), light(1u, here * sc)) > 0.1 && length(by_camera(camAt, here, 0.0, rsz, rsz).xy - here) < 0.1 * (1.0 - t) * float(rsz.x);
+        }
+    }
+    // Whether these four blocks are ground above or below such a gap (`at_gap`), and look another way as they are in B.
+    bool whole_ = false, other = false;
+    [branch] if ((flags & F_ROAD) != 0u && all((id.xy & 1u) == 0u) && id.y * 16u > osz.y && camera_told() && drives())
+    {
+        float2 mid = (float2(id.xy * 8u) + 8.0) / sc;
+        float4 v = lvl[0][clamp(int2(mid), int2(0, 0), int2(rsz) - 1)];
+        [branch] if (v.w > 0.0) // (the car's own: below it)
+        {
+            mid.y = min(mid.y + 7.0 / sc.y, float(rsz.y) - 1.0);
+            v = lvl[0][int2(mid)];
+        }
+        [branch] if (length(by_camera(camAt, mid, 0.0, rsz, rsz).xy - mid) >= 0.1 * (1.0 - t) * float(rsz.x)) {}
+        else [branch] if (keys[uint(mid.y) * rsz.x + uint(mid.x)] == 0u)
+            whole_ = other = in_gap(mid);
+        else [branch] if (v.w < 0.0 && v.z > 0.0 && meters(v.z) < 12.0)
+        {
+            const float2 a = by_camera(cam, mid, v.z, rsz, rszA).xy, b = by_camera(camAt, mid, v.z, rsz, rsz).xy;
+            const bool inB = all(b >= 0.0) && all(b < float2(rsz));
+            const float2 go = (b - mid) * (inB ? 1.0 : -1.0);
+            [branch] if (length(go) > float(rsz.y) / 24.0)
+            {
+                float2 edge = mid;
+                whole_ = at_gap(mid, go, edge);
+                // (Only where the ground does not go on into the gap, that is as in B, there or some way beside it: else a line that
+                // was whole was broken by it. By this place alone it was in strips.)
+                [loop] for (int c_ = 0; c_ < 5 && whole_ && !other; ++c_)
+                {
+                    const float2 u = clamp(edge + float2(float(c_ - 2) * float(rsz.y) / 12.0, 0.0), 0.0, float2(rsz) - 1.0);
+                    const float4 e_ = lvl[0][int2(u)];
+                    [branch] if (e_.w < 0.0 && e_.z > 0.0 && keys[uint(u.y) * rsz.x + uint(u.x)] != 0u)
+                        other = differ(inB ? light(1u, by_camera(camAt, u, e_.z, rsz, rsz).xy * sc) : light(0u, by_camera(cam, u, e_.z, rsz, rszA).xy * scA), light(1u, u * sc)) > 0.15;
+                }
+            }
+        }
+    }
     [loop] for (int k = 0; k < 5 && all(out_ == 0u) && camera_told(); ++k)
     {
         const float2 c = float2(id.xy * 8u) + (k == 0 ? float2(4.0, 4.0) : float2(k & 1, (k - 1) >> 1) * 6.0 + 1.0), here = c / sc;
@@ -1528,19 +2162,19 @@ float pane_at(float2 u, float2 sc, float2 scA)
         [branch] if (cast)
         {
             const float4 target = lerp(A0, B0, t);
-            out_.x = brighter_by(a_, 0.0, target, target, 1e3);
-            out_.y = brighter_by(b_, 0.0, target, target, 1e3);
+            out_.x = brighter_by(a_, 0.0, target, target, 1e3, float2(0.0, 0.0));
+            out_.y = brighter_by(b_, 0.0, target, target, 1e3, float2(0.0, 0.0));
         }
         else
         {
             if (inA)
-                out_.x = brighter_by(a_, unlike(a_, light(1u, qA)), A0, B0, same);
+                out_.x = brighter_by(a_, unlike(a_, light(1u, qA)), A0, B0, same, (flags & F_ROAD) != 0u && !by_depth() && lies(a.xy) ? stays(qA, qB, A0, B0, a_) : float2(0.0, 0.0));
             if (inB)
-                out_.y = brighter_by(b_, unlike(b_, light(0u, qB)), A0, B0, same);
+                out_.y = brighter_by(b_, unlike(b_, light(0u, qB)), A0, B0, same, float2(0.0, 0.0));
         }
     }
-    keys[brighter(id.xy)] = out_.x;
-    keys[brighter(id.xy) + 1u] = out_.y;
+    keys[brighter(id.xy)] = out_.x | (beside ? 0x40000000u : 0u);
+    keys[brighter(id.xy) + 1u] = out_.y | (whole_ && other ? 0x40000000u : 0u); // (`whole`)
 }
 #elif defined(PLAYER)
 // In a flick the player is as in the frame nearer in time, except where something nearer stands in front, or the
@@ -1563,7 +2197,57 @@ float pane_at(float2 u, float2 sc, float2 scA)
     put(p, t < 0.5 ? frameA.Load(int3(p, 0)) : b);
 }
 #else
+#ifdef REST
+// Whether the four blocks of this one are of the ground right behind the car, that is as in B (PASS 10, `at_gap`).
+bool whole(uint2 block) { return (keys[brighter(min(block / 2u, (osz + 7u) / 16u - 1u) * 2u) + 1u] >> 30 & 1u) != 0u; }
+// Behind the car one drives the ground is as in B, not a piece of each (`at_gap`): whether this pixel is of it, and then it is done.
+bool as_in_b(int2 p)
+{
+    const float2 here = (float2(p) + 0.5) / (float2(osz) / float2(rsz));
+    const int2 r = clamp(int2(here), int2(0, 0), int2(rsz) - 1);
+    const float4 v = lvl[0][r];
+    const bool none = keys[uint(r.y) * rsz.x + uint(r.x)] == 0u;
+    [branch] if (barred(barB(), p.y) || !none && (v.w >= 0.0 || v.z <= 0.0))
+        return false;
+    // (Even across the blocks, over three each way: their steps make a straight edge.)
+    const float2 g = (float2(p) + 0.5) / 16.0, f = frac(g);
+    const int2 most_ = int2((osz + 7u) / 16u) - 1;
+    const float2 w[3] = { 0.5 * (1.0 - f) * (1.0 - f), 0.75 - (f - 0.5) * (f - 0.5), 0.5 * f * f };
+    float a = 0.0;
+    [unroll] for (int k = 0; k < 9; ++k)
+        a += float(keys[brighter(uint2(clamp(int2(g) + int2(k % 3, k / 3) - 1, int2(0, 0), most_)) * 2u) + 1u] >> 30 & 1u) * w[k % 3].x * w[k / 3].y;
+    const float z = none ? 0.0 : meters(v.z), zB = meters(rzB(texB(here)));
+    const bool is = a > 0.6 && stands_in_b(here) && zB < 12.0 && (none || abs(zB - z) < 0.25 * z + 0.1) && lies(here);
+    [branch] if (is)
+        outImg[p] = shown.Load(int3(p, 0));
+    return is;
+}
+#endif
+#ifdef REST
+void finish(int2 p, float3 c, float4 b0)
+{
+    // The interface over it, unmoved: where the picture with it is clearly another than the one without, that picture;
+    // where it is a trace (a letter's soft edge), what it adds here goes over the generated scene.
+    if ((flags & F_BARE) != 0u)
+    {
+        const float4 own = shown.Load(int3(p, 0));
+        const float3 adds = enc(own).rgb - b0.rgb;
+        const float there = saturate(max(abs(adds.r), max(abs(adds.g), abs(adds.b))) / 4.0);
+        if (there >= 1.0)
+        {
+            outImg[p] = own;
+            return;
+        }
+        c = lerp(c + adds, enc(own).rgb, there);
+    }
+    put(p, out_of(c, b0.a));
+}
+#endif
 // False: it needs more work than most, and REST makes it.
+#ifdef REST
+static float3 made_ = 0.0; // (what `made` ends with here: `main` puts it)
+static bool ended = false;
+#endif
 bool made(int2 p)
 {
     // The bars are those of the title's newer picture, as its interface over it is.
@@ -1603,12 +2287,22 @@ bool made(int2 p)
         return false;
 #endif
     // A crack in a thing that moves, whose texels came apart: of two opposite ones beside it that are clearly nearer, one.
-    [branch] if (camera_told() && (v.w <= 0.0 || keys[uint(r.y) * rsz.x + uint(r.x)] == 0u))
+    // (The keys' upper bits are the depth: nearly everywhere nothing beside it is nearer, and that is all there is to ask.)
+    const uint own_key = keys[uint(r.y) * rsz.x + uint(r.x)];
+    const bool hard = own_key == 0u || length(v.xy) > 0.08 * float(rsz.x);
+    bool nearer_ = own_key == 0u;
+    [branch] if (camera_told() && v.w <= 0.0 && !nearer_)
     {
-        const float far_ = keys[uint(r.y) * rsz.x + uint(r.x)] == 0u ? 1e5 : meters(v.z);
+        const uint c_ = uint(clamp(r.y, 1, int(rsz.y) - 2)) * rsz.x + uint(clamp(r.x, 1, int(rsz.x) - 2));
+        const uint4 row = uint4(keys[c_ - 1u], keys[c_ - rsz.x], keys[c_ - rsz.x - 1u], keys[c_ + rsz.x - 1u]), row2 = uint4(keys[c_ + 1u], keys[c_ + rsz.x], keys[c_ + rsz.x + 1u], keys[c_ - rsz.x + 1u]);
+        nearer_ = any(min(row, row2) >> 22 > own_key >> 22);
+    }
+    [branch] if (camera_told() && (v.w <= 0.0 || own_key == 0u) && (nearer_ || hard))
+    {
+        const float far_ = own_key == 0u ? 1e5 : meters(v.z);
         const int2 r0 = r;
         bool found = false;
-        for (int e = 0; e < 4 && !found; ++e)
+        [loop] for (int e = 0; e < 4 && !found && nearer_; ++e)
         {
             const int2 d = e == 0 ? int2(1, 0) : e == 1 ? int2(0, 1) : e == 2 ? int2(1, 1) : int2(1, -1);
             const int2 a = clamp(r0 - d, int2(0, 0), int2(rsz) - 1), b = clamp(r0 + d, int2(0, 0), int2(rsz) - 1);
@@ -1627,24 +2321,32 @@ bool made(int2 p)
         }
         // In a hard turn it comes apart by more: what is this far apart here and was next to each other in B.
         [branch] if (!found && (far_ == 1e5 || length(v.xy) > 0.08 * float(rsz.x)))
-            [loop] for (int w = 0; w < 16 && !found; ++w)
+            [loop] for (int w = 0; w < 4 && !found; ++w)
             {
-                const int wide = (w >> 2) == 0 ? 2 : (w >> 2) == 1 ? 3 : (w >> 2) == 2 ? 5 : 8;
-                const int2 d = ((w & 3) == 0 ? int2(1, 0) : (w & 3) == 1 ? int2(0, 1) : (w & 3) == 2 ? int2(1, 1) : int2(1, -1)) * wide;
-                const int2 a = clamp(r0 - d, int2(0, 0), int2(rsz) - 1), b = clamp(r0 + d, int2(0, 0), int2(rsz) - 1);
-                const uint ka = keys[uint(a.y) * rsz.x + uint(a.x)], kb = keys[uint(b.y) * rsz.x + uint(b.x)];
-                if (ka == 0u || kb == 0u)
-                    continue;
-                const int2 was = ((int2(kb & 255u, kb >> 8 & 255u) - int2(ka & 255u, ka >> 8 & 255u) + 128) & 255) - 128;
-                if (float(max(abs(was.x), abs(was.y))) > 1.5 * float(wide))
-                    continue;
-                const float4 va = lvl[0][a], vb = lvl[0][b];
-                if (va.w > 0.0 && vb.w > 0.0 && va.w != FROM_A && vb.w != FROM_A && max(meters(va.z), meters(vb.z)) < far_ * 0.9 && abs(meters(va.z) - meters(vb.z)) < 0.1 * meters(va.z))
-                {
-                    found = true;
-                    r = a;
-                    v = va;
-                }
+                // (By the keys first, four at once: hardly ever is any of them that much nearer.)
+                const int wide = w == 0 ? 2 : w == 1 ? 3 : w == 2 ? 5 : 8;
+                const int2 lo = max(r0 - wide, 0), hi = min(r0 + wide, int2(rsz) - 1);
+                const uint4 there = uint4(keys[uint(r0.y) * rsz.x + uint(lo.x)], keys[uint(lo.y) * rsz.x + uint(r0.x)], keys[uint(lo.y) * rsz.x + uint(lo.x)], keys[uint(hi.y) * rsz.x + uint(lo.x)]);
+                const bool4 may = there >> 22 > (own_key == 0u ? 0u : (own_key >> 22) + 3u);
+                [branch] if (any(may))
+                    [loop] for (int n = 0; n < 4 && !found; ++n)
+                    {
+                        const int2 d = (n == 0 ? int2(1, 0) : n == 1 ? int2(0, 1) : n == 2 ? int2(1, 1) : int2(1, -1)) * wide;
+                        const int2 a = clamp(r0 - d, int2(0, 0), int2(rsz) - 1), b = clamp(r0 + d, int2(0, 0), int2(rsz) - 1);
+                        const uint ka = there[n], kb = keys[uint(b.y) * rsz.x + uint(b.x)];
+                        if (!may[n] || kb == 0u)
+                            continue;
+                        const int2 was = ((int2(kb & 255u, kb >> 8 & 255u) - int2(ka & 255u, ka >> 8 & 255u) + 128) & 255) - 128;
+                        if (float(max(abs(was.x), abs(was.y))) > 1.5 * float(wide))
+                            continue;
+                        const float4 va = lvl[0][a], vb = lvl[0][b];
+                        if (va.w > 0.0 && vb.w > 0.0 && va.w != FROM_A && vb.w != FROM_A && max(meters(va.z), meters(vb.z)) < far_ * 0.9 && abs(meters(va.z) - meters(vb.z)) < 0.1 * meters(va.z))
+                        {
+                            found = true;
+                            r = a;
+                            v = va;
+                        }
+                    }
             }
     }
     // no motion found at any pyramid level (a band wider than the coarsest cell where the scene enters the frame while
@@ -1689,9 +2391,50 @@ bool made(int2 p)
         }
     }
     const bool still = v.w < 0.0;
-    const bool none = keys[uint(r.y) * rsz.x + uint(r.x)] == 0u;
+    bool none = keys[uint(r.y) * rsz.x + uint(r.x)] == 0u;
+#ifdef REST
+    [branch] if (none && v.w == FROM_A && abs(v.x) > abs(v.y) && camera_told() && !by_depth() && cam[2].z * min(nearp, farp) > 0.25)
+    {
+        // Only as it goes by sideways. A wake moving down the picture has such gaps too.
+        // A wheel turns and the title sees through the glass. Where both sides of a gap went out of B with the car,
+        // its motion there is between theirs. Use the nearer pair.
+        float span = 1e5;
+        [loop] for (int axis = 0; axis < 2; ++axis)
+        {
+            const int2 d = axis == 0 ? int2(0, 1) : int2(1, 0);
+            float4 a = 0.0, b = 0.0;
+            int lo = 0, hi = 0;
+            [loop] for (int k = 1; k <= 0.1 * float(rsz.y) && k < span; k += 1 + k / 3)
+            {
+                int2 l = r - k * d, h = r + k * d;
+                if (lo == 0 && all(l >= 0) && keys[uint(l.y) * rsz.x + uint(l.x)] != 0u)
+                {
+                    a = lvl[0][l];
+                    lo = k;
+                }
+                if (hi == 0 && all(h < int2(rsz)) && keys[uint(h.y) * rsz.x + uint(h.x)] != 0u)
+                {
+                    b = lvl[0][h];
+                    hi = k;
+                }
+                if (lo != 0 && hi != 0 || lo != 0 && a.w != FROM_A || hi != 0 && b.w != FROM_A)
+                    break;
+            }
+            if (a.w == FROM_A && b.w == FROM_A && min(a.z, b.z) > 0.55 * max(a.z, b.z)
+                && min(length(a.xy), length(b.xy)) > 0.035 * float(rsz.x) && dot(a.xy, b.xy) > 0.88 * length(a.xy) * length(b.xy)
+                && float(lo + hi) < span)
+            {
+                span = float(lo + hi);
+                v = lerp(a, b, float(lo) / span);
+                none = false;
+            }
+        }
+    }
+#endif
 #ifndef REST
-    if (none) // (never, but it keeps all that is for gaps out of this pass)
+    // (None never, but it keeps all that is for gaps out of this pass. Beside a mover: see `beside`; a `return` of its own
+    // slowed every pixel down.)
+    if (none)
         return false;
 #endif
     // (told: only A may have it, and the camera says where.)
@@ -1817,6 +2560,9 @@ bool made(int2 p)
     // What stands still in the world has an exact place in both, by the camera and its depth.
     const bool exact = v.w < 0.0 && (knows || !hole);
 #ifndef REST
+    [branch] if (v.w == -FROM_A && knows && meters(v.z) < 12.0)
+        if (keys[uint(r.y) * rsz.x + uint(max(r.x - 3, 0))] == 0u || keys[uint(r.y) * rsz.x + uint(min(r.x + 3, int(rsz.x) - 1))] == 0u)
+            return false;
     [branch] if (pane_here && exact && knows && pane(float2(p) + 0.5) > v.z * 1.04)
         return false;
 #endif
@@ -1833,6 +2579,8 @@ bool made(int2 p)
     }
     // What moves by itself: the texel of B that came here, and where that was and is.
     const bool carry = !hole && !exact && knows && v.z > 0.0 && (flags & F_NOPATH) == 0u;
+    // (No interface can be what looks the same here in both, and no shadow of the ground: by chance alone it does, and bits of
+    // road and of the arm stood on the player as dots.)
     [branch] if (carry)
     {
         const uint key = keys[uint(r.y) * rsz.x + uint(r.x)];
@@ -1847,11 +2595,10 @@ bool made(int2 p)
             }
         float4 was = dil[clamp(o, int2(0, 0), int2(rsz) - 1)];
         const float2 u = float2(o) + 0.5 - jit;
-        was.w = k_then(ways[0], u, was);
-        float4 to = carried(ways[0], ways[1], u, was.z, was.xy, was.w);
-        if (goes_along(ways[0], u, dil[clamp(o, int2(0, 0), int2(rsz) - 1)]))
-            to = kept(u, was.z, was.xy);
-        bent(ways[0], u, was.z, was.xy, to);
+        float4 to = kept(u, was.z, was.xy);
+        [branch] if (!goes_along(ways[0], u, was))
+            to = carried(ways[0], ways[1], u, was.z, was.xy, was.w);
+        bent(u, was.xy, f32tof16(v.w) & 63u, to);
         const float2 uB = u + here - to.xy;
         v.xy = was.xy;
         qB = uB * sc;
@@ -1860,6 +2607,17 @@ bool made(int2 p)
         zinB = meters(was.z);
     }
     const float2 m = v.xy * sc;
+    // (Goes clearly another way than what stands still there: the player, not a wave, of which both frames show the same piece
+    // in another light and one alone was hard dark and bright pieces.)
+    bool apart_ = false;
+    [branch] if (carry)
+    {
+        const float own_ = length(by_camera(cam, here, v.z, rsz, rszA).xy - by_camera(camAt, here, v.z, rsz, rsz).xy - v.xy) * 1280.0 / float(rsz.x);
+        apart_ = own_ > 1.5;
+        [branch] if (apart_ && own_ < 6.0)
+            apart_ = !on_water();
+    }
+    const bool own_look = apart_ && (flags & F_APART) != 0u;
     const float2 lim = float2(osz);
     const float2 loA = float2(0.0, barA()), hiA = lim - loA, loB = float2(0.0, barB()), hiB = lim - loB;
     // (What came from B's last row may land a trace past it: that is its edge, not outside. A stood in for it, with the car
@@ -1878,8 +2636,11 @@ bool made(int2 p)
     bool fine = false;
     [branch] if (exact && !none && v.z > 0.0 && zinB >= 20.0 && (zB == 1e5 || zA == 1e5))
         fine = past_sky(here, qB / sc, by_camera(camAt, here, 0.0, rsz, rsz).xy, 1.0 - t);
-    const bool visB0 = inB && (!hole || told && v.w < 0.0 && zB > zinB * 0.9 - 0.05 && (zB < zinB * 1.2 + 0.5 || fine && zB == 1e5));
-    if (visA)
+    bool visB0 = inB && (!hole || told && v.w < 0.0 && zB > zinB * 0.9 - 0.05 && (zB < zinB * 1.2 + 0.5 || fine && zB == 1e5));
+    // (A shoe is hardly nearer than the road under it: half of it stood there a second time, see-through.)
+    [branch] if (told && visB0 && zB != 1e5)
+        visB0 = stands_in_b(qB / sc);
+    [branch] if (visA)
     {
         // is the point hidden in A by something nearer, or did A show something much farther there?
         mA_land = mA(ra);
@@ -1891,11 +2652,21 @@ bool made(int2 p)
         if (visA && none && exact && !stands(qA / scA, rzA(ra)))
             visA = false;
         if (visA && visB0 && exact)
-            softA = stands(qA / scA, rzA(ra)) ? 1.0 : 0.0;
+        {
+            // (By steps: waves go a pixel or two by themselves, about as much as that limit, and water was in pieces.)
+            softA = stands(qA / scA, rzA(ra)) ? 1.0 : 1.0 - saturate(length(own_way_exact(qA / scA, rzA(ra))) / 3.0 - 0.7);
+        }
         else if (visA && visB0)
         {
             const float lim_m = max(4.0, 0.6 * length(v.xy));
             softA = 1.0 - saturate((length(mA_land - v.xy) - lim_m) / (0.5 * lim_m));
+            // Or it hardly goes by itself in the world (a wave): how it goes on the screen is the camera's doing, that goes ever faster
+            // or slower. Water came from one frame here and from the other there, in hard dark and bright pieces.
+            [branch] if (softA < 1.0 && knows && (flags & F_OLDER) != 0u && !by_depth() && rzA(ra) > 0.0)
+            {
+                const float2 wayB = by_camera(cam, here, v.z, rsz, rszA).xy - by_camera(camAt, here, v.z, rsz, rsz).xy - v.xy;
+                softA = max(softA, 1.0 - saturate(length(own_way_exact(qA / scA, rzA(ra)) - wayB) / 4.0 - 1.0));
+            }
         }
     }
     const float dA0 = rzA(texA((float2(p) + 0.5) / scA));
@@ -1910,10 +2681,12 @@ bool made(int2 p)
     if ((visA || visB) && (flags & F_NOFRINGE) == 0u)
     {
         float3 byA = float3(0.0, 0.0, 0.0), byB = byA;
-        if (visA)
-            byA = near_edge(true, texA(qA / scA), zinA, told || !visB0);
-        if (visB)
-            byB = near_edge(false, texB(qB / sc), zinB, false);
+        // (The sleeve is hardly nearer than the bag behind it: its rim stood on the bag as a dotted line.)
+        const bool both_ = visA && visB;
+        [branch] if (visA)
+            byA = near_edge(true, texA(qA / scA), zinA, told || !visB0 || exact, apart_ && both_);
+        [branch] if (visB)
+            byB = near_edge(false, texB(qB / sc), zinB, exact, apart_ && both_);
         awayA = byA.xy;
         awayB = byB.xy;
         const bool eA = byA.z > 0.0, eB = byB.z > 0.0;
@@ -1934,7 +2707,7 @@ bool made(int2 p)
         awayB *= visB && !visA ? 1.0 : 0.0;
     }
     // Before the ground that one frame alone shows here both have something about as near: REST looks whether it is a wheel.
-    bool covered = false;
+    bool covered = false, before_it = false;
     [branch] if (exact && knows && !by_depth() && visA != visB && dA0 > v.z * 1.06)
     {
         const float dB0 = rzB(texB(here));
@@ -1942,6 +2715,14 @@ bool made(int2 p)
 #ifndef REST
         // Outside a gap only the wheel itself can change this pixel.
         if (covered && (hole || ((flags & F_OLDER) != 0u && meters(dA0) / meters(dB0) > 0.96)))
+            return false;
+#endif
+    }
+    [branch] if (exact && knows && !by_depth() && !visA && !visB && dA0 > v.z * 1.06)
+    {
+        before_it = abs(dA0 - rzB(texB(here))) < 0.1 * dA0;
+#ifndef REST
+        if (before_it)
             return false;
 #endif
     }
@@ -1994,19 +2775,47 @@ bool made(int2 p)
     // (Where a shadow has gone on over what stands still, both mixed are two faint shadows: there the nearer frame alone.)
     // (Told for a piece of road, not for a pixel: a rough one came out as black specks. And where the shadow keeps its place
     // on the screen, that of the car one drives, the frame that has it here as both have it here now.)
-    float wO = wA;
+    float wO = wA, sunny = 0.0;
     [branch] if ((flags & F_ROAD) == 0u)
         wO = lerp(wA, saturate(wA * 8.0 - 3.5), both && exact ? saturate(most(abs(cA.rgb - cB.rgb)) / 48.0 - 1.0) : 0.0);
     else [branch] if (both && exact && most(abs(cA.rgb - cB.rgb)) > 16.0)
     {
         const float3 Aw = lp5(frameA, barA(), qA), Bw = lp5(frameB, barB(), qB), A0 = lp5(frameA, barA(), float2(p)), B0 = lp5(frameB, barB(), float2(p));
         const float3 now = lerp(A0, B0, t);
-        const float apart = most(abs(Aw - Bw)), offA = most(abs(Aw - now)), offB = most(abs(Bw - now));
+        const bool alike = most(max(A0, B0)) < 3.0 * most(min(A0, B0)); // (paint and road, not the dark rim of a scope)
+        const float3 one = alike ? A0 : now, two = alike ? B0 : now;
+        const float apart = most(abs(Aw - Bw)), offA = min(most(abs(Aw - one)), most(abs(Aw - two))), offB = min(most(abs(Bw - one)), most(abs(Bw - two)));
         const float2 deep = float2(meters(dA0), meters(rzB(texB(here))));
-        const float stays = zP < 40.0 && here.y > 0.3 * float(rsz.y) && all(abs(deep - zP) < 0.25 * zP + 0.1) ? saturate((abs(offA - offB) - most(abs(A0 - B0)) - 8.0) / 16.0) : 0.0;
+        const float stays = zP < 40.0 && here.y > 0.3 * float(rsz.y) && all(abs(deep - zP) < 0.25 * zP + 0.1) ? saturate((abs(offA - offB) - (alike ? 0.3 : 1.0) * most(abs(A0 - B0)) - 8.0) / 16.0) : 0.0;
         wO = lerp(wO, saturate(wA * 8.0 - 3.5), saturate(apart / 48.0 - 1.0));
         wO = lerp(wO, offA < offB ? 1.0 : 0.0, stays);
+#ifdef REST
+        // (B's road in the sun, and here is shade as in A: a light patch in the car's shadow, and specks of paint.)
+        const float a = dot(Aw, 1.0) + 24.0, b = dot(Bw, 1.0) + 24.0, n = dot(now, 1.0) + 24.0;
+        sunny = saturate(4.0 * log2(b / a) - 1.0) * saturate(2.0 * log2(b * a / (n * n)) + 0.5);
+#endif
     }
+    // Beside ground that is as in B, as the car stood before it in A (`same_ground`), the road goes over to B's as well, the
+    // nearer to the car's outline in A the more: they met in a hard line down the road. (Not in a hard turn.)
+    // (REST does: in this pass it slowed every pixel down. PASS 10 has looked in which blocks.)
+#ifdef REST
+    // 1 to 0: how much of it is B's: of the mix where both have it, else, at the end, B's own place, as in `same_ground`.
+    float beside = 0.0;
+    [branch] if (beside_here && knows && exact && v.w < 0.0 && v.z > 0.0 && visA && wO > 0.0 && zP < 40.0)
+    {
+        [branch] if (both)
+            beside = most(abs(cA.rgb - cB.rgb)) > 3.0 ? 1.0 - sunny : 0.0;
+        else [branch] if (stands_in_b(here) && abs(meters(rzB(texB(here))) - zP) < 0.25 * zP + 0.1 && lies(here))
+            // (Beside the car the mean has some of it: not darker than the pixel.)
+            beside = stands_for(qA, max(lp5(frameA, barA(), qA), cA.rgb), float2(p));
+        [branch] if (beside > 0.0)
+            beside *= by_mover(qA / scA, zinA * 0.9 - 0.05, 1);
+        wO *= both ? 1.0 - beside : 1.0;
+    }
+#endif
+    // (What moves by itself came from B: where A shows another thing as deep there, the arm that was before the shirt, B alone.)
+    if (apart_ && both)
+        wO *= 1.0 - saturate(most(abs(cA.rgb - cB.rgb)) / 24.0 - 1.0);
     float4 o = cA * wO + cB * (1.0 - wO);
     // What moves behind text that stands still (subtitles) is not that text: bits of its letters stood around it in every
     // turn. Of two samples that differ the one that is not text; of none, the same place in both.
@@ -2029,7 +2838,7 @@ bool made(int2 p)
     }
     // Neither frame has it (behind the player in both): what stands still on both sides of it, mirrored into the gap, the
     // farther the better. Else pieces of the player stood there, a flash beside them in every hard turn.
-    bool filled = false;
+    bool filled = false, body = false;
     // Going forward, the ground close behind a car: gone from B, below it, and in A the car stood before it, a second bumper on
     // the road. The same place of B is that ground too, with the shadow that goes along.
     const float z_same = meters(rzB(texB(here)));
@@ -2045,9 +2854,50 @@ bool made(int2 p)
     const bool same_ground = onward && stands_in_b(here)
         && (ground >= 0.0 && abs(z_same - meters(ground)) < 0.1 * z_same || z_same < 40.0 && here.y > 0.3 * float(rsz.y) && lies(here));
 #ifdef REST
+    // A leg behind the hand in both, seen as the hand goes on: the two touch in B, and nothing behind them is between them. (The
+    // road stood there in pieces.) What of the farther one is next to it goes on.
+    [branch] if (knows && (none || v.w == -FROM_A) && (flags & F_OLDER) != 0u && zP < 12.0)
+    {
+        const uint row = uint(r.y) * rsz.x;
+        int la = 0, lb = 0, ra_ = 0, rb = 0; // how far the first that moves is to the left, and the first of B; to the right
+        [loop] for (int i = 1; i <= min(16, r.x) && lb == 0; ++i)
+            [branch] if (keys[row + uint(r.x - i)] != 0u)
+            {
+                const float w = lvl[0][r - int2(i, 0)].w;
+                if (w < 0.0 && w != -FROM_A)
+                    break;
+                la = la == 0 && w > 0.0 ? i : la;
+                lb = w > 0.0 && w != FROM_A ? i : 0;
+            }
+        [branch] if (lb != 0)
+            [loop] for (int i = 1; i <= min(16, int(rsz.x) - 1 - r.x) && rb == 0; ++i)
+                [branch] if (keys[row + uint(r.x + i)] != 0u)
+                {
+                    const float w = lvl[0][r + int2(i, 0)].w;
+                    if (w < 0.0 && w != -FROM_A)
+                        break;
+                    ra_ = ra_ == 0 && w > 0.0 ? i : ra_;
+                    rb = w > 0.0 && w != FROM_A ? i : 0;
+                }
+        [branch] if (rb != 0)
+        {
+            const uint ka = keys[row + uint(r.x - lb)], kb = keys[row + uint(r.x + rb)];
+            const int2 was = ((int2(kb & 255u, kb >> 8 & 255u) - int2(ka & 255u, ka >> 8 & 255u) + 128) & 255) - 128;
+            const float za = meters(lvl[0][r - int2(lb, 0)].z), zb = meters(lvl[0][r + int2(rb, 0)].z);
+            [branch] if (max(abs(was.x), abs(was.y)) <= 4 && abs(za - zb) < 0.3 * min(za, zb))
+            {
+                // (Not its rim, that has some of the hand.)
+                const int2 u = int2(clamp(za > zb ? r.x - la - 2 : r.x + ra_ + 2, 0, int(rsz.x) - 1), r.y), n = keys[row + uint(u.x)] != 0u && lvl[0][u].w > 0.0 ? u : int2(za > zb ? r.x - la : r.x + ra_, r.y);
+                const float4 w = lvl[0][n];
+                const float2 at_ = float2(n) + 0.5;
+                o = w.w == FROM_A ? sharp(frameA, barA(), (at_ + t * w.xy) * scA) : sharp(frameB, barB(), (at_ - (1.0 - t) * w.xy) * sc);
+                filled = body = true;
+            }
+        }
+    }
     // Behind the blades of a helicopter in both, its body: what goes on on both sides of a gap, and would be hidden here in
     // both by something nearer.
-    [branch] if (none && knows && (flags & F_OLDER) != 0u && !stands_in_b(here) && !stands((float2(p) + 0.5) / scA, dA0))
+    [branch] if (!body && none && knows && (flags & F_OLDER) != 0u && !stands_in_b(here) && !stands((float2(p) + 0.5) / scA, dA0))
         [loop] for (int e = 0; e < 4 && !filled; ++e)
         {
             const float2 d = e == 0 ? float2(1.0, 0.0) : e == 1 ? float2(0.0, 1.0) : float2(0.7, e == 2 ? 0.7 : -0.7);
@@ -2114,7 +2964,9 @@ bool made(int2 p)
     if (behind_text)
         o = a0 * (1.0 - t) + b0 * t;
     // (Nor is it where A alone has the place, and the car before it: its dark edge was left on the road as a thin broken line.)
-    else [branch] if ((flags & F_NOSTILL) == 0u && shA + shB <= 0.0 && (inA && inB || onward || (flags & F_ROAD) != 0u && (told || exact && knows && !inB) && inA && zP < 40.0 && meters(rzA(texA(qA / scA))) < zinA * 0.95 - 0.05 && !stands(qA / scA, rzA(texA(qA / scA)))) && !filled)
+    // A stationary texel from A already landed here. A leaf can miss the depth sample in both
+    // frames: keep its projected colour unless what is in front of it in A moves by itself.
+    else [branch] if ((flags & F_NOSTILL) == 0u && shA + shB <= 0.0 && (inA && inB && !(told && exact && v.z > 0.0 && zA < 1e5 && zP >= 12.0) || onward || (flags & F_ROAD) != 0u && (told || exact && knows && !inB) && inA && zP < 40.0 && meters(rzA(texA(qA / scA))) < zinA * 0.95 - 0.05 && !stands(qA / scA, rzA(texA(qA / scA)))) && !filled)
     {
         const float least = zP * 0.8 - 0.1;
         // (Never what moves by itself: it has gone on from there, the car whose own place the gap is.)
@@ -2159,16 +3011,18 @@ bool made(int2 p)
         const float2 deep = float2(meters(dA0), meters(rzB(texB(here))));
         const float unlike_ = min(most(abs(o.rgb - a0.rgb)), most(abs(o.rgb - b0.rgb)));
         // (Not in a hard turn, that has little in common from place to place.)
-        [branch] if (unlike_ > 8.0 && (du < 2.0 * unlike_ || (flags & F_ROAD) != 0u && unlike_ > 40.0) && length(by_camera(camAt, here, 0.0, rsz, rsz).xy - here) < 0.1 * (1.0 - t) * float(rsz.x) && all(abs(deep - zP) < 0.25 * zP + 0.1) && length(from - c) > 3.0)
+        [branch] if (unlike_ > 8.0 && (du < 2.0 * unlike_ || (flags & F_ROAD) != 0u && unlike_ > 40.0) && length(by_camera(camAt, here, 0.0, rsz, rsz).xy - here) < 0.1 * (1.0 - t) * float(rsz.x) && all(abs(deep - zP) < 0.25 * zP + 0.1) && length(from - c) > 3.0
+            && stands_in_b(here)) // (not a leg close before the road: a thin line of it stood beside it)
         {
 #ifndef REST
             return false;
 #endif
             const float3 A0 = lp5(frameA, barA(), float2(p)), B0 = lp5(frameB, barB(), float2(p)), A1 = lp5(frameA, barA(), from), B1 = lp5(frameB, barB(), from);
             const float3 mine = visA ? A1 : B1;
+            const bool flat_ = lies(visA ? qA / scA : here);
             float off = du < 2.0 * unlike_ ? min(most(abs(mine - A0)), most(abs(mine - B0))) - max(most(abs(A0 - B0)), most(abs(A1 - B1))) : 0.0;
 #if !HDR
-            [branch] if ((flags & F_ROAD) != 0u)
+            [branch] if ((flags & F_ROAD) != 0u && flat_)
             {
                 // Beside a painted line the two differ by that: there by the sun, that is warm, and its shadows, that are not. (Where
                 // it came from there is shadow in both, too: that of a tree has gone on.)
@@ -2191,9 +3045,24 @@ bool made(int2 p)
                     off = 1e3;
             }
 #endif
-            [branch] if (off > 10.0 && lies(visA ? qA / scA : here))
+            [branch] if (off > 10.0 && (flat_ || zP < 10.0 && abs(meters(rzA(texA(from / scA))) - meters(rzB(texB(from / sc)))) < 0.1 * zP))
             {
-                o.rgb = lerp(o.rgb, a0.rgb * (1.0 - t) + b0.rgb * t, saturate((off - 10.0) / 12.0));
+                // (A painted line goes aside on the screen as it comes nearer: one frame has it here, the other the road beside it, and
+                // both mixed were a grey piece of it. Whether this is paint: brighter than the road to its left and right.)
+                float w0 = 1.0 - t;
+                [branch] if (du > 24.0)
+                {
+                    const float a = dot(a0.rgb, 1.0) + 24.0, b = dot(b0.rgb, 1.0) + 24.0;
+                    float least = 1e3;
+                    [loop] for (int s = 0; s < 2; ++s)
+                    {
+                        const float2 to = from + float2(s == 0 ? -60.0 : 60.0, 0.0);
+                        least = min(least, dot(visA ? lp5(frameA, barA(), to) : lp5(frameB, barB(), to), 1.0) + 24.0);
+                    }
+                    const bool paint = (dot(mine, 1.0) + 24.0) / least > pow(max(a, b) / min(a, b), 0.75);
+                    w0 = lerp(w0, paint == a > b ? 1.0 : 0.0, saturate(du / 24.0 - 1.0));
+                }
+                o.rgb = lerp(o.rgb, a0.rgb * w0 + b0.rgb * (1.0 - w0), saturate((off - 10.0) / 12.0));
                 shaded = true;
             }
         }
@@ -2202,7 +3071,7 @@ bool made(int2 p)
     // title's motion is the ground's, so the warp carries lit road into the shadow and the dark strip down the road.
     // Where only one frame gives the sample, or the two disagree, and the same place is about equally bright in both
     // real frames, take that place itself.
-    if (!shaded && (flags & F_NOSHADE) == 0u && v.z > 0.0 && !filled && !behind_text) // (No shadow falls on the sky.)
+    if (!shaded && !own_look && (flags & F_NOSHADE) == 0u && v.z > 0.0 && !filled && !behind_text) // (No shadow falls on the sky.)
     {
         bool want = false;
         float kdis = 1.0;
@@ -2238,7 +3107,7 @@ bool made(int2 p)
             want = false;
 #ifdef REST
         if (want && told)
-            want = lies(visA ? qA / scA : here);
+            want = !on_water() && lies(visA ? qA / scA : here); // (waves: dark dotted pieces of the one frame's in the other's)
 #endif
         [branch] if (want)
         {
@@ -2281,7 +3150,7 @@ bool made(int2 p)
 #ifdef REST
     // The shadow under a car goes with the car, whose way the title's vectors do not say of the road: what the road looks like
     // that far from the car in both, where that is alike.
-    [branch] if (!covered && (!shaded || none) && knows && hole && v.z > 0.0 && !behind_text && (exact || none) && zP < 40.0 && here.y > 0.3 * float(rsz.y) && (none || lies(visA ? qA / scA : here)))
+    [branch] if (!body && !covered && (!shaded || none) && knows && hole && v.z > 0.0 && !behind_text && (exact || none) && zP < 40.0 && here.y > 0.3 * float(rsz.y) && (none || lies(visA ? qA / scA : here)))
     {
         const float step_ = max(float(rsz.y) / 90.0, 1.0);
         float2 ride = float2(0.0, 0.0);
@@ -2340,7 +3209,10 @@ bool made(int2 p)
     {
         const float3 dwv = abs(cA.rgb - cB.rgb);
         const float dw = max(dwv.r, max(dwv.g, dwv.b));
-        if (du < 0.25 * dw && du < 24.0 && dw > 48.0)
+        // A nearby rail may expose the same shadow in both frames. Keep the projected
+        // rail when either shows a deeper gap, after checking for stationary text above.
+        if (du < 0.25 * dw && du < 24.0 && dw > 48.0 && !own_look
+            && !(exact && knows && zP < 5.0 && max(meters(dA0), z_same) > 1.1 * zP))
             o = a0 * (1.0 - t) + b0 * t;
     }
 #ifdef REST
@@ -2392,6 +3264,40 @@ bool made(int2 p)
             o = by > 1.04 ? a0 : lerp(a0, b0, t);
     }
 #endif
+#ifdef REST
+    // A wall or a rail one drives along: a piece of it that the car hid in A has left the frame in B, and what is far behind it
+    // showed through in the car's outline. It is as deep here in both, and goes on in between.
+    [branch] if ((none || covered || before_it) && knows && !by_depth() && (flags & F_OLDER) != 0u && !behind_text && !text_here && abs(dA0 - rzB(texB(here))) < 0.1 * dA0)
+    {
+        const float d = lerp(dA0, rzB(texB(here)), t);
+        const float3 b = by_camera(camAt, here, d, rsz, rsz);
+        [branch] if (any(b.xy < 0.0) || any(b.xy >= float2(rsz)))
+        {
+            const float3 a = by_camera(cam, here, d, rsz, rszA);
+            const float least = meters(d) * a.z * 0.94 - 0.05;
+            // (Beside the car's outline too, where its soft edge has kept the wall from going on.)
+            bool hid = false;
+            [branch] if (all(a.xy >= 0.0) && all(a.xy < float2(rszA)))
+                hid = meters(max(rzA(texA(a.xy)), max(max(rzA(texA(a.xy + float2(2.0, 0.0))), rzA(texA(a.xy - float2(2.0, 0.0)))), max(rzA(texA(a.xy + float2(0.0, 2.0))), rzA(texA(a.xy - float2(0.0, 2.0))))))) < least;
+            [branch] if (hid)
+                if (stands_in_b(here) && stands(c / scA, dA0) && !lies(c / scA))
+                    o = b0;
+        }
+    }
+#endif
+#ifdef REST
+    // (B has that road no more: its own place, see `beside`.)
+    if (!visB && !filled && !behind_text)
+        o.rgb = lerp(o.rgb, b0.rgb, beside);
+#endif
+#ifdef REST
+    [branch] if (keys[brighter(min(uint2(p) / 16u, (osz + 7u) / 16u - 1u) * 2u)] >> 30 == 3u)
+    {
+        made_ = o.rgb;
+        ended = true;
+        return true;
+    }
+#endif
     // The interface over it, unmoved: where the picture with it is clearly another than the one without, that picture;
     // where it is a trace (a letter's soft edge), what it adds here goes over the generated scene.
     if ((flags & F_BARE) != 0u)
@@ -2413,13 +3319,20 @@ bool made(int2 p)
 // Few pixels of a block are left, and the card works on 64 at a time: those of 2 x 2 blocks are counted through, and each
 // group of the 4 takes the next 64 of them. (At the right and the bottom there are fewer blocks, and as many groups.)
 groupshared uint left_[8];
+groupshared uint own_[8];
 [numthreads(8, 8, 1)] void main(uint3 group : SV_GroupID, uint i : SV_GroupIndex)
 {
     const uint2 first = group.xy & ~1u, all_ = (osz + 7u) / 8u;
     if (i < 8u)
     {
         const uint2 block = first + uint2(i >> 1 & 1u, i >> 2);
-        left_[i] = all(block < all_) ? keys[left_over(block * 8u) + (i & 1u)] : 0u;
+        own_[i] = all(block < all_) ? keys[left_over(block * 8u) + (i & 1u)] : 0u;
+        // (All of what is close below a hull, or beside a mover. Told here: the pass before kept the mark through all its work,
+        // for every pixel.)
+        if (all(block < all_) && (keys[brighter(min(block / 2u, (osz + 7u) / 16u - 1u) * 2u)] >> 30 & 1u) != 0u)
+            own_[i] = 0xffffffffu;
+        // (And all of the ground right behind the car, `as_in_b`.)
+        left_[i] = all(block < all_) && whole(block) ? 0xffffffffu : own_[i];
     }
     GroupMemoryBarrierWithGroupSync();
     uint n = ((group.y & 1u) * min(all_.x - first.x, 2u) + (group.x & 1u)) * 64u + i, k = 0u;
@@ -2446,14 +3359,53 @@ groupshared uint left_[8];
     }
     bit += (k & 1u) * 32u;
     const uint2 block = first + uint2(k >> 1 & 1u, k >> 2), p = block * 8u + uint2(bit & 7u, bit >> 3);
-    pane_here = keys[brighter(min(block / 2u, (osz + 7u) / 16u - 1u) * 2u)] >> 31 != 0u;
+    const uint word_ = keys[brighter(min(block / 2u, (osz + 7u) / 16u - 1u) * 2u)] >> 30;
+    pane_here = word_ == 2u;
+    hull_here = word_ == 3u;
+    beside_here = word_ == 1u;
+    // (What is close below a hull goes with that, toward the end of it over into what `made` has. Asked again after `made`: kept
+    // through it, it slowed every pixel down.)
+#ifndef LENS
+    [branch] if (hull_here && !barred(barB(), int(p.y)))
+    {
+        const float2 here = (float2(p) + 0.5) * float2(rsz) / float2(osz);
+        const float3 hull = hull_above(here);
+        [branch] if (hull.z >= 1.0)
+        {
+            finish(int2(p), lerp(sharp(frameA, barA(), (here + t * hull.xy) * float2(osz) / float2(rszA)), sharp(frameB, barB(), (here - (1.0 - t) * hull.xy) * float2(osz) / float2(rsz)), t).rgb, fetch(frameB, barB(), int2(p)));
+            return;
+        }
+    }
+#endif
+    [branch] if (any(p >= osz))
+        return;
+    [branch] if (whole(block))
+    {
+        [branch] if (as_in_b(int2(p)) || (own_[k] >> (bit & 31u) & 1u) == 0u)
+            return;
+    }
     made(int2(p));
+    [branch] if (ended) // (only below a hull)
+    {
+        float3 c = made_;
+#ifndef LENS
+        [branch] if (!barred(barB(), int(p.y)))
+        {
+            const float2 here = (float2(p) + 0.5) * float2(rsz) / float2(osz);
+            const float3 hull = hull_above(here);
+            [branch] if (hull.z > 0.0)
+                c = lerp(c, lerp(sharp(frameA, barA(), (here + t * hull.xy) * float2(osz) / float2(rszA)), sharp(frameB, barB(), (here - (1.0 - t) * hull.xy) * float2(osz) / float2(rsz)), t).rgb, hull.z);
+        }
+#endif
+        finish(int2(p), c, fetch(frameB, barB(), int2(p)));
+    }
 }
 #else
 groupshared uint left_[2];
 [numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint i : SV_GroupIndex)
 {
-    pane_here = keys[brighter(min(group.xy / 2u, (osz + 7u) / 16u - 1u) * 2u)] >> 31 != 0u;
+    const uint word_ = keys[brighter(min(group.xy / 2u, (osz + 7u) / 16u - 1u) * 2u)] >> 30;
+    pane_here = word_ > 1u;
     const uint at = left_over(id.xy - (id.xy & 7u));
     const bool inside = all(id.xy < osz);
     if (i < 2u)

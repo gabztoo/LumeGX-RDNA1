@@ -38,6 +38,19 @@ const BACKUPS: usize = 3;
 
 /// Where this window's update is: until it moves files it can be given up.
 static STAGE: AtomicU8 = AtomicU8::new(FETCHING);
+/// The launchers' files that were replaced while this one runs, each with the version that is there now.
+static THERE: std::sync::Mutex<Vec<(PathBuf, String)>> = std::sync::Mutex::new(Vec::new());
+/// The version of the launcher's file `me`: this one's, or that of the one put in its place, which waits for this
+/// window to close.
+pub fn launcher_there(me: &Path) -> String {
+    let there = THERE.lock().unwrap_or_else(|e| e.into_inner());
+    there.iter().find(|(file, _)| file == me).map_or_else(|| update::VISTA.to_owned(), |(_, version)| version.clone())
+}
+pub fn put_there(me: &Path, version: String) {
+    let mut there = THERE.lock().unwrap_or_else(|e| e.into_inner());
+    there.retain(|(file, _)| file != me);
+    there.push((me.to_owned(), version));
+}
 const FETCHING: u8 = 0;
 const CANCELLED: u8 = 1;
 const MOVING: u8 = 2;
@@ -127,7 +140,7 @@ fn find_build(bytes: &[u8]) -> Option<Build> {
     const NAME: &[u8] = b"LumeGX ";
     const COMMIT: &[u8] = b" (commit ";
     let word = |b: &[u8]| {
-        let plain = !b.is_empty() && b.iter().all(|c| c.is_ascii_alphanumeric() || b".-+".contains(c));
+        let plain = !b.is_empty() && b.iter().all(|c| c.is_ascii_alphanumeric() || b".-_+".contains(c));
         plain.then(|| String::from_utf8_lossy(b).into_owned())
     };
     let mut from = 0;
@@ -215,7 +228,7 @@ pub fn build_note(larp: &Path) -> Option<String> {
 /// The player's own files and folders, beside the release's: an update never brings them.
 fn players(rel: &str) -> bool {
     let rel = rel.to_ascii_lowercase();
-    ["data", "cache", "logs", "mods", "steam-backup", "launcher.ini", "controls.ini", "bindings.ini"].contains(&rel.as_str())
+    ["data", "cache", "logs", "mods", "steam-backup", "launcher.ini", "controls.ini", "bindings.ini", "gamepads.ini", "input-profiles.json", "input-devices.json"].contains(&rel.as_str())
         || rel.starts_with("lumevista.")
         || rel == STORE.to_ascii_lowercase()
 }
@@ -223,7 +236,7 @@ fn players(rel: &str) -> bool {
 /// What the launcher fetches into `bin`: a release may bring it, over nothing that is there.
 fn fetched(rel: &str) -> bool {
     let rel = rel.to_ascii_lowercase();
-    ["bin/d3d12", "bin/fsr", "bin/dlss", "bin/xess", "bin/rdnative"].contains(&rel.as_str()) || rel.starts_with("bin/helixsr")
+    ["bin/d3d12", "bin/fsr", "bin/dlss", "bin/xess"].contains(&rel.as_str()) || rel.starts_with("bin/helixsr")
 }
 
 /// What a package has at its top and in `bin` besides [`FILES`], which a later release may.
@@ -347,7 +360,7 @@ pub fn previous(root: &Root, vista: bool) -> Option<Release> {
     backups.into_iter().rev().find_map(|dir| {
         plain(&dir).ok()?;
         let kind = if vista { "vista" } else { "port" };
-        let current = if vista { update::VISTA } else { &root.version };
+        let current = if vista { launcher_there(&root.dir.join(paths::LAUNCHER_EXE)) } else { root.version.clone() };
         if fs::read_to_string(dir.join(kind)).ok()?.trim() != current {
             return None;
         }
@@ -369,19 +382,23 @@ pub fn previous(root: &Root, vista: bool) -> Option<Release> {
         Some(rel)
     })
 }
+/// Whether the program `a` has a lower version than `b`; not where one of them names none.
+fn older(a: &Path, b: &Path) -> bool {
+    paths::file_version(a).zip(paths::file_version(b)).is_some_and(|(a, b)| a < b)
+}
+/// True where the launcher's own file is another one now.
 fn port(
     root: &Root,
     src: &Path,
     version: &str,
     work: &Path,
     interrupt: Option<usize>,
-) -> Result<()> {
+) -> Result<bool> {
     validate(src, version)?;
     // Another version may know nothing of these DLLs beside `larp.exe`: none is left for it.
-    ensure!(root.layer.as_ref().is_none_or(|l| crate::rdnative::put_away(&l.bin)), "RDNative · d3d12.dll");
+    ensure!(root.layer.as_ref().is_none_or(|l| crate::rdnative::put_away(&l.bin)), "d3d12.dll");
     // A damaged folder is what an update puts right; there is then no version to go back to.
     let whole = validate(&root.dir, &root.version).is_ok();
-    fs::create_dir_all(root.dir.join("bin"))?;
     let brought = extras(src, &root.dir)?;
     let mut files = brought.clone();
     // Back to a backup: what the update after it brought goes.
@@ -422,15 +439,40 @@ fn port(
     let name = snapshot.file_name().context("backup")?.to_string_lossy().into_owned();
     paths::write_whole(&journal, format!("{name}\n{}\n{version}\n{}\n", root.version, files[..files.len() - FILES.len()].join("\n")))?;
     let mut moves: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut launcher = false;
+    let going_back = src.with_file_name("SHA256.json").is_file();
     let apply = (|| -> Result<()> {
+        fs::create_dir_all(root.dir.join("bin"))?;
         for (i, f) in files.iter().enumerate() {
             if interrupt == Some(i) {
                 bail!("interrupted")
             }
             let dest = root.dir.join(f);
             let next = new.join(f);
+            // The launcher that runs: left alone where the package's is the same file, byte for byte. (Not by its
+            // version: a release may bring a new launcher under the old number.)
+            if f == paths::LAUNCHER_EXE {
+                // A package without one leaves the one there is: nothing else could open the folder again.
+                if !next.is_file() {
+                    continue;
+                }
+                if dest.is_file() && larp_net::sha256_file(&next)? == larp_net::sha256_file(&dest)? {
+                    continue;
+                }
+                // Nor for an older one: it has releases of its own, and may be ahead of the one packed with the game's.
+                // (Going back to a backup brings all of it back.)
+                if !going_back && older(&next, &dest) {
+                    continue;
+                }
+                launcher = true;
+            }
             if dest.try_exists()? {
                 let prev = old.join(f);
+                if next.try_exists()? && replace(&next, &dest, &prev) {
+                    moves.push((prev, dest.clone()));
+                    moves.push((dest, next));
+                    continue;
+                }
                 fs::rename(&dest, &prev).with_context(|| f.clone())?;
                 moves.push((prev, dest.clone()));
             }
@@ -451,12 +493,19 @@ fn port(
         if failed {
             bail!("{error:#} · Recovery: {}", backup.display())
         }
+        drop_empty_bin(&root.dir);
         let _ = fs::remove_file(&journal);
         let _ = fs::remove_file(snapshot.join("port"));
         return Err(error);
     }
     let _ = fs::remove_file(&journal);
-    Ok(())
+    Ok(launcher)
+}
+
+/// A first install that was taken back leaves no `bin`: with an empty one there the folder would count neither as a
+/// launcher that stands alone nor as a release, and nothing could be installed in it. (One with anything in it stays.)
+fn drop_empty_bin(dir: &Path) {
+    let _ = fs::remove_dir(dir.join("bin"));
 }
 
 /// At the start, before anything else: an update that was cut short (a power cut, the process
@@ -506,6 +555,7 @@ pub fn recover(dir: &Path) -> Option<Result<String>> {
         if whole {
             validate(dir, before)?;
         }
+        drop_empty_bin(dir);
         fs::remove_file(&journal)?;
         let _ = fs::remove_file(snapshot.join("port"));
         Ok(before.to_owned())
@@ -542,6 +592,19 @@ fn prune(store: &Path) {
         }
     }
 }
+/// `next` in the place of `dest`, which stays as `prev`: in one step, so that whenever the power goes there is a file under
+/// that name, also where it is a program that runs. False, and nothing changed, on a drive that cannot (one without hard
+/// links).
+fn replace(next: &Path, dest: &Path, prev: &Path) -> bool {
+    if fs::hard_link(dest, prev).is_err() {
+        return false;
+    }
+    let done = fs::rename(next, dest).is_ok();
+    if !done {
+        let _ = fs::remove_file(prev);
+    }
+    done
+}
 fn vista(root: &Root, src: &Path, version: &str, work: &Path, me: &Path) -> Result<()> {
     // Under whatever name it has: `LumeGX Launcher.exe` is this launcher's own.
     ensure!(me.parent() == Some(root.dir.as_path()), "Not in the LumeGX folder: {}", me.display());
@@ -552,15 +615,18 @@ fn vista(root: &Root, src: &Path, version: &str, work: &Path, me: &Path) -> Resu
     let backup = snapshot.join("files");
     fs::create_dir_all(&backup)?;
     copy(me, &backup.join("Vista.exe"))?;
-    fs::write(backup.join("VERSION"), update::VISTA)?;
+    fs::write(backup.join("VERSION"), launcher_there(me))?;
     seal(&backup)?;
     fs::write(snapshot.join("vista"), version)?;
     let old = work.join("previous.exe");
-    fs::rename(me, &old)?;
-    if let Err(err) = fs::rename(next, me) {
-        fs::rename(old, me)?;
-        return Err(err.into());
+    if !replace(&next, me, &old) {
+        fs::rename(me, &old)?;
+        if let Err(err) = fs::rename(next, me) {
+            fs::rename(old, me)?;
+            return Err(err.into());
+        }
     }
+    put_there(me, version.to_owned());
     Ok(())
 }
 fn verify(file: &Path, sum: &str) -> Result<()> {
@@ -575,7 +641,16 @@ fn verify(file: &Path, sum: &str) -> Result<()> {
     );
     Ok(())
 }
-pub fn install(root: &Root, r: &Release, progress: &Progress) -> Result<()> {
+/// A folder that held only the launcher may hold the player's own files: none of them is replaced.
+fn ensure_free(src: &Path, dir: &Path) -> Result<()> {
+    for entry in fs::read_dir(src)? {
+        let name = entry?.file_name();
+        ensure!(name.eq_ignore_ascii_case(paths::LAUNCHER_EXE) || !dir.join(&name).try_exists()?, "{}", dir.join(&name).display());
+    }
+    Ok(())
+}
+/// Puts `r` in place. True where the launcher itself was replaced: the one that runs is the old one then.
+pub fn install(root: &Root, r: &Release, progress: &Progress) -> Result<bool> {
     ensure!(!paths::game_running(), "Close the game first");
     ensure!(root.packaged && r.ready, "LumeGX");
     let store = storage(&root.dir)?;
@@ -592,7 +667,7 @@ pub fn install(root: &Root, r: &Release, progress: &Progress) -> Result<()> {
             *p = s
         }
     };
-    let result = (|| -> Result<()> {
+    let result = (|| -> Result<bool> {
         let src = if let Some(path) = &r.restore {
             ensure!(
                 previous(root, r.vista).as_ref() == Some(r),
@@ -607,11 +682,7 @@ pub fn install(root: &Root, r: &Release, progress: &Progress) -> Result<()> {
         } else {
             ensure!(!r.vista || update::PUBLISHER.is_some(), "Vista");
             ensure!(
-                r.newer(if r.vista {
-                    update::VISTA
-                } else {
-                    &root.version
-                }) || !r.vista && r.version_text() == root.version && damaged(root),
+                r.newer(&if r.vista { launcher_there(&root.dir.join(paths::LAUNCHER_EXE)) } else { root.version.clone() }) || !r.vista && r.version_text() == root.version && (r.again || damaged(root)),
                 "VERSION"
             );
             let file = work.join("package");
@@ -637,6 +708,9 @@ pub fn install(root: &Root, r: &Release, progress: &Progress) -> Result<()> {
         say("Backup".into());
         let _files = hold(&root.dir, Duration::from_secs(20))?;
         ensure!(!paths::game_running(), "Close the game first");
+        if root.alone && !r.vista {
+            ensure_free(&src, &root.dir)?;
+        }
         if r.vista {
             vista(
                 root,
@@ -645,8 +719,11 @@ pub fn install(root: &Root, r: &Release, progress: &Progress) -> Result<()> {
                 &work,
                 &std::env::current_exe()?,
             )
+            .map(|()| true)
         } else {
-            port(root, &src, &r.version_text(), &work, None)
+            // (Under another name this launcher is not the file replaced: it goes on.)
+            let ours = std::env::current_exe().ok().and_then(|me| me.file_name().map(|n| n.eq_ignore_ascii_case(paths::LAUNCHER_EXE))).unwrap_or(true);
+            port(root, &src, &r.version_text(), &work, None).map(|new| new && ours)
         }
     })();
     if result.is_ok() || !work.join("old").exists() && !work.join("previous.exe").exists() {
@@ -685,6 +762,32 @@ pub fn tidy(root: &Root) {
 #[cfg(test)]
 mod recovery_tests {
     use super::*;
+    #[test]
+    fn a_package_without_a_launcher_leaves_the_one_there_is() -> Result<()> {
+        let t = Sandbox::new()?;
+        let dir = t.package("here", "1.0.17")?;
+        fs::write(dir.join(paths::LAUNCHER_EXE), "existing launcher")?;
+        let src = t.package("next", "1.0.18")?;
+        let work = t.0.join("work");
+        fs::create_dir(&work)?;
+        assert!(!port(&Root::at(&dir), &src, "1.0.18", &work, None)?, "the launcher is as it was");
+        assert_eq!(fs::read_to_string(dir.join(paths::LAUNCHER_EXE))?, "existing launcher");
+        assert_eq!(fs::read_to_string(dir.join("VERSION"))?.trim(), "1.0.18");
+        Ok(())
+    }
+    /// Every way a fix may be named is read from `larp.exe` as from the tag.
+    #[test]
+    fn a_fix_named_with_an_underscore_is_the_folders_own() -> Result<()> {
+        let t = Sandbox::new()?;
+        let v = "1.0.18_fix";
+        assert!(update::from_tag(v).unwrap().newer("1.0.18"));
+        let dir = t.package("fixed", v)?;
+        fs::write(dir.join("bin/larp.exe"), format!("MZ LumeGX {v} (commit 123456789abc)"))?;
+        validate(&dir, v)?;
+        let root = Root::at(&dir);
+        assert_eq!(foreign_larp(&root), None);
+        Ok(())
+    }
     struct Sandbox(PathBuf);
     impl Sandbox {
         fn new() -> Result<Self> {
@@ -709,6 +812,106 @@ mod recovery_tests {
             let _ = fs::remove_dir_all(&self.0);
         }
     }
+    /// A first install that fails, or is cut short, at any of its files leaves the folder as it was: it can be tried
+    /// again in the same window and at the next start.
+    #[test]
+    fn a_rolled_back_first_install_can_be_retried() -> Result<()> {
+        let t = Sandbox::new()?;
+        for at in 0..FILES.len() {
+            for cut in [false, true] {
+                let dir = t.0.join(format!("standalone-{at}-{cut}"));
+                fs::create_dir(&dir)?;
+                fs::write(dir.join(paths::LAUNCHER_EXE), "launcher")?;
+                let root = Root::here(&dir);
+                assert!(root.alone && root.packaged);
+                let src = t.package(&format!("new-{at}-{cut}"), "1.0.18")?;
+                ensure_free(&src, &dir)?;
+                let result = port(&root, &src, "1.0.18", &t.0.join(format!("work-{at}-{cut}")), Some(at));
+                assert_eq!(result.unwrap_err().to_string(), "interrupted");
+                if cut {
+                    // As the power's end leaves it: the first files there, and the journal.
+                    let store = dir.join(STORE);
+                    let name = fs::read_dir(&store)?.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).find(|n| is_snapshot(n)).context("backup")?;
+                    fs::write(store.join(JOURNAL), format!("{name}\n{}\n1.0.18\n", root.version))?;
+                    fs::create_dir_all(dir.join("bin"))?;
+                    for f in FILES.iter().take(at).filter(|f| src.join(f).exists()) {
+                        copy(&src.join(f), &dir.join(f))?;
+                    }
+                    recover(&dir).context("nothing done")??;
+                }
+                ensure_free(&src, &dir).with_context(|| format!("again in the same window, {}", FILES[at]))?;
+                let reloaded = Root::here(&dir);
+                assert!(reloaded.alone && reloaded.packaged, "{}: {reloaded:?}", FILES[at]);
+                port(&reloaded, &src, "1.0.18", &t.0.join(format!("again-{at}-{cut}")), None)?;
+                validate(&dir, "1.0.18")?;
+            }
+        }
+        Ok(())
+    }
+
+    /// LumeGX put beside a launcher that stood alone: a script there stays, also one with the name of an older launcher's
+    /// that speaks of LumeGX.
+    #[test]
+    fn no_script_in_the_folder_is_cleared_away() -> Result<()> {
+        let t = Sandbox::new()?;
+        let dir = t.0.join("standalone");
+        fs::create_dir(&dir)?;
+        fs::write(dir.join(paths::LAUNCHER_EXE), "launcher")?;
+        let mine = dir.join("install-deps.cmd");
+        fs::write(&mine, "mine")?;
+        let other = dir.join("launcher.ps1");
+        fs::write(&other, "# My launcher for LumeGX and other tools")?;
+        let mut root = Root::at(&dir);
+        root.packaged = true;
+        root.alone = true;
+        let src = t.package("first", "1.0.17")?;
+        ensure_free(&src, &dir)?;
+        port(&root, &src, "1.0.17", &t.0.join("work"), None)?;
+        update::tidy(&Root::at(&dir));
+        assert_eq!(fs::read_to_string(mine).ok().as_deref(), Some("mine"));
+        assert!(other.is_file());
+        Ok(())
+    }
+
+    /// The launcher replaced twice before it was opened anew: the second backup is of the first one's.
+    #[test]
+    fn a_backup_names_the_launcher_that_is_in_it() -> Result<()> {
+        let t = Sandbox::new()?;
+        let dir = t.package("current", "1.0.17")?;
+        let me = dir.join(paths::LAUNCHER_EXE);
+        fs::write(&me, update::VISTA)?;
+        let root = Root::at(&dir);
+        for v in ["9.0.0", "9.0.1"] {
+            let src = t.0.join("download");
+            fs::write(&src, v)?;
+            vista(&root, &src, v, &t.0.join(v), &me)?;
+        }
+        let backup = fs::read_dir(dir.join(STORE))?
+            .flatten().map(|e| e.path())
+            .find(|p| fs::read_to_string(p.join("vista")).as_deref().ok() == Some("9.0.1"))
+            .context("second backup")?.join("files");
+        verify_snapshot(&backup)?;
+        assert_eq!(fs::read_to_string(backup.join("Vista.exe"))?, "9.0.0");
+        assert_eq!(fs::read_to_string(backup.join("VERSION"))?, "9.0.0");
+        assert_eq!(previous(&root, true).map(|r| r.tag), Some("9.0.0".into()), "what there is to go back to");
+        Ok(())
+    }
+
+    #[test]
+    fn a_folder_with_only_the_launcher_keeps_the_players_files() {
+        let base = std::env::temp_dir().join(format!("lumegx-free-{}", std::process::id()));
+        let (src, dir) = (base.join("src"), base.join("dir"));
+        fs::create_dir_all(src.join("bin")).unwrap();
+        fs::create_dir_all(&dir).unwrap();
+        for f in [src.join("README.txt"), src.join(paths::LAUNCHER_EXE), dir.join(paths::LAUNCHER_EXE), dir.join("holiday.jpg")] {
+            fs::write(f, "x").unwrap();
+        }
+        assert!(ensure_free(&src, &dir).is_ok());
+        fs::write(dir.join("readme.txt"), "mine").unwrap();
+        assert!(ensure_free(&src, &dir).unwrap_err().to_string().contains("README.txt"));
+        fs::remove_dir_all(&base).unwrap();
+    }
+
     #[test]
     fn changing_port_then_restoring_preserves_user_files() -> Result<()> {
         let t = Sandbox::new()?;
@@ -757,30 +960,6 @@ mod recovery_tests {
         ] {
             assert_eq!(fs::read_to_string(dir.join(f))?, "local")
         }
-        Ok(())
-    }
-    #[test]
-    fn no_version_is_left_with_the_driver_extensions_dlls() -> Result<()> {
-        let t = Sandbox::new()?;
-        let dir = t.package("installed", "1.0.7")?;
-        let next = t.package("update", "1.0.8")?;
-        let bin = dir.join("bin");
-        crate::rdnative::tests::installed_with(&bin, "cmd");
-        let left = || {
-            crate::rdnative::place(&bin).unwrap();
-            crate::rdnative::release(&bin);
-            assert!(bin.join("d3d12.dll").is_file());
-        };
-        let gone = || crate::rdnative::DLLS.iter().all(|dll| !bin.join(dll).exists());
-        // To a newer one, then back.
-        left();
-        port(&Root::at(&dir), &next, "1.0.8", &t.0.join("step1"), None)?;
-        assert!(gone());
-        left();
-        let root = Root::at(&dir);
-        let backup = previous(&root, false).unwrap().restore.unwrap();
-        port(&root, &backup, "1.0.7", &t.0.join("step2"), None)?;
-        assert!(gone() && crate::rdnative::installed(&bin).is_some(), "the download stays where nothing loads it");
         Ok(())
     }
     #[test]
@@ -1000,6 +1179,53 @@ mod recovery_tests {
         Ok(())
     }
 
+    /// `larp.exe` put back by the same release: the launcher that runs is not touched, and says so. Another launcher is
+    /// put in place whatever number it has, and going back to the backup brings the one before again.
+    #[test]
+    fn the_launcher_is_replaced_only_by_another_one() -> Result<()> {
+        let t = Sandbox::new()?;
+        let dir = t.package("same-launcher", "1.0.8")?;
+        let exe = dir.join(paths::LAUNCHER_EXE);
+        fs::write(&exe, "launcher 3.2.1")?;
+        fs::remove_file(dir.join("bin/larp.exe"))?;
+        // Held open as a program that runs is: it could not be moved without our knowing.
+        let made = fs::metadata(&exe)?.modified()?;
+        for (n, launcher, version, new) in [(0, "launcher 3.2.1", "1.0.8", false), (1, "launcher 3.2.1", "1.0.9", false), (2, "3.2.1 launcher", "1.0.10", true)] {
+            let src = t.package(&format!("same-{n}"), version)?;
+            fs::write(src.join(paths::LAUNCHER_EXE), launcher)?;
+            let work = t.0.join(format!("same-work-{n}"));
+            fs::create_dir(&work)?;
+            assert_eq!(port(&Root::at(&dir), &src, version, &work, None)?, new, "{n}");
+            assert_eq!(fs::read_to_string(&exe)?, launcher);
+            assert_eq!(work.join("new").join(paths::LAUNCHER_EXE).exists(), !new, "{n}: moved");
+            assert!(new || fs::metadata(&exe)?.modified()? == made);
+            assert!(dir.join("bin/larp.exe").is_file());
+        }
+        // A package with a launcher older than the one that is here leaves that; one with a newer brings it.
+        let system = |name: &str| PathBuf::from(r"C:\Windows\System32").join(name);
+        let (low, high) = (system("version.dll"), system("vcruntime140.dll"));
+        if older(&low, &high) {
+            let ahead = t.package("ahead", "1.0.9")?;
+            for (n, here, packed, new) in [(0, &high, &low, false), (1, &low, &high, true)] {
+                fs::copy(here, ahead.join(paths::LAUNCHER_EXE))?;
+                let version = format!("1.1.{n}");
+                let src = t.package(&format!("ahead-{n}"), &version)?;
+                fs::copy(packed, src.join(paths::LAUNCHER_EXE))?;
+                let work = t.0.join(format!("ahead-work-{n}"));
+                fs::create_dir(&work)?;
+                assert_eq!(port(&Root::at(&ahead), &src, &version, &work, None)?, new, "{n}");
+                assert!(!older(&ahead.join(paths::LAUNCHER_EXE), &high), "{n}: the newer one is there");
+            }
+        }
+        let root = Root::at(&dir);
+        let back = previous(&root, false).context("a backup")?;
+        let work = t.0.join("same-back");
+        fs::create_dir(&work)?;
+        assert!(port(&root, back.restore.as_ref().context("its files")?, "1.0.9", &work, None)?);
+        assert_eq!(fs::read_to_string(&exe)?, "launcher 3.2.1");
+        Ok(())
+    }
+
     #[test]
     fn a_damaged_folder_is_put_right_by_the_same_version() -> Result<()> {
         let t = Sandbox::new()?;
@@ -1107,6 +1333,39 @@ mod recovery_tests {
         verify(&file, &format!("{sha}  test"))?;
         fs::write(&file, "changed")?;
         assert!(verify(&file, &sha).is_err());
+        Ok(())
+    }
+    /// The launcher is replaced while it runs, and at no moment is there none.
+    #[test]
+    fn a_program_that_runs_is_replaced_in_one_step() -> Result<()> {
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        let t = Sandbox::new()?;
+        let me = t.0.join("me.exe");
+        let system = PathBuf::from(std::env::var("SystemRoot")?).join("System32");
+        fs::copy(system.join("PING.EXE"), &me)?;
+        let mut runs = std::process::Command::new(&me).args(["-n", "30", "127.0.0.1"]).stdout(std::process::Stdio::null()).spawn()?;
+        let over = AtomicBool::new(false);
+        let (swapped, missed) = std::thread::scope(|scope| {
+            let watch = scope.spawn(|| {
+                let mut missed = 0;
+                while !over.load(SeqCst) {
+                    missed += usize::from(fs::symlink_metadata(&me).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound));
+                }
+                missed
+            });
+            let swapped = (0..100).all(|n| {
+                let next = t.0.join("next.exe");
+                fs::write(&next, n.to_string()).is_ok() && replace(&next, &me, &t.0.join(format!("{n}.old"))) && fs::read_to_string(&me).is_ok_and(|now| now == n.to_string())
+            });
+            over.store(true, SeqCst);
+            (swapped, watch.join().unwrap())
+        });
+        let ran = runs.try_wait()?.is_none();
+        runs.kill()?;
+        runs.wait()?;
+        assert!(swapped && ran);
+        assert_eq!(missed, 0);
+        assert_eq!(fs::metadata(t.0.join("0.old"))?.len(), fs::metadata(system.join("PING.EXE"))?.len(), "the one before is kept");
         Ok(())
     }
     #[test]

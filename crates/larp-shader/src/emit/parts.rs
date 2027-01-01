@@ -1,5 +1,5 @@
 //! Parts of the translator that name the programs they change, each behind a switch of its own,
-//! on RDNA 1 (RX 5000) alone but for those with code of their own ([`Part::code`]), which are for every card ([`Part::holds_here`]): three are on there unless their switch is `0`, the others are tried
+//! on RDNA 1 (RX 5000) alone but for those with code of their own ([`Part::code`]), which are for every card ([`Part::holds_here`]). Four are on unless their switch is `0`; the others are tried
 //! one by one and off unless it is `1` ([`List::usual`]).
 //!
 //! A switch that is part of the global key ([`crate::SWITCHES`]) makes every program again.
@@ -40,11 +40,13 @@ pub enum Part {
     /// The light of the screen's probes summed for every second pixel a frame, in turn, and stored for both of the pair
     /// ([`by_hash::GATHER_HALF_CODE`]).
     GatherHalf = 9,
-    /// The rays for the light of smoke, glass and leaves sent for every second cell of the grid it stands in, in turn
-    /// ([`by_hash::GRID_HALF_CODE`]).
-    GridHalf = 10,
     /// The light of small lamps kept in the light probes over a frame whose rays miss them ([`by_hash::LAMP_HOLD_CODE`]).
     LampHold = 11,
+    /// The rays of soft light are not walked through the title's far scenery behind the near world
+    /// ([`by_hash::NEAR_RAYS_CODE`]).
+    NearRays = 13,
+    /// The split of [`Part::CarExits`] in the programs of the fog and cloud march that [`super::structured_exits`] does not name.
+    FogExits = 12,
 }
 
 struct List {
@@ -56,7 +58,7 @@ struct List {
     programs: &'static [u64],
 }
 
-const LISTS: [List; 11] = [
+const LISTS: [List; 12] = [
     List { part: Part::CarExits, switch: "LARP_CAR_EXITS", usual: false, programs: include!("by_hash/car_exits.rs") },
     List { part: Part::KillSplits, switch: "LARP_KILL_SPLITS", usual: true, programs: include!("by_hash/kill_splits.rs") },
     List { part: Part::LoopExits, switch: "LARP_LOOP_EXITS", usual: true, programs: include!("by_hash/loop_exits.rs") },
@@ -66,14 +68,15 @@ const LISTS: [List; 11] = [
     // TL_PS_NoDir_PBR_MATERIAL_TRANSLUCENCY, the draw one player's RX 5600 XT stopped at three times.
     List { part: Part::LightWalk, switch: "LARP_LIGHT_WALK", usual: false, programs: &[0x1702_071f_810b_ed34] },
     List { part: Part::LightWalks, switch: "LARP_LIGHT_WALKS", usual: false, programs: include!("by_hash/light_walks.rs") },
-    // CS_ScreenProbes_ActivateRays: which rays the screen probes of the title's ray-traced light send.
-    List { part: Part::RoomCells, switch: "LARP_ROOM_CELLS", usual: false, programs: &[by_hash::ROOM_CELLS] },
+    // CS_ScreenProbes_ActivateRays: which rays the screen probes of the title's ray-traced light send. The same rays by a
+    // shorter way on every card, with ray queries or without: the program has none.
+    List { part: Part::RoomCells, switch: "LARP_ROOM_CELLS", usual: true, programs: &[by_hash::ROOM_CELLS] },
     // CS_FinalGather, both forms in use.
     List { part: Part::GatherHalf, switch: "LARP_GATHER_HALF", usual: false, programs: by_hash::GATHER_HALF },
-    // CS_GatherAlphaVBuffer_WithFar, and CS_ShadeAlpha behind it.
-    List { part: Part::GridHalf, switch: "LARP_GRID_HALF", usual: false, programs: by_hash::GRID_HALF },
     // CS_ScreenProbes_RadianceSpatialFilter.
     List { part: Part::LampHold, switch: "LARP_LAMP_HOLD", usual: false, programs: &[by_hash::LAMP_HOLD] },
+    List { part: Part::NearRays, switch: "LARP_NEAR_RAYS", usual: false, programs: by_hash::NEAR_RAYS },
+    List { part: Part::FogExits, switch: "LARP_FOG_EXITS", usual: true, programs: include!("by_hash/fog_exits.rs") },
 ];
 
 /// The lists turned on beside the switches ([`turn_on`]), a bit each.
@@ -88,16 +91,30 @@ pub fn turn_on(switch: &str) {
 
 /// Whether each list is on by its switch or was turned on, in the order of [`LISTS`]; the card is asked at each use.
 fn asked() -> [bool; LISTS.len()] {
+    #[cfg(feature = "spirv")]
+    if let Some(t) = super::vulkan::target() {
+        return asked_by(&t);
+    }
     static ASKED: std::sync::OnceLock<[bool; LISTS.len()]> = std::sync::OnceLock::new();
     *ASKED.get_or_init(|| {
         let turned = TURNED_ON.load(std::sync::atomic::Ordering::Relaxed);
         let var = |name: &str| std::env::var(name).ok();
         std::array::from_fn(|k| {
-            let own = var(LISTS[k].switch);
-            // (`LARP_LIGHT_HALF`: this and the light cache's half, `larp-gpu` `cachehalf`, unless its own switch says otherwise)
-            let value = if LISTS[k].part == Part::GatherHalf { own.or_else(|| var("LARP_LIGHT_HALF")) } else { own };
-            turned & 1 << k != 0 || is_on(LISTS[k].usual, value.as_deref())
+            turned & 1 << k != 0 || is_on(LISTS[k].usual, var(LISTS[k].switch).as_deref())
         })
+    })
+}
+
+/// [`asked`] for a Vulkan target, which says itself which of the title's own light it takes.
+#[cfg(feature = "spirv")]
+fn asked_by(t: &super::vulkan::Target) -> [bool; LISTS.len()] {
+    static ASKED: std::sync::OnceLock<[bool; LISTS.len()]> = std::sync::OnceLock::new();
+    let switches = ASKED.get_or_init(|| std::array::from_fn(|k| is_on(LISTS[k].usual, std::env::var(LISTS[k].switch).ok().as_deref())));
+    std::array::from_fn(|k| match LISTS[k].part {
+        Part::GatherHalf => t.cheaper.gather_half,
+        Part::NearRays => t.cheaper.near_rays,
+        Part::RoomCells => t.room_cells,
+        _ => switches[k],
     })
 }
 
@@ -139,8 +156,8 @@ impl Part {
         match self {
             Part::RoomCells => Some(by_hash::ROOM_CELLS_CODE),
             Part::GatherHalf => Some(by_hash::GATHER_HALF_CODE),
-            Part::GridHalf => Some(by_hash::GRID_HALF_CODE),
             Part::LampHold => Some(by_hash::LAMP_HOLD_CODE),
+            Part::NearRays => Some(by_hash::NEAR_RAYS_CODE),
             _ => None,
         }
     }
@@ -211,11 +228,11 @@ mod tests {
         }
     }
 
-    /// Three are on where nothing is set and `0` takes each back; the others wait for a `1`.
+    /// Four are on where nothing is set and `0` takes each back; the others wait for a `1`.
     #[test]
     fn what_is_on_without_a_switch() {
         let usual: Vec<_> = LISTS.iter().filter(|l| is_on(l.usual, None)).map(|l| l.switch).collect();
-        assert_eq!(usual, ["LARP_KILL_SPLITS", "LARP_LOOP_EXITS", "LARP_ALIKE_READS"]);
+        assert_eq!(usual, ["LARP_KILL_SPLITS", "LARP_LOOP_EXITS", "LARP_ALIKE_READS", "LARP_ROOM_CELLS", "LARP_FOG_EXITS"]);
         for l in &LISTS {
             assert!(is_on(l.usual, Some(" 1 ")) && !is_on(l.usual, Some("0")));
             assert_eq!(is_on(l.usual, Some("")), l.usual);
@@ -424,109 +441,9 @@ mod tests {
                 assert!(steps[10] < at(&format!("v_mov_b32 {v}, 0")), "{v}");
             }
         }
-        for k in [2, 5] {
-            assert_eq!(gather_text(k)[0].1, "v_mov_b32 v0, v0");
+        // (v0 stays the column, where the title takes column and row together; the row in the other register is 1 too high.)
+        for (k, row) in [(2, "v26"), (5, "v29")] {
+            assert_eq!(gather_text(k)[0].1, format!("v_add_nc_u32 {row}, -1, {row}"));
         }
-    }
-
-    /// Rule `k` of `Part::GridHalf` as the decoder reads it: where each instruction is in the program, and its text.
-    fn grid_text(k: usize) -> Vec<(usize, String)> {
-        let rule = &by_hash::GRID_HALF_CODE[k];
-        assert!(rule.from + 4 * rule.words.len() <= rule.to && rule.to <= rule.len);
-        // the pieces of one program jump to each other: each where it goes, the end of the program before the second
-        let mut code = vec![0xBF80_0000u32; rule.len / 4];
-        *code.last_mut().unwrap() = 0xBF81_0000;
-        code[by_hash::GRID_HALF_CODE[1].from / 4 - 1] = 0xBF81_0000;
-        for piece in by_hash::GRID_HALF_CODE.iter().filter(|r| r.fnv == rule.fnv) {
-            code[piece.from / 4..][..piece.words.len()].copy_from_slice(piece.words);
-        }
-        let bytes: Vec<u8> = code.into_iter().flat_map(u32::to_le_bytes).collect();
-        let all = crate::gfx10::decode(&bytes).unwrap();
-        all.iter().filter(|i| (rule.from..rule.from + 4 * rule.words.len()).contains(&i.offset)).map(|i| (i.offset, i.text(false).trim().to_owned())).collect()
-    }
-
-    /// Of a list of any length each entry has one thread that sends its ray or one that marks it, never both or none; the next
-    /// frame has them the other way round, but for the last of an odd list, whose ray goes every frame.
-    #[test]
-    fn of_two_listed_cells_one_has_the_ray_and_one_the_mark() {
-        let first = grid_text(0);
-        let thread = |count: u32, frame: u32, thread: u32| -> Option<(u32, Option<u32>)> {
-            let mut r = std::collections::HashMap::from([("v0", thread), ("v1", count), ("s8", frame)]);
-            let mut vcc = false;
-            for (_, line) in &first {
-                let (name, rest) = line.split_once(' ').unwrap_or((line, ""));
-                let a: Vec<&str> = rest.split(", ").map(str::trim).collect();
-                let v = |k: usize| a[k].parse::<u32>().unwrap_or_else(|_| r[a[k]]);
-                let out = match name {
-                    "v_lshlrev_b32" => v(2) << v(1),
-                    "s_and_b32" => v(1) & v(2),
-                    "v_or_b32" => v(1) | v(2),
-                    "v_xor_b32" => v(1) ^ v(2),
-                    "v_cndmask_b32" => if vcc { v(2) } else { v(1) },
-                    "v_cmpx_gt_u32" if a[2] == "v2" => break,
-                    "v_cmpx_gt_u32" => {
-                        if v(1) <= v(2) {
-                            return None;
-                        }
-                        continue;
-                    }
-                    "v_cmp_le_u32" => {
-                        vcc = v(1) <= v(2);
-                        continue;
-                    }
-                    _ => continue,
-                };
-                r.insert(["v0", "v2", "v3", "s8"].into_iter().find(|x| *x == a[0]).unwrap(), out);
-            }
-            // the mark is for a lane whose other entry is in the list
-            assert!(first.windows(3).any(|l| l[0].1 == "s_mov_b32 s9, exec_lo" && l[1].1 == "v_cmpx_gt_u32 exec_lo, v1, v2" && l[2].1.starts_with("s_branch")));
-            Some((r["v0"], (count > r["v2"]).then_some(r["v2"])))
-        };
-        for count in 0..70u32 {
-            let mut last = Vec::new();
-            for frame in [6, 7] {
-                let mut sent = vec![None; count as usize];
-                for (ray, other) in (0..count.next_multiple_of(32)).filter_map(|t| thread(count, frame, t)) {
-                    assert!(sent[ray as usize].replace(true).is_none());
-                    if let Some(other) = other {
-                        assert!(sent[other as usize].replace(false).is_none());
-                    }
-                }
-                let sent: Vec<bool> = sent.into_iter().map(Option::unwrap).collect();
-                assert_eq!(sent.iter().filter(|s| **s).count() as u32, count.div_ceil(2));
-                if frame == 7 {
-                    let odd = (count % 2) as usize;
-                    assert!(sent.iter().zip(&last).rev().skip(odd).all(|(a, b)| a != b));
-                }
-                last = sent;
-            }
-        }
-    }
-
-    /// The jumps of the two pieces meet, the mark goes to the cell of the other entry, and a cell the title marks keeps its note.
-    #[test]
-    fn a_cell_without_a_ray_is_marked_and_noted() {
-        let (first, mark, note) = (grid_text(0), grid_text(1), grid_text(2));
-        let jump = |l: &(usize, String)| {
-            let rule = by_hash::GRID_HALF_CODE[..2].iter().find(|r| (r.from..r.from + 4 * r.words.len()).contains(&l.0)).unwrap();
-            let by = rule.words[(l.0 - rule.from) / 4] as u16 as i16;
-            (l.0 as i64 + 4 + 4 * i64::from(by)) as usize
-        };
-        let there = first.iter().position(|l| l.1.starts_with("s_branch")).unwrap();
-        assert_eq!(jump(&first[there]), mark[0].0);
-        assert_eq!(jump(mark.last().unwrap()), first[there + 1].0);
-        assert!(first[there + 1].1.starts_with("v_and_b32 v7, "), "{}", first[there + 1].1);
-        let end = first.iter().find(|l| l.1.starts_with("s_cbranch_execz")).unwrap();
-        assert_eq!(jump(end), mark[0].0 - 4);
-        assert!(mark[mark.len() - 2].1.starts_with("s_mov_b32 exec_lo, s9"));
-        for what in ["image_store v[6:9], v[9:11], s[24:31]", "buffer_store_format_xyzw v[7:10], v12, s[0:3]", "buffer_store_format_xyzw v[8:11], v13, s[0:3]", "v_mad_u32_u24 v12, v9, s17, v10", "v_mad_u32_u24 v12, v12, s18, v11", "v_mad_u32_u24 v12, v12, 3, 1", "v_add_nc_u32 v13, 1, v12", "s_load_dwordx8 s[24:31], s[6:7], 0x000160", "s_load_dwordx4 s[0:3], s[6:7], 0x0000c0"] {
-            assert!(mark.iter().any(|l| l.1.starts_with(what)), "no {what} in {mark:#?}");
-        }
-        let words = by_hash::GRID_HALF_CODE[2].words;
-        assert!(note[0].1.starts_with("v_mul_f32 v13, ") && note[0].1.ends_with("v8"), "{}", note[0].1);
-        let by = f32::from_bits(words[1]);
-        assert_eq!((-by).to_bits(), 0x3ca0_a0a1);
-        assert_eq!((by * -0.25 * 255.0).round(), 1.0);
-        assert_eq!(by_hash::GRID_HALF_CODE[1].words[6..12].iter().skip(1).step_by(2).copied().collect::<Vec<_>>(), [(-0.25f32).to_bits(), 0xfffe_03ff, 0x0fff_f800]);
     }
 }

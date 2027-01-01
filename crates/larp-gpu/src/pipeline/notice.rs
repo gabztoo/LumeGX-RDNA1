@@ -456,6 +456,14 @@ pub(crate) fn for_the_meter() -> u64 {
     METER.load(Ordering::Relaxed)
 }
 
+/// The same count by the same rule for the Vulkan layer, which has `waiting` pipelines queued or being made in play.
+/// Asked as often as [`look`] looks.
+pub(crate) fn meter_of(waiting: u64) -> u64 {
+    static OF: Mutex<Option<Notice>> = Mutex::new(None);
+    let look = Look { now: clock() / 1000, presents: crate::overlay::perf::presents(), needed: 0, needed_us: 0, ever: 0, left_out: 0, waiting };
+    OF.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default().step(look, Choice::Off).1
+}
+
 /// One look, four times a second: `playing`, whether the title is in play and not held, `menu`,
 /// whether it is in its menu before that and not held, and so many pipelines `waiting`, queued or
 /// being made.

@@ -33,6 +33,23 @@ fn sources(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
+/// Every `.rs` file under `dir`, sorted.
+fn every_source(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) {
+    let mut entries: Vec<_> = std::fs::read_dir(root.join(dir))
+        .expect("larp-shader sources")
+        .map(|e| e.expect("larp-shader source entry").path())
+        .collect();
+    entries.sort();
+    for path in entries {
+        let rel = path.strip_prefix(root).expect("under the root").to_path_buf();
+        if path.is_dir() {
+            every_source(root, &rel, out);
+        } else if rel.extension().is_some_and(|e| e == "rs") {
+            out.push(rel);
+        }
+    }
+}
+
 fn main() {
     let root = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     let mut files = Vec::new();
@@ -40,6 +57,24 @@ fn main() {
     let digest = src_hash::digest(&root, &files).expect("larp-shader sources read");
     println!("cargo:rustc-env=LARP_SHADER_SOURCES={digest}");
     println!("cargo:rustc-env=LARP_SHADER_SOURCE_FILES={}", files.len());
+    if std::env::var_os("CARGO_FEATURE_SPIRV").is_some() {
+        // Everything, the rules' data files too: what SPIR-V translations are kept by.
+        let mut files = Vec::new();
+        every_source(&root, Path::new("src"), &mut files);
+        let digest = src_hash::digest_all(&root, &files).expect("larp-shader sources read");
+        println!("cargo:rustc-env=SPIRV_SOURCES={digest}");
+        // And the switches they read, by every name of one in them.
+        let mut names = std::collections::BTreeSet::new();
+        for file in &files {
+            let text = std::fs::read_to_string(root.join(file)).expect("larp-shader source");
+            for part in text.split("\"LARP_").skip(1) {
+                let name = part.split(|c: char| !(c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')).next().unwrap_or("");
+                names.insert(format!("LARP_{name}"));
+            }
+        }
+        let names: Vec<String> = names.into_iter().collect();
+        println!("cargo:rustc-env=SPIRV_SWITCHES={}", names.join(" "));
+    }
     // The manifest verifies other sources (or none): the shader cache keys
     // on the sources then (`emit::key`), and every change to the code
     // translates every shader again until the check tool is run.

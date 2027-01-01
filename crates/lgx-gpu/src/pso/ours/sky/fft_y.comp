@@ -1,0 +1,37 @@
+#version 460
+// CS_InverseFFT_Y: the second half of the sea's wave fields, down one column of 256.
+// The title runs three transforms and keeps the real part of each. The real part is the transform of the spectrum made
+// symmetric, so two real fields fit into one complex transform: two transforms here in place of three.
+// program: 0deabdc48a0996c602042076c16ea47a 32
+#extension GL_GOOGLE_include_directive : require
+#include "title.glsl"
+#define FFTS 2
+#include "sky/fft256.glsl"
+
+layout(set = 0, binding = 0) uniform texture2D images[];
+layout(set = 0, binding = 0) uniform writeonly image2D stores[];
+
+void main()
+{
+    const uint t = gl_LocalInvocationID.x;
+    const int x = int(gl_WorkGroupID.x);
+    const uint pair = slot(4, 1), single = slot(4, 0);
+    vec2 v[2][8];
+    [[unroll]] for (int j = 0; j < 8; ++j) {
+        const int n = int(t) + 32 * j;
+        const vec4 a = texelFetch(images[pair], ivec2(x, n), 0);
+        const vec4 b = texelFetch(images[pair], ivec2(x, -n & 255), 0);
+        v[0][j] = vec2((a.x + b.x) - (a.w - b.w), (a.y + b.y) + (a.z - b.z));
+        v[1][j] = texelFetch(images[single], ivec2(x, n), 0).xy;
+    }
+    fft256(t, v);
+    // The spectrum's middle is its zero frequency: every other texel changes its sign.
+    const float side = ((uint(x) + t) & 1u) == 0u ? 1.0 : -1.0;
+    const uint two = slot(4, 3), one = slot(4, 2);
+    [[unroll]] for (uint j = 0; j < 8; ++j) {
+        const ivec2 at = ivec2(x, place(t, j));
+        const vec2 r = v[0][j] * (0.5 * side);
+        imageStore(stores[two], at, r.xyxx);
+        imageStore(stores[one], at, vec4(v[1][j].x * side));
+    }
+}

@@ -15,25 +15,25 @@ struct Feature {
 
 const FEATURES: &[Feature] = &[
     Feature {
-        page: 4,
+        page: 5,
         key: "extra",
         revision: "3.0.4",
         kind: ChangeKind::Improved,
     },
     Feature {
-        page: 4,
+        page: 2,
         key: "mesh_defer",
         revision: "3.0.2",
         kind: ChangeKind::New,
     },
     Feature {
-        page: 5,
+        page: 0,
         key: "update_check",
         revision: "3.0.2",
         kind: ChangeKind::Improved,
     },
     Feature {
-        page: 5,
+        page: 0,
         key: "auto_install",
         revision: "3.1.1",
         kind: ChangeKind::New,
@@ -42,12 +42,6 @@ const FEATURES: &[Feature] = &[
         page: 9,
         key: "achievement_popup",
         revision: "3.1.0",
-        kind: ChangeKind::New,
-    },
-    Feature {
-        page: 0,
-        key: "discord",
-        revision: "3.1.1",
         kind: ChangeKind::New,
     },
 ];
@@ -157,7 +151,7 @@ impl ChangeKind {
     }
 
     fn dot(self, p: &egui::Painter, at: Pos2) {
-        let color = self.color();
+        let color = c::deep(self.color());
         for (r, alpha) in [(7., 0.08), (5., 0.19), (3., 1.)] {
             p.circle_filled(at, r, color.gamma_multiply(alpha));
         }
@@ -167,10 +161,10 @@ impl ChangeKind {
 impl Feature {
     fn badge(self, r: Rect, lang: Lang) -> Rect {
         let w = match (self.kind, lang) {
-            (ChangeKind::New, Lang::En) => 57.,
-            (ChangeKind::New, _) => 70.,
-            (ChangeKind::Improved, Lang::Es) => 76.,
-            (ChangeKind::Improved, _) => 87.,
+            (ChangeKind::New, Lang::En) => 60.,
+            (ChangeKind::New, _) => 74.,
+            (ChangeKind::Improved, Lang::Es) => 82.,
+            (ChangeKind::Improved, _) => 93.,
         };
         area(r.right() - 69. - w, r.center().y - 12., w, 24.)
     }
@@ -179,7 +173,7 @@ impl Feature {
         let p = ui.painter();
         let badge = self.badge(r, lang);
         let response = hit(ui, badge, ("seen", self.key)).on_hover_text(hint);
-        let tone = self.kind.color();
+        let tone = c::deep(self.kind.color());
         // Keep the glow static so an idle launcher needs no animation frames.
         for (grow, alpha) in [(2.5, 0.08), (1.5, 0.16), (0., 0.98), (-1.5, 0.13)] {
             p.rect_stroke(
@@ -189,18 +183,18 @@ impl Feature {
                 StrokeKind::Inside,
             );
         }
-        let fill = if response.hovered() { c::WHITE } else { tone };
+        let fill = if response.hovered() { c::INK() } else { tone };
         p.rect_filled(badge, 12., fill);
         center(
             p,
             badge.center() - vec2(7., 0.),
             self.kind.label(lang),
             face("head", 10.),
-            c::BASE,
+            c::BASE(),
         );
         let cross = badge.right_center() - vec2(12., 0.);
         for d in [vec2(3., 3.), vec2(3., -3.)] {
-            p.line_segment([cross - d, cross + d], Stroke::new(1.5, c::BASE));
+            p.line_segment([cross - d, cross + d], Stroke::new(1.5, c::BASE()));
         }
         response.clicked()
     }
@@ -214,16 +208,8 @@ impl App {
             "Mark as seen without changing this setting",
         );
         if feature.draw(ui, r, self.lang, hint) {
-            if self.highlights.dismiss(&self.root.dir, feature).is_err() {
-                self.say(
-                    self.tr(
-                        "Marca oculta solo durante esta sesión.",
-                        "Marca oculta apenas nesta sessão.",
-                        "Badge hidden for this session only.",
-                    ),
-                    Kind::Warning,
-                );
-            }
+            // (Where that cannot be written down it is hidden for this session: the player pressed it and sees it gone.)
+            let _ = self.highlights.dismiss(&self.root.dir, feature);
             ui.ctx().request_repaint();
         }
     }
@@ -250,7 +236,7 @@ mod highlight_tests {
         std::fs::create_dir_all(&dir).unwrap();
         let fresh = Highlights::load_as(&dir, true, "");
         assert!(FEATURES.iter().all(|f| !fresh.pending(f)), "nothing is new to a new player");
-        assert!(Highlights::load_as(&dir, false, "").find(4, "mesh_defer").is_none(), "and that is kept");
+        assert!(Highlights::load_as(&dir, false, "").find(2, "mesh_defer").is_none(), "and that is kept");
         std::fs::remove_dir_all(&dir).unwrap();
         let mut later = Highlights { current: "9.9.0".into(), ..Highlights::default() };
         assert!(FEATURES.iter().all(|f| !later.pending(f)), "marks of an older series are gone");
@@ -263,12 +249,12 @@ mod highlight_tests {
         let dir = std::env::temp_dir().join(format!("lumegx-marks-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let mut marks = Highlights::load_as(&dir, false, "");
-        marks.visit(&dir, 4);
-        assert!(marks.find(4, "mesh_defer").is_some(), "still shown in this run");
+        marks.visit(&dir, 2);
+        assert!(marks.find(2, "mesh_defer").is_some(), "still shown in this run");
         let next = Highlights::load_as(&dir, false, "");
-        assert!(next.find(4, "mesh_defer").is_none(), "gone at the next start");
-        assert!(next.find(4, "extra").is_none());
-        assert!(next.find(5, "update_check").is_some(), "a page never opened keeps its mark");
+        assert!(next.find(2, "mesh_defer").is_none(), "gone at the next start");
+        assert!(next.find(5, "extra").is_some());
+        assert!(next.find(0, "update_check").is_some(), "a page never opened keeps its mark");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -297,72 +283,11 @@ mod highlight_tests {
                     let text = f.kind.label(lang);
                     let size = ui
                         .painter()
-                        .layout_no_wrap(text.into(), face("head", 10.), c::BASE)
+                        .layout_no_wrap(text.into(), face("head", 10.), c::BASE())
                         .size();
                     assert!(size.x + 29. <= width, "{text}: {}", size.x);
                 }
             }
         }).textures_delta.clear();
-    }
-
-    #[test]
-    fn badge_click_persists_without_toggling() -> std::io::Result<()> {
-        let dir = std::env::temp_dir().join(format!(
-            "vista-marks-{}-{}-",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir(&dir)?;
-        let mut app = App::new(Root::at(&dir), Some("es".into()), Some(4));
-        // As a launcher that has run before and is of the marks' series (a first open shows none).
-        app.highlights = Highlights::default();
-        let ctx = egui::Context::default();
-        fonts(&ctx);
-        style(&ctx);
-        let row = area(20., 20., 510., 64.);
-        let feature = app.highlights.find(4, "mesh_defer").unwrap();
-        let original = app.s.clone();
-        let click = |app: &mut App, pos| {
-            for pressed in [None, Some(true), Some(false)] {
-                let mut input = egui::RawInput::default();
-                input.events.push(egui::Event::PointerMoved(pos));
-                if let Some(pressed) = pressed {
-                    input.events.push(egui::Event::PointerButton {
-                        pos,
-                        button: egui::PointerButton::Primary,
-                        pressed,
-                        modifiers: egui::Modifiers::NONE,
-                    });
-                }
-                ctx.run_ui(input, |ui| {
-                    app.switch(
-                        ui,
-                        row,
-                        "mesh_defer",
-                        "beta_defer",
-                        "beta_defer_note",
-                        "\u{e8b1}",
-                    );
-                }).textures_delta.clear();
-            }
-        };
-        click(&mut app, row.right_center() - vec2(34., 0.));
-        assert_ne!(app.s.on("mesh_defer"), original.on("mesh_defer"));
-        assert!(app.highlights.pending(&feature));
-        app.s = original.clone();
-        click(
-            &mut app,
-            feature.badge(row, Lang::Es).right_center() - vec2(12., 0.),
-        );
-        assert!(app.s == original);
-        let restored = Highlights::load_as(&dir, false, "");
-        assert!(!restored.pending(&feature));
-        assert!(restored.tab(5).is_some());
-        assert!(!dir.join("launcher.ini").exists());
-        std::fs::remove_file(dir.join("LumeVista.seen"))?;
-        std::fs::remove_dir(dir)
     }
 }

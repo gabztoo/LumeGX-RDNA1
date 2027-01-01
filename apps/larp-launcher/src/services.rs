@@ -30,6 +30,8 @@ pub struct Crash {
     /// The most memory Windows could give (RAM and page file, MB), where it refused some shortly before
     /// the end (`larp_core::refused`).
     pub memory: Option<u64>,
+    /// Earlier runs crashed at other places with the same damage to a number: the PC's memory may be faulty.
+    pub ram: bool,
     /// A file of another program (a mod, an overlay) that it crashed in, as the record names it.
     pub foreign: Option<String>,
     /// What the next start does otherwise after a lost card, the first word of it in the record
@@ -77,7 +79,7 @@ pub fn full_crash(layer: &Layer) -> Option<Crash> {
         return None;
     }
     let tail = log_tail(&layer.home.join("logs").join("play.log"), larp_core::runlog::SESSION_TAIL as u64)?;
-    (!ended(&tail)).then(|| Crash { when: log, what: FULL_CRASH.to_owned(), files: Vec::new(), unopened: None, memory: None, foreign: None, next: None })
+    (!ended(&tail)).then(|| Crash { when: log, what: FULL_CRASH.to_owned(), files: Vec::new(), unopened: None, memory: None, ram: false, foreign: None, next: None })
 }
 
 /// Whether the end of a `play.log` shows the game closing by itself: the line larp writes when
@@ -137,8 +139,11 @@ fn last_clean_shutdown() -> Option<i64> {
 /// 0xCxxxxxxx, or a breakpoint): not one that was killed, nor one that ended itself for a lost
 /// card.
 fn by_exception(code: Option<i32>) -> bool {
-    code.is_some_and(|c| c as u32 >> 28 == 0xC || c as u32 == 0x8000_0003)
+    code.is_some_and(|c| (c as u32 >> 28 == 0xC || c as u32 == 0x8000_0003) && !FROM_OUTSIDE.contains(&(c as u32)))
 }
+/// Ends that are no crash, though their codes are of that kind: the game closed from outside
+/// (`STATUS_CONTROL_C_EXIT`), and Windows shutting down or signing out (`STATUS_DLL_INIT_FAILED_LOGOFF`).
+const FROM_OUTSIDE: [u32; 2] = [0xC000_013A, 0xC000_026B];
 
 /// The code of a program whose window no longer answered and that was ended for it: "Application hang",
 /// `STATUS_APPLICATION_HANG` in Microsoft's list of exceptions ("Specific Exceptions", Windows debugger).
@@ -257,8 +262,9 @@ fn newest_in(text: &str) -> Option<Crash> {
             let limit = |l: &str| l.split_once(larp_core::refused::MEMORY_LIMIT)?.1.split(' ').next()?.parse().ok();
             let memory = said(larp_core::refused::MEMORY_LINE).and_then(limit);
             let foreign = said("  another program's file: ").map(str::to_owned);
+            let ram = said(larp_core::runlog::FAULTY_RAM).is_some();
             let next = said("  next start: ").and_then(|n| n.split_once(':')).map(|(word, _)| word.to_owned());
-            return Some(Crash { when, what: what_ended(&lines, i), files, unopened, memory, foreign, next });
+            return Some(Crash { when, what: what_ended(&lines, i), files, unopened, memory, ram, foreign, next });
         }
     }
     None
@@ -272,23 +278,58 @@ fn newest_in(text: &str) -> Option<Crash> {
 /// nothing to zip, does not give an older zip from `logs` for a new one. An older `larp.exe`
 /// that says nothing: the newest zip in `logs`, if made by this run.
 pub fn make_log_zip(layer: &Layer) -> Option<PathBuf> {
+    make_zip(layer, None).map(|(zip, _)| zip)
+}
+
+/// What an automated upload's zip is of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pack {
+    /// A session that ended in order: its log thinned.
+    Thin,
+    /// One that crashed or froze: whole, with what was learned of the places where the card was lost.
+    Crash,
+    /// Any other: whole.
+    Whole,
+}
+
+impl Pack {
+    /// As `larp zip-logs` reads it. (One older than `crash` takes it as `whole`.)
+    fn word(self) -> &'static str {
+        match self {
+            Pack::Thin => "thin",
+            Pack::Crash => "crash",
+            Pack::Whole => "whole",
+        }
+    }
+}
+
+/// [`make_log_zip`] for an automated upload, by a `larp.exe` that knows of it (an older one makes the zip
+/// it always made): the play logs as columns, the session's thinned first where it ended in
+/// order ([`Pack`]), the old logs of the runs in `left_out` not in it, and all of it at idle priority, PLAY being
+/// free to start the game meanwhile. With the zip, whether a log could not go as columns and is in it as its text.
+pub fn make_upload_zip(layer: &Layer, pack: Pack, left_out: &[String]) -> Option<(PathBuf, bool)> {
+    make_zip(layer, Some((pack, left_out)))
+}
+
+fn make_zip(layer: &Layer, upload: Option<(Pack, &[String])>) -> Option<(PathBuf, bool)> {
     use std::os::windows::process::CommandExt;
+    const IDLE_PRIORITY_CLASS: u32 = 0x40;
     let started = std::time::SystemTime::now();
-    let out = crate::paths::helper_output(
-        std::process::Command::new(&layer.exe)
-            .arg("zip-logs")
-            .current_dir(&layer.home)
-            .env("LARP_DATA_DIR", layer.home.join("data"))
-            .creation_flags(CREATE_NO_WINDOW),
-    )
-    .ok()
-        .filter(|o| o.status.success())?;
+    let mut zip_logs = std::process::Command::new(&layer.exe);
+    zip_logs.arg("zip-logs").current_dir(&layer.home).env("LARP_DATA_DIR", layer.home.join("data"));
+    // (As `larp zip-logs` reads them. Never from the launcher's own surroundings: "Save logs as ZIP" is the whole text.)
+    match upload {
+        Some((pack, left_out)) => zip_logs.env("LARP_ZIP_UPLOAD", pack.word()).env("LARP_ZIP_LEFT_OUT", left_out.join(",")).creation_flags(CREATE_NO_WINDOW | IDLE_PRIORITY_CLASS),
+        None => zip_logs.env_remove("LARP_ZIP_UPLOAD").env_remove("LARP_ZIP_LEFT_OUT").creation_flags(CREATE_NO_WINDOW),
+    };
+    let out = crate::paths::helper_output(&mut zip_logs).ok().filter(|o| o.status.success())?;
+    let not_columns = String::from_utf8_lossy(&out.stdout).lines().any(|line| line.starts_with("not as columns: "));
     let zip = match zip_made(&String::from_utf8_lossy(&out.stdout)) {
         Made::Zip(path) => layer.home.join(path),
         Made::Empty => return None,
         Made::Unsaid => newest_zip_since(&layer.home.join("logs"), started)?,
     };
-    zip.is_file().then_some(zip)
+    zip.is_file().then_some((zip, not_columns))
 }
 
 /// The card's memory in use and its budget, in MB, where the last session's `play.log` says the
@@ -722,7 +763,7 @@ mod tests {
     #[test]
     fn the_newest_crash_of_a_log() {
         let text = "unix time 100, process 1\nlarp: old\nunix time 200, process 2\nlarp: host GPU failure: device removed\n";
-        assert_eq!(newest_in(text), Some(Crash { when: 200, what: "larp: host GPU failure: device removed".into(), files: Vec::new(), unopened: None, memory: None, foreign: None, next: None }));
+        assert_eq!(newest_in(text), Some(Crash { when: 200, what: "larp: host GPU failure: device removed".into(), files: Vec::new(), unopened: None, memory: None, ram: false, foreign: None, next: None }));
         let text = "unix time 200, process 2\nlarp: host GPU failure: device removed\n  next start: copies: LumeGX copies another way\n  card marks: x\n";
         assert_eq!(newest_in(text).unwrap().next.as_deref(), Some("copies"));
         let text = "unix time 100, process 1\nlarp: unhandled exception 0x80000003 at x\n  #0  x\n  damaged game file: data\\ttdb\\x (1).ttpf (at 5)\n  damaged game file: b (at 9)\n";
@@ -752,10 +793,14 @@ mod tests {
         assert_eq!(newest_in(text).unwrap().memory, Some(16_306));
         let text = "unix time 100, process 1\nlarp: unhandled exception 0xc0000005 at x\n  #0  x\n  another program's file: a mod.dll\n";
         assert_eq!(newest_in(text).unwrap().foreign.as_deref(), Some("a mod.dll"));
+        let faulty = format!("unix time 100, process 1\nlarp: x\n{}2 earlier crashes of this PC at other places show the same damage\n", larp_core::runlog::FAULTY_RAM);
+        assert!(newest_in(&faulty).unwrap().ram);
+        // An older record's, too, is not the newest one's.
+        assert!(!newest_in(&format!("{faulty}unix time 200, process 2\nlarp: y\n")).unwrap().ram);
         // The short form, of a report that failed itself (`larp_loader`'s `crash::first`).
         let text = "unix time 400, process 9, LumeGX 1.0.15 (commit 0123456789ab), run r\nlarp: unhandled exception 0xc0000005 at larp.exe+0x1f (read 0x18: thread 77)\n  the report of it failed itself: 0xc0000005 at larp.exe+0x2 (read 0x28: thread 77)\n";
         let what = "larp: unhandled exception 0xc0000005 at larp.exe+0x1f (read 0x18: thread 77)".to_owned();
-        assert_eq!(newest_in(text), Some(Crash { when: 400, what, files: Vec::new(), unopened: None, memory: None, foreign: None, next: None }));
+        assert_eq!(newest_in(text), Some(Crash { when: 400, what, files: Vec::new(), unopened: None, memory: None, ram: false, foreign: None, next: None }));
         assert!(is_gpu_crash("larp: host GPU failure: device removed after 1 submissions"));
         assert!(is_gpu_crash("A instância (0x887A0005)"));
         assert!(!is_gpu_crash("larp: unhandled exception 0xc0000005"));

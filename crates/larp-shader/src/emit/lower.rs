@@ -42,6 +42,14 @@ pub(super) mod field;
 /// Quad reads of a lane that left at a kill (`LARP_QUAD_GONE`), a child module likewise.
 #[path = "lower/quad_gone.rs"]
 pub(super) mod quad_gone;
+/// The title's memory and descriptors as a Vulkan card has them, a child module likewise.
+#[cfg(feature = "spirv")]
+#[path = "spirv/memory.rs"]
+mod vulkan;
+/// What the stages that draw take and give on a Vulkan card, a child module likewise.
+#[cfg(feature = "spirv")]
+#[path = "spirv/stages.rs"]
+pub(super) mod stages;
 
 type Why = &'static str;
 
@@ -548,6 +556,60 @@ fn invalid_bound(m: &mut super::bitcode::Module, block: usize, bits: V) -> V {
     m.cmp(block, pred::IUGT, magnitude, limit)
 }
 
+/// Of a 16-bit median two of whose sources are different constants: which source is not one, then the
+/// one that is the smaller constant and the one that is the larger.
+fn half_limits(v: &crate::gfx10::Valu) -> Option<(usize, [usize; 2])> {
+    let fixed = |k: usize| match v.src.get(k) {
+        Some(&Operand::Const(c @ 240..=248)) if v.opsel >> k & 1 == 0 => {
+            let bits = inline_f16(c) & if v.abs >> k & 1 != 0 { 0x7FFF } else { 0xFFFF };
+            let bits = bits ^ u32::from(v.neg >> k & 1) << 15;
+            // (In order as numbers: none is a NaN or zero.)
+            Some(if bits & 0x8000 != 0 { -i64::from(bits & 0x7FFF) } else { i64::from(bits) })
+        }
+        _ => None,
+    };
+    let (x, a, b) = match [fixed(0), fixed(1), fixed(2)] {
+        [None, Some(a), Some(b)] => (0, (a, 1), (b, 2)),
+        [Some(a), None, Some(b)] => (1, (a, 0), (b, 2)),
+        [Some(a), Some(b), None] => (2, (a, 0), (b, 1)),
+        _ => return None,
+    };
+    match a.0.cmp(&b.0) {
+        std::cmp::Ordering::Less => Some((x, [a.1, b.1])),
+        std::cmp::Ordering::Greater => Some((x, [b.1, a.1])),
+        std::cmp::Ordering::Equal => None,
+    }
+}
+
+/// The median of native half `x` and two constants, as [`Lower::med3`] has it for 32-bit floats: `x` kept
+/// between them, and the smaller one for a NaN, which is the minimum the console gives.
+fn half_between(s: &mut Shader, block: usize, x: V, [low, high]: [V; 2]) -> V {
+    let half = s.m.half();
+    let t = s.op(block, "binary.f16", Attr::ReadNone, half, 35, &[x, low]);
+    s.op(block, "binary.f16", Attr::ReadNone, half, 36, &[t, high])
+}
+
+/// The median of three native halves. With a NaN among them the hardware gives the minimum of
+/// the three instead, as [`Lower::med3`] gives it for 32-bit floats: tested on the bits too, which
+/// no driver folds away.
+fn half_med3(s: &mut Shader, block: usize, [a, b, third]: [V; 3]) -> V {
+    let (half, i16t) = (s.m.half(), s.m.int(16));
+    let two = |s: &mut Shader, op: u32, x: V, y: V| s.op(block, "binary.f16", Attr::ReadNone, half, op, &[x, y]);
+    let (lo, hi) = (two(s, 36, a, b), two(s, 35, a, b));
+    let t = two(s, 36, hi, third);
+    let (median, least) = (two(s, 35, lo, t), two(s, 36, lo, third));
+    let (magnitude, infinity) = (s.m.i32(0x7FFF), s.m.i32(0x7C00));
+    let [nan_a, nan_b, nan_3] = [a, b, third].map(|x| {
+        let bits = s.m.cast(block, Cast::Bitcast, x, i16t);
+        let bits = s.m.cast(block, Cast::ZExt, bits, s.t.i32);
+        let bits = s.m.bin(block, Bin::And, bits, magnitude);
+        s.m.cmp(block, pred::IUGT, bits, infinity)
+    });
+    let nan = s.m.bin(block, Bin::Or, nan_a, nan_b);
+    let nan = s.m.bin(block, Bin::Or, nan, nan_3);
+    s.m.select(block, nan, least, median)
+}
+
 #[test]
 fn instance_bound_rejects_large_finite_coordinates_and_nonfinite_values() {
     use super::bitcode::{Module, opt};
@@ -633,6 +695,9 @@ struct Lower<'a> {
     /// The handle and first byte of a table's constant view
     /// ([`Self::table_constants`]), by block and descriptor load.
     constants: HashMap<(usize, Site, u8), (V, V)>,
+    /// By block and what the code adds up as a table's place: the byte of its first word in the
+    /// stage's lists ([`Self::list_byte`]).
+    list_bases: HashMap<(usize, V), V>,
     /// Blocks splitting the edge from one IR block to another.
     edges: HashMap<(usize, usize), usize>,
     /// Per IR block: a `done` export is behind every lane entering it.
@@ -641,6 +706,12 @@ struct Lower<'a> {
     rpo: Vec<usize>,
     /// DXIL block each IR block ends in (guarded stores split blocks).
     tail: Vec<Option<usize>>,
+    /// What only a Vulkan target needs.
+    #[cfg(feature = "spirv")]
+    vk: vulkan::State,
+    /// The vertex attributes fetched, by input element.
+    #[cfg(feature = "spirv")]
+    fetched: stages::Fetched,
     /// The program writes UAVs: barriers fence them too.
     writes_uavs: bool,
     /// src0 of the current instruction as DPP fetched it.
@@ -853,6 +924,9 @@ struct Lower<'a> {
     live_guards: HashMap<(usize, V), V>,
     /// What loads by address were read ahead of their turn ([`Self::joined_loads`]), by IR block and instruction.
     joined: HashMap<(usize, usize), Vec<V>>,
+    /// First page and pages of the two parts of title memory with the title's structures, as last read
+    /// ([`Self::structure_places`], [`parts_once`]).
+    parts: Option<[(V, V); 2]>,
     /// Guarded VGPR writes (their new values) whose old value no lane reads: written without
     /// the pick ([`super::unseen_old`], `LARP_TRIM_GUARDS=1`).
     unseen_old: HashSet<Value>,
@@ -2658,6 +2732,10 @@ static HOST_IS_AMD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBoo
 /// On AMD, use the host's own max/min, fract and med3 forms where they match the console's
 /// (both are RDNA). See [`super::amd_native_float`].
 pub(super) fn native_float() -> bool {
+    #[cfg(feature = "spirv")]
+    if let Some(t) = super::vulkan::target() {
+        return t.amd && super::amd_native_float();
+    }
     HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed) && super::amd_native_float()
 }
 
@@ -2679,11 +2757,19 @@ pub fn set_host_vendor(vendor: Option<u32>) {
 
 /// What [`set_host_vendor`] said.
 pub(super) fn host_vendor() -> Option<u32> {
+    #[cfg(feature = "spirv")]
+    if let Some(t) = super::vulkan::target() {
+        return t.amd.then_some(0x1002);
+    }
     Some(HOST_VENDOR.load(std::sync::atomic::Ordering::Relaxed)).filter(|&v| v != 0)
 }
 
 /// Whether [`set_host_amd`] said the host GPU is AMD.
 pub(super) fn host_is_amd() -> bool {
+    #[cfg(feature = "spirv")]
+    if let Some(t) = super::vulkan::target() {
+        return t.amd;
+    }
     HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed)
 }
 
@@ -2712,6 +2798,10 @@ pub(super) fn amd_keeps_split_joins() -> bool {
 /// VIctory-Belobug-AMD `72e748ea` / Darner `builder_fences`), off by default
 /// on NVIDIA, and overrideable via `LARP_BVH_FENCES=0|1`.
 pub fn bvh_fences_enabled() -> bool {
+    #[cfg(feature = "spirv")]
+    if let Some(t) = super::vulkan::target() {
+        return t.amd;
+    }
     match std::env::var("LARP_BVH_FENCES").ok().as_deref().map(str::trim) {
         Some("1") => true,
         Some("0") => false,
@@ -2739,6 +2829,10 @@ pub fn set_host_rdna1(on: bool) {
 
 /// Whether [`set_host_rdna1`] said the host GPU is AMD RDNA 1.
 pub(super) fn host_rdna1() -> bool {
+    #[cfg(feature = "spirv")]
+    if let Some(t) = super::vulkan::target() {
+        return t.rdna1;
+    }
     HOST_RDNA1.load(std::sync::atomic::Ordering::Relaxed)
 }
 
@@ -2770,6 +2864,10 @@ pub(super) fn folds_count_test(h: u64) -> bool {
         Some("1") => Some(true),
         _ => None,
     });
+    #[cfg(feature = "spirv")]
+    if let Some(t) = super::vulkan::target() {
+        return asked.unwrap_or(t.amd);
+    }
     asked.unwrap_or_else(|| HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed))
 }
 
@@ -2851,6 +2949,10 @@ thread_local! {
 /// structures in title memory, as PengVin does on RDNA 1 (its `ray_nodes.rs`, GPL-3.0). They
 /// find something only where those structures are built. Off by default.
 pub fn lowered_walks() -> bool {
+    #[cfg(feature = "spirv")]
+    if super::vulkan::on() {
+        return true;
+    }
     #[cfg(test)]
     if TEST_LOWERED_WALKS.get() {
         return true;
@@ -2869,6 +2971,10 @@ thread_local! {
 /// memory each lies in ([`Lower::structure_places`]): a node in one go (`intersect::bvh_read`), and what they load by
 /// address. Each of these reads looked in the directory and was a loop of the driver's own over the views of the wave's lanes.
 pub fn node_reads() -> bool {
+    #[cfg(feature = "spirv")]
+    if super::vulkan::on() {
+        return false;
+    }
     #[cfg(test)]
     if TEST_NODE_READS.get() {
         return true;
@@ -2884,8 +2990,9 @@ const STRUCTURE_READS: [u64; 1] = [0xf22a_76fc_b967_ee59];
 
 /// The other programs that walk the title's structures. What they load by address may be streamed memory, so of these only
 /// the nodes are read past the directory ([`node_walks`]): a node is of a structure whoever reads it. Sorted.
-const NODE_WALKS: [u64; 8] = [
+const NODE_WALKS: [u64; 9] = [
     0x0873_f80d_d84a_3c5c, // RaytraceShadows_Mixed
+    0x1782_9ac7_1aab_4e8d, // RTDistantShadowTraceTemporalUpsample4X32_Tiled
     0x3592_426e_3e91_42d8, // Primary_GatherVBuffer_WithFar
     0x36f0_4a4e_d0ad_1d9b, // GatherAlphaVBuffer_WithFar
     0x559d_9f01_84e1_5fe3, // TraceShadowRays_Checkerboard
@@ -2895,24 +3002,16 @@ const NODE_WALKS: [u64; 8] = [
     0xf607_780a_a8e5_02d0, // IrradianceCache_ShadowTrace_WithFar
 ];
 
-/// The one of [`NODE_WALKS`] that is left as it is unless its switch says `all`: on RDNA 1 AMD's compiler gives it 256
-/// registers instead of 144 with either change, so half the waves fit on the card at a time.
-const WALK_FULL: u64 = 0x6d7f_e774_5ab9_c6d8;
-
-/// Whether a switch of the walking programs holds for the one of hash `h`: `0` for none, `all` for [`WALK_FULL`] too.
-fn walk_switch(value: Option<&str>, h: u64) -> bool {
-    match value.map(str::trim) {
-        Some("0") => false,
-        Some("all") => true,
-        _ => h != WALK_FULL,
-    }
+/// Whether a switch of the walking programs is on: unless it is `0`.
+fn walk_switch(value: Option<&str>) -> bool {
+    value.is_none_or(|v| v.trim() != "0")
 }
 
 /// Whether the program of hash `h` is one of [`NODE_WALKS`] and reads its nodes past the directory: with
 /// [`node_reads`], as `LARP_NODE_WALKS` says ([`walk_switch`]).
 pub(super) fn node_walks(h: u64) -> bool {
     static VALUE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    node_reads() && NODE_WALKS.binary_search(&h).is_ok() && walk_switch(VALUE.get_or_init(|| std::env::var("LARP_NODE_WALKS").ok()).as_deref(), h)
+    node_reads() && NODE_WALKS.binary_search(&h).is_ok() && walk_switch(VALUE.get_or_init(|| std::env::var("LARP_NODE_WALKS").ok()).as_deref())
 }
 
 /// Whether the loads by address of the program of hash `h` that stand together share one look in the directory
@@ -2922,7 +3021,68 @@ pub(super) fn loads_together(h: u64) -> bool {
     static VALUE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     node_reads()
         && (NODE_WALKS.binary_search(&h).is_ok() || STRUCTURE_READS.contains(&h))
-        && walk_switch(VALUE.get_or_init(|| std::env::var("LARP_LOADS_TOGETHER").ok()).as_deref(), h)
+        && walk_switch(VALUE.get_or_init(|| std::env::var("LARP_LOADS_TOGETHER").ok()).as_deref())
+}
+
+/// Whether what the program of hash `h` reads by address of a node it has just tested comes from that test's read
+/// ([`super::by_hash::node_loads`]): the last 16 bytes of a triangle's or an instance's node, and an instance's matrix.
+/// Each of those was a look in the directory and a read more, behind the first. With [`node_walks`], as `LARP_NODE_ONCE`
+/// says ([`walk_switch`]).
+pub(super) fn node_once(h: u64) -> bool {
+    static VALUE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    super::by_hash::reads_nodes_again(h) && node_walks(h) && walk_switch(VALUE.get_or_init(|| std::env::var("LARP_NODE_ONCE").ok()).as_deref())
+}
+
+/// Whether the program of hash `h` reads what it loads by address past the directory, as its nodes: those that load nothing but the
+/// title's structures so ([`super::by_hash::loads_trees_only`]). With [`node_walks`], as `LARP_TREE_LOADS` says ([`walk_switch`]);
+/// with `all`, those not yet seen in play too.
+pub(super) fn tree_loads(h: u64) -> bool {
+    static VALUE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let value = VALUE.get_or_init(|| std::env::var("LARP_TREE_LOADS").ok()).as_deref();
+    super::by_hash::loads_trees_only(h, value.is_some_and(|v| v.trim() == "all")) && node_walks(h) && walk_switch(value)
+}
+
+/// Whether the program of hash `h` reads where the parts of title memory with the title's structures lie
+/// ([`Lower::structure_places`]) once at its start, not at each step of a walk: the reflections' rays, with [`node_once`]. (The
+/// other walking programs gain nothing by it.)
+fn parts_once(h: u64) -> bool {
+    h == 0x6d7f_e774_5ab9_c6d8 && node_once(h)
+}
+
+/// The furthest into a table a view may lie for [`one_place`].
+const TABLE_MOST: u32 = 1 << 20;
+
+/// Of a descriptor load `imm` bytes past its base register, of dword `first` of what it loads, from the table address `a`: the
+/// bytes from that register to the view, where the shift that makes an index of the address may be taken of the register
+/// alone. That needs a sum that does not run over the end of 32 bits. The table's own dword is 8 times the place of its list in
+/// a buffer of less than 512 MB (`larp-gpu` `tablespans`, the lists' scratch memory), so for every entry the host listed the
+/// address is below 2^32; and the register holds that dword plus a constant that is not negative, with nothing computed in
+/// it. (Else the plain way: a register 32 below its table would come out 2^29 off.)
+fn one_place(a: &Address, imm: u32, first: u8) -> Option<u32> {
+    let fixed = imm.checked_add(4 * u32::from(first))?;
+    let before = a.offset.wrapping_sub(imm);
+    (a.dynamic.is_none() && fixed % 32 == 0 && before % 32 == 0 && before <= TABLE_MOST && fixed <= TABLE_MOST).then_some(fixed)
+}
+
+#[test]
+fn a_table_has_one_place_only_where_no_sum_runs_over() {
+    let at = |offset: u32| Address { param: 0, offset, dynamic: None };
+    let index = |base: u32, fixed: u32| (base.wrapping_add(fixed) >> 5) << 2;
+    let whole = |base: u32, fixed: u32| ((base >> 5) << 2).wrapping_add(fixed / 8);
+    assert_eq!([(0, 0), (96, 96), (160, 32)].map(|(offset, imm)| one_place(&at(offset), imm, 0)), [Some(0), Some(96), Some(32)]);
+    // The register lies before its table, or the load does before its register: as asked by the sum.
+    assert_eq!([(0, 32), (0u32.wrapping_sub(64), 0)].map(|(offset, imm)| one_place(&at(offset), imm, 0)), [None; 2]);
+    assert_eq!([one_place(&at(0), 32u32.wrapping_neg(), 0), one_place(&at(16), 16, 0), one_place(&at(0), 0, 4)], [None; 3]);
+    assert!(index(32u32.wrapping_neg(), 32) == 0 && whole(32u32.wrapping_neg(), 32) == 1 << 29);
+    // The last list a buffer of 512 MB holds, 64 views long, by each of them and from a register further on.
+    let table = ((1u32 << 29) - 4 * 64) * 8;
+    for view in 0..64 {
+        for before in [0, 32, 32 * view] {
+            let fixed = 32 * view - before.min(32 * view);
+            let base = table + before.min(32 * view);
+            assert_eq!(index(base, fixed), whole(base, fixed));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2930,13 +3090,10 @@ mod walk_switch_test {
     use super::*;
 
     #[test]
-    fn the_walk_with_the_most_registers_is_changed_only_when_asked() {
-        assert!(NODE_WALKS.is_sorted() && NODE_WALKS.contains(&WALK_FULL));
-        for h in NODE_WALKS.into_iter().chain(STRUCTURE_READS) {
-            assert!(!walk_switch(Some("0"), h) && walk_switch(Some("all"), h));
-            assert_eq!(walk_switch(None, h), h != WALK_FULL);
-            assert_eq!(walk_switch(Some("1"), h), h != WALK_FULL);
-        }
+    fn the_walks_are_changed_unless_told() {
+        assert!(NODE_WALKS.is_sorted() && STRUCTURE_READS.iter().all(|h| !NODE_WALKS.contains(h)));
+        assert!(!walk_switch(Some(" 0 ")));
+        assert!([None, Some(""), Some("1"), Some("all")].into_iter().all(walk_switch));
     }
 }
 
@@ -2954,6 +3111,11 @@ pub(super) fn structure_reads_here() -> bool {
     node_reads() && STRUCTURE_READS.contains(&super::by_hash::current_hash())
 }
 
+/// Whether the program being emitted reads all it loads by address as the title's structures.
+fn structure_loads_here() -> bool {
+    structure_reads_here() || tree_loads(super::by_hash::current_hash())
+}
+
 static HOST_BARYCENTRICS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 /// Tells the translator whether the host GPU has barycentrics in pixel shaders
@@ -2967,6 +3129,10 @@ pub fn set_host_barycentrics(on: bool) {
 /// console's barycentrics or one vertex's value reads inputs of ours instead, which a
 /// geometry stage writes ([`super::barycentrics_gs`]).
 pub fn host_barycentrics() -> bool {
+    #[cfg(feature = "spirv")]
+    if super::vulkan::on() {
+        return true;
+    }
     static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let off = *OFF.get_or_init(|| std::env::var("LARP_BARYCENTRICS").is_ok_and(|v| v.trim() == "0"));
     !off && HOST_BARYCENTRICS.load(std::sync::atomic::Ordering::Relaxed)
@@ -3362,12 +3528,20 @@ pub fn host_uses_wave32() -> bool {
     if let Some(wave32) = TEST_HOST_WAVE32.get() {
         return wave32;
     }
+    #[cfg(feature = "spirv")]
+    if let Some(t) = super::vulkan::target() {
+        return FORCED_WAVE32.get() || t.widest_wave == 32;
+    }
     FORCED_WAVE32.get() || HOST_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed) == 32
 }
 
 /// Whether the host's widest wave is 32 lanes, whatever form the program at hand is lowered in
 /// ([`host_uses_wave32`] says that one): never on a card that also runs waves of 64.
 pub(super) fn host_widest_32() -> bool {
+    #[cfg(feature = "spirv")]
+    if let Some(t) = super::vulkan::target() {
+        return t.widest_wave == 32;
+    }
     #[cfg(test)]
     if let Some(wave32) = TEST_HOST_WAVE32.get() {
         return wave32;
@@ -3411,12 +3585,20 @@ thread_local! {
 /// too: a program may then also be translated with the forms for 32 lanes
 /// ([`with_forced_wave32`]).
 pub(super) fn host_runs_wave64() -> bool {
+    #[cfg(feature = "spirv")]
+    if let Some(t) = super::vulkan::target() {
+        return t.widest_wave == 64;
+    }
     HOST_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed) == 64
 }
 
 /// The widest waves the host runs, as [`set_host_max_wave`] was told (0: not told): part of
 /// what a translation was made with (the shader cache keys on it).
 pub fn host_max_wave() -> u32 {
+    #[cfg(feature = "spirv")]
+    if let Some(t) = super::vulkan::target() {
+        return t.widest_wave;
+    }
     HOST_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
@@ -3554,6 +3736,12 @@ fn input_packs(io: &StageIo, inputs: &[SigElement]) -> Vec<(u8, Option<u8>)> {
         .collect()
 }
 
+/// Where half `h` of the 16-bit pixel input `i` comes from, as in [`packed_half`]; one alone in its dword lies in the low half.
+#[cfg(feature = "spirv")]
+pub(super) fn input_half(io: &StageIo, inputs: &[SigElement], i: &crate::native::PsInput, h: u8) -> Option<(u8, u8)> {
+    if i.pack2 { packed_half(inputs, &input_packs(io, inputs), i.row, h) } else { h.is_multiple_of(2).then_some((i.row, h / 2)) }
+}
+
 /// Vertex or mesh outputs of 16-bit values (see [`Lower::half_outputs`]):
 /// a packed row's partner is the next 16-bit row of the signature that no
 /// output entry names, taken in row order.
@@ -3584,6 +3772,18 @@ fn half_outputs(io: &StageIo, outputs: &[SigElement]) -> HashMap<u8, (bool, Opti
             (o.row, (o.pack2, b.map(|i| free.remove(i))))
         })
         .collect()
+}
+
+/// Where half `h` of the parameter that begins with the 16-bit output row `row` comes from.
+#[cfg(feature = "spirv")]
+#[cfg(test)]
+pub(super) fn output_half(io: &StageIo, outputs: &[SigElement], row: u8, h: u8) -> Option<(u8, u8)> {
+    let halves = half_outputs(io, outputs);
+    let packs: Vec<(u8, Option<u8>)> = halves.iter().filter(|(_, p)| p.0).map(|(&r, p)| (r, p.1)).collect();
+    match halves.get(&row)? {
+        (true, _) => packed_half(outputs, &packs, row, h),
+        (false, _) => (h.is_multiple_of(2) && outputs.iter().any(|e| e.row == Some(row.into()) && (e.col..e.col + e.cols).contains(&(h / 2)))).then_some((row, h / 2)),
+    }
 }
 
 /// The 16-bit per-vertex outputs a mesh program exports as the two halves of one dword, or
@@ -4102,6 +4302,7 @@ impl<'a> Lower<'a> {
             strides: HashMap::new(),
             shifts: HashMap::new(),
             constants: HashMap::new(),
+            list_bases: HashMap::new(),
             edges: HashMap::new(),
             exported: vec![false; p.blocks.len()],
             rpo: vec![usize::MAX; p.blocks.len()],
@@ -4155,6 +4356,10 @@ impl<'a> Lower<'a> {
             },
             mask_ok: false,
             ballots: HashMap::new(),
+            #[cfg(feature = "spirv")]
+            vk: vulkan::State::default(),
+            #[cfg(feature = "spirv")]
+            fetched: stages::Fetched::new(),
             balloting: HashSet::new(),
             def_block: p
                 .blocks
@@ -4212,6 +4417,7 @@ impl<'a> Lower<'a> {
             span: None,
             live_guards: HashMap::new(),
             joined: HashMap::new(),
+            parts: None,
             unseen_old: HashSet::new(),
             round16: round16(p),
             mode16: Some(0),
@@ -4308,6 +4514,10 @@ impl<'a> Lower<'a> {
             unreachable!()
         };
         let name = inst.name();
+        #[cfg(feature = "spirv")]
+        if super::vulkan::on() && !self.vk_code((b, i)) {
+            return self.vk_flat(inst, b, i);
+        }
         if self.scalar.get(&(b, i)).is_some_and(|a| a.param == MEMORY) {
             return self.memory_flat(inst, b, i);
         }
@@ -4899,11 +5109,7 @@ impl<'a> Lower<'a> {
         // write by the thread's number: past the end, over what lies behind. So the threads
         // leave before the first ballot, load or store. None of the four has a group barrier.
         // Never do this to arbitrary compute code. (0: a dispatch by groups, all threads run.)
-        if matches!(
-            super::by_hash::current_hash(),
-            0xcaa7_8b8c_a62b_c3d6 | 0x2891_8b71_50a7_aad5 | 0x4ddd_6f97_02fa_b2a7 | 0x5062_bc7a_48e8_42f8
-        ) && lowered_walks()
-        {
+        if super::light::BUILDER_BY_THREADS.contains(&super::by_hash::current_hash()) && lowered_walks() {
             let entry = self.s.entry;
             let count = self.host_word(RootType::Other(super::shader::USER_BOX_THREADS), 0, 0);
             let x = self.s.m.i32(0);
@@ -4926,6 +5132,14 @@ impl<'a> Lower<'a> {
         if self.s.pixel && QUAD_MASK.get() {
             let position = self.s.inputs.iter().position(|e| e.kind == 3).expect("declared in `Lower::new`");
             let mask = self.host_word(RootType::Other(super::shader::USER_QUAD_MASK), 0, 0);
+            // (Vulkan's word has the pixels a draw hides: none without a mask.)
+            #[cfg(feature = "spirv")]
+            let mask = if super::vulkan::on() {
+                let all = self.s.m.i32(0xF);
+                self.s.m.bin(self.s.entry, Bin::Xor, mask, all)
+            } else {
+                mask
+            };
             let entry = self.s.entry;
             self.s.kill_by_quad_mask(entry, position, mask);
         }
@@ -5135,6 +5349,10 @@ impl<'a> Lower<'a> {
             Input::InstanceId => (2, 0),
             Input::Position(c) => (3, c),
             Input::Attribute { row, channel } => {
+                #[cfg(feature = "spirv")]
+                if super::vulkan::on() {
+                    return self.vk_attribute(row, channel);
+                }
                 return match self.find_input(row, channel) {
                     Some((id, col)) => self.load_input(id, col),
                     None => Val::Missing("a vertex input the signature lacks"),
@@ -5230,6 +5448,11 @@ impl<'a> Lower<'a> {
     /// number in x alone, with room for a dword of the host's among its user data
     /// (the host's root signature holds 64 dwords, views included).
     fn one_dimensional(&self) -> bool {
+        // (Vulkan's dispatches have a first group of their own.)
+        #[cfg(feature = "spirv")]
+        if super::vulkan::on() {
+            return false;
+        }
         const MOST: u32 = 20;
         let reads = |c| self.x.io.inputs.iter().any(|i| i.1 == Input::GroupId(c));
         let words = self.x.native.layout.iter().map(|e| u32::from(e.user_data) + e.sgprs).max().unwrap_or(0);
@@ -5517,6 +5740,10 @@ impl<'a> Lower<'a> {
 
     /// A user-data dword: a root parameter's value.
     fn user(&mut self, param: usize, dword: u32) -> Val {
+        #[cfg(feature = "spirv")]
+        if super::vulkan::on() {
+            return self.vk_user(param, dword);
+        }
         let rp = self.x.native.layout[param];
         match rp.root {
             RootType::ResourceHeap | RootType::SamplerHeap => return Val::I32(self.s.m.i32(0)),
@@ -5554,6 +5781,10 @@ impl<'a> Lower<'a> {
     /// computes when it binds (`root` says what, an `Other` code of
     /// `shader.rs`), placed after the layout's own dwords.
     fn host_word(&mut self, root: RootType, slot: u8, dword: u32) -> V {
+        #[cfg(feature = "spirv")]
+        if super::vulkan::on() {
+            return self.vk_host_word(root);
+        }
         let known = self
             .user_reads
             .values()
@@ -5719,6 +5950,10 @@ impl<'a> Lower<'a> {
         if off == 0 {
             return (lo, hi);
         }
+        #[cfg(feature = "spirv")]
+        if super::vulkan::on() {
+            return self.vk_address_plus(lo, hi, off);
+        }
         let c = self.cur;
         let i32t = self.s.t.i32;
         let k = self.s.m.i32(off as u32);
@@ -5741,6 +5976,10 @@ impl<'a> Lower<'a> {
     /// number is left for the host, for lanes that run (`guard`). Ends in a
     /// block of its own (`self.cur`), after the note.
     fn memory(&mut self, lo: V, hi: V, guard: Option<V>) -> (V, V) {
+        #[cfg(feature = "spirv")]
+        if super::vulkan::on() {
+            return self.vk_memory(lo, hi);
+        }
         let (slot, start) = self.memory_slot(lo, hi, guard);
         let c = self.cur;
         let h = self.s.heap_handle(c, slot, false, true, (11 | 0x1000, 0));
@@ -5837,11 +6076,22 @@ impl<'a> Lower<'a> {
         let directory = self.s.root_srv_handle(SLOT_MEMORY);
         let base = self.host_word(RootType::Other(USER_MEMORY_BASE), 0, 0);
         let (iu, both, align) = (self.s.m.undef(self.s.t.i32), self.s.m.i8(3), self.s.m.i32(4));
+        let once = parts_once(super::by_hash::current_hash());
+        let parts = self.parts.filter(|_| once).unwrap_or_else(|| {
+            let at_start = if once { self.s.entry } else { c };
+            self.cur = at_start;
+            let parts = std::array::from_fn(|part| {
+                let at = self.s.m.i32(8 * (MEMORY_PARTS + part as u32));
+                let e = self.s.op(at_start, "rawBufferLoad.f32", Attr::ReadOnly, res, 139, &[directory, at, iu, both, align]);
+                let (first, pages) = (self.s.m.extract(at_start, e, 0), self.s.m.extract(at_start, e, 1));
+                (self.as_int(first), self.as_int(pages))
+            });
+            self.cur = c;
+            parts
+        });
+        self.parts = Some(parts);
         std::array::from_fn(|part| {
-            let at = self.s.m.i32(8 * (MEMORY_PARTS + part as u32));
-            let e = self.s.op(c, "rawBufferLoad.f32", Attr::ReadOnly, res, 139, &[directory, at, iu, both, align]);
-            let (first, pages) = (self.s.m.extract(c, e, 0), self.s.m.extract(c, e, 1));
-            let (first, pages) = (self.as_int(first), self.as_int(pages));
+            let (first, pages) = parts[part];
             let from = self.s.m.bin(c, Bin::Sub, page, first);
             let there = self.s.m.cmp(c, pred::IULT, from, pages);
             let byte = self.s.m.bin(c, Bin::Shl, from, k16);
@@ -5881,6 +6131,10 @@ impl<'a> Lower<'a> {
         let mut out = vec![(i, first, n)];
         let (mut low, mut end) = (first, first + 4 * i32::from(n));
         for k in i + 1..insts.len() {
+            // (Read already.)
+            if self.joined.contains_key(&(b, k)) {
+                continue;
+            }
             let name = insts[k].name();
             if name.contains("store") || name.contains("atomic") || name.starts_with("ds_") || name.contains("barrier") || name.contains("sendmsg") {
                 break;
@@ -5952,7 +6206,7 @@ impl<'a> Lower<'a> {
         let (lo, hi) = self.address_plus(base.0, base.1, low);
         let join = self.s.m.new_block();
         let mut ways = Vec::with_capacity(4);
-        if structure_reads_here() && !self.x.res.bvh.is_empty() {
+        if structure_loads_here() && !self.x.res.bvh.is_empty() {
             for (h, byte, there) in self.structure_places(lo, hi) {
                 let [mine, other] = std::array::from_fn(|_| self.s.m.new_block());
                 self.s.m.terminate(self.cur, Term::CondBr(there, mine, other));
@@ -6057,6 +6311,13 @@ impl<'a> Lower<'a> {
         let example = self.s.m.select(c, broken, transform, offending);
         let invalid = self.s.m.cmp(c, pred::NE, example, zero);
         let bad = self.s.m.bin(c, Bin::Or, invalid, empty);
+        // (Nobody reads the count below on a Vulkan card.)
+        #[cfg(feature = "spirv")]
+        if super::vulkan::on() {
+            let reject = self.end_guarded(gate, &[(bad, no)])[0];
+            self.hide_instance(words, reject);
+            return;
+        }
         // Count rejected instances. Only the first lane writes its example.
         let faults = self.s.root_uav_handle(super::shader::SLOT_FAULTS);
         let note = self.begin_guarded(Some(bad));
@@ -6079,6 +6340,17 @@ impl<'a> Lower<'a> {
         words[3] = self.s.m.select(self.cur, reject, zero, hi);
     }
 
+    /// The instance with the words `words` is seen by no ray and has no tree where `reject` holds: what
+    /// [`Self::check_instance_box`] does with one.
+    #[cfg(feature = "spirv")]
+    fn hide_instance(&mut self, words: &mut [V], reject: V) {
+        let (none, id) = (self.s.m.i32(0), self.s.m.i32(0x00ff_ffff));
+        let hidden = self.s.m.bin(self.cur, Bin::And, words[0], id);
+        for (word, to) in [(0, hidden), (2, none), (3, none)] {
+            words[word] = self.s.m.select(self.cur, reject, to, words[word]);
+        }
+    }
+
     /// `global_load_*`, `global_store_*` and `global_atomic_*` on title
     /// memory by address (`resource::MEMORY`): the address is the VGPR
     /// pair, each lane its own.
@@ -6095,6 +6367,8 @@ impl<'a> Lower<'a> {
         else {
             unreachable!()
         };
+        #[cfg(feature = "spirv")]
+        let saddr = if super::vulkan::on() { &None } else { saddr };
         if *lds || !matches!(saddr, None | Some(Operand::Scalar { code: NULL, .. })) {
             return Err("a global address with a scalar base");
         }
@@ -6105,6 +6379,8 @@ impl<'a> Lower<'a> {
             let v = inst.read(Reg::V(areg + k)).ok_or("a global address")?;
             l.i32_of(v)
         };
+        #[cfg(feature = "spirv")]
+        let word = |l: &mut Self, k: u8| if super::vulkan::on() { l.vk_flat_word(inst, k) } else { word(l, k) };
         if let Some(words) = self.joined.remove(&(b, i)) {
             let Some(Operand::Vector { reg, .. }) = *dst else {
                 return Err("a global load result");
@@ -6148,7 +6424,7 @@ impl<'a> Lower<'a> {
                     })
                     .collect()
             };
-            if structure_reads_here() && !self.x.res.bvh.is_empty() {
+            if structure_loads_here() && !self.x.res.bvh.is_empty() {
                 // By the part it lies in; in neither, by the directory.
                 let zero = self.s.m.i32(0);
                 let gate = self.begin_guarded(guard);
@@ -6787,6 +7063,10 @@ impl<'a> Lower<'a> {
     /// to a zero either way); an overflow is infinity to nearest, the largest half toward
     /// zero; a NaN keeps the top of its payload, quieted (as RDNA2 converts).
     fn f16_bits(&mut self, f: V, rtz: bool) -> V {
+        #[cfg(feature = "spirv")]
+        if let Some(bits) = self.vk_half_of(f, rtz) {
+            return bits;
+        }
         let how = super::host_half_convert(rtz);
         if how != super::half_check::CardHalf::Off {
             let (c, x) = (self.cur, self.as_int(f));
@@ -8242,6 +8522,11 @@ impl<'a> Lower<'a> {
     /// ([`with_mesh_records`]) the record's first two dwords.
     fn mesh_counts_out(&mut self, block: usize, v: V, p: V) {
         if self.records.is_some() {
+            // (Vulkan's tell the draw, not the record: `mesh_records::stream::count`.)
+            #[cfg(feature = "spirv")]
+            if super::vulkan::on() {
+                return;
+            }
             let at = self.s.m.i32(0);
             self.record_store(block, at, &[v, p]);
             return;
@@ -8266,6 +8551,10 @@ impl<'a> Lower<'a> {
             let shifted = self.s.m.bin(block, Bin::Shl, i, by);
             packed = self.s.m.bin(block, Bin::Or, packed, shifted);
         }
+        #[cfg(feature = "spirv")]
+        if super::vulkan::on() {
+            return self.vk_record_store(true, prim, vec![(0, packed)]);
+        }
         let at = self.s.m.bin(block, Bin::Add, first, prim);
         self.record_store(block, at, &[packed]);
         if self.writes_indices() {
@@ -8280,6 +8569,10 @@ impl<'a> Lower<'a> {
     /// count), and every primitive of them is written (culled first, at the program's start:
     /// not so with `LARP_MESH_COUNTS=exact`, whose primitives past the count stay unwritten).
     fn writes_indices(&self) -> bool {
+        #[cfg(feature = "spirv")]
+        if super::vulkan::on() {
+            return false;
+        }
         let (Some(Ok(layout)), Some(mesh)) = (&self.records, self.s.mesh) else {
             return false;
         };
@@ -8348,12 +8641,21 @@ impl<'a> Lower<'a> {
         let el = if primitive { &self.s.prims[id] } else { &self.s.outputs[id] };
         let row = el.row.ok_or("mesh records: an output without a register")?;
         let component = super::mesh_records::MeshRecordLayout::component(row, el.col + col);
+        if !primitive && layout.leaves_out(component) {
+            // Nobody reads it (`mesh_records::with_records_keep`).
+            return Ok(());
+        }
         // Only declared components have a plane; this layout was built from these very
         // outputs, so one without is a signature the record cannot hold.
         // (halves that share a plane go by [`Self::record_halves`])
         let Some((plane, None)) = layout.place_of(primitive, component) else {
             return Err("mesh records: an output its signature does not declare");
         };
+        #[cfg(feature = "spirv")]
+        if super::vulkan::on() {
+            self.vk_record_keep(primitive, plane, x);
+            return Ok(());
+        }
         // Component-major, so neighbouring threads store side by side.
         let (first, count) = layout.plane(primitive);
         let plane = self.s.m.i32(first + plane * count);
@@ -10478,6 +10780,10 @@ impl<'a> Lower<'a> {
         if let Some(a) = self.scalar.get(&site).copied().filter(|a| a.param == CODE) {
             return self.code_smem(inst, a);
         }
+        #[cfg(feature = "spirv")]
+        if super::vulkan::on() {
+            return self.vk_smem(inst, site);
+        }
         if self.scalar.get(&site).is_some_and(|a| a.param == MEMORY) {
             return self.memory_smem(inst);
         }
@@ -11134,6 +11440,22 @@ impl<'a> Lower<'a> {
             // `x * (2^n - 1)` back to the code (a material index in a vertex
             // colour's alpha). (VIctory da82e444, by cool_fox 9a6c829d6.)
             let x = match numeric {
+                Numeric::Unorm if w <= 16 && super::norm_short() => {
+                    let f = self.s.m.cast(c, Cast::UiToFp, field, f32t);
+                    let q = self.short_quotient(f, w);
+                    float(self, q)
+                }
+                // (A signed width of 17 has a magnitude of 16 bits.)
+                Numeric::Snorm if w <= 17 && super::norm_short() => {
+                    let s = signed(self);
+                    let f = self.s.m.cast(c, Cast::SiToFp, s, f32t);
+                    let q = self.short_quotient(f, w - 1);
+                    // The lowest code is -1.0, as the one above it.
+                    let minus_one = self.s.m.f32((-1.0f32).to_bits());
+                    let below = self.s.m.cmp(c, pred::OLT, q, minus_one);
+                    let q = self.s.m.select(c, below, minus_one, q);
+                    float(self, q)
+                }
                 Numeric::Unorm => {
                     let top = (1u64 << w) - 1;
                     let q = if w <= 16 {
@@ -11215,6 +11537,16 @@ impl<'a> Lower<'a> {
         }
         out.truncate(channels as usize);
         Ok(out)
+    }
+
+    /// `a / (2^w - 1)` of a code `a` already a float, as [`norm_parts`] says.
+    fn short_quotient(&mut self, a: V, w: u32) -> V {
+        let c = self.cur;
+        let (first, second) = super::norm_parts(w);
+        let (first, second) = (self.s.m.f32(first.to_bits()), self.s.m.f32(second.to_bits()));
+        let x = self.s.m.bin(c, Bin::Mul, a, first);
+        let y = self.s.m.bin(c, Bin::Mul, a, second);
+        self.s.m.bin(c, Bin::Add, x, y)
     }
 
     /// The bits of the float nearest to `a / d`, `d = 2^w - 1`, for codes
@@ -11382,6 +11714,10 @@ impl<'a> Lower<'a> {
     /// with a spilled user-data table (the others keep the views they
     /// have).
     fn root_bias(&mut self, param: usize) -> Option<V> {
+        #[cfg(feature = "spirv")]
+        if super::vulkan::on() {
+            return None;
+        }
         use super::shader::USER_VIEW_BIAS;
         let rp = *self.x.native.layout.get(param)?;
         if rp.root != RootType::Descriptor {
@@ -11488,6 +11824,8 @@ impl<'a> Lower<'a> {
         sampler: bool,
         props: (u32, u32),
     ) -> Result<V, Why> {
+        #[cfg(feature = "spirv")]
+        let props = self.vk_props(src, sampler, props)?;
         match src {
             Source::Loaded { load, first } => {
                 let key = (self.cur, *load, *first, sampler, props);
@@ -11704,6 +12042,10 @@ impl<'a> Lower<'a> {
     /// may name of a table is noted for the host
     /// ([`super::HostShader::slot_views`]).
     fn listed(&mut self, src: &Source, index: V, sampler: bool, props: (u32, u32)) -> V {
+        #[cfg(feature = "spirv")]
+        if super::vulkan::on() {
+            return index;
+        }
         if sampler {
             return index;
         }
@@ -12064,6 +12406,10 @@ impl<'a> Lower<'a> {
     /// [`Self::slot_stride`] reads the host's table (`None`: a view the
     /// program does not pick from the heap).
     fn integer_view(&mut self, src: &Source) -> Result<Option<(V, V)>, Why> {
+        #[cfg(feature = "spirv")]
+        if super::vulkan::on() {
+            return self.vk_integer_view();
+        }
         let Some(word) = self.slot_word(src)? else {
             return Ok(None);
         };
@@ -12108,6 +12454,10 @@ impl<'a> Lower<'a> {
     /// picks it from the view heap: its stride and kind
     /// ([`super::shader::SLOT_STRIDES`]), in the current block.
     fn slot_word(&mut self, src: &Source) -> Result<Option<V>, Why> {
+        #[cfg(feature = "spirv")]
+        if super::vulkan::on() {
+            return Ok(None);
+        }
         let Source::Loaded { load, first } = src else {
             return Ok(None);
         };
@@ -12157,6 +12507,10 @@ impl<'a> Lower<'a> {
     /// for root views (their bias is [`Self::root_bias`]) and constant
     /// descriptors.
     fn view_shift(&mut self, src: &Source) -> Result<Option<V>, Why> {
+        #[cfg(feature = "spirv")]
+        if super::vulkan::on() {
+            return Ok(None);
+        }
         let index = match src {
             Source::Built { .. } | Source::Constant(_) => return Ok(None),
             Source::Loaded { load, first } => {
@@ -12408,6 +12762,16 @@ impl<'a> Lower<'a> {
         };
         let c = self.cur;
         let base = li.read(Reg::S(code)).ok_or("a descriptor load")?;
+        if root == RootType::Table
+            && !sampler
+            && matches!(soffset, Operand::Scalar { code: NULL, .. })
+            && let Some(fixed) = one_place(&a, *offset as u32, first)
+            && super::list_base_of(super::by_hash::current_hash())
+        {
+            let base = self.i32_of(base)?;
+            let byte = self.list_byte(base, fixed);
+            return Ok(self.list_word(byte));
+        }
         let mut addr = self.i32_of(base)?;
         let k = self
             .s
@@ -12421,6 +12785,45 @@ impl<'a> Lower<'a> {
         Ok(self.heap_slot(root, addr, sampler))
     }
 
+    /// The byte in the stage's lists of the word for the view `fixed` bytes past `base` in a table ([`one_place`]): the
+    /// table's own place is worked out once a block, and each view is a constant past it.
+    fn list_byte(&mut self, base: V, fixed: u32) -> V {
+        let c = self.cur;
+        let first = match self.list_bases.get(&(c, base)) {
+            Some(&v) => v,
+            None => {
+                let (five, two) = (self.s.m.i32(5), self.s.m.i32(2));
+                let index = self.s.m.bin(c, Bin::LShr, base, five);
+                let v = self.s.m.bin(c, Bin::Shl, index, two);
+                self.list_bases.insert((c, base), v);
+                v
+            }
+        };
+        if fixed == 0 {
+            return first;
+        }
+        let k = self.s.m.i32(fixed / 8);
+        self.s.m.bin(c, Bin::Add, first, k)
+    }
+
+    /// The word at `byte` of the stage's lists ([`super::shader::SLOT_TABLES`]), in the current block.
+    fn list_word(&mut self, byte: V) -> V {
+        let h = self.s.root_srv_handle(super::shader::SLOT_TABLES);
+        let iu = self.s.m.undef(self.s.t.i32);
+        let mask = self.s.m.i8(1);
+        let align = self.s.m.i32(4);
+        let r = self.s.op(
+            self.cur,
+            "rawBufferLoad.f32",
+            Attr::ReadOnly,
+            self.s.t.res_ret,
+            139,
+            &[h, byte, iu, mask, align],
+        );
+        let f = self.s.m.extract(self.cur, r, 0);
+        self.as_int(f)
+    }
+
     /// The heap index of the descriptor at byte `addr` of what a root
     /// parameter of type `root` points at, in the current block: `addr`
     /// over the descriptor size. A view table's descriptor is the slot in
@@ -12429,6 +12832,10 @@ impl<'a> Lower<'a> {
     /// into the view heap stops at the end of the title's slots
     /// ([`super::shader::view_title_limit`], a null slot).
     fn heap_slot(&mut self, root: RootType, addr: V, sampler: bool) -> V {
+        #[cfg(feature = "spirv")]
+        if super::vulkan::on() {
+            return self.vk_slot(addr, sampler);
+        }
         let c = self.cur;
         let shift = self.s.m.i32(if sampler { 4 } else { 5 });
         let index = self.s.m.bin(c, Bin::LShr, addr, shift);
@@ -12440,20 +12847,7 @@ impl<'a> Lower<'a> {
             RootType::Table => {
                 let two = self.s.m.i32(2);
                 let byte = self.s.m.bin(c, Bin::Shl, index, two);
-                let h = self.s.root_srv_handle(super::shader::SLOT_TABLES);
-                let iu = self.s.m.undef(i32t);
-                let mask = self.s.m.i8(1);
-                let align = self.s.m.i32(4);
-                let r = self.s.op(
-                    c,
-                    "rawBufferLoad.f32",
-                    Attr::ReadOnly,
-                    self.s.t.res_ret,
-                    139,
-                    &[h, byte, iu, mask, align],
-                );
-                let f = self.s.m.extract(c, r, 0);
-                self.as_int(f)
+                self.list_word(byte)
             }
             RootType::ResourceHeap => match super::shader::view_title_limit() {
                 _ if self.s.pixel && !super::shader::ps_view_clamp() => index,
@@ -13933,12 +14327,7 @@ impl<'a> Lower<'a> {
                 let t = self.half_op(36, &[a, b]);
                 self.half_op(36, &[t, d])
             }
-            ("med3", &[a, b, d]) => {
-                let lo = self.half_op(36, &[a, b]);
-                let hi = self.half_op(35, &[a, b]);
-                let t = self.half_op(36, &[hi, d]);
-                self.half_op(35, &[lo, t])
-            }
+            ("med3", &[a, b, d]) => half_med3(&mut self.s, c, [a, b, d]),
             _ => return None,
         };
         Some(if clamp { self.half_op(7, &[r]) } else { r })
@@ -13955,13 +14344,14 @@ impl<'a> Lower<'a> {
             return Err("a 16-bit result outside a VGPR");
         };
         let mut high = v.opsel >> 3 & 1 != 0;
-        // SDWA: the word written, the other one kept (preserve) or zero
-        // (pad; a sign extension above the high word adds nothing).
-        let mut keep = true;
+        // SDWA: the word written, the other one kept (preserve), zero (pad) or, above the low
+        // word, its sign (sext; above the high word that adds nothing).
+        let (mut keep, mut sext) = (true, false);
         if let Some(sd) = v.sdwa {
             match (sd.dst_sel, sd.dst_unused) {
                 (4, 2) => {}
                 (5, 2) => high = true,
+                (4, 1) => (keep, sext) = (false, true),
                 (4 | 6, _) => keep = false,
                 (5, _) => (high, keep) = (true, false),
                 _ => return Err("an SDWA destination of a 16-bit operation"),
@@ -13978,6 +14368,9 @@ impl<'a> Lower<'a> {
             let o = self.s.m.bin(c, Bin::And, old, low);
             let x = self.s.m.bin(c, Bin::Shl, x, k16);
             self.s.m.bin(c, Bin::Or, o, x)
+        } else if sext {
+            let x = self.s.m.bin(c, Bin::Shl, x, k16);
+            self.s.m.bin(c, Bin::AShr, x, k16)
         } else {
             let keep = self.s.m.i32(0xFFFF_0000);
             let o = self.s.m.bin(c, Bin::And, old, keep);
@@ -14119,6 +14512,14 @@ impl<'a> Lower<'a> {
                     self.half_hsrc(inst, 2)?
                 };
                 xs.push(acc);
+            }
+            if short == "med3"
+                && let Some((x, [low, high])) = half_limits(v)
+            {
+                let t = half_between(&mut self.s, c, xs[x], [xs[low], xs[high]]);
+                let t = if v.clamp { self.half_op(7, &[t]) } else { t };
+                let bits = self.half_bits(t);
+                return self.write_half(inst, bits, guard);
             }
             if let Some(r) = self.half_math(short, &xs, v.clamp) {
                 let bits = self.half_bits(r);
@@ -15693,6 +16094,8 @@ impl<'a> Lower<'a> {
         let iu = self.s.m.undef(self.s.t.i32);
         // A gather at a named level, done as four texel reads (below).
         let mut gathered: Option<[V; 4]> = None;
+        // Whether a ray was sent for the texel, where the load is to ask (`by_hash::asks_ray_at`).
+        let mut sent = None;
         // The results to take the channels from: one, or one per sampler a branch chooses
         // between, with the number of the chosen one (`chosen_samplers`).
         let mut chosen = None;
@@ -16180,6 +16583,9 @@ impl<'a> Lower<'a> {
             let mut args = vec![h, mip];
             args.extend(&cs);
             args.extend([iu, iu, iu]);
+            if let Some(asks) = super::by_hash::asks_ray_at(inst.machine.offset) {
+                sent = Some(self.ray_sent(asks, &args)?);
+            }
             if int_load {
                 let i32t = self.s.t.i32;
                 let ret = self.s.m.named_struct("dx.types.ResRet.i32", vec![i32t; 5]);
@@ -16222,6 +16628,13 @@ impl<'a> Lower<'a> {
                     x
                 }
             };
+            let x = match sent {
+                Some(sent) => {
+                    let black = if int_load { self.s.m.i32(0) } else { self.s.m.f32(0) };
+                    self.s.m.select(c, sent, x, black)
+                }
+                None => x,
+            };
             xs.push(if *d16 {
                 // shortcut: d16 results are taken as floats, rounded to nearest even by
                 // the memory unit (not by MODE, untested); integer formats would keep 16 bits.
@@ -16250,6 +16663,25 @@ impl<'a> Lower<'a> {
             self.write(inst, Reg::V(reg + k as u8), x, guard);
         }
         Ok(())
+    }
+
+    /// Whether a ray was sent for the texel that `colour`, the operands of a load of the rays' colours, names: the word of that
+    /// texel in the picture the program's load at `asks` reads is not all ones.
+    fn ray_sent(&mut self, asks: usize, colour: &[V]) -> Result<V, Why> {
+        let (site, words) = self
+            .descriptors
+            .iter()
+            .filter(|((site, sampler), _)| !sampler && self.x.p.blocks[site.0].insts[site.1].machine.offset == asks)
+            .map(|(&(site, _), &source)| (site, source))
+            .min_by_key(|(site, _)| *site)
+            .ok_or("the picture of the rays' words")?;
+        let mut args = colour.to_vec();
+        args[0] = self.handle(site, words, false, (2, 0x405))?;
+        let ret = self.s.m.named_struct("dx.types.ResRet.i32", vec![self.s.t.i32; 5]);
+        let word = self.s.op(self.cur, "textureLoad.i32", Attr::ReadOnly, ret, 66, &args);
+        let word = self.s.m.extract(self.cur, word, 0);
+        let none = self.s.m.i32(u32::MAX);
+        Ok(self.s.m.cmp(self.cur, pred::NE, word, none))
     }
 
     /// Whether `inst` is an `image_load`/`image_load_mip` (non-d16) whose
@@ -16422,6 +16854,10 @@ impl<'a> Lower<'a> {
         }
         if *lds || *tfe {
             return Err("a buffer access to LDS or with tfe");
+        }
+        #[cfg(feature = "spirv")]
+        if super::vulkan::on() && let Some(done) = self.vk_buffer(inst, b, i)? {
+            return Ok(done);
         }
         if format.is_some() && !name.starts_with("tbuffer_load_format_") {
             return Err(name);
@@ -17286,6 +17722,9 @@ impl<'a> Lower<'a> {
                     shared[at].1[usize::from(upper)] = Some((x, high));
                     continue;
                 }
+                if !primitive && layout.leaves_out(component) {
+                    continue;
+                }
             }
             if let Some(high) = half {
                 // An f16 half, declared a 32-bit float on the host.
@@ -17342,6 +17781,8 @@ impl<'a> Lower<'a> {
         for (plane, halves) in shared {
             self.record_halves(primitive, plane, halves);
         }
+        #[cfg(feature = "spirv")]
+        self.vk_record_kept(primitive);
         self.end_guarded(at, &[]);
         Ok(())
     }
@@ -17350,6 +17791,10 @@ impl<'a> Lower<'a> {
     /// dword and which half of it, the bits as they are. One the export lacks keeps what this
     /// lane, the only one to write its vertex, put there before.
     fn record_halves(&mut self, primitive: bool, plane: u32, halves: [Option<(V, bool)>; 2]) {
+        #[cfg(feature = "spirv")]
+        if super::vulkan::on() {
+            return self.vk_record_halves(primitive, plane, halves);
+        }
         let (c, index) = (self.cur, self.mesh_thread());
         let Some(Ok(layout)) = &self.records else { unreachable!("records without a layout") };
         let (first, count) = layout.plane(primitive);
@@ -17422,6 +17867,10 @@ impl<'a> Lower<'a> {
         }
         let indices = indices.map(|i| self.s.m.select(c, culled, z, i));
         self.mesh_indices_out(c, flat, indices);
+        #[cfg(feature = "spirv")]
+        if super::vulkan::on() && self.records.is_some() {
+            self.cur = super::mesh_records::stream::count(&mut self.s, c, flat, culled);
+        }
         self.end_guarded(at, &[]);
         Ok(())
     }
@@ -19897,6 +20346,94 @@ mod round_limit_tests {
         for (pixel, vertices) in [(true, false), (false, true), (false, false)] {
             assert_eq!(rounds_of(LOOP_LIMIT, pixel, vertices, true), 4096);
             assert_eq!(rounds_of(64, pixel, vertices, true), 64);
+        }
+    }
+}
+
+#[cfg(test)]
+mod half_med3_tests {
+    use super::super::bitcode::{Cast, Term};
+    use super::super::shader::Shader;
+    use super::{Attr, V, half_between, half_limits, half_med3};
+
+    /// What [`half_med3`] gives for the halves with bits `x`.
+    fn median(x: [u16; 3]) -> u16 {
+        of(x, half_med3)
+    }
+
+    /// What `make` gives for the halves with bits `x`.
+    fn of(x: [u16; 3], make: impl Fn(&mut Shader, usize, [V; 3]) -> V) -> u16 {
+        let mut s = Shader::new(false);
+        let e = s.entry;
+        let (half, i16t) = (s.m.half(), s.m.int(16));
+        let halves: [V; 3] = std::array::from_fn(|k| {
+            let k = s.m.i32(k as u32);
+            let bits = s.op(e, "threadId.i32", Attr::ReadNone, s.t.i32, 93, &[k]);
+            let bits = s.m.cast(e, Cast::Trunc, bits, i16t);
+            s.m.cast(e, Cast::Bitcast, bits, half)
+        });
+        let r = make(&mut s, e, halves);
+        let r = s.m.cast(e, Cast::Bitcast, r, i16t);
+        let r = s.m.cast(e, Cast::ZExt, r, s.t.i32);
+        s.op(e, "test.out", Attr::NoUnwind, s.t.void, 0, &[r]);
+        s.m.terminate(e, Term::Ret);
+        let out = std::cell::Cell::new(None);
+        s.m.trace(1, 1, &|name, args| {
+            if name == "test.out" {
+                out.set(Some(args[0] as u16));
+            }
+            name.starts_with("threadId").then(|| u64::from(x[args[0] as usize]))
+        });
+        out.get().expect("a result")
+    }
+
+    /// `v_med3_f16 v18, v18, -1.0, 1.0`, the only form the game has it in, and the same with the constants
+    /// in other places: kept between them is the median, a NaN and the ends too.
+    #[test]
+    fn a_median_with_two_constants_is_the_third_kept_between_them() {
+        let limits = |second: u32| {
+            let mut code = vec![0xD757_0012u32, second, 0xBF81_0000];
+            let bytes: Vec<u8> = code.drain(..).flat_map(u32::to_le_bytes).collect();
+            let all = crate::gfx10::decode(&bytes).expect("decodes");
+            let crate::gfx10::Fields::Valu(v) = all[0].fields(false) else { panic!("{:?}", all[0]) };
+            half_limits(&v)
+        };
+        let word = |a: u32, b: u32, c: u32| a | b << 9 | c << 18;
+        let (v18, one, minus) = (256 + 18, 242, 243);
+        assert_eq!(limits(0x03C9_E712), Some((0, [1, 2])));
+        assert_eq!(limits(word(v18, one, minus)), Some((0, [2, 1])));
+        assert_eq!(limits(word(one, v18, minus)), Some((1, [2, 0])));
+        assert_eq!(limits(word(minus, one, v18)), Some((2, [0, 1])));
+        // -(1.0) is as low as -1.0: no two limits. One constant is none either.
+        assert_eq!(limits(word(v18, one, minus) | 1 << 30), None);
+        assert_eq!(limits(word(v18, v18, one)), None);
+        for x in [0xFC00, 0xC000, 0xBC00, 0xB800, 0x8000, 0, 0x3800, 0x3C00, 0x4000, 0x7C00, 0x7E00, 0xFE00] {
+            let kept = of([x, 0xBC00, 0x3C00], |s, e, [x, low, high]| half_between(s, e, x, [low, high]));
+            assert_eq!(kept, median([x, 0xBC00, 0x3C00]), "{x:04x}");
+        }
+    }
+
+    /// The middle one of three numbers; the smallest number where one is a NaN, wherever that stands.
+    #[test]
+    fn the_median_of_native_halves_is_the_consoles() {
+        const NAN: u16 = 0x7E00;
+        // In order: -infinity, -2, -0.5, 0, 0.5, 1, the largest, infinity.
+        let numbers = [0xFC00u16, 0xC000, 0xB800, 0, 0x3800, 0x3C00, 0x7BFF, 0x7C00];
+        for i in 0..numbers.len() {
+            for j in 0..numbers.len() {
+                for k in 0..numbers.len() {
+                    let mut order = [i, j, k];
+                    order.sort_unstable();
+                    assert_eq!(median([i, j, k].map(|n| numbers[n])), numbers[order[1]], "{i} {j} {k}");
+                }
+                let (x, y, least) = (numbers[i], numbers[j], numbers[i.min(j)]);
+                for with in [[NAN, x, y], [x, NAN, y], [x, y, NAN], [NAN | 0x8000, x, y]] {
+                    assert_eq!(median(with), least, "{with:04x?}");
+                }
+            }
+            for with in [[NAN, NAN, numbers[i]], [NAN, numbers[i], NAN], [numbers[i], NAN, NAN]] {
+                assert_eq!(median(with), numbers[i], "{with:04x?}");
+            }
         }
     }
 }

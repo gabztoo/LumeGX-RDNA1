@@ -1254,6 +1254,8 @@ pub(crate) struct HostTexture {
     shape: [u32; 3],
     /// The bytes the host gives it.
     bytes: u64,
+    /// The last list that named it, for the report of a lost card.
+    pub(crate) last_list: crate::freedtex::LastList,
     /// The host texture's resource flags, as made (a description never
     /// changes): what the list's moves and [`HostTexture::title_written`]
     /// read in place of asking the texture (`GetDesc`) at every use.
@@ -1277,6 +1279,9 @@ pub(crate) struct HostTexture {
     /// A view in one of [`HostTexture::casts`] was made of it
     /// ([`cast_at`]): counted while it lives.
     cast_viewed: std::sync::atomic::AtomicBool,
+    /// It was cleared in place of what a program of the title's writes (`crate::upscaledepth`), and
+    /// its contents have not ended since.
+    pub(crate) left_out: std::sync::atomic::AtomicBool,
     /// For a texture of the layer's own, which no barrier of the title's
     /// is passed to: the legacy state it is in whenever no command of a
     /// list is using it otherwise. A list that needs another state for a
@@ -1724,18 +1729,35 @@ impl Hosted {
     }
 }
 
-/// The host copy of texture `this`, which the title cannot go on without (its
-/// CPU reads it by address): with memory of its own where the alias pool has
-/// none, also right after a refusal, and asked for again while memory is short.
+/// The host copy of texture `this`, which the title's CPU reads by address:
+/// with memory of its own where the alias pool has none, and asked for also
+/// right after a refusal. Not waited for: with none the title gets its buffer
+/// all the same (`crate::copyback::buffers`), and the copy comes with a later
+/// use.
 pub(crate) fn host_copy_needed(this: This) -> Option<std::sync::Arc<HostTexture>> {
     use std::sync::atomic::Ordering::Relaxed;
     let refused = &resource(this).host.refused;
-    crate::poolheap::alone(|| {
-        crate::shortmem::repeated_some("a texture the game's processor reads", || {
-            let _ = refused.fetch_update(Relaxed, Relaxed, |at| (at != NEVER).then_some(0));
-            host_copy(this)
-        })
-    })
+    let _ = refused.fetch_update(Relaxed, Relaxed, |at| (at != NEVER).then_some(0));
+    crate::poolheap::alone(|| host_copy(this))
+}
+
+/// The host copy of texture `this` if it is there. Neither makes it nor waits
+/// for a thread that does.
+pub(crate) fn host_copy_there(this: This) -> Option<std::sync::Arc<HostTexture>> {
+    let made = match resource(this).host.made.try_lock() {
+        Ok(made) => made,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return None,
+    };
+    made.as_ref().map(|(host, _)| host.clone())
+}
+
+/// What the host copy of texture `this` is made with, also while there is none.
+pub(crate) fn host_copy_desc(this: This) -> windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC {
+    let d = host_desc(&resource(this).desc);
+    // SAFETY: the description has the host layout (checked size, same
+    // fields).
+    unsafe { std::ptr::from_ref(&d).cast::<windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC>().read() }
 }
 
 /// A barrier of the title's takes the whole of texture `this` to `layout`
@@ -2214,6 +2236,7 @@ impl HostTexture {
             shape: shape_of(&texture, &desc),
             texture,
             bytes,
+            last_list: Default::default(),
             flags: desc.Flags.0 as u32,
             filled: false,
             fed: std::sync::atomic::AtomicBool::new(false),
@@ -2221,6 +2244,7 @@ impl HostTexture {
             list_wrote: std::sync::atomic::AtomicBool::new(false),
             casts: Box::default(),
             cast_viewed: std::sync::atomic::AtomicBool::new(false),
+            left_out: std::sync::atomic::AtomicBool::new(false),
             rest: None,
         }
     }
@@ -2374,7 +2398,7 @@ impl HostTexture {
 
 impl Drop for HostTexture {
     fn drop(&mut self) {
-        crate::freedtex::owner_let_go(&self.texture, None);
+        crate::freedtex::owner_let_go(&self.texture, None, Some(&self.last_list));
         use std::sync::atomic::Ordering::Relaxed;
         HOST_TEXTURES[0].fetch_sub(1, Relaxed);
         HOST_TEXTURES[1].fetch_sub(self.bytes, Relaxed);
@@ -2888,6 +2912,12 @@ fn hand_out_resource(
 /// layout (field 0x100), created in GENERIC_READ.
 #[cfg(test)]
 pub(crate) fn test_linear_target(width: u32, height: u32) -> This {
+    test_texture(width, height, 28, 0x100, 1)
+}
+
+/// A title texture for tests: committed, of one level, created in GENERIC_READ.
+#[cfg(test)]
+pub(crate) fn test_texture(width: u32, height: u32, format: u32, layout: u32, flags: u32) -> This {
     const LAYOUT_GENERIC_READ: u32 = 1;
     let heap = HeapProperties { kind: 1, cpu_pages: 0, pool: 0, creation_nodes: 1, visible_nodes: 1 };
     let desc = ResourceDesc {
@@ -2897,11 +2927,11 @@ pub(crate) fn test_linear_target(width: u32, height: u32) -> This {
         height,
         depth_or_array_size: 1,
         mip_levels: 1,
-        format: 28,
+        format,
         sample_count: 1,
         sample_quality: 0,
-        layout: 0x100,
-        flags: 1,
+        layout,
+        flags,
     };
     let mut out: This = std::ptr::null();
     let made = committed(&heap, 0, &desc, LAYOUT_GENERIC_READ, std::ptr::null(), &[], &RESOURCE_IIDS[0], &mut out);
@@ -2953,6 +2983,7 @@ impl Drop for Resource {
         if self.desc.dimension != BUFFER {
             textures().remove(&(std::ptr::from_ref::<Resource>(self) as usize));
             crate::texevents::object_released(std::ptr::from_ref::<Resource>(self).cast());
+            crate::keptatlas::released(std::ptr::from_ref::<Resource>(self).cast_mut().cast());
             if !fills(&self.desc) {
                 let mut targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
                 let at = self.data() as u64;

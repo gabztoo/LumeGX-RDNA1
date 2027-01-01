@@ -5,6 +5,8 @@
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
+use larp_hle::lgx::{apart as lgx_apart, by_class};
+
 static FENCE_WAIT_ORIG: AtomicUsize = AtomicUsize::new(0);
 static DEFAULT_COMPARE: AtomicUsize = AtomicUsize::new(0);
 static FALLBACKS: AtomicU64 = AtomicU64::new(0);
@@ -143,6 +145,54 @@ extern "system" fn fence_wait_detour(obj: *const c_void, expected: u64, desc: *c
                 say *= 2;
             }
         }
+    }
+}
+
+/// Under lgx, replaces the title's view-slot take and give-back (title+0x55AC240, +0x4FB0580) in the image at
+/// `base` with the same operations, checked (`lgx_gpu::desc::slots`). Call before the title runs.
+pub fn view_slots(base: usize) {
+    if !larp_hle::lgx::on() {
+        return;
+    }
+    // The entries of build 1.0.2.1; `replace` compares them, so another build is left as it is.
+    const TAKE: (usize, &[u8]) = (0x55A_C240, &[0x56, 0x57, 0x53, 0x48, 0x8b, 0x05, 0x96, 0xb2, 0x03, 0x02]);
+    const GIVE: (usize, &[u8]) = (0x4FB_0580, &[0x48, 0x89, 0xc8, 0x48, 0x2b, 0x05, 0x5e, 0x6f, 0x63, 0x02]);
+    larp_hle::lgx::slots::install(base);
+    for (name, (rva, entry), f) in [
+        ("take", TAKE, larp_hle::lgx::slots::take as *const () as usize),
+        ("give-back", GIVE, larp_hle::lgx::slots::give as *const () as usize),
+    ] {
+        // SAFETY: mapped title code compared before it is replaced; the replacement does all the function did; no
+        // title code runs yet.
+        match unsafe { larp_loader::replace(base + rva, entry, f) } {
+            Ok(()) => tracing::info!("hook: view-slot {name} at title+{rva:#x} replaced, checked (lgx)"),
+            Err(e) => tracing::warn!("hook: view-slot {name} at title+{rva:#x} not replaced: {e}"),
+        }
+    }
+}
+
+/// In place of the title's gate store: the same store, then lgx's held gates checked (`larp_hle::lgx::gate`).
+extern "system" fn gate_stored() -> u64 {
+    larp_hle::lgx::gate::store()
+}
+
+/// Under lgx, replaces the title's memory-gate store in the image at `base`, so a card wait on that word goes on
+/// right after the title's CPU releases it rather than at the layer's next check. Call before the title runs.
+pub fn gate_store(blake3_hex: &str, base: usize) {
+    if !larp_hle::lgx::on() {
+        return;
+    }
+    let Some(g) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.gate_store) else {
+        tracing::warn!("hook: none for this build (gate store): gates on the title's word wait for the layer's tick");
+        return;
+    };
+    larp_hle::lgx::gate::install(larp_hle::lgx::gate::GateWord { word: base + g.word, counter: base + g.counter });
+    let f = g.store;
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`; `replace` compares the entry; the
+    // replacement does all the function did; no title code runs yet.
+    match unsafe { larp_loader::replace(base + f.rva, f.entry, gate_stored as *const () as usize) } {
+        Ok(()) => tracing::info!("hook: gate store at title+{:#x} replaced: held gates checked after each store (lgx)", f.rva),
+        Err(e) => tracing::warn!("hook: gate store at title+{:#x} not replaced: {e}", f.rva),
     }
 }
 
@@ -445,8 +495,10 @@ pub fn probe_tile_follows_quality(blake3_hex: &str, base: usize) {
 pub fn gi_low_probes(blake3_hex: &str, base: usize) {
     const RETAIL_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
     const LOW: usize = 0x6B4_D760 + 4;
+    // (The Vulkan layer traces none with the simple light.)
+    let no_rays = if larp_hle::lgx::on() { larp_hle::lgx::simple_light_at_start() } else { larp_gpu::probes_lit_here() };
     if blake3_hex != RETAIL_BUILD
-        || !larp_gpu::probes_lit_here()
+        || !no_rays
         || std::env::var("LARP_GI_LOW_TITLE").is_ok_and(|v| v.trim() == "1")
     {
         return;
@@ -668,6 +720,20 @@ mod gi_ultra_tests {
 }
 
 #[cfg(test)]
+mod heap_class_tests {
+    use super::{by_class::Class, class_of_buffer};
+
+    /// Bits 0 and 1: which memory; bit 2: the buffer owns it; bits 3 and 4: what the processor does, 16 a read-back.
+    #[test]
+    fn only_read_back_buffers_leave_the_card() {
+        for flags in [0u16, 1, 4, 5, 8, 0x980] {
+            assert_eq!(class_of_buffer(flags), Class::Buffer, "{flags:#x}");
+            assert_eq!(class_of_buffer(flags | 16), Class::Ram, "{flags:#x}");
+        }
+    }
+}
+
+#[cfg(test)]
 mod ui_pool_tests {
     use super::ui_pool_bytes_for;
 
@@ -701,6 +767,8 @@ const _: () = assert!(ALIAS_PAGES << 16 >> 16 == ALIAS_PAGES && (ALIAS_PAGES as 
 /// `xmem_extheap_alloc_vfn` and `xmem_extheap_free_vfn` as they were.
 static WC_HEAP_ALLOC: AtomicUsize = AtomicUsize::new(0);
 static WC_HEAP_FREE: AtomicUsize = AtomicUsize::new(0);
+/// The heap's allocation from its high end, as it was.
+static WC_HEAP_ALLOC_HIGH: AtomicUsize = AtomicUsize::new(0);
 
 /// In place of `xmem_extheap_alloc_vfn(allocator, size, align)`: the
 /// function as it was, then the pages of what it handed out are committed
@@ -712,6 +780,149 @@ extern "system" fn wc_heap_alloc(allocator: u64, size: u64, align: u64) -> u64 {
     let at = original(allocator, size, align);
     larp_hle::wcdemand::allocated(allocator as usize, at as usize, size as usize);
     at
+}
+
+/// The same under lgx: the pages of what lies in the heap get memory, which
+/// stays (`lgx_gpu::mem::TitleMemory::handed_out`).
+extern "system" fn wc_heap_alloc_lgx(allocator: u64, size: u64, align: u64) -> u64 {
+    // SAFETY: the function as it was, with its arguments.
+    let original: extern "system" fn(u64, u64, u64) -> u64 =
+        unsafe { std::mem::transmute(WC_HEAP_ALLOC.load(Ordering::Acquire)) };
+    let at = by_class::alloc(allocator as usize, size, align, false).unwrap_or_else(|| original(allocator, size, align));
+    larp_hle::lgx::handed_out(at, size);
+    at
+}
+
+/// The same for the allocation from the heap's high end.
+extern "system" fn wc_heap_alloc_high_lgx(allocator: u64, size: u64, align: u64) -> u64 {
+    // SAFETY: the function as it was, with its arguments.
+    let original: extern "system" fn(u64, u64, u64) -> u64 =
+        unsafe { std::mem::transmute(WC_HEAP_ALLOC_HIGH.load(Ordering::Acquire)) };
+    let at = by_class::alloc(allocator as usize, size, align, true).unwrap_or_else(|| original(allocator, size, align));
+    larp_hle::lgx::handed_out(at, size);
+    at
+}
+
+/// `xmem_extheap_free_vfn`, the size of an allocation and the longest free range, under lgx: the heap's own are answered
+/// by the layer's allocator, any other's (the ray-tracing area's) by the function as it was.
+extern "system" fn wc_heap_free_lgx(allocator: u64, at: u64) -> u64 {
+    if at != 0 && by_class::free(allocator as usize, at).is_some() {
+        return 0;
+    }
+    wc_heap_was(&WC_HEAP_FREE, allocator, at)
+}
+
+extern "system" fn wc_heap_size_of_lgx(allocator: u64, at: u64) -> u64 {
+    by_class::size_of(allocator as usize, at).unwrap_or_else(|| wc_heap_was(&WC_HEAP_SIZE_OF, allocator, at))
+}
+
+extern "system" fn wc_heap_longest_lgx(allocator: u64) -> u64 {
+    by_class::longest(allocator as usize).unwrap_or_else(|| wc_heap_was(&WC_HEAP_LONGEST, allocator, 0))
+}
+
+/// The function `was` as it was, with its one or two arguments.
+fn wc_heap_was(was: &AtomicUsize, allocator: u64, at: u64) -> u64 {
+    // SAFETY: the title's function, whose signature this is; one with one argument does not look at the second.
+    let original: extern "system" fn(u64, u64) -> u64 = unsafe { std::mem::transmute(was.load(Ordering::Acquire)) };
+    original(allocator, at)
+}
+
+static WC_HEAP_SIZE_OF: AtomicUsize = AtomicUsize::new(0);
+static WC_HEAP_LONGEST: AtomicUsize = AtomicUsize::new(0);
+/// The makers of what does not lie among the card's buffers in that heap, as they were.
+static WC_HEAP_CODE: AtomicUsize = AtomicUsize::new(0);
+static WC_HEAP_TEXTURE: AtomicUsize = AtomicUsize::new(0);
+static WC_HEAP_TARGET: AtomicUsize = AtomicUsize::new(0);
+static WC_HEAP_RAYS: AtomicUsize = AtomicUsize::new(0);
+static WC_HEAP_BUFFER: AtomicUsize = AtomicUsize::new(0);
+
+type Four = extern "system" fn(u64, u64, u64, u64) -> u64;
+
+fn making_as(class: by_class::Class, was: &AtomicUsize, [a, b, c, d]: [u64; 4]) -> u64 {
+    // SAFETY: the title's function as it was; it takes up to four whole numbers and looks at no more than it takes.
+    let original: Four = unsafe { std::mem::transmute(was.load(Ordering::Acquire)) };
+    by_class::making(class, || original(a, b, c, d))
+}
+
+extern "system" fn wc_heap_code_lgx(a: u64, b: u64, c: u64, d: u64) -> u64 {
+    making_as(by_class::Class::Ram, &WC_HEAP_CODE, [a, b, c, d])
+}
+
+extern "system" fn wc_heap_texture_lgx(a: u64, b: u64, c: u64, d: u64) -> u64 {
+    making_as(by_class::Class::Ram, &WC_HEAP_TEXTURE, [a, b, c, d])
+}
+
+extern "system" fn wc_heap_target_lgx(a: u64, b: u64, c: u64, d: u64) -> u64 {
+    making_as(by_class::Class::Ram, &WC_HEAP_TARGET, [a, b, c, d])
+}
+
+extern "system" fn wc_heap_rays_lgx(a: u64, b: u64, c: u64, d: u64) -> u64 {
+    making_as(by_class::Class::Rays, &WC_HEAP_RAYS, [a, b, c, d])
+}
+
+/// `gbuf_create_resource(buffer, initial)`: card memory, or RAM for one the processor reads back.
+extern "system" fn wc_heap_buffer_lgx(buffer: u64, initial: u64) -> u64 {
+    // SAFETY: the title's buffer object, whose flags lie there; the function as it was, with its arguments.
+    let (flags, original) = unsafe {
+        let original: extern "system" fn(u64, u64) -> u64 = std::mem::transmute(WC_HEAP_BUFFER.load(Ordering::Acquire));
+        ((buffer as *const u8).add(16).cast::<u16>().read_unaligned(), original)
+    };
+    let made = by_class::making(class_of_buffer(flags), || original(buffer, initial));
+    if made & 0xFF != 0 {
+        // SAFETY: as above; its fields are set now.
+        let r = unsafe { resource_at(buffer as *const u8) };
+        if r.mem_flags & 0x1F80 != 0x980 {
+            lgx_apart::made(r.memory as u64, r.len as u64, r.bind);
+        }
+    }
+    made
+}
+
+/// `tex_lock(lock) -> bool` and `tex_unlock(lock)` under lgx: writes to buffers whose card memory lies beside the title's
+/// RAM are told ([`lgx_apart`]).
+extern "system" fn wc_heap_lock_lgx(lock: u64, b: u64, c: u64, d: u64) -> u64 {
+    // SAFETY: the title's function as it was; it looks at its one argument.
+    let original: Four = unsafe { std::mem::transmute(WC_HEAP_LOCK.load(Ordering::Acquire)) };
+    let locked = original(lock, b, c, d);
+    if locked & 0xFF != 0 {
+        // SAFETY: the lock the title passed, alive for this call.
+        let l = unsafe { lock_at(lock as *const u8) };
+        lgx_apart::locked(l.ptr as u64, l.mode == 1);
+    }
+    locked
+}
+
+extern "system" fn wc_heap_unlock_lgx(lock: u64, b: u64, c: u64, d: u64) -> u64 {
+    // SAFETY: as above. (Told first: the title's function clears the pointer.)
+    let (l, original): (_, Four) = unsafe { (lock_at(lock as *const u8), std::mem::transmute(WC_HEAP_UNLOCK.load(Ordering::Acquire))) };
+    lgx_apart::unlocked(l.ptr as u64, l.size as u64, l.mode == 1);
+    if l.mode != 1 {
+        larp_hle::lgx::memory::written(l.ptr, l.size);
+    }
+    original(lock, b, c, d)
+}
+
+/// Whether the end of each of the title's locks is heard under lgx: placed here where [`capacities`] had no use for it.
+pub fn unlocks_heard(blake3_hex: &str, base: usize) -> bool {
+    if WC_HEAP_UNLOCK.load(Ordering::Acquire) != 0 {
+        return true;
+    }
+    let Some(f) = larp_game::hooks::hooks(blake3_hex).and_then(|h| Some(h.wcheap.as_ref()?.unlock)) else { return false };
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`, and no title code runs yet.
+    match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, wc_heap_unlock_lgx as *const () as usize, &WC_HEAP_UNLOCK) } {
+        Ok(()) => true,
+        Err(e) => {
+            tracing::warn!("hook: tex_unlock at title+{:#x} not placed: {e}", f.rva);
+            false
+        }
+    }
+}
+
+static WC_HEAP_LOCK: AtomicUsize = AtomicUsize::new(0);
+static WC_HEAP_UNLOCK: AtomicUsize = AtomicUsize::new(0);
+
+fn class_of_buffer(flags: u16) -> by_class::Class {
+    if flags >> 3 & 2 != 0 { by_class::Class::Ram } else { by_class::Class::Buffer }
 }
 
 /// In place of `xmem_extheap_free_vfn(allocator, address)`: the pages only
@@ -807,19 +1018,58 @@ pub fn capacities(blake3_hex: &str, base: usize, title_args: &[String]) {
         tracing::warn!("hook: none for this build (capacities): the write-combined heap and the alias pool are the console's");
         return;
     };
-    larp_hle::title_wc_heap(base + c.wc_heap_allocator);
+    // Under lgx the heap is served by the layer's title memory: whole, as the title commits it, or as its allocator
+    // hands it out (`LGX_HEAP_ON_DEMAND`: both allocs' entries, what was committed stays).
+    let lgx = larp_hle::lgx::on();
+    let whole = lgx && !larp_hle::lgx::heap_on_demand();
+    if whole {
+        tracing::info!("hook: write-combined heap committed by the title, served by title memory (lgx): no on-demand entries");
+    }
+    if !lgx {
+        larp_hle::title_wc_heap(base + c.wc_heap_allocator);
+    }
     // The heap committed as it is used: both entries hooked, or the heap
     // stays the title's own commit (at the size patched below).
-    let entries = [
+    let by_class = lgx && !whole && larp_hle::lgx::heap_by_class();
+    // (Both functions are the title's in this layer: the other's replacements are not placed.)
+    let locks = larp_game::hooks::hooks(blake3_hex).and_then(|h| Some((h.pieces.as_ref()?.lock, h.wcheap.as_ref()?.unlock)));
+    if by_class && locks.is_none() {
+        tracing::error!("hook: none for this build (the title's locks): the write-combined heap is laid out by the title (LGX_CARD_HEAP_MIB does nothing)");
+    }
+    let by_class = by_class && locks.is_some();
+    let entries = if whole {
+        Vec::new()
+    } else if lgx {
+        let mut entries = vec![
+            ("xmem_extheap_alloc_vfn", c.wc_heap_alloc, wc_heap_alloc_lgx as *const () as usize, &WC_HEAP_ALLOC),
+            ("the high end's", c.wc_heap_alloc_high, wc_heap_alloc_high_lgx as *const () as usize, &WC_HEAP_ALLOC_HIGH),
+        ];
+        if let Some((lock, unlock)) = locks.filter(|_| by_class) {
+            entries.extend([
+                ("tex_lock", lock, wc_heap_lock_lgx as *const () as usize, &WC_HEAP_LOCK),
+                ("tex_unlock", unlock, wc_heap_unlock_lgx as *const () as usize, &WC_HEAP_UNLOCK),
+                ("xmem_extheap_free_vfn", c.wc_heap_free, wc_heap_free_lgx as *const () as usize, &WC_HEAP_FREE),
+                ("the heap's size of an allocation", c.wc_heap_size_of, wc_heap_size_of_lgx as *const () as usize, &WC_HEAP_SIZE_OF),
+                ("the heap's longest free range", c.wc_heap_longest, wc_heap_longest_lgx as *const () as usize, &WC_HEAP_LONGEST),
+                ("the shader code's loader", c.wc_heap_code, wc_heap_code_lgx as *const () as usize, &WC_HEAP_CODE),
+                ("the textures' maker", c.wc_heap_texture, wc_heap_texture_lgx as *const () as usize, &WC_HEAP_TEXTURE),
+                ("the targets' maker", c.wc_heap_target, wc_heap_target_lgx as *const () as usize, &WC_HEAP_TARGET),
+                ("the ray-tracing area's maker", c.wc_heap_rays, wc_heap_rays_lgx as *const () as usize, &WC_HEAP_RAYS),
+                ("gbuf_create_resource", c.wc_heap_buffer, wc_heap_buffer_lgx as *const () as usize, &WC_HEAP_BUFFER),
+            ]);
+        }
+        entries
+    } else { vec![
         ("xmem_extheap_alloc_vfn", c.wc_heap_alloc, wc_heap_alloc as *const () as usize, &WC_HEAP_ALLOC),
         ("xmem_extheap_free_vfn", c.wc_heap_free, wc_heap_free as *const () as usize, &WC_HEAP_FREE),
-    ];
+    ] };
     // SAFETY: the image is mapped at `base`; each entry's bytes are read.
     let differs = entries
         .iter()
         .find(|(_, f, ..)| unsafe { std::slice::from_raw_parts((base + f.rva) as *const u8, f.entry.len()) } != f.entry);
     match differs {
         Some((name, f, ..)) => tracing::warn!("hook: {name} at title+{:#x} is not the code the table names", f.rva),
+        None if whole => {}
         None => {
             // SAFETY: the table is for this exact image (its hash), mapped at `base`, its
             // entries compared above, and no title code runs yet. The alloc's detour goes
@@ -833,6 +1083,13 @@ pub fn capacities(blake3_hex: &str, base: usize, title_args: &[String]) {
                     }
                 }
             });
+            // (Not armed: every hook passes on to the title's own function.)
+            if by_class && placed {
+                by_class::arm(base + c.wc_heap_allocator);
+                tracing::info!("hook: the write-combined heap is laid out by what each allocation is for (LGX_CARD_HEAP_MIB)");
+            } else if by_class {
+                tracing::error!("hook: the write-combined heap is laid out by the title: a hook is missing (LGX_CARD_HEAP_MIB does nothing)");
+            }
             if placed {
                 larp_hle::wcdemand::arm(base + c.wc_heap_allocator);
                 tracing::debug!("hook: write-combined heap reserved, committed as the title allocates from it");
@@ -980,10 +1237,29 @@ unsafe fn physical_chunks(map: *const u8) -> Vec<(usize, usize)> {
 /// console with a GPU, and with the pager's windows one it writes the
 /// chunks' cache lines back, which is the console's concern and not the
 /// host's. It has no result (what it leaves in the register is the window's
-/// address or its loop's counter).
-extern "system" fn chunks_placed(map: *const u8) {
+/// address or its loop's counter). The return address says which store
+/// placed them, and it is on the stack only here, before any frame of ours.
+#[unsafe(naked)]
+extern "system" fn chunks_placed(_map: *const u8) {
+    core::arch::naked_asm!("mov rdx, [rsp]", "jmp {from}", from = sym chunks_placed_from)
+}
+
+/// The image's base and its `StreamedChunks`, for `chunks_placed`.
+static FINAL_PLACES: std::sync::OnceLock<(usize, larp_game::hooks::StreamedChunks)> = std::sync::OnceLock::new();
+
+/// `chunks_placed(map)` called from `caller`.
+extern "system" fn chunks_placed_from(map: *const u8, caller: usize) {
     // SAFETY: the map the title passed, alive for this call.
     let chunks = unsafe { physical_chunks(map) };
+    if larp_hle::lgx::on() {
+        let known = FINAL_PLACES.get();
+        let place = caller.wrapping_sub(known.map_or(0, |k| k.0));
+        let family = known.and_then(|k| k.1.final_places.iter().find(|p| p.0 == place)).map(|p| p.1);
+        let textures = known.is_some_and(|k| k.1.texture_places.contains(&place));
+        let trees = known.is_some_and(|k| k.1.tree_places.contains(&place));
+        larp_hle::lgx::memory::chunks_placed(&chunks, place, family, textures, trees);
+        return;
+    }
     larp_hle::streamed::placed(pager_windows(), &chunks);
 }
 
@@ -995,7 +1271,9 @@ extern "system" fn chunk_released(address: u64, size: u64, is_physical: u64) -> 
     let original: extern "system" fn(u64, u64, u64) -> u64 =
         unsafe { std::mem::transmute(RELEASE.load(Ordering::Acquire)) };
     // A byte, in the low byte of its register.
-    if is_physical & 0xff != 0 {
+    if is_physical & 0xff != 0 && larp_hle::lgx::on() {
+        larp_hle::lgx::memory::chunks_released(&[(address as usize, size as usize)]);
+    } else if is_physical & 0xff != 0 {
         larp_hle::streamed::released(
             pager_windows(),
             address as usize,
@@ -1017,6 +1295,11 @@ extern "system" fn map_released(manager: usize, map: *const u8) -> u64 {
         unsafe { std::mem::transmute(RELEASE_MAP.load(Ordering::Acquire)) };
     // SAFETY: the map the title passed, alive for this call.
     let (whole, chunks) = unsafe { (map.add(2).cast::<u16>().read_unaligned() != 0, physical_chunks(map)) };
+    if larp_hle::lgx::on() {
+        let gone: Vec<_> = chunks.into_iter().filter(|&(address, size)| address != 0 && (whole || size < 0x801)).collect();
+        larp_hle::lgx::memory::chunks_released(&gone);
+        return original(manager, map);
+    }
     let windows = pager_windows();
     for (address, size) in chunks {
         if address != 0 && (whole || size < 0x801) {
@@ -1051,7 +1334,11 @@ fn vertex_copy_filled<const N: usize>(owner: u64, b: u64, c: u64, d: u64) -> u64
             (buffer.memory, buffer.len)
         }
     };
-    larp_hle::streamed::filled(pager_windows(), memory, len);
+    if larp_hle::lgx::on() {
+        larp_hle::lgx::memory::written(memory, len);
+    } else {
+        larp_hle::streamed::filled(pager_windows(), memory, len);
+    }
     result
 }
 
@@ -1081,11 +1368,13 @@ pub fn streamed_final(blake3_hex: &str, base: usize) {
     }
     // The vertex copies' fills: without them a vertex copy's piece keeps
     // the bytes it had when it was made (`larp_gpu::pieces::filled`).
-    let fills = [
+    // Under lgx the card reads the copy where it is, but in streamed memory of its own it has the bytes of whatever lay
+    // there before until it is told (cracked car glass).
+    let fills: Vec<(&str, usize)> = if larp_hle::lgx::on() && !larp_hle::lgx::memory::chunks_on_card() { Vec::new() } else { vec![
         ("gbuf_vertex_copy_fill_q", vertex_copy_filled_0 as *const () as usize),
         ("gbuf_vertex_copy_fill_from_editor_q", vertex_copy_filled_1 as *const () as usize),
         ("gbuf_vertex_copy_fill_b_q", vertex_copy_filled_2 as *const () as usize),
-    ];
+    ] };
     for (((name, hook), f), original) in fills.into_iter().zip(&chunks.vertex_copy_fills).zip(&VERTEX_FILLS) {
         // SAFETY: the table is for this exact image (its hash), mapped at
         // `base`, and no title code runs yet.
@@ -1120,6 +1409,7 @@ pub fn streamed_final(blake3_hex: &str, base: usize) {
         }
     }
     let f = &chunks.place;
+    let _ = FINAL_PLACES.set((base, chunks));
     // SAFETY: as above; the function is replaced for good (its entry is
     // compared first).
     match unsafe { larp_loader::replace(base + f.rva, f.entry, chunks_placed as *const () as usize) } {
@@ -1152,6 +1442,8 @@ struct PagerGlobals {
     prereserved_size: usize,
     readback: larp_game::hooks::ReadbackCalls,
     base: usize,
+    /// The title's `pool_table_init(pages)` (lgx: called by the pager init in place of the title's init's own call).
+    pool_table_init: usize,
 }
 
 fn pager_globals() -> &'static PagerGlobals {
@@ -1175,6 +1467,28 @@ extern "system" fn pager_init(window_size: u64, _pool_size: u64) -> u64 {
     }
     let (pre, pre_size) = (read(g.prereserved), read(g.prereserved_size));
     let size = if pre != 0 && pre_size != 0 { pre_size } else { window_size } as usize;
+    if let Some(title) = LGX_PAGER.get() {
+        // lgx: the layer's pager over title memory (`larp_hle::lgx::memory`); no pieces.
+        let Some(arena) = larp_hle::lgx::memory::open_pager(size as u64, *title) else { return 0 };
+        if let Some(&(asked, categories)) = LGX_BUDGET.get() {
+            // SAFETY: the title's budgets, set by its graphics init just before this call; no hand-out yet.
+            unsafe { larp_hle::lgx::memory::apply_stream_budget(asked, title.budget, categories) };
+        }
+        // SAFETY: the title's globals, as below.
+        unsafe {
+            (g.window_size as *mut u64).write_volatile(size as u64);
+            (g.window_b as *mut u64).write_volatile(arena);
+            (g.window_a as *mut u64).write_volatile(arena);
+        }
+        // The pool's page table, as the title's init builds it (every page free): the title's residency checks and
+        // physical-page map read it, and the pool's block calls are the layer's (`lgx_pool_block_alloc`), so it stays
+        // free. SAFETY: the title's own function of one argument, on the title's init thread, as its init calls it.
+        type TableInit = extern "system" fn(u32);
+        let init = unsafe { std::mem::transmute::<usize, TableInit>(g.pool_table_init) };
+        init((size >> 16) as u32);
+        tracing::info!(pages = size >> 16, "lgx pager: the title's pool page table built (every page free)");
+        return 1;
+    }
     const MEM_RESERVE: u32 = 0x2000;
     const PAGE_READWRITE: u32 = 4;
     let arena =
@@ -1199,6 +1513,59 @@ extern "system" fn pager_init(window_size: u64, _pool_size: u64) -> u64 {
         (g.window_a as *mut u64).write_volatile(arena as u64);
     }
     1
+}
+
+/// The title's pager counters and lock under lgx (set by [`stream_pager`] when lgx is selected): the
+/// pager's entry points go to `larp_hle::lgx::memory`.
+static LGX_PAGER: std::sync::OnceLock<larp_hle::lgx::memory::PagerTitle> = std::sync::OnceLock::new();
+/// lgx: the pool budget the launch asked for, and the title's category budgets.
+static LGX_BUDGET: std::sync::OnceLock<(Option<u64>, usize)> = std::sync::OnceLock::new();
+
+/// In place of the pool's block allocation `0x14221B9E0(bytes) -> window A address` under lgx (reached from the mip
+/// memory only): a mip block of the layer's pager (both windows are its arena, so the callers' A-to-B arithmetic
+/// holds); 0 for none, as the title's.
+extern "system" fn lgx_pool_block_alloc(bytes: u64) -> u64 {
+    larp_hle::lgx::mips::block_alloc(bytes)
+}
+
+/// In place of the pool's block free `0x144F8F330(address, bytes)` under lgx.
+extern "system" fn lgx_pool_block_free(address: u64, bytes: u64) {
+    larp_hle::lgx::mips::block_free(address, bytes);
+}
+
+/// In place of the mip charge `0x14221C0C0(bytes) -> bool` under lgx: the title's charge on the pool's used count
+/// (starved on a refusal), as the mip manager that sizes the job from `budget - used` expects.
+extern "system" fn lgx_mip_charge(bytes: u64) -> u64 {
+    u64::from(larp_hle::lgx::mips::charge(bytes))
+}
+
+/// In place of the mip release `0x14221C130(bytes)` under lgx.
+extern "system" fn lgx_mip_release(bytes: u64) {
+    larp_hle::lgx::mips::release(bytes);
+}
+
+/// In place of `range_busy(address, bytes) -> bool` `0x144FD2870` under lgx: a storage read in flight into the range.
+extern "system" fn lgx_range_busy(address: u64, bytes: u64) -> u64 {
+    u64::from(larp_hle::lgx::mips::range_busy(address, bytes))
+}
+
+/// In place of `pager_queue_map(op, address, bytes) -> bool` `0x1428CB9B0` under lgx: the pager's copy queue maps pool
+/// pages under a block; the arena is backed where a chunk was handed out, so there is nothing to map (true).
+extern "system" fn lgx_pager_queue_map(op: u32, address: u64, bytes: u64) -> u64 {
+    larp_hle::lgx::memory::pager_queue_map(op, address, bytes);
+    1
+}
+
+/// In place of `xmem_pager_alloc_resource_map(cmds, map)` under lgx.
+extern "system" fn lgx_pager_alloc_map(_cmds: usize, map: *mut u8) -> u64 {
+    // SAFETY: the title's resource map, alive for the call.
+    u64::from(unsafe { larp_hle::lgx::memory::title_alloc_map(map) })
+}
+
+/// In place of `xmem_pager_free_resource_map(cmds, map)` under lgx.
+extern "system" fn lgx_pager_free_map(_cmds: usize, map: *mut u8) {
+    // SAFETY: as above.
+    unsafe { larp_hle::lgx::memory::title_free_map(map) }
 }
 
 /// In place of `xmem_pager_alloc_resource_map(cmds, map)`.
@@ -1289,7 +1656,8 @@ extern "system" fn readback_dest(item: *mut u8) -> u64 {
         // plain layout: swizzle mode (byte 8) 0 and flags byte 0xC without
         // 0x10, which would force a tiled mode (`tex_desc_to_d3d_desc`).
         let resource = texture.add(0x20).cast::<usize>().read_unaligned();
-        if crate::copyback::card_written(resource) {
+        let lgx = larp_hle::lgx::on();
+        if (lgx && larp_hle::lgx::memory::card_written(resource)) || (!lgx && crate::copyback::card_written(resource)) {
             let mut block = [0u64; 4];
             let b = block.as_mut_ptr().cast::<u8>();
             std::ptr::copy_nonoverlapping(item.add(8).cast_const(), b, 14);
@@ -1300,6 +1668,24 @@ extern "system" fn readback_dest(item: *mut u8) -> u64 {
             b.add(0x1C).write(item.add(0x48).read());
             let layout = getter(b);
             set_getter(item, layout);
+            if lgx {
+                // lgx: a block of the title's heap, as large as the layout says (vt+56), is the copy's
+                // destination and the CPU's source (`copyback.rs` records the copy into it); the title's
+                // `tex_readback_item_free_copy_dest_q` frees it.
+                let size = if layout == 0 {
+                    0
+                } else {
+                    let methods = (layout as *const usize).read();
+                    let size: extern "system" fn(usize) -> u64 = std::mem::transmute((methods as *const usize).add(7).read());
+                    size(layout) & 0xFFFF_FFFF
+                };
+                let block = if size == 0 { 0 } else { new16(size) };
+                item.add(0x50).cast::<u64>().write_unaligned(block);
+                item.add(0x18).cast::<u64>().write_unaligned(block);
+                item.add(0x24).cast::<u32>().write_unaligned(size as u32);
+                crate::copyback::forget(block);
+                return size;
+            }
             return crate::copyback::item_block(item as usize, resource, layout);
         }
         // The getter's block: the texture's descriptor (its first 14
@@ -1327,6 +1713,7 @@ extern "system" fn readback_dest(item: *mut u8) -> u64 {
             .wrapping_mul(texture.add(8).cast::<u32>().read_unaligned());
         if copy_wanted(texture.add(0x30).cast::<usize>().read_unaligned(), texture.add(0x44).read()) != 0 {
             memory = new16(u64::from(bytes));
+            crate::copyback::forget(memory);
             item.add(0x50).cast::<u64>().write_unaligned(memory);
         }
         item.add(0x18).cast::<u64>().write_unaligned(memory);
@@ -1378,7 +1765,52 @@ static LOAD_PASS: AtomicUsize = AtomicUsize::new(0);
 extern "system" fn load_pass(queue: usize) -> u8 {
     // SAFETY: the address the detour stored, of the function's moved start.
     let original: extern "system" fn(usize) -> u8 = unsafe { std::mem::transmute(LOAD_PASS.load(Ordering::Acquire)) };
+    // SAFETY: the loader's own call, on its thread.
+    if larp_gpu::threadpol::streaming::watched()
+        && let Some(turn) = unsafe { loader_turn(queue) }
+    {
+        larp_gpu::threadpol::streaming::loader_turns(&turn);
+    }
     larp_hle::pager::needed::pass(|| original(queue))
+}
+
+/// The pointer to the loader's object and what lies in that, where its priority may be raised.
+static LOADER_OBJECT: std::sync::OnceLock<(usize, larp_game::hooks::StreamThreads)> = std::sync::OnceLock::new();
+
+/// How the loader's last turn ended, where the pass over `queue` begins the next one and its priority
+/// is raised.
+///
+/// # Safety
+/// The loader's pass over one of its queues, on its thread: it alone writes what is read here.
+unsafe fn loader_turn(queue: usize) -> Option<larp_gpu::threadpol::streaming::Turn> {
+    let (pointer, at) = LOADER_OBJECT.get()?;
+    // SAFETY: the title's global, set before the loader runs, and its object of 56,952 bytes.
+    unsafe {
+        let object = (*pointer as *const usize).read();
+        if object == 0 || queue != object + at.first_queue {
+            return None;
+        }
+        Some(larp_gpu::threadpol::streaming::Turn {
+            states: ((object + at.states) as *const [u8; larp_gpu::threadpol::streaming::STATES]).read(),
+            waited: at.waits_not.iter().all(|&count| ((object + count) as *const u64).read_unaligned() == 0),
+        })
+    }
+}
+
+/// Tells the layer where the title starts its streaming threads, once their code is compared.
+fn stream_threads(base: usize, at: &larp_game::hooks::StreamThreads) {
+    use larp_gpu::threadpol::streaming;
+    for (name, f) in [("the threads' start", at.start), ("the streamer", at.streamer), ("the loader", at.loader)] {
+        // SAFETY: the image is mapped at `base`; the entry's bytes are read.
+        if unsafe { std::slice::from_raw_parts((base + f.rva) as *const u8, f.entry.len()) } != f.entry {
+            tracing::warn!("hook: {name} at title+{:#x} is not the code the table names; the title's streaming threads keep their priorities", f.rva);
+            return;
+        }
+    }
+    if streaming::watchable() {
+        let _ = LOADER_OBJECT.set((base + at.object, *at));
+    }
+    streaming::install(streaming::Starts { start: base + at.start.rva, streamer: base + at.streamer.rva, loader: base + at.loader.rva });
 }
 
 /// In place of the loader's step for one load: the same, with the pager told
@@ -1479,7 +1911,69 @@ pub fn stream_pager(blake3_hex: &str, base: usize, budget: Option<u64>) -> Resul
         prereserved_size: base + p.prereserved_size,
         readback: p.readback_calls,
         base,
+        pool_table_init: base + p.pool_table_init.rva,
     });
+    if larp_hle::lgx::on() {
+        // The pool's own block calls (lgx only: its pager init builds no pool for them) and the mip residency's
+        // other calls into the pool (`larp_hle::lgx::mips`); compared as above.
+        let pool = [
+            ("pool_block_alloc", p.pool_block_alloc, lgx_pool_block_alloc as *const () as usize),
+            ("pool_block_free", p.pool_block_free, lgx_pool_block_free as *const () as usize),
+            ("pager_queue_map", p.pager_queue_map, lgx_pager_queue_map as *const () as usize),
+            ("mip_charge", p.mip_charge, lgx_mip_charge as *const () as usize),
+            ("mip_release", p.mip_release, lgx_mip_release as *const () as usize),
+            ("range_busy", p.range_busy, lgx_range_busy as *const () as usize),
+        ];
+        // The table builder is called, not replaced: compared with the rest.
+        let table = ("pool_table_init", p.pool_table_init, 0);
+        // SAFETY: as above.
+        let differs = pool
+            .iter()
+            .chain(std::iter::once(&table))
+            .find(|(_, f, _)| unsafe { std::slice::from_raw_parts((base + f.rva) as *const u8, f.entry.len()) } != f.entry);
+        if let Some((name, f, _)) = differs {
+            return Err(format!("{name} at title+{:#x} is not the code the table names (stream pager, lgx)", f.rva));
+        }
+        larp_hle::lgx::mips::install(larp_hle::lgx::mips::MipTitle {
+            block_bytes: base + p.block_bytes,
+            block_slack: base + p.block_slack,
+        });
+        for (name, f, hook) in pool {
+            // SAFETY: as below.
+            match unsafe { larp_loader::replace(base + f.rva, f.entry, hook) } {
+                Ok(()) => tracing::info!("hook: {name} at title+{:#x} replaced (stream pager pool, lgx)", f.rva),
+                Err(e) => panic!("{name} at title+{:#x} not replaced after its entry was compared: {e}", f.rva),
+            }
+        }
+        // lgx: the layer's pager (`larp_hle::lgx::memory`) behind the same entry points; the title's budgets stay as
+        // the title sets them unless one is asked for, or for a smaller card (`apply_stream_budget`).
+        let _ = LGX_BUDGET.set((budget, base + p.categories));
+        let _ = LGX_PAGER.set(larp_hle::lgx::memory::PagerTitle {
+            lock: base + p.lock,
+            lock_fn: base + p.lock_fn,
+            unlock_fn: base + p.unlock_fn,
+            used: base + p.used,
+            budget: base + p.budget,
+            starved: base + p.starved,
+            peak: base + p.peak,
+        });
+        let replacements = [
+            ("xmem_pager_init", p.init, pager_init as *const () as usize),
+            ("xmem_pager_alloc_resource_map", p.alloc_map, lgx_pager_alloc_map as *const () as usize),
+            ("xmem_pager_free_resource_map", p.free_map, lgx_pager_free_map as *const () as usize),
+            ("xmem_pager_span_encode", p.span_encode, pager_span_encode as *const () as usize),
+            ("xmem_readback_item_alloc_dest_q", p.readback_dest, readback_dest as *const () as usize),
+        ];
+        for (name, f, hook) in replacements {
+            // SAFETY: as below.
+            match unsafe { larp_loader::replace(base + f.rva, f.entry, hook) } {
+                Ok(()) => tracing::info!("hook: {name} at title+{:#x} replaced (stream pager, lgx)", f.rva),
+                Err(e) => panic!("{name} at title+{:#x} not replaced after its entry was compared: {e}; the pager would be \
+                                  half replaced", f.rva),
+            }
+        }
+        return Ok(());
+    }
     larp_hle::pager::install(
         larp_hle::pager::Title {
             lock: base + p.lock,
@@ -1546,6 +2040,7 @@ pub fn stream_pager(blake3_hex: &str, base: usize, budget: Option<u64>) -> Resul
             f.rva
         ),
     }
+    stream_threads(base, &p.stream_threads);
     // Each works without the others: without the first, loads are refused as before.
     for (name, f, hook, original) in [
         ("the loader's memory for a load", p.load_memory, load_memory as *const () as usize, &LOAD_MEMORY),
@@ -1602,8 +2097,8 @@ extern "system" fn phase_invoke(phase: usize) -> u64 {
 /// they are. Call before the title runs.
 pub fn render_phases(blake3_hex: &str, base: usize) {
     // (and for the counts by phase, `LARP_PHASE_COUNTS`, and the late frames', `LARP_STUTTER` and `LARP_SLOW_FRAMES`:
-    // larp_gpu `phases`)
-    if !larp_tracy::ON && !larp_gpu::phases::on() && !larp_gpu::phases::timed() {
+    // larp_gpu `phases`; and the empty mesh executions by phase, `LARP_MESH_EMPTY`)
+    if !larp_tracy::ON && !larp_gpu::phases::on() && !larp_gpu::phases::timed() && !larp_gpu::meshempty::on() {
         return;
     }
     const WITHOUT: &str = "the zones of the card's time are not grouped by the title's phases";
@@ -1703,6 +2198,7 @@ extern "system" fn ingame_ticking(state: usize) -> usize {
     let _tick = larp_gpu::timeline::span(larp_gpu::timeline::TICK);
     // Before the drivers' own sleeps, which then go by the card alone.
     larp_gpu::frame::real::tick_begins();
+    larp_gpu::latetick::tick_begins();
     #[cfg(windows)]
     larp_hle::antilag::tick_start();
     larp_hle::reflex::tick_begin();
@@ -1805,18 +2301,10 @@ pub fn reflex(blake3_hex: &str, base: usize) {
 
 /// The two functions that bind a global block's shared table, as they
 /// were; where the title's byte per block is and how many blocks there are;
-/// the lock one thread holds while a block's table is rewritten; first
-/// binds that took the lock, and those of them that found another thread
-/// holding it.
+/// the locks one thread holds while a block's table is rewritten.
 static GLOBAL_TABLE_BINDS: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
 static GLOBAL_TABLE_WRITTEN: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
-static GLOBAL_TABLE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-static GLOBAL_TABLE_COUNTS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
-thread_local! {
-    /// This thread is inside a bind that holds the lock (a block's setter
-    /// may bind another block).
-    static GLOBAL_TABLE_INSIDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
+static GLOBAL_TABLES: crate::tablelocks::Locks = crate::tablelocks::Locks::new();
 
 /// In place of `desc_global_table_bind_gfx_q(context, block)` and
 /// `desc_global_table_bind_compute_q(context, block)`: the function, with
@@ -1842,33 +2330,11 @@ fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
     let written = index < GLOBAL_TABLE_WRITTEN[1].load(Ordering::Relaxed)
         // SAFETY: the title's array of a byte per block, in its image.
         && unsafe { ((GLOBAL_TABLE_WRITTEN[0].load(Ordering::Relaxed) + index) as *const u8).read_volatile() } & 1 != 0;
-    if written || GLOBAL_TABLE_INSIDE.get() {
+    if written {
         return original(context, block);
     }
-    let held = match GLOBAL_TABLE_LOCK.try_lock() {
-        Ok(held) => held,
-        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-        Err(std::sync::TryLockError::WouldBlock) => {
-            let waited = GLOBAL_TABLE_COUNTS[1].fetch_add(1, Ordering::Relaxed) + 1;
-            if waited.is_power_of_two() {
-                tracing::debug!(
-                    "global tables: a frame's first bind found another thread in one {waited} times so far, of {} \
-                     first binds",
-                    GLOBAL_TABLE_COUNTS[0].load(Ordering::Relaxed) + 1
-                );
-            }
-            let since = larp_gpu::timeline::since();
-            let held = GLOBAL_TABLE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            larp_gpu::timeline::long(since, larp_gpu::timeline::TABLES_WAITED, block);
-            held
-        }
-    };
-    GLOBAL_TABLE_COUNTS[0].fetch_add(1, Ordering::Relaxed);
-    GLOBAL_TABLE_INSIDE.set(true);
-    let result = original(context, block);
-    GLOBAL_TABLE_INSIDE.set(false);
-    drop(held);
-    result
+    // One lock for all, or one for each block's table (LARP_GLOBAL_TABLE_LOCKS).
+    GLOBAL_TABLES.first(crate::tablelocks::APART.on(), index, || original(context, block))
 }
 
 extern "system" fn global_table_bound_gfx(context: u64, block: u64) -> u64 {
@@ -2078,6 +2544,27 @@ fn watched_ring_locked(ring: usize, lock: *const u8) {
     }
 }
 
+/// The address of the lock of the limbs' buffer (`larp_game::hooks::EntityBuffer`); 0: not known.
+static ENTITY_LOCK: AtomicUsize = AtomicUsize::new(0);
+
+/// Tells the layer where the title keeps the ranges of the limbs' buffer in the image at `base`
+/// (`larp_gpu::entityfront`). Call before the title runs.
+pub fn entity_buffer(blake3_hex: &str, base: usize) {
+    let Some(b) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.entity_buffer) else {
+        tracing::info!("the limbs' buffer: not known for this build, sent whole (LARP_ENTITY_FRONT)");
+        return;
+    };
+    larp_hle::entityfront::place(larp_hle::entityfront::Table {
+        at: base + b.ranges,
+        count: b.count,
+        stride: b.stride,
+        end_at: b.end_at,
+        unit: b.unit,
+        bytes: b.bytes,
+    });
+    ENTITY_LOCK.store(base + b.lock, Ordering::Relaxed);
+}
+
 /// In place of `tex_unlock(lock)`: the end of the write window is told,
 /// then the function runs with the lock's mode left for the Unmap it makes
 /// (the texture events take it there: `tex_lock` never passes the mode to
@@ -2088,7 +2575,11 @@ extern "system" fn tex_unlocking(lock: *mut u8) -> u64 {
         unsafe { std::mem::transmute(TEX_UNLOCK.load(Ordering::Acquire)) };
     // SAFETY: the lock the title passed, alive for this call.
     let l = unsafe { lock_at(lock) };
-    larp_hle::wcheap::unlocking(l);
+    if lock as usize == ENTITY_LOCK.load(Ordering::Relaxed) {
+        larp_hle::entityfront::closing(|| larp_hle::wcheap::unlocking(l));
+    } else {
+        larp_hle::wcheap::unlocking(l);
+    }
     larp_hle::texevents::unlocking(Some(l.mode));
     let result = original(lock);
     larp_hle::texevents::unlocking(None);
@@ -2366,6 +2857,52 @@ pub fn own_upscaler(base: usize, mode: &larp_game::hooks::UpscalerMode) -> bool 
     }
 }
 
+/// The function that sets the own upscaler's parts of the output size, as it was, and what [`own_scale_set`] reads
+/// and writes.
+static OWN_SCALE_SET: AtomicUsize = AtomicUsize::new(0);
+static OWN_SCALE: std::sync::OnceLock<(usize, larp_game::hooks::OwnUpscalerScale)> = std::sync::OnceLock::new();
+
+/// In place of the title's own upscaler's setting of its two parts of the output size
+/// (`larp_game::hooks::OwnUpscalerScale`): the function itself, then the whole output for both where the player chose
+/// "TAA (Native)" (`larp_gpu::dlss` `full_size`). Both or neither: with them apart the title takes its upscaling form.
+/// On the Vulkan layer a render size that was chosen is this upscaler's too (`own_part`).
+extern "system" fn own_scale_set(upscaler: usize) {
+    let (base, s) = OWN_SCALE.get().expect("set before the detour");
+    // SAFETY: what the detour stored before this could be reached: the function as it was, which takes the upscaler's
+    // object and writes two of its fields; the output's size are the title's globals in its mapped image, which it has
+    // written on this thread by now.
+    unsafe {
+        let original: extern "system" fn(usize) = std::mem::transmute(OWN_SCALE_SET.load(Ordering::Acquire));
+        original(upscaler);
+        let [width, height] = s.output.map(|at| ((base + at) as *const u32).read_volatile());
+        if larp_hle::dlss::full_size(width, height) {
+            for part in [s.render_part, s.made_part] {
+                ((upscaler + part) as *mut f32).write(1.0);
+            }
+        } else if let Some(part) = larp_hle::dlss::own_part() {
+            ((upscaler + s.render_part) as *mut f32).write(part);
+        }
+    }
+}
+
+/// Detours where the title's own upscaler gets its size in the image at `base` ([`own_scale_set`]). Without it "TAA
+/// (Native)" draws at the title's two thirds, and the menu says so. Call before the title runs.
+pub fn own_upscaler_scale(base: usize, mode: &larp_game::hooks::UpscalerMode) {
+    let f = &mode.own_scale.set;
+    let _ = OWN_SCALE.set((base, mode.own_scale));
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`, and no title code runs yet.
+    match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, own_scale_set as *const () as usize, &OWN_SCALE_SET) } {
+        Ok(()) => {
+            larp_hle::dlss::full_size_hooked();
+            tracing::debug!("hook: the own upscaler's size at title+{:#x} (the upscaler \"taa native\")", f.rva);
+        }
+        Err(e) => tracing::warn!(
+            "hook: the own upscaler's size at title+{:#x} not placed: {e}; \"TAA (Native)\" renders at two thirds, as off does",
+            f.rva
+        ),
+    }
+}
+
 /// Where [`own_upscaler_mask`] finds the title's two functions and its two sizes.
 struct OwnMask {
     plain: usize,
@@ -2396,6 +2933,14 @@ extern "system" fn own_upscaler_mask(run: usize) -> usize {
             (m.output as *const [u32; 2]).read_volatile(),
         )
     };
+    static SIZE: std::sync::Once = std::sync::Once::new();
+    if !render.contains(&0) && !output.contains(&0) {
+        SIZE.call_once(|| {
+            if larp_hle::lgx::on() {
+                tracing::info!(?render, ?output, "lgx: title temporal render and output sizes");
+            }
+        });
+    }
     let spread = mask_to_spread(masked, render, output);
     if spread {
         SAID.call_once(|| {
@@ -2631,7 +3176,12 @@ pub fn upscaler_mode(base: usize, mode: &larp_game::hooks::UpscalerMode) -> bool
                 f.rva
             );
             // The frame reset last: a change of the settings while the
-            // title runs needs it, the start does not.
+            // title runs needs it, the start does not. (On the Vulkan
+            // layer a change is for the next start: the card held the old
+            // targets and the new.)
+            if larp_hle::lgx::on() && !larp_core::switch::on("LGX_UPSCALER_LIVE") {
+                return true;
+            }
             let f = &mode.reset_sizes;
             let entry = reset_sizes as *const () as usize;
             // SAFETY: as above.
@@ -2742,11 +3292,12 @@ static SCENE_AT: std::sync::OnceLock<larp_hle::swrt::SceneAt> = std::sync::OnceL
 /// (`larp_gpu::scenepass`), counted with the objects its lists hold; else the function as it was.
 /// Its two callers read nothing it returns.
 extern "system" fn scene_filled(context: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
-    if larp_hle::scenepass::left_out() {
+    if larp_hle::scenepass::left_out() || larp_hle::lgx::simple_light() {
         // SAFETY: the dwords at +4 of two list heads in the title's mapped image.
         let listed = SCENE_LISTS.iter().map(|at| u64::from(unsafe { ((at.load(Ordering::Relaxed) + 4) as *const u32).read_volatile() })).sum();
         larp_hle::scenepass::counted(listed);
-        if let Some(at) = SCENE_AT.get() {
+        // (Our own rays are the other layer's.)
+        if let Some(at) = SCENE_AT.get().filter(|_| !larp_hle::lgx::on()) {
             larp_hle::swrt::scene(at, a);
         }
         larp_hle::rtbooks::phase_over();
@@ -3643,6 +4194,12 @@ extern "system" fn planes_written_back(player: u64, b: u64, c: u64, d: u64) -> u
     // SAFETY: the function as it was.
     let original: extern "system" fn(u64, u64, u64, u64) -> u64 =
         unsafe { std::mem::transmute(WRITEBACK.load(Ordering::Acquire)) };
+    // beta2's texture events hear a skip; lgx has nothing to hear.
+    let skipped = |why: VideoSkip| {
+        if !larp_hle::lgx::on() {
+            larp_hle::texevents::video_skipped(why);
+        }
+    };
     let result = original(player, b, c, d);
     let field = |i: usize| VIDEO_FIELDS[i].load(Ordering::Relaxed);
     let [no_textures_at, state_at, playing, set_at, sets_at, set_stride, plane_stride, sets, planes] =
@@ -3655,17 +4212,17 @@ extern "system" fn planes_written_back(player: u64, b: u64, c: u64, d: u64) -> u
     // offsets are the build's (`VideoPlanes`).
     let (no_textures, state) = unsafe { (p.add(no_textures_at).read(), p.add(state_at).read()) };
     if no_textures != 0 {
-        larp_hle::texevents::video_skipped(VideoSkip::NoTextures);
+        skipped(VideoSkip::NoTextures);
         return result;
     }
     if usize::from(state) != playing {
-        larp_hle::texevents::video_skipped(VideoSkip::NotPlaying);
+        skipped(VideoSkip::NotPlaying);
         return result;
     }
     // SAFETY: as above.
     let set = unsafe { p.add(set_at).cast::<u32>().read_unaligned() };
     if set as usize >= sets {
-        larp_hle::texevents::video_skipped(VideoSkip::SetIndex);
+        skipped(VideoSkip::SetIndex);
         return result;
     }
     let mut present = Vec::with_capacity(planes);
@@ -3678,6 +4235,11 @@ extern "system" fn planes_written_back(player: u64, b: u64, c: u64, d: u64) -> u
         if allocate != 0 && buffer != 0 {
             present.push((plane as u32, buffer as usize));
         }
+    }
+    if larp_hle::lgx::on() {
+        let planes: Vec<usize> = present.iter().map(|&(_, buffer)| buffer).collect();
+        larp_hle::lgx::memory::video_planes(&planes);
+        return result;
     }
     larp_hle::texevents::video_written(pager_windows(), player as usize, set, &present);
     result

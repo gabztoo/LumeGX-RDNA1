@@ -104,6 +104,7 @@ use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R16G16B16A
 use windows::Win32::Graphics::Dxgi::IDXGISwapChain3;
 use windows::core::Interface;
 
+use crate::betweens;
 use crate::dlss::{Map, Params, succeeded};
 use crate::fgclock::{Clock, ClockPart, What};
 use crate::fgdrain::{self, Drained};
@@ -259,7 +260,33 @@ fn pick_generator(asked: u32, can: impl Fn(Generator) -> bool) -> Generator {
 }
 
 fn chosen() -> Generator {
-    pick_generator(ASKED_GENERATOR.load(Relaxed), can)
+    // (The Vulkan layer has FSR's alone, whichever a run with D3D12 was given.)
+    if on_vulkan() { Generator::Fsr } else { pick_generator(ASKED_GENERATOR.load(Relaxed), can) }
+}
+
+/// Whether the run is on the Vulkan layer, which shows the pictures itself ([`crate::fsrfg::vulkan`]).
+pub fn on_vulkan() -> bool {
+    crate::ffx::vulkan().is_some()
+}
+
+/// [`prepare`] for the Vulkan layer: whether FSR's library is `found` there, or why not. No other generator runs on it.
+pub fn found_on_vulkan(found: Result<(), String>) {
+    for generator in Generator::ALL {
+        let _ = OFFERED[generator.index()].set(match generator {
+            Generator::Fsr => found.clone().map(|()| FSR_MOST),
+            _ => Err("not on Vulkan yet".to_owned()),
+        });
+    }
+}
+
+/// Whether the Vulkan layer is to generate now: the setting asks for it, and the layer's upscaler gives it its inputs.
+pub fn asked_on_vulkan() -> bool {
+    wanted().1 != 0 && crate::dlss::on()
+}
+
+/// The Vulkan layer makes no more pictures in this run.
+pub fn gave_up_on_vulkan(why: &str) {
+    give_up(Generator::Fsr, format_args!("{why}"));
 }
 
 /// The generator that generates when frames are asked for, and the most
@@ -587,13 +614,61 @@ fn rate_of(generator: Generator) -> Option<Rate> {
 /// another thread between the present's reading of the count and this: a rate of another count waits for the
 /// next present, and this frame's pictures lie at even parts. (Its moments were more than the pictures once,
 /// and the game ended.)
-fn phases_for(rate: Option<Rate>, each: u32, steps: &mut Steps, step: Duration) -> Option<Phases> {
-    let phases = rate.filter(|rate| rate.most() == each).map(|rate| steps.next(rate, step));
+/// `even`: they are shown at even steps.
+fn phases_for(rate: Option<Rate>, each: u32, steps: &mut Steps, step: Duration, even: bool) -> Option<Phases> {
+    let phases = rate.filter(|rate| rate.most() == each).map(|rate| if even { steps.next_even(rate, step) } else { steps.next(rate, step) });
     if phases.is_none() {
         // The title's own picture ends the frame: the next follow it.
         steps.anew();
     }
     phases
+}
+
+/// For the settings menu: what keeps MVFG's pictures from being turned on with the mouse ([`crate::latecam`]), if
+/// anything does.
+pub fn reprojection_status() -> String {
+    let runs = running() == Some(Generator::Mvfg) && rate_of(Generator::Mvfg).is_some();
+    if runs || !crate::latecam::wanted() {
+        return String::new();
+    }
+    larp_core::i18n::text("status.reprojection_needs").to_owned()
+}
+
+/// The same of the pictures between them ([`crate::betweens`]); else how many are shown a second while the camera turns.
+pub fn turning_status() -> String {
+    use larp_core::i18n;
+    let hz = crate::screenrate::hz();
+    let Some(step) = betweens::step(hz) else { return String::new() };
+    if running() != Some(Generator::Mvfg) || rate_of(Generator::Mvfg).is_none() || !crate::latecam::wanted() {
+        return i18n::text("status.turning_needs").to_owned();
+    }
+    if betweens::needs_queue() {
+        return i18n::text("status.turning_needs_queue").to_owned();
+    }
+    let rate = (1.0 / step.as_secs_f64()).round() as u32;
+    if let Some(Rate::Target(n)) = rate_of(Generator::Mvfg)
+        && step.as_secs_f64() * f64::from(n) >= betweens::WORTH_IT
+    {
+        return i18n::format("status.turning_too_low", &[&rate, &n]);
+    }
+    if betweens::rests() {
+        return i18n::text("status.turning_rests").to_owned();
+    }
+    i18n::format("status.turning_rate", &[&rate, &hz])
+}
+
+/// The same of small turns that go with the hand ([`crate::smallturns`]).
+pub fn small_turns_status() -> String {
+    use larp_core::i18n;
+    if !crate::smallturns::asked() {
+        String::new()
+    } else if running() != Some(Generator::Mvfg) || rate_of(Generator::Mvfg).is_none() || !crate::latecam::wanted() {
+        i18n::text("status.turning_needs").to_owned()
+    } else if !crate::smallturns::wanted() {
+        i18n::text("status.turning_needs_queue").to_owned()
+    } else {
+        String::new()
+    }
 }
 
 /// For the settings menu: whether the generator that is chosen, or taken with none
@@ -696,7 +771,8 @@ pub fn status() -> String {
     }
     let rate = rate_of(generator);
     let count = rate.map_or(asked.min(most), Rate::most);
-    let mut said = if (running(), generated_each()) != (Some(generator), count) {
+    let runs = if on_vulkan() { crate::fsrfg::vulkan::running().is_some() } else { (running(), generated_each()) == (Some(generator), count) };
+    let mut said = if !runs {
         larp_core::i18n::format("status.fg_next_present", &[&generator.name()])
     } else {
         match generator {
@@ -734,6 +810,9 @@ pub fn status() -> String {
 /// named for the last context made, else the newest it offers, which it
 /// makes unless told otherwise.
 fn fsr_version() -> String {
+    if let Some(version) = crate::fsrfg::vulkan::running() {
+        return version;
+    }
     held(&FSR_RUNS).clone().unwrap_or_else(|| {
         FSR_VERSIONS.get().and_then(|v| v.first()).map_or_else(|| "?".to_owned(), |v| format!("{v} (offered)"))
     })
@@ -838,7 +917,8 @@ pub(crate) fn offer_for_test() {
 /// does not wait for ever for a thread that shows a picture and may itself
 /// stand still. After [`RESET_WAIT`] the next present turns it off (the hold).
 pub(crate) fn frame_reset() {
-    if asked() == 0 {
+    // (On the Vulkan layer the next upscaled frame says what is new.)
+    if asked() == 0 || on_vulkan() {
         return;
     }
     let turn = keep().turn(RESETS_SEEN.fetch_add(1, Relaxed));
@@ -948,7 +1028,7 @@ fn stay_through_reset(anew: bool) {
     PENDING_ANY.store(false, Relaxed);
     *held(&SUBMITTED) = None;
     if anew && ended == Drained::Reached {
-        (p.sets, p.feature, p.car, p.turn, p.edge) = ([None, None], None, None, None, None);
+        (p.sets, p.feature, p.car, p.turn, p.edge) = ([None, None, None], None, None, None, None);
         *held(&COPIES) = None;
     }
     tracing::info!(?ended, anew, "frame generation: stays as the title makes its targets again");
@@ -1008,6 +1088,13 @@ static CAMERA_SOURCE: OnceLock<fn() -> Option<Camera>> = OnceLock::new();
 /// upscaler dispatch. Without one no frame is generated.
 pub fn set_camera_source(source: fn() -> Option<Camera>) {
     let _ = CAMERA_SOURCE.set(source);
+}
+
+/// The title's camera now (right, up, forward, position), if it is the one of an upscaler dispatch that names these
+/// planes and this field of view.
+pub(crate) fn camera_axes(planes: [f32; 2], fov: f32, depth_inverted: bool) -> Option<[[f32; 3]; 4]> {
+    let camera = CAMERA_SOURCE.get().and_then(|read| read())?;
+    Some(View::told(&camera, planes, fov, depth_inverted)?.axes())
 }
 
 /// Asks each generator whether it is there, and keeps the answers for
@@ -1453,6 +1540,11 @@ impl View {
     /// one and at right angles, and its projection the one the dispatch
     /// names.
     fn of(camera: &Camera, inputs: &Inputs) -> Option<View> {
+        View::told(camera, inputs.planes, inputs.fov, inputs.depth_inverted)
+    }
+
+    /// The same for a dispatch that named these planes and this field of view.
+    fn told(camera: &Camera, planes: [f32; 2], told_fov: f32, depth_inverted: bool) -> Option<View> {
         let m = camera.matrix;
         let axis = |i: usize| [f64::from(m[i][0]), f64::from(m[i][1]), f64::from(m[i][2])];
         let (right, up, back, at) = (axis(0), axis(1), axis(2), axis(3));
@@ -1475,9 +1567,9 @@ impl View {
             return None;
         }
         // The dispatch's planes and field of view come from this record.
-        let (least, most) = (f64::from(inputs.planes[0].min(inputs.planes[1])), f64::from(inputs.planes[0].max(inputs.planes[1])));
+        let (least, most) = (f64::from(planes[0].min(planes[1])), f64::from(planes[0].max(planes[1])));
         let close = |a: f64, b: f64| (a - b).abs() <= 1e-3 * a.abs().max(b.abs());
-        if !(close(near, least) && close(far, most) && close(fov, f64::from(inputs.fov))) {
+        if !(close(near, least) && close(far, most) && close(fov, f64::from(told_fov))) {
             return None;
         }
         let to_world = [
@@ -1496,7 +1588,7 @@ impl View {
         // The camera looks down its negative third axis; depth runs from 0
         // at the near plane to 1 at the far one, or the other way round.
         let (sx, sy) = (1.0 / ((fov / 2.0).tan() * aspect), 1.0 / (fov / 2.0).tan());
-        let (a, b) = if inputs.depth_inverted {
+        let (a, b) = if depth_inverted {
             (near / (far - near), near * far / (far - near))
         } else {
             (far / (near - far), near * far / (near - far))
@@ -1509,6 +1601,20 @@ impl View {
     /// This camera's clip space to `other`'s.
     fn clip_to_clip_of(&self, other: &View) -> M4 {
         mul(&mul(&mul(&self.from_clip, &self.to_world), &other.from_world), &other.to_clip)
+    }
+
+    /// The clip space of the camera at `t` of the way from `earlier` to this one, to that of the camera turned on from it
+    /// by `lead`, round what is at `around` in its space ([`crate::latecam`]).
+    fn led(&self, earlier: &View, t: f64, lead: [f64; 2], around: [f64; 3]) -> M4 {
+        let mix = |a: f64, b: f64| a + (b - a) * t;
+        // (The world's upright is its third axis.)
+        let upright = [0, 1, 2].map(|i| mix(earlier.to_world[i][2], self.to_world[i][2]));
+        crate::latecam::turn(lead, upright, around, &self.to_clip, &self.from_clip)
+    }
+
+    /// By what angle it looks another way than `earlier`, radians.
+    fn turned_from(&self, earlier: &View) -> f64 {
+        (0..3).map(|k| self.to_world[2][k] * earlier.to_world[2][k]).sum::<f64>().clamp(-1.0, 1.0).acos()
     }
 
     /// How the camera went since `earlier`, for [`crate::fsrfg::Frame::way`]: its right and its up axis (as far as the
@@ -1546,6 +1652,10 @@ struct Pictures {
     made_for: (u32, u32, i32),
     /// Width, height and format of each of the title's planes over it, and the size ours has.
     over_for: Vec<((u64, u32, i32), [u32; 2])>,
+    /// How deep each generated one is, for pictures between them ([`crate::betweens`]); none where there was no memory.
+    depths: Vec<ID3D12Resource>,
+    /// Whether they were asked for.
+    deep: bool,
 }
 
 /// What a generator's feature is made for: one is made again when any of
@@ -1625,6 +1735,16 @@ struct Source {
     free_at: u64,
     /// The moments of the frame's pictures, at a rate ([`crate::fgrate`]).
     phases: Option<Phases>,
+    /// Where their cameras look, for pictures between them ([`crate::betweens`]).
+    views: Option<Arc<betweens::Views>>,
+}
+
+/// The picture shown last, kept for those between it and the next ([`crate::betweens`]).
+struct Stay {
+    due: Due<Source>,
+    /// Which of its frame's.
+    k: usize,
+    stands: betweens::Stands,
 }
 
 /// Everything the presenting side has, under one lock: the thread that
@@ -1639,8 +1759,10 @@ struct Presenting {
     /// The lists on that queue, if there is one.
     shows: Option<Lane>,
     /// The pictures of the last frame and, with a queue for the presents, of the
-    /// one before ([`Presenting::pictures_for`]).
-    sets: [Option<Set>; 2],
+    /// ones before ([`Presenting::pictures_for`]).
+    sets: [Option<Set>; 3],
+    /// There was no memory for the third.
+    no_third: bool,
     /// Which of them is the last frame's.
     at: usize,
     clock: Option<Clock>,
@@ -1661,6 +1783,8 @@ struct Presenting {
     failures: u32,
     /// Where the next picture falls, at a rate ([`crate::fgrate`]).
     steps: Steps,
+    /// The mouse against the title's camera, for MVFG's pictures.
+    late: crate::latecam::Follow,
     /// MVFG makes no pictures in a view through a scope.
     scope: crate::fgscope::Hold,
     /// The player's car's marks for FSR frame generation ([`crate::fgcar`]).
@@ -1673,6 +1797,8 @@ struct Presenting {
     edge: Option<crate::fgcar::edge::Edge>,
     /// How the pictures given to [`Presenting::show`] now are sent.
     how: How,
+    stay: Option<Stay>,
+    beat: betweens::Beat,
 }
 
 // SAFETY: host objects that are free-threaded (a swap chain, a fence, lists
@@ -1862,7 +1988,8 @@ impl Presenting {
             window,
             makes,
             shows,
-            sets: [None, None],
+            sets: [None, None, None],
+            no_third: false,
             at: 0,
             clock: clock.or_else(|| Clock::new(&host.device, host.graphics_queue())),
             feature: None,
@@ -1874,12 +2001,15 @@ impl Presenting {
             step: Duration::from_micros(33_333),
             failures: 0,
             steps: Steps::new(),
+            late: Default::default(),
             scope: Default::default(),
             car: None,
             filled: Default::default(),
             turn: None,
             edge: None,
             how: How::Clock,
+            stay: None,
+            beat: Default::default(),
         })
     }
 
@@ -1889,7 +2019,7 @@ impl Presenting {
     fn source(&mut self) -> Option<Source> {
         let set = self.sets[self.at].as_mut()?;
         set.free_at = presentqueue::own().map_or(0, PresentQueue::take);
-        Some(Source { pictures: set.pictures.clone(), free_at: set.free_at, phases: None })
+        Some(Source { pictures: set.pictures.clone(), free_at: set.free_at, phases: None, views: None })
     }
 
     /// Whether the pictures that wait are paced by the card, past the title's next
@@ -1901,13 +2031,38 @@ impl Presenting {
     /// Shows one of our pictures, and gives the frame's back behind its last. How long
     /// its Present call took.
     fn show(&mut self, host: &Host, due: &Due<Source>) -> Duration {
-        let took = self.put(host, due);
+        self.leave();
+        let turn = self.with_the_hand(host, due);
+        let took = self.put(host, due, turn);
         if due.last
             && let Some(own) = presentqueue::own()
         {
             own.give_back(due.of.free_at);
         }
         took
+    }
+
+    /// How the picture is turned on to where the mouse has the camera now ([`crate::smallturns`]).
+    fn with_the_hand(&self, host: &Host, due: &Due<Source>) -> Option<(ID3D12Resource, betweens::Turn)> {
+        let part = crate::smallturns::part();
+        if part <= 0.0 {
+            return None;
+        }
+        let k = self.turns(host, due)?;
+        let by = Self::hand(due, k)?.map(|v| v * part);
+        if by[0].hypot(by[1]) < 1e-4 {
+            return None;
+        }
+        Some((due.of.pictures.depths[k].clone(), due.of.views.as_ref()?.turn(k, by, self.window.0)?))
+    }
+
+    /// By how much picture `k` is to be turned on for that.
+    fn hand(due: &Due<Source>, k: usize) -> Option<[f64; 2]> {
+        let all = due.of.views.as_ref()?.lacks.get(k)?.now();
+        let far = all[0].hypot(all[1]);
+        let share = crate::smallturns::share(far);
+        crate::smallturns::turned(share * far, far);
+        Some(all.map(|v| v * share))
     }
 
     /// The title's own picture of its last frame now, with nothing before it.
@@ -1928,9 +2083,109 @@ impl Presenting {
         }
     }
 
+    /// The picture that stayed for those between goes: its frame's are given back, if it was the last.
+    fn leave(&mut self) {
+        if let Some(stay) = self.stay.take()
+            && stay.due.last
+            && let Some(own) = presentqueue::own()
+        {
+            own.give_back(stay.due.of.free_at);
+        }
+    }
+
+    /// The time between two beats, where the pictures go on one ([`crate::betweens`]): not where MVFG's come as often.
+    fn beats(&self) -> Option<Duration> {
+        if !betweens::wanted() || betweens::rests() || !self.line.evenly {
+            return None;
+        }
+        let hz = crate::screenrate::hz();
+        // (By what is asked of MVFG, not what it reaches: that goes up and down.)
+        let shown = match rate_of(Generator::Mvfg)? {
+            Rate::Target(n) => f64::from(n),
+            Rate::Tenths(n) => f64::from(n) / 10.0 / self.line.interval().as_secs_f64(),
+        };
+        betweens::step(hz).filter(|step| step.as_secs_f64() * shown < betweens::WORTH_IT)
+    }
+
+    /// Whether `due` can be turned on.
+    fn turns(&self, host: &Host, due: &Due<Source>) -> Option<usize> {
+        let Shown::Generated(k) = due.shown else { return None };
+        let of = &due.of;
+        let made = of.pictures.made_for;
+        let fits = [made.0, made.1] == self.window.0 && !crate::planes::exposure_active() && crate::planes::aspect_viewport(self.window.0).is_none();
+        (fits && of.views.as_ref().is_some_and(|v| k < v.looks.len()) && k < of.pictures.depths.len() && betweens::ready(&host.device, self.window.1)).then_some(k)
+    }
+
+    /// Shows what is due on the beat; how long nothing more is.
+    fn show_on_beat(&mut self, host: &Host, step: Duration) -> Option<Duration> {
+        /// Between two calls, for the title's present to get in.
+        const ROOM: Duration = Duration::from_micros(300);
+        betweens::say(step);
+        let mut left = loop {
+            // SAFETY: our fence. (All reached on a removed device: nothing is shown then.)
+            let done = unsafe { self.makes.fence.GetCompletedValue() };
+            let now = Instant::now();
+            let next = self.line.next(now, self.by_card(), |value| done >= value);
+            self.tally();
+            let due = match next {
+                Next::Show(due) => due,
+                Next::In(time) => break Some(time),
+                Next::Idle => break None,
+            };
+            let Some(k) = self.turns(host, &due) else {
+                self.show(host, &due);
+                continue;
+            };
+            if self.stay.as_ref().is_some_and(|stay| stay.stands.shown.is_none()) {
+                DROPPED[OVERDUE].fetch_add(1, Relaxed);
+            }
+            self.leave();
+            let look = due.of.views.as_ref().map_or([0.0; 2], |v| v.looks[k]);
+            let at = self.line.timed.unwrap_or(now);
+            self.stay = Some(Stay { due, k, stands: betweens::Stands { look, at, shown: None } });
+        };
+        let Some(stay) = &self.stay else { return left };
+        let coming = self.line.coming().and_then(|(at, k, of)| Some((at, *of.views.as_ref()?.looks.get(k)?)));
+        // SAFETY: our fence.
+        let busy = self.shows.as_ref().is_some_and(|shows| unsafe { shows.fence.GetCompletedValue() } < shows.sent);
+        let mut stands = stay.stands;
+        let part = crate::smallturns::part();
+        let hand = if part > 0.0 { Self::hand(&stay.due, stay.k).map(|by| (part, by)) } else { None };
+        let wait = match self.beat.next(Instant::now(), step, stands, coming, busy, betweens::room(), hand) {
+            betweens::Do::Show(by) => {
+                let turn = (by != [0.0; 2]).then(|| stay.due.of.views.as_ref()?.turn(stay.k, by, self.window.0)).flatten();
+                let own = stands.shown.replace(by).is_none();
+                let due = Due { last: false, ..stay.due.clone() };
+                let turn = turn.map(|turn| (due.of.pictures.depths[stay.k].clone(), turn));
+                let turned = turn.is_some();
+                let took = self.put(host, &due, turn);
+                if own {
+                    betweens::TURNED.fetch_add(turned.into(), Relaxed);
+                } else {
+                    betweens::BETWEEN.fetch_add(1, Relaxed);
+                    betweens::CALLED_US.fetch_add(took.as_micros() as u64, Relaxed);
+                }
+                if let Some(stay) = &mut self.stay {
+                    stay.stands = stands;
+                }
+                Some(ROOM)
+            }
+            betweens::Do::Wait(time) => {
+                betweens::BUSY.fetch_add((busy && time == step).into(), Relaxed);
+                Some(time.max(ROOM))
+            }
+            betweens::Do::Rest => None,
+        };
+        left = left.map(|left| left.max(ROOM));
+        match (left, wait) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
     /// Puts one of our pictures into the swap chain's buffer on a list of ours,
-    /// with the planes over it, then presents it: how long that call took.
-    fn put(&mut self, host: &Host, &Due { shown, made_at, of: Source { ref pictures, phases, .. }, .. }: &Due<Source>) -> Duration {
+    /// with the planes over it, then presents it: how long that call took. `turn`: how deep it is, and how it is turned on.
+    fn put(&mut self, host: &Host, &Due { shown, made_at, of: Source { ref pictures, phases, .. }, .. }: &Due<Source>, turn: Option<(ID3D12Resource, betweens::Turn)>) -> Duration {
         let source = match shown {
             Shown::Kept => &pictures.kept,
             Shown::Generated(i) => &pictures.generated[i],
@@ -1943,7 +2198,8 @@ impl Presenting {
         let Ok(back) = back else { return Duration::ZERO };
         let (size, format) = self.window;
         // Copied where it has the window's size, drawn stretched where not.
-        let whole = [pictures.made_for.0, pictures.made_for.1] == size
+        let whole = turn.is_none()
+            && [pictures.made_for.0, pictures.made_for.1] == size
             && !crate::planes::exposure_active()
             && crate::planes::aspect_viewport(size).is_none();
         // The layer's panel over the picture, if one shows: its buffer.
@@ -2012,7 +2268,9 @@ impl Presenting {
                 }
                 if !whole || (!amd_ui && !pictures.over.is_empty()) {
                     to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
-                    if !whole {
+                    let viewed = crate::mvfg::read_format(DXGI_FORMAT(pictures.made_for.2));
+                    let turned = turn.as_ref().is_some_and(|(depths, turn)| betweens::record(host, list, (&back, format), (source, viewed), depths, turn));
+                    if !whole && !turned {
                         crate::planes::record(host, list, &back, size, format, source, DXGI_FORMAT(pictures.made_for.2), false);
                     }
                     if !amd_ui {
@@ -2061,6 +2319,9 @@ impl Presenting {
         drop(apart);
         crate::host::presented(result);
         let took = called.elapsed();
+        if presentqueue::own().is_some() {
+            betweens::called(took);
+        }
         let us = took.as_micros() as u64;
         CALLED_US.fetch_add(us, Relaxed);
         CALLED_MOST_US.fetch_max(us, Relaxed);
@@ -2075,6 +2336,7 @@ impl Presenting {
     /// The oldest frame that waits is shown out: its generated pictures are let go
     /// and the title's own is shown now. False: none waits.
     fn show_out(&mut self, host: &Host) -> bool {
+        self.leave();
         let Some(due) = self.line.out(Instant::now()) else { return false };
         self.how = How::Present;
         self.show(host, &due);
@@ -2119,7 +2381,10 @@ impl Presenting {
 
     /// Shows what is due; how long nothing more is (`None`: until a frame comes).
     fn show_due(&mut self, host: &Host) -> Option<Duration> {
-        let time = self.show_all_due(host);
+        let time = match self.beats() {
+            Some(step) => self.show_on_beat(host, step),
+            None => self.show_all_due(host),
+        };
         self.mark_place();
         time
     }
@@ -2171,6 +2436,10 @@ impl Presenting {
     /// one's list, though with the card far behind not all may be sent now: the
     /// graphics queue is told to wait for them there ([`HELD_BACK`]). Twice is
     /// enough so, however many frames wait.
+    ///
+    /// Not where they are shown at even steps, some milliseconds later ([`fgpace::Line::evenly`]): the graphics queue then
+    /// had to wait at two frames of three, and with it, on an RX 5700 XT, Present stood for 200 ms every few seconds. There
+    /// they are there three times, as far as the card's memory allows.
     fn pictures_for(&mut self, size: [u32; 2], format: DXGI_FORMAT, count: usize, over: &[Over]) -> Option<Arc<Pictures>> {
         let key = (size[0], size[1], format.0);
         // A plane larger than it is shown is kept at that size: scaled once, not at every picture.
@@ -2187,18 +2456,24 @@ impl Presenting {
             })
             .unzip();
         if let Some(own) = presentqueue::own() {
-            self.at ^= 1;
+            let sets = if crate::latecam::wanted() && !self.no_third && running() == Some(Generator::Mvfg) { 3 } else { 2 };
+            self.at = (self.at + 1) % sets;
+            if sets == 2 {
+                self.sets[2] = None;
+            }
             if let Some(set) = &self.sets[self.at]
                 && own.graphics_after_given_back(set.free_at).ok()?
             {
                 HELD_BACK.fetch_add(1, Relaxed);
             }
         }
+        let deep = (betweens::wanted() || crate::smallturns::wanted()) && running() == Some(Generator::Mvfg);
         if let Some(set) = &self.sets[self.at]
             && let p = &set.pictures
             && p.made_for == key
             && p.generated.len() == count
             && p.over_for == over_for
+            && p.deep == deep
         {
             return Some(p.clone());
         }
@@ -2213,8 +2488,14 @@ impl Presenting {
             Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
             ..Default::default()
         };
-        let kept = texture(&desc, PICTURE_REST)?;
-        let generated = (0..count).map(|_| texture(&desc, PICTURE_REST)).collect::<Option<Vec<_>>>()?;
+        let made = texture(&desc, PICTURE_REST).and_then(|kept| {
+            let generated = (0..count).map(|_| texture(&desc, PICTURE_REST)).collect::<Option<Vec<_>>>()?;
+            Some((kept, generated))
+        });
+        let Some((kept, generated)) = made else {
+            return self.without_third(size, format, count, over);
+        };
+        let planes = over;
         // As the title's, less what only its own use needs: a copy is
         // written by copies and read by the draw.
         let over = over_descs
@@ -2231,7 +2512,8 @@ impl Presenting {
                 }
                 Some((texture(&desc, OVER_REST)?, plane.1))
             })
-            .collect::<Option<Vec<_>>>()?;
+            .collect::<Option<Vec<_>>>();
+        let Some(over) = over else { return self.without_third(size, format, count, planes) };
         let mb = |[w, h]: [u32; 2]| f64::from(w) * f64::from(h) * 4.0 / f64::from(1 << 20);
         tracing::info!(
             window = ?self.window.0,
@@ -2239,13 +2521,30 @@ impl Presenting {
             pictures = count + 1,
             interface = ?over_for.iter().map(|o| o.1).collect::<Vec<_>>(),
             mb = mb(size) * (count + 1) as f64 + over_for.iter().map(|o| mb(o.1)).sum::<f64>(),
-            sets = if presentqueue::own().is_some() { 2 } else { 1 },
+            set = self.at + 1,
             "frame generation: pictures made (the MB are one set's)"
         );
-        let made = Arc::new(Pictures { kept, generated, over, made_for: key, over_for });
+        let depths = deep.then(|| {
+            let [w, h] = size.map(|s| s.div_ceil(betweens::DEPTHS_PART));
+            let desc = D3D12_RESOURCE_DESC { Width: u64::from(w), Height: h, Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16_FLOAT, ..desc };
+            (0..count).map(|_| texture(&desc, PICTURE_REST)).collect::<Option<Vec<_>>>()
+        });
+        let depths = depths.flatten().unwrap_or_default();
+        let made = Arc::new(Pictures { kept, generated, over, made_for: key, over_for, depths, deep });
         // (Each list and each frame that waits holds the ones before for itself.)
         self.sets[self.at] = Some(Set { pictures: made.clone(), free_at: 0 });
         Some(made)
+    }
+
+    /// No memory for a set: of a third, the first two are taken in turn again, from the first.
+    fn without_third(&mut self, size: [u32; 2], format: DXGI_FORMAT, count: usize, over: &[Over]) -> Option<Arc<Pictures>> {
+        if self.at != 2 {
+            return None;
+        }
+        tracing::info!("frame generation: no memory for a third set of pictures; they are shown as the card makes them");
+        self.no_third = true;
+        self.at = 1;
+        self.pictures_for(size, format, count, over)
     }
 }
 
@@ -2859,6 +3158,7 @@ pub(crate) fn present(
         counter.fetch_add(1, Relaxed);
         p.anew = true;
         p.earlier = None;
+        p.late.broken();
         false
     };
     if plain {
@@ -2965,7 +3265,52 @@ pub(crate) fn present(
         || (wanted.any_moment && p.feature.as_ref().is_none_or(|f| f.made_for != wanted));
     let earlier = p.earlier.unwrap_or(view);
     // At a rate: the moments of this frame's pictures, none of them where it starts anew.
-    let phases = phases_for(rate_of(generator).filter(|_| !reset), each, &mut p.steps, p.step);
+    let phases = phases_for(rate_of(generator).filter(|_| !reset), each, &mut p.steps, p.step, generator == Generator::Mvfg && crate::latecam::wanted());
+    // MVFG's are turned on with what the mouse did since: where the interface is apart from the picture, or it would turn too.
+    let mut turns = Vec::new();
+    let mut views = None;
+    // Where its pictures' cameras stand between the two frames, if not by their time.
+    let mut moments: Option<Vec<f32>> = None;
+    let mut phases = phases;
+    if generator != Generator::Mvfg || !crate::latecam::wanted() {
+        p.late.broken();
+    } else {
+        if reset {
+            p.late.broken();
+        }
+        let lead = p.late.present(&view.to_world, phases.map(|p| p.long()).filter(|l| !l.is_zero()).unwrap_or(p.step.clamp(Duration::from_millis(5), PAUSE)));
+        let apart = !over.is_empty() || hudless.is_some();
+        if !apart && !reset {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| tracing::info!("MVFG: a frame is not turned on with the mouse: its interface is not apart from the picture (said once)"));
+        }
+        let all = phases.map(Phases::all_made);
+        let turn = view.turned_from(&earlier);
+        let wide = 2.0 * (1.0 / view.to_clip[0][0]).atan();
+        let at: Vec<_> = all.as_ref().map_or(&[][..], Phases::generated).iter().map(|&t| crate::latecam::nearer(f64::from(t), turn, wide)).collect();
+        let leads: Vec<_> = at.iter().map(|&t| (t, lead.at(t))).collect();
+        let led = leads.iter().any(|(_, lead)| lead.iter().any(|v| v.abs() > 5e-5));
+        // (A small turn starts with the hand only if the pictures before it can be turned on already.)
+        p.late.after = if led || crate::smallturns::part() > 0.0 && lead.free() { 48 } else { p.late.after.saturating_sub(1) };
+        if apart && crate::mvfg::camera_on() && p.late.after != 0 {
+            phases = all;
+            moments = Some(at.iter().map(|&t| t as f32).collect());
+            // (Nor are there any between those of a turn that goes in leaps.)
+            if !pictures.depths.is_empty() && !over.is_empty() && turn < 0.3 * wide {
+                views = Some(Arc::new(betweens::Views {
+                    looks: leads.iter().map(|&(t, l)| lead.look(t, l)).collect(),
+                    lacks: leads.iter().map(|&(t, l)| lead.lacks(t, l)).collect(),
+                    around: p.late.around.place(),
+                    to_clip: view.to_clip,
+                    from_clip: view.from_clip,
+                    planes: inputs.planes,
+                    depth_inverted: inputs.depth_inverted,
+                }));
+            }
+            turns.extend(leads.iter().map(|&(t, lead)| view.led(&earlier, t, lead, p.late.around.place())));
+        }
+    }
+    let phases = phases;
     let makes = phases.map_or(each, |phases| phases.generated().len() as u32);
     let mut feature = p.feature.clone().filter(|f| f.made_for == wanted).or_else(|| made.clone().flatten());
     // Why the generation failed, if it did.
@@ -3052,6 +3397,7 @@ pub(crate) fn present(
                 let to_write: Vec<_> = pictures
                     .generated
                     .iter()
+                    .chain(&pictures.depths)
                     .map(|g| transition(g, PICTURE_REST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS))
                     .collect();
                 list.ResourceBarrier(&to_write);
@@ -3175,9 +3521,10 @@ pub(crate) fn present(
                             vectors: &inputs.copies.vectors,
                             picture: &pictures.kept,
                             hudless: bare,
+                            apart: !over.is_empty(),
                             // (Started anew nothing made is shown, below: the frame is only kept for the next.)
                             outputs: if reset { &[] } else { &pictures.generated[..makes as usize] },
-                            phases: phases.as_ref().map(Phases::generated),
+                            phases: moments.as_deref().or_else(|| phases.as_ref().map(Phases::generated)),
                             bars,
                             size,
                             format,
@@ -3189,6 +3536,9 @@ pub(crate) fn present(
                             jitter: inputs.jitter,
                             camera: crate::mvfg::camera_on()
                                 .then(|| [single(&view.clip_to_clip_of(&earlier)), single(&earlier.clip_to_clip_of(&view))]),
+                            turns: &turns,
+                            depths: if views.is_some() { &pictures.depths } else { &[] },
+                            around: if turns.is_empty() { 0.0 } else { (-p.late.around.place()[2]).clamp(0.0, 20.0) as f32 },
                             narrow: crate::mvfg::narrow(inputs.fov, inputs.render),
                             reset,
                         };
@@ -3198,6 +3548,7 @@ pub(crate) fn present(
                 let to_show: Vec<_> = pictures
                     .generated
                     .iter()
+                    .chain(&pictures.depths)
                     .map(|g| transition(g, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, PICTURE_REST))
                     .collect();
                 list.ResourceBarrier(&to_show);
@@ -3304,15 +3655,20 @@ pub(crate) fn present(
     let made_at = p.makes.sent;
     let Some(mut of) = p.source() else { return aside(p, failed) };
     of.phases = phases;
+    of.views = views;
     match phases {
         Some(phases) => {
             // (Its pictures' places are counted from here too.)
             MARK.begin();
+            p.line.evenly = crate::latecam::wanted() && generator == Generator::Mvfg && !p.no_third;
             p.line.push_phases(made_at, now, phases, fgpace::from_made(), of);
         }
         None => p.line.push(made_at, now, each, fgpace::from_made(), of),
     }
-    p.show_due(host);
+    // (On a beat the pacer shows them all.)
+    if p.beats().is_none() {
+        p.show_due(host);
+    }
     drop(presenting);
     WAITING.notify_one();
     true
@@ -3345,7 +3701,7 @@ pub(crate) fn show_in_place(host: &Host) -> bool {
     p.how = How::Placed;
     let took = p.show(host, &due);
     p.how = How::Clock;
-    placed_call(took, step);
+    placed_call(took, step, host.dry_for());
     p.tally();
     p.mark_place();
     true
@@ -3353,13 +3709,17 @@ pub(crate) fn show_in_place(host: &Host) -> bool {
 
 /// A Present at a picture's place took `took`, with the title's submissions held and the
 /// pictures `step` apart: where
-/// that is long again and again the pictures go by the clock for a while.
-fn placed_call(took: Duration, step: Duration) {
+/// that is long again and again the pictures go by the clock for a while. Only the time the
+/// card stood `dry` counts, with nothing left to run: before that the call waited for the card
+/// itself and cost the title nothing. (17 to 23 real frames a second on an RX 5700 XT, the card
+/// 99% busy: calls of 35 to 75 ms, and by the clock the pictures then came in pairs with gaps
+/// of 90 ms.)
+fn placed_call(took: Duration, step: Duration, dry: Duration) {
     let us = took.as_micros() as u64;
     PLACED_CALLS.fetch_add(1, Relaxed);
     PLACED_CALLED_US.fetch_add(us, Relaxed);
     PLACED_CALLED_MOST_US.fetch_max(us, Relaxed);
-    let Some(left) = held(&fgplace::CALLS).took(Instant::now(), took, step) else { return };
+    let Some(left) = held(&fgplace::CALLS).took(Instant::now(), took.min(dry), step) else { return };
     let (last, rest) = (format_args!("{:.1}", took.as_secs_f64() * 1e3), left.rest.as_secs());
     if left.first {
         tracing::info!(last_ms = last, rest, "frame generation: Present was held for long; the pictures go by the clock for so many seconds");
@@ -3381,6 +3741,7 @@ pub(crate) fn before_resize() -> bool {
     let mut presenting = held(&PRESENTING);
     let Some(p) = presenting.as_mut() else { return true };
     // (Let go. The graphics queue may wait for them to be given back.)
+    p.leave();
     p.tally();
     while let Some(due) = p.line.out(Instant::now()) {
         if let Some(own) = presentqueue::own() {
@@ -3401,7 +3762,7 @@ pub(crate) fn before_resize() -> bool {
             Some(shows) if keep().lanes => shows.empty(),
             shows => *shows = None,
         }
-        p.sets = [None, None];
+        p.sets = [None, None, None];
     }
     ended != Drained::TimedOut
 }
@@ -3675,7 +4036,7 @@ mod queue_tests {
             );
             behind.push(late);
             p.shows = None;
-            p.sets = [None, None];
+            p.sets = [None, None, None];
         }
         assert_eq!(behind[0], 40);
         assert!(behind[1] < 4, "{behind:?}");
@@ -3779,7 +4140,7 @@ mod queue_tests {
         assert!(queue.drained(Duration::from_secs(5)));
         // Another count: the queue stays the one it was made on.
         p.shows = None;
-        p.sets = [None, None];
+        p.sets = [None, None, None];
         // SAFETY: as above.
         unsafe { swap_chain.ResizeBuffers(2, WINDOW[0], WINDOW[1], format, DXGI_SWAP_CHAIN_FLAG(0)) }.expect("resized");
         p.pictures_for(SIZE, format, 1, &[]).expect("pictures");
@@ -3959,7 +4320,7 @@ mod disclosure_tests {
             for after in rates() {
                 let mut steps = Steps::new();
                 for _ in 0..20 {
-                    let phases = phases_for(after, each, &mut steps, step);
+                    let phases = phases_for(after, each, &mut steps, step, false);
                     assert!(phases.is_none_or(|p| p.len() <= each), "{before:?} to {after:?}: {phases:?}");
                 }
             }
@@ -3967,8 +4328,8 @@ mod disclosure_tests {
         // The player's: 1.1x to auto 60, at four pictures to a slow frame. The next present has them.
         let (slow, fast) = (Rate::of(0.1).unwrap(), Rate::of(60.0));
         let mut steps = Steps::new();
-        assert_eq!(phases_for(fast, slow.most(), &mut steps, step), None);
-        assert!(phases_for(fast, 4, &mut steps, step).is_some_and(|p| p.len() > slow.most()));
+        assert_eq!(phases_for(fast, slow.most(), &mut steps, step, false), None);
+        assert!(phases_for(fast, 4, &mut steps, step, false).is_some_and(|p| p.len() > slow.most()));
     }
 
     #[test]

@@ -1,0 +1,80 @@
+#version 460
+// program: e3974bd71a4b548735222e2cdf471e1e 64
+// Splits the rays of each tile, sorted into 8 bins, into items of at most 32 rays. A frame has few tiles with thousands of
+// items each, and the game's program has one lane write all of a tile's, bin after bin. Here a group has a wave for each
+// bin while it counts, asks the shared counter once, and then all its lanes write items, 64 at a time.
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#include "title.glsl"
+// 64 tiles, 8 bins.
+layout(local_size_x = 512) in;
+
+layout(set = 1, binding = 0, std430) buffer Writes { uint w[]; } writes[];
+// The lists by their views: the title chooses how large an element is.
+layout(set = 0, binding = 0) uniform utextureBuffer lists[];
+layout(set = 0, binding = 0) uniform writeonly uimageBuffer stores[];
+
+shared uint rays[8][64];
+shared uint place[8][64];  // of the first item, counted from the bin's
+shared uint start[8][64];  // of the first ray in the tile
+shared uint many[8];
+shared uint first[8];
+
+const uint SHORT = 16;
+
+void put(uint items, uint at, uint ray, bool last, uint n) {
+    imageStore(stores[items], int(at), uvec4((ray & 0x07FFFFFF) | (last ? n << 27 : 0)));
+}
+
+void main() {
+    uint wave = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+    uint tile = gl_WorkGroupID.x * 64 + lane;
+    uint c = slot(5, 4), items = slot(5, 1);
+    bool real = tile < constant(c, 0x90 / 4) * constant(c, 0x94 / 4);
+
+    uint n = real ? texelFetch(lists[slot(5, 0)], int(tile * 8 + wave)).x : 0, k = (n + 31) / 32;
+    rays[wave][lane] = n;
+    place[wave][lane] = subgroupExclusiveAdd(k);
+    uint all = subgroupAdd(k);
+    if (lane == 0) many[wave] = all;
+    memoryBarrierShared();
+    barrier();
+
+    if (gl_LocalInvocationIndex == 0) {
+        uint total = 0;
+        [[unroll]] for (uint b = 0; b < 8; b++) { first[b] = total; total += many[b]; }
+        uint base = total == 0 ? 0 : atomicAdd(writes[slot(5, 2)].w[0], total);
+        [[unroll]] for (uint b = 0; b < 8; b++) first[b] += base;
+    }
+    uint run = 0;
+    [[loop]] for (uint b = 0; b < wave; b++) run += rays[b][lane];
+    start[wave][lane] = run;
+    if (real) imageStore(stores[slot(5, 3)], int(tile * 8 + wave), uvec4(run));
+    memoryBarrierShared();
+    barrier();
+
+    // The items of one bin lie together, as in the game's order. Short lists: each lane writes its own.
+    uint pages = constant(c, 0x1F4 / 4), page = (tile * pages) << 15;
+    if (k <= SHORT) {
+        uint to = first[wave] + place[wave][lane];
+        [[loop]] for (uint j = 0; j < k; j++) put(items, to + j, run + page + j * 32, j + 1 == k, n);
+    }
+    // Long ones: 64 lanes at a time, each 64 by the next wave.
+    uint done = 0;
+    [[loop]] for (uint b = 0; b < 8; b++) {
+        uint n = rays[b][lane], to = place[b][lane] + first[b], from = start[b][lane] + page;
+        uvec4 left = subgroupBallot(n > SHORT * 32);
+        [[loop]] for (uint t = 0; t < 64 && any(notEqual(left.xy, uvec2(0))); t++) {
+            uint owner = subgroupBallotFindLSB(left);
+            left = left & ~uvec4(owner < 32 ? 1u << owner : 0, owner < 32 ? 0 : 1u << (owner - 32), 0, 0);
+            uint its = subgroupBroadcast(n, owner), at = subgroupBroadcast(to, owner), ray = subgroupBroadcast(from, owner);
+            uint count = (its + 31) / 32;
+            [[loop]] for (uint j = ((wave - done) & 7) * 64 + lane; j - lane < count; j += 512) {
+                if (j >= count) break;
+                put(items, at + j, ray + j * 32, j + 1 == count, its);
+            }
+            done += (count + 63) / 64;
+        }
+    }
+}

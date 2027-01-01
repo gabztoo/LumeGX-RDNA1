@@ -195,7 +195,7 @@ fn stats() -> MutexGuard<'static, Stats> {
 }
 
 fn frame() -> u64 {
-    larp_gpu::frame::current()
+    crate::modules::d3d12x::current_frame()
 }
 
 /// Whether debug logging is enabled, so input statistics will ever be reported.

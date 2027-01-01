@@ -19,18 +19,18 @@ impl App {
         let mut transfer = None;
         ui.scope_builder(egui::UiBuilder::new().max_rect(rect),|ui|{
             ui.set_clip_rect(rect);
-            egui::Frame::new().inner_margin(17).corner_radius(12.).fill(c::CARD).stroke(Stroke::new(1.,c::CARD_LINE)).show(ui,|ui|{
+            egui::Frame::new().inner_margin(17).corner_radius(12.).fill(c::CARD()).stroke(Stroke::new(1.,c::CARD_LINE())).show(ui,|ui|{
                 ui.set_width(ui.available_width());
                 ui.spacing_mut().item_spacing.y=6.;
-                ui.label(RichText::new(tr("LABORATORIO · RETIRADO","LABORATÓRIO · ENCERRADO","LAB · RETIRED")).font(face("head",12.)).color(CORAL));
+                ui.label(RichText::new(tr("LABORATORIO · RETIRADO","LABORATÓRIO · ENCERRADO","LAB · RETIRED")).font(face("head",12.)).color(c::CORAL()));
                 ui.label(RichText::new(tr(
                     "El Laboratorio ya no instala ni inicia la versión experimental de SonicRaT: era una versión fija (2d0f590) para LumeGX 1.0.7 y 1.0.8 que ya no se mantiene. Tu partida del Laboratorio sigue en su carpeta y puedes pasarla al juego oficial.",
                     "O Laboratório não instala nem inicia mais a versão experimental do SonicRaT: era uma versão fixa (2d0f590) para o LumeGX 1.0.7 e 1.0.8 que não é mais mantida. Seu save do Laboratório continua na pasta dele e você pode passá-lo para o jogo oficial.",
                     "The Lab no longer installs or starts SonicRaT's experimental build: it was a fixed build (2d0f590) for LumeGX 1.0.7 and 1.0.8 that is no longer maintained. Your Lab save is still in its folder, and you can bring it into the official game."
-                )).font(body()).color(c::TEXT));
+                )).font(body()).color(c::TEXT()));
                 ui.add_space(4.);
                 if self.game_was_running {
-                    ui.colored_label(GOLD,self.t("m_close_game"));
+                    ui.colored_label(c::GOLD(),self.t("m_close_game"));
                 }
                 ui.add_enabled_ui(idle,|ui|{
                     ui.horizontal_wrapped(|ui|{
@@ -39,7 +39,7 @@ impl App {
                             if button(ui,tr("Restaurar última copia","Restaurar último backup","Restore latest backup"),false,166.,32.).clicked(){transfer=Some(true);}
                             if ui.link(tr("Ver copias","Ver backups","Show backups")).clicked(){paths::open(&backups.display().to_string())}
                         } else {
-                            ui.colored_label(c::SUB,tr("Con confirmación y copia de seguridad","Com confirmação e backup","With confirmation and backup"));
+                            ui.colored_label(c::SUB(),tr("Con confirmación y copia de seguridad","Com confirmação e backup","With confirmation and backup"));
                         }
                         if save && ui.link(tr("Abrir carpeta","Abrir pasta","Open folder")).clicked(){paths::open(&dir.display().to_string())}
                     });
@@ -109,8 +109,21 @@ impl App {
         if !restore && plan.newer_official() {
             msg.push_str(self.tr("\n\nHay datos distintos con la misma versión o una superior en el oficial. Confirma solo si prefieres el progreso de SonicRaT.","\n\nHá dados diferentes na mesma versão ou em uma versão superior no oficial. Confirme apenas se preferir o progresso do SonicRaT.","\n\nSome official data differs at the same or a higher revision. Only confirm if you prefer the SonicRaT progress."));
         }
-        msg.push_str(self.tr("\n\nVista guardará antes una copia del oficial en Vista-Lab\\Backups. SonicRaT se conservará.","\n\nO Vista fará um backup do oficial em Vista-Lab\\Backups. O SonicRaT será mantido.","\n\nVista will back up the official saves in Vista-Lab\\Backups first. SonicRaT stays unchanged."));
-        self.ask(msg, Kind::Warning, Then::LabProgress(Box::new(plan)));
+        msg.push_str(self.tr("\n\nEl lanzador guardará antes una copia del oficial en Vista-Lab\\Backups. SonicRaT se conservará.","\n\nO launcher fará um backup do oficial em Vista-Lab\\Backups. O SonicRaT será mantido.","\n\nThe launcher will back up the official saves in Vista-Lab\\Backups first. SonicRaT stays unchanged."));
+        // A copy put back, or newer data here that it would take the place of: said in full.
+        let short = !restore && !plan.newer_official();
+        if short {
+            let ask = self.tr(
+                "¿Copiar tu progreso?\n\nSe suma a lo que hay aquí o lo reemplaza. Antes se guarda una copia de tus partidas.",
+                "Copiar o seu progresso?\n\nEle se soma ao que há aqui ou o substitui. Antes é feito um backup dos seus saves.",
+                "Copy your progress over?\n\nIt adds to what is here, or replaces it. Your saves are backed up first.",
+            );
+            self.ask(ask, Kind::Warning, Then::LabProgress(Box::new(plan)));
+            self.answers(self.tr("Copiar", "Copiar", "Copy"), Some(self.t("b_not_now")), false);
+            self.with_more(self.tr("Leer más", "Ler mais", "Read more"), msg);
+        } else {
+            self.ask(msg, Kind::Warning, Then::LabProgress(Box::new(plan)));
+        }
     }
 
     fn apply_progress(&mut self, plan: &lab::progress::Plan) {
@@ -157,7 +170,7 @@ mod lab_interactions {
             lab::progress::tests::populate(&Root::at(&path))?;
             assert!(lab::left(&Root::at(&path)));
             let mut app = App::new(Root::at(&path), Some("es".into()), Some(8));
-            assert_eq!((app.page, app.news.tab), (7, 0));
+            assert_eq!((app.page, app.news.tab), (7, 1));
             app.news.tab = 5;
             let ctx = egui::Context::default();
             fonts(&ctx);
@@ -211,13 +224,15 @@ mod lab_interactions {
             }
             let dialog = app.dialogs.pop_front().unwrap();
             assert!(matches!(dialog.yes, Then::LabProgress(_)), "{}", dialog.text);
-            assert!(dialog.text.contains("SARC0015") && dialog.text.contains("Backups"));
+            // In short; what it copies, and where the backup goes, a press away.
+            let whole = &dialog.more.as_ref().expect("the whole of it").1;
+            assert!(!dialog.text.contains("SARC0015") && whole.contains("SARC0015") && whole.contains("Backups"));
             app.run(dialog.no, &ctx);
             assert!(!lab::progress::backups(&app.root).exists());
             app.review_progress(false);
             let confirmed = app.dialogs.pop_front().unwrap();
             app.run(confirmed.yes, &ctx);
-            assert!(app.dialogs.pop_front().unwrap().text.contains("Progreso transferido"));
+            assert!(app.quick.notes.pop().unwrap().text.contains("Progreso transferido"));
             assert!(lab::progress::prepare(&app.root, false)?.unchanged());
             app.review_progress(true);
             let restore = app.dialogs.pop_front().unwrap();

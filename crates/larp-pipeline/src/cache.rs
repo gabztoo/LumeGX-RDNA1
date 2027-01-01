@@ -345,6 +345,21 @@ impl Cache {
         }
     }
 
+    /// The value kept for `key`, as [`Self::get_or_insert_with`] finds it; none is made.
+    pub fn get<T>(&self, key: &CacheKey, decode: impl Fn(&[u8]) -> Option<T>) -> Option<T> {
+        let path = self.path_for(key);
+        let queued = self.inner.shared.pending().entries.get(&path).cloned();
+        let value = queued.and_then(|bytes| decode(&bytes)).or_else(|| {
+            let mut bytes = std::fs::read(&path).ok()?;
+            if verify_trailer(&mut bytes) == Integrity::Corrupt {
+                return None;
+            }
+            decode(&bytes)
+        })?;
+        self.inner.asked.note(key);
+        Some(value)
+    }
+
     /// The value kept for `key` (in the writer's queue, or on disk, as
     /// `decode` reads it), else the one `convert` makes now, given at once
     /// while its bytes are written by a background thread: a write that is

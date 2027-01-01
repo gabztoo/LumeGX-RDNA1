@@ -166,7 +166,7 @@ pub(crate) fn card_done(began: Instant) {
 
 /// A picture of the title's own was presented by `chain`: what that says of the screen.
 pub(crate) fn presented(chain: &IDXGISwapChain3) {
-    crate::cachehalf::each_frame();
+    crate::smallcasters::each_frame();
     if !pacer_on() {
         return;
     }
@@ -224,6 +224,13 @@ fn paced(asked: Duration, rate: u32) -> Duration {
     }
 }
 
+/// The same title setting and optional gameplay cap for the Vulkan presenter.
+pub fn vulkan_interval(asked_ns: u64, present: bool) -> u64 {
+    let title = paced(Duration::from_nanos(asked_ns), RATE.load(Ordering::Relaxed));
+    let interval = if present && real::holds() { real::over(title) } else { title };
+    interval.as_nanos() as u64
+}
+
 /// The title's frame-rate cap, as its settings are applied; a clock that runs takes it at once.
 pub fn set_rate(rate: u32) {
     if RATE.swap(rate, Ordering::Relaxed) == rate {
@@ -272,7 +279,7 @@ fn clock_interval() -> Duration {
 }
 
 /// The interval between two presents: the clock's, or that of the real frame cap ([`real`]) where it is longer.
-fn flip_interval() -> Duration {
+pub(crate) fn flip_interval() -> Duration {
     real::over(clock_interval())
 }
 
@@ -398,6 +405,7 @@ pub(crate) extern "system" fn wait(
     crate::framewaits::slept(wait.min(limit).as_micros() as u64);
     if !origin {
         crate::inputage::slept(wait.min(limit).as_micros() as u64);
+        crate::latetick::slept(wait.min(limit).as_micros() as u64);
     }
     crate::stutter::add(crate::stutter::Work::Pacing, wait.min(limit).as_micros() as u64);
     let hr = if wait > limit {
@@ -431,6 +439,7 @@ pub(crate) extern "system" fn wait(
         crate::stall::start();
         crate::reflex::submit_begin();
         crate::inputage::submit_begins();
+        crate::latetick::submit_begins();
         if !token.is_null() {
             // SAFETY: checked non-null; the title passes its token.
             unsafe { token.write(frame) };
