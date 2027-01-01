@@ -1,5 +1,5 @@
 //! Where the processor's time goes, sampled in the process:
-//! `LARP_SAMPLE=<start s>,<seconds>[,<every ms>]` starts a thread that, from
+//! `LARP_SAMPLE=<start s>,<seconds>[,<every ms>[,<waits>]]` starts a thread that, from
 //! `start` seconds on and for `seconds`, takes the stack of every thread
 //! that ran since its last look (its cycle count moved), every `every` ms
 //! (2 unless set), and at the end prints to the log the functions of
@@ -9,6 +9,8 @@
 //! `larp.exe` function under them. A profiler without administrator rights
 //! (ETW sampling needs them): the threads are suspended for each look, so the
 //! counts are where time goes, not how fast the game runs meanwhile.
+//! With `<waits>`, every that many looks the threads that wait are taken too,
+//! and listed apart by the functions they wait in.
 
 use std::collections::{HashMap, HashSet};
 
@@ -40,10 +42,11 @@ pub fn sample_on_schedule() {
         _ => return,
     };
     let every = n.get(2).copied().unwrap_or(2.0).clamp(0.5, 100.0);
+    let waits = n.get(3).map_or(0, |&w| w.max(0.0) as u64);
     eprintln!("larp: sampling the threads' stacks from {start} s on for {seconds} s, every {every} ms (LARP_SAMPLE)");
     let _ = std::thread::Builder::new().name("larp-sample".to_owned()).spawn(move || {
         std::thread::sleep(std::time::Duration::from_secs_f64(start));
-        sample(std::time::Duration::from_secs_f64(seconds), std::time::Duration::from_secs_f64(every / 1000.0));
+        sample(std::time::Duration::from_secs_f64(seconds), std::time::Duration::from_secs_f64(every / 1000.0), waits);
     });
 }
 
@@ -99,12 +102,14 @@ fn module_name(modules: &[Module], pc: u64) -> &str {
 }
 
 /// The threads of this process (but `me`) the system has running now, and how
-/// many of its threads are ready to run and wait for a processor; from the
+/// many of its threads are ready to run and wait for a processor, and those
+/// that wait for something else; from the
 /// system's process list (`SYSTEM_PROCESS_INFORMATION`, its threads'
 /// `SYSTEM_THREAD_INFORMATION` after it, 0x100 and 0x50 bytes on x64).
-fn running(buf: &mut Vec<u8>, pid: u32, me: u32) -> (Vec<u32>, u32) {
+fn running(buf: &mut Vec<u8>, pid: u32, me: u32) -> (Vec<u32>, u32, Vec<u32>) {
     const RUNNING: u32 = 2;
     const READY: u32 = 1;
+    const WAITING: u32 = 5;
     loop {
         let mut need = 0u32;
         // SAFETY: the system writes at most `buf.len()` bytes.
@@ -119,7 +124,7 @@ fn running(buf: &mut Vec<u8>, pid: u32, me: u32) -> (Vec<u32>, u32) {
             buf.resize((need as usize).max(buf.len() * 2) + (256 << 10), 0);
             continue;
         }
-        return (Vec::new(), 0);
+        return (Vec::new(), 0, Vec::new());
     }
     let read32 = |at: usize| buf.get(at..at + 4).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap()));
     let read64 = |at: usize| buf.get(at..at + 8).map_or(0, |b| u64::from_le_bytes(b.try_into().unwrap()));
@@ -129,6 +134,7 @@ fn running(buf: &mut Vec<u8>, pid: u32, me: u32) -> (Vec<u32>, u32) {
         let threads = read32(at + 4) as usize;
         if read64(at + 0x50) == u64::from(pid) {
             let mut ids = Vec::new();
+            let mut waiting = Vec::new();
             let mut ready = 0;
             for t in 0..threads {
                 let ti = at + 0x100 + t * 0x50;
@@ -136,13 +142,14 @@ fn running(buf: &mut Vec<u8>, pid: u32, me: u32) -> (Vec<u32>, u32) {
                 match read32(ti + 0x44) {
                     RUNNING if id != me => ids.push(id),
                     READY => ready += 1,
+                    WAITING if id != me => waiting.push(id),
                     _ => {}
                 }
             }
-            return (ids, ready);
+            return (ids, ready, waiting);
         }
         if next == 0 {
-            return (Vec::new(), 0);
+            return (Vec::new(), 0, Vec::new());
         }
         at += next;
     }
@@ -290,7 +297,7 @@ impl Symbols {
     }
 }
 
-fn sample(seconds: std::time::Duration, every: std::time::Duration) {
+fn sample(seconds: std::time::Duration, every: std::time::Duration, waits: u64) {
     // SAFETY: the module handle of the process's own image.
     let exe_base = unsafe { GetModuleHandleW(std::ptr::null()) } as u64;
     let mut mods = modules();
@@ -307,6 +314,9 @@ fn sample(seconds: std::time::Duration, every: std::time::Duration) {
     let mut by_thread: HashMap<u32, (String, u64, HashMap<u32, u64>)> = HashMap::new();
     let (mut total, mut looks, mut none) = (0u64, 0u64, 0u64);
     let (mut running_sum, mut ready_sum) = (0u64, 0u64);
+    // The threads that wait, by thread: the function at the top and larp.exe's
+    // nearest ones under it.
+    let mut waited: HashMap<u32, (String, u64, HashMap<u32, u64>)> = HashMap::new();
     let mut buf = vec![0u8; 1 << 20];
     // SAFETY: plain queries.
     let (pid, me) = unsafe { (GetCurrentProcessId(), GetCurrentThreadId()) };
@@ -314,7 +324,7 @@ fn sample(seconds: std::time::Duration, every: std::time::Duration) {
     let mut rounds = 0u64;
     while start.elapsed() < seconds {
         rounds += 1;
-        let (ids, ready) = running(&mut buf, pid, me);
+        let (ids, ready, waiting) = running(&mut buf, pid, me);
         running_sum += ids.len() as u64;
         ready_sum += u64::from(ready);
         for &id in &ids {
@@ -389,6 +399,43 @@ fn sample(seconds: std::time::Duration, every: std::time::Duration) {
             t.1 += w;
             *t.2.entry(key).or_default() += w;
         }
+        if waits > 0 && rounds % waits == 0 {
+            for id in waiting {
+                // SAFETY: a thread of this process.
+                let thread = unsafe { OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, 0, id) };
+                if thread.is_null() {
+                    continue;
+                }
+                let (frames, _) = crate::stacks::frames_of(thread);
+                let name = if waited.contains_key(&id) { String::new() } else { crate::stacks::name_of(thread) };
+                // SAFETY: we opened it.
+                unsafe { CloseHandle(thread) };
+                let (Some(&top), Some(sym)) = (frames.first(), symbols.as_mut()) else { continue };
+                let mut key = if in_exe(top) { String::new() } else { let at = sym.other(&mods, top); sym.names[at as usize].clone() };
+                let mut parts = 0;
+                for &pc in frames.iter().skip(1) {
+                    if in_exe(pc) {
+                        let first = sym.of(pc - 1).0[0];
+                        key.push_str(" <- ");
+                        key.push_str(&sym.names[first as usize]);
+                    } else if module_of(&mods, pc).is_some_and(|m| m.base != module_of(&mods, top).map_or(0, |t| t.base)) {
+                        let at = sym.other(&mods, pc - 1);
+                        key.push_str(" <- ");
+                        key.push_str(&sym.names[at as usize]);
+                    } else {
+                        continue;
+                    }
+                    parts += 1;
+                    if parts == 6 {
+                        break;
+                    }
+                }
+                let key = sym.id(key);
+                let t = waited.entry(id).or_insert_with(|| (name, 0, HashMap::new()));
+                t.1 += 1;
+                *t.2.entry(key).or_default() += 1;
+            }
+        }
         std::thread::sleep(every);
     }
     let Some(sym) = symbols.as_ref() else {
@@ -413,6 +460,21 @@ fn sample(seconds: std::time::Duration, every: std::time::Duration) {
         let parts: Vec<String> = v.into_iter().take(4).map(|(k, n)| format!("{:.0}% {}", 100.0 * *n as f64 / (*c).max(1) as f64, name(*k))).collect();
         out.push_str(&format!("    {:5.1}% thread {id} \"{tname}\": {}\n", pct(*c), parts.join(" | ")));
     }
+    if waits > 0 {
+        let looked = (rounds / waits).max(1);
+        out.push_str(&format!("  threads that wait, in {looked} looks, each with where (a thread's share of the looks):\n"));
+        let mut v: Vec<_> = waited.iter().collect();
+        // (those that also ran, the busiest first: the rest only sleep)
+        v.sort_by_key(|(id, _)| std::cmp::Reverse(by_thread.get(id).map_or(0, |t| t.1)));
+        for (id, (tname, _, at)) in v.into_iter().take(40) {
+            out.push_str(&format!("    thread {id} \"{tname}\":\n"));
+            let mut at: Vec<_> = at.iter().collect();
+            at.sort_by(|a, b| b.1.cmp(a.1));
+            for (k, c) in at.into_iter().take(6) {
+                out.push_str(&format!("      {:3.0}% {}\n", 100.0 * *c as f64 / looked as f64, name(*k)));
+            }
+        }
+    }
     let top = |title: &str, map: &HashMap<u32, u64>, n: usize, out: &mut String| {
         let mut v: Vec<(&u32, &u64)> = map.iter().collect();
         v.sort_by(|a, b| b.1.cmp(a.1));
@@ -431,4 +493,25 @@ fn sample(seconds: std::time::Duration, every: std::time::Duration) {
         out.push_str(&format!("    {:5.1}% {m} <- {}\n", pct(*c), name(*f)));
     }
     eprint!("{out}");
+}
+
+#[cfg(test)]
+mod tests {
+    /// Threads that run and threads that wait are both looked at, and all of them go on afterwards.
+    #[test]
+    fn looks_at_running_and_waiting_threads() {
+        let (tell, told) = std::sync::mpsc::channel::<()>();
+        let waits = std::thread::Builder::new().name("waits".into()).spawn(move || told.recv().is_ok()).unwrap();
+        let until = std::time::Instant::now() + std::time::Duration::from_millis(900);
+        let runs = std::thread::spawn(move || {
+            let mut n = 0u64;
+            while std::time::Instant::now() < until {
+                n = std::hint::black_box(n + 1);
+            }
+            n
+        });
+        super::sample(std::time::Duration::from_millis(600), std::time::Duration::from_millis(2), 5);
+        tell.send(()).unwrap();
+        assert!(waits.join().unwrap() && runs.join().unwrap() > 0);
+    }
 }

@@ -296,6 +296,36 @@ pub unsafe fn call_site(target: usize, old: &[u8; 5], hook: usize) -> Result<(),
     unsafe { patch(target, old, &new) }
 }
 
+/// Puts a call of `hook` over the instructions `old` at `target` and, behind it, a jump to `resume`:
+/// `hook` does what the code from `target` to `resume` did, which never runs again. The jump goes
+/// back to code this call was in the middle of, so `hook` leaves every register that code still
+/// needs as it was, those a function may change too. On an error the code is as it was.
+///
+/// # Safety
+/// `target` is mapped code whose bytes `old` are whole instructions that nothing enters but at the
+/// first, unless from the code passed by; `resume` is an instruction of the same function; `hook` may
+/// be called there and lives as long as the process; no thread is executing those bytes (they go in
+/// before the title runs).
+pub unsafe fn call_past(target: usize, old: &[u8], hook: usize, resume: usize) -> Result<(), DetourError> {
+    const LEN: usize = 10;
+    if !(LEN..=MAX_DISPLACED).contains(&old.len()) {
+        return Err(DetourError::Length(old.len()));
+    }
+    // SAFETY: mapped code, by contract.
+    if unsafe { std::slice::from_raw_parts(target as *const u8, old.len()) } != old {
+        return Err(DetourError::OtherCode(target));
+    }
+    let on = i32::try_from(resume as i64 - (target + LEN) as i64).map_err(|_| DetourError::Reach(resume))?;
+    let to = reach(target, hook)?;
+    let mut new = vec![0xCCu8; old.len()];
+    new[0] = 0xE8;
+    new[1..5].copy_from_slice(&to.to_le_bytes());
+    new[5] = 0xE9;
+    new[6..LEN].copy_from_slice(&on.to_le_bytes());
+    // SAFETY: as this function's contract.
+    unsafe { patch(target, old, &new) }
+}
+
 /// `len` zeroed, writable bytes of ours that a 32-bit displacement in code
 /// near `target` reaches, for a table of the title's moved out of its
 /// image ([`patch`] then aims the instructions that address it). Never
@@ -387,6 +417,30 @@ pub unsafe fn call_stub(target: usize, old: &[u8], stub: &[u8]) -> Result<(), De
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_call_past_runs_the_hook_and_goes_on_behind() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc};
+        extern "system" fn hook() -> u32 {
+            40
+        }
+        // sub rsp, 28h; ten bytes that stop; int3; add eax, 2; add rsp, 28h; ret
+        let mut code = vec![0x48, 0x83, 0xEC, 0x28];
+        code.extend([0xCC; 14]);
+        code.extend([0x83, 0xC0, 0x02, 0x48, 0x83, 0xC4, 0x28, 0xC3]);
+        // SAFETY: memory of the test's own, written before it runs.
+        unsafe {
+            let at = VirtualAlloc(std::ptr::null(), PAGE, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE).cast::<u8>();
+            std::ptr::copy_nonoverlapping(code.as_ptr(), at, code.len());
+            let (at, hook) = (at as usize, hook as *const () as usize);
+            assert!(call_past(at + 4, &[0xCC; 9], hook, at + 18).is_err(), "no room");
+            assert!(call_past(at + 4, &[0x90; 12], hook, at + 18).is_err(), "other code");
+            assert_eq!(std::slice::from_raw_parts(at as *const u8, code.len()), code);
+            call_past(at + 4, &[0xCC; 12], hook, at + 18).expect("placed");
+            let run: extern "system" fn() -> u32 = std::mem::transmute(at);
+            assert_eq!(run(), 42);
+        }
+    }
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Memory::{
         CreateFileMappingW, FILE_MAP_READ, FILE_MAP_WRITE, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE,
