@@ -58,6 +58,41 @@ pub struct Picture {
     pub extent: vk::Extent2D,
 }
 
+impl Picture {
+    /// For the graphics queue and that of [`Device::shows`] both.
+    pub fn new(dev: &Arc<Device>, format: vk::Format, extent: vk::Extent2D) -> Result<Picture> {
+        let d = &dev.raw;
+        let mut made = Picture { dev: dev.clone(), image: vk::Image::null(), memory: vk::DeviceMemory::null(), view: vk::ImageView::null(), format, extent };
+        let families: Vec<u32> = std::iter::once(dev.gfx.family).chain(dev.shows.as_ref().map(|q| q.family)).collect();
+        let mut usage = vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::SAMPLED;
+        if format == vk::Format::R8G8B8A8_UNORM {
+            // (Programs write it too: every card's storage format.)
+            usage |= vk::ImageUsageFlags::STORAGE;
+        }
+        let size = vk::Extent3D { width: extent.width, height: extent.height, depth: 1 };
+        let mut ci = vk::ImageCreateInfo::default().image_type(vk::ImageType::TYPE_2D).format(format).extent(size).mip_levels(1).array_layers(1).samples(vk::SampleCountFlags::TYPE_1).usage(usage);
+        if families.len() > 1 {
+            ci = ci.sharing_mode(vk::SharingMode::CONCURRENT).queue_family_indices(&families);
+        }
+        // SAFETY: a live device; what was made before a failure goes with `made`.
+        unsafe {
+            made.image = d.create_image(&ci, None)?;
+            let req = d.get_image_memory_requirements(made.image);
+            let ty = dev.mem_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL).ok_or(Error::NoMemoryType)?;
+            let info = vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(ty);
+            made.memory = crate::ledger::allocate(d, &dev.mem_props, &info, crate::ledger::Owner::Images)?;
+            d.bind_image_memory(made.image, made.memory, 0)?;
+            let range = vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 };
+            made.view = d.create_image_view(&vk::ImageViewCreateInfo::default().image(made.image).view_type(vk::ImageViewType::TYPE_2D).format(format).subresource_range(range), None)?;
+        }
+        Ok(made)
+    }
+
+    pub fn is(&self, format: vk::Format, extent: vk::Extent2D) -> bool {
+        (self.format, self.extent) == (format, extent)
+    }
+}
+
 impl Drop for Picture {
     fn drop(&mut self) {
         // SAFETY: ours; whoever has it lets it go once the card is done with it.
@@ -348,37 +383,12 @@ impl Swapchain {
 
     /// A picture for [`Screen::show`], with nothing in it.
     pub fn picture(&self) -> Result<Picture> {
-        let (dev, d) = (&self.dev, &self.dev.raw);
-        let (format, extent) = (self.format.format, self.extent);
-        let mut made = Picture { dev: dev.clone(), image: vk::Image::null(), memory: vk::DeviceMemory::null(), view: vk::ImageView::null(), format, extent };
-        let families: Vec<u32> = std::iter::once(dev.gfx.family).chain(dev.shows.as_ref().map(|q| q.family)).collect();
-        let mut usage = vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC;
-        if format == vk::Format::R8G8B8A8_UNORM {
-            // (Programs write it too: every card's storage format.)
-            usage |= vk::ImageUsageFlags::STORAGE;
-        }
-        let size = vk::Extent3D { width: extent.width, height: extent.height, depth: 1 };
-        let mut ci = vk::ImageCreateInfo::default().image_type(vk::ImageType::TYPE_2D).format(format).extent(size).mip_levels(1).array_layers(1).samples(vk::SampleCountFlags::TYPE_1).usage(usage);
-        if families.len() > 1 {
-            ci = ci.sharing_mode(vk::SharingMode::CONCURRENT).queue_family_indices(&families);
-        }
-        // SAFETY: a live device; what was made before a failure goes with `made`.
-        unsafe {
-            made.image = d.create_image(&ci, None)?;
-            let req = d.get_image_memory_requirements(made.image);
-            let ty = dev.mem_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL).ok_or(Error::NoMemoryType)?;
-            let info = vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(ty);
-            made.memory = crate::ledger::allocate(d, &dev.mem_props, &info, crate::ledger::Owner::Images)?;
-            d.bind_image_memory(made.image, made.memory, 0)?;
-            let range = vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 };
-            made.view = d.create_image_view(&vk::ImageViewCreateInfo::default().image(made.image).view_type(vk::ImageViewType::TYPE_2D).format(format).subresource_range(range), None)?;
-        }
-        Ok(made)
+        Picture::new(&self.dev, self.format.format, self.extent)
     }
 
     /// Whether `picture` is as [`Swapchain::picture`] makes them now.
     pub fn takes(&self, picture: &Picture) -> bool {
-        (picture.format, picture.extent) == (self.format.format, self.extent)
+        picture.is(self.format.format, self.extent)
     }
 
     fn backbuffer(&self, index: u32, sem: vk::Semaphore) -> Backbuffer {

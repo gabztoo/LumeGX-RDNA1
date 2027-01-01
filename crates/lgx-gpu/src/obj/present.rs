@@ -186,6 +186,7 @@ struct Beside {
     timeline: Arc<Timeline>,
     /// What was last sent there: the point of its present.
     sent: u64,
+    over: planes::Beside,
 }
 
 impl Beside {
@@ -193,7 +194,7 @@ impl Beside {
         let info = vk::CommandPoolCreateInfo::default().queue_family_index(dev.makes.as_ref()?.family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER);
         // SAFETY: a pool on that queue's family, owned by the presenter.
         let pool = unsafe { dev.raw.create_command_pool(&info, None) }.ok()?;
-        Some(Beside { pool, cbs: Vec::new(), timeline: Arc::new(Timeline::new(dev, 0).ok()?), sent: 0 })
+        Some(Beside { pool, cbs: Vec::new(), timeline: Arc::new(Timeline::new(dev, 0).ok()?), sent: 0, over: planes::Beside::new(dev).ok()? })
     }
 
     /// The point up to which all is done that the presents sent there.
@@ -310,7 +311,7 @@ impl Presenter {
 
     /// Frame generation goes on or off: the thread that shows the pictures in their time comes or goes, and the swapchain is
     /// made again. Without the thread it stays off, and is tried again at the next present.
-    fn generation(&mut self, on: bool, format: vk::Format) -> Result<(), String> {
+    fn generation(&mut self, on: bool) -> Result<(), String> {
         // (What it still has to show goes out as it ends.)
         self.paced = None;
         if on {
@@ -318,7 +319,7 @@ impl Presenter {
         }
         let on = self.paced.is_some();
         self.made_for = client_size(self.hwnd);
-        self.remade(|swap, size| swap.hold_more(u32::from(on), Some(format).filter(|_| on && beside_asked()), size))?;
+        self.remade(|swap, size| swap.hold_more(u32::from(on), Some(vk::Format::R8G8B8A8_UNORM).filter(|_| on && beside_asked()), size))?;
         if !on {
             // (The card is done with them: the swapchain was made again.)
             self.pictures.clear();
@@ -379,6 +380,7 @@ impl Presenter {
                         lgx_vk::submit::image_barrier(d, cb, p.image, colour, (L::UNDEFINED, S::ALL_COMMANDS, A::NONE), kept);
                     }
                     self.between.make(cb, &outputs)?;
+                    pictures.iter().for_each(|p| beside.over.record(cb, p));
                     if overlay_enabled() && (lgx_present::overlay::shown() || self.panels.active()) {
                         for p in pictures {
                             lgx_vk::submit::image_barrier(d, cb, p.image, colour, kept, copied);
@@ -416,7 +418,7 @@ impl Presenter {
         let asked = between::asked();
         self.between.choose(asked.map(|(kind, _)| kind));
         if asked.is_some() != self.paced.is_some() {
-            self.generation(asked.is_some(), image.format)?;
+            self.generation(asked.is_some())?;
         }
         // (A driver may go on with the old size, stretched, and say nothing: Alt+Enter changes it.)
         if self.paced.as_ref().is_some_and(paced::Paced::stale) || resized(self.made_for, client_size(self.hwnd)) {
@@ -441,9 +443,14 @@ impl Presenter {
         }
         let done = self.timeline.completed();
         let cb = free_buffer(d, self.pool, &mut self.cbs, done).ok_or("no command buffer")?;
-        // The pictures between are made on the other queue, straight into what is shown: one format and size, and nothing to draw.
-        let like_shown = (image.format, image.extent.width, image.extent.height) == (vk::Format::R8G8B8A8_UNORM, self.swap.extent.width, self.swap.extent.height);
-        let on_other = step.is_some() && later.is_empty() && like_shown && self.swap.format.format == image.format && self.between.runs_beside() && self.beside.is_some();
+        // The pictures between are made on the other queue, straight into what is shown: of one size, in
+        // the format programs write.
+        let like_shown = (image.extent.width, image.extent.height) == (self.swap.extent.width, self.swap.extent.height) && self.swap.format.format == vk::Format::R8G8B8A8_UNORM;
+        let on_other = step.is_some() && planes::Beside::takes(later) && like_shown && self.between.runs_beside() && self.beside.is_some();
+        if step.is_some() && !on_other && beside_asked() && self.between.runs_beside() {
+            once!(info, picture = ?(image.format, image.extent), shown = ?(self.swap.format.format, self.swap.extent), queue = self.beside.is_some(),
+                planes = ?later.iter().map(|p| (p.0.format, p.2)).collect::<Vec<_>>(), "lgx: frame generation: the pictures are made on the title's queue");
+        }
         // (What the panels' texts were sent for.)
         let panels_done = done.min(self.beside.as_ref().map_or(u64::MAX, Beside::done));
         let (mut made, mut beside_cb) = (Vec::new(), None);
@@ -462,7 +469,8 @@ impl Presenter {
             match (step, given) {
                 (Some(step), Some(given)) if on_other => {
                     if self.between.keep(d, cb, image, given, step, &moments[..generated], apart) {
-                        beside_cb = self.make_beside(&host.dev, &pictures[..generated], panels_done, point);
+                        let kept = self.beside.as_mut().unwrap().over.keep(cb, later);
+                        beside_cb = kept.ok().and_then(|()| self.make_beside(&host.dev, &pictures[..generated], panels_done, point));
                     }
                 }
                 (Some(step), Some(given)) => made = self.between.record(d, cb, image, given, step, &moments[..generated], apart),
@@ -726,7 +734,7 @@ mod tests {
         let card = crate::tex::on_card::Card::get().expect("a card");
         let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
         // SAFETY: a plain window of this thread, which outlives the presenter.
-        let hwnd = unsafe { CreateWindowExW(0, class.as_ptr(), class.as_ptr(), WS_OVERLAPPEDWINDOW | WS_VISIBLE, 100, 100, 1280, 720, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null()) };
+        let hwnd = unsafe { CreateWindowExW(0, class.as_ptr(), class.as_ptr(), WS_POPUP | WS_VISIBLE, 100, 100, 1280, 720, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null()) };
         use_window(Window::Title { hwnd: hwnd as usize });
         between::offer(between::Offer {
             make: |_, _, _| Ok(Box::new(Blank)),
@@ -741,7 +749,7 @@ mod tests {
                 Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM, Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, ..Default::default() };
             crate::tex::CardImage::new(&desc).unwrap()
         };
-        let (picture, given) = (image(), between::Given::of(image(), image()));
+        let (picture, interface, given) = (image(), image(), between::Given::of(image(), image()));
         card.run(|_| ());
         // The title's drawing: about 30 ms of filling.
         let dev = &crate::host::vk().unwrap().dev;
@@ -774,9 +782,13 @@ mod tests {
                 }
                 d.queue_submit(*dev.gfx.raw.lock().unwrap(), &[vk::SubmitInfo::default().command_buffers(&work)], vk::Fence::null()).unwrap();
             }
-            with_presenter(|p| p.present(&[(picture.clone(), None, false)], Some(&given), Instant::now(), false)).expect("a presenter").unwrap();
+            with_presenter(|p| p.present(&[(picture.clone(), None, false), (interface.clone(), None, false)], Some(&given), Instant::now(), true)).expect("a presenter").unwrap();
             std::thread::sleep((begun + FRAME * (frame + 1)).saturating_duration_since(Instant::now()));
         }
+        // (With the title's interface on a plane of its own too, where the card has the queue.)
+        let beside = with_presenter(|p| (p.beside.is_some(), p.beside.as_ref().is_some_and(|b| b.sent > 60))).unwrap();
+        println!("a queue for the pictures between: {}, used: {}", beside.0, beside.1);
+        assert_eq!(beside.0, beside.1, "the pictures were made on the title's queue");
         shut();
         let shown = paced::SHOWN.lock().unwrap();
         // (The first frames find the generator still being made, and the rhythm.)
