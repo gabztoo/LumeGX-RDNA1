@@ -1,0 +1,15 @@
+[package]
+name = "larp-native"
+description = "A recorder of our own for the title's draws, pass by pass inside the frame larp-gpu draws."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+larp-core.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true

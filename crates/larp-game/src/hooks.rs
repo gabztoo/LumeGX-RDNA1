@@ -100,7 +100,7 @@ impl HairBox {
     }
 }
 
-/// The title's two loops over the materials of ray-traced hits that are left out where nothing shades
+/// The title's loops over the materials of ray-traced hits that are left out where nothing shades
 /// the hits (`larp_gpu::hitloops`).
 #[derive(Debug, Clone, Copy)]
 pub struct HitLoops {
@@ -116,8 +116,26 @@ pub struct HitLoops {
     pub reflections_way: &'static [u8],
     /// Offset in the image of the number of kinds of material.
     pub count: usize,
+    /// The light cache's three loops (0x143575930, 0x14357B990, 0x143582A00): the call of `kinds` before each, whose
+    /// answer 0 leads past it.
+    pub cache: [CallSite; 3],
+    /// `() -> u32`: the kinds of material.
+    pub kinds: Function,
+    /// Behind each of the three calls: `test eax, eax`, and the first two bytes of the branch past the loop where it is 0.
+    pub cache_way: [u8; 4],
 }
 impl HitLoops {
+    /// [`HitLoops::holds`] for the light cache's three.
+    pub fn cache_holds(&self, read: impl Fn(usize, usize) -> Option<Vec<u8>>) -> bool {
+        let is = |at: usize, bytes: &[u8]| read(at, bytes.len()).as_deref() == Some(bytes);
+        let to = |end: usize, d: &[u8]| end as i64 + i64::from(i32::from_le_bytes([d[0], d[1], d[2], d[3]]));
+        is(self.kinds.rva, self.kinds.entry)
+            && to(self.kinds.rva + 6, &self.kinds.entry[2..]) == self.count as i64
+            && self.cache.iter().all(|c| {
+                is(c.rva, &c.bytes) && is(c.rva + 5, &self.cache_way) && to(c.rva + 5, &c.bytes[1..]) == self.kinds.rva as i64
+            })
+    }
+
     /// Whether both places are as told, as `read(offset, len)` gives the image's bytes, and name the same number.
     pub fn holds(&self, read: impl Fn(usize, usize) -> Option<Vec<u8>>) -> bool {
         let is = |at: usize, bytes: &[u8]| read(at, bytes.len()).as_deref() == Some(bytes);
@@ -347,6 +365,46 @@ impl LampMaps {
     }
 }
 
+/// The title's buffer of the limbs of people and animals (`larp_gpu::entityfront`), and its table of
+/// the ranges it has handed out of it.
+#[derive(Debug, Clone, Copy)]
+pub struct EntityBuffer {
+    /// Offset in the image of the lock that is held while it is written.
+    pub lock: usize,
+    /// Offset in the image of the pointer to the table, made once; its entries and their bytes.
+    pub ranges: usize,
+    pub count: usize,
+    pub stride: usize,
+    /// In an entry: where the range ends (a dword), in units of `unit` bytes from the buffer's start.
+    pub end_at: usize,
+    pub unit: usize,
+    /// The buffer's size.
+    pub bytes: usize,
+}
+
+/// The two bit loops of the title's task graph (`apps/larp` `taskbits`).
+#[derive(Debug, Clone, Copy)]
+pub struct TaskBits {
+    /// `sub_144E53AD0(graph, task)`, replaced whole: a task ended.
+    pub ends: Function,
+    /// Offset in the image of the instruction before the loop that adds a started task's row, in
+    /// `sub_144E53EF0` (r11 made 0), the code from there on, and where the code goes on behind the loop.
+    pub starts: usize,
+    pub starts_code: &'static [u8],
+    pub starts_after: usize,
+    /// The loop's end: its count, its branch back, and what stands behind it.
+    pub starts_end: &'static [u8],
+}
+impl TaskBits {
+    /// Whether both places are as told, as `read(offset, len)` gives the image's bytes.
+    pub fn holds(&self, read: impl Fn(usize, usize) -> Option<Vec<u8>>) -> bool {
+        let is = |at: usize, bytes: &[u8]| read(at, bytes.len()).as_deref() == Some(bytes);
+        is(self.ends.rva, self.ends.entry)
+            && is(self.starts, self.starts_code)
+            && is(self.starts_after - 17, self.starts_end)
+    }
+}
+
 /// A title function to detour.
 #[derive(Debug, Clone, Copy)]
 pub struct Function {
@@ -489,6 +547,16 @@ pub struct StreamedChunks {
     /// the physical ones after the virtual ones; a destination is an
     /// address in window A.
     pub place: Function,
+    /// Where calls of `place` return to whose physical chunks nothing on the
+    /// CPU writes afterwards but through `HeapEvents::writeback`'s callers,
+    /// and the resource's kind: the store's place function fixes the
+    /// pointers up, calls `place` last and clears the map.
+    pub final_places: &'static [(usize, &'static str)],
+    /// Where the calls return to that place textures and nothing else.
+    pub texture_places: &'static [usize],
+    /// Where the calls return to that place ray-tracing structures: the
+    /// title writes them again after that, and tells nobody.
+    pub tree_places: &'static [usize],
     /// `xmem_stream_free_single_chunk_q(address, size, is_physical)`:
     /// gives one chunk's range back to the pager (its address space is
     /// free at once, for the next hand-out).
@@ -669,6 +737,23 @@ pub struct Capacities {
     /// the alloc returns 0 when no range fits, the free takes no size.
     pub wc_heap_alloc: Function,
     pub wc_heap_free: Function,
+    /// The same class's allocation from the heap's high end (its entry
+    /// +0x138), with the same arguments. What it hands out is never freed.
+    pub wc_heap_alloc_high: Function,
+    /// The class's other two that take its lock: an allocation's size by its address, and the
+    /// longest free range.
+    pub wc_heap_size_of: Function,
+    pub wc_heap_longest: Function,
+    /// Who allocates in that heap what the card does not read there: the loader of the shader code
+    /// (one argument), the maker of textures (four), the maker of the dedicated targets (four).
+    pub wc_heap_code: Function,
+    pub wc_heap_texture: Function,
+    pub wc_heap_target: Function,
+    /// The maker of the ray-tracing structures' area, one allocation of the heap's (two arguments).
+    pub wc_heap_rays: Function,
+    /// `gbuf_create_resource(buffer, initial)`; the buffer's flags at +16, whose bit 4 says that
+    /// the processor reads it back.
+    pub wc_heap_buffer: Function,
     /// The alias pool's count of 64 KiB pages, Series S then Series X: the
     /// instruction that loads it (`mov eax, imm32`, `mov esi, imm32`, in
     /// the pool's page allocation called from `rdev_graphics_init_q`), its
@@ -931,6 +1016,131 @@ impl SessionEnd {
     }
 }
 
+/// Places where the title's code runs past an end of its own, or ahead of itself (`apps/larp`
+/// `title_ends`).
+#[derive(Debug, Clone, Copy)]
+pub struct TitleEnds {
+    pub openings: Openings,
+    pub drawn: DrawnLists,
+    pub entry: PoolEntry,
+    pub save_wait: SaveWait,
+    pub entry_type: EntryType,
+}
+
+/// Whole instructions at an offset in the image.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Site {
+    pub rva: usize,
+    pub bytes: &'static [u8],
+}
+
+/// The title's walk (title+0x4db220) over the doors and windows in view, up to 350, by a number it
+/// keeps in the low 8 bits of `r14`; the rest of the register is 0.
+#[derive(Debug, Clone, Copy)]
+pub struct Openings {
+    /// `movzx eax, r14b`: the number as an index.
+    pub index: Site,
+    /// `inc r14b; movzx eax, r14b`: the next one, compared with the count in 32 bits behind it.
+    pub next: Site,
+    /// `mov r12d, [count]`, once before the walk.
+    pub read: Site,
+    /// Offset in the image of the count (`i32`).
+    pub count: usize,
+}
+impl Openings {
+    /// `mov eax, r14d; nop`.
+    pub const INDEX: [u8; 4] = [0x44, 0x89, 0xF0, 0x90];
+    /// `inc r14d; mov eax, r14d; nop`.
+    pub const NEXT: [u8; 7] = [0x41, 0xFF, 0xC6, 0x44, 0x89, 0xF0, 0x90];
+}
+
+/// The frame's list of the objects drawn, 47,500 places of 32 bytes, and the notes of their batches,
+/// 5,500 of 16 bytes. The address behind the last object is right behind the last place, the number of
+/// notes right behind the last note. Nothing compares either, and nothing reads the notes.
+#[derive(Debug, Clone, Copy)]
+pub struct DrawnLists {
+    /// The beginnings of the two functions, for what they push.
+    pub entries: [Site; 2],
+    /// `lock xadd [end], rax` in the one that adds an object.
+    pub one: Site,
+    /// `lock xadd [rax], rsi` in the one that adds a batch.
+    pub batch: Site,
+    /// `mov ecx, [rdi+4]` there, behind the copy of the objects: the note of the batch begins.
+    pub note: Site,
+    /// Offsets in the image of the first place and of the address behind the last object.
+    pub first: usize,
+    pub end: usize,
+}
+impl DrawnLists {
+    /// `jmp` to that function's end, 40h bytes on; `nop`.
+    pub const NO_NOTE: [u8; 3] = [0xEB, 0x3E, 0x90];
+}
+
+/// The making (title+0xe50f40) of an entry in the pool of the people and things that stand around.
+#[derive(Debug, Clone, Copy)]
+pub struct PoolEntry {
+    /// The place's mark, right behind its taking: `mov eax, [rcx+30h]; mov r8, [rcx+28h]; or [r8+r9*4], eax`.
+    pub mark: Site,
+    /// The last step, a call of `mov [rcx], rdx; ret` with the place's number in `rdx`.
+    pub last: Site,
+    /// What must be there too: the taking before the mark, that number, what follows the last step, and
+    /// the function it calls.
+    pub around: [Site; 4],
+    /// Offset in the image of the pool's address, and offsets in the pool of its marks' address (a word
+    /// a place) and of the mark for a place in use.
+    pub pool: usize,
+    pub marks_at: usize,
+    pub mask_at: usize,
+}
+
+/// The two readers of what the last of three tables says of a pack's entry, `(tables, entry) -> record or
+/// null`: its type (title+0x56ed70) and its size (title+0x28cde50). Both compare the first two answers with
+/// null and read the third as it comes.
+#[derive(Debug, Clone, Copy)]
+pub struct EntryType {
+    /// The two calls of the last table's lookup, and where they go.
+    pub asks_type: Site,
+    pub asks_size: Site,
+    pub lookup: usize,
+    /// The call that registers a pack itself, `(handle out, entry)`, and where it goes. An array is written
+    /// at a number made from the handle behind it, also where that is "none".
+    pub own: Site,
+    pub register: usize,
+    /// What must be there too: the reads behind the two calls, and that the type's module is looked up by a
+    /// function that answers null for [`Self::NO_TYPE`].
+    pub around: [Site; 3],
+}
+impl EntryType {
+    /// Where a record of the last table has the type, and whether it has a size.
+    pub const TYPE_AT: usize = 0xE;
+    pub const SIZED_AT: usize = 0xF;
+    /// The title's own "no type".
+    pub const NO_TYPE: u8 = 0xFF;
+}
+
+/// The title's waits for the memory of a save or a photo.
+#[derive(Debug, Clone, Copy)]
+pub struct SaveWait {
+    /// Where the four that end say after how many frames: [`Self::TITLES`].
+    pub frames: [usize; 4],
+    /// The call that asks whether the memory is there, `(handle) -> bool`, only made for a wait that
+    /// ends, and where it goes. The second word of a handle is the last frame of its wait.
+    pub ready: Site,
+    pub asks: usize,
+    /// Offset in the image of the count of frames (`u32`).
+    pub frame: usize,
+}
+impl SaveWait {
+    pub const WAS: u32 = 100;
+    pub const OURS: u32 = 400;
+    pub const TITLES: [u8; 8] = Self::frames(Self::WAS);
+    /// `mov dword [rsp+20h], n`.
+    pub const fn frames(n: u32) -> [u8; 8] {
+        let [a, b, c, d] = n.to_le_bytes();
+        [0xC7, 0x44, 0x24, 0x20, a, b, c, d]
+    }
+}
+
 /// The title's pick of its upscaler (`LARP_UPSCALER`, `larp_gpu::dlss`).
 #[derive(Debug, Clone, Copy)]
 pub struct UpscalerMode {
@@ -959,6 +1169,24 @@ pub struct UpscalerMode {
     /// whichever thread made the change.
     pub reset_ask: Function,
     pub own_mask: OwnUpscalerMask,
+    pub own_scale: OwnUpscalerScale,
+}
+
+/// The parts of the output size the title's own upscaler renders at and resolves to.
+///
+/// `set(upscaler)` writes both into the upscaler's object: two thirds for the render size, and for
+/// what it makes 1 on a Series S and two thirds on a Series X, where the picture is stretched
+/// afterwards. The title calls it each time it works its sizes out, right before it asks the
+/// upscaler for either (title+0x7E92F0), with the output's size already in `output`. With both
+/// parts 1 its render size is the output's, and it takes its form without upscaling.
+#[derive(Debug, Clone, Copy)]
+pub struct OwnUpscalerScale {
+    pub set: Function,
+    /// In the upscaler's object: the render size's part and the made picture's, an `f32` each.
+    pub render_part: usize,
+    pub made_part: usize,
+    /// The output's width and height, a 32-bit number each.
+    pub output: [usize; 2],
 }
 
 /// The mask of marked things (what Focus tints) on the way of the title's own upscaler.
@@ -1355,6 +1583,30 @@ pub struct StreamPager {
     /// a copy is wanted, `xmem_new16`, the size of a plain texture.
     pub readback_dest: Function,
     pub readback_calls: ReadbackCalls,
+    /// The pool's own block calls, reached without the pager's map functions (the title's mip residency and video
+    /// memory, through `0x1443C4830` / `0x14041DBE0`), replaced under lgx only, where the pager init builds no pool:
+    /// `pool_block_alloc(bytes) -> window A address` (0 for none; the pool's buddy table), `pool_block_free(address,
+    /// bytes)`, and `pager_queue_map(op, address, bytes) -> bool`, the page mapping on the pager's copy queue (its
+    /// slot 0x250) that follows an allocation and precedes a free.
+    pub pool_block_alloc: Function,
+    pub pool_block_free: Function,
+    pub pager_queue_map: Function,
+    /// `pool_table_init(pages)` `0x14555B0F0`: the pool's page table (`0x1471BFB08`, every entry free), which the
+    /// title's pool init builds and some twenty of its functions read (residency checks, the physical-page map);
+    /// called, not replaced, by the lgx pager init, which takes the title's init's place.
+    pub pool_table_init: Function,
+    /// The title's mip residency's calls into the stream pool, replaced under lgx only (`larp_hle::lgx::mips`):
+    /// `mip_charge(bytes) -> bool` `0x14221C0C0` (used += bytes, or `starved` set; one caller,
+    /// `tex_lower_resident_mip`), `mip_release(bytes)` `0x14221C130` (used -= bytes, a trap under 0; callers the
+    /// residency update, release levels and slot free memory), and `range_busy(address, bytes) -> bool`
+    /// `0x144FD2870` (a storage read in flight into the range's pool pages; callers release ready and drop ready).
+    pub mip_charge: Function,
+    pub mip_release: Function,
+    pub range_busy: Function,
+    /// The pool's block totals the block calls keep (`0x1471BFAF8` bytes asked, `0x1471BFB00` the buddy rounding's
+    /// slack); no title code reads them.
+    pub block_bytes: usize,
+    pub block_slack: usize,
     /// `xmem_stream_pressure_frame_update_q(streaming)`: once a frame, takes
     /// `g_mem_stream_starved` and breaks into the debugger where the pool was
     /// refused too often in a streaming pause (`larp_gpu::pager`
@@ -1372,6 +1624,8 @@ pub struct StreamPager {
     /// bool`: on its thread, made again at once while any waits. Detoured
     /// (`larp_gpu::pager::needed::pass`).
     pub load_pass: Function,
+    /// The title's two streaming threads (`larp_gpu::threadpol::streaming`).
+    pub stream_threads: StreamThreads,
     /// The table of the loads' numbers (a pointer to entries of 16 bytes: the
     /// store, the number its range ends before at +8, its index at +12) and its count (two
     /// bytes), and the bytes of texture detail in use, eight for each category
@@ -1537,6 +1791,22 @@ pub struct RenderPhases {
     pub names: &'static [(u32, &'static str)],
 }
 
+/// The functions that write streamed memory with no write-back of its cache lines and no lock.
+#[derive(Debug, Clone, Copy)]
+pub struct StreamWrites {
+    /// `(entity, index, matrix)`: packs the matrix into record `index` of the entity's batch. (The batch is at entity+110h,
+    /// its count of 16 bits at +98h, its records of 64 bytes at +90h.)
+    pub batch_transform: Function,
+    /// `(child, index, up)`: moves the height in a record of the parent's batch. (The parent is at child+80h; the record's
+    /// number is `i16` `index` of the list at +80h of the child's batch, which has as many as its +88h says.)
+    pub batch_height: Function,
+    /// `(child, parent)`: the child's distance into the parent's record that child+92h names (none: below 0).
+    pub batch_distance: Function,
+    /// `(chunks, stream) -> bool` and `(kind, stream) -> bool`: unpack to where the stream's +18h says, and move it on.
+    pub unpack_parts: Function,
+    pub unpack_one: Function,
+}
+
 /// The title's statements that a range of its graphics heap (regions R2 to
 /// R4) is written, for the heap as a card buffer (`larp_gpu` `heapfeed`).
 /// Each function is reached only by direct
@@ -1622,6 +1892,10 @@ pub struct HeapEvents {
     /// down) after its own write-backs, on every path; nothing writes it
     /// back.
     pub drawpacket_build: Function,
+    /// `(job) -> bool`: the two jobs that build the draw records of a part of a view's entities,
+    /// each through `drawpacket_build` (0x144EB1340, 0x145563920). A job's followers are let go only
+    /// after its return, and a view's phases are recorded only after those.
+    pub record_jobs: [Function; 2],
     /// `frameheap_view_finish_fill_items(vis) -> u64`: the first call of a
     /// view's finish job, on a job worker. For the view's entities that are
     /// not culled on the card it stores their instances into the per-LOD
@@ -2100,6 +2374,23 @@ pub struct FenceWait {
     pub default_compare: usize,
 }
 
+/// The title's store of its memory-gate word: `*word = counter` when the
+/// word exists (0x14044B6B0, called once a frame through the arena
+/// system's callback 0x142678250), the release of the card waits its
+/// lists put on that word (0x14031A6F0, `ctx_wait_frame_counter`:
+/// `wait(word, GREATER_EQUAL, counter)`). Replaced whole under lgx so the
+/// layer's held gates are checked right after the store
+/// (`larp_hle::lgx::gate`).
+#[derive(Debug, Clone, Copy)]
+pub struct GateStore {
+    pub store: Function,
+    /// Where the title keeps the word's address (8 bytes from its own heap,
+    /// made in `D3D12XboxCreateDevice`).
+    pub word: usize,
+    /// The counter the store writes.
+    pub counter: usize,
+}
+
 /// The hooks of one build.
 #[derive(Debug, Clone, Copy)]
 pub struct Hooks {
@@ -2158,6 +2449,7 @@ pub struct Hooks {
     /// +0x18, and that the parts' function at +0x30. After the last part it goes on with [`Hooks::job_run`].
     pub part_run: Option<Function>,
     pub fence_wait: Option<FenceWait>,
+    pub gate_store: Option<GateStore>,
     pub global_tables: Option<GlobalTables>,
     pub descriptor_tables: Option<DescriptorTables>,
     pub light_records: Option<LightRecords>,
@@ -2197,6 +2489,8 @@ pub struct Hooks {
     pub rt_books: Option<RtBooks>,
     pub bodies: Option<Bodies>,
     pub hit_loops: Option<HitLoops>,
+    pub task_bits: Option<TaskBits>,
+    pub entity_buffer: Option<EntityBuffer>,
     /// A character's hair in the sun's shadow tiles.
     pub hair_box: Option<HairBox>,
     /// `desc_view_pool_free(slot)`: gives a slot of the view heap's pool of
@@ -2224,8 +2518,11 @@ pub struct Hooks {
     pub mip_counts: Option<MipCounts>,
     pub video_planes: Option<VideoPlanes>,
     pub heap_events: Option<HeapEvents>,
+    /// Read only where streamed memory lies on the card (`LGX_STREAM_ON_CARD`, `apps/larp` `stream_writes`).
+    pub stream_writes: Option<StreamWrites>,
     pub rain_height_range: Option<RainHeightRange>,
     pub session_end: Option<SessionEnd>,
+    pub title_ends: Option<TitleEnds>,
     pub speech: Option<Speech>,
     pub audio_mix_unlock: Option<AudioMixUnlock>,
     pub first_person: Option<FirstPerson>,
@@ -2259,6 +2556,12 @@ const HOOKS: &[Hooks] = &[Hooks {
             rip_relative: &[],
         },
         default_compare: 0x10_A330,
+    }),
+    gate_store: Some(GateStore {
+        // mov rax, [rip + word] (compared only: the function is replaced, not run).
+        store: Function { rva: 0x44_B6B0, entry: &[0x48, 0x8B, 0x05, 0x19, 0xBF, 0x19, 0x07], rip_relative: &[3] },
+        word: 0x75E_75D0,
+        counter: 0x689_1A00,
     }),
     constant_alignments: &[0x4D9_F530, 0x4EE_CCD0, 0x3_78DD, 0x4_C11D, 0x248_D6ED, 0x248_D79D],
     pieces: Some(Pieces {
@@ -2366,6 +2669,12 @@ const HOOKS: &[Hooks] = &[Hooks {
             entry: &[0x48, 0x8B, 0x05, 0xF9, 0x64, 0xD2, 0x04],
             rip_relative: &[3],
         },
+        // The place functions 0x54BCA0, 0x794690 and 0x50EA770.
+        final_places: &[(0x54_BCDC, "drawable"), (0x79_46CC, "fragment"), (0x50E_A7F8, "drawable dictionary")],
+        // The texture dictionaries' place function 0x23C5540: it fixes up a list of texture objects (0x324F20) only.
+        texture_places: &[0x23C_55C8],
+        // The ray-tracing structures' place function 0x4B2160 (the place slots of both of their stores lead there).
+        tree_places: &[0x4B_2199],
         release: Function {
             rva: 0x4F8_EB60,
             // The frame's allocation.
@@ -2403,6 +2712,22 @@ const HOOKS: &[Hooks] = &[Hooks {
             entry: &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53],
             rip_relative: &[],
         },
+        // Two pushes (rsi, rdi), then sub rsp, 0x28.
+        pool_block_alloc: Function { rva: 0x221_B9E0, entry: &[0x56, 0x57, 0x48, 0x83, 0xEC, 0x28], rip_relative: &[] },
+        // Three pushes (rsi, rdi, rbx), then sub rsp, 0x20.
+        pool_block_free: Function { rva: 0x4F8_F330, entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20], rip_relative: &[] },
+        // Three pushes (rsi, rdi, rbx), then sub rsp, 0x30.
+        pager_queue_map: Function { rva: 0x28C_B9B0, entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x30], rip_relative: &[] },
+        // Five pushes (r15, r14, rsi, rdi, rbx), then sub rsp, 0x20.
+        pool_table_init: Function { rva: 0x555_B0F0, entry: &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53], rip_relative: &[] },
+        // Two pushes (rsi, rbx), then sub rsp, 0x28.
+        mip_charge: Function { rva: 0x221_C0C0, entry: &[0x56, 0x53, 0x48, 0x83, 0xEC, 0x28], rip_relative: &[] },
+        // A push (rsi), then sub rsp, 0x20.
+        mip_release: Function { rva: 0x221_C130, entry: &[0x56, 0x48, 0x83, 0xEC, 0x20], rip_relative: &[] },
+        // Four pushes (r14, rsi, rdi, rbx).
+        range_busy: Function { rva: 0x4FD_2870, entry: &[0x41, 0x56, 0x56, 0x57, 0x53], rip_relative: &[] },
+        block_bytes: 0x71B_FAF8,
+        block_slack: 0x71B_FB00,
         readback_calls: ReadbackCalls {
             substitute: 0x248_4B20,
             blocks: 0x515_1F10,
@@ -2437,6 +2762,18 @@ const HOOKS: &[Hooks] = &[Hooks {
             rva: 0x259_0E60,
             entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54],
             rip_relative: &[],
+        },
+        stream_threads: StreamThreads {
+            // `push rsi`, `sub rsp, 20h`. (A read of `gs:[58h]` follows, which the loader has written over.)
+            start: Function { rva: 0x221_5EA0, entry: &[0x56, 0x48, 0x83, 0xEC, 0x20], rip_relative: &[] },
+            // Four pushes (r15, r14, r13, r12), rsi, rdi, rbx, `sub rsp, 60h`.
+            streamer: Function { rva: 0x2A8_B060, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x60], rip_relative: &[] },
+            // A jump to the function behind it.
+            loader: Function { rva: 0x259_2C40, entry: &[0xE9, 0x0B, 0x00, 0x00, 0x00], rip_relative: &[1] },
+            object: 0x7BC_5D90,
+            first_queue: 176,
+            states: 560,
+            waits_not: [632, 752, 920],
         },
         store_ranges: 0xABC_D200,
         store_count: 0xABC_D208,
@@ -2734,6 +3071,22 @@ const HOOKS: &[Hooks] = &[Hooks {
         },
         // Three pushes and the frame's allocation.
         wc_heap_free: Function { rva: 0x53E_A000, entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20], rip_relative: &[] },
+        wc_heap_alloc_high: Function {
+            rva: 0x221_A6E0,
+            entry: &[0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x28],
+            rip_relative: &[],
+        },
+        // Three pushes and the frame's allocation; two and the same.
+        wc_heap_size_of: Function { rva: 0x509_2470, entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20], rip_relative: &[] },
+        wc_heap_longest: Function { rva: 0x4EE_2960, entry: &[0x56, 0x57, 0x48, 0x83, 0xEC, 0x28], rip_relative: &[] },
+        // Pushes alone: r15, r14, r13, r12, rsi, rdi, rbp, rbx, without r13 in the texture's, without
+        // r13 and r12 in the buffer's.
+        wc_heap_code: Function { rva: 0x248_E070, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55], rip_relative: &[] },
+        wc_heap_texture: Function { rva: 0x193_DE10, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x54], rip_relative: &[] },
+        wc_heap_target: Function { rva: 0xF7_C7B0, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55], rip_relative: &[] },
+        // Three pushes and the frame's allocation.
+        wc_heap_rays: Function { rva: 0x5B1_A6E0, entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x30], rip_relative: &[] },
+        wc_heap_buffer: Function { rva: 0x6_DC20, entry: &[0x41, 0x57, 0x41, 0x56, 0x56], rip_relative: &[] },
         alias_pages: [(0x1D4_88AC, 0xB8, 0x1290), (0x1D4_88B1, 0xBE, 0x2C60)],
         alias_page_table: 0x75E_AEE0,
         alias_page_table_uses: [
@@ -2817,6 +3170,19 @@ const HOOKS: &[Hooks] = &[Hooks {
             output: 0x8FD_C558,
             masked: 96,
         },
+        own_scale: OwnUpscalerScale {
+            // push rsi; sub rsp, 20h; mov rsi, rcx; mov dword [rcx+90h], 2/3.
+            set: Function {
+                rva: 0x28F_1E70,
+                entry: &[
+                    0x56, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x89, 0xCE, 0xC7, 0x81, 0x90, 0x00, 0x00, 0x00, 0xAB, 0xAA, 0x2A, 0x3F,
+                ],
+                rip_relative: &[],
+            },
+            render_part: 0x90,
+            made_part: 0x94,
+            output: [0x8FD_C560, 0x91A_C9FC],
+        },
     }),
     // sub rsp, 28h; mov dl, 1.
     bvh_alloc: Some(Function { rva: 0x56A_BF90, entry: &[0x48, 0x83, 0xEC, 0x28, 0xB2, 0x01], rip_relative: &[] }),
@@ -2852,6 +3218,28 @@ const HOOKS: &[Hooks] = &[Hooks {
             own: 0x840_DB40,
         },
     }),
+    task_bits: Some(TaskBits {
+        // movsx rax, dx; mov rdx, -220h.
+        ends: Function { rva: 0x4E5_3AD0, entry: &[0x48, 0x0F, 0xBF, 0xC2, 0x48, 0xC7, 0xC2, 0xE0, 0xFD, 0xFF, 0xFF], rip_relative: &[] },
+        starts: 0x4E5_4033,
+        // xor r11d, r11d; a no-op; vmovaps xmm0, [r10+r11].
+        #[rustfmt::skip]
+        starts_code: &[0x45, 0x31, 0xDB, 0x66, 0x2E, 0x0F, 0x1F, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC4, 0x81, 0x78, 0x28, 0x04, 0x1A],
+        starts_after: 0x4E5_4135,
+        // add r11, 10h; cmp r11, 220h; jne; mov r10d, eax.
+        #[rustfmt::skip]
+        starts_end: &[0x49, 0x83, 0xC3, 0x10, 0x49, 0x81, 0xFB, 0x20, 0x02, 0x00, 0x00, 0x0F, 0x85, 0x0B, 0xFF, 0xFF, 0xFF, 0x41, 0x89, 0xC2],
+    }),
+    // The buffer (0x140CBC810 makes it) and what its close (0x142BD2570) and its writers (0x144F9A2E0) read.
+    entity_buffer: Some(EntityBuffer {
+        lock: 0x7BE_0330,
+        ranges: 0x7BE_02C8,
+        count: 1280,
+        stride: 20,
+        end_at: 12,
+        unit: 16,
+        bytes: 163_840 * 16,
+    }),
     hit_loops: Some(HitLoops {
         probes: CallSite { rva: 0x356_C28E, bytes: [0xE8, 0xFD, 0x2B, 0x05, 0x02] },
         bins: Function { rva: 0x55B_EE90, entry: &[0x8B, 0x05, 0xBE, 0x1B, 0xE6, 0x02, 0xFF, 0xC0, 0xC3], rip_relative: &[] },
@@ -2860,6 +3248,13 @@ const HOOKS: &[Hooks] = &[Hooks {
         asks: [0x83, 0x3D, 0x41, 0xBB, 0xE8, 0x04, 0x00],
         reflections_way: &[0x0F, 0x84, 0x5C, 0x02, 0x00, 0x00],
         count: 0x842_0A54,
+        cache: [
+            CallSite { rva: 0x357_5F2E, bytes: [0xE8, 0x7D, 0x48, 0xEF, 0x01] },
+            CallSite { rva: 0x357_BF02, bytes: [0xE8, 0xA9, 0xE8, 0xEE, 0x01] },
+            CallSite { rva: 0x358_2D4C, bytes: [0xE8, 0x5F, 0x7A, 0xEE, 0x01] },
+        ],
+        kinds: Function { rva: 0x546_A7B0, entry: &[0x8B, 0x05, 0x9E, 0x62, 0xFB, 0x02, 0xC3], rip_relative: &[] },
+        cache_way: [0x85, 0xC0, 0x0F, 0x84],
     }),
     hair_box: Some(HairBox {
         block: 0x3B_10A5,
@@ -3058,6 +3453,18 @@ const HOOKS: &[Hooks] = &[Hooks {
         sets: 3,
         planes: 5,
     }),
+    stream_writes: Some(StreamWrites {
+        // push rsi, rdi; sub rsp, 28h.
+        batch_transform: Function { rva: 0x4FB_BEC0, entry: &[0x56, 0x57, 0x48, 0x83, 0xEC, 0x28], rip_relative: &[] },
+        // mov rax, [rcx+80h].
+        batch_height: Function { rva: 0xA1_24E0, entry: &[0x48, 0x8B, 0x81, 0x80, 0, 0, 0], rip_relative: &[] },
+        // test byte [rdx+94h], 1.
+        batch_distance: Function { rva: 0x55C_76F0, entry: &[0xF6, 0x82, 0x94, 0, 0, 0, 1], rip_relative: &[] },
+        // push r15, r14, r13.
+        unpack_parts: Function { rva: 0x133_0CD0, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55], rip_relative: &[] },
+        // push rsi, rdi, rbx; sub rsp, 20h.
+        unpack_one: Function { rva: 0x133_1380, entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20], rip_relative: &[] },
+    }),
     heap_events: Some(HeapEvents {
         // lea rax, [rdx+rcx-1].
         writeback: Function { rva: 0x4E4_B670, entry: &[0x48, 0x8D, 0x44, 0x0A, 0xFF], rip_relative: &[] },
@@ -3094,6 +3501,11 @@ const HOOKS: &[Hooks] = &[Hooks {
         record_rebuild: Function { rva: 0x4F3_F640, entry: &[0x41, 0x56, 0x56, 0x57, 0x53], rip_relative: &[] },
         // push r15, r14, r13.
         drawpacket_build: Function { rva: 0x35A_3B80, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55], rip_relative: &[] },
+        // push rsi, rdi, rbx; sub rsp, 20h.
+        record_jobs: [
+            Function { rva: 0x25D_7F80, entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20], rip_relative: &[] },
+            Function { rva: 0x25D_7FC0, entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20], rip_relative: &[] },
+        ],
         // push r15, r14, r13.
         view_finish: Function { rva: 0x3_1890, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55], rip_relative: &[] },
         view_items: ViewItems {
@@ -3251,6 +3663,65 @@ const HOOKS: &[Hooks] = &[Hooks {
         pool: 48,
         marks: 32,
         words: 40,
+    }),
+    title_ends: Some(TitleEnds {
+        openings: Openings {
+            index: Site { rva: 0x4D_B4E2, bytes: &[0x41, 0x0F, 0xB6, 0xC6] },
+            next: Site { rva: 0x4D_BD4E, bytes: &[0x41, 0xFE, 0xC6, 0x41, 0x0F, 0xB6, 0xC6] },
+            read: Site { rva: 0x4D_B3BC, bytes: &[0x44, 0x8B, 0x25, 0xF5, 0x74, 0x05, 0x07] },
+            count: 0x753_28B8,
+        },
+        drawn: DrawnLists {
+            entries: [
+                // push rsi, rdi, rbx; mov eax, 20h.
+                Site { rva: 0x25E_6310, bytes: &[0x56, 0x57, 0x53, 0xB8, 0x20, 0x00, 0x00, 0x00] },
+                // push rsi, rdi, rbx; sub rsp, 20h; mov esi, [rdx+4].
+                Site { rva: 0x4F2_AAD0, bytes: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x8B, 0x72, 0x04] },
+            ],
+            one: Site { rva: 0x25E_6326, bytes: &[0xF0, 0x48, 0x0F, 0xC1, 0x05, 0x41, 0x8E, 0xF9, 0x06] },
+            batch: Site { rva: 0x4F2_AAF7, bytes: &[0xF0, 0x48, 0x0F, 0xC1, 0x30] },
+            note: Site { rva: 0x4F2_AB0C, bytes: &[0x8B, 0x4F, 0x04] },
+            first: 0x940_BFF0,
+            end: 0x957_F170,
+        },
+        entry: PoolEntry {
+            mark: Site { rva: 0xE5_0F92, bytes: &[0x8B, 0x41, 0x30, 0x4C, 0x8B, 0x41, 0x28, 0x43, 0x09, 0x04, 0x88] },
+            last: Site { rva: 0xE5_1040, bytes: &[0xE8, 0xBB, 0x2E, 0x05, 0x04] },
+            around: [
+                // lock cmpxchg [rcx+20h], r11; jne back; lock inc dword [rcx+10h].
+                Site { rva: 0xE5_0F86, bytes: &[0xF0, 0x4C, 0x0F, 0xB1, 0x59, 0x20, 0x75, 0xD0, 0xF0, 0xFF, 0x41, 0x10] },
+                // mov edx, eax.
+                Site { rva: 0xE5_1011, bytes: &[0x89, 0xC2] },
+                // mov rax, rdi; add rsp, 28h; pop rdi, rsi; ret.
+                Site { rva: 0xE5_1045, bytes: &[0x48, 0x89, 0xF8, 0x48, 0x83, 0xC4, 0x28, 0x5F, 0x5E, 0xC3] },
+                // mov [rcx], rdx; ret.
+                Site { rva: 0x4EA_3F00, bytes: &[0x48, 0x89, 0x11, 0xC3] },
+            ],
+            pool: 0xA04_EC10,
+            marks_at: 0x28,
+            mask_at: 0x30,
+        },
+        save_wait: SaveWait {
+            frames: [0x262_7D9D, 0x289_9578, 0x289_B612, 0x289_CB3E],
+            ready: Site { rva: 0x259_67DE, bytes: &[0xE8, 0xFD, 0xDF, 0xF9, 0x02] },
+            asks: 0x553_47E0,
+            frame: 0xABB_EF44,
+        },
+        entry_type: EntryType {
+            asks_type: Site { rva: 0x56_EDA6, bytes: &[0xE8, 0x75, 0xE4, 0x35, 0x02] },
+            asks_size: Site { rva: 0x28C_DEB8, bytes: &[0xE8, 0x63, 0xF3, 0xFF, 0xFF] },
+            lookup: 0x28C_D220,
+            own: Site { rva: 0x1DE_EAEA, bytes: &[0xE8, 0x31, 0xF7, 0x79, 0x00] },
+            register: 0x258_E220,
+            around: [
+                // mov al, [rax+0Eh]; movzx eax, al.
+                Site { rva: 0x56_EDAB, bytes: &[0x8A, 0x40, 0x0E, 0x0F, 0xB6, 0xC0] },
+                // cmp byte [rax+0Fh], 0; jne +9; xor eax, eax.
+                Site { rva: 0x28C_DEBD, bytes: &[0x80, 0x78, 0x0F, 0x00, 0x75, 0x09, 0x31, 0xC0] },
+                // cmp ecx, 0FFh; je to xor eax, eax; ret.
+                Site { rva: 0x55A_EC90, bytes: &[0x81, 0xF9, 0xFF, 0x00, 0x00, 0x00, 0x74, 0x0F] },
+            ],
+        },
     }),
     rain_height_range: Some(RainHeightRange {
         // push rsi, rdi; sub rsp, 38h.
@@ -3479,6 +3950,25 @@ pub struct FirstPerson {
     pub view_mode_at: usize,
 }
 
+/// Where the title's streaming threads begin, and what its loader's object says of a turn.
+#[derive(Debug, Clone, Copy)]
+pub struct StreamThreads {
+    /// The start routine of every thread the title makes; its parameter begins with the function.
+    pub start: Function,
+    /// The streamer: it sends the batches of reads and takes them when they are done.
+    pub streamer: Function,
+    /// The loader: it makes the loads of them and puts them in place.
+    pub loader: Function,
+    /// The pointer to the loader's object.
+    pub object: usize,
+    /// In it: the queue whose pass ([`load_pass`](StreamPager::load_pass)) begins a turn; the table of its
+    /// loads by state, as the last turn left them; and the counts in it that must all be zero for
+    /// the loader to wait after a turn.
+    pub first_queue: usize,
+    pub states: usize,
+    pub waits_not: [usize; 3],
+}
+
 /// Population density getter functions in the title executable (`larp_hle::population`),
 /// scaled on return to adjust ambient pedestrian crowds and road/parked traffic live.
 #[derive(Debug, Clone, Copy)]
@@ -3536,6 +4026,79 @@ mod tests {
             return;
         };
         assert!(m.holds(|at, len| image_bytes(&image, at, len)));
+    }
+
+    /// The streaming threads' places are what the table says in the executable `LARP_TITLE_EXE` names
+    /// (not compared when it names none), and hold no read of `gs:[58h]`: the loader writes over those
+    /// (`larp_loader`'s `tls`), so the mapped image has other bytes there.
+    #[test]
+    fn the_streaming_threads_places_hold_as_mapped() {
+        let t = HOOKS[0].stream_pager.as_ref().expect("the build's pager").stream_threads;
+        let image = std::env::var("LARP_TITLE_EXE").ok().and_then(|p| std::fs::read(p).ok());
+        for f in [t.start, t.streamer, t.loader] {
+            assert!(!f.entry.contains(&0x65), "{:#x}", f.rva);
+            if let Some(image) = &image {
+                assert_eq!(image_bytes(image, f.rva, f.entry.len()).as_deref(), Some(f.entry), "{:#x}", f.rva);
+            }
+        }
+    }
+
+    /// The own upscaler's setting of its parts is the code the table names, whole, in the executable `LARP_TITLE_EXE`
+    /// names (not compared when it names none), and what it leaves in the object is where the table says.
+    #[test]
+    fn the_own_upscalers_scale_is_set_where_the_table_says() {
+        let s = HOOKS[0].upscaler_mode.expect("the build's upscaler").own_scale;
+        let part = |at: usize| u32::from_le_bytes(s.set.entry[at..at + 4].try_into().unwrap());
+        assert_eq!((part(10) as usize, f32::from_bits(part(14))), (s.render_part, 2.0 / 3.0));
+        assert_eq!(s.made_part, s.render_part + 4);
+        let Some(image) = std::env::var("LARP_TITLE_EXE").ok().and_then(|p| std::fs::read(p).ok()) else {
+            eprintln!("LARP_TITLE_EXE names no executable: the function is not compared");
+            return;
+        };
+        assert_eq!(image_bytes(&image, s.set.rva, s.set.entry.len()).as_deref(), Some(s.set.entry));
+        // vmovss [rsi+94h], xmm0, its last write.
+        assert_eq!(image_bytes(&image, s.set.rva + 31, 8).as_deref(), Some(&[0xC5, 0xFA, 0x11, 0x86, 0x94, 0, 0, 0][..]));
+        // title+0x1DE4030 stores the output's width and height before it asks (title+0x7E92F0): mov [rip+..], ebp and r12d.
+        for (at, head, len) in [(0x1DE_409F, &[0x89, 0x2D][..], 6), (0x1DE_40B0, &[0x44, 0x89, 0x25][..], 7)] {
+            let code = image_bytes(&image, at, len).expect("the code");
+            assert!(code.starts_with(head), "{at:#x}: {code:02X?}");
+            let to = at as i64 + len as i64 + i64::from(i32::from_le_bytes(code[len - 4..].try_into().unwrap()));
+            assert!(s.output.contains(&(to as usize)), "{at:#x} writes {to:#x}");
+        }
+    }
+
+    /// The title's ends fit together by their bytes, and are what the executable `LARP_TITLE_EXE` names
+    /// has there (not compared when it names none).
+    #[test]
+    fn the_titles_ends_hold() {
+        let t = HOOKS[0].title_ends.expect("the build's own ends");
+        let names = |s: &Site| s.rva + s.bytes.len();
+        let to = |s: &Site| names(s).wrapping_add_signed(i32::from_le_bytes(s.bytes[s.bytes.len() - 4..].try_into().unwrap()) as isize);
+        let (o, d, e, s) = (t.openings, t.drawn, t.entry, t.save_wait);
+        assert_eq!((o.index.bytes.len(), o.next.bytes.len()), (Openings::INDEX.len(), Openings::NEXT.len()));
+        assert_eq!((to(&o.read), to(&d.one), to(&e.last), to(&s.ready)), (o.count, d.end, e.around[3].rva, s.asks));
+        assert_eq!(d.end - d.first, 47_500 * 32);
+        assert_eq!((names(&e.around[0]), names(&e.last), e.mark.bytes.len()), (e.mark.rva, e.around[2].rva, 11));
+        assert_eq!((d.note.bytes.len(), SaveWait::TITLES[4..].to_vec()), (DrawnLists::NO_NOTE.len(), vec![100, 0, 0, 0]));
+        let Some(image) = std::env::var("LARP_TITLE_EXE").ok().and_then(|p| std::fs::read(p).ok()) else {
+            eprintln!("LARP_TITLE_EXE names no executable: the title's ends are not compared");
+            return;
+        };
+        let frames = s.frames.map(|rva| Site { rva, bytes: &SaveWait::TITLES });
+        let sites = [o.index, o.next, o.read, d.one, d.batch, d.note, e.mark, e.last, s.ready];
+        for s in sites.iter().chain(&d.entries).chain(&e.around).chain(&frames) {
+            assert_eq!(image_bytes(&image, s.rva, s.bytes.len()).as_deref(), Some(s.bytes), "{:#x}", s.rva);
+        }
+        // Where the note's jump goes: add rsp, 20h; pop rbx, rdi, rsi; ret.
+        let end = d.note.rva + 2 + usize::from(DrawnLists::NO_NOTE[1]);
+        assert_eq!(image_bytes(&image, end, 8).as_deref(), Some(&[0x48, 0x83, 0xC4, 0x20, 0x5B, 0x5F, 0x5E, 0xC3][..]));
+        // Behind the walk's step: cmp [rsp+0ACh], eax; jg.
+        assert_eq!(image_bytes(&image, names(&o.next), 9).as_deref(), Some(&[0x39, 0x84, 0x24, 0xAC, 0, 0, 0, 0x0F, 0x8F][..]));
+        // What the title does with the answer: cmp eax, [rsi+4]; jbe.
+        assert_eq!(image_bytes(&image, s.ready.rva + 0xF, 4).as_deref(), Some(&[0x3B, 0x46, 0x04, 0x76][..]));
+        // `r8d` and `eax`, which the mark set, are set again behind it: mov eax, [rcx+8]; xor r8d, r8d.
+        assert_eq!(image_bytes(&image, 0xE5_0FA9, 3).as_deref(), Some(&[0x8B, 0x41, 0x08][..]));
+        assert_eq!(image_bytes(&image, 0xE5_0FD5, 3).as_deref(), Some(&[0x45, 0x31, 0xC0][..]));
     }
 
     /// The session's end is what the table says, by its bytes always, and in the executable
@@ -3685,11 +4248,26 @@ mod tests {
             }));
         }
         assert!(!HitLoops { count: h.count + 4, ..h }.holds(table));
+        let mut cache = vec![(h.kinds.rva, h.kinds.entry.to_vec())];
+        for c in h.cache {
+            cache.extend([(c.rva, c.bytes.to_vec()), (c.rva + 5, h.cache_way.to_vec())]);
+        }
+        let of_cache = |at: usize, _: usize| cache.iter().find(|p| p.0 == at).map(|p| p.1.clone());
+        assert!(h.cache_holds(of_cache) && !h.cache_holds(|_, _| None));
+        for (place, _) in &cache {
+            assert!(!h.cache_holds(|at, len| {
+                let mut v = of_cache(at, len)?;
+                v[1] ^= u8::from(at == *place);
+                Some(v)
+            }));
+        }
+        assert!(!HitLoops { count: h.count + 4, ..h }.cache_holds(of_cache));
         let Some(image) = std::env::var("LARP_TITLE_EXE").ok().and_then(|p| std::fs::read(p).ok()) else {
             eprintln!("LARP_TITLE_EXE names no executable: the places are not compared");
             return;
         };
         assert!(h.holds(|at, len| image_bytes(&image, at, len)));
+        assert!(h.cache_holds(|at, len| image_bytes(&image, at, len)));
     }
 
     /// The four calls for the lamps' kept maps go where the table says, by their bytes always, and
