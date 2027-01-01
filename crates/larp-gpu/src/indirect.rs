@@ -92,7 +92,7 @@ StructuredBuffer<uint> count_buf : register(t1); // reach: (has_count & 1) != 0 
 RWStructuredBuffer<uint> dst_args : register(u0); // reach: by its records
 // The list's work so far (vertex instances, threads): past the budget,
 // records run empty.
-RWStructuredBuffer<uint> budget : register(u1); // reach: 72
+RWStructuredBuffer<uint> budget : register(u1); // reach: 88
 static const uint BUDGET = 1u << 27;
 // The vertices or indices an instance from which a draw record runs empty.
 static const uint MOST_DRAW = 1u << 23;
@@ -101,8 +101,9 @@ static const uint GROUPS = 1u << 20;
 static const uint RECORD_WORDS = 8;
 static const uint BATCH_WORDS = 12;
 // From PLACES on: each record's place in bytes (word PLACES - 1 stays 0).
-// From COUNTERS on, four words a counter: what of the ring a pair has taken,
-// then what its first and its second batch asked for, in ROOM bytes. The
+// From COUNTERS on, five words a counter: what of the ring a pair has taken,
+// then what its first and its second batch asked for, in ROOM bytes, then
+// what each asked for without its records of more than LARGE groups. The
 // high byte of each is the tag of the pair that wrote it; with another
 // pair's the word counts as 0, so that nothing has to set it back.
 RWStructuredBuffer<uint> alloc : register(u2); // reach: by its records
@@ -131,9 +132,11 @@ groupshared uint all_asked;
 // Batched records: what each asks of the ring, in ROOM bytes; the group's
 // place and whether all of it fitted; else each record's own place.
 static const uint ROOM = 256u;
+static const uint LARGE = 4096u;
 static const uint NO_ROOM = 0xffffffffu;
 groupshared uint rooms[64];
 groupshared uint room_sums[8];
+groupshared uint large_rooms;
 groupshared uint room_at;
 groupshared uint room_whole;
 groupshared uint spots[64];
@@ -198,6 +201,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
 #endif
         largest_asked = 0;
         all_asked = 0;
+        large_rooms = 0;
     }
     if (active && rkind <= 1) {
         // Draws: vertex or index count, then instances.
@@ -403,6 +407,12 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             room_n = min(groups.x, pp);
         }
         rooms[gi] = (room_n * rbb + (ROOM - 1u)) / ROOM;
+        // Budget word 21: records cut to `pp` groups, the rest of which is drawn nowhere.
+        if (room_n != 0u && groups.x > min(LARGE, pp)) {
+            uint told;
+            if (groups.x > LARGE) InterlockedAdd(large_rooms, rooms[gi], told);
+            if (groups.x > pp) InterlockedAdd(budget[21], 1u, told);
+        }
         GroupMemoryBarrierWithGroupSync();
         if (gi < 8u) {
             uint sum = 0;
@@ -415,7 +425,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             [unroll] for (uint j = 0; j < 8; ++j) total += room_sums[j];
             uint end = ring_bytes / ROOM;
             uint tag = pair & TAG;
-            uint taken = COUNTERS + 4u * (pair & 0xffffu);
+            uint taken = COUNTERS + 5u * (pair & 0xffffu);
             uint held = 0;
             uint at = 0;
             room_whole = total == 0u ? 1u : 0u;
@@ -432,6 +442,21 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
                     was = old;
                 }
                 InterlockedMax(budget[11], asked, was);
+                // Budget word 20: the most a batch asked for without its records of more than LARGE
+                // groups, which ask for the same in smaller batches. Each batch's own sum, as word 11.
+                uint small = total - large_rooms;
+                if (small != 0u) {
+                    word += 2u;
+                    InterlockedOr(alloc[word], 0, was);
+                    [loop] while (true) {
+                        asked = min(((was & TAG) == tag ? was & ~TAG : 0u) + min(small, ~TAG), ~TAG);
+                        uint before;
+                        InterlockedCompareExchange(alloc[word], was, tag | asked, before);
+                        if (before == was) break;
+                        was = before;
+                    }
+                    InterlockedMax(budget[20], asked, was);
+                }
                 // (`held`: the word as it is, `at`: what it says)
                 InterlockedOr(alloc[taken], 0, held);
                 at = (held & TAG) == tag ? held & ~TAG : 0u;
@@ -744,7 +769,7 @@ fn validate_layout(
 }
 
 /// The words of a list's budget and of what the clamp notes beside it (`HostList::budget`).
-pub(crate) const BUDGET_WORDS: usize = 18;
+pub(crate) const BUDGET_WORDS: usize = 23;
 
 /// The most groups of one part of a dispatch [`bound_split`] splits, and the bytes between parts.
 pub(crate) const PART: u32 = 65_535;
@@ -890,6 +915,21 @@ const SKIN_SPREAD: &str = "139e01b0f71621d9";
 pub(crate) const GLOW: &str = "5661fc67ffeefd94";
 /// Where in [`ALONE`] the works of [`skin_list_bound`] begin.
 const SKIN_FROM: usize = 2;
+
+/// Not one of [`ALONE`]: bounded so while a compute pipeline is missing (`crate::slotsout`). A draw, and a dispatch.
+const UNSURE: [u32; 2] = [ALONE.len() as u32, ALONE.len() as u32 + 1];
+
+/// Which an indirect execution is whose record may be one nothing wrote (`crate::slotsout::unsure`), for
+/// [`bound_alone`]: only while that lasts, and not with `LARP_INDIRECT_CLAMP=0`.
+#[inline]
+pub(crate) fn unsure(dispatch: bool) -> Option<u32> {
+    (crate::slotsout::unsure() && bounds_at_all()).then_some(UNSURE[usize::from(dispatch)])
+}
+
+/// Whether anything is bounded: not with `LARP_INDIRECT_CLAMP=0`.
+pub(crate) fn bounds_at_all() -> bool {
+    clamped() != Which::Nothing
+}
 
 /// Whether the works of the list of the light under skin are bounded, told of and marked:
 /// `LARP_SKIN_LIST_BOUND`, where it says 0 or 1; else on an RX 5000 (`rdna1`).
@@ -1077,13 +1117,13 @@ fn alone_of<'a>(mut programs: impl Iterator<Item = &'a str>, windows: bool, skin
 
 /// Says once that a draw of the distant windows was bounded.
 fn windows_ran(of: u32) {
-    if ALONE[of as usize].0 == WINDOWS {
+    if ALONE.get(of as usize).is_some_and(|a| a.0 == WINDOWS) {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| tracing::info!("indirect draws: a draw of the distant windows is bounded (LARP_WINDOWS_BOUND)"));
     }
 }
 
-/// [`bound`] for a draw of [`ALONE`]: the same record, or one that draws nothing if it asks for
+/// [`bound`] for a draw of [`ALONE`] or of [`UNSURE`]: the same record, or one that draws nothing if it asks for
 /// more vertices than any of the title's draws has. Those are told ([`left_out`]). `of`: [`alone`]'s.
 pub(crate) fn bound_alone(
     list: &HostList,
@@ -1202,6 +1242,11 @@ pub(crate) fn left_out(records: u32, first: [u32; 4], of: u32) {
     {
         static ONCE: [std::sync::Once; ALONE.len()] = [const { std::sync::Once::new() }; ALONE.len()];
         ONCE[of as usize].call_once(|| tracing::warn!(program, "{what}: {said}"));
+    } else if UNSURE.contains(&of)
+        && let Some(said) = said_of(records, first, of == UNSURE[1])
+    {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| tracing::warn!("while a compute pipeline is missing (LARP_UNMADE_BOUND): {said}"));
     }
 }
 
@@ -1254,10 +1299,17 @@ pub(crate) fn most_record_groups() -> u32 {
     })
 }
 
+/// The most parts of all the records of one execution; one of more is dropped.
+pub(crate) const MOST_RECORD_PARTS: u32 = 4096;
+
 /// The parts of [`mesh_records_args`]: as many as `per_part` groups take of
 /// the most groups a mesh record runs ([`most_record_groups`]).
-pub(crate) fn record_parts(per_part: u32) -> u32 {
-    most_record_groups().div_ceil(per_part.max(1))
+/// With `LARP_MESH_PART_ROOM` of the largest record so far (`largest`), if that is more and the
+/// execution's `records` have so many parts within [`MOST_RECORD_PARTS`]; never fewer than without.
+/// Asked once an execution: the largest may grow at any time.
+pub(crate) fn record_parts(per_part: u32, largest: u32, records: u32) -> u32 {
+    let parts = |groups: u32| groups.div_ceil(per_part.max(1));
+    parts(largest).min(MOST_RECORD_PARTS / records.max(1)).max(parts(most_record_groups()))
 }
 
 /// Records, in `list`, the clamp of the `records` mesh dispatch records at
@@ -1274,14 +1326,13 @@ pub(crate) fn mesh_records_args(
     count: Option<(&ID3D12Resource, u64)>,
     stride: u32,
     records: u32,
-    per_part: u32,
+    (per_part, parts): (u32, u32),
     corners: u32,
     indexed: bool,
 ) -> Option<(ID3D12Resource, u64)> {
     let spec = (10, stride, records);
     validate_layout(spec, src.1, count.map(|(_, off)| off))?;
     let (c, budget) = (clamp()?, list.budget()?);
-    let parts = record_parts(per_part);
     let bytes = u64::from(records) * u64::from(parts) * RECORD_PART_BYTES;
     let (dst, at) = list.indirect_slot(bytes)?;
     let how = if indexed { RECORDS | RECORDS_INDEXED } else { RECORDS };
@@ -1303,10 +1354,11 @@ pub(crate) const BATCH_DRAW_WORDS_AT: u64 = 28;
 const PLACES: u64 = 16;
 pub(crate) const MOST_PLACES: usize = 1024;
 const PLACE_WORDS: usize = 2 * MOST_PLACES;
-/// The pairs' counters after them, four words each (`COUNTERS` in the clamp).
+/// The pairs' counters after them, [`COUNTER_WORDS`] each (`COUNTERS` in the clamp).
 const PAIR_COUNTERS: u32 = 2048;
+const COUNTER_WORDS: usize = 5;
 const COUNTERS_AT: usize = PLACES as usize + PLACE_WORDS;
-const _: () = assert!((COUNTERS_AT + 4 * PAIR_COUNTERS as usize) * 4 <= PLACE_BYTES as usize);
+const _: () = assert!((COUNTERS_AT + COUNTER_WORDS * PAIR_COUNTERS as usize) * 4 <= PLACE_BYTES as usize);
 const PLACE_BYTES: u64 = 1 << 16;
 
 /// With `LARP_MESH_CLAMP_EARLY` (`crate::meshrecords::early_made`) each pair has places of its own,
@@ -1476,7 +1528,7 @@ pub(crate) fn mesh_records_batch_args(
     let (dst, at) = list.indirect_slot(BATCH_RECORD_BYTES * (1 + u64::from(again)))?;
     crate::meshsteps::lap(crate::meshsteps::Step::F_A_SLOT);
     let words = [
-        per_part.min(most_record_groups()),
+        crate::meshrecords::batch_groups(per_part),
         corners,
         1,
         rb,
@@ -1488,12 +1540,13 @@ pub(crate) fn mesh_records_batch_args(
     ];
     let how = RECORDS | RECORDS_BATCHED | pair.how() | if again { RECORDS_AGAIN } else { 0 };
     record_clamp_at(c, &list.list(), (&dst, at), budget, src, count, spec, how, words)
-        .then_some((dst, at, at + BATCH_RECORD_BYTES))
+        // SAFETY: the list holds its scratch until its reset, a smaller one it left too (`HostList::indirect_scratch`).
+        .then(|| (unsafe { crate::lent::Lent::lent(&dst) }, at, at + BATCH_RECORD_BYTES))
 }
 
 /// A batched record's arguments: the buffer, where its own are, and where those of its run after
 /// the batch are (empty unless the ring had no room for it), if they were asked for (`again`).
-pub(crate) type Clamped = (ID3D12Resource, u64, u64);
+pub(crate) type Clamped = (crate::lent::Lent<ID3D12Resource>, u64, u64);
 
 /// One record for [`mesh_batch_clamps`].
 pub(crate) struct FoldItem<'a> {
@@ -1510,14 +1563,16 @@ pub(crate) struct FoldItem<'a> {
 }
 
 const FOLD_WORDS: usize = 8;
-/// The word of a record that says its corners.
-const CORNERS: usize = 5;
+/// The word of a record that says its corners (then its bytes a group, and its corners in full).
+pub(crate) const CORNERS: usize = 5;
 
 /// What [`mesh_batch_clamps`] works in: a thread keeps one from batch to batch ([`FoldRoom::take`]).
 #[derive(Default)]
 pub(crate) struct FoldRoom {
     /// Each record's arguments; None where it can't be clamped.
     pub out: Vec<Option<Clamped>>,
+    /// With `LARP_MESH_FULLEST=check`: where the card reads each record's words, as `out`.
+    pub tables: Vec<u64>,
     addressed: Vec<Option<(u64, u32, u64, u32, bool)>>,
     passes: Vec<Pass>,
     /// The numbers its records rest on.
@@ -1526,7 +1581,7 @@ pub(crate) struct FoldRoom {
 
 thread_local! {
     static FOLD_ROOM: std::cell::Cell<FoldRoom> = const {
-        std::cell::Cell::new(FoldRoom { out: Vec::new(), addressed: Vec::new(), passes: Vec::new(), used: Vec::new() })
+        std::cell::Cell::new(FoldRoom { out: Vec::new(), tables: Vec::new(), addressed: Vec::new(), passes: Vec::new(), used: Vec::new() })
     };
 }
 
@@ -1544,6 +1599,7 @@ impl FoldRoom {
 
     fn clear(&mut self) {
         self.out.clear();
+        self.tables.clear();
         self.addressed.clear();
         self.passes.clear();
         self.used.clear();
@@ -1570,7 +1626,7 @@ pub(crate) fn mesh_batch_clamps<'a>(
     room: &mut FoldRoom,
 ) {
     room.clear();
-    let FoldRoom { out, addressed, passes, used } = room;
+    let FoldRoom { out, tables, addressed, passes, used } = room;
     if !fold_on() {
         out.extend((0..count).map(&item).map(|it| {
             mesh_records_batch_args(list, it.src, it.count, it.stride, it.sizes, (ring, ring_bytes), it.k, pair, again)
@@ -1578,11 +1634,26 @@ pub(crate) fn mesh_batch_clamps<'a>(
         return;
     }
     out.resize_with(count, || None);
+    let looked = crate::pieces::fullest::mode() == crate::pieces::fullest::Mode::Check;
+    if looked {
+        tables.resize(count, 0);
+    }
     let (Some(c), Some(budget)) = (clamp(), list.budget()) else { return };
+    // The last source and count buffer asked, with their addresses: often the next record's too. (The
+    // records hold them, so none of them is another at the same place.)
+    let once = crate::meshrecords::args_once();
+    let mut known = [(0usize, 0u64); 2];
+    let mut address = |of: usize, buffer: &ID3D12Resource| {
+        let object = buffer.as_raw() as usize;
+        if !once || known[of].0 != object {
+            // SAFETY: a live D3D12 buffer resource.
+            known[of] = (object, unsafe { buffer.GetGPUVirtualAddress() });
+        }
+        known[of].1
+    };
     addressed.extend((0..count).map(&item).map(|it| {
         let bytes = validate_layout((10, it.stride, 1), it.src.1, it.count.map(|(_, off)| off))?;
-        // SAFETY: a live D3D12 buffer resource.
-        let src_base = unsafe { it.src.0.GetGPUVirtualAddress() };
+        let src_base = address(0, it.src.0);
         if !src_base.is_multiple_of(4) {
             return None;
         }
@@ -1592,8 +1663,7 @@ pub(crate) fn mesh_batch_clamps<'a>(
         };
         let (count_gpu, count_off, has) = match it.count {
             Some((buf, off)) => {
-                // SAFETY: a live D3D12 buffer resource.
-                let base = unsafe { buf.GetGPUVirtualAddress() };
+                let base = address(1, buf);
                 if !base.is_multiple_of(4) {
                     return None;
                 }
@@ -1642,7 +1712,7 @@ pub(crate) fn mesh_batch_clamps<'a>(
                 count_off,
                 u32::from(has),
                 place_index(it.k) as u32,
-                it.sizes.0.min(most_record_groups()),
+                crate::meshrecords::batch_groups(it.sizes.0),
                 it.fullest.map_or(it.sizes.1, |(corners, _)| corners),
                 it.sizes.2,
                 it.sizes.1,
@@ -1652,7 +1722,11 @@ pub(crate) fn mesh_batch_clamps<'a>(
                 let word = unsafe { words.cast::<u32>().add(m * FOLD_WORDS + CORNERS) };
                 used.push(crate::pieces::fullest::Used { number, word, all: it.sizes.1 });
             }
-            out[i + m] = Some((dst.clone(), at + BATCH_RECORD_BYTES * m as u64, at + BATCH_RECORD_BYTES * (n + m) as u64));
+            if looked {
+                tables[i + m] = table + (m * FOLD_WORDS * 4) as u64;
+            }
+            // SAFETY: the list holds its scratch until its reset, a smaller one it left too (`HostList::indirect_scratch`).
+            out[i + m] = Some((unsafe { crate::lent::Lent::lent(&dst) }, at + BATCH_RECORD_BYTES * m as u64, at + BATCH_RECORD_BYTES * (n + m) as u64));
         }
         let first = item(i);
         let constants = [
@@ -1662,7 +1736,7 @@ pub(crate) fn mesh_batch_clamps<'a>(
             0,
             RECORDS | RECORDS_BATCHED | RECORDS_FOLDED | pair.how() | if again { RECORDS_AGAIN } else { 0 },
             0,
-            first.sizes.0.min(most_record_groups()),
+            crate::meshrecords::batch_groups(first.sizes.0),
             first.sizes.1,
             1,
             first.sizes.2,
@@ -2267,7 +2341,7 @@ mod tests {
         let mut words: Vec<u32> = groups.iter().flat_map(|&g| [g, 1, 1]).collect();
         let table_at = words.len() * 4;
         for k in 0..n as u32 {
-            words.extend([k * 12, 0, 0, k, 4096, 3, rb, 3]);
+            words.extend([k * 12, 0, 0, k, end / rb, 3, rb, 3]);
         }
         let (dst_bytes, alloc_bytes) = (2 * n * BATCH_RECORD_BYTES as usize, PLACE_BYTES as usize);
         let given = buffer(D3D12_HEAP_TYPE_UPLOAD, words.len() * 4);
@@ -2303,7 +2377,7 @@ mod tests {
                     | if again { RECORDS_AGAIN } else { 0 }
                     | if batch % 2 == 1 { SECOND_OF_PAIR } else { 0 };
                 let pair = Pair::numbered(pairs[batch / 2]).word;
-                let all = [10, 12, size as u32, 0, how, 0, 4096, 3, 1, rb, 0, 0, end, 0, pair];
+                let all = [10, 12, size as u32, 0, how, 0, end / rb, 3, 1, rb, 0, 0, end, 0, pair];
                 l.SetComputeRoot32BitConstants(0, CONSTANTS as u32, all.as_ptr().cast(), 0);
                 l.Dispatch(size.div_ceil(64) as u32, 1, 1);
                 if ordered {
@@ -2361,7 +2435,8 @@ mod tests {
     fn pairs_share_on(device: &ID3D12Device) {
         let (rb, mib) = (1024u32, 1u32 << 20);
         // (of 1,024 KiB: 700 and 300 fit, and 300 and 700; 700 and 400 do not)
-        for (sizes, lost, ordered) in [([700u32, 300], 0), ([300, 700], 0), ([700, 400], 1)]
+        // (and a batch that asks for more than a half, as on the boat: 118 of 2 x 96 MB, here 630 of 1,024)
+        for (sizes, lost, ordered) in [([700u32, 300], 0), ([300, 700], 0), ([700, 400], 1), ([630, 390], 0), ([390, 630], 0), ([630, 400], 1)]
             .into_iter()
             .flat_map(|(sizes, lost)| [(sizes, lost, false), (sizes, lost, true)])
         {
@@ -2446,7 +2521,7 @@ mod tests {
                 let from = Pair { second, ..Pair::numbered(n) }.own_places();
                 for k in from..from + MOST_OWN {
                     assert!(taken.insert(k) && place_index(k) == k, "{n}");
-                    assert!(PLACES as usize + k >= COUNTERS_AT + 4 * PAIR_COUNTERS as usize, "{n}");
+                    assert!(PLACES as usize + k >= COUNTERS_AT + COUNTER_WORDS * PAIR_COUNTERS as usize, "{n}");
                     assert!((PLACES as usize + k + 1) * 4 <= place_bytes() as usize, "{n}");
                 }
             }
@@ -2502,6 +2577,36 @@ mod tests {
                 assert_eq!(groups_of(&again), groups_of(&places), "{name}: another choice");
             }
         }
+    }
+
+    /// Records of more than 4,096 groups have their place whole, and what the largest asks for is told
+    /// apart; one larger than the whole ring is cut to it, and that is told too.
+    fn large_records_are_whole_on(device: &ID3D12Device) {
+        for (groups, first) in [([5u32, 4_097, 10_000, 3], 0), ([10_000, 4_097, 5, 3], 0), ([4_097, 5, 3, 12_000], 1)] {
+            let (rb, ring) = (100u32, 1_600_000u32.next_multiple_of(256));
+            let (places, budget) = batches_of(device, &groups, &[4], rb, ring, first == 1, true, &[3]);
+            for (k, (p, &g)) in places.iter().zip(&groups).enumerate() {
+                assert_eq!(p.1 + p.2, g, "record {k} of {groups:?}");
+                assert!(p.1 == 0 || p.2 == 0);
+            }
+            let rest: u32 = groups.iter().filter(|&&g| g <= 4_096).map(|g| (g * rb).div_ceil(256)).sum();
+            assert_eq!((budget[10], budget[20], budget[21]), (0, rest, 0), "{groups:?}");
+        }
+        // The rest is each batch's own, not the difference of two batches' most: a large record in one,
+        // many small ones in the other, over two groups of threads; in either order.
+        let (one, many) = (vec![10_000u32, 7], (0..128).map(|k| 20 + k % 9).collect::<Vec<u32>>());
+        let sum = |g: &[u32]| g.iter().filter(|&&g| g <= 4_096).map(|g| (g * 100).div_ceil(256)).sum::<u32>();
+        for two in [[&one, &many], [&many, &one]] {
+            let (_, budget) = batches_of(device, &two.map(|b| b.clone()).concat(), &two.map(|b| b.len()), 100, 1_600_000, true, true, &[5]);
+            assert_eq!((budget[20], budget[11]), (sum(&many), 10_000 * 100 / 256 + 1 + 3), "{} first", two[0].len());
+        }
+        // One batch with both, its large record in the second group of threads.
+        let mut both = many.clone();
+        both[90] = 10_000;
+        let (_, budget) = batches_of(device, &both, &[128], 100, 1_600_000, true, true, &[5]);
+        assert_eq!((budget[20], budget[11]), (sum(&both), sum(&both) + 3_907));
+        let (places, budget) = batches_of(device, &[4_097, 10], &[2], 300, 1 << 20, true, true, &[3]);
+        assert_eq!((places[0].1, places[1].1 + places[1].2, budget[21]), ((1 << 20) / 300, 10, 1));
     }
 
     /// The records `words` (`kind`, `stride` bytes apart) through the clamp on `device`.
@@ -2873,6 +2978,7 @@ mod tests {
             batches_on(device);
             second_runs_on(device);
             pairs_share_on(device);
+            large_records_are_whole_on(device);
             pairs_start_again_on(device);
         }
     }

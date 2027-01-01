@@ -659,7 +659,73 @@ static SHAPE_INDEX: [std::sync::atomic::AtomicU32; SHAPES * 2] =
 
 /// A shape's hash: its low bits place it in a thread's [`SHAPE_NUMBERS`],
 /// its high bits in [`SHAPE_INDEX`].
+///
+/// Two words at a time in two chains the processor runs side by side (the title's
+/// threads name some 17,000 views a frame); `LARP_SHAPE_PAIRS=0`: word by word.
 fn shape_hash(shape: &Shape) -> u64 {
+    static PAIRS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *PAIRS.get_or_init(|| crate::perf_flags::speed_on("LARP_SHAPE_PAIRS")) { shape_hash_pairs(shape) } else { shape_hash_words(shape) }
+}
+
+/// Each word of a shape counts in it, and shapes that differ in one size do not meet more than chance has it.
+#[test]
+fn the_shapes_hash_is_of_every_word_and_spreads() {
+    let base: Shape = (false, std::array::from_fn(|i| i as u32 * 7), std::array::from_fn(|i| i as u32 * 11));
+    let h = shape_hash_pairs(&base);
+    assert_ne!(h, shape_hash_pairs(&(true, base.1, base.2)));
+    for i in 0..14 {
+        let (mut a, mut b) = (base, base);
+        a.1[i] ^= 1;
+        b.2[i] ^= 1;
+        assert!(h != shape_hash_pairs(&a) && h != shape_hash_pairs(&b), "word {i}");
+    }
+    for by in [shape_hash_words, shape_hash_pairs] {
+        // Buffers of the sizes the title has: one word of the resource and one of the view move.
+        let (mut own, mut index) = (std::collections::BTreeMap::new(), std::collections::BTreeMap::new());
+        for n in 0..4096u32 {
+            let mut s = base;
+            s.1[2] = 256 * n;
+            s.2[3] = 64 * n - n.min(1);
+            let h = by(&s);
+            *own.entry(h as usize % SHAPE_NUMBERS_KEPT).or_insert(0) += 1;
+            *index.entry(h >> 41).or_insert(0) += 1;
+        }
+        assert!(own.len() > 500 && *own.values().max().unwrap() < 30, "{} of 512, {:?}", own.len(), own.values().max());
+        assert!(index.len() > 4080, "{}", index.len());
+    }
+}
+
+/// `cargo test the_shapes_hash_costs -- --ignored --nocapture`
+#[test]
+#[ignore = "a time, not a check"]
+fn the_shapes_hash_costs() {
+    let shapes: Vec<Shape> = (0..512u32).map(|n| (n & 1 == 0, std::array::from_fn(|i| n * i as u32), std::array::from_fn(|i| n + i as u32))).collect();
+    for (name, by) in [("words", shape_hash_words as fn(&Shape) -> u64), ("pairs", shape_hash_pairs)] {
+        let began = std::time::Instant::now();
+        let mut sum = 0u64;
+        for _ in 0..4000 {
+            for s in &shapes {
+                sum ^= by(std::hint::black_box(s));
+            }
+        }
+        println!("{name}: {:.1} ns ({sum:x})", began.elapsed().as_nanos() as f64 / 4000.0 / 512.0);
+    }
+}
+
+fn shape_hash_pairs(shape: &Shape) -> u64 {
+    const BY: u64 = 0x9E37_79B9_7F4A_7C15;
+    let chain = |words: &[u32; 14], mut h: u64| {
+        for pair in words.as_chunks::<2>().0 {
+            h = (h ^ (u64::from(pair[0]) | u64::from(pair[1]) << 32)).wrapping_mul(BY);
+            h ^= h >> 29;
+        }
+        h
+    };
+    let h = (chain(&shape.1, u64::from(shape.0)).rotate_left(32) ^ chain(&shape.2, BY)).wrapping_mul(BY);
+    h ^ h >> 32
+}
+
+fn shape_hash_words(shape: &Shape) -> u64 {
     let mut h = u64::from(shape.0);
     for &word in shape.1.iter().chain(&shape.2) {
         h = (h ^ u64::from(word)).wrapping_mul(0x9E37_79B9_7F4A_7C15);

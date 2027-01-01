@@ -16,6 +16,7 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use super::{VIEW_TAG, View, view_at};
 use crate::host::host;
 
+mod native;
 pub(crate) mod oldcopy;
 pub(crate) mod pictures;
 
@@ -174,11 +175,15 @@ pub(crate) struct HostHeap {
     /// The first dynamic slot: the slot after the null slot that ends the
     /// title's ([`HostHeap::title_null`]).
     dynamic_base: u32,
+    /// View heaps with `LARP_NATIVE_CS`: the first of the dynamic slots kept for the console code's tables.
+    native_ring: Option<u32>,
     sampler: bool,
     /// View heaps: the title memory the raw view at the first dynamic slot
     /// shows, its first address and its end (both 0: no view), and under
     /// the lock whether its making was tried ([`HostHeap::heap_view`]).
     heap_view: ([std::sync::atomic::AtomicU64; 2], Mutex<bool>),
+    /// View heaps: the dynamic slot, never given back, that reads zeros as a raw view (0: none yet, [`HostHeap::zeros`]).
+    zeros: std::sync::atomic::AtomicU32,
     /// The record (view index and generation) each slot was last made from
     /// ([`HostHeap::make_from`]). Protected per-slot by `made_locks[index & 63]`
     /// so all 8 recording threads do not serialize on one global mutex.
@@ -687,6 +692,11 @@ impl HostHeap {
         let slots_end = if sampler { count } else { dynamic_base + SINGLES + STAGED };
         // The dynamic slots that are never handed out.
         let fixed = if cfg!(feature = "diagnostics") && larp_shader::emit::loop_report() { 2 } else { 1 };
+        // With `LARP_NATIVE_CS`, a ring of slots behind them for the console code's tables (`native`). (The title's
+        // slots may fill the heap up to the null slot: there is no other room.)
+        let native = if !sampler && crate::native_cs::on() { native::RING } else { 0 };
+        let native_ring = (native != 0).then_some(dynamic_base + fixed);
+        let fixed = fixed + native;
         let h = HostHeap {
             heap,
             cpu,
@@ -695,8 +705,10 @@ impl HostHeap {
             count,
             dynamic,
             dynamic_base,
+            native_ring,
             sampler,
             heap_view: Default::default(),
+            zeros: Default::default(),
             made_locks: (0..MADE_STRIPES).map(|_| MadeStripe(Mutex::new(()))).collect(),
             made: (0..count as usize)
                 .map(|_| std::sync::atomic::AtomicU64::new(0))
@@ -1965,6 +1977,21 @@ impl HostHeap {
             self.keep_shown(index, buffer);
         } else {
             self.keep(index, None);
+        }
+    }
+
+    /// The slot that reads zeros as a raw view, the same for every list: what a table's null constant view is read
+    /// through. None where no slot is free.
+    pub(crate) fn zeros(&self) -> Option<u32> {
+        use std::sync::atomic::Ordering::{AcqRel, Acquire};
+        match self.zeros.load(Acquire) {
+            0 => {
+                let index = self.dynamic(1)?;
+                self.null_raw_at(index);
+                // (Another thread's meanwhile: that one, and this slot stays unused.)
+                Some(self.zeros.compare_exchange(0, index, AcqRel, Acquire).err().unwrap_or(index))
+            }
+            index => Some(index),
         }
     }
 

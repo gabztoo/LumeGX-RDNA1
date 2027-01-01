@@ -21,10 +21,25 @@ use std::sync::{Mutex, MutexGuard};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::Interface;
 
-/// A list object of the direct type, and the same as `ID3D12GraphicsCommandList7` for its
+/// A list object of the direct type, as [`Faces`], and what stands for it where another thread carries its calls out
+/// (`crate::carry`), once it was asked for.
+pub(crate) struct Object {
+    faces: Faces,
+    stand: std::sync::OnceLock<Option<crate::carry::Stand>>,
+}
+
+impl std::ops::Deref for Object {
+    type Target = Faces;
+    #[inline]
+    fn deref(&self) -> &Faces {
+        &self.faces
+    }
+}
+
+/// A list, and the same as `ID3D12GraphicsCommandList7` for its
 /// `Barrier` (`crate::barriers`) and as `ID3D12GraphicsCommandList9`, where the host has it, for its
 /// depth bias (`crate::pipeline::dynbias`): cast once, when it is made.
-pub(crate) struct Object {
+pub(crate) struct Faces {
     pub(crate) list: ID3D12GraphicsCommandList,
     pub(crate) list7: ID3D12GraphicsCommandList7,
     pub(crate) list9: Option<ID3D12GraphicsCommandList9>,
@@ -37,7 +52,12 @@ impl Object {
     fn new(list: ID3D12GraphicsCommandList) -> windows::core::Result<Object> {
         let (list7, list9) = (list.cast()?, list.cast().ok());
         ALIVE.fetch_add(1, Relaxed);
-        Ok(Object { list, list7, list9 })
+        Ok(Object { faces: Faces { list, list7, list9 }, stand: std::sync::OnceLock::new() })
+    }
+
+    /// What stands for it. None: there was no memory for that.
+    pub(crate) fn stand(&self) -> Option<&crate::carry::Stand> {
+        self.stand.get_or_init(|| crate::carry::Stand::of(&self.faces)).as_ref()
     }
 }
 

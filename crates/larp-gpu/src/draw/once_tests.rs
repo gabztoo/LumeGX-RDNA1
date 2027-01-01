@@ -16,7 +16,12 @@ const SOURCE: &str = "
 cbuffer Item : register(b0) { uint item; };
 RWByteAddressBuffer records : register(u0);
 RWByteAddressBuffer place : register(u1);
-[numthreads(1, 1, 1)] void write(uint3 id : SV_GroupID) { records.Store(place.Load(0) + id.x * 256u, item); }
+// (Behind the number, a record's count of triangles and their corners, for the look of `check`.)
+[numthreads(1, 1, 1)] void write(uint3 id : SV_GroupID) {
+    uint at = place.Load(0) + id.x * 256u, live = item & 255;
+    records.Store2(at, uint2(item, live));
+    for (uint t = 0; t < live && t < 60; t++) records.Store(at + 16 + 4 * t, 1);
+}
 float4 corner(uint v, float column, float depth) {
     float x = (column + (v == 1 ? 1.0 : 0.0)) / 32.0 - 1.0;
     return float4(x, v == 2 ? -7.0 : 1.0, depth, 1);
@@ -126,7 +131,7 @@ impl Kit {
             };
             let (alone, told) = (mesh(windows::core::s!("alone"), false, 3), mesh(windows::core::s!("told"), true, 3));
             let mut many = mesh(windows::core::s!("many"), false, 3 * MOST);
-            many.records.as_mut().unwrap().header = Some(crate::pipeline::fullest::Header { table: 1, at: 32, zero: Some(0) });
+            many.records.as_mut().unwrap().header = Some(crate::pipeline::fullest::Header { table: 1, at: 32, ways: Some(0) });
             assert!(alone.draws_records_alone() && !told.draws_records_alone());
             let (args, words) = host.upload_buffer(crate::hostmem::Pool::Bind, 12).unwrap();
             words.cast::<[u32; 3]>().write([1, 1, 1]);
@@ -281,6 +286,119 @@ fn draws_bound_once_give_the_same_picture() {
     assert_eq!(two, expected, "bound twice");
     assert_eq!(picture(&kit, true), expected, "bound once");
     assert_eq!(crate::meshrecords::taken_for_test(), 10, "the binds left out");
+}
+
+/// `crate::meshrecords::args_once`: the same items for the batch, which records from them alone, and the
+/// same picture, with draws bound twice and once, with room for all and not; fewer calls where executions are gathered.
+#[test]
+#[ignore = "the software device: LARP_WARP=1; run alone"]
+fn arguments_noted_for_the_batch_alone_give_the_same() {
+    use crate::meshrecords::{TEST_ARGS, args_left_for_test};
+    let _one = crate::softdevice::one();
+    let host = crate::host::host().expect("D3D12");
+    let mut kit = Kit::new(host);
+    for early in [false, true] {
+        crate::meshrecords::TEST_EARLY.store(early, Relaxed);
+        for once in [false, true] {
+            TEST_ARGS.set(Some(false));
+            args_left_for_test();
+            let before = picture(&kit, once);
+            assert_eq!(args_left_for_test(), 0);
+            TEST_ARGS.set(Some(true));
+            assert_eq!(picture(&kit, once), before, "early {early}, once {once}");
+            // (18 executions, each at least its compute signature and three arguments.)
+            assert!(args_left_for_test() >= 18 * 4);
+        }
+    }
+    crate::meshrecords::TEST_EARLY.store(false, Relaxed);
+    // What each item holds, field by field, after an ordinary bind and after a batch.
+    let known = |args: &[Had]| -> Vec<(usize, u8, u64, Vec<u32>)> {
+        let of = |h: &Had| if h.kind == Arg::Constants as u8 { (0, h.words.clone()) } else { (h.value, Vec::new()) };
+        args.iter().enumerate().filter(|(_, h)| h.kind != 0).map(|(p, h)| (p, h.kind, of(h).0, of(h).1)).collect()
+    };
+    let items = |quiet: bool, once: bool| {
+        TEST_ARGS.set(Some(quiet));
+        crate::meshrecords::TEST_ONCE.store(u8::from(once), Relaxed);
+        let list = host.new_list().unwrap();
+        let mut state = State::default();
+        let mut all = Vec::new();
+        set(&mut state.graphics, 0, Root::Constants(vec![40]));
+        assert!(state.bind(&list, &kit.told, false));
+        for _ in 0..2 {
+            for (n, told) in [(1, true), (2, false), (3, true), (3, true), (4, false)] {
+                kit.mesh(&mut state, &list, n, told);
+            }
+            all.extend(state.deferred.iter().map(|it| {
+                let roots = [it.cs.1.as_raw() as usize, it.draw.as_ref().unwrap().1.as_raw() as usize];
+                (roots, known(&it.compute_args), known(&it.graphics_args), it.records_cs, it.records_vs, it.place_cs, it.place_vs, it.base)
+            }));
+            state.flush_mesh(&list);
+            assert!(!state.sent.ahead && !state.sent.quiet && state.host_roots == [0; 2]);
+        }
+        list.close();
+        list.release();
+        all
+    };
+    for once in [false, true] {
+        assert_eq!(items(true, once), items(false, once), "once {once}");
+    }
+    // An execution noted, then a bind that sends with no batch between (as where a gathered bind fails):
+    // it takes nothing for set.
+    TEST_ARGS.set(Some(true));
+    crate::meshrecords::TEST_ONCE.store(0, Relaxed);
+    let got = drawn(&kit, false, |state, list| {
+        kit.mesh(state, list, 20, true);
+        state.deferred.clear();
+        assert!(state.sent.ahead && state.host_roots[0] != 0);
+        set(&mut state.graphics, 0, Root::Constants(vec![20]));
+        assert!(state.bind(list, &kit.told, false));
+        assert!(!state.sent.ahead);
+        // SAFETY: an open list with all of it bound.
+        unsafe {
+            list.list().IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(4));
+            list.list().DrawInstanced(3, 1, 0, 0);
+        }
+    });
+    assert!(got[20] < 1.0, "{got:?}");
+    // What has no room runs after its batch from the same items.
+    let room = crate::meshrecords::batch_room(crate::meshrecords::records().unwrap());
+    for p in [&mut kit.alone, &mut kit.told] {
+        p.records.as_mut().unwrap().record_bytes = (room / 5) as u32 & !255;
+    }
+    let crowded = |quiet: bool, once: bool| {
+        TEST_ARGS.set(Some(quiet));
+        drawn(&kit, once, |state, list| {
+            (1..=12).for_each(|n| kit.mesh(state, list, n, n % 4 == 3));
+            crate::meshrecords::set_again_for_test(true);
+            state.flush_mesh(list);
+            crate::meshrecords::set_again_for_test(false);
+        })
+    };
+    for once in [false, true] {
+        let before = crowded(false, once);
+        assert!((1..=12).all(|n| before[n] < 1.0));
+        assert_eq!(crowded(true, once), before, "once {once}");
+    }
+    // With the debug layer (LARP_D3D12_DEBUG=1): it has nothing against any of it.
+    if let Ok(queue) = host.device.cast::<ID3D12InfoQueue>() {
+        // SAFETY: a live device's queue; each message is read into memory of the size it asked for.
+        let said: Vec<String> = (0..unsafe { queue.GetNumStoredMessages() })
+            .filter_map(|n| unsafe {
+                let mut bytes = 0;
+                queue.GetMessage(n, None, &mut bytes).ok()?;
+                let mut room = vec![0u64; bytes.div_ceil(8)];
+                let message = room.as_mut_ptr().cast::<D3D12_MESSAGE>();
+                queue.GetMessage(n, Some(message), &mut bytes).ok()?;
+                let m = &*message;
+                (m.Severity.0 <= D3D12_MESSAGE_SEVERITY_ERROR.0)
+                    .then(|| String::from_utf8_lossy(std::slice::from_raw_parts(m.pDescription, m.DescriptionByteLength)).into_owned())
+            })
+            .collect();
+        println!("debug layer: {} errors", said.len());
+        assert!(said.is_empty(), "{said:#?}");
+    }
+    TEST_ARGS.set(None);
+    crate::meshrecords::TEST_ONCE.store(2, Relaxed);
 }
 
 /// [`batch_names`]: the same picture, no mark for what is only gathered, and the programs in the
@@ -465,9 +583,9 @@ fn bind_table(state: &mut State, table: u64, filled: bool) {
 }
 
 /// Meshes drawn up to their fullest group give the picture of those drawn in full: whatever the
-/// groups hold, with copies packed, from both ways of clamping, and with every way a mesh's bytes
-/// change between the recording and the submission. Each triangle has a column of its own, so that one
-/// left out shows.
+/// groups hold, with copies packed and groups from a list, from both ways of clamping, and with every
+/// way a mesh's bytes change between the recording and the submission. Each triangle has a column of its
+/// own, so that one left out shows. And `check` finds on the card what lies past a number that is wrong.
 #[test]
 #[ignore = "the software device: LARP_WARP=1; run alone"]
 fn a_mesh_drawn_up_to_its_fullest_group_is_the_same_picture() {
@@ -499,11 +617,18 @@ fn a_mesh_drawn_up_to_its_fullest_group_is_the_same_picture() {
                 let one = live.div_ceil(1 << copies).max(if copies == 0 { other } else { 1 });
                 let (bytes, table) = mesh_at(address, 100 + k as u64, &[live.div_ceil(1 << copies), one]);
                 // (The constant is the record too: its number, and in its top bits the copies.)
-                let constant = copies << 29 | column << 8 | live;
-                // A program that takes its groups from a list says nothing of the header's.
-                set(&mut state.graphics, 0, Root::Constants(vec![constant | 1 << 28]));
+                let packed = if copies == 0 { 0 } else { 3 << 27 };
+                // (By turns: every other execution of the batch in full.)
+                fullest::turn_for_test(k % 2 == 0);
+                let constant = copies << 29 | packed | column << 8 | live;
                 bind_table(state, table.as_ptr() as u64, true);
-                assert!(state.fullest(list, records).is_none());
+                let corners = |state: &mut State, constant: u32| {
+                    set(&mut state.graphics, 0, Root::Constants(vec![constant]));
+                    state.fullest(list, records).map(|(corners, _)| corners)
+                };
+                // Groups from a list have the header's counts too; copies marked as the title never does say nothing.
+                assert_eq!(corners(state, constant | 1 << 28), corners(state, constant));
+                assert_eq!(corners(state, 1 << 29 | 1 << 28), None);
                 set(&mut state.graphics, 0, Root::Constants(vec![constant]));
                 // A table the title may write after the bind says nothing of what the card reads.
                 bind_table(state, table.as_ptr() as u64, false);
@@ -512,7 +637,6 @@ fn a_mesh_drawn_up_to_its_fullest_group_is_the_same_picture() {
                 assert!(state.defer_mesh(list, &kit.many, records, (&kit.args, 0), None, 12));
                 let item = state.deferred.last().unwrap();
                 fewer += usize::from(item.fullest.is_some());
-                assert!(copies == 0 || item.fullest.is_none(), "copies are packed: in full");
                 if let Some((corners, _)) = item.fullest {
                     assert!(corners >= 3 * live && corners < 3 * MOST, "{live} of {corners}");
                 }
@@ -546,19 +670,49 @@ fn a_mesh_drawn_up_to_its_fullest_group_is_the_same_picture() {
     let (full, fewer) = picture(1, Then::Nothing);
     assert_eq!((full, fewer), (expected.clone(), 0));
     fullest::taken_for_test();
-    // All that pack no copies, but the mesh with a full group.
-    let some = meshes.iter().filter(|m| m.2 == 0).count() - 1;
+    // All but the mesh with a full group.
+    let some = meshes.len() - 1;
     for then in [Then::Nothing, Then::Released, Then::Written, Then::Another] {
         let (got, fewer) = picture(2, then);
         assert_eq!((got, fewer), (expected.clone(), some), "{then:?}");
         let back = fullest::taken_for_test();
         match then {
             Then::Nothing => assert_eq!(back, 0),
-            // (One is made again with the number it had.)
-            Then::Another => assert_eq!(back, some as u64 - 1),
+            // (Two are made again with the number they had.)
+            Then::Another => assert_eq!(back, some as u64 - 2),
             _ => assert_eq!(back, some as u64),
         }
     }
+    // By turns: one batch of both kinds, the same picture. (The mesh with a full group is at 6.)
+    let (got, fewer) = picture(4, Then::Nothing);
+    assert_eq!((got, fewer), (expected.clone(), meshes.iter().step_by(2).filter(|m| m.1 != 128).count()));
+    assert_eq!(fullest::taken_for_test(), 0);
+    // `check` on the card. (A list's words are read as the list is used again.)
+    let looked = |wrong: bool| {
+        fullest::looked_for_test();
+        if wrong {
+            // A header that says less than its group's 7: those past 2 are lost.
+            fullest::FOR_TEST.store(3, Relaxed);
+            let got = drawn(&kit, true, |state, list| {
+                let (bytes, table) = mesh_at(base, 300, &[2]);
+                set(&mut state.graphics, 0, Root::Constants(vec![7]));
+                bind_table(state, table.as_ptr() as u64, true);
+                assert!(state.defer_mesh(list, &kit.many, records, (&kit.args, 0), None, 12));
+                state.flush_mesh(list);
+                released(bytes.as_ptr() as usize, bytes.len());
+                // (Kept as it was: the submission would set it back.)
+                fullest::known(base, 2);
+            });
+            assert_eq!(got.iter().filter(|d| **d < 1.0).count(), 2);
+        } else {
+            assert_eq!(picture(3, Then::Nothing), (expected.clone(), some));
+        }
+        picture(1, Then::Nothing);
+        fullest::looked_for_test()
+    };
+    assert_eq!(looked(false), [0, meshes.len() as u64]);
+    assert_eq!(looked(true), [5, 1]);
+    fullest::taken_for_test();
     source_tests::range_at(0);
 }
 
@@ -649,4 +803,38 @@ fn benchmark_gathering() {
         (t[t.len() / 10], t[t.len() / 2])
     });
     println!("gathering, ns an execution (10 %, median): bound twice {two:?}, once {one:?}, {many} a batch");
+}
+
+/// What an execution costs the recording thread, gathering and batch together, with its arguments sent
+/// twice and once (`crate::meshrecords::args_once`): `LARP_BENCH_ARGS=1`.
+#[test]
+#[ignore = "the software device: LARP_WARP=1; run alone"]
+fn benchmark_arguments_once() {
+    let _one = crate::softdevice::one();
+    let host = crate::host::host().expect("D3D12");
+    let kit = Kit::new(host);
+    let rounds = if std::env::var_os("LARP_BENCH_ARGS").is_some() { 400 } else { 2 };
+    let mut took = [Vec::new(), Vec::new()];
+    let many = 32.min(crate::meshrecords::batch_now() - 1);
+    for round in 0..rounds {
+        for quiet in [round % 2 == 0, round % 2 != 0] {
+            crate::meshrecords::TEST_ARGS.set(Some(quiet));
+            let list = host.new_list().unwrap();
+            let mut state = State::default();
+            for _ in 0..8 {
+                let started = std::time::Instant::now();
+                (0..many).for_each(|n| kit.mesh(&mut state, &list, n as u32, true));
+                state.flush_mesh(&list);
+                took[usize::from(quiet)].push(started.elapsed().as_nanos() as u64 / many as u64);
+            }
+            list.close();
+            list.release();
+        }
+    }
+    crate::meshrecords::TEST_ARGS.set(None);
+    let [twice, once] = took.map(|mut t| {
+        t.sort_unstable();
+        (t[t.len() / 10], t[t.len() / 2])
+    });
+    println!("an execution, ns (10 %, median): arguments sent twice {twice:?}, once {once:?}, {many} a batch");
 }

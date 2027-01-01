@@ -699,6 +699,15 @@ pub(crate) fn settle(this: This, on: &OnList) {
     settle_with(this, on, &mut || {});
 }
 
+/// The rest of `this`'s recording goes into its host list at each call, as far as its next reset: what was written down is
+/// recorded now. For a list the native recorder draws into, which writes nothing down (`crate::list::native`): each of its
+/// draws would settle the calls between. By the list's recording thread.
+pub(crate) fn at_once(this: This, on: &OnList) {
+    settle(this, on);
+    on.recording.store(false, Relaxed);
+    on.pending.store(false, Release);
+}
+
 /// [`settle`], with what came of the closed stream if there was one (`before_wait` as
 /// [`Job::settle`]'s) and whether a recording under way was recorded here.
 fn settle_with(this: This, on: &OnList, before_wait: &mut dyn FnMut()) -> (Option<Settled>, bool) {

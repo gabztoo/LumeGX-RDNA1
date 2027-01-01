@@ -109,6 +109,11 @@ fn drawn(batches: &[&[u32]], again: bool, views: bool) -> Vec<u32> {
         let uav = D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() };
         l.CopyBufferRegion(&counts, 0, &zeros, 0, bytes);
         l.ResourceBarrier(&[crate::host::transition(&counts, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+        // (All of them are held to the end of this function.)
+        fn lent<T: Interface>(object: &T) -> Lent<T> {
+            // SAFETY: see above.
+            unsafe { Lent::lent(object) }
+        }
         let mut state = State::default();
         let mut k = 0usize;
         for batch in batches {
@@ -123,8 +128,8 @@ fn drawn(batches: &[&[u32]], again: bool, views: bool) -> Vec<u32> {
                     ]
                 };
                 state.deferred.push(DeferredMesh {
-                    cs: (compute.clone(), root.clone()),
-                    draw: Some((graphics.clone(), root.clone())),
+                    cs: (lent(&compute), lent(&root)),
+                    draw: Some((lent(&graphics), lent(&root))),
                     bias: None,
                     first: Default::default(),
                     compute_args: had(),
@@ -135,7 +140,7 @@ fn drawn(batches: &[&[u32]], again: bool, views: bool) -> Vec<u32> {
                     place_vs: views.then_some(2),
                     base: None,
                     fullest: None,
-                    src: (args.clone(), 12 * k as u64),
+                    src: (lent(&args), 12 * k as u64),
                     count: None,
                     stride: 12,
                     per_part: 128,
@@ -187,4 +192,31 @@ fn what_a_batch_has_no_room_for_is_drawn_after_it() {
         assert!(without.contains(&0), "views {views}: {without:?}");
     }
     crate::meshrecords::TEST_EARLY.store(false, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// `crate::meshempty`: what has a group is counted once, in its batch or after it, and what has none is not.
+#[test]
+#[ignore = "requires D3D12, no title"]
+fn executions_without_a_group_are_told_from_the_others() {
+    use std::sync::atomic::Ordering::Relaxed;
+    // (A phase no other test records in.)
+    let _phase = crate::phases::begin(203);
+    crate::meshempty::FOR_TEST.store(true, Relaxed);
+    // 260 groups of a MB for 256: the last one runs after its batch.
+    let mut many = vec![20u32; 13];
+    many.extend([0, 0, 0]);
+    let before = [drawn(&[&[3, 0, 1, 0], &[0]], true, true), drawn(&[&many], true, true)];
+    let mut seen = (0, 0);
+    // (A list's counts are taken as its place is used again.)
+    for _ in 0..16 {
+        drawn(&[], false, true);
+        drawn(&[&[1]], false, true);
+        for (_, all, with) in crate::meshempty::taken().into_iter().filter(|c| c.0 == 203) {
+            seen = (seen.0 + all, seen.1 + with);
+        }
+    }
+    crate::meshempty::FOR_TEST.store(false, Relaxed);
+    assert_eq!(before, [drawn(&[&[3, 0, 1, 0], &[0]], true, true), drawn(&[&many], true, true)], "the same drawing without it");
+    // 5 and 16 with 6 empty ones, and those of the loop that were taken, none of them empty.
+    assert!(seen.0 >= 21 && seen.0 - seen.1 == 6, "{seen:?}");
 }

@@ -16,6 +16,13 @@
 //! recorded for the host, so one that another thread recorded before the slot was missing is in its
 //! list already, and one recorded once the time is over may still meet old counts. The cure is that
 //! the slots do not run out (`crate::landpile`).
+//!
+//! **The same for a compute pipeline that is not there** ([`unmade`], `LARP_UNMADE_BOUND`): its dispatch is
+//! left out too, for as long as the host refuses it (no memory, a program that does not compile). What reads
+//! its counts is not left out then, as that could last: it is bounded on the card, record by record, and one
+//! that asks for more than any of the game's runs nothing ([`crate::indirect::bound_alone`]). The same limits
+//! hold: a list recorded before is not reached. Not for native mesh draws, whose records nothing bounds so;
+//! those run as records are bounded always.
 
 use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -32,12 +39,24 @@ static RESTED: AtomicU64 = AtomicU64::new(0);
 /// The first frame in which indirect executions run again.
 static REST: Rest = Rest(AtomicU64::new(0));
 
+/// The first frame in which the records of indirect executions run as they are again ([`unmade`]).
+static UNSURE: Rest = Rest(AtomicU64::new(0));
+/// Dispatches left out since the start for want of their pipeline.
+static UNMADE: AtomicU64 = AtomicU64::new(0);
+/// The frames after such a dispatch in which its counts may still be read.
+const UNSURE_FRAMES: u64 = 60;
+
 struct Rest(AtomicU64);
 
 impl Rest {
     /// Something was left out in `frame`.
     fn began(&self, frame: u64) {
-        self.0.fetch_max(frame.saturating_add(3), Relaxed);
+        self.began_for(frame, 2);
+    }
+
+    /// The same, for that frame and `more` after it.
+    fn began_for(&self, frame: u64, more: u64) {
+        self.0.fetch_max(frame.saturating_add(more + 1), Relaxed);
     }
 
     fn lasts(&self, frame: impl FnOnce() -> u64) -> bool {
@@ -61,6 +80,54 @@ pub(crate) fn rests() -> bool {
         RESTED.fetch_add(1, Relaxed);
         true
     }
+}
+
+/// Whether records are bounded while a compute pipeline is missing: `LARP_UNMADE_BOUND`, where it says 0
+/// or 1; else on an RX 5000 (`rdna1`), the cards that were lost in indirect works.
+fn bounds_wanted(set: Option<&str>, rdna1: bool) -> bool {
+    match set.map(str::trim) {
+        Some("0") => false,
+        Some("1") => true,
+        _ => rdna1,
+    }
+}
+
+/// [`bounds_wanted`] here, chosen once.
+fn bounds() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let rdna1 = crate::host::host().is_some_and(|h| h.caps.amd_generation == Some(crate::amdgen::AmdGen::Rdna1));
+        bounds_wanted(std::env::var("LARP_UNMADE_BOUND").ok().as_deref(), rdna1)
+    })
+}
+
+/// A dispatch of `pipeline` was left out as the host has no pipeline for it. Nothing for one that is left
+/// out on purpose.
+#[cold]
+pub(crate) fn unmade(pipeline: crate::object::This) {
+    if !crate::pipeline::wants_compute(pipeline) {
+        return;
+    }
+    let on = bounds();
+    if on {
+        UNSURE.began_for(crate::frame::current(), UNSURE_FRAMES);
+    }
+    let left = UNMADE.fetch_add(1, Relaxed) + 1;
+    if 10u64.pow(left.ilog10()) == left {
+        tracing::warn!(
+            left,
+            bounded = on && crate::indirect::bounds_at_all(),
+            programs = crate::pipeline::programs(pipeline),
+            "dispatch: left out, its pipeline could not be made; the counts it would have written may be old. `bounded`: \
+             indirect works are checked on the card for {UNSURE_FRAMES} frames (LARP_UNMADE_BOUND)"
+        );
+    }
+}
+
+/// Whether the record of an indirect execution recorded now may be one nothing wrote ([`unmade`]).
+#[inline]
+pub(crate) fn unsure() -> bool {
+    UNSURE.lasts(crate::frame::current)
 }
 
 /// Not even one slot was free for what this thread binds.
@@ -155,6 +222,23 @@ mod tests {
         let first = Rest(AtomicU64::new(0));
         first.began(0);
         assert_eq!((0..9).filter(|&frame| first.lasts(|| frame)).collect::<Vec<_>>(), [0, 1, 2]);
+    }
+
+    #[test]
+    fn records_are_bounded_from_a_missing_pipeline_to_sixty_frames_after_the_last_time() {
+        let unsure = Rest(AtomicU64::new(0));
+        assert!((0..200).all(|frame| !unsure.lasts(|| frame)));
+        unsure.began_for(10, UNSURE_FRAMES);
+        assert!(unsure.lasts(|| 10) && unsure.lasts(|| 70) && !unsure.lasts(|| 71));
+        unsure.began_for(40, UNSURE_FRAMES);
+        unsure.began_for(20, UNSURE_FRAMES);
+        assert!(unsure.lasts(|| 100) && !unsure.lasts(|| 101));
+    }
+
+    #[test]
+    fn they_are_on_an_rx_5000_by_itself_and_elsewhere_if_asked() {
+        assert!(bounds_wanted(None, true) && !bounds_wanted(None, false));
+        assert!(!bounds_wanted(Some("0"), true) && bounds_wanted(Some(" 1 "), false));
     }
 
     #[test]

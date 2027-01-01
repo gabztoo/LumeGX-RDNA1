@@ -382,7 +382,7 @@ pub(crate) fn wc_heap_parts(from: usize, to: usize) -> Vec<(usize, usize)> {
 
 /// Whether these arguments of `XMemVirtualAlloc` are the write-combined
 /// heap's ([`WC_HEAP`]).
-pub(crate) fn is_wc_heap(kind: u32, flags: u64, protect: u32) -> bool {
+pub fn is_wc_heap(kind: u32, flags: u64, protect: u32) -> bool {
     (kind, flags, protect) == WC_HEAP
 }
 

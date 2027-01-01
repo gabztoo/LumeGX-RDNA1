@@ -10,6 +10,8 @@
 //! written yet log once with their caller, so a run lists what to do next.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+pub mod native;
+
 use std::mem::offset_of;
 
 use crate::object::{
@@ -1513,9 +1515,38 @@ fn ordered_host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
     Some(list)
 }
 
+/// Diagnostics (`LARP_MESH_STEPS`): the mesh executions gathered in `this`, before a command that records them; `same`: of the
+/// list's state, which is asked while it is held.
+#[cfg(feature = "diagnostics")]
+fn gathered(this: This, same: impl FnOnce(&crate::draw::State) -> bool) -> Option<(u64, bool)> {
+    if !crate::meshsteps::on() {
+        return None;
+    }
+    host_list(this)?;
+    // SAFETY: the title passes one of our lists; its written calls were settled just now.
+    let state = unsafe { &(*place(this)).state };
+    let state = state.lock().unwrap_or_else(|e| e.into_inner());
+    let items = state.gathered() as u64;
+    (items != 0).then(|| (items, same(&state)))
+}
+
+/// Diagnostics: a barrier call has run that found `open` items gathered, and recorded something or not.
+#[cfg(feature = "diagnostics")]
+fn barrier_cut(open: Option<(u64, bool)>, nothing: bool) {
+    use crate::meshsteps::{Ctr, add};
+    let Some((items, _)) = open else { return };
+    add(Ctr::CUT_BARRIER, 1);
+    if nothing {
+        add(Ctr::CUT_BARRIER_NOTHING, 1);
+        add(Ctr::CUT_BARRIER_ITEMS, items);
+    }
+}
+
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
     let _zone = larp_tracy::zone_fine!("list: barrier");
+    #[cfg(feature = "diagnostics")]
+    let open = gathered(this, |_| false);
     if let Some(list) = ordered_host_list(this)
         && !barriers.is_null()
     {
@@ -1534,6 +1565,8 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
         }
+        #[cfg(feature = "diagnostics")]
+        barrier_cut(open, host.is_empty());
         if !host.is_empty() {
             list.noted_barrier();
             #[cfg(feature = "diagnostics")]
@@ -2046,7 +2079,7 @@ fn read_back(
         to.resource = buffer.as_raw().cast_const().cast();
         to.footprint = placed;
         let host_box = (!source_box.is_null()).then(|| source_box.cast::<D3D12_BOX>());
-        crate::barriers::wait(list, crate::barriers::Wait::CopyBefore);
+        crate::barriers::wait(list, crate::barriers::Wait::TextureCopyBefore);
         // SAFETY: an open list; both locations in the host's layout, naming
         // a live texture and the live host copy, which the list keeps; the
         // footprint lies in the copy (checked above); the box is the
@@ -2810,6 +2843,15 @@ mod state {
         };
         // SAFETY: the title passes a handle or null.
         let depth = unsafe { depth.as_ref() }.copied().unwrap_or(0);
+        #[cfg(feature = "diagnostics")]
+        if let Some((items, same)) = super::gathered(this, |s| s.targets_are(&handles, depth)) {
+            use crate::meshsteps::{Ctr, add};
+            add(Ctr::CUT_TARGETS, 1);
+            if same {
+                add(Ctr::CUT_TARGETS_SAME, 1);
+                add(Ctr::CUT_TARGETS_ITEMS, items);
+            }
+        }
         with_state_at(this, super::SITE_STATE, |list, s| s.set_targets(list, &handles, depth));
     }
     pub(super) extern "system" fn draw(
@@ -3146,10 +3188,14 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
     if count > 0 {
         crate::copystat::add(crate::copystat::C::WaitsForGroups, 1);
     }
+    #[cfg(feature = "diagnostics")]
+    let open = gathered(this, |_| false);
     if count > 0
         && let Some(list) = ordered_host_list(this)
     {
         let _orders = crate::barriers::title_groups(list, count, groups);
+        #[cfg(feature = "diagnostics")]
+        barrier_cut(open, crate::barriers::RECORDED_NOTHING.get());
         #[cfg(feature = "diagnostics")]
         if _orders {
             crate::barriers::title_ordered_indirect(list);
