@@ -10,6 +10,7 @@
 
 use std::cell::Cell;
 use std::ffi::CStr;
+use std::sync::LazyLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use larp_loader::callhook::{self, Regs};
@@ -36,6 +37,13 @@ struct Icons {
     numbers: [u32; MOST_ICONS],
     count: u32,
     kind: u32,
+}
+
+/// `LARP_SHOWN_KEYS`: on; `0` has the prompts show the keys bound on foot at the start, and at the wheel
+/// `Shift` and `Ctrl` only lean, as up to 1.0.17.
+pub(crate) fn on() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| larp_core::switch::on_or("LARP_SHOWN_KEYS", true));
+    *ON
 }
 
 static RETURN_STUB: AtomicUsize = AtomicUsize::new(0);
@@ -106,6 +114,10 @@ unsafe extern "C" fn read(rax: u64, back_to: *mut u64) {
 /// # Safety
 /// `base` is the mapped title image and no title thread runs yet.
 pub unsafe fn install(blake3_hex: &str, base: usize) {
+    if !on() {
+        tracing::info!("prompts: the keys shown are those bound on foot at the start (LARP_SHOWN_KEYS)");
+        return;
+    }
     if !blake3_hex.to_ascii_lowercase().starts_with(BUILD_1_0_2_1) {
         tracing::warn!("prompts: not for this build, the keys shown are those bound on foot at the start");
         return;

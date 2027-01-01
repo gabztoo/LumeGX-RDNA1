@@ -15,6 +15,7 @@
 
 use std::sync::{LazyLock, Mutex, Once, PoisonError};
 use super::mouse::Free;
+use super::super::windowthread;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
 use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
@@ -27,11 +28,19 @@ fn watched() -> bool {
     *ON
 }
 
-/// `LARP_MOUSE_THREAD`: on; `0` reads the mouse on the thread of the title's window, as up to 1.0.17.
+/// `LARP_MOUSE_THREAD`: on; `0` reads the mouse on the thread of the title's window, as up to 1.0.17, and
+/// `window` moves that window to a thread of ours, which then reads the mouse ([`windowthread`]).
 /// Without the looks at the registration (`LARP_MOUSE_WATCH=0`) it is read there too.
 fn threaded() -> bool {
-    static ON: LazyLock<bool> = LazyLock::new(|| watched() && larp_core::switch::on_or("LARP_MOUSE_THREAD", true));
-    *ON
+    watched() && windowthread::by() == windowthread::By::Reader
+}
+
+/// The window of [`reader`] is there.
+static READS: AtomicBool = AtomicBool::new(false);
+
+/// Whether a thread that does nothing else reads the mouse: motion is there as it comes, also in a hitch.
+pub(crate) fn as_it_comes() -> bool {
+    READS.load(Relaxed) || windowthread::on()
 }
 
 /// The window raw input is asked for in the name of: a message window whose thread does nothing
@@ -46,6 +55,8 @@ fn reader() -> usize {
         if window == 0 {
             tracing::warn!("mouse: no thread of its own to read it: the title's window gets its raw input");
         } else {
+            READS.store(true, Relaxed);
+            larp_gpu::inputage::mouse_as_it_comes(true);
             tracing::info!("mouse: read on a thread of its own (LARP_MOUSE_THREAD)");
         }
         window
@@ -476,6 +487,15 @@ pub(super) fn read(lparam: isize) -> Option<(i32, i32)> {
     WATCH.raw(super::now());
     // SAFETY: a mouse's data.
     super::positions::motion(unsafe { &raw.data.mouse })
+}
+
+/// How long the message the window's thread took last had lain in Windows' queue, in microseconds.
+/// Windows' clock for it goes in steps of 16 ms: right over many, not for one.
+pub(crate) fn waited() -> u64 {
+    // SAFETY: plain queries.
+    let ms = unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount().wrapping_sub(wm::GetMessageTime() as u32) };
+    // (A message of this very moment may be stamped ahead.)
+    if ms > i32::MAX as u32 { 0 } else { u64::from(ms) * 1000 }
 }
 
 /// Where raw input was refused or lost: the motion in a `WM_MOUSEMOVE` of the captured mouse.

@@ -30,6 +30,7 @@ pub(crate) mod combo;
 mod haptics;
 mod taps;
 mod events;
+pub(crate) use events::Motion;
 mod playstation;
 mod profiles;
 pub(crate) mod positions;
@@ -624,9 +625,9 @@ fn menu_poll_state(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> (u32, 
         .filter(|(vk, _)| keys.iter().any(|k| k.virtual_key == *vk))
         .fold(0, |all, (_, action)| all | action);
     for pad in pads.iter().flatten() {
-        // Controller toggle for the F10 settings menu (Issue #32): LB + RB + View. View + Menu is
-        // the performance panel's, where the player chose no other buttons for it (`combo`).
-        if pad.buttons & combo::OF_MENU == combo::OF_MENU {
+        // Controller toggle for the F10 settings menu (Issue #32):
+        // View + Menu (Back+Start / Create+Options) or LB + RB + View.
+        if combo::opens_menu(pad.buttons) {
             held |= menu::TOGGLE;
         }
         held |= BUTTONS.iter().filter(|(bit, _)| pad.buttons & bit != 0).fold(0, |all, (_, action)| all | action);
@@ -719,12 +720,14 @@ fn menu_poll_state_boundary_between_analog_drift_and_digital_close_button() {
     // Controller close chord (LB+RB+View) with analog drift stays swallowed
     // across a slow (~1 s) hold while either chord button is held, then
     // releases despite ongoing drift (or at SWALLOW_MAX if held past the cap).
-    let chord_close = PadState { buttons: combo::OF_MENU, left_x: 0.35, ..Default::default() };
+    let chord_close = PadState { buttons: LEFT_SHOULDER | RIGHT_SHOULDER | VIEW, left_x: 0.35, ..Default::default() };
     let (ch, cb, cv) = menu_poll_state(&[Some(chord_close), None, None, None], &[]);
-    assert_eq!((ch & menu::TOGGLE, cb), (menu::TOGGLE, combo::OF_MENU));
-    // (View + Menu is the performance panel's.)
+    assert_eq!((ch & menu::TOGGLE, cb), (menu::TOGGLE, LEFT_SHOULDER | RIGHT_SHOULDER | VIEW));
+    // (So does View + Menu; the performance panel's buttons do not.)
+    let both = PadState { buttons: VIEW | MENU, ..Default::default() };
+    assert_eq!(menu_poll_state(&[Some(both), None, None, None], &[]).0 & menu::TOGGLE, menu::TOGGLE);
     let panel = PadState { buttons: combo::DEFAULT, ..Default::default() };
-    assert_eq!(menu_poll_state(&[Some(panel), None, None, None], &[]).0, 0);
+    assert_eq!(menu_poll_state(&[Some(panel), None, None, None], &[]).0 & menu::TOGGLE, 0);
     let sw_chord = menu::Swallow::start(ch, cb, &cv, t0);
     let at_1s = t0 + Duration::from_secs(1);
     assert!(sw_chord.active(ch, cb, &cv, at_1s));
@@ -1008,7 +1011,7 @@ impl Hub {
     fn start(source: Box<dyn Source>) -> &'static Hub {
         let hub = Hub::new(source);
         larp_gpu::on_every_report(stats::report);
-        larp_gpu::queue::on_present(stats::presented);
+        crate::modules::d3d12x::on_present(stats::presented);
         hub.poll();
         std::thread::spawn(move || {
             larp_gpu::threadpol::name("gameinput: poll");
@@ -1075,7 +1078,7 @@ impl Hub {
         let keys = perf_key(keys);
         // Neutralise mapped mouse buttons as well as host keys/pads while
         // the settings overlay or pipeline prewarm owns input.
-        let blocked = menu_input(&pads, &keys) || larp_gpu::pipeline::holding_input();
+        let blocked = menu_input(&pads, &keys) || crate::modules::d3d12x::holding_input();
         perf_combo(&mut pads, blocked);
         crate::nativekeys::block(blocked);
         crate::nativekeys::tick();

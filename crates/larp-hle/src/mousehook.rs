@@ -23,7 +23,7 @@
 //! comes ([`Turns`], `LARP_MOUSE_EVEN`).
 
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::Instant;
 
@@ -31,7 +31,7 @@ use larp_loader::callhook::{self, Regs};
 
 use crate::modules::gameinput::mnk;
 use crate::modules::gameinput::mouse;
-use crate::modules::gameinput::positions;
+use crate::modules::gameinput::{positions, rawmouse};
 use crate::mousepath::{Evenness, Look, Pace, Path};
 
 const PREFERRED: usize = 0x1_4000_0000;
@@ -80,6 +80,11 @@ const DEFAULT_CAMERA_SENS: f32 = 0.0015;
 /// than a hitch: motion of the mouse during one belongs to the look after it
 /// (with 100 ms, a frame longer than that lost it).
 const LIVE_US: u64 = 250_000;
+/// With the mouse read as it comes ([`rawmouse::as_it_comes`]) the motion of a hitch is here before the look
+/// after it, where it used to lie in Windows' queue: no longer without a look than this, and so few
+/// of the title's ticks begun since, and the camera still counts as live.
+const HITCH_US: u64 = 1_000_000;
+const HITCH_TICKS: u32 = 2;
 /// A second look camera that asks within this time gets the same motion.
 const BLEND_US: u64 = 1_500;
 /// Maximum age of the cached radial-wheel hint before falling back to a live HUD check.
@@ -99,6 +104,8 @@ static RADIAL_WHEEL_CACHED_US: AtomicU64 = AtomicU64::new(0);
 static CAMERA: LazyLock<Turns> = LazyLock::new(Turns::default);
 /// When the title last asked for the camera (µs since [`START`]; 0: never).
 static LAST_LOOK_US: AtomicU64 = AtomicU64::new(0);
+/// The title's ticks begun by then ([`crate::inputage::ticks`]).
+static LAST_LOOK_TICK: AtomicU32 = AtomicU32::new(0);
 /// The title asked for the camera since [`load_over`] last looked.
 static LOOKED: AtomicBool = AtomicBool::new(false);
 /// When the title's look last came back, and when last with a turn of its own, the pad's
@@ -137,19 +144,31 @@ impl Turns {
 
     /// Motion of the mouse, as it comes.
     pub(crate) fn add(&self, dx: i32, dy: i32) {
-        // (The clock is read inside: the reports lie in its order.)
-        let mut turning = self.turning();
-        turning.path.add(now_us(), dx, dy);
+        if (dx, dy) == (0, 0) {
+            return;
+        }
+        // (Before the lock: a wait for it is not the mouse's time. The path keeps its reports in order.)
+        let (now, came) = (now_us(), crate::inputage::mouse_came(rawmouse::waited()));
+        self.turning().path.add(now, dx, dy, came);
     }
 
     /// Drops what no camera had yet, and says how much it was.
     pub(crate) fn clear(&self) -> [i32; 2] {
+        crate::inputage::mouse_dropped();
         self.turning().path.clear()
+    }
+
+    /// The motion no look has had yet, left where it is.
+    pub(crate) fn waiting(&self) -> [f64; 2] {
+        self.turning().path.waiting()
     }
 
     /// All there is, for another use than the camera.
     pub(crate) fn all(&self) -> [f64; 2] {
-        self.turning().path.take(now_us())
+        crate::inputage::mouse_dropped();
+        let mut turning = self.turning();
+        turning.path.ages();
+        turning.path.take(now_us())
     }
 
     /// The motion for a look of the camera `block`, repeated for the second camera that asks within
@@ -168,6 +187,10 @@ impl Turns {
             evenness.frame(Look { tick, now, moment, clock_ms: engine_time_ms() }, by);
         }
         *last = (block, now, by);
+        let ages = path.ages();
+        drop(turning);
+        // (Part of a report is motion too, whose age is told with the rest of it.)
+        crate::inputage::mouse_taken(|now| ages.mean(now).or((by != [0.0; 2]).then_some(0)));
         by
     }
 
@@ -311,7 +334,7 @@ pub fn add_motion(dx: i32, dy: i32) {
 
 /// The mouse's counts the camera has not been given yet, while it takes them (`larp_gpu::latecam`); `None` where it does
 /// not: out of play, on the weapon wheel, while a cutscene's or a script's camera is shown, or with the mouse let go.
-fn waiting() -> Option<(i32, i32)> {
+fn waiting_for_pictures() -> Option<[f64; 2]> {
     let base = BASE.load(Ordering::Acquire);
     if base == 0 || now_us().saturating_sub(looked().0) >= LIVE_US || cached_radial_wheel_active() {
         return None;
@@ -321,18 +344,34 @@ fn waiting() -> Option<(i32, i32)> {
         return None;
     }
     if mnk::enabled() {
-        return mnk::waiting_motion();
+        return (mnk::native_mouse_enabled() && mnk::mouse_captured()).then(mnk::waiting_motion);
     }
     if !*WANTED || !mouse::mouse_captured() || mouse::right_stick_mouse_active() {
         return None;
     }
-    Some((CAM_DX.load(Ordering::Relaxed), CAM_DY.load(Ordering::Relaxed)))
+    Some(waiting())
+}
+
+/// The motion the camera has not had yet.
+pub fn waiting() -> [f64; 2] {
+    CAMERA.waiting()
 }
 
 /// Drops motion not yet given to the camera (the mouse was let go).
 pub fn clear_motion() {
     let [dx, dy] = CAMERA.clear();
     positions::camera_dropped(dx, dy);
+}
+
+/// Whether the camera, asked for `ago` microseconds before and `ticks` of the title's ticks (none
+/// known: `None`), is live still. `thread`: a thread that does nothing else reads the mouse.
+fn live_after(ago: u64, ticks: Option<u32>, thread: bool) -> bool {
+    ago < LIVE_US || thread && ago < HITCH_US && ticks.is_some_and(|n| n <= HITCH_TICKS)
+}
+
+/// The title's ticks begun since the one with the number `then`; none where they are not counted.
+fn ticks_since(then: u32) -> Option<u32> {
+    Some(crate::inputage::ticks()).filter(|n| *n != 0).map(|n| n.wrapping_sub(then))
 }
 
 /// Whether the mouse turns the camera directly now: the hook is in, the
@@ -343,7 +382,8 @@ pub fn camera_live() -> bool {
         return false;
     }
     let last = LAST_LOOK_US.load(Ordering::Relaxed);
-    last != 0 && now_us().saturating_sub(last) < LIVE_US && !cached_radial_wheel_active()
+    let live = || live_after(now_us().saturating_sub(last), ticks_since(LAST_LOOK_TICK.load(Ordering::Relaxed)), rawmouse::as_it_comes());
+    last != 0 && live() && !cached_radial_wheel_active()
 }
 
 /// The motion since the last hand-out; repeated for the second camera that
@@ -352,7 +392,8 @@ pub fn camera_live() -> bool {
 fn take_motion(block: usize) -> [f64; 2] {
     let now = now_us();
     let last = LAST_LOOK_US.swap(now, Ordering::Relaxed);
-    if last == 0 || now.saturating_sub(last) >= LIVE_US {
+    let ticks = ticks_since(LAST_LOOK_TICK.swap(crate::inputage::ticks(), Ordering::Relaxed));
+    if last == 0 || !live_after(now.saturating_sub(last), ticks, rawmouse::as_it_comes()) {
         clear_motion();
     }
     CAMERA.look(block, crate::inputage::into_tick())
@@ -396,6 +437,7 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
         if !mouse::mouse_captured() {
             clear_motion();
             LAST_LOOK_US.store(now_us(), Ordering::Relaxed);
+            LAST_LOOK_TICK.store(crate::inputage::ticks(), Ordering::Relaxed);
             return;
         }
         if cached_radial_wheel_active() || mouse::right_stick_mouse_active() {
@@ -623,7 +665,7 @@ fn load_over() -> bool {
 
 /// Whether the title's loading screen is up, by its own state ([`EXTRA_PAUSE`]): not in the main
 /// menu.
-fn loading() -> bool {
+pub(crate) fn loading() -> bool {
     let base = READ_BASE.load(Ordering::Acquire);
     // SAFETY: `READ_BASE` is set only for the known build; the RVA lies in its `.data`.
     base != 0 && unsafe { ((base + EXTRA_PAUSE) as *const u32).read_unaligned() } != 0
@@ -935,7 +977,7 @@ pub unsafe fn install(base: usize) {
         }
     };
     AFTER.store(stub, Ordering::Relaxed);
-    larp_gpu::latecam::set_waiting(waiting);
+    larp_gpu::latecam::set_waiting(waiting_for_pictures);
     BASE.store(base, Ordering::Release);
     // SAFETY: the caller's promise; `hook_entry` checks the 8-byte prologue again.
     match unsafe { callhook::hook_entry(base + LOOK_PULL, &LOOK_PULL_PROLOGUE, look_entered) } {
@@ -954,7 +996,19 @@ pub unsafe fn install(base: usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::{entered, parse_direct_camera};
+    use super::{entered, live_after, parse_direct_camera};
+
+    #[test]
+    fn a_hitch_keeps_its_motion_and_a_menu_does_not() {
+        // A frame of 400 ms: the next tick asks at once.
+        assert!(live_after(400_000, Some(1), true));
+        // A menu or the map: the title ticked on and never asked.
+        assert!(!live_after(400_000, Some(13), true));
+        // A load, or a title whose ticks are not seen.
+        assert!(!live_after(1_500_000, Some(1), true) && !live_after(400_000, None, true));
+        // Without the thread, by the time alone.
+        assert!(live_after(249_999, None, false) && !live_after(250_000, Some(1), false));
+    }
 
     #[test]
     fn the_world_is_in_play_from_the_players_camera_to_the_next_load() {

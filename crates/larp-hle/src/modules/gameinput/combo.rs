@@ -1,6 +1,7 @@
 //! Two or three of a pad's buttons that, held together, do what F9 does: they step the
 //! performance panel (`larp_gpu::overlay::perf`). The player chooses them in
-//! the settings menu; until then they are View and Menu (Create and Options on a PlayStation pad).
+//! the settings menu; until then they are LB, RB and Menu (L1, R1 and Options on a PlayStation pad),
+//! beside LB, RB and View, which open the settings menu as View and Menu do.
 
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -30,9 +31,14 @@ const NAMES: [(u32, &str, &str); 14] = [
 ];
 
 /// The buttons where the player chose no others.
-pub(crate) const DEFAULT: u32 = VIEW | MENU;
+pub(crate) const DEFAULT: u32 = LEFT_SHOULDER | RIGHT_SHOULDER | MENU;
 /// The settings menu's (`super::menu_poll_state`).
-pub(super) const OF_MENU: u32 = LEFT_SHOULDER | RIGHT_SHOULDER | VIEW;
+pub(super) const OF_MENU: [u32; 2] = [VIEW | MENU, LEFT_SHOULDER | RIGHT_SHOULDER | VIEW];
+
+/// Whether `buttons` hold those of the settings menu.
+pub(super) fn opens_menu(buttons: u32) -> bool {
+    OF_MENU.iter().any(|all| buttons & all == *all)
+}
 
 static CHOSEN: AtomicU32 = AtomicU32::new(DEFAULT);
 
@@ -49,10 +55,12 @@ pub(crate) fn choose(buttons: u32) {
 /// The most that can be chosen.
 pub(crate) const MOST: usize = 3;
 
-/// Whether `buttons` can be chosen: two or three, and not those of the settings menu.
+/// Whether `buttons` can be chosen: two or three, and not those of the settings menu, more
+/// beside them, or a part of them: on the way to all of those the panel would change first.
 pub(crate) fn allowed(buttons: u32) -> bool {
     let known = NAMES.iter().fold(0, |all, (bit, ..)| all | bit);
-    (2..=MOST as u32).contains(&buttons.count_ones()) && buttons & !known == 0 && buttons != OF_MENU
+    (2..=MOST as u32).contains(&buttons.count_ones()) && buttons & !known == 0 && !opens_menu(buttons)
+        && !OF_MENU.iter().any(|all| all & buttons == buttons)
 }
 
 /// `buttons` as kept: `LB + RB`.
@@ -190,15 +198,15 @@ mod tests {
         for (i, (a, ..)) in NAMES.iter().enumerate() {
             for (b, ..) in &NAMES[i + 1..] {
                 let both = a | b;
-                assert_eq!(parse(&text(both)), both);
+                assert_eq!(parse(&text(both)), if OF_MENU.iter().any(|all| all & both == both) { 0 } else { both });
             }
         }
         assert_eq!(text(RIGHT_SHOULDER | LEFT_SHOULDER), "LB + RB");
-        assert_eq!(parse(" rb+lb "), LEFT_SHOULDER | RIGHT_SHOULDER);
+        assert_eq!(parse(" x+lb "), LEFT_SHOULDER | X);
         assert_eq!(parse("X + Y + RB"), X | Y | RIGHT_SHOULDER);
         assert_eq!(names_on(true, A | Y | RIGHT_SHOULDER), ["R1", "Cross", "Triangle"]);
         assert_eq!(names_on(false, A | Y | RIGHT_SHOULDER), ["RB", "A", "Y"]);
-        for wrong in ["", "LB", "LB + LB", "LB + RB + A + B", "LB + Q", "LB + RB + View"] {
+        for wrong in ["", "LB", "LB + LB", "LB + RB + A + B", "LB + Q", "LB + RB", "LB + View", "RB + View", "LB + RB + View", "View + Menu", "View + Menu + A"] {
             assert_eq!(parse(wrong), 0, "{wrong}");
         }
     }

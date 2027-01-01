@@ -3677,7 +3677,8 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         crate::vehicle::Seat::None
     };
     let at_wheel = crate::vehicle::keyboard_driving() && seat == crate::vehicle::Seat::Driver;
-    let screen = if at_wheel { crate::mousehook::seat_screen() } else { SeatScreen::None };
+    let shown_work = at_wheel && crate::promptkeys::on();
+    let screen = if shown_work { crate::mousehook::seat_screen() } else { SeatScreen::None };
     // A shop's menu opened from the seat (a workshop's) reads the keys as any menu on foot does;
     // the phone can be used on the move, so there the pedals and the steering stay.
     let driving = at_wheel && screen != SeatScreen::Shop;
@@ -3688,7 +3689,7 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let without_shown: Vec<KeyState>;
     let (shown, keys) = {
         let mut state = SHOWN_KEYS.lock().unwrap_or_else(|e| e.into_inner());
-        let shown = state.step(&cfg, keys, at_wheel, screen != SeatScreen::None, super::now());
+        let shown = state.step(&cfg, keys, shown_work, screen != SeatScreen::None, super::now());
         if keys.iter().any(|k| state.takes(k)) {
             without_shown = keys.iter().filter(|k| !state.takes(k)).copied().collect();
             (shown, &without_shown[..])

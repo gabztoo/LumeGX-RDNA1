@@ -23,21 +23,40 @@ const LOOKS: usize = 64;
 /// How far the moment in the tick moves in one frame, at most: under a hundredth of a frame.
 const STEP_US: u64 = 100;
 
+/// When it was read, the whole way up to it, and when it came to Windows (`larp_gpu::inputage::mouse_came`).
+type Report = (u64, [i64; 2], Option<u64>);
+
+/// The times reports came to Windows, for how old a turn's motion was.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Ages {
+    reports: u64,
+    came: u64,
+}
+
+impl Ages {
+    /// The mean age at `now`; none without a report.
+    pub(crate) fn mean(self, now: u64) -> Option<u64> {
+        self.came.checked_div(self.reports).map(|came| now.saturating_sub(came))
+    }
+}
+
 /// The mouse's reports, each as the whole way up to it.
 #[derive(Default)]
 pub(crate) struct Path {
-    reports: VecDeque<(u64, [i64; 2])>,
+    reports: VecDeque<Report>,
     way: [i64; 2],
     /// The way handed out, and up to when.
     given: [f64; 2],
     until: u64,
     /// The time between two reports of one motion, smoothed.
     apart: u64,
+    /// Of the reports handed out since [`Self::ages`].
+    ages: Ages,
 }
 
 impl Path {
-    /// A report that came at `now`.
-    pub(crate) fn add(&mut self, now: u64, dx: i32, dy: i32) {
+    /// A report read at `now`, which came to Windows at `came`.
+    pub(crate) fn add(&mut self, now: u64, dx: i32, dy: i32, came: Option<u64>) {
         if (dx, dy) == (0, 0) {
             return;
         }
@@ -49,7 +68,7 @@ impl Path {
             self.apart = if self.apart == 0 { apart } else { (self.apart * 15 + apart) / 16 };
         }
         self.way = [self.way[0] + i64::from(dx), self.way[1] + i64::from(dy)];
-        self.reports.push_back((now, self.way));
+        self.reports.push_back((now, self.way, came));
         if self.reports.len() > KEPT {
             // (Its way is in the next one's.)
             self.reports.pop_front();
@@ -59,7 +78,7 @@ impl Path {
     /// The way up to `at`: within a report's own time, that part of it.
     fn way_at(&self, at: u64) -> [f64; 2] {
         let (mut from_at, mut from) = (self.until, self.given);
-        for &(to_at, to) in &self.reports {
+        for &(to_at, to, _) in &self.reports {
             let to = to.map(|v| v as f64);
             if to_at > at {
                 let from_at = from_at.max(to_at.saturating_sub(REPORT_US));
@@ -76,19 +95,33 @@ impl Path {
         let at = at.max(self.until);
         let way = self.way_at(at);
         let by = [0, 1].map(|n| way[n] - self.given[n]);
-        while self.reports.front().is_some_and(|r| r.0 <= at) {
-            self.reports.pop_front();
+        while let Some((.., came)) = self.reports.pop_front_if(|r| r.0 <= at) {
+            if let Some(came) = came {
+                self.ages.reports += 1;
+                self.ages.came += came;
+            }
         }
         (self.given, self.until) = (way, at);
         by
     }
 
+    /// What was not handed out yet.
+    pub(crate) fn waiting(&self) -> [f64; 2] {
+        [0, 1].map(|n| self.way[n] as f64 - self.given[n])
+    }
+
     /// Forgets what was not handed out, and says how much it was.
     pub(crate) fn clear(&mut self) -> [i32; 2] {
-        let left = [0, 1].map(|n| (self.way[n] as f64 - self.given[n]).round() as i32);
+        let left = self.waiting().map(|v| v.round() as i32);
         self.reports.clear();
+        self.ages = Ages::default();
         (self.way, self.given) = ([0; 2], [0.0; 2]);
         left
+    }
+
+    /// When the reports handed out since the last call came to Windows.
+    pub(crate) fn ages(&mut self) -> Ages {
+        std::mem::take(&mut self.ages)
     }
 
     /// The time between two reports; 0 before it is known.
@@ -273,7 +306,7 @@ mod tests {
                     break;
                 }
                 let whole = (report - 1_000_000) * 3 / 1000;
-                path.add(seen, (whole as i64 - sent) as i32, 0);
+                path.add(seen, (whole as i64 - sent) as i32, 0, None);
                 sent = whole as i64;
                 report += 1_000_000 / rate;
             }
@@ -313,8 +346,8 @@ mod tests {
     #[test]
     fn a_report_is_shared_out_over_its_own_time_and_nothing_is_lost() {
         let mut path = Path::default();
-        path.add(100_000, 8, -4);
-        path.add(108_000, 8, -4);
+        path.add(100_000, 8, -4, None);
+        path.add(108_000, 8, -4, None);
         // The first of a motion took 10 ms at most.
         assert_eq!(path.take(90_000), [0.0, 0.0]);
         assert_eq!(path.take(95_000), [4.0, -2.0]);
@@ -324,18 +357,18 @@ mod tests {
         assert_eq!(path.take(900_000), [6.0, -3.0]);
         assert_eq!(path.take(900_001), [0.0, 0.0]);
         // A new motion after a rest, half handed out: the rest is dropped and counted.
-        path.add(1_000_000, 10, 0);
+        path.add(1_000_000, 10, 0, None);
         assert_eq!(path.take(995_000), [5.0, 0.0]);
         assert_eq!(path.clear(), [5, 0]);
         assert_eq!(path.take(2_000_000), [0.0, 0.0]);
-        path.add(2_000_000, 0, 3);
+        path.add(2_000_000, 0, 3, None);
         assert_eq!(path.take(2_000_000), [0.0, 3.0]);
     }
 
     #[test]
     fn a_long_time_without_a_look_keeps_the_whole_way_in_little_room() {
         let mut path = Path::default();
-        (0..KEPT as u64 * 2).for_each(|n| path.add(1_000 + n * 125, 1, 0));
+        (0..KEPT as u64 * 2).for_each(|n| path.add(1_000 + n * 125, 1, 0, None));
         assert_eq!(path.reports.len(), KEPT);
         assert_eq!(path.take(u64::MAX), [KEPT as f64 * 2.0, 0.0]);
     }

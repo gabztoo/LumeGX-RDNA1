@@ -646,16 +646,13 @@ pub(crate) fn take_mouse_motion(block: usize) -> [f64; 2] {
     TURNS.look(block, crate::inputage::into_tick())
 }
 
-pub(crate) fn turns() -> &'static Turns {
-    &TURNS
+/// The motion no look has had yet.
+pub(crate) fn waiting_motion() -> [f64; 2] {
+    TURNS.waiting()
 }
 
-/// The motion no look has taken yet, for `mousehook`; `None` where the mouse does not turn the camera.
-pub fn waiting_motion() -> Option<(i32, i32)> {
-    if !native_mouse_enabled() || !mouse_captured() {
-        return None;
-    }
-    Some((RAW_DX.load(Ordering::Relaxed), RAW_DY.load(Ordering::Relaxed)))
+pub(crate) fn turns() -> &'static Turns {
+    &TURNS
 }
 
 /// The title's window, and with it the mouse's raw input.
