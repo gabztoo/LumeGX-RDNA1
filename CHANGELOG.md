@@ -464,6 +464,14 @@ Fixes and options on top of 1.0.13, many of them for faults from players' logs: 
 - **A pipeline there was no memory for can no longer be counted twice.** It could where the game asked for it in the very moment it was put off, and the wait at the menu then had no end. Found by reading, not seen in a log.
 - **No white flash before the world appears.** The first picture of the world after a start was all white for one frame between the loading screen and the fade-in; the loading screen stays up for that frame.
 
+### Controls
+
+#### Fixed
+- **At the wheel the keys the game shows on screen work.** With keyboard driving on, `Ctrl` and `Shift` only leaned in a vehicle, so the phone showed `Ctrl` as the key to leave and nothing happened (`Backspace` did work). A quick tap of `Ctrl` now goes back, and holding it leans; `Shift` only leans, as its button is the horn there. With the phone open these keys and `Q` act as shown at once, and gas, brake and steering stay. In a shop's or workshop's menu opened from the seat, every key works as in a menu on foot (`W` / `S` were still the pedals there). `Q` stays the radio while driving, and `W` / `S` the pedals. Not seen in the game yet. The tap comes from ka1qux's Clancy, and how the phone is read from the game's HUD from Darner by TrustNo1 (both GPL-3.0-or-later).
+
+#### Changed
+- **The game shows the key you have to press, as you have it bound and where you are.** Its prompts named one key a button, the one bound on foot when the game started: at the wheel they showed the mouse for gas and brake and `Shift` for the horn. Now each prompt shows the key that does it there: `W` / `S` at the wheel, your horn, radio, headlights and handbrake keys, the flight keys in the pilot's seat. A key changed in `F10` > Controls shows in the next prompt, without a restart; only icons of several keys at once (`W A S D`) wait for the next start. Seen in the game for a key changed in `F10` (enter vehicle, `F` to `T`); not yet for the change at the wheel or in the pilot's seat.
+
 ### Launcher and `F10` menu
 
 #### Changed
@@ -536,6 +544,7 @@ Fixes and options on top of 1.0.13, many of them for faults from players' logs: 
 - **The old ambient fill is gone.** It was only drawn with `LARP_SCREEN_PROBES=title` or `LARP_SCREEN_PROBES_TRACE=0`; with these the shade is now darker. Its switches (`LARP_AMBIENT_SKY`, `LARP_AMBIENT_AO`, `LARP_AMBIENT_FLOOR` and others) have no effect any more. Nothing changes with the default settings.
 
 **The game's shaders are translated again once after this update**, on every card; the card's own compiler runs again only for the programs that changed.
+- **Key caps in the game name the right key.** Keys without a cap of their own (`F1` to `F12`, the numpad, `CapsLock`, `Home`, punctuation) left the Xbox icon or showed another key of the same button; they have one now. A changed aim, shoot or D-pad key is shown before the built-in one, and a trigger bound to a mouse button no longer shows the button it replaced.
 
 ## [1.0.13] - 2026-12-23
 

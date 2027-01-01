@@ -37,6 +37,7 @@ pub mod modules;
 pub mod mousehook;
 mod mousepath;
 pub mod population;
+pub mod promptkeys;
 pub mod inputnames;
 pub mod mapmouse;
 mod pauseicon;
