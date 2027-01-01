@@ -307,7 +307,10 @@ impl HostQueue {
         static ONE: Mutex<()> = Mutex::new(());
         let one = ONE.lock().unwrap_or_else(|e| e.into_inner());
         let (behind, mut across) = self.take_waits(tail, !cbs.is_empty());
-        self.sent.store(point, Ordering::Release);
+        let before = self.sent.swap(point, Ordering::AcqRel);
+        if self.lane == 0 && !cbs.is_empty() {
+            crate::late::sent(before, point);
+        }
         if sender::on() {
             // (A remap takes whole blocks away and puts them back: what was left before it goes to the driver first,
             // and nothing is left meanwhile, `ONE` being held.)
@@ -389,6 +392,16 @@ impl HostQueue {
         retain(&mut tail.scratch.commands, cbi);
         retain(&mut tail.scratch.waits, wi);
         crate::rec::trail::submitted(&host.dev, cbs, self.timeline.sem, point);
+    }
+
+    /// Sends `cb` as the title's own work goes; its point.
+    #[cfg(test)]
+    pub(crate) fn sent_alone(&self, host: &Host, cb: vk::CommandBuffer) -> u64 {
+        let mut tail = self.tail.lock().unwrap();
+        tail.point += 1;
+        let point = tail.point;
+        self.submit(host, &mut tail, &[cb], point);
+        point
     }
 
     /// Submits one command buffer of several, the first with the waits `across`, and waits for it (the trail).
@@ -661,6 +674,11 @@ impl HostQueues {
             return true;
         }
         q.timeline.wait(point, u64::try_from(timeout.as_nanos()).unwrap_or(u64::MAX))
+    }
+
+    /// Waits until the card is past all that was sent to any queue by now; whether it is.
+    pub(crate) fn finished(&self, timeout: Duration) -> bool {
+        self.opened().all(|(i, q)| self.wait_point(i, q.sent.load(Ordering::Acquire), timeout))
     }
 
     /// Forgets signals whose host point the card has passed (their value is in the title fence word).

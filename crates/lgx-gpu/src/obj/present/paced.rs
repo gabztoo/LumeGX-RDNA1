@@ -88,8 +88,9 @@ struct Frame {
     /// The time its moments were chosen for. Steps by another mean of the title's frames are not even.
     long: Duration,
     made: Made,
-    /// When the title presented it.
+    /// When the title presented it, and when the game tick it was made by began.
     since: Instant,
+    tick: Option<Instant>,
 }
 
 /// A value of a timeline, which the card reaches behind a frame's last picture.
@@ -178,6 +179,7 @@ impl Shared {
                 told.shown(Instant::now(), moment < 1.0);
                 if moment >= 1.0 {
                     told.own.push(frame.since.elapsed().as_secs_f32() * 1e3);
+                    told.input.extend(frame.tick.map(|t| t.elapsed().as_secs_f32() * 1e3));
                 }
             }
         }
@@ -205,6 +207,8 @@ struct Gaps {
     frames: Vec<f32>,
     /// The ms from the title's presents to its own pictures on the screen.
     own: Vec<f32>,
+    /// The same from the start of the game ticks that made them: how old the input in them is.
+    input: Vec<f32>,
 }
 
 impl Gaps {
@@ -226,12 +230,14 @@ impl Gaps {
             self.ms.sort_by(f32::total_cmp);
             self.frames.sort_by(f32::total_cmp);
             self.own.sort_by(f32::total_cmp);
+            self.input.sort_by(f32::total_cmp);
             let of = |ms: &[f32], part: f32| format!("{:.1}", ms.get((ms.len().saturating_sub(1) as f32 * part) as usize).copied().unwrap_or_default());
             let at = |part| of(&self.ms, part);
             let made = |part| of(&self.frames, part);
             tracing::info!(shown = self.ms.len(), generated = self.generated, a_second = format!("{:.1}", self.ms.len() as f32 / seconds.max(1e-3)),
                 gap_ms_5 = at(0.05), gap_ms_half = at(0.5), gap_ms_95 = at(0.95), gap_ms_99 = at(0.99), late = self.late,
-                made_ms_5 = made(0.05), made_ms_half = made(0.5), made_ms_95 = made(0.95), own_after_ms_half = of(&self.own, 0.5), own_after_ms_95 = of(&self.own, 0.95), "lgx: pictures shown with frame generation");
+                made_ms_5 = made(0.05), made_ms_half = made(0.5), made_ms_95 = made(0.95), own_after_ms_half = of(&self.own, 0.5), own_after_ms_95 = of(&self.own, 0.95),
+                input_ms_half = of(&self.input, 0.5), input_ms_95 = of(&self.input, 0.95), "lgx: pictures shown with frame generation");
             *self = Gaps { last: self.last, made: self.made, ..Gaps::default() };
         }
     }
@@ -271,8 +277,8 @@ impl Paced {
         drop(self.shared.told.wait_timeout_while(line, patience, |line| line.frames.len() >= WAITING));
     }
 
-    pub(super) fn show(&self, pictures: Vec<(Arc<Picture>, f32)>, (start, long): (f32, Duration), made: Made) {
-        self.shared.line().frames.push_back(Frame { pictures, start, long, made, since: Instant::now() });
+    pub(super) fn show(&self, pictures: Vec<(Arc<Picture>, f32)>, (start, long): (f32, Duration), tick: Option<Instant>, made: Made) {
+        self.shared.line().frames.push_back(Frame { pictures, start, long, made, since: Instant::now(), tick });
         self.shared.told.notify_all();
     }
 

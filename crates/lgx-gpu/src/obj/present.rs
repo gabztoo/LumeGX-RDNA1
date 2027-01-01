@@ -416,7 +416,7 @@ impl Presenter {
     /// Copies the first of `shown` (GENERAL, its rectangle or all of it) into the next swapchain image, lays the others
     /// over it and presents it; the point the present's copy reaches on the card.
     /// With `given`, pictures may also be made and shown between the last frame and this one.
-    fn present(&mut self, shown: &[planes::Shown], given: Option<&between::Given>, now: Instant, apart: bool) -> Result<u64, String> {
+    fn present(&mut self, shown: &[planes::Shown], given: Option<&between::Given>, (now, tick): (Instant, Option<Instant>), apart: bool) -> Result<u64, String> {
         let ((image, rect, pq), later) = shown.split_first().ok_or("no plane")?;
         let host = crate::host::vk().ok_or("no card")?;
         let d = &host.dev.raw;
@@ -430,8 +430,11 @@ impl Presenter {
         if self.paced.as_ref().is_some_and(paced::Paced::stale) || resized(self.made_for, client_size(self.hwnd)) {
             self.recreate()?;
         }
+        // (A frame that waits here for the screen could have begun later by it.)
+        let held = Instant::now();
         if let Some(paced) = &self.paced {
             paced.room(ROOM_PATIENCE);
+            crate::late::slept(held.elapsed());
         }
         let (step, moments, start, long) = if self.paced.is_some() {
             self.between.ready(image, rect.is_none_or(|r| whole(r, image.extent)) && !*pq && !self.swap.hdr10(), given, now)
@@ -441,7 +444,14 @@ impl Presenter {
         // Only a moment of 1 is the title's own picture.
         let generated = moments.len() - usize::from(moments.last() == Some(&1.0));
         // Drawn straight into the swapchain, or kept until their time.
-        let bb = if self.paced.is_some() { None } else { Some(self.backbuffer()?) };
+        let bb = if self.paced.is_some() {
+            None
+        } else {
+            let held = Instant::now();
+            let bb = self.backbuffer()?;
+            crate::late::slept(held.elapsed());
+            Some(bb)
+        };
         let pictures = if bb.is_none() { self.free_pictures(moments.len())? } else { Vec::new() };
         let drawn: Vec<(vk::Image, vk::ImageView)> = bb.iter().map(|b| (b.image, b.view)).chain(pictures.iter().map(|p| (p.image, p.view))).collect();
         if let Some(t) = sample {
@@ -576,7 +586,7 @@ impl Presenter {
                 if step.is_some_and(|s| s.shows()) {
                     self.between.extra(pictures.len() - 1);
                 }
-                paced.show(pictures.into_iter().zip(moments).skip(lost).collect(), (start, long), match &self.beside {
+                paced.show(pictures.into_iter().zip(moments).skip(lost).collect(), (start, long), tick, match &self.beside {
                     Some(beside) if beside.sent == point => (beside.timeline.clone(), point),
                     _ => (self.timeline.clone(), point),
                 });
@@ -681,14 +691,14 @@ pub(crate) extern "system" fn present_x(this: This, count: u32, planes: *const P
     if let Some(t) = before {
         AUTHORIZE_US.fetch_add(t.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
     }
-    let now = Instant::now();
+    let (now, tick) = (Instant::now(), crate::late::tick());
     let apart = planes.len() > 1;
     let shown = shown(planes);
     if let Some((image, ..)) = shown.first() {
         crate::tex::image::presents(image.extent.width, image.extent.height);
     }
     let given = between::taken();
-    let present: Box<dyn FnOnce() + Send> = Box::new(move || show(token, &shown, given.as_ref(), now, apart));
+    let present: Box<dyn FnOnce() + Send> = Box::new(move || show(token, &shown, given.as_ref(), (now, tick), apart));
     match super::host() {
         Ok(host) => host.present(super::queue::host_index(this), present),
         Err(_) => present(),
@@ -697,9 +707,9 @@ pub(crate) extern "system" fn present_x(this: This, count: u32, planes: *const P
 }
 
 /// Runs a present in its turn: shows `planes`, then tells the pacing and the counters.
-fn show(token: u64, planes: &[planes::Shown], given: Option<&between::Given>, now: Instant, apart: bool) {
+fn show(token: u64, planes: &[planes::Shown], given: Option<&between::Given>, when: (Instant, Option<Instant>), apart: bool) {
     let point = match planes {
-        [_, ..] => match with_presenter(|p| p.present(planes, given, now, apart)) {
+        [_, ..] => match with_presenter(|p| p.present(planes, given, when, apart)) {
             Some(Ok(point)) => Some(point),
             Some(Err(e)) => {
                 once!(error, "lgx: a present failed: {e}");
@@ -853,7 +863,7 @@ mod tests {
                 }
                 d.queue_submit(*dev.gfx.raw.lock().unwrap(), &[vk::SubmitInfo::default().command_buffers(&work[frame as usize % 5..][..1])], vk::Fence::null()).unwrap();
             }
-            with_presenter(|p| p.present(&[(picture.clone(), None, false), (interface.clone(), None, false)], Some(&given), Instant::now(), true)).expect("a presenter").unwrap();
+            with_presenter(|p| p.present(&[(picture.clone(), None, false), (interface.clone(), None, false)], Some(&given), (Instant::now(), None), true)).expect("a presenter").unwrap();
             // (As a title's frames come: now sooner, now later.)
             let off = Duration::from_millis(off(frame as usize));
             std::thread::sleep((begun + FRAME * (frame + 1) + off).saturating_duration_since(Instant::now()));

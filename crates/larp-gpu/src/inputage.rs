@@ -240,7 +240,7 @@ pub fn frame_posted(token: u64) {
 }
 
 /// The submit thread is at a frame's origin event.
-pub(crate) fn submit_begins() {
+pub fn submit_begins() {
     if let Some(age) = age().as_mut() {
         age.submit_begins();
     }
@@ -259,6 +259,13 @@ pub(crate) fn slept(us: u64) {
 pub(crate) fn presented() {
     let tick = age().as_mut().map_or(0, |age| age.presented(now()));
     PRESENTING.store(tick, Relaxed);
+}
+
+/// As [`presented`], on Vulkan: how long ago the frame's tick began (µs), 0 where it is not known.
+pub fn age_presented() -> u64 {
+    let now = now();
+    let tick = age().as_mut().map_or(0, |age| age.presented(now));
+    if tick == 0 { 0 } else { now.saturating_sub(tick) }
 }
 
 /// The present's own list went to the card as submission `flown`.
@@ -389,7 +396,7 @@ fn text(window: &mut Window, cap: u32, generation: &str) -> Option<String> {
 }
 
 /// With the frame-rate line, every 5 s: the line when it is time for one.
-pub(crate) fn line() {
+pub fn line() {
     static LAST: Mutex<Option<Instant>> = Mutex::new(None);
     {
         let mut last = LAST.lock().unwrap_or_else(PoisonError::into_inner);

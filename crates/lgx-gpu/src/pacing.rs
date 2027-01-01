@@ -302,6 +302,7 @@ impl Pacing {
             st.present_tick = Some(tick);
             tick
         };
+        crate::late::slept(Duration::from_nanos(tick.saturating_sub(now)));
         self.clock.sleep_until(tick);
         tick
     }
@@ -457,6 +458,7 @@ pub(crate) fn wait(p: &Pacing, kind: u32, timeout_ms: u32, flags: u32, token: *m
         ORIGIN => {
             let (hr, t) = p.origin(timeout_ms, flags);
             if hr == S_OK {
+                crate::late::begins();
                 // SAFETY: checked non-null; the title passes its token slot.
                 unsafe { token.write(t) };
             }

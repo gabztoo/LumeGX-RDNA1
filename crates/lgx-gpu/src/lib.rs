@@ -18,6 +18,7 @@ pub mod hook;
 pub mod host;
 pub mod mem;
 pub mod obj;
+pub mod late;
 pub mod pacing;
 pub mod pso;
 pub mod rec;
