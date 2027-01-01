@@ -1,0 +1,52 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+#extension GL_EXT_nonuniform_qualifier : require
+#extension GL_EXT_scalar_block_layout : require
+layout(local_size_x = 64) in;
+// The buffers of the slots as constants, by the title's view (set 0) and by the plain half (set 1), and as storage.
+layout(set = 0, binding = 0, scalar) uniform Strided { uint w[1 << 20]; } strided[];
+layout(set = 1, binding = 0, scalar) uniform Plain { uint w[1 << 20]; } plain[];
+layout(set = 1, binding = 0, scalar) readonly buffer Stored { uint w[]; } stored[];
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer Words { uint w[]; };
+layout(push_constant) uniform P { uvec2 dst; uint slot; uint reads; } p;
+void main() {
+    Words o = Words(p.dst);
+    uint lane = gl_LocalInvocationIndex, s = p.slot;
+    // The places to read come first in the output: every way to read one has a column behind them.
+    for (uint k = 0; k < p.reads; k++) {
+        uint at = o.w[k], n = p.reads;
+        uint one = plain[s].w[at], view = strided[s].w[at], kept = stored[s].w[at];
+        uvec4 four = uvec4(plain[s].w[at], plain[s].w[at + 1], plain[s].w[at + 2], plain[s].w[at + 3]);
+        // (Each lane its own place, so that the driver cannot take a scalar load.)
+        uint own = plain[s].w[at + lane];
+        if (lane == 0) {
+            o.w[n + k] = one;
+            o.w[2 * n + k] = four.x;
+            o.w[3 * n + k] = four.w;
+            o.w[4 * n + k] = kept;
+            o.w[5 * n + k] = view;
+        }
+        // (The slot chosen by a word from memory, as the title's programs do it, and one said to differ between lanes.)
+        uint chosen = o.w[lane % n] < 1u << 30 ? s : 0;
+        uint by_word = plain[chosen].w[at], by_lane = plain[nonuniformEXT(chosen)].w[at];
+        if (lane == 63) {
+            o.w[6 * n + k] = own;
+            o.w[7 * n + k] = by_word;
+            o.w[8 * n + k] = by_lane;
+        }
+    }
+    // A search that ends at the first zero, as the title's search for a shadow cascade; never more than 1,000 steps.
+    uint i = 0;
+    while (i < 1000 && plain[s].w[300 + 4 * i] != 0) {
+        i++;
+    }
+    uint j = 0, chosen = o.w[lane % p.reads] < 1u << 30 ? s : 0;
+    while (j < 1000 && plain[chosen].w[300 + 4 * j] != 0) {
+        j++;
+    }
+    if (lane == 0) {
+        o.w[9 * p.reads] = i;
+        o.w[9 * p.reads + 1] = j;
+    }
+}

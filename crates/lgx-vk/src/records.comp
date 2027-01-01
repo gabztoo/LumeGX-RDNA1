@@ -1,0 +1,91 @@
+#version 460
+// Capped copies of indirect argument records (records.rs, whose constants and model these are): one thread a row.
+// After a change: glslc --target-env=vulkan1.3 -O -o records.spv records.comp, and SOURCE in records.rs.
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+layout(local_size_x = 64) in;
+
+struct Row {
+    uvec2 src;
+    uvec2 count;
+    uint index;
+    uint kind;
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer Words { uint w[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Table {
+    uint groups[3];
+    uint rows;
+    Row row[];
+};
+layout(push_constant) uniform Push {
+    Table table;
+    Words dst;
+    Words budget;
+    Words stats;
+    uint most_x;
+} p;
+
+const uint DRAW = 0, RECTS = 1, INDEXED = 2, DISPATCH = 3, MESH = 4;
+const uint WORDS = 5;
+const uint MOST_VERTICES = 1u << 23;
+const uint MOST_DRAWN = 1u << 26;
+const uint MOST_SIDE = 65535;
+const uint MOST_GROUPS = 1u << 20;
+const uint BUDGET = 1u << 19;
+const uint STAT_WORDS = 12, RUN = 0, OVER = 1, SPENT = 2, LAST = 3;
+
+void main() {
+    uint k = gl_GlobalInvocationID.x;
+    if (k >= p.table.rows) {
+        return;
+    }
+    Row r = p.table.row[k];
+    uint w[WORDS] = uint[WORDS](0, 0, 0, 0, 0);
+    if (r.count == uvec2(0) || r.index < Words(r.count).w[0]) {
+        uint n = r.kind <= RECTS ? 4 : r.kind == INDEXED ? 5 : 3;
+        for (uint i = 0; i < n; i++) {
+            w[i] = Words(r.src).w[i];
+        }
+    }
+    uint given[WORDS] = w;
+    uint cost = 0;
+    bool over = false;
+    if (r.kind <= INDEXED) {
+        over = w[0] >= MOST_VERTICES || (w[0] != 0 && w[1] > MOST_DRAWN / w[0]);
+        if (r.kind == RECTS) {
+            w[0] = w[0] / 3 * 3;
+        }
+        cost = over ? 0 : (w[0] * w[1] + 255) >> 8;
+        if (r.kind == RECTS) {
+            w[0] *= 2;
+        }
+    } else if (r.kind == DISPATCH) {
+        if (w[0] != 0 && w[1] != 0 && w[2] != 0) {
+            over = w[0] > p.most_x || w[1] > MOST_SIDE || w[2] > MOST_SIDE || w[1] * w[2] > MOST_GROUPS / w[0];
+            cost = over ? 0 : (w[0] * w[1] * w[2] + 3) >> 2;
+        }
+    } else {
+        over = w[0] > MOST_SIDE;
+        w[1] = 1;
+        w[2] = 1;
+        cost = over ? 0 : (w[0] + 1) >> 1;
+    }
+    // (no wrap: a cost is at most half the budget)
+    bool spent = cost != 0 && atomicAdd(p.budget.w[0], cost) > BUDGET - cost;
+    bool runs = cost != 0 && !spent;
+    for (uint i = 0; i < WORDS; i++) {
+        p.dst.w[k * WORDS + i] = runs ? w[i] : 0;
+    }
+    uint s = r.kind * STAT_WORDS;
+    if (runs) {
+        atomicAdd(p.stats.w[s + RUN], 1);
+    }
+    if (over || spent) {
+        atomicAdd(p.stats.w[s + (over ? OVER : SPENT)], 1);
+        p.stats.w[s + LAST] = r.src.x;
+        p.stats.w[s + LAST + 1] = r.src.y;
+        for (uint i = 0; i < WORDS; i++) {
+            p.stats.w[s + LAST + 2 + i] = given[i];
+        }
+    }
+}

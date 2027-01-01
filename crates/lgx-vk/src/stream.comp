@@ -1,0 +1,133 @@
+#version 460
+// Places of mesh dispatches in the stream (stream.rs, whose constants and model these are): one thread a row, one group.
+// After a change: glslc --target-env=vulkan1.3 -O -o stream.spv stream.comp, the same with -DLONG -o stream-long.spv, and
+// SOURCE in stream.rs. LONG: for four times the rows, summed in two steps, and what 128 of them asked for is noted.
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+#ifdef LONG
+layout(local_size_x = 512) in;
+#else
+layout(local_size_x = 128) in;
+#endif
+
+struct Row {
+    uvec2 src;
+    uvec2 count;
+    uint index;
+    uint vertices;
+    uint units;
+    uint pad;
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer Words { uint w[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Table {
+    uint rows;
+    uint pad[3];
+    Row row[];
+};
+layout(push_constant) uniform Push {
+    Table table;
+    Words dst;
+    Words stats;
+    uint room;
+#ifdef LONG
+    uint kind;
+#endif
+} p;
+
+const uint WORDS = 9;
+const uint MOST_GROUPS = 65535;
+const uint RUN = 0, OVER = 1, LEFT = 2, MOST = 3;
+
+shared uint want[gl_WorkGroupSize.x];
+#ifdef LONG
+const uint BLOCK = 32, NOTED = 128, KINDS_AT = 4;
+shared uint blocks[gl_WorkGroupSize.x / BLOCK];
+
+// What the rows before row `k` want, or more than the room.
+uint before(uint k, uint rows) {
+    uint inner = 0;
+    for (uint i = k / BLOCK * BLOCK; i < k; i++) {
+        inner += want[i];
+    }
+    if (k % BLOCK == BLOCK - 1) {
+        blocks[k / BLOCK] = inner + want[k];
+    }
+    barrier();
+    uint outer = 0;
+    for (uint j = 0; j < k / BLOCK; j++) {
+        outer = min(outer + blocks[j], p.room + 1);
+    }
+    // (Only batches this long say what a longer one would ask for.)
+    if (k < gl_WorkGroupSize.x / NOTED && rows >= NOTED) {
+        uint all = 0;
+        for (uint j = 0; j < NOTED / BLOCK; j++) {
+            all += blocks[k * (NOTED / BLOCK) + j];
+        }
+        atomicMax(p.stats.w[KINDS_AT + p.kind], all);
+    }
+    return outer + inner;
+}
+#endif
+
+void main() {
+    uint k = gl_LocalInvocationIndex;
+    bool there = k < p.table.rows;
+    uint groups = 0, units = 1, vertices = 0;
+    bool over = false;
+    if (there) {
+        Row r = p.table.row[k];
+        units = r.units;
+        vertices = r.vertices;
+        if (r.count == uvec2(0) || r.index < Words(r.count).w[0]) {
+            groups = Words(r.src).w[0];
+        }
+        over = groups > MOST_GROUPS;
+        if (over) {
+            groups = 0;
+        }
+    }
+    // One group more than asked: the first begins at a multiple of its own size.
+    want[k] = groups == 0 ? 0 : min((groups + 1) * units, p.room + 1);
+    barrier();
+#ifdef LONG
+    uint start = before(k, p.table.rows);
+    if (!there) {
+        return;
+    }
+#else
+    if (!there) {
+        return;
+    }
+    uint start = 0;
+    for (uint i = 0; i < k; i++) {
+        start += want[i];
+    }
+#endif
+    uint end = start + want[k];
+    bool left = groups != 0 && end > p.room;
+    uint first = (start + units - 1) / units;
+    if (left) {
+        groups = 0;
+    }
+    uint live = groups == 0 ? 0 : 1;
+    uint o = k * WORDS;
+    p.dst.w[o] = groups;
+    p.dst.w[o + 1] = live;
+    p.dst.w[o + 2] = live;
+    p.dst.w[o + 3] = vertices * live;
+    p.dst.w[o + 4] = groups;
+    p.dst.w[o + 5] = 0;
+    p.dst.w[o + 6] = first;
+    p.dst.w[o + 7] = first;
+    p.dst.w[o + 8] = 0;
+    if (live != 0) {
+        atomicAdd(p.stats.w[RUN], 1);
+        atomicMax(p.stats.w[MOST], end);
+    }
+    if (over) {
+        atomicAdd(p.stats.w[OVER], 1);
+    }
+    if (left) {
+        atomicAdd(p.stats.w[LEFT], 1);
+    }
+}
