@@ -39,6 +39,12 @@ type Bound = (&'static str, u8, u32, View);
 /// unordered view of a 16-bit float RGBA texture). Its twin `CS_ApplyCombinedDeferredAddFogMod` binds the same.
 const COMBINE: &str = "577248728544d74b";
 const COMBINE_FOG_MOD: &str = "e9f044cc2135ac16";
+
+/// Whether a use of program `hash` is looked at here, or followed by a pass of ours, with some setting.
+pub(crate) fn touches(hash: &str) -> bool {
+    combines(hash) || [GATHER, RAY_MISS, SPATIAL_FILTER, PARTICLE_LIGHT].contains(&hash) || PROBES.contains(&hash)
+}
+
 fn combines(hash: &str) -> bool {
     hash == COMBINE || hash == COMBINE_FOG_MOD
 }

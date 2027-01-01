@@ -157,6 +157,8 @@ pub(crate) struct Shadow {
     /// Of an uploaded one: its place there (`crate::uppack`), which what names the copy holds with its
     /// buffer ([`Shadow::shown`]).
     place: Option<Arc<crate::uppack::Hold>>,
+    /// Of an uploaded or a taken one that lies at its own address (`crate::cardspace`): what holds that.
+    at_home: Option<crate::cardspace::Held>,
 }
 
 /// The host heap a copy's buffer is placed in, from [`LEAD`] to its end,
@@ -1899,6 +1901,12 @@ impl Shadow {
         true
     }
 
+    /// Whether it is a buffer object's copy ([`Shadow::open_upload`] may have it).
+    #[cfg(not(feature = "diagnostics"))]
+    pub(crate) fn uploads(&self) -> bool {
+        self.uploaded.is_some()
+    }
+
     #[cfg(not(feature = "diagnostics"))]
     pub(crate) fn open_upload(&self) -> Option<&Arc<crate::bufobj::Object>> {
         self.uploaded.as_ref().filter(|object| object.lock_open())
@@ -2002,6 +2010,22 @@ impl Shadow {
         self.owned
     }
 
+    /// Whether a use through a view that holds the copy asks nothing of a list, with one host queue: the view is let go only
+    /// when no list that may name it is left (`crate::descriptor::stage`, "The order of lists"), its bytes come without the
+    /// list's doing, and there is no other queue's work to put it in order with. `written`: programs may write through it.
+    pub(crate) fn asks_nothing(&self, written: bool) -> bool {
+        if !self.owned || self.fed || self.window || self.readback.is_some() {
+            return false;
+        }
+        if written {
+            // (What is declared of a write is for the processor's reading back, for bytes owed, for pieces, and for an
+            // object's leaving its class: none of it here.)
+            // (Bytes are owed to a copy from its making alone, where there was no upload memory for them.)
+            return self.taken && !self.pieces && (self.at_home.is_some() || owed() == 0);
+        }
+        self.uploaded.as_ref().is_none_or(|object| object.rests())
+    }
+
     /// An ask of `list` for `asked` bytes at `address` (by `ask`) of a copy
     /// whose card buffer is the layer's ([`Shadow::only_held`]): nothing to
     /// bring up to date; the copy, and with it its buffer, lives until the
@@ -2096,7 +2120,7 @@ impl Shadow {
         let mut shadow = Shadow::placed_for_test(buffer, start, len);
         shadow.gpu += base;
         (shadow.base, shadow.fed) = (base, true);
-        buffers_mut().insert((start, 0), Entry { end: start + len, shadow: Some(Arc::new(shadow)), taken: false, upload: false, object: None });
+        buffers_mut().insert((start, 0), Entry { end: start + len, shadow: Some(Arc::new(shadow)), taken: false, upload: false, object: None, closed: AtomicU64::new(0) });
     }
 
     /// As [`Self::for_test`], a copy the card owns, with its place on the card.
@@ -2150,6 +2174,7 @@ impl Shadow {
             base: 0,
             packed: None,
             place: None,
+            at_home: None,
         }
     }
 
@@ -2212,6 +2237,13 @@ impl Shadow {
         let taken = !window && crate::regions::in_taken(start as usize, len as usize);
         let readback = if taken { crate::copyback::readbacks::of(start as usize, len as usize) } else { None };
         let (mut slab, mut base, mut packed) = (None, 0, None);
+        // At its own address (`crate::cardspace`), as the title's uploaded objects.
+        let mut at_home = None;
+        let pooled = pooled.or_else(|| {
+            let (buffer, at, held) = (taken && readback.is_none()).then(|| crate::cardspace::hold_written(start, len)).flatten()?;
+            (base, packed, at_home) = (at, Some((at + len).next_multiple_of(256) - at), Some(held));
+            Some(buffer)
+        });
         let pooled = pooled.or_else(|| {
             // (The CPU's reading back goes by offsets from the buffer's start.)
             let place = crate::ownedslab::place(len, !window && readback.is_none())?;
@@ -2247,6 +2279,7 @@ impl Shadow {
         shadow.window = window;
         shadow.owned = true;
         shadow.slab = slab;
+        shadow.at_home = at_home;
         (shadow.base, shadow.packed) = (base, packed);
         shadow.taken = taken;
         let size = shadow.room(start);
@@ -2325,7 +2358,7 @@ impl Shadow {
     /// Whether the copy's bytes can be had in a buffer on another element
     /// grid ([`Shadow::on_element`]): the fed heap.
     pub(crate) fn has_grids(&self) -> bool {
-        self.lines.is_some()
+        self.lines.is_some() || self.at_home.is_some()
     }
 
     /// A host buffer showing the copy's bytes in which title address
@@ -2362,6 +2395,10 @@ impl Shadow {
     /// its elements are left null. Unordered views off an element are not
     /// made here at all (`crate::descriptor::host` `buffer_uav`).
     pub(crate) fn on_element(&self, address: u64, element: u64) -> Option<(ID3D12Resource, u64, u64)> {
+        if let Some(held) = &self.at_home {
+            let (buffer, at) = held.on_grid(address, element)?;
+            return Some((buffer, at, at + self.room(address)));
+        }
         let lines = self.lines.as_ref()?;
         let offset = address.checked_sub(self.start)?;
         let from = grid_start(offset, element, LEAD)?;
@@ -2429,6 +2466,14 @@ impl Shadow {
     /// old copy's, for a caller whose upload goes ahead of every use.
     fn uploaded_copy(object: Arc<crate::bufobj::Object>, zeroed: bool) -> Option<Shadow> {
         let (start, len) = (object.start as u64, object.len as u64);
+        if let Some((buffer, base, held)) = crate::cardspace::hold(start, len) {
+            let mut shadow = Shadow::in_buffer(object, buffer, base);
+            // (To its last 256 bytes, as one packed with others.)
+            shadow.packed = Some((base + len).next_multiple_of(256) - base);
+            shadow.at_home = Some(held);
+            UPLOADED_LIVE[1].fetch_add(shadow.room(start), Ordering::Relaxed);
+            return Some(shadow);
+        }
         // Packed with others (`crate::uppack`).
         // (Asked for at each use while there is none: by the rule.)
         let (buffer, base, part) = match crate::uppack::copy(len, zeroed) {
@@ -2442,6 +2487,15 @@ impl Shadow {
         if part.is_none() {
             crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));
         }
+        let mut shadow = Shadow::in_buffer(object, buffer, base);
+        (shadow.packed, shadow.place) = part.map_or((None, None), |(room, place)| (Some(room), Some(place)));
+        UPLOADED_LIVE[1].fetch_add(shadow.room(start), Ordering::Relaxed);
+        Some(shadow)
+    }
+
+    /// The copy of `object` that begins `base` bytes into `buffer`.
+    fn in_buffer(object: Arc<crate::bufobj::Object>, buffer: ID3D12Resource, base: u64) -> Shadow {
+        let (start, len) = (object.start as u64, object.len as u64);
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() } + base;
         let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len);
@@ -2449,10 +2503,8 @@ impl Shadow {
         shadow.owned = true;
         shadow.uploaded = Some(object);
         shadow.base = base;
-        (shadow.packed, shadow.place) = part.map_or((None, None), |(room, place)| (Some(room), Some(place)));
         UPLOADED_LIVE[0].fetch_add(1, Ordering::Relaxed);
-        UPLOADED_LIVE[1].fetch_add(shadow.room(start), Ordering::Relaxed);
-        Some(shadow)
+        shadow
     }
 
     /// `[address, address + len)` cut to the buffer, as offsets in the copy.
@@ -3638,6 +3690,8 @@ struct Entry {
     /// the class its copy is [`Shadow::uploaded_copy`], made at its first
     /// use; once it has left the class, a mirrored copy.
     object: Option<Arc<crate::bufobj::Object>>,
+    /// Write locks on the object that closed with no copy there. (Under the table's lock, read or write.)
+    closed: AtomicU64,
 }
 
 /// Title buffers by (start address, resource), with their copy once made.
@@ -3872,7 +3926,7 @@ fn insert(resource: usize, start: u64, len: u64, class: Registered) {
             Registered::Taken(data) => (true, data, None),
             Registered::Uploaded(object) => (false, false, Some(object)),
         };
-        if let Some(old) = map.insert((start, resource), Entry { end, shadow: None, taken, upload, object }) {
+        if let Some(old) = map.insert((start, resource), Entry { end, shadow: None, taken, upload, object, closed: AtomicU64::new(0) }) {
             told = told.max(old.end);
         }
         // The buffer answers for its range from now on (and the one it
@@ -3930,7 +3984,13 @@ pub(crate) fn object_written(object: &Arc<crate::bufobj::Object>) -> crate::bufo
         let map = buffers();
         map.range((start, 0)..=(start, usize::MAX))
             .find(|(_, e)| e.object.as_ref().is_some_and(|o| Arc::ptr_eq(o, object)))
-            .and_then(|(_, e)| e.shadow.clone())
+            .and_then(|(_, e)| {
+                if e.shadow.is_none() {
+                    // Whoever makes its copy now may have read bytes from before this ([`Seen`]).
+                    e.closed.fetch_add(1, Ordering::Relaxed);
+                }
+                e.shadow.clone()
+            })
             .filter(|s| s.uploaded.is_some())
     };
     match shadow {
@@ -4190,6 +4250,12 @@ fn first_sends(
 ///
 /// False if there was no upload memory: they are owed ([`OWED`]).
 fn owned_upload(shadow: &Arc<Shadow>, why: Upload) -> bool {
+    if let Some(held) = &shadow.at_home {
+        // (One close at a time: of two the later one's bytes stay.)
+        let _closing = shadow.closing.lock().unwrap_or_else(|e| e.into_inner());
+        held.write(crate::entityfront::sent(shadow.start, shadow.len));
+        return true;
+    }
     if matches!(why, Upload::Written) && shadow.readback.is_none() {
         return close_upload(shadow);
     }
@@ -4230,12 +4296,14 @@ fn owned_upload(shadow: &Arc<Shadow>, why: Upload) -> bool {
 /// takes the upload waits until it is read whole ([`Reading`]).
 fn close_upload(shadow: &Arc<Shadow>) -> bool {
     let mut closing = shadow.closing.lock().unwrap_or_else(|e| e.into_inner());
+    // (All of it, but for the one buffer the title says how much is used of.)
+    let len = crate::entityfront::sent(shadow.start, shadow.len);
     let mut made: Option<crate::staging::Made> = None;
     loop {
         let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
-        match sends.staging.cut_from(shadow.len, &mut made) {
+        match sends.staging.cut_from(len, &mut made) {
             Ok(piece) => {
-                let into = queue(&mut sends, piece, shadow, shadow.len);
+                let into = queue(&mut sends, piece, shadow, len);
                 let reader = READING.enter(sends.taken);
                 drop(sends);
                 // (Made for another length: dropped unlocked.)
@@ -4245,7 +4313,7 @@ fn close_upload(shadow: &Arc<Shadow>) -> bool {
                 // SAFETY: the piece's mapping, this upload's alone: its arena is not cut from
                 // again, nor its buffer let go, before the submission that takes it, which
                 // waits for `reader`.
-                fill(shadow, Upload::Written, unsafe { std::slice::from_raw_parts_mut(into, shadow.len as usize) });
+                fill(shadow, Upload::Written, unsafe { std::slice::from_raw_parts_mut(into, len as usize) });
                 drop(reader);
                 if unchanged::counting() {
                     unchanged::count(shadow, &mut closing);
@@ -4408,7 +4476,8 @@ fn fill(shadow: &Shadow, why: Upload, into: &mut [u8]) {
                 if !crate::host::read_title(shadow.start as *const u8, &mut beside) {
                     beside.fill(0);
                 }
-                into.copy_from_slice(&beside);
+                // (The check's sum is of all of it, also where the end stays behind: `crate::entityfront`.)
+                into.copy_from_slice(&beside[..into.len().min(len as usize)]);
                 crate::bufobj::sent(object, why, &beside);
             }
             #[cfg(not(feature = "diagnostics"))]
@@ -4896,6 +4965,10 @@ struct Seen {
     taken: bool,
     object: Option<Arc<crate::bufobj::Object>>,
     in_class: bool,
+    /// [`Entry::closed`]: a copy at its own address has its first bytes before it is stored.
+    closed: Option<u64>,
+    /// Likewise [`Entry::upload`].
+    upload: Option<bool>,
 }
 
 impl Seen {
@@ -4905,12 +4978,16 @@ impl Seen {
             taken: entry.taken,
             object: entry.object.clone(),
             in_class: entry.object.as_ref().is_some_and(|o| o.in_class()),
+            closed: (entry.object.is_some() && crate::cardspace::on()).then(|| entry.closed.load(Ordering::Relaxed)),
+            upload: (entry.taken && crate::cardspace::on()).then_some(entry.upload),
         }
     }
 
     fn holds(&self, entry: &Entry) -> bool {
         entry.end == self.end
             && entry.taken == self.taken
+            && self.upload.is_none_or(|upload| upload == entry.upload)
+            && self.closed.is_none_or(|n| n == entry.closed.load(Ordering::Relaxed))
             && match (&entry.object, &self.object) {
                 (None, None) => true,
                 (Some(now), Some(then)) => Arc::ptr_eq(now, then) && now.in_class() == self.in_class,
@@ -4948,6 +5025,10 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
     // Whether a buffer object's copy is to be made on zeros: its first bytes
     // found no upload memory.
     let mut zeroed = false;
+    // Two copies made at one address would be the same memory: the second maker's first bytes would go over what lists
+    // use already. So one is made at a time, and whoever gets here looks again whether it is there by now.
+    static MAKING_AT_HOME: Mutex<()> = Mutex::new(());
+    let mut making = None;
     'ask: loop {
         // Most asks find the buffer's copy made and its class as it was:
         // under the read lock, which all recording threads share. Else what
@@ -5011,10 +5092,29 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             (key, Seen::of(entry), plan)
         };
         let bytes = seen.end - key.0;
-        // Made with no lock held.
+        if making.is_none() && matches!(plan, Plan::Uploaded(_) | Plan::Owned) && crate::cardspace::on() {
+            making = Some(MAKING_AT_HOME.lock().unwrap_or_else(|e| e.into_inner()));
+            continue 'ask;
+        }
+        // Made with no lock of the table's held.
         let copy = match plan {
-            Plan::Uploaded(object) => Arc::new(Shadow::uploaded_copy(object, zeroed)?),
-            Plan::Owned => Arc::new(Shadow::owned_copy(key.0, bytes, false)?),
+            Plan::Uploaded(object) => {
+                let copy = Shadow::uploaded_copy(object, zeroed)?;
+                // At its own address: its bytes go now, before anybody finds it.
+                if let Some(held) = &copy.at_home {
+                    held.write(copy.len);
+                }
+                Arc::new(copy)
+            }
+            Plan::Owned => {
+                let copy = Shadow::owned_copy(key.0, bytes, false)?;
+                match &copy.at_home {
+                    Some(held) if seen.upload == Some(true) => held.write(copy.len),
+                    Some(held) => held.clear(),
+                    None => {}
+                }
+                Arc::new(copy)
+            }
             Plan::Fed(from, to) => match fed_for(key.0, bytes, from, to) {
                 Some(fed) => fed,
                 None => Arc::new(mirrored(key.0, bytes)?),
@@ -5058,7 +5158,8 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             // buffer object: their bytes go up once, ahead of the next
             // submission, queued before another thread can find the copy
             // ([`first_sends`]).
-            let first = copy.uploaded.is_some() || (entry.taken && entry.upload && copy.taken);
+            let first = copy.uploaded.is_some() && copy.at_home.is_none()
+                || (entry.taken && entry.upload && copy.taken && copy.at_home.is_none());
             let sends = if first && !no_memory {
                 match first_sends(copy.sent_bytes(Upload::First), &mut upload) {
                     Ok(sends) => Some(sends),
@@ -5089,7 +5190,7 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             if let Some(rb) = &copy.readback {
                 rb.copy_made(&copy);
             }
-            if first && copy.uploaded.is_none() {
+            if (first || copy.at_home.is_some()) && copy.uploaded.is_none() {
                 entry.upload = false;
             }
             let old = if stale { entry.shadow.take() } else { None };

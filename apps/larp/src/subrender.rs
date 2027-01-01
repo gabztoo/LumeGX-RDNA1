@@ -709,6 +709,11 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
     let most = (BUILT + s.added.len().min(larp_loader::MAX_ADDED)).min(8);
     let logical = larp_gpu::threadpol::usable_processors();
     let var = |name| std::env::var(name).ok();
+    // lgx has been played with the title's five and its async compute alone: another count only where asked.
+    if larp_hle::lgx::on() && var("LARP_SUBRENDER_WORKERS").is_none() && var("LARP_ASYNC_COMPUTE").is_none() {
+        tracing::info!("recording threads: the title's {BUILT} and its async compute (lgx; LARP_SUBRENDER_WORKERS asks for more)");
+        return;
+    }
     let (asked, said) = asked(var("LARP_SUBRENDER_WORKERS").as_deref(), var("LARP_ASYNC_COMPUTE").as_deref(), logical, most);
     for text in said {
         tracing::warn!("recording threads: {text}");

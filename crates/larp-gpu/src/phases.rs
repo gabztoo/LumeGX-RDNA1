@@ -276,6 +276,11 @@ pub(crate) fn title() -> Option<u8> {
     TITLE.get()
 }
 
+/// The render phase whose lists this thread records: the title's own, or that of a written-down stream.
+pub(crate) fn here() -> Option<u8> {
+    title().or_else(|| u8::try_from(NOW.get()).ok())
+}
+
 /// Whether the cycles of recording are kept by phase for [`recorded`].
 static ORDERED: AtomicBool = AtomicBool::new(false);
 /// Cycles the layer's threads recorded lists of a phase, since [`recorded`] took them.

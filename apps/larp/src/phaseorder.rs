@@ -449,8 +449,11 @@ extern "system" fn run(task: usize, context: usize, second: usize) -> u64 {
         LIT.fetch_add(1, Ordering::Relaxed);
     }
     let phase = larp_gpu::phases::begin(id as u32);
+    // (The driver's part of the lighting is another thread's: `LARP_NATIVE_CARRY`.)
+    let carried = larp_gpu::carry::phase(id as u32);
     let before = cycles();
     let result = original(task, context, second);
+    drop(carried);
     let took = cycles().saturating_sub(before);
     drop(phase);
     // What was recorded of the phase since it last ended: the lists of the frame before, as those

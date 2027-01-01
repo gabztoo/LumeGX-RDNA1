@@ -1,4 +1,4 @@
-//! `LARP_RT_HIT_LOOPS` (`0`: off): the title's loops over the materials of ray-traced hits, left out
+//! `LARP_RT_HIT_LOOPS` (`0`: off, `1`: without the light cache's): the title's loops over the materials of ray-traced hits, left out
 //! where the shading of hits is ([`crate::pipeline`], `CS_RaytracingResolve_*`).
 //!
 //! The reflections (0x143594A70, once for each of two kinds of hits) and the screen probes
@@ -8,7 +8,9 @@
 //! recorded. The title has a way past each loop, for no material at all, and is sent down it: the
 //! passes behind (the misses', the screen's) set all they use themselves and still run.
 //!
-//! The loops of the title's light cache (0x143575930, 0x14357B990, 0x143582A00) stay.
+//! The title's light cache has three more of them (0x143575930, 0x14357B990, 0x143582A00), over the same
+//! materials and with the same test for none. What stands before and behind each loop (the bindings, the
+//! work of the lists, the misses) still runs.
 //!
 //! The idea and the two places are as in ReVIctory (`nort_prune.rs`, GPL-3.0); the code is our own.
 
@@ -20,6 +22,11 @@ pub static LEFT_OUT: AtomicU8 = AtomicU8::new(0);
 /// Whether they may be: unless `LARP_RT_HIT_LOOPS=0`.
 pub fn asked() -> bool {
     !std::env::var("LARP_RT_HIT_LOOPS").is_ok_and(|v| v.trim() == "0")
+}
+
+/// Whether the light cache's three are to be passed by with the others: unless `LARP_RT_HIT_LOOPS` is `1` (or `0`).
+pub fn asked_all() -> bool {
+    std::env::var("LARP_RT_HIT_LOOPS").map_or(true, |v| !matches!(v.trim(), "0" | "1"))
 }
 
 /// Once the host's ray queries are known, before the title records a frame of the world.

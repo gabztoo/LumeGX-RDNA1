@@ -1,10 +1,10 @@
-//! The title's two loops over the materials of ray-traced hits (`larp_gpu::hitloops`), sent down the
+//! The title's loops over the materials of ray-traced hits (`larp_gpu::hitloops`), sent down the
 //! title's own way for no material while that says so.
 
 use std::sync::OnceLock;
 use std::sync::atomic::Ordering::Relaxed;
 
-use larp_hle::hitloops::{LEFT_OUT, asked};
+use larp_hle::hitloops::{LEFT_OUT, asked, asked_all};
 
 /// The title's function for the number of kinds of material and one more.
 static BINS: OnceLock<usize> = OnceLock::new();
@@ -17,6 +17,20 @@ extern "system" fn bins() -> u32 {
     }
     // SAFETY: the function this call named, which takes nothing.
     let title: extern "system" fn() -> u32 = unsafe { std::mem::transmute(*BINS.get().expect("placed before the call is replaced")) };
+    title()
+}
+
+/// The title's function for the number of kinds of material.
+static KINDS: OnceLock<usize> = OnceLock::new();
+
+/// In place of the light cache's question how many kinds there are, asked before each of its three loops:
+/// none, and the loop is passed by.
+extern "system" fn kinds() -> u32 {
+    if LEFT_OUT.load(Relaxed) != 0 {
+        return 0;
+    }
+    // SAFETY: the function these calls named, which takes nothing.
+    let title: extern "system" fn() -> u32 = unsafe { std::mem::transmute(*KINDS.get().expect("placed before the calls are replaced")) };
     title()
 }
 
@@ -36,6 +50,16 @@ pub fn install(blake3_hex: &str, base: usize) {
     if !h.holds(read) {
         tracing::warn!("loops over ray-traced hits' materials: recorded as before: other code at one of the places (LARP_RT_HIT_LOOPS)");
         return;
+    }
+    if asked_all() {
+        if h.cache_holds(read) {
+            let _ = KINDS.set(base + h.kinds.rva);
+            // SAFETY: direct calls of this exact image, compared above, whose function takes nothing; no title code runs yet.
+            let placed = h.cache.iter().filter(|c| unsafe { larp_loader::call_site(base + c.rva, &c.bytes, kinds as *const () as usize) }.is_ok()).count();
+            tracing::info!("loops over ray-traced hits' materials: placed for {placed} of the light cache's 3 (LARP_RT_HIT_LOOPS)");
+        } else {
+            tracing::warn!("loops over ray-traced hits' materials: the light cache's are recorded as before: other code at one of the places");
+        }
     }
     let _ = BINS.set(base + h.bins.rva);
     // SAFETY: a direct call of this exact image, compared above, whose function takes nothing; no title code runs yet.
