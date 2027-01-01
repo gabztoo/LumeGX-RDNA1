@@ -19,10 +19,11 @@
 use std::alloc::Layout;
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard};
 use std::time::Instant;
 
+use super::mixer;
 use super::xasync::{E_INVALIDARG, E_NOTIMPL};
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleModule, hle_export};
@@ -930,9 +931,9 @@ impl Xma {
             return;
         };
         let slot = &self.slots[index as usize];
-        let mut voice = lock(&slot.voice);
+        let mut voice = mixer::lock(&slot.voice);
         let words = {
-            let mut ring = lock(&slot.ring);
+            let mut ring = mixer::lock(&slot.ring);
             context.set_field(2, 26, 6, 0);
             *ring = Taken::default();
             context.snapshot(&ring)
@@ -977,8 +978,8 @@ impl Xma {
         };
         let slot = &self.slots[index as usize];
         let (voice, taken, words) = {
-            let mut voice = lock(&slot.voice);
-            let ring = lock(&slot.ring);
+            let mut voice = mixer::lock(&slot.voice);
+            let ring = mixer::lock(&slot.ring);
             self.mark(index as usize, false);
             (voice.take(), *ring, context.snapshot(&ring))
         };
@@ -1010,7 +1011,7 @@ impl Xma {
         };
         // Only short context snapshots/updates share this lock. The
         // decoder never holds it over decoding or copying output samples.
-        let mut taken = lock(&self.slots[index as usize].ring);
+        let mut taken = mixer::lock(&self.slots[index as usize].ring);
         let size = context.field(0, 22, 5).max(1);
         // The count is the title's: reduced first, so the sum stays small.
         let read = (context.field(9, 0, 5) + blocks % size) % size;
@@ -1028,6 +1029,17 @@ impl Xma {
     /// Fill enabled contexts one block per round, releasing the voice's
     /// lock between blocks. Reuse the worker's list between passes.
     fn pump(&self, busy: &mut Vec<u32>, scratch: &mut Scratch) {
+        self.pump_until(busy, scratch, || false);
+    }
+
+    /// [`Xma::pump`], ended early, and true, after a round in which a voice was enabled or read from
+    /// (`woken`) while others are not full yet: the next pass then lists every voice again. Such a voice
+    /// waited until the listed ones had their whole rings full, long behind a burst of new ones; now it
+    /// waits for a round, of one block a voice at most. The others get their blocks in the same turns as
+    /// before, and what is decoded is the same: a voice's sound depends on its own state alone.
+    ///
+    /// After trustno1-coder's change in Darner (d08434fd) and its form in larp (8444517a).
+    fn pump_until(&self, busy: &mut Vec<u32>, scratch: &mut Scratch, woken: impl Fn() -> bool) -> bool {
         let start = Instant::now();
         // Starvation counts (`health`): how long since the last pass began.
         {
@@ -1068,12 +1080,16 @@ impl Xma {
                 })
             });
             first = false;
+            if !busy.is_empty() && woken() {
+                break;
+            }
         }
         let took = start.elapsed();
         if took.as_millis() >= 4 {
             XMA_COUNTS[1].fetch_add(1, Ordering::Relaxed);
             tracing::debug!(active, ms = took.as_millis(), "slow XMA decoding pass");
         }
+        !busy.is_empty()
     }
 }
 
@@ -1338,7 +1354,8 @@ fn voice_log(xma: &Xma) {
 
 /// Starts the decoding thread on the first enabled voice, and has it fill
 /// rings now: a voice just enabled or read from. The thread runs at
-/// `LARP_XMA_PRIORITY=<-2..2>` (not given: above normal). The GPU's
+/// `LARP_XMA_PRIORITY=<-2..2>` (not given: above normal, and highest where
+/// `LARP_SOUND_HIGH` is in force). The GPU's
 /// helper and submission threads run above normal too
 /// (`LARP_HELPER_PRIORITY=1`), and on a CPU of 8 cores their ten-odd
 /// threads starved the decoder: a voice's output ring ran dry under a
@@ -1347,6 +1364,9 @@ fn voice_log(xma: &Xma) {
 /// rather keeps the decoder out of the way of everything sets 0.
 fn wake_decoder() {
     static DECODER: OnceLock<std::thread::Thread> = OnceLock::new();
+    /// A voice was enabled or read from since the pass under way began.
+    static WOKEN: AtomicBool = AtomicBool::new(false);
+    WOKEN.store(true, Ordering::Release);
     DECODER
         .get_or_init(|| {
             let priority = std::env::var("LARP_XMA_PRIORITY")
@@ -1370,10 +1390,14 @@ fn wake_decoder() {
                     let mut busy = Vec::new();
                     let keep = larp_core::switch::on_or("LARP_XMA_SCRATCH", XMA_SCRATCH_DEFAULT);
                     let mut scratch = Scratch { keep, ..Scratch::default() };
+                    let ends_early = larp_core::switch::on_or("LARP_XMA_WOKEN", true);
                     loop {
+                        WOKEN.swap(false, Ordering::AcqRel);
                         #[cfg(feature = "diagnostics")]
                         voice_log(&xma());
-                        xma().pump(&mut busy, &mut scratch);
+                        if xma().pump_until(&mut busy, &mut scratch, || ends_early && WOKEN.load(Ordering::Acquire)) {
+                            continue;
+                        }
                         // A 256-byte output block lasts 2.7 ms at 48 kHz mono.
                         std::thread::park_timeout(std::time::Duration::from_millis(2));
                     }
@@ -1424,7 +1448,8 @@ static XMA_COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 /// The audio path's starvation counts of the frame-rate window just ended, for the line
 /// `larp_gpu::threadpol` says with it (`LARP_FRAME_THREADS`): the title's DSP commands
 /// (their time, the longest, those over 5 ms), who computed the echoes' parts, the XMA decoder's
-/// passes, the packets, and the longest waits for a sound thread.
+/// passes, the packets, the longest waits for a sound thread, and the title's mixer
+/// ([`mixer::take`]).
 pub fn health() -> String {
     let (calls, ms, max, long) = super::dsp::take_counts();
     let echo = super::dsp::take_parts();
@@ -1433,8 +1458,9 @@ pub fn health() -> String {
     let waited_long = super::sound::take_late();
     let [passes, slow, late, emptied, gap] = std::array::from_fn(|i| XMA_COUNTS[i].swap(0, Ordering::Relaxed));
     format!(
-        "dsp commands {calls} in {ms:.0} ms (longest {max:.1} ms, {long} over 5 ms){echo}; xma passes {passes}, slow(>=4 ms) {slow}, late(>10 ms gap) {late}, longest gap {:.1} ms, rings the game emptied (usual) {emptied}; opus packets {packets} in {opus_ms:.0} ms (longest {opus_max:.1} ms), waited over 100 ms {waited_long}; longest wait for a sound thread: echo {echo_wait:.1} ms, opus {opus_wait:.1} ms",
-        gap as f64 / 1e3
+        "dsp commands {calls} in {ms:.0} ms (longest {max:.1} ms, {long} over 5 ms){echo}; xma passes {passes}, slow(>=4 ms) {slow}, late(>10 ms gap) {late}, longest gap {:.1} ms, rings the game emptied (usual) {emptied}; opus packets {packets} in {opus_ms:.0} ms (longest {opus_max:.1} ms), waited over 100 ms {waited_long}; longest wait for a sound thread: echo {echo_wait:.1} ms, opus {opus_wait:.1} ms; {}",
+        gap as f64 / 1e3,
+        mixer::take()
     )
 }
 
@@ -1724,7 +1750,7 @@ mod tests {
     #[test]
     fn the_health_line_has_its_counts() {
         let line = health();
-        for words in ["dsp commands ", "xma passes ", "slow(>=4 ms) ", "late(>10 ms gap) ", "longest gap ", "rings the game emptied (usual) ", "opus packets ", "waited over 100 ms ", "longest wait for a sound thread: echo "] {
+        for words in ["dsp commands ", "xma passes ", "slow(>=4 ms) ", "late(>10 ms gap) ", "longest gap ", "rings the game emptied (usual) ", "opus packets ", "waited over 100 ms ", "longest wait for a sound thread: echo ", "mixer: ", " short at the output, ", "waited for our locks "] {
             assert!(line.contains(words), "{words:?} in {line}");
         }
     }
@@ -2066,6 +2092,70 @@ mod tests {
         worker.join().unwrap();
         outputs.into_iter().for_each(|p| ApuFree(p));
         assert_eq!(first, Some(SAMPLES_PER_BLOCK), "one voice filled before the next got a turn");
+    }
+
+    /// `voices` with four blocks of sound each (different ones in each) and rings of four, and the rings.
+    fn voices_with_empty_rings(words: &mut [u32], voices: u32) -> (Xma, Vec<*mut c_void>) {
+        let state = Xma::new(words.as_mut_ptr() as usize, (0..voices).map(|_| Slot::default()).collect(), true);
+        let rings = (0..voices).map(|i| {
+            let (mut output, mut apu) = (std::ptr::null_mut(), 0);
+            assert_eq!(ApuAlloc(&mut output, &mut apu, 4 * BLOCK_BYTES as u32, 256, 2), S_OK);
+            let context = state.context(i).unwrap();
+            context.set(0, 4 << 22);
+            context.set(1, 1 << 31);
+            context.set(7, apu);
+            output
+        });
+        let rings = rings.collect();
+        (state, rings)
+    }
+
+    fn install(state: &Xma, index: u32) {
+        let mut voice = queued_voice(4);
+        voice.pcm.iter_mut().enumerate().for_each(|(n, sample)| *sample = n as i16 + 1_000 * index as i16);
+        *lock(&state.slots[index as usize].voice) = Some(voice);
+        state.mark(index as usize, true);
+    }
+
+    /// A voice enabled while others are being filled has its block a round after, not once their rings
+    /// are full, and in the end every ring holds what it does without that.
+    #[test]
+    fn xma_a_voice_woken_during_a_pass_is_in_the_next_round() {
+        let _serial = lock(&CONTEXT_TESTS);
+        let mut heard = Vec::new();
+        for ends_early in [false, true] {
+            let mut words = [0u32; 48];
+            let (state, rings) = voices_with_empty_rings(&mut words, 3);
+            install(&state, 0);
+            install(&state, 1);
+            let blocks = || [0, 1, 2].map(|i| lock(&state.slots[i].voice).as_ref().map_or(0, |v| v.trace.produced / SAMPLES_PER_BLOCK));
+            let rounds = std::cell::RefCell::new(Vec::new());
+            // The third voice comes in the first round; the mixer goes on waking the decoder all the time.
+            let woken = || {
+                rounds.borrow_mut().push(blocks());
+                if rounds.borrow().len() == 1 {
+                    install(&state, 2);
+                }
+                ends_early
+            };
+            let (mut busy, mut scratch) = (Vec::new(), Scratch::default());
+            let mut passes = 1;
+            while state.pump_until(&mut busy, &mut scratch, woken) {
+                passes += 1;
+                assert!(passes < 50, "it never ends");
+            }
+            // (Without it the third is left to the next pass.)
+            if !ends_early {
+                assert_eq!(blocks(), [4, 4, 0]);
+                assert!(!state.pump_until(&mut busy, &mut scratch, || false));
+            }
+            assert_eq!(blocks(), [4, 4, 4]);
+            assert_eq!(rounds.borrow()[..2], if ends_early { [[1, 1, 0], [2, 2, 1]] } else { [[1, 1, 0], [2, 2, 0]] });
+            // SAFETY: four blocks were allocated for each.
+            heard.push(rings.iter().map(|&p| unsafe { std::slice::from_raw_parts(p.cast::<u8>(), 4 * BLOCK_BYTES) }.to_vec()).collect::<Vec<_>>());
+            rings.into_iter().for_each(|p| ApuFree(p));
+        }
+        assert!(heard[0] == heard[1] && heard[0][2][2..4] == 2_001i16.to_le_bytes());
     }
 
     /// Passes by the mask start with the installed voices of a scan, in the
