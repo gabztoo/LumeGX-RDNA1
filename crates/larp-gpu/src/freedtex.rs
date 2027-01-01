@@ -8,7 +8,10 @@
 //!
 //! * the view slot that held it last, noted as the slot takes something else,
 //! * the title's command list that named it last, noted as the list is reset
-//!   (all its submissions are done then), with its submission,
+//!   (all its submissions are done then), with its submission: kept with the
+//!   texture ([`LastList`]) and written here once, when its owner lets it go,
+//!   which is after every list that named it (they hold it). `LARP_FREED_LISTS=0`:
+//!   written here for each texture at each reset, some 2 ms a frame in a city,
 //! * when its owner let it go.
 //!
 //! Each with the frame and the submissions started and finished then. Nothing
@@ -90,6 +93,16 @@ impl Book {
             self.sent.pop_first();
         }
         self.sent.insert(list, submission);
+    }
+
+    /// `let_go` of the texture `number`; `slot`, `list`: the last of each it had, where it knows.
+    fn owner(&mut self, number: u64, slot: Option<(u32, When)>, list: Option<(u64, u64, When)>, when: When) {
+        let row = self.row(number);
+        row.let_go = Some(when);
+        row.slot = slot.or(row.slot);
+        // (Another owner of the same texture may have told of a later one.)
+        let age = |l: &(u64, u64, When)| (l.2.frame, l.2.started, l.2.finished);
+        row.list = row.list.into_iter().chain(list).max_by_key(age);
     }
 
     fn reset(&mut self, list: u64, textures: impl Iterator<Item = u64>, when: When) {
@@ -196,16 +209,14 @@ pub(crate) fn slot_let_go(slot: u32, old: &ID3D12Resource, last: Option<&LastSlo
     }
 }
 
-/// `texture`'s owner has no more use for it; `last`: its note of the last slot.
-pub(crate) fn owner_let_go(texture: &ID3D12Resource, last: Option<&LastSlot>) {
+/// `texture`'s owner has no more use for it; `last`, `list`: its notes of the last slot and list.
+pub(crate) fn owner_let_go(texture: &ID3D12Resource, last: Option<&LastSlot>, list: Option<&LastList>) {
     if on()
         && let Some(number) = number_of(texture)
     {
         let slot = last.and_then(LastSlot::end);
-        let mut book = book();
-        let row = book.row(number);
-        row.let_go = Some(When::now());
-        row.slot = slot.or(row.slot);
+        let list = list.and_then(LastList::told);
+        book().owner(number, slot, list, When::now());
     }
 }
 
@@ -216,10 +227,39 @@ pub(crate) fn sent(list: u64, submission: u64) {
     }
 }
 
-/// List `list`, which named `textures`, is reset.
-pub(crate) fn list_reset<'a>(list: u64, textures: impl FnOnce() -> Vec<&'a ID3D12Resource>) {
-    if on() {
-        let numbers: Vec<u64> = textures().into_iter().filter_map(number_of).collect();
+/// The last list that named a texture and was reset, kept with it while its owner has it.
+#[derive(Default)]
+pub(crate) struct LastList(Mutex<Option<(u64, u64, When)>>);
+
+impl LastList {
+    fn note(&self, list: u64, submission: u64, when: When) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some((list, submission, when));
+    }
+
+    fn told(&self) -> Option<(u64, u64, When)> {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// `LARP_FREED_LISTS`, on unless `0`.
+fn with_texture() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::perf_flags::speed_on("LARP_FREED_LISTS"))
+}
+
+/// List `list`, which named `textures` (each with its note), is reset.
+pub(crate) fn list_reset<'a>(list: u64, textures: impl Iterator<Item = (&'a ID3D12Resource, &'a LastList)>) {
+    if !on() {
+        return;
+    }
+    if with_texture() {
+        let submission = book().sent.remove(&list).unwrap_or(0);
+        let when = When::now();
+        for (_, last) in textures {
+            last.note(list, submission, when);
+        }
+    } else {
+        let numbers: Vec<u64> = textures.filter_map(|(texture, _)| number_of(texture)).collect();
         book().reset(list, numbers.into_iter(), When::now());
     }
 }
@@ -274,6 +314,38 @@ mod tests {
         assert!(last.note(0, at(1)) && last.note(41, at(3)));
         assert_eq!(last.end(), Some((41, at(3))));
         assert!(!last.note(42, at(4)), "after its owner the book is told");
+    }
+
+    #[test]
+    fn a_list_kept_with_the_texture_is_told_of_as_one_in_the_book() {
+        // The same life of two textures, each way: named by three lists, one of them never sent.
+        let (mut each, mut once) = (Book::new(), Book::new());
+        let notes = [LastList::default(), LastList::default()];
+        for (list, sent, named, at_) in [(0x90, Some(20), &[7u64, 8][..], 3), (0x91, Some(21), &[8], 4), (0x92, None, &[7], 5)] {
+            for b in [&mut each, &mut once] {
+                if let Some(submission) = sent {
+                    b.sent(list, submission);
+                }
+            }
+            each.reset(list, named.iter().copied(), at(at_));
+            let submission = once.sent.remove(&list).unwrap_or(0);
+            for n in named {
+                notes[*n as usize - 7].note(list, submission, at(at_));
+            }
+        }
+        for n in [7, 8] {
+            each.owner(n, None, None, at(6));
+            once.owner(n, None, notes[n as usize - 7].told(), at(6));
+            let name = format!("texture #{n}");
+            assert_eq!(each.said(&name), once.said(&name));
+        }
+        assert!(once.said("#7 #7").unwrap().contains("0x92, not submitted, reset in frame 5"));
+        assert!(once.said("#8 #8").unwrap().contains("0x91 of submission 21"));
+        assert!(once.sent.is_empty());
+        // A second owner of the texture knows of an older list, then one of none: the later one stays.
+        once.owner(7, None, Some((0x80, 9, at(1))), at(7));
+        once.owner(7, None, None, at(8));
+        assert!(once.said("#7 #7").unwrap().contains("0x92"));
     }
 
     #[test]

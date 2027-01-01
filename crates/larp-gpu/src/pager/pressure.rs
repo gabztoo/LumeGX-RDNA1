@@ -54,6 +54,11 @@ pub fn set_world_probe(probe: fn() -> bool) {
     let _ = WORLD.set(probe);
 }
 
+/// Whether there is a player in a world, where the front end can tell.
+pub(crate) fn in_world() -> bool {
+    WORLD.get().is_some_and(|there| there())
+}
+
 /// Whether the title loads with its game held and no pause.
 pub(super) fn blocking() -> bool {
     // SAFETY: the title's flag, a byte in its image.
@@ -510,7 +515,7 @@ fn heaps_now(now: u64) {
         0 => {
             if now >= ASKED_AT.load(Relaxed) + 1000 {
                 ASKED_AT.store(now, Relaxed);
-                if WORLD.get().is_some_and(|there| there()) {
+                if in_world() {
                     HEAPS_DUE.store(now + SETTLED, Relaxed);
                 }
             }

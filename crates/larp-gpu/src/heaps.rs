@@ -44,8 +44,8 @@
 //! buffer, and a [`Tiles`] only once no tile is mapped to it and no
 //! submission may use it.
 //!
-//! **Streamed models' memory** can have heaps of its own on a small card, of 2 MiB
-//! (`LARP_MODEL_HEAPS=1`, [`models`]): a chunk of a model that stays holds that, not 32.
+//! **Streamed models' memory** has heaps of its own on a small card, of 2 MiB
+//! (`LARP_MODEL_HEAPS`, [`models`]): a chunk of a model that stays holds that, not 32.
 //!
 //! **Made ahead** (`LARP_UPLOAD_HEAPS_AHEAD=1`, [`ahead`]): [`FLOOR`] empty upload heaps stand ready
 //! however long nothing asks for them, and a thread of ours makes the next as soon as a take leaves

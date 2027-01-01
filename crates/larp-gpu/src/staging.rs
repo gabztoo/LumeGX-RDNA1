@@ -36,7 +36,8 @@
 //! in one section of the user's lock, the cut included, so that a later
 //! copy holds later bytes whichever threads make them. (The buffer objects'
 //! closes read theirs with the lock let go, and keep that order for each
-//! object themselves: `crate::shadow`'s `close_upload`.)
+//! object themselves: `crate::shadow`'s `close_upload`; so does the fed
+//! heap with a lock for each part of it: `crate::heapfeed`'s `queue_apart`.)
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
@@ -157,6 +158,8 @@ pub(crate) struct Staging {
     name: &'static str,
     /// Told of every upload buffer made: whether an arena, and its bytes.
     made: fn(bool, u64),
+    /// The last submission finished (the host's count, but in tests).
+    finished: fn() -> u64,
 }
 
 // SAFETY: the arenas' mappings are written only by the holder of the
@@ -168,7 +171,13 @@ impl Staging {
     /// No arenas yet. `name`: what its arenas are called on the host;
     /// `made`: told of each upload buffer made (whether an arena, bytes).
     pub(crate) const fn new(name: &'static str, made: fn(bool, u64)) -> Staging {
-        Staging { arenas: Vec::new(), current: None, name, made }
+        Staging { arenas: Vec::new(), current: None, name, made, finished: crate::host::finished }
+    }
+
+    /// One whose submissions finish as a test says.
+    #[cfg(test)]
+    pub(crate) const fn for_test(made: fn(bool, u64), finished: fn() -> u64) -> Staging {
+        Staging { arenas: Vec::new(), current: None, name: "test", made, finished }
     }
 
     /// Upload memory for `len` bytes: from an arena, or a buffer of its own
@@ -183,7 +192,7 @@ impl Staging {
         }
         let piece = len.max(1).next_multiple_of(16);
         if self.current.is_none_or(|i| self.arenas[i].used + piece > ARENA) {
-            let finished = crate::host::finished();
+            let finished = (self.finished)();
             let current = self.current;
             let free = self
                 .arenas
@@ -279,7 +288,7 @@ impl Staging {
     /// [`pressed`] gives them: their buffers, for the caller to hand to
     /// [`let_go`] with its lock let go. Called where the user's submission
     /// takes its pieces, after [`Staging::taken`].
-    fn trim(&mut self, finished: u64, now: u64, (pressed, keep): (bool, usize)) -> Vec<ID3D12Resource> {
+    pub(crate) fn trim(&mut self, finished: u64, now: u64, (pressed, keep): (bool, usize)) -> Vec<ID3D12Resource> {
         let current = self.current;
         let mut any = false;
         for (i, a) in self.arenas.iter_mut().enumerate() {
@@ -313,7 +322,7 @@ impl Staging {
         if self.arenas.len() < 2 {
             return Vec::new();
         }
-        self.trim(crate::host::finished(), crate::frame::current(), pressed())
+        self.trim((self.finished)(), crate::frame::current(), pressed())
     }
 }
 
@@ -427,6 +436,15 @@ impl Want {
         }
         (self.made)(!self.own, bytes);
         Some(Made { buffer, data, own: self.own, len: bytes })
+    }
+}
+
+#[cfg(test)]
+impl Want {
+    /// An arena from `buffer`, mapped at `data`: what [`Want::make`] makes.
+    pub(crate) fn arena_for_test(self, buffer: ID3D12Resource, data: *mut u8) -> Made {
+        assert!(!self.own);
+        Made { buffer, data, own: false, len: ARENA }
     }
 }
 

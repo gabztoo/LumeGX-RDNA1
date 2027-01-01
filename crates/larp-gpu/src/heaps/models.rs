@@ -1,4 +1,4 @@
-//! The heaps of streamed models' chunks on a small card ([`Kind::Models`], `LARP_MODEL_HEAPS=1`; off).
+//! The heaps of streamed models' chunks on a small card ([`Kind::Models`], `LARP_MODEL_HEAPS`; on, `0`: from the shared heaps).
 //!
 //! A model's bytes lie in reserved buffers whose memory comes in chunks of 1 or 2 MiB
 //! (`crate::pieces`, `crate::sparse`). Cut from the 32 MiB heaps all buffers share, a chunk that
@@ -53,19 +53,24 @@ static USUAL: AtomicU64 = AtomicU64::new(SIZE);
 static WAKE: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
 
 /// The kind the chunks of streamed models are cut from: their own on a small card, where the thread
-/// runs, if asked for; else the shared one, as before. Asked with the device made and its heaps settled;
+/// runs, unless turned off; else the shared one. Asked with the device made and its heaps settled;
 /// `chunk` is the bytes of a chunk, the same for all.
 pub(crate) fn of_models(device: &ID3D12Device, chunk: u64) -> Kind {
     static OWN: OnceLock<bool> = OnceLock::new();
     let own = *OWN.get_or_init(|| {
-        let asked = std::env::var("LARP_MODEL_HEAPS").is_ok_and(|v| v.trim() == "1");
+        let asked = asked(std::env::var("LARP_MODEL_HEAPS").ok().as_deref());
         // (Before the thread makes the first.)
         USUAL.store(usual_for(chunk), Ordering::Relaxed);
         let on = asked && small() && start(device);
-        tracing::info!(on, asked, "streamed models: their memory in heaps of {} MB of their own on a small card (LARP_MODEL_HEAPS=1)", usual() >> 20);
+        tracing::info!(on, asked, "streamed models: their memory in heaps of {} MB of their own on a small card (LARP_MODEL_HEAPS)", usual() >> 20);
         on
     });
     if own { Kind::Models } else { Kind::Card }
+}
+
+/// Unless `LARP_MODEL_HEAPS` says no.
+fn asked(value: Option<&str>) -> bool {
+    !matches!(value.map(|v| v.trim().to_ascii_lowercase()).as_deref(), Some("0" | "off" | "false" | "no"))
 }
 
 fn start(device: &ID3D12Device) -> bool {
@@ -243,6 +248,12 @@ mod tests {
 
     fn left(pool: &Pool<u32>) -> Vec<u64> {
         pool.heaps.iter().flatten().map(|h| h.emptied).collect()
+    }
+
+    #[test]
+    fn on_unless_turned_off() {
+        assert!([None, Some(""), Some("1"), Some("auto")].into_iter().all(asked));
+        assert!(![Some("0"), Some(" 0 "), Some("off")].into_iter().any(asked));
     }
 
     #[test]

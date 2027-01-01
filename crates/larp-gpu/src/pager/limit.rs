@@ -346,6 +346,11 @@ pub(super) fn titles() -> (u64, u64) {
     (NATIVE.load(Relaxed), SHARE_OF.load(Relaxed))
 }
 
+/// Whether the textures have a limit of their own, or may get one by the card's room.
+pub(super) fn limited() -> bool {
+    LIMIT.load(Relaxed) != 0 || by_room()
+}
+
 /// Takes what was last asked for.
 fn take() {
     let asked = {
@@ -474,6 +479,12 @@ fn detail_alone(t: &Title) -> bool {
 /// Frames in which texture detail alone did not fit with no limit, told or not, since the pressure
 /// line last took them.
 static DETAIL_FRAMES: AtomicU32 = AtomicU32::new(0);
+/// The same since the start.
+static DETAIL_FRAMES_EVER: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn detail_frames_ever() -> u64 {
+    DETAIL_FRAMES_EVER.load(Relaxed)
+}
 
 /// Those frames since this was last asked, and whether the title is told of them.
 pub(super) fn detail_frames() -> (u32, bool) {
@@ -502,6 +513,7 @@ pub fn before() -> bool {
     }
     if !limited && !loads && detail_alone(&t) {
         DETAIL_FRAMES.fetch_add(1, Relaxed);
+        DETAIL_FRAMES_EVER.fetch_add(1, Relaxed);
         if tells_loads() {
             t.unstarve();
             SHORT.store(SHORT_FRAMES, Relaxed);
@@ -718,6 +730,7 @@ pub(crate) fn second(card: Option<(u64, u64)>) {
         ease();
     }
     needed::second(card);
+    grown::second(t, card);
     let detail = needed::detail();
     if let (Some((used, target)), Some(auto)) = (card, AUTO.lock().unwrap_or_else(|e| e.into_inner()).as_mut()) {
         // Neither while it rests: the card fills for the place the title waits for.

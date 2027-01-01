@@ -489,6 +489,7 @@ pub(crate) fn second() {
     crate::sparse::second();
     crate::texwrong::second();
     crate::poolheap::owed_reset();
+    crate::poolheap::used::second();
     crate::ownheap::budget_second(groups);
     if passed || now >= CARD_WRITTEN.load(Ordering::Relaxed) + CARD_EVERY.as_millis() as u64 {
         CARD_WRITTEN.store(now, Ordering::Relaxed);

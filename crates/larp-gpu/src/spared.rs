@@ -19,7 +19,7 @@ use crate::resource::HostTexture;
 type Views = [(&'static str, u8, u32, View)];
 
 /// The program that bakes the tone curve's table.
-const BAKE: &str = "c381deaed1adb29e";
+pub(crate) const BAKE: &str = "c381deaed1adb29e";
 /// The bytes it reads of its settings (376 bytes) and of its constants (48): the rest is padding
 /// the title leaves as its stack had it.
 const SETTINGS_READ: [(usize, usize); 6] =

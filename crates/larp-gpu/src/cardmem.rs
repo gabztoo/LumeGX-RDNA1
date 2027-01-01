@@ -173,8 +173,8 @@ pub(crate) fn layer_budget(system: u64) -> u64 {
     budget_of(system, ASKED.load(Relaxed))
 }
 
-/// Bytes of the card held for a test ([`hold_for_test`]).
-static HELD_BYTES: AtomicU64 = AtomicU64::new(0);
+/// Bytes of the card held for a test ([`hold_for_test`]); `Caps::read` takes them off too.
+use crate::caps::HELD_BYTES;
 /// As [`HELD_BYTES`] at the start: what the card's size goes by for the run, also once they are given back.
 static HELD_AT_START: AtomicU64 = AtomicU64::new(0);
 

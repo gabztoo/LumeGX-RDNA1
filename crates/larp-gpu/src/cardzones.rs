@@ -102,12 +102,8 @@ use windows::core::Interface;
 /// its first draw or dispatch there (clears, copies, barriers).
 pub(crate) const START: &str = "list start, before a draw or dispatch";
 
-/// Whether the card's time is summed by what ran (`LARP_CARD_TIMES`
-/// set and not 0).
-pub(crate) fn times() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_CARD_TIMES").is_ok_and(|value| !value.is_empty() && value != "0"))
-}
+/// Whether the card's time is summed by what ran (`LARP_CARD_TIMES`, `lgx-gpu-common`).
+pub(crate) use lgx_gpu_common::card_times as times;
 
 /// Whether lists take timestamps at all in this run.
 #[inline(always)]
@@ -559,6 +555,8 @@ pub(crate) struct Sending {
     submission: u64,
     clock: u64,
     behind: u8,
+    /// The frame it was sent in ([`larp_core::turns::frame`]).
+    frame: u32,
     delivery: crate::submitgap::Trace,
 }
 
@@ -573,6 +571,7 @@ impl Sending {
         Sending {
             submission: SUBMISSIONS.fetch_add(1, Ordering::Relaxed) + 1,
             clock,
+            frame: larp_core::turns::frame(),
             delivery: crate::submitgap::Trace::calibrated(before),
             behind: WAITS[queue].swap(0, Ordering::Relaxed),
         }
@@ -583,7 +582,7 @@ thread_local! {
     /// How the submission this thread prepares was sent, from its first
     /// lists' send on.
     static SENT: Cell<Sending> = const { Cell::new(Sending {
-        submission: 0, clock: 0, behind: 0, delivery: crate::submitgap::Trace::EMPTY
+        submission: 0, clock: 0, behind: 0, frame: 0, delivery: crate::submitgap::Trace::EMPTY
     }) };
 }
 
@@ -740,6 +739,9 @@ fn landed_on(queue: usize, zones: &OnList, sent: Sending, list: u64) {
         if m.probed {
             READ_BACKS[queue].lock().unwrap_or_else(|e| e.into_inner()).add(t[m.closed].saturating_sub(end));
             end = end.max(t[m.closed]);
+        }
+        if queue == crate::queues::GRAPHICS && sent.submission != 0 {
+            BUSY[sent.frame as usize % BUSY.len()].fetch_add(end.saturating_sub(t[0]), Ordering::Relaxed);
         }
         SPANS[queue].lock().unwrap_or_else(|e| e.into_inner()).spans.push(Span {
             list,
@@ -899,6 +901,21 @@ mod rows {
         }
         let _ = f.flush();
     }
+}
+
+/// What the graphics queue ran of the lists sent in a frame, in its ticks, by the frame.
+static BUSY: [AtomicU64; 64] = [const { AtomicU64::new(0) }; 64];
+
+/// Milliseconds the graphics queue was at the lists sent in frame `frame`, asked once for each frame and
+/// when they have run. With the sums on only.
+pub(crate) fn busy_ms(frame: u32) -> Option<f64> {
+    if !times() {
+        return None;
+    }
+    static HZ: OnceLock<u64> = OnceLock::new();
+    let hz = *HZ.get_or_init(|| crate::host::host().and_then(|h| h.queue_clock(crate::queues::GRAPHICS)).map_or(0, |(_, hz)| hz));
+    let ticks = BUSY[frame as usize % BUSY.len()].swap(0, Ordering::Relaxed);
+    (hz != 0 && ticks != 0).then(|| ticks as f64 * 1e3 / hz as f64)
 }
 
 /// The name of the time on a queue between its lists ([`between`]).
