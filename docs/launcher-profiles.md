@@ -1,6 +1,6 @@
 # Launcher: console and profile
 
-The launcher's Quality settings are two separate choices. Neither changes the other.
+The launcher's Quality settings are two separate choices. Neither changes the other, but on the cards under [RX 5000](#rx-5000).
 
 - **Console** is how the game looks: Series S, Series X, or PS5 Pro.
 - **Profile** is how fast it runs: Optimized, Balanced or High Quality. The launcher shows **Custom** when the current
@@ -66,6 +66,25 @@ light in place of the game's ray-traced one, on every card; it is written to the
 `F10` menu's **Lighting** row changes it too, for the next start. The profiles without it leave the light to the card: with 6 GB or
 less it is the simple one until it is switched off here or in F10.
 
+### RX 5000
+
+On an RX 5500, 5600 or 5700 with 5 GB or more the profiles set the graphics backend, the console and the output too
+(the file's `cards`), and what the table says in place of the values above:
+
+| Card | Setting | Optimized | Balanced | High Quality |
+|---|---|---|---|---|
+| all | Graphics backend | Vulkan | Vulkan | Vulkan |
+| 7 GB or more | Console | Series S | Series X | Series X |
+| | Drawn and put out | 720p to 1080p | 864p to 1440p | 960p to 1440p |
+| | Frame-rate cap | 60 | 60 | 30 |
+| | Draw distance | 90% | 90% | as set in the game |
+| | Pedestrians and traffic | 85% | 85% | as set in the game |
+| 5 to under 7 GB | Console | Series S | Series S | Series S |
+| | Drawn and put out | 720p to 1080p | 864p to 1080p | 960p to 1440p |
+
+On a screen with fewer lines than that output, the output is the largest that fits the screen and the percentage grows, so that as many
+lines are drawn. A larger screen changes nothing. Under 5 GB, or where the memory is not known, they are the profiles of every card.
+
 Nothing else is touched: frame generation (but on a card under 5 GB), resolution, window mode, language, folders and key bindings stay. An existing
 install keeps its values until a profile is chosen.
 
@@ -120,7 +139,7 @@ The best fit is an estimate, not a promise. It is shown with its reason and appl
   can rate Good and still get Balanced. A lower CPU or memory rating can bring the recommendation down to Optimized.
 - A card without a rating gets Balanced, unless another part is rated lower than Okay. It never gets High Quality.
 - A card the game does not start on has no rating and no best fit.
-- Beside it the Series X console is suggested with High Quality on a card of 15 GB or more, else Series S. PS5 Pro is a matter
+- Beside it, where the profile does not set the console itself, the Series X console is suggested with High Quality on a card of 15 GB or more, else Series S. PS5 Pro is a matter
   of taste and never suggested.
 
 ## Own configs and history

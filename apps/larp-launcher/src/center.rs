@@ -120,7 +120,7 @@ impl App {
     /// An update asked for by its button, or `by_itself` as the launcher opened.
     fn begin_update(&mut self, r: Release, by_itself: bool) {
         // A press that starts nothing says why.
-        if self.task.is_some() || self.extension_rx.is_some() {
+        if self.task.is_some() {
             if !by_itself {
                 self.note(self.tr("Un momento. Hay otra tarea en curso.", "Um momento. Há outra tarefa em andamento.", "One moment. Another task is still running."));
             }

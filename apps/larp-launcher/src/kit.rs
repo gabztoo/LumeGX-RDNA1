@@ -494,6 +494,18 @@ fn segments_but(ui: &egui::Ui, r: Rect, id: impl std::hash::Hash + std::fmt::Deb
     picked
 }
 
+/// What a choice of a setting is marked with: a backend that is still being worked on.
+fn choice_tag(id: &str, value: &str) -> &'static str {
+    if id == crate::backend::KEY && value == "vulkan" { "BETA" } else { "" }
+}
+
+/// `tag` in tiny letters at the upper right corner of `name`.
+fn corner_tag(p: &egui::Painter, name: Rect, tag: &str) {
+    if !tag.is_empty() {
+        p.text(pos2(name.right() + 3., name.top() + 1.), Align2::LEFT_TOP, tag, face("semibold", 7.5), c::CORAL());
+    }
+}
+
 /// The words that say why something cannot be changed now.
 fn held_ink() -> Color32 {
     if c::light() { c::GOLD() } else { c::GOLD().gamma_multiply(0.85) }
@@ -590,6 +602,8 @@ struct KitRow<'a> {
     /// Why it cannot be changed now: said in the note's place, and the row does not answer.
     why: Option<&'a str>,
     value: &'a str,
+    /// Tiny, at the upper corner of the value.
+    tag: &'a str,
     ctl: Ctl<'a>,
     /// The setting its pin is for; none: no pin.
     pin: Option<&'static str>,
@@ -601,7 +615,7 @@ struct KitRow<'a> {
 
 impl Default for KitRow<'_> {
     fn default() -> Self {
-        KitRow { id: "", glyph: "", light: None, name: "", note: "", also: ("", false), why: None, value: "", ctl: Ctl::Plain, pin: None, tone: None, wait: false }
+        KitRow { id: "", glyph: "", light: None, name: "", note: "", also: ("", false), why: None, value: "", tag: "", ctl: Ctl::Plain, pin: None, tone: None, wait: false }
     }
 }
 
@@ -637,6 +651,8 @@ struct KitChoice<'a> {
     tip: &'a str,
     /// What a "?" after its name says.
     why: &'a str,
+    /// Tiny, at the upper corner of its name.
+    tag: &'a str,
     /// Room kept free under it.
     below: f32,
     /// It is the one in use.
@@ -713,6 +729,7 @@ fn kit_list(ui: &mut egui::Ui, id: impl std::hash::Hash + std::fmt::Debug, items
         let (name, said) = item.name.split_once(BESIDE).filter(|_| !item.why.is_empty()).unwrap_or((item.name, ""));
         let font = if item.on || item.fold.is_some() { face("semibold", 14.) } else { body() };
         let mut named = cut(p, Rect::from_min_max(pos2(x, r.top()), pos2(r.right() - 44., r.bottom())), Align2::LEFT_CENTER, name, font.clone(), ink);
+        corner_tag(p, named, item.tag);
         let why = pos2(named.right() + 13., r.center().y);
         if !said.is_empty() {
             named = cut(p, Rect::from_min_max(pos2(why.x + 9., r.top()), pos2(r.right() - 44., r.bottom())), Align2::LEFT_CENTER, &format!("{BESIDE}{said}"), font, ink);
@@ -985,6 +1002,7 @@ impl App {
         }
         let name_wide = p.layout_no_wrap(row.name.to_owned(), face("semibold", 14.), c::INK()).size().x;
         if !row.value.is_empty() {
+            right -= if row.tag.is_empty() { 0. } else { 24. };
             let most = (right - r.left() - LEFT - name_wide.min(words * 0.55) - 44.).max(60.);
             // Too long for its place: without what stands in brackets after it, before it is cut.
             let whole = p.layout_no_wrap(row.value.to_owned(), face("semibold", 14.), c::INK()).size().x <= most;
@@ -992,7 +1010,9 @@ impl App {
             // (Not a slider's, whose number runs along with the pointer.)
             let lit = if matches!(row.ctl, Ctl::Track) { 0. } else { just_changed(ui.ctx(), own, value) };
             let ink = if held { c::DIM() } else { c::INK().lerp_to_gamma(c::CORAL(), lit) };
-            right = cut(&p, Rect::from_min_max(pos2(right - most, line - 11.), pos2(right, line + 11.)), Align2::RIGHT_CENTER, value, face("semibold", 14.), ink).left();
+            let value = cut(&p, Rect::from_min_max(pos2(right - most, line - 11.), pos2(right, line + 11.)), Align2::RIGHT_CENTER, value, face("semibold", 14.), ink);
+            corner_tag(&p, value, row.tag);
+            right = value.left();
         }
         let name_end = (right - if row.pin.is_some() { 34. } else { 14. }).min(r.right() - EDGE - beside - if own_wide > 0. { own_wide + 14. } else { 0. });
         let name = cut(&p, Rect::from_min_max(pos2(r.left() + LEFT, line - 11.), pos2(name_end, line + 11.)), Align2::LEFT_CENTER, row.name, face("semibold", 14.), if held { c::SUB() } else { c::INK() });
@@ -1156,6 +1176,7 @@ impl App {
             note: &under,
             why,
             value: &value,
+            tag: choice_tag(id, self.s.get(id)),
             pin: e.pins().then_some(id),
             tone: large.then(|| Mark::Better.ink()),
             ..KitRow::default()

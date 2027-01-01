@@ -23,7 +23,7 @@ use crate::settings::Settings;
 /// The settings a config holds, in the order their changes are listed. Not `fg_queue`, which is
 /// only turned on after its question, nor `title_options`, which comes with the console.
 pub const KEYS: &[&str] = &[
-    "frame_rate", "real_frame_cap", "upscaler", "frame_generation", "sharpening", "fsr_version", "dlss_model",
+    "graphics_api", "frame_rate", "real_frame_cap", "upscaler", "frame_generation", "sharpening", "fsr_version", "dlss_model",
     "draw_scale", "crowd_density", "traffic_density", "simple_light", "world_lod", "texture_detail", "stream_budget",
     "console", "resolution", "window_mode", "exposure",
     "pipelines_at_menu", "pipeline_wait", "shader_notice", "recording_threads", "async_compute", "cpu_reuse", "mesh_defer",
@@ -641,7 +641,7 @@ mod tests {
         for key in KEYS {
             assert!(crate::settings::DEFAULTS.iter().any(|(k, _)| k == key), "{key}");
         }
-        for key in ["language", "game_dir", "keyboard", "input", "extra", "share_logs", "fg_queue", "discord", "title_options", "rdnative", "theme"] {
+        for key in ["language", "game_dir", "keyboard", "input", "extra", "share_logs", "fg_queue", "discord", "title_options", "theme"] {
             assert!(!KEYS.contains(&key), "{key}");
         }
         for p in crate::profiles::all() {

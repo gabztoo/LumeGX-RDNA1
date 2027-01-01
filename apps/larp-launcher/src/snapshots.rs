@@ -115,7 +115,6 @@ mod snapshots {
             long("real_frame_cap"),
             file("st_xess"),
             file("st_fsr"),
-            file("rdn_name"),
             why(words::INTEGRITY.get(app.lang), pccheck::LineKind::Integrity),
             why(words::CARD_SLOT.get(app.lang), pccheck::LineKind::Lanes),
             titled(words::DRIVE_TYPE.get(app.lang), &format!("{WANTS}{}\n\n{}", words::WAITING.get(app.lang), words::WHY_DRIVE.get(app.lang))),
@@ -258,7 +257,7 @@ mod snapshots {
         let mut shots = Vec::new();
         for lang in langs.split(',') {
             for (name, size) in [("default", [1440, 900]), ("small", [960, 560])] {
-                for (page, called) in [(6, "home-files"), (6, "home-alone"), (6, "home-ticks"), (6, "home-pin-fg"), (6, "home-pin-mvfg"), (6, "home-pin-console"), (6, "home-pin-fsr"), (6, "home-pin-off"), (6, "themes-card"), (6, "themes-card-cyber"), (6, "themes-card-icy"), (6, "themes-card-eve"), (5, "themes-tools"), (5, "themes-tools-cyber"), (5, "themes-tools-icy"), (2, "themes-quality-icy"), (7, "reader"), (6, "home"), (6, "home-notices"), (1, "files-k"), (1, "files-over"), (1, "files-stop"), (6, "home-logs"), (6, "home-ready"), (6, "home-pin"), (6, "pins-drag"), (2, "pins-more"), (6, "home-language"), (2, "quality-choices"), (2, "quality-popup"), (2, "quality-fine"), (6, "bar-old-driver"), (6, "bar-pagefile"), (6, "bar-update"), (6, "bar-running"), (6, "bar-refused"), (6, "bar-upscaler"), (6, "pc"), (2, "pc-good"), (2, "pc-degraded"), (2, "pc-unfolded"), (2, "pc-defender"), (2, "pc-keys"), (2, "pc-fresh"), (2, "pc-fit"), (2, "pc-unidentified"), (2, "pc-again"), (6, "pc-checking"), (2, "kit"), (2, "quality-focus"), (0, "game"), (0, "game-ready"), (0, "game-light"), (0, "game-folders"), (2, "quality"), (2, "search"), (2, "search-empty"), (5, "undo"), (6, "keys"), (3, "controls-xbox"), (3, "controls-dualsense"), (3, "controls-keyboard"), (3, "controls-keyboard-all"), (3, "controls-numpad"), (3, "controls-changed"), (3, "controls-darner"), (3, "controls-keys-list"), (3, "controls-pad-list"), (3, "controls"), (2, "tips"), (3, "controls-mnk"), (2, "search-frame"), (2, "search-choices"), (5, "tools"), (5, "tools-scenes"), (6, "home-sky"), (6, "home-music"), (6, "home-music-songs"), (2, "files-bar"), (2, "files-gone"), (6, "own-home"), (6, "own-panel"), (0, "own-updates"), (0, "restarts"), (2, "quality-sky"), (0, "game-files"), (0, "game-files-fine"), (0, "game-console"), (0, "game-language"), (0, "game-back"), (0, "game-update"), (0, "game-clear"), (5, "tools-testers"), (5, "tools-reset"), (5, "tools-rdn"), (5, "tools-error"), (7, "community"), (7, "community-reports"), (7, "community-all"), (TROPHIES, "achievements"), (TROPHIES, "achievements-some"), (TROPHIES, "achievements-popup"), (TROPHIES, "achievements-popup-off"), (TROPHIES, "achievements-steam"), (6, "bar-update-panel"), (2, "presets"), (2, "presets-used"), (2, "presets-look"), (2, "presets-console"), (6, "presets-look-same"), (2, "presets-look-config"), (2, "presets-naming"), (2, "presets-refused"), (2, "presets-delete"), (2, "presets-many"), (2, "presets-many-open"), (2, "presets-keys"), (2, "pc-5700xt"), (2, "pc-xeon"), (2, "pc-refused"), (2, "presets-light"), (2, "presets-high"), (2, "quality-size"), (2, "quality-size-list"), (2, "quality-size-first"), (0, "game-rebar"), (0, "game-old-shaders"), (0, "game-clearing"), (6, "crash-question"), (6, "ny-surprise"), (6, "ny-short"), (6, "opening"), (6, "memory-note"), (6, "files-ask"), (6, "mfg-ask"), (6, "crash-note"), (2, "pc-rebar"), (2, "search-size")] {
+                for (page, called) in [(6, "home-files"), (6, "home-alone"), (6, "home-ticks"), (6, "home-pin-fg"), (6, "home-pin-mvfg"), (6, "home-pin-console"), (6, "home-pin-fsr"), (6, "home-pin-off"), (6, "themes-card"), (6, "themes-card-cyber"), (6, "themes-card-icy"), (6, "themes-card-eve"), (5, "themes-tools"), (5, "themes-tools-cyber"), (5, "themes-tools-icy"), (2, "themes-quality-icy"), (7, "reader"), (6, "home"), (6, "home-notices"), (1, "files-k"), (1, "files-over"), (1, "files-stop"), (6, "home-logs"), (6, "home-ready"), (6, "home-pin"), (6, "pins-drag"), (2, "pins-more"), (6, "home-language"), (2, "quality-choices"), (2, "quality-popup"), (2, "quality-fine"), (6, "bar-old-driver"), (6, "bar-pagefile"), (6, "bar-update"), (6, "bar-running"), (6, "bar-refused"), (6, "bar-upscaler"), (6, "pc"), (2, "pc-good"), (2, "pc-degraded"), (2, "pc-unfolded"), (2, "pc-defender"), (2, "pc-keys"), (2, "pc-fresh"), (2, "pc-fit"), (2, "pc-unidentified"), (2, "pc-again"), (6, "pc-checking"), (2, "kit"), (2, "quality-focus"), (0, "game"), (0, "game-ready"), (0, "game-light"), (0, "game-folders"), (2, "quality"), (2, "search"), (2, "search-empty"), (5, "undo"), (6, "keys"), (3, "controls-xbox"), (3, "controls-dualsense"), (3, "controls-keyboard"), (3, "controls-keyboard-all"), (3, "controls-numpad"), (3, "controls-changed"), (3, "controls-darner"), (3, "controls-keys-list"), (3, "controls-pad-list"), (3, "controls"), (2, "tips"), (3, "controls-mnk"), (2, "search-frame"), (2, "search-choices"), (5, "tools"), (5, "tools-scenes"), (6, "home-sky"), (6, "home-music"), (6, "home-music-songs"), (2, "files-bar"), (2, "files-gone"), (6, "own-home"), (6, "own-panel"), (0, "own-updates"), (0, "restarts"), (2, "quality-sky"), (0, "game-files"), (0, "game-files-fine"), (0, "game-console"), (0, "game-language"), (0, "game-back"), (0, "game-update"), (0, "game-clear"), (5, "tools-testers"), (5, "tools-reset"), (5, "tools-error"), (7, "community"), (7, "community-reports"), (7, "community-all"), (TROPHIES, "achievements"), (TROPHIES, "achievements-some"), (TROPHIES, "achievements-popup"), (TROPHIES, "achievements-popup-off"), (TROPHIES, "achievements-steam"), (6, "bar-update-panel"), (2, "presets"), (2, "presets-used"), (2, "presets-look"), (2, "presets-console"), (6, "presets-look-same"), (2, "presets-look-config"), (2, "presets-naming"), (2, "presets-refused"), (2, "presets-delete"), (2, "presets-many"), (2, "presets-many-open"), (2, "presets-keys"), (2, "pc-5700xt"), (2, "pc-xeon"), (2, "pc-refused"), (2, "presets-light"), (2, "presets-high"), (2, "quality-size"), (2, "quality-size-list"), (2, "quality-size-first"), (0, "game-rebar"), (0, "game-old-shaders"), (0, "game-clearing"), (6, "crash-question"), (6, "ny-surprise"), (6, "ny-short"), (6, "opening"), (6, "memory-note"), (6, "files-ask"), (6, "mfg-ask"), (6, "crash-note"), (2, "pc-rebar"), (2, "search-size")] {
                     if only.is_empty() || only.split(',').any(|o| o == called) {
                         shots.push((to.join(format!("{lang}-{name}-{called}.png")), called, lang, page, size));
                     }
@@ -395,10 +394,9 @@ mod snapshots {
                                 "pins-drag" => {}
                                 "game" => known(app, |_| ()),
                                 "pins-more" => {
-                                    rdnative::tests::installed_with(&app.root.dir.join("bin"), "cmd");
                                     app.s.set("extra", "LARP_FOG=0");
-                                    app.s.set("pins", "resolution real_frame_cap render_size fg_rate extra rdn");
-                                    app.open_pop(Pop::One("rdn"), Rect::NOTHING);
+                                    app.s.set("pins", "resolution real_frame_cap render_size fg_rate extra");
+                                    app.open_pop(Pop::One("extra"), Rect::NOTHING);
                                 }
                                 "home-pin-fg" | "home-pin-mvfg" | "home-pin-console" | "home-pin-off" | "home-pin-fsr" => {
                                     app.has_rtx = false;
@@ -568,11 +566,6 @@ mod snapshots {
                                 // Asked beside its row, as its button does.
                                 "game-clear" | "tools-reset" => app.go_to(if *called == "tools-reset" { "reset" } else { "cache" }),
                                 "tools-testers" => app.go_to("extra"),
-                                "tools-rdn" => {
-                                    rdnative::tests::installed_with(&app.root.dir.join("bin"), "cmd");
-                                    app.s.set("rdnative_looked", paths::unix_now().to_string());
-                                    app.s.set("rdnative_newest", "v0.9.16");
-                                }
                                 "tools-error" => app.say("The settings could not be exported.\n\nWindows says: access is denied. (os error 5)", Kind::Error),
                                 // A render size of its own, on a card with little memory.
                                 "quality-size" | "quality-size-list" | "quality-size-first" => {
@@ -607,7 +600,7 @@ mod snapshots {
                                     app.quick.pc.open = Some(PcLine::Setup(LineKind::Rebar));
                                 }
                                 "memory-note" => {
-                                    app.tell_crash("0xc000012d".into(), "2026-12-28 14:02", false, None);
+                                    app.tell_crash("0xc000012d".into(), "2026-12-28 14:02", None);
                                     app.offer_page_file(app.quick.notes.len() - 1);
                                 }
                                 "files-ask" => app.ask_with_files(3, "a.rpf\nb.rpf".into(), Then::Nothing),
@@ -615,13 +608,13 @@ mod snapshots {
                                     let labels = [app.tr("Desactivarlo e iniciar", "Desativar e abrir", "Turn it off and start").to_owned(), app.t("b_card_anyway").to_owned(), app.tr("Cancelar", "Cancelar", "Cancel").to_owned()];
                                     app.ask_three(fmt(app.t("m_mfg_missing"), &["D:\\LumeGX\\mfg"]), Kind::Warning, labels, Then::MfgOff, Then::Play(1), Then::Nothing);
                                 }
-                                "crash-note" => app.tell_crash("The game closed.".into(), "2026-12-28 14:02", false, None),
+                                "crash-note" => app.tell_crash("The game closed.".into(), "2026-12-28 14:02", None),
                                 // (As `tell_crash` puts it where a build has a place to send to.)
                                 "crash-question" => {
                                     let labels = ["b_send_once", "b_send_always", "b_no"].map(|key| app.t(key).to_owned());
-                                    let text = format!("The game closed with an error last time (2026-12-28 14:02).\n\n{}\n\n{}", app.t("rdn_was_on"), app.t("m_crash_send"));
+                                    let text = format!("The game closed with an error last time (2026-12-28 14:02).\n\n{}", app.t("m_crash_send"));
                                     app.ask_three(text, Kind::Warning, labels, Then::SendOnce(String::new()), Then::SendAlways, Then::Nothing);
-                                    let ticks = vec![(app.t("rdn_turn_off").to_owned(), Ticked::ExtensionOff, true), (app.t("b_never_ask").to_owned(), Ticked::NeverAsk, false)];
+                                    let ticks = vec![(app.t("b_never_ask").to_owned(), Ticked::NeverAsk, false)];
                                     app.dialogs.back_mut().unwrap().ticks = ticks;
                                 }
                                 // (In its own letters where they run from the right.)
@@ -693,7 +686,7 @@ mod snapshots {
                                     if *called == "files-over" {
                                         app.quick.in_pop = true;
                                         app.quick.pressed_in = Some(area(330., 420., 520., 60.));
-                                        app.ask(app.t("m_rdn_warn_ask"), Kind::Question, Then::ExtensionOn);
+                                        app.ask(app.t("m_reset"), Kind::Question, Then::Reset);
                                         app.quick.in_pop = false;
                                     }
                                 }

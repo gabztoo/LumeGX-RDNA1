@@ -23,6 +23,7 @@
 #   world_lod          keep | default | 0.5   (world detail)
 #   texture_detail     full | 1 level down | 2 levels down
 #   stream_budget      auto | default | 3500 | 3000 | 2500 | 2000   (memory for streaming, in MB)
+#   graphics_api       directx | vulkan   (what draws the game)
 #   console            series-s | series-x | ps5-pro
 #   resolution         default | 3840x2160 | 2560x1440 | 1920x1080 | 1664x936 | 1280x720
 #   window_mode        borderless | fullscreen | windowed
@@ -43,6 +44,11 @@
 #
 # card_limits go over a preset on cards with less memory: textures are at least that far down, and "set" replaces
 # a preset's values. The first entry that matches is used.
+#
+# cards change the presets for some cards: what a preset has there goes over its values above, before card_limits.
+# A card is one whose name holds one of "names" (capitals) and that has at least "from_vram_gb" of memory. The first entry
+# that matches is used. Its three presets set the same settings. A resolution there is the largest: on a screen of
+# fewer lines it is the screen's, and the upscaler's percentage grows so that the game draws as many lines.
 {
   "name": "LumeGX presets",
   "format": 1,
@@ -89,6 +95,31 @@
       "simple_light": "auto"
     }
   },
+  "cards": [
+    {
+      "names": ["RX 5700", "RX 5600", "RX 5500", "PRO W5700", "PRO W5500"],
+      "from_vram_gb": 7,
+      "optimized": {"graphics_api": "vulkan", "console": "series-s", "resolution": "1920x1080", "upscaler": "@quality"},
+      "balanced": {
+        "graphics_api": "vulkan",
+        "console": "series-x",
+        "resolution": "2560x1440",
+        "upscaler": "@60%",
+        "frame_rate": "60",
+        "draw_scale": "90%",
+        "crowd_density": "85%",
+        "traffic_density": "85%"
+      },
+      "high_quality": {"graphics_api": "vulkan", "console": "series-x", "resolution": "2560x1440", "upscaler": "@quality"}
+    },
+    {
+      "names": ["RX 5700", "RX 5600", "RX 5500"],
+      "from_vram_gb": 5,
+      "optimized": {"graphics_api": "vulkan", "console": "series-s", "resolution": "1920x1080", "upscaler": "@quality"},
+      "balanced": {"graphics_api": "vulkan", "console": "series-s", "resolution": "1920x1080", "upscaler": "@80%"},
+      "high_quality": {"graphics_api": "vulkan", "console": "series-s", "resolution": "2560x1440", "upscaler": "@quality"}
+    }
+  ],
   "card_limits": [
     {
       "under_vram_gb": 5,

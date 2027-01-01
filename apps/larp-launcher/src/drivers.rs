@@ -2,7 +2,7 @@
 //! what is old by card family, and its reading. Only AMD's families are in it so far; another maker's
 //! need rows here and their version's reading in [`release`].
 
-use crate::system::{Driver, Maker, amd_runs, is_rdnative, number_after};
+use crate::system::{Driver, Maker, amd_runs, number_after};
 
 /// A day, `[year, month, day]`.
 pub type Day = [u32; 3];
@@ -147,8 +147,7 @@ pub fn day(said: &str) -> Option<Day> {
 /// version AMD's own installer wrote. Without a version we can read, the date alone. Windows' number (32.0.x) says
 /// nothing: it does not grow with AMD's releases.
 fn level(d: &Driver) -> Level {
-    // (Nor does RDNative's own number, and the date beside it need not be the driver's.)
-    let Some(f) = family(d).filter(|_| !is_rdnative(&d.version)) else { return Level::Unknown };
+    let Some(f) = family(d) else { return Level::Unknown };
     let limit = days(f.old_before_day);
     let is_late = d.date.is_some_and(|day| days(day) >= limit);
     if f.bad.contains(&d.version.trim()) {
@@ -276,17 +275,6 @@ mod tests {
             assert_eq!(of(version, date), want, "{version} {date}");
         }
         assert_eq!(reaches(&driver("AMD Radeon RX 580 Series", "21.5.2", ""), [26, 11, 2], [2026, 11, 18]), None);
-    }
-
-    /// RDNative's number is higher than any of AMD's: it is no new driver, whatever date is beside it.
-    #[test]
-    fn rdnatives_own_number_is_not_judged() {
-        for date in ["", "12-15-2026", "3-13-2020"] {
-            let d = driver(CARDS[0], "35.0.65535.65535", date);
-            assert_eq!((level(&d), reaches(&d, [26, 11, 2], [2026, 11, 17])), (Level::Unknown, None), "{date}");
-            assert!(!Found::of(d, false).tells());
-        }
-        assert!(!amd_runs("35.0.65535.65535") && amd_runs("32.0.22029.1019"));
     }
 
     #[test]

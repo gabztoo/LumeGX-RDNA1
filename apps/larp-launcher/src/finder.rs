@@ -28,7 +28,7 @@ pub enum Kind {
 impl Entry {
     /// Whether it can stand on the side panel: what has a value of its own there.
     pub fn pins(&self) -> bool {
-        matches!(self.kind, Kind::Pick | Kind::Flip | Kind::Exposure | Kind::Rate) || matches!(self.id, "render_size" | "real_frame_cap" | "extra" | "rdn")
+        matches!(self.kind, Kind::Pick | Kind::Flip | Kind::Exposure | Kind::Rate) || matches!(self.id, "render_size" | "real_frame_cap" | "extra")
     }
 }
 
@@ -132,6 +132,7 @@ pub static ALL: &[Entry] = &[
     at("window_mode", Key("window"), "window_note", GRAPHICS, Group::Screen, Kind::Pick, "full screen fullscreen windowed border alt tab second monitor minimize"),
     at("resolution", Key("resolution"), "resolution_note", GRAPHICS, Group::Screen, Kind::Pick, "4k 1440p 1080p 720p screen size pixels bigger smaller stretched"),
     at("exposure", Key("exposure"), "exposure_note", GRAPHICS, Group::Screen, Kind::Exposure, "brightness bright dark darker brighter gamma light black washed out night cant see hdr contrast ev"),
+    at("graphics_api", Key("graphics_api"), "graphics_api_note", GRAPHICS, Group::Speed, Kind::Pick, "api renderer render backend directx dx12 d3d12 direct3d vulkan amd radeon rx 5000 5500 5600 5700 rdna faster"),
     at("frame_rate", Own("Límite de FPS", "Limite de FPS", "FPS limit"), "rate_note", GRAPHICS, Group::Speed, Kind::Pick, "frames cap hot frame rate framerate fps 30 40 60 120 144 unlock uncap vsync refresh hz smooth fan loud heat temperature"),
     at("upscaler", Own("Reescalado", "Upscaling", "Upscaling"), "upscaler_note", GRAPHICS, Group::Speed, Kind::Pick, "sharper crisper picture image look better fsr dlss xess anti aliasing antialiasing aa taa dlaa upscaler jagged jaggies edges render scale internal resolution fuzzy pixelated grainy shimmer"),
     at("render_size", Key("render_size"), "render_size_note", GRAPHICS, Group::Speed, Kind::Go, "render scale resolution scale internal resolution percent percentage slider custom upscaler size 50% 67% 77% 100%"),
@@ -187,7 +188,6 @@ pub static ALL: &[Entry] = &[
     at("sky", Own("Tema", "Tema", "Theme"), "", TOOLS, Group::Launcher, Kind::Go, "theme look color colour colors dark light mode white black purple ember skin appearance launcher background wallpaper scene sky sun moon sunset sunrise dawn dusk night morning noon day clock time of day hour paint car silver red green blue leather metal carbon"),
     at("zoom", Own("Escala de la interfaz", "Escala da interface", "UI scale"), "", TOOLS, Group::Launcher, Kind::Go, "zoom text window size bigger font small tiny too read scale ui larger launcher accessibility"),
     at("hide_on_play", Key("hide_on_play"), "", TOOLS, Group::Launcher, Kind::Flip, "minimize launcher close background tray disappear keep open stay"),
-    at("rdn", Key("rdn_name"), "rdn_note", TOOLS, Group::Testers, Kind::Go, "rdnative amd driver experimental rx 5700 5600 black screen native"),
     inside(More::Testers, at("extra", Key("extra_title"), "", TOOLS, Group::Testers, Kind::Go, "environment launch options extra commands arguments command line parameters larp_ variables env flags")),
     at("page", Key("t_page"), "t_page_note", TOOLS, Group::Testers, Kind::Do(Key("b_open")), "github source code website docs documentation help guide"),
     at("input", Key("grp_input"), "input_note", CONTROLS, Group::PlayWith, Kind::Pick, "use controller gamepad mouse keyboard switch device not detected working"),
@@ -224,7 +224,7 @@ pub static FIXES: &[Fix] = &[
     Fix { title: Own("La imagen está borrosa", "A imagem está borrada", "The picture is blurry"), words: "blurry blur blurred soft fuzzy unclear smeary smeared vaseline pixelated grainy washed borroso borrosa borrada", ids: &["upscaler", "sharpening", "resolution", "texture_detail"] },
     Fix { title: Own("Da tirones o se congela un momento", "Engasga ou congela por um momento", "It stutters or freezes for a moment"), words: "stutter stutters stuttering hitch hitches hitching freeze freezes freezing spikes jerky skipping judder pauses tirones engasga", ids: &["pipelines_at_menu", "texture_detail", "recording_threads", "shader_notice"] },
     Fix { title: Own("Los controles responden tarde", "Os controles respondem tarde", "The controls answer late"), words: "delay delayed input latency late unresponsive response responsive heavy floaty controls", ids: &["frame_generation", "frame_rate", "fg_queue"] },
-    Fix { title: Own("El juego falla o se cierra", "O jogo trava ou fecha", "The game crashes or closes"), words: "crash crashes crashed crashing closes closing quits shuts desktop lost device error stopped", ids: &["zip", "fg_queue", "console", "texture_detail", "rdn", "check"] },
+    Fix { title: Own("El juego falla o se cierra", "O jogo trava ou fecha", "The game crashes or closes"), words: "crash crashes crashed crashing closes closing quits shuts desktop lost device error stopped", ids: &["zip", "fg_queue", "console", "texture_detail", "check"] },
     Fix { title: Own("El juego no arranca", "O jogo não abre", "The game won't start"), words: "start starting open opens launch launching boot wont doesnt nothing happens", ids: &["parts", "folder", "check", "zip"] },
     Fix { title: Own("Nunca termina de cargar", "Nunca termina de carregar", "It never finishes loading"), words: "loading load loads infinite forever endless stuck", ids: &["stream_budget", "cache"] },
     Fix { title: Own("Faltan cosas o aparecen de golpe", "Faltam coisas ou surgem de repente", "Things are missing or pop in"), words: "missing invisible disappear disappearing disappears vanish holes gone pop popping popin appear", ids: &["mesh_defer", "draw_scale", "world_lod"] },

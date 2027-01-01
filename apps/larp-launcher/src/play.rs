@@ -103,6 +103,25 @@ pub fn has_fsr(layer: Option<&Layer>) -> bool {
     })
 }
 
+/// AMD's FSR 3.1 for Vulkan, in `bin\fsr`, and HelixSR's FSR 4.1 Lite for it, in `bin\helixsr-fsr`.
+pub const FSR_VK: &str = "amd_fidelityfx_vk.dll";
+pub const HELIX_FSR_VK: &str = "amd_fidelityfx_upscaler_vk.dll";
+
+pub fn has_fsr_vk(layer: Option<&Layer>) -> bool {
+    layer.is_some_and(|l| dll_ok(&l.bin.join("fsr").join(FSR_VK)))
+}
+pub fn has_helix_fsr_vk(layer: Option<&Layer>) -> bool {
+    layer.is_some_and(|l| dll_ok(&l.bin.join("helixsr-fsr").join(HELIX_FSR_VK)))
+}
+
+/// The folder FSR runs from on the Vulkan layer: HelixSR's where that is the version chosen and it is there, else AMD's.
+fn fsr_vk_dir(s: &Settings, layer: &Layer) -> Option<std::path::PathBuf> {
+    if s.get("fsr_version").starts_with("helix") && has_helix_fsr_vk(Some(layer)) {
+        return Some(layer.bin.join("helixsr-fsr"));
+    }
+    has_fsr_vk(Some(layer)).then(|| layer.bin.join("fsr"))
+}
+
 /// HelixSR's FSR 4 beside AMD's files (`bin\helixsr-fsr`, made by the Get it button): the folder.
 pub fn helix_fsr_dir(layer: Option<&Layer>) -> Option<std::path::PathBuf> {
     let dir = layer?.bin.join("helixsr-fsr");
@@ -410,10 +429,19 @@ fn xess_factor(choice: &str) -> Option<&'static str> {
 }
 
 /// Whether the layer's upscaler runs with these choices (one missing here runs as FSR,
-/// [`menu_choices`]): frame generation of any kind needs it.
+/// [`menu_choices`]): frame generation of any kind needs it. On DirectX 12; for Vulkan, [`fg_on_vulkan`].
 pub fn upscales(s: &Settings, layer: &Layer) -> bool {
-    menu_choices(s, Some(layer)).0.iter().any(|(k, v)| *k == "upscaler" && v != "off")
+    !crate::backend::vulkan(s) && menu_choices(s, Some(layer)).0.iter().any(|(k, v)| *k == "upscaler" && v != "off" && v != TAA_NATIVE)
 }
+
+/// What the frame generation chosen runs as on the Vulkan layer, which has FSR's at 2x alone: by AMD's file for Vulkan, with
+/// one of the layer's upscalers. `None`: on DirectX 12, where [`fg_actual`] says it.
+pub fn fg_on_vulkan(s: &Settings, layer: Option<&Layer>) -> Option<&'static str> {
+    let runs = s.get("frame_generation") != "off" && with_upscaler(s.get("upscaler")) && has_fsr_vk(layer);
+    crate::backend::vulkan(s).then_some(if runs { FG_VULKAN } else { "off" })
+}
+/// The one frame generation of the Vulkan layer.
+pub const FG_VULKAN: &str = "fsr 2x";
 
 /// Whether `bin\D3D12` has the D3D12Core.dll that `larp.exe` asks for: with none there, with one of
 /// another version or with a file that is no DLL, D3D12 makes no device (`0x887E0003`).
@@ -562,6 +590,17 @@ fn fg_remapped(choice: &str, nvidia: bool, xess_runs: bool, upscales: bool, heli
     (choice.starts_with("dlss ") && !nvidia) || (xess_factor(choice).is_some() && !xess_runs) || (choice == HELIX_FG && !helix)
 }
 
+/// The game's own anti-aliasing at the full size, as the choice and the game's settings file have it (`larp_game::settings`).
+pub const TAA_NATIVE: &str = "taa native";
+/// Its name, the same in every language.
+pub const TAA_NATIVE_NAME: &str = "TAA (Native)";
+
+/// Whether the choice is one of the layer's upscalers, and not the game's own anti-aliasing, at two thirds or at the
+/// full size: that has no render size to set, no sharpening and no frame generation.
+pub fn with_upscaler(upscaler: &str) -> bool {
+    !matches!(upscaler, "game taa" | TAA_NATIVE)
+}
+
 /// The upscaler the choice asks for that is not here: the game runs without it, on another one
 /// or on its own anti-aliasing (see [`menu_choices`]).
 pub fn missing_upscaler(s: &Settings, host: &crate::profiles::Host) -> Option<&'static str> {
@@ -588,14 +627,16 @@ fn disclosure(s: &Settings, layer: &Layer) -> String {
     let kind = value("upscaler").unwrap_or("off");
     let configured = if kind == "off" {
         "game taa".to_owned()
+    } else if kind == TAA_NATIVE {
+        kind.to_owned()
     } else if let Some(mode) = value("upscaler_mode") {
         format!("{kind} {mode}")
     } else {
         kind.to_owned()
     };
     let mut line = format!(
-        "launcher plan: resolution={:?} upscaler={requested:?} texture_detail={:?} frame_rate={:?}",
-        s.get("resolution"), s.get("texture_detail"), s.get("frame_rate")
+        "launcher plan: graphics={} resolution={:?} upscaler={requested:?} texture_detail={:?} frame_rate={:?}",
+        s.get(crate::backend::KEY), s.get("resolution"), s.get("texture_detail"), s.get("frame_rate")
     );
     if configured != requested && !(requested == "off" && configured == "game taa") {
         let _ = write!(line, " runs={configured:?} (configured; see runtime log)");
@@ -640,9 +681,12 @@ pub fn menu_choices(s: &Settings, layer: Option<&Layer>) -> (Values, Values) {
     file.push(("real_frame_cap", match s.get("real_frame_cap") { "off" => "default", v => v }.into()));
     // A DLSS choice with no DLSS here (neither NVIDIA's DLL nor HelixSR's, or another card now): the
     // same mode by FSR.
+    // (The Vulkan layer runs FSR and XeSS.)
+    let vulkan = crate::backend::vulkan(s);
+    let fg = fg_on_vulkan(s, layer).unwrap_or(s.get("frame_generation"));
     let mut up = s.get("upscaler").to_owned();
     if let Some(mode) = mode_of(&up, "dlss ")
-        && !dlss_runs(layer)
+        && (vulkan || !dlss_runs(layer))
     {
         up = format!("fsr {mode}");
     }
@@ -656,21 +700,24 @@ pub fn menu_choices(s: &Settings, layer: Option<&Layer>) -> (Values, Values) {
         file.push(("upscaler", "dlss".into()));
         file.push(("upscaler_mode", mode.into()));
         file.push(("upscaler_sharpening", s.get("sharpening").into()));
-        frame_generation(&mut file, s.get("frame_generation"), layer);
+        frame_generation(&mut file, fg, layer);
     } else if let Some(mode) = mode_of(&up, "xess ") {
         file.push(("upscaler", "xess".into()));
         file.push(("upscaler_mode", mode.into()));
         file.push(("upscaler_sharpening", s.get("sharpening").into()));
-        frame_generation(&mut file, s.get("frame_generation"), layer);
+        frame_generation(&mut file, fg, layer);
     } else if let Some(mode) = mode_of(&up, "fsr ")
-        && has_fsr(layer)
+        // (Without FSR's file there the title's own draws at the mode's size.)
+        && (vulkan || has_fsr(layer))
     {
         file.push(("upscaler", "fsr".into()));
         file.push(("upscaler_mode", mode.into()));
         file.push(("upscaler_sharpening", s.get("sharpening").into()));
-        frame_generation(&mut file, s.get("frame_generation"), layer);
+        frame_generation(&mut file, fg, layer);
     } else {
-        file.push(("upscaler", "off".into()));
+        // (The game's own needs no file of ours.)
+        let own = if up == TAA_NATIVE { TAA_NATIVE } else { "off" };
+        file.push(("upscaler", own.into()));
         file.push(("frame_generation", "off".into()));
     }
     file.push(("exposure", exposure(s.get("exposure"))));
@@ -1312,8 +1359,11 @@ const F10_HAS: &[&str] = &[
 /// The launcher's defaults for the options of the game's `settings.ini`, for F10's own resets
 /// (`LARP_SETTING_DEFAULTS`): as PLAY writes a new install's ([`fresh`]). Those the game's own
 /// default stands for are left out.
-fn setting_defaults(layer: &Layer) -> String {
-    let (file, _) = menu_choices(&fresh(Some(layer)), Some(layer));
+fn setting_defaults(s: &Settings, layer: &Layer) -> String {
+    let mut own = fresh(Some(layer));
+    // (F10 leaves what draws the game alone, and the files an upscaler needs go by it.)
+    own.set(crate::backend::KEY, s.get(crate::backend::KEY));
+    let (file, _) = menu_choices(&own, Some(layer));
     let own: Vec<(&str, &str)> = file.iter().filter(|(k, v)| *k != "language" && v != "default").map(|(k, v)| (*k, v.as_str())).collect();
     crate::profiles::encode(&own)
 }
@@ -1398,6 +1448,7 @@ pub fn sync_from_game(s: &mut Settings, layer: Option<&Layer>) -> Vec<&'static s
             put(s, "upscaler", format!("{up} {}", crate::profiles::mode_at(n)));
         }
         (Some("off"), _) => put(s, "upscaler", "game taa".to_owned()),
+        (Some(own @ TAA_NATIVE), _) => put(s, "upscaler", own.to_owned()),
         _ => {}
     }
     if let Some(v) = get(&file, "upscaler_sharpening").filter(|v| matches!(*v, "default" | "off") || SHARPENING.contains(v)) {
@@ -1612,7 +1663,7 @@ pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
         e.push((k.to_owned(), v));
     };
     let bin = &layer.bin;
-    set(&mut e, "LARP_SETTING_DEFAULTS", setting_defaults(layer));
+    set(&mut e, "LARP_SETTING_DEFAULTS", setting_defaults(s, layer));
     set(&mut e, "LARP_GAME_DIR", crate::paths::tidy_dir(s.get("game_dir")));
     set(&mut e, "LARP_DATA_DIR", layer.home.join("data").display().to_string());
     set(&mut e, "LARP_CACHE_DIR", layer.home.join("cache").display().to_string());
@@ -1643,13 +1694,28 @@ pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
     // A choice that will not run as picked: the game's log and menu then name it too.
     let fg_choice = s.get("frame_generation");
     let fg_upscales = upscales(s, layer);
-    if fg_remapped(fg_choice, crate::system::has_rtx(), has_xess(Some(layer)) && fg_upscales, fg_upscales, has_helix_fg(Some(layer))) {
+    if let Some(runs) = fg_on_vulkan(s, Some(layer)) {
+        if runs != fg_choice {
+            set(&mut e, "LARP_FG_LAUNCHER_CHOICE", fg_choice.into());
+        }
+        // (Whether it runs is the game's setting, which F10 has too.)
+        if has_fsr_vk(Some(layer)) {
+            set(&mut e, "LGX_FSR_FG", bin.join("fsr").display().to_string());
+        }
+    } else if fg_remapped(fg_choice, crate::system::has_rtx(), has_xess(Some(layer)) && fg_upscales, fg_upscales, has_helix_fg(Some(layer))) {
         set(&mut e, "LARP_FG_LAUNCHER_CHOICE", fg_choice.into());
     }
     if has_xess(Some(layer)) || has_xess_sr(Some(layer)) {
         set(&mut e, "LARP_XESS_PATH", bin.join("xess").display().to_string());
     }
-    if has_fsr(Some(layer)) {
+    if crate::backend::vulkan(s) && has_xess_sr(Some(layer)) {
+        set(&mut e, "LGX_XESS", "1".into());
+    }
+    let for_vulkan = crate::backend::vulkan(s).then(|| fsr_vk_dir(s, layer)).flatten();
+    if let Some(folder) = for_vulkan {
+        set(&mut e, "LARP_FSR_PATH", folder.display().to_string());
+        set(&mut e, "LGX_FSR", "1".into());
+    } else if has_fsr(Some(layer)) {
         // HelixSR's folder lists its FSR 4 first, so it is what runs unless a version is named.
         let folder = helix_fsr_chosen(s, Some(layer));
         set(&mut e, "LARP_FSR_PATH", folder.unwrap_or_else(|| bin.join("fsr")).display().to_string());
@@ -1739,6 +1805,9 @@ pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
     if !s.on("mesh_defer") {
         set(&mut e, "LARP_MESH_DEFER_PIPELINE", "0".into());
     }
+    if crate::backend::vulkan(s) {
+        set(&mut e, "LUMEGX_RENDER", "lgx".into());
+    }
     // (Simple lighting goes to the game's file alone, `lighting`: as a variable it would hold the
     // F10 row, also where only a profile chose it.)
     // The title's recording threads: five (the game's own) to eight. Automatic sends nothing: the
@@ -1767,10 +1836,6 @@ pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
     if s.on("discord") {
         set(&mut e, "LARP_DISCORD", "1".into());
     }
-    // Last: what it needs stands over the player's own.
-    if crate::rdnative::on(s, Some(layer)) {
-        crate::rdnative::add_to(&mut e);
-    }
     e
 }
 
@@ -1787,8 +1852,6 @@ pub fn other_dxgi(layer: Option<&Layer>) -> Option<&'static str> {
     ["dxgi.dll", "d3d12.dll"].into_iter().find(|dll| bin.join(dll).is_file())
 }
 
-/// The `LARP_NAME=value` pairs of the Environment variables field, names in capitals; of a name
-/// given twice the last counts.
 /// `extra` with `name` set to `value`: in the place of what it was set to there, else after the rest, which
 /// stays as it was written.
 pub fn with_variable(extra: &str, name: &str, value: &str) -> String {
@@ -1800,14 +1863,16 @@ pub fn with_variable(extra: &str, name: &str, value: &str) -> String {
     if rest.is_empty() { format!("{name}={value}") } else { format!("{rest}; {name}={value}") }
 }
 
+/// The `LARP_NAME=value` pairs of the Environment variables field (`LGX_` and `LUMEGX_` ones too), names in capitals; of
+/// a name given twice the last counts.
 pub fn extra_variables(extra: &str) -> impl Iterator<Item = (String, &str)> {
     extra.split(';').filter_map(|piece| {
         let (name, value) = piece.split_once('=')?;
         let name = name.trim();
-        let ok = name.len() > 5
-            && name.as_bytes()[..5].eq_ignore_ascii_case(b"LARP_")
-            && name[5..].bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
-        ok.then(|| (name.to_ascii_uppercase(), value.trim()))
+        let name = name.to_ascii_uppercase();
+        let own = ["LARP_", "LGX_", "LUMEGX_"].into_iter().find_map(|ours| name.strip_prefix(ours));
+        let ok = own.is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'));
+        ok.then(|| (name, value.trim()))
     })
 }
 
@@ -2029,14 +2094,6 @@ fn start_unless(
         return Err(Starting.into());
     }
     let game = prepared(s, layer, go, running, presets);
-    match &game {
-        // It runs from the files beside it now.
-        Ok(_) => crate::rdnative::release(&layer.bin),
-        Err(_) if !crate::paths::game_running() => {
-            crate::rdnative::put_away(&layer.bin);
-        }
-        Err(_) => {}
-    }
     drop(one);
     game
 }
@@ -2051,19 +2108,15 @@ fn prepared(s: &mut Settings, layer: &Layer, go: Go, running: &dyn Fn() -> Vec<u
     for d in ["data", "cache", "logs"] {
         std::fs::create_dir_all(layer.home.join(d))?;
     }
-    // The experimental driver extension's DLLs beside `larp.exe`, or none left of an earlier run.
-    let extension = crate::rdnative::on(s, Some(layer));
-    if extension {
-        crate::rdnative::place(&layer.bin).map_err(|stop| anyhow::anyhow!("RDNative: {stop:?}"))?;
-    } else if !crate::paths::game_running() {
-        anyhow::ensure!(crate::rdnative::put_away(&layer.bin), "RDNative: d3d12.dll");
+    // None of the DLLs an earlier launcher put beside `larp.exe`: the game would load them.
+    if !crate::paths::game_running() {
+        anyhow::ensure!(crate::rdnative::put_away(&layer.bin), "d3d12.dll");
     }
-    start_from(s, layer, extension, go, presets)
+    start_from(s, layer, go, presets)
 }
 
-/// [`start`], once the files beside `larp.exe` are as they are to be: `extension` says whether the experimental driver
-/// extension's are there.
-fn start_from(s: &mut Settings, layer: &Layer, extension: bool, go: Go, presets: Option<&crate::support::Presets>) -> anyhow::Result<std::process::Child> {
+/// [`start`], once the files beside `larp.exe` are as they are to be.
+fn start_from(s: &mut Settings, layer: &Layer, go: Go, presets: Option<&crate::support::Presets>) -> anyhow::Result<std::process::Child> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let id = crate::paths::title_id(s.get("game_dir"));
@@ -2083,7 +2136,6 @@ fn start_from(s: &mut Settings, layer: &Layer, extension: bool, go: Go, presets:
     let logs = layer.home.join("logs");
     // The last run's log stays if that run ended badly: its crash record names it.
     larp_core::runlog::keep_if_bad(&logs);
-    crate::rdnative::drop_logs(&logs, extension);
     let mut err = std::fs::File::create(logs.join("play.log"))?;
     // What was chosen, at the head of the log; the game writes on behind it.
     let _ = std::io::Write::write_fmt(&mut err, format_args!("{}\n", disclosure(s, layer)));
@@ -2108,10 +2160,6 @@ fn start_from(s: &mut Settings, layer: &Layer, extension: bool, go: Go, presets:
     for e in unwritten.iter().flat_map(|e| e.lines()) {
         let _ = std::io::Write::write_fmt(&mut err, format_args!("launcher       warning: a settings file could not be written and is as before: {e}\n"));
     }
-    if let Some(note) = crate::rdnative::head_note(s, layer, extension) {
-        let _ = std::io::Write::write_fmt(&mut err, format_args!("{note}\n"));
-    }
-    s.set("rdnative_ran", if extension { crate::paths::unix_now().to_string() } else { "0".to_owned() });
     if let Some(note) = texture_note(s) {
         let _ = std::io::Write::write_fmt(&mut err, format_args!("{note}\n"));
     }
@@ -2662,7 +2710,7 @@ mod tests {
         }
         for (key, values) in [
             ("resolution", &["default"][..]),
-            ("upscaler", &["game taa"]),
+            ("upscaler", &["game taa", "taa native"]),
             ("language", &["auto", "en", "pt-BR", "es", "de", "fr", "pl", "tr", "zh-CN", "zh-TW"]),
             ("frame_rate", &["30", "40", "60"]),
             ("sharpening", &["default", "off", "0.1", "0.2", "0.3", "0.4", "0.5", "0.6", "0.7", "0.8", "0.9", "1", "1.25", "1.5", "1.75", "2"]),
@@ -2718,7 +2766,7 @@ mod tests {
         let d = scratch("missing-upscaler");
         let mut s = Settings::default();
         let bare = layer_in(&d, false, false);
-        for (choice, name) in [("fsr balanced", Some("FSR")), ("dlss quality", Some("DLSS")), ("xess quality", Some("XeSS")), ("game taa", None)] {
+        for (choice, name) in [("fsr balanced", Some("FSR")), ("dlss quality", Some("DLSS")), ("xess quality", Some("XeSS")), ("game taa", None), ("taa native", None)] {
             s.set("upscaler", choice);
             assert_eq!(missing_upscaler(&s, &upscaler_host(Some(&bare))), name, "{choice}");
             assert_eq!(missing_upscaler(&s, &upscaler_host(None)), name, "{choice}, no layer");
@@ -2869,9 +2917,17 @@ mod tests {
         assert_eq!(get("LARP_XESS_FG"), Some("3"));
         assert_eq!(get("LARP_XESS_PATH"), Some(xess.display().to_string().as_str()));
         // The game's own anti-aliasing gives it no inputs: not asked for.
-        s.set("upscaler", "game taa");
-        let e = environment(&s, &layer_in(&d, true, false), true, "20260101-000000");
-        assert!(!e.iter().any(|(n, _)| n == "LARP_XESS_FG"));
+        assert_eq!((TAA_NATIVE, TAA_NATIVE_NAME), (larp_game::settings::TAA_NATIVE, larp_game::settings::TAA_NATIVE_NAME));
+        for (own, written) in [("game taa", "off"), ("taa native", "taa native")] {
+            s.set("upscaler", own);
+            let layer = layer_in(&d, true, false);
+            let e = environment(&s, &layer, true, "20260101-000000");
+            assert!(!e.iter().any(|(n, _)| n == "LARP_XESS_FG"), "{own}");
+            assert!(!upscales(&s, &layer) && !with_upscaler(own));
+            let file = menu_choices(&s, Some(&layer)).0;
+            assert!(file.contains(&("upscaler", written.into())) && file.contains(&("frame_generation", "off".into())), "{own}: {file:?}");
+            assert!(!file.iter().any(|(k, _)| *k == "upscaler_mode"));
+        }
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -3127,6 +3183,86 @@ mod tests {
         assert_eq!(asked(&Settings::default()).as_deref(), Some("1"));
         assert_eq!(asked(&Settings::parse("discord = off\n")), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vulkan_has_fsrs_frame_generation_alone_and_off_by_default() {
+        let d = scratch("backend-fg");
+        let layer = layer_in(&d, false, false);
+        let mut s = Settings::parse("graphics_api = vulkan\nupscaler = fsr quality\n");
+        let gets = |s: &Settings| {
+            let (file, e) = (menu_choices(s, Some(&layer)).0, environment(s, &layer, true, ""));
+            let env = |k: &str| e.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
+            let set = file.iter().rev().find(|(k, _)| *k == "frame_generation").unwrap().1.clone();
+            (set, env("LGX_FSR_FG").is_some(), env("LARP_FG_LAUNCHER_CHOICE"))
+        };
+        s.set("frame_generation", "fsr 2x");
+        assert_eq!(gets(&s), ("off".into(), false, Some("fsr 2x".into())), "AMD's file is not there");
+        std::fs::create_dir_all(layer.bin.join("fsr")).unwrap();
+        write_dll(&layer.bin.join("fsr").join(FSR_VK));
+        assert_eq!(gets(&s), ("2x".into(), true, None));
+        s.set("upscaler", "xess quality");
+        assert_eq!(gets(&s).0, "2x", "with either upscaler");
+        // One that Vulkan does not have runs as FSR's, and the game says so.
+        s.set("frame_generation", "mvfg 3x");
+        assert_eq!(gets(&s), ("2x".into(), true, Some("mvfg 3x".into())));
+        assert!(menu_choices(&s, Some(&layer)).0.contains(&("frame_generator", "fsr".into())));
+        s.set("upscaler", TAA_NATIVE);
+        assert_eq!(gets(&s), ("off".into(), true, Some("mvfg 3x".into())), "no upscaler; F10 can still turn it on");
+        s.set("upscaler", "fsr quality");
+        s.set("frame_generation", Settings::default().get("frame_generation"));
+        assert_eq!(gets(&s), ("off".into(), true, None), "off unless it is chosen");
+        s.set("graphics_api", "directx");
+        assert!(!gets(&s).1 && fg_on_vulkan(&s, Some(&layer)).is_none());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn vulkan_is_asked_for_where_it_is_chosen() {
+        let d = scratch("backend");
+        let layer = layer_in(&d, false, false);
+        let mut s = Settings::default();
+        let asked = |s: &Settings| environment(s, &layer, false, "").into_iter().find(|(k, _)| k == "LUMEGX_RENDER").map(|(_, v)| v);
+        assert_eq!(asked(&s), None);
+        s.set("graphics_api", "vulkan");
+        assert_eq!(asked(&s).as_deref(), Some("lgx"));
+        s.set("upscaler", "fsr quality");
+        assert!(!upscales(&s, &layer));
+        // FSR there, by the version chosen and the files that are there; another upscaler chosen is FSR, but for XeSS where its file is.
+        let fsr = |s: &Settings| {
+            let e = environment(s, &layer, false, "");
+            let get = |k: &str| e.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
+            (get("LGX_FSR"), get("LARP_FSR_PATH").map(|p| p.rsplit('\\').next().unwrap().to_owned()))
+        };
+        assert_eq!(fsr(&s), (None, None));
+        for folder in ["fsr", "helixsr-fsr"] {
+            std::fs::create_dir_all(layer.bin.join(folder)).unwrap();
+        }
+        write_dll(&layer.bin.join("fsr").join(FSR_VK));
+        s.set("fsr_version", "helix");
+        assert_eq!(fsr(&s), (Some("1".into()), Some("fsr".into())));
+        write_dll(&layer.bin.join("helixsr-fsr").join(HELIX_FSR_VK));
+        assert_eq!(fsr(&s), (Some("1".into()), Some("helixsr-fsr".into())));
+        s.set("fsr_version", "newest");
+        assert_eq!(fsr(&s), (Some("1".into()), Some("fsr".into())));
+        for up in ["fsr quality", "dlss quality", "xess quality"] {
+            s.set("upscaler", up);
+            let file = menu_choices(&s, Some(&layer)).0;
+            assert!(file.contains(&("upscaler", "fsr".into())) && file.contains(&("upscaler_mode", "quality".into())), "{up}");
+        }
+        let xess = |s: &Settings| environment(s, &layer, false, "").into_iter().find(|(k, _)| k == "LGX_XESS").map(|(_, v)| v);
+        assert_eq!(xess(&s), None);
+        std::fs::create_dir_all(layer.bin.join("xess")).unwrap();
+        write_dll(&layer.bin.join("xess").join("libxess.dll"));
+        assert_eq!(xess(&s).as_deref(), Some("1"));
+        assert!(menu_choices(&s, Some(&layer)).0.contains(&("upscaler", "xess".into())));
+        s.set("graphics_api", "directx");
+        assert_eq!(xess(&s), None);
+        assert_eq!(fsr(&s), (None, None), "DirectX has files of its own");
+        s.set("graphics_api", "vulkan");
+        s.set("extra", "LUMEGX_RENDER=beta2");
+        assert_eq!(asked(&s).as_deref(), Some("beta2"), "the player's own comes last");
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
@@ -3402,7 +3538,7 @@ mod tests {
             assert_eq!(to_game(&s), 0, "{here}");
             s.set("extra", "LARP_TEXTURE_LIMIT=800");
             assert_eq!(to_game(&s), 1);
-            assert!(!setting_defaults(&layer).contains("texture_memory"));
+            assert!(!setting_defaults(&s, &layer).contains("texture_memory"));
             let _ = std::fs::remove_dir_all(&d);
         }
     }
@@ -3614,7 +3750,7 @@ mod tests {
 
     /// A choice that is not a new install's for every key a Reset puts back.
     const CHANGED: &[(&str, &str)] = &[
-        ("console", "ps5-pro"), ("window_mode", "windowed"), ("resolution", "2560x1440"), ("frame_rate", "40"), ("real_frame_cap", "25"), ("exposure", "1"),
+        ("console", "ps5-pro"), ("graphics_api", "vulkan"), ("window_mode", "windowed"), ("resolution", "2560x1440"), ("frame_rate", "40"), ("real_frame_cap", "25"), ("exposure", "1"),
         ("upscaler", "fsr quality"), ("fsr_version", "newest"), ("dlss_model", "k"), ("sharpening", "0.6"), ("frame_generation", "fsr 2x"), ("fg_queue", "on"),
         ("texture_detail", "2 levels down"), ("texture_memory", "800 MB"), ("texture_auto", "was"), ("stream_budget", "2500"), ("budget_raised", "2000"), ("input", "pad"), ("keyboard", "modern"),
         ("darner_mouse", "on"), ("mouse_sens", "1.5"), ("invert_y", "on"), ("prompts", "xbox"), ("ds_triggers", "off"), ("first_person", "on"),
@@ -3622,7 +3758,7 @@ mod tests {
         ("cpu_reuse", "off"), ("mesh_defer", "off"), ("simple_light", "on"), ("recording_threads", "5"), ("async_compute", "on"),
         ("world_lod", "keep"), ("draw_scale", "60%"), ("crowd_density", "50%"), ("traffic_density", "25%"),
         ("title_options", "rt_local_shadows=low;local_shadow_quality=high"), ("check_seen", "x"), ("mfg_seen", "on"), ("files_seen", "x"), ("files_stop", "5"),
-        ("extra", "LARP_X=1"), ("hide_on_play", "off"), ("skip_intro", "off"), ("achievement_popup", "off"), ("achievement_place", "top"), ("achievement_size", "large"), ("rdnative", "on"),
+        ("extra", "LARP_X=1"), ("hide_on_play", "off"), ("skip_intro", "off"), ("achievement_popup", "off"), ("achievement_place", "top"), ("achievement_size", "large"),
     ];
 
     /// The game's files as F10 leaves them with nothing at its default: every option of the
@@ -3643,35 +3779,13 @@ mod tests {
     }
 
     /// Every option of the title's as the launcher's defaults have it in its file, or at the title's own.
-    fn assert_default(ini: &Path, layer: &Layer) {
-        let (now, own) = (ini_values(ini), setting_defaults(layer));
+    fn assert_default(s: &Settings, ini: &Path, layer: &Layer) {
+        let (now, own) = (ini_values(ini), setting_defaults(s, layer));
         let own = crate::profiles::decode(&own);
         for o in larp_game::settings::SETTINGS.iter().filter(|o| o.key != "language") {
             let want = own.iter().find(|(k, _)| k == o.key).map_or("default", |(_, v)| v);
             assert_eq!(now.get(o.key).map_or("default", String::as_str), want, "{}", o.key);
         }
-    }
-
-    /// The experimental driver extension has the last word on its variables while it is on, and none while it is not.
-    #[test]
-    fn the_driver_extension_sets_what_it_needs_only_while_it_is_on() {
-        let d = scratch("rdnative-env");
-        let layer = layer_in(&d, true, false);
-        crate::rdnative::tests::installed_with(&layer.bin, "cmd");
-        let mut s = Settings::default();
-        s.set("extra", "LARP_BARYCENTRICS=1;LARP_XESS_FG=2;LARP_X=1");
-        s.set("rdnative_agreed", "on");
-        let of = |s: &Settings, name: &str| environment(s, &layer, true, "").into_iter().find(|(n, _)| n == name).map(|(_, v)| v);
-        for (chosen, used) in [("off", false), ("on", true)] {
-            s.set("rdnative", chosen);
-            let want = |on: &str, off: Option<&str>| if used { Some(on.to_owned()) } else { off.map(str::to_owned) };
-            assert_eq!(of(&s, "LARP_BARYCENTRICS"), want("0", Some("1")));
-            assert_eq!(of(&s, "LARP_MESH_RECORDS"), want("1", None));
-            assert_eq!(of(&s, "LARP_OWN_DLLS"), want("trust", None));
-            assert_eq!(of(&s, "LARP_XESS_FG"), (!used).then(|| "2".to_owned()));
-            assert_eq!(of(&s, "LARP_X").as_deref(), Some("1"));
-        }
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// Every key a Reset puts back.
@@ -3736,7 +3850,7 @@ mod tests {
                 s = reopened(&s, &layer);
                 if by_f10 {
                     write_as_play(&mut s, &layer);
-                    restored_in_f10(&ini, &menu, &layer, "1");
+                    restored_in_f10(&s, &ini, &menu, &layer, "1");
                 } else {
                     reset(&mut s, Some(&layer)).unwrap();
                 }
@@ -3746,6 +3860,9 @@ mod tests {
                 for key in put_back().filter(|k| !by_f10 || F10_HAS.contains(k) && !hidden(k) || *k == "keyboard") {
                     assert_eq!(s.get(key), first.get(key), "{key}, {gb} GB, fsr {fsr}, dlss {dlss}, F10 {by_f10}");
                 }
+                // (F10 leaves what draws the game alone: the new install is then compared on the same.)
+                first.set(crate::backend::KEY, s.get(crate::backend::KEY));
+                write_as_play(&mut first, &new_layer);
                 // (F10 has no switch for the intro movie: there the launcher's stands.)
                 let line = |s: &Settings| arguments(s).into_iter().skip(2).take_while(|a| !by_f10 || a != "--").collect::<Vec<_>>();
                 assert_eq!(line(&s), line(&first));
@@ -4164,7 +4281,7 @@ mod tests {
                 s = reopened(&s, &layer);
                 apply_keyboard(&s, &layer).unwrap();
                 write_as_play(&mut s, &layer);
-                assert_default(&ini, &layer);
+                assert_default(&s, &ini, &layer);
                 let mut new = fresh(Some(&layer));
                 for key in put_back() {
                     assert_eq!(s.get(key), if key == "keyboard" { "custom" } else { new.get(key) }, "{key}");
@@ -4224,7 +4341,7 @@ mod tests {
         let d = scratch("setting-defaults");
         for (fsr, gb) in [(true, 0.0), (false, 0.0), (true, 6.0), (true, 4.0)] {
             CARD_GB.set(gb);
-            let given = crate::profiles::decode(&setting_defaults(&layer_in(&d, fsr, false)));
+            let given = crate::profiles::decode(&setting_defaults(&Settings::default(), &layer_in(&d, fsr, false)));
             assert!(given.iter().any(|(k, v)| k == "upscaler" && v == if fsr { "fsr" } else { "off" }));
             assert!(given.iter().any(|(k, v)| k == "frame_rate" && v == "30"));
             for (k, v) in given {
@@ -4240,8 +4357,8 @@ mod tests {
     }
 
     /// The game's files after F10's "Restore built-in defaults", at the time `at`.
-    fn restored_in_f10(ini: &Path, menu: &Path, layer: &Layer, at: &str) {
-        let own = crate::profiles::decode(&setting_defaults(layer));
+    fn restored_in_f10(s: &Settings, ini: &Path, menu: &Path, layer: &Layer, at: &str) {
+        let own = crate::profiles::decode(&setting_defaults(s, layer));
         let all: Values = larp_game::settings::SETTINGS
             .iter()
             .filter(|o| o.key != "language")
@@ -4259,7 +4376,7 @@ mod tests {
             let (ini, menu) = all_changed_in_f10(&layer);
             s = reopened(&s, &layer);
             write_as_play(&mut s, &layer);
-            restored_in_f10(&ini, &menu, &layer, "1");
+            restored_in_f10(&s, &ini, &menu, &layer, "1");
             for _ in 0..2 {
                 s = reopened(&s, &layer);
                 // (F10 leaves alone what it does not offer.)
@@ -4269,7 +4386,7 @@ mod tests {
                 assert_eq!(s.get("keyboard"), "custom", "the keys stay");
                 assert_eq!((s.get("audio_lock"), s.get("extra")), ("off", "LARP_X=1"), "F10 has neither");
                 write_as_play(&mut s, &layer);
-                assert_default(&ini, &layer);
+                assert_default(&s, &ini, &layer);
                 let menu = ini_values(&menu);
                 for (key, default) in [("prompts", "auto"), ("controls", "auto"), ("ds_triggers", "auto"), ("perf_overlay", "0"), ("fg_present_queue", "0")] {
                     assert_eq!(menu.get(key).map_or(default, String::as_str), default, "{key}");
@@ -4283,7 +4400,7 @@ mod tests {
             write_as_play(&mut s, &layer);
             assert_eq!(reopened(&s, &layer).get("console"), "series-x");
             // And what F10 changed after restoring again, in the same session, is taken.
-            restored_in_f10(&ini, &menu, &layer, "2");
+            restored_in_f10(&s, &ini, &menu, &layer, "2");
             set_ini_values(&ini, &vec![("frame_rate", "60".into()), ("upscaler_sharpening", "0.4".into())]).unwrap();
             s = reopened(&s, &layer);
             assert_eq!((s.get("console"), s.get("frame_rate"), s.get("sharpening")), ("series-s", "60", "0.4"));

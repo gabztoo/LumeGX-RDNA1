@@ -12,7 +12,8 @@
 //! - `texture_detail`: never fuller than the card's memory allows (a level down under 9 GB,
 //!   two under 7 GB, one when unknown).
 //!
-//! What this PC takes off every profile is [`limits`], one rule with its numbers in one table: a
+//! Some cards have values of their own in a profile, the backend, the console and the output among them (the file's `cards`:
+//! RX 5000). What this PC takes off every profile is [`limits`], one rule with its numbers in one table: a
 //! profile applied and the values shown beforehand both come from [`resolve`]. Which one fits a PC
 //! best is [`best_fit`], by the ratings of its parts ([`crate::ratings`]).
 //!
@@ -20,7 +21,7 @@
 //! a limit goes below 85% of the draw distance, the people or the cars (`WORLD_FLOOR`, held by a test).
 //!
 //! A profile is how fast the game runs. How it looks is the console, a choice of its own that no
-//! profile touches: Series S, Series X, or [`PS5_PRO`], a Series X with the PS5 Pro graphics
+//! profile touches but on the cards above: Series S, Series X, or [`PS5_PRO`], a Series X with the PS5 Pro graphics
 //! preset the title has in its files. Its lamps' shadows are held at the Series X's
 //! ([`PS5_PRO_HELD`]), and on a card without ray queries its other ray-traced options too: they
 //! go to the title's `settings.ini` and are recorded in the launcher key `title_options`
@@ -88,17 +89,34 @@ struct Presets {
     balanced: Values,
     high_quality: Values,
 }
+impl Presets {
+    /// As [`Id`] has them.
+    fn each(&self) -> [&Values; 3] {
+        [&self.optimized, &self.balanced, &self.high_quality]
+    }
+}
 #[derive(serde::Deserialize)]
 struct CardLimit {
     under_vram_gb: f64,
     textures: String,
     set: Option<Values>,
 }
+/// What some cards have in place of the presets' values.
+#[derive(serde::Deserialize)]
+struct CardRow {
+    /// In capitals: one of them is in the card's name.
+    names: Vec<String>,
+    from_vram_gb: f64,
+    #[serde(flatten)]
+    presets: Presets,
+}
 #[derive(serde::Deserialize)]
 struct File {
     format: u32,
     revision: u32,
     presets: Presets,
+    #[serde(default)]
+    cards: Vec<CardRow>,
     card_limits: Vec<CardLimit>,
 }
 
@@ -112,6 +130,7 @@ const SETS: [&str; 11] = [
 /// what is sent, the command line) are the player's own, and no file can set them.
 #[rustfmt::skip]
 const OPTIONS: &[(&str, &str)] = &[
+    ("graphics_api", "directx | vulkan"),
     ("frame_rate", "30 | 40 | 60"),
     ("real_frame_cap", "off | 15 to 60"),
     ("upscaler", "@native | @quality | @balanced | @performance | @ultra performance | @33% to @100%"),
@@ -156,10 +175,17 @@ fn parse(text: &str) -> Option<File> {
     let file: File = serde_json::from_str(&crate::shared::data_of(text)).ok()?;
     let fine = |v: &Values| v.0.iter().enumerate().all(|(i, (k, value))| can_be(k, value) && !v.0[..i].iter().any(|(other, _)| other == k));
     let whole = |v: &Values| fine(v) && SETS.iter().all(|set| v.0.iter().any(|(k, _)| k == set));
-    let presets = [&file.presets.optimized, &file.presets.balanced, &file.presets.high_quality].into_iter().all(whole);
+    let presets = file.presets.each().into_iter().all(whole);
+    let keys = |v: &Values| v.0.iter().map(|(k, _)| k.clone()).collect::<std::collections::BTreeSet<_>>();
+    // (What one preset alone had of a console or a backend would stay when the player goes on to another.)
+    let apart = |v: &Values| keys(v).into_iter().filter(|k| !SETS.contains(&k.as_str())).collect::<Vec<_>>();
+    let cards = file.cards.iter().all(|c| {
+        let each = c.presets.each();
+        !c.names.is_empty() && c.names.iter().all(|n| !n.is_empty() && *n == n.to_uppercase()) && c.from_vram_gb > 0. && each.iter().all(|v| fine(v) && apart(v) == apart(each[0]))
+    });
     let limits = file.card_limits.iter().all(|l| l.under_vram_gb > 0. && can_be("texture_detail", &l.textures) && l.set.as_ref().is_none_or(fine));
     let sorted = file.card_limits.windows(2).all(|w| w[0].under_vram_gb < w[1].under_vram_gb);
-    (file.format == 1 && presets && limits && sorted).then_some(file)
+    (file.format == 1 && presets && cards && limits && sorted).then_some(file)
 }
 
 /// The number of a copy of the file, if this launcher can go by it.
@@ -167,9 +193,16 @@ pub fn revision_of(text: &str) -> Option<u32> {
     parse(text).map(|f| f.revision)
 }
 
-/// Both parts of the file as the rest of the launcher takes them.
-static READ: std::sync::LazyLock<(Vec<Profile>, Vec<CardTier>)> = std::sync::LazyLock::new(|| {
-    let File { presets, card_limits, .. } = parse(&crate::shared::PRESETS.text()).expect("the copy built in is tested");
+/// A [`CardRow`], its presets as [`Id`] has them.
+struct Card {
+    names: Vec<String>,
+    from_gb: f64,
+    values: [&'static [(&'static str, &'static str)]; 3],
+}
+
+/// The file's parts as the rest of the launcher takes them.
+static READ: std::sync::LazyLock<(Vec<Profile>, Vec<CardTier>, Vec<Card>)> = std::sync::LazyLock::new(|| {
+    let File { presets, cards, card_limits, .. } = parse(&crate::shared::PRESETS.text()).expect("the copy built in is tested");
     let profile = |id, name, tip, glyph, values: Values| Profile { id, name, tip, glyph, values: values.kept() };
     let profiles = vec![
         profile(Id::Optimized, "prof_optimized", "prof_optimized_tip", "\u{e945}", presets.optimized),
@@ -179,7 +212,8 @@ static READ: std::sync::LazyLock<(Vec<Profile>, Vec<CardTier>)> = std::sync::Laz
     let tier = |l: CardLimit| CardTier { under_gb: l.under_vram_gb, textures: texture_rank(&l.textures), held: l.set.map_or(&[], Values::kept) };
     // (The last fits any card.)
     let tiers = card_limits.into_iter().map(tier).chain([CardTier { under_gb: f64::INFINITY, textures: 0, held: &[] }]).collect();
-    (profiles, tiers)
+    let card = |c: CardRow| Card { names: c.names, from_gb: c.from_vram_gb, values: [c.presets.optimized, c.presets.balanced, c.presets.high_quality].map(Values::kept) };
+    (profiles, tiers, cards.into_iter().map(card).collect())
 });
 
 /// The profiles, the lightest first.
@@ -189,6 +223,27 @@ pub fn all() -> &'static [Profile] {
 /// The limits by the card's memory, the smallest first.
 fn card_tiers() -> &'static [CardTier] {
     &READ.1
+}
+
+/// What `id` has of its own for this PC's card; nothing for most, and where the card's memory is not known.
+fn for_card(pc: &Pc, id: Id) -> &'static [(&'static str, &'static str)] {
+    let name = pc.gpu.to_uppercase();
+    let fits = |c: &&Card| knows_memory(pc) && pc.vram_gb >= c.from_gb && c.names.iter().any(|n| name.contains(n.as_str()));
+    READ.2.iter().find(fits).map_or(&[], |c| c.values[id as usize])
+}
+
+/// The output `resolution` and the upscaler's `mode` on a screen of `lines`: where it has fewer, the largest output that
+/// fits it, and the percentage that draws as many lines as before.
+fn on_screen(resolution: &'static str, mode: &str, lines: u32) -> (&'static str, String) {
+    let tall = |r: &str| r.split_once('x').and_then(|(_, h)| h.parse::<u32>().ok());
+    let kept = (resolution, mode.to_owned());
+    let (Some(out), Some(percent)) = (tall(resolution), mode_percent(mode)) else { return kept };
+    if lines == 0 || out <= lines {
+        return kept;
+    }
+    let sizes = OPTIONS.iter().find(|(k, _)| *k == "resolution").map_or("", |(_, v)| v).split(" | ");
+    let Some((less, fits)) = sizes.filter_map(|r| Some((r, tall(r)?))).find(|(_, h)| *h <= lines) else { return kept };
+    (less, mode_at((percent * out).div_ceil(fits).min(100)))
 }
 
 /// The console value for the title's own PS5 Pro graphics (`larp.exe run --console ps5-pro`).
@@ -372,13 +427,19 @@ pub fn texture_text(rank: u8) -> &'static str {
 pub fn resolve(p: &Profile, s: &Settings, here: &Here) -> Vec<(&'static str, String)> {
     let family = family(s, &here.host);
     let limits = limits(&here.pc);
-    let held = |key: &str| limits.held.iter().find(|(k, _)| *k == key).map(|(_, v)| *v);
+    let of = |list: &[(&str, &'static str)], key: &str| list.iter().find(|(k, _)| *k == key).map(|(_, v)| *v);
+    let held = |key: &str| of(limits.held, key);
+    let card = for_card(&here.pc, p.id);
+    // The card's own resolution and render size go together, and are for any screen already.
+    let sized = of(card, "resolution").zip(of(card, "upscaler").and_then(|u| u.strip_prefix('@'))).map(|(r, mode)| on_screen(r, mode, here.pc.screen_h));
     let mut out = Vec::new();
     for &(key, row) in p.values {
-        let value = held(key).unwrap_or(row);
+        let value = held(key).or(of(card, key)).unwrap_or(row);
         match key {
             "upscaler" => {
-                if let (Some(f), Some(mode)) = (family, value.strip_prefix('@')) {
+                if let (Some(f), Some((_, mode)), None) = (family, &sized, held(key)) {
+                    out.push((key, format!("{f} {mode}")));
+                } else if let (Some(f), Some(mode)) = (family, value.strip_prefix('@')) {
                     let lighter = if limits.lighter_upscaler { step_lighter(mode) } else { None };
                     out.push((key, format!("{f} {}", lighter.unwrap_or(mode))));
                 }
@@ -401,6 +462,11 @@ pub fn resolve(p: &Profile, s: &Settings, here: &Here) -> Vec<(&'static str, Str
     }
     let besides = limits.held.iter().filter(|(k, _)| !p.values.iter().any(|(row, _)| row == k));
     out.extend(besides.map(|&(k, v)| (k, v.to_owned())));
+    for &(k, v) in card {
+        if !out.iter().any(|(has, _)| *has == k) && !SETS.contains(&k) {
+            out.push((k, sized.as_ref().filter(|_| k == "resolution").map_or(v, |(r, _)| *r).to_owned()));
+        }
+    }
     out
 }
 
@@ -573,10 +639,13 @@ fn knows_memory(pc: &Pc) -> bool {
 
 /// The console to look at beside the profile that fits best, which no profile sets: Series X with High
 /// Quality on a card of 15 GB or more, else Series S. PS5 Pro is a look, not a matter of specs: never
-/// suggested, and left where it was chosen if the card has the memory.
+/// suggested, and left where it was chosen if the card has the memory. `None` too where the profile sets it for this card.
 pub fn advised_console(pc: &Pc, s: &Settings) -> Option<&'static str> {
     let is_big = pc.vram_gb >= BIG_CARD_GB;
     let fit = best_fit(pc)?;
+    if for_card(pc, fit.profile).iter().any(|(k, _)| *k == "console") {
+        return None;
+    }
     (s.get("console") != PS5_PRO || !is_big).then_some(if is_big && fit.profile == Id::High { "series-x" } else { "series-s" })
 }
 
@@ -663,7 +732,7 @@ mod tests {
         assert_eq!(lighter_mode("dlss balanced").as_deref(), Some("dlss performance"));
         assert_eq!(lighter_mode("fsr 62%").as_deref(), Some("fsr balanced"));
         assert_eq!(lighter_mode("fsr 51%").as_deref(), Some("fsr performance"));
-        for none in ["fsr 49%", "xess performance", "fsr ultra performance", "game taa", "off", "", "taa quality"] {
+        for none in ["fsr 49%", "xess performance", "fsr ultra performance", "game taa", "taa native", "off", "", "taa quality"] {
             assert_eq!(lighter_mode(none), None, "{none}");
         }
     }
@@ -674,10 +743,13 @@ mod tests {
         let said: serde_json::Value = serde_json::from_str(&crate::shared::data_of(FILE)).unwrap();
         let keys: Vec<_> = said.as_object().unwrap().keys().map(String::as_str).collect();
         for key in &keys {
-            assert!(["name", "format", "revision", "updated", "presets", "card_limits"].contains(key), "{key}");
+            assert!(["name", "format", "revision", "updated", "presets", "cards", "card_limits"].contains(key), "{key}");
         }
-        assert_eq!((keys.len(), said["format"].as_u64()), (6, Some(1)));
+        assert_eq!((keys.len(), said["format"].as_u64()), (7, Some(1)));
         assert_eq!(said["presets"].as_object().unwrap().len(), all().len());
+        for card in said["cards"].as_array().unwrap() {
+            assert!(card.as_object().unwrap().keys().all(|k| ["names", "from_vram_gb", "optimized", "balanced", "high_quality"].contains(&k.as_str())), "{card}");
+        }
         for limit in said["card_limits"].as_array().unwrap() {
             assert!(limit.as_object().unwrap().keys().all(|k| ["under_vram_gb", "textures", "set"].contains(&k.as_str())), "{limit}");
             assert!(allowed("texture_detail", limit["textures"].as_str().unwrap()), "{limit}");
@@ -706,7 +778,7 @@ mod tests {
                 assert!(ok, "{}: {key} = {value}", p.name);
             }
             // Personal choices are never in a profile.
-            for key in ["language", "game_dir", "keyboard", "input", "extra", "share_logs", "rdnative"] {
+            for key in ["language", "game_dir", "keyboard", "input", "extra", "share_logs"] {
                 assert!(!seen.contains(&key), "{key} must stay the player's");
             }
         }
@@ -1081,6 +1153,49 @@ mod tests {
         }
     }
 
+    /// RX 5000: the backend, the console and the output with the render size, by the card's memory and the screen.
+    #[test]
+    fn the_rx_5000_have_presets_of_their_own() {
+        let on = |gpu: &str, vram: f64, h: u32| pc(gpu, vram, 32.0, RYZEN_5000, h);
+        let (xt, small) = ("AMD Radeon RX 5700 XT", "AMD Radeon RX 5600 XT");
+        for (card, id, console, output, upscaler, light, textures, drawn) in [
+            (on(xt, 7.98, 1440), Id::Balanced, "series-x", "2560x1440", "fsr 60%", "auto", "1 level down", 864),
+            // The same lines drawn on a smaller screen, and nothing lighter on a larger one.
+            (on(xt, 7.98, 1080), Id::Balanced, "series-x", "1920x1080", "fsr 80%", "auto", "1 level down", 864),
+            (on(xt, 7.98, 2160), Id::Balanced, "series-x", "2560x1440", "fsr 60%", "auto", "1 level down", 864),
+            (on(xt, 7.98, 0), Id::Balanced, "series-x", "2560x1440", "fsr 60%", "auto", "1 level down", 864),
+            (on(xt, 7.98, 1440), Id::Optimized, "series-s", "1920x1080", "fsr quality", "on", "1 level down", 720),
+            (on(small, 5.98, 1080), Id::Optimized, "series-s", "1920x1080", "fsr quality", "on", "2 levels down", 720),
+            (on(small, 5.98, 1440), Id::Balanced, "series-s", "1920x1080", "fsr 80%", "auto", "2 levels down", 864),
+        ] {
+            let v = values(id, &card);
+            for (key, want) in [("graphics_api", "vulkan"), ("console", console), ("resolution", output), ("upscaler", upscaler), ("simple_light", light), ("texture_detail", textures)] {
+                assert_eq!(value(&v, key), want, "{card:?} {id:?} {key}");
+            }
+            let (w, h) = output.split_once('x').unwrap();
+            assert_eq!(drawn_size(upscaler, (w.parse().unwrap(), h.parse().unwrap())).unwrap().1, drawn, "{card:?} {id:?}");
+            let mut s = Settings::default();
+            apply(&mut s, id, &Here { pc: card.clone(), host: host(card.vram_gb) });
+            assert_eq!(detect(&s, &Here { pc: card.clone(), host: host(card.vram_gb) }), Some(id));
+        }
+        // Too little memory for Vulkan, not known how much, or another card: the presets as they are for all.
+        for card in [on("AMD Radeon RX 5500 XT", 3.98, 1080), on(xt, 0.0, 1080), on("AMD Radeon RX 6700 XT", 11.98, 1440), on("AMD Radeon RX 570 Series", 8.0, 1080)] {
+            for p in all() {
+                assert!(values(p.id, &card).iter().all(|(k, _)| !["graphics_api", "console", "resolution"].contains(k)), "{card:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_cards_presets_are_checked_as_the_others() {
+        for (from, to) in [
+            ("\"graphics_api\": \"vulkan\", ", ""), ("\"@60%\"", "\"@20%\""), ("\"from_vram_gb\": 7", "\"from_vram_gb\": 0"), ("[\"RX 5700\"", "[\"rx 5700\""),
+        ] {
+            assert!(FILE.contains(from), "{from}");
+            assert!(revision_of(&FILE.replacen(from, to, 1)).is_none(), "{to}");
+        }
+    }
+
     /// The rule, whatever numbers the tables come to have: from 8 GB on (which Windows counts as a
     /// little less) no profile on any PC, and no limit, takes the world below its floor.
     #[test]
@@ -1171,7 +1286,8 @@ mod tests {
         assert_eq!(advised_console(&big, &s("series-s")), Some("series-x"));
         assert_eq!(advised_console(&pc("AMD Radeon RX 7700 XT", 11.98, 31.9, RYZEN_7000, 1440), &s("series-x")), Some("series-s"));
         assert_eq!(advised_console(&big, &s(PS5_PRO)), None, "left alone");
-        assert_eq!(advised_console(&pc("AMD Radeon RX 5700 XT", 7.98, 31.9, RYZEN_7000, 1440), &s(PS5_PRO)), Some("series-s"));
+        assert_eq!(advised_console(&pc("AMD Radeon RX 6600 XT", 7.98, 31.9, RYZEN_7000, 1440), &s(PS5_PRO)), Some("series-s"));
+        assert_eq!(advised_console(&pc("AMD Radeon RX 5700 XT", 7.98, 31.9, RYZEN_7000, 1440), &s("series-s")), None, "the preset sets it");
         assert_eq!(advised_console(&Pc::default(), &s("series-s")), None);
     }
 

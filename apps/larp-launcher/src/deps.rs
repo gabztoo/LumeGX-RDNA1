@@ -13,8 +13,6 @@
 //!   source), on a card without NVIDIA's, when asked: its release fetched and checked, then its own
 //!   setup builds DLSS's network on this PC from NVIDIA's DLSS DLL, which that setup fetches from
 //!   NVIDIA. Not signed: only the release's SHA-256 is checked;
-//! - `bin\RDNative\`: the experimental driver extension, when asked (see [`crate::rdnative`]): its latest release, checked
-//!   by the SHA-256 beside it. Not signed.
 //!
 //! A file already in place with the right SHA-256 is kept; nothing half-written is left.
 
@@ -37,6 +35,9 @@ const FSR_FILES: [(&str, &str); 3] = [
     ("amd_fidelityfx_upscaler_dx12.dll", "AAD4FCCCCB29084A655F9A4F9F613BD22C8C03FB4A0F8840148CC6543B4CCACE"),
     ("amd_fidelityfx_framegeneration_dx12.dll", "E6843252F58B0341A0D80F6A20BC0D840643EE95BC48C22CAC08745344577BB6"),
 ];
+/// The same for Vulkan, of the SDK's last release that has it: FSR 3.1.
+const FSR_VK_BASE: &str = "https://raw.githubusercontent.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/v1.1.4/PrebuiltSignedDLL/";
+const FSR_VK_FILES: [(&str, &str); 1] = [(crate::play::FSR_VK, "A1624CC4238FEF046F30C4D80CE3F47BE63FC5F5373F49E3EE9EDB9960F54C78")];
 const DLSS_BASE: &str = "https://raw.githubusercontent.com/NVIDIA/DLSS/v310.9.16/lib/Windows_x86_64/rel/";
 const DLSS_FILES: [(&str, &str); 2] = [
     ("nvngx_dlss.dll", "D00B5B0AB29C3CA101B70C3A5ECB3A01B7EF33766A3383A28A18623083E6123E"),
@@ -86,8 +87,6 @@ pub enum Set {
     PresetK,
     /// HelixSR's FSR 4 upscaler, AMD's FidelityFX drop-in, beside copies of AMD's files in `bin\helixsr-fsr`.
     HelixFsr,
-    /// The experimental driver extension, in `bin\RDNative` ([`crate::rdnative`]).
-    RdNative,
 }
 
 fn has_sha(path: &Path, sha: &str) -> bool {
@@ -121,7 +120,6 @@ fn pinned(set: Set) -> Option<Pinned> {
         // Built on this PC, or copied there from AMD's own: no fixed checksum to compare.
         Set::Helixsr | Set::PresetK | Set::HelixFsr => None,
         // Its latest release, whichever that is: it checks its own.
-        Set::RdNative => None,
     }
 }
 
@@ -157,7 +155,6 @@ pub fn report_line(swaps: &[(Set, Swap)]) -> String {
                 Set::Helixsr => "HelixSR",
                 Set::PresetK => "Preset K",
                 Set::HelixFsr => "HelixSR FSR",
-                Set::RdNative => "RDNative",
             };
             let what = if w.publisher { "another version from its maker" } else { "another build" };
             format!("{name}: {} ({what})", w.files.join(", "))
@@ -300,7 +297,7 @@ fn build_lock(bin: &Path) -> Result<std::fs::File> {
 
 /// At the start: what an install cut short left in `bin` (some 700 MB for HelixSR's).
 pub fn tidy(bin: &Path) {
-    let left: Vec<PathBuf> = ["helixsr-build", "helixsr-fsr-build", "helixsr.new", "helixsr-fsr.new", "helixsr-fsr-full.new", crate::rdnative::NEW, crate::rdnative::OLD].iter().map(|n| bin.join(n)).filter(|p| p.is_dir()).collect();
+    let left: Vec<PathBuf> = ["helixsr-build", "helixsr-fsr-build", "helixsr.new", "helixsr-fsr.new", "helixsr-fsr-full.new"].iter().map(|n| bin.join(n)).filter(|p| p.is_dir()).collect();
     if left.is_empty() {
         return;
     }
@@ -335,15 +332,11 @@ fn install_set(bin: &Path, set: Set, progress: &Progress) -> Result<Vec<String>>
     if set == Set::HelixFsr {
         return install_helix_fsr(bin, &say);
     }
-    if set == Set::RdNative {
-        let _lock = build_lock(bin)?;
-        return crate::rdnative::install(bin, &say);
-    }
     let mut done = Vec::new();
     let temp = std::env::temp_dir().join(format!("larp-deps-{}", std::process::id()));
     std::fs::create_dir_all(&temp)?;
     match set {
-        Set::Helixsr | Set::PresetK | Set::HelixFsr | Set::RdNative => unreachable!("installed above"),
+        Set::Helixsr | Set::PresetK | Set::HelixFsr => unreachable!("installed above"),
         Set::Agility => {
             let dir = bin.join("D3D12");
             std::fs::create_dir_all(&dir)?;
@@ -409,7 +402,12 @@ fn install_set(bin: &Path, set: Set, progress: &Progress) -> Result<Vec<String>>
             let dir = bin.join(sub);
             std::fs::create_dir_all(&dir)?;
             let fetch = |n: &str, to: &Path, sha: &str| save_checked(&format!("{base}{n}"), to, sha, &say);
-            fetch_all(files, &dir, &temp, label, &mut done, &fetch, &|from, to, sha| place(from, to, sha, who))?;
+            let put = |from: &Path, to: &Path, sha: &str| place(from, to, sha, who);
+            fetch_all(files, &dir, &temp, label, &mut done, &fetch, &put)?;
+            if set == Set::Fsr {
+                let fetch = |n: &str, to: &Path, sha: &str| save_checked(&format!("{FSR_VK_BASE}{n}"), to, sha, &say);
+                fetch_all(&FSR_VK_FILES, &dir, &temp, "FSR for Vulkan", &mut done, &fetch, &put)?;
+            }
         }
     }
     let _ = std::fs::remove_dir_all(&temp);
@@ -436,6 +434,7 @@ fn install_helix_fsr(bin: &Path, say: &dyn Fn(String)) -> Result<Vec<String>> {
     done
 }
 
+use crate::play::HELIX_FSR_VK;
 const FSR_UPSCALER: &str = "amd_fidelityfx_upscaler_dx12.dll";
 
 /// Both of them from the release's `zip`, unpacked in `work`.
@@ -443,9 +442,11 @@ fn place_helix_fsr(bin: &Path, work: &Path, zip: &Path) -> Result<Vec<String>> {
     const LICENSE: &str = "HelixSR-3.4.1/LICENSE";
     const LITE: &str = "HelixSR-3.4.1/HLX-FSR4";
     const FULL: &str = "HelixSR-3.4.1/helixsr-scaler/OptiScaler/custom/HLX FSR 4 Full/ffx";
+    /// The lighter one for Vulkan, into the same folder as for DirectX.
+    const VULKAN: &str = "HelixSR-3.4.1/helixsr-scaler/OptiScaler/custom/HLX FSR 4/ffx_vk";
     /// The full one's own settings, beside it.
     const INI: &str = "hlx_fsr4.ini";
-    let members = [format!("{LITE}/{FSR_UPSCALER}"), format!("{FULL}/{FSR_UPSCALER}"), format!("{FULL}/{INI}"), LICENSE.to_owned()];
+    let members = [format!("{LITE}/{FSR_UPSCALER}"), format!("{FULL}/{FSR_UPSCALER}"), format!("{FULL}/{INI}"), format!("{VULKAN}/{HELIX_FSR_VK}"), LICENSE.to_owned()];
     larp_net::unzip(zip, work, &members)?;
     let amd = bin.join("fsr");
     let mut done = Vec::new();
@@ -475,6 +476,10 @@ fn place_helix_fsr(bin: &Path, work: &Path, zip: &Path) -> Result<Vec<String>> {
             std::fs::copy(work.join(LICENSE), new.join("HelixSR-LICENSE.txt"))?;
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::rename(&new, &dir)?;
+        }
+        // (By itself: a folder made before there was one for Vulkan gets it too.)
+        if !full && !crate::play::dll_ok(&dir.join(HELIX_FSR_VK)) {
+            swap_in(&work.join(VULKAN).join(HELIX_FSR_VK), &dir.join(HELIX_FSR_VK))?;
         }
         done.push(format!("HelixSR 3.4.1's FSR 4{}: in {} (its release's SHA-256 checked)", if full { ", full" } else { "" }, dir.display()));
     }
@@ -866,10 +871,15 @@ mod tests {
         let zip = PathBuf::from(std::env::var_os("LUMEGX_HELIX_ZIP").unwrap());
         assert!(has_sha(&zip, HELIXSR_SHA));
         let layer = crate::paths::Layer { bin: bin.clone(), home: bin.clone(), exe: bin.join("larp.exe"), replace: None };
-        for _ in 0..2 {
+        for round in 0..3 {
+            if round == 2 {
+                // As an earlier launcher left it.
+                std::fs::remove_file(bin.join("helixsr-fsr").join(HELIX_FSR_VK)).unwrap();
+            }
             let done = place_helix_fsr(&bin, &bin.join("work"), &zip).unwrap();
             assert_eq!(done.len(), 2);
             assert!(crate::play::helix_fsr_dir(Some(&layer)).is_some() && crate::play::helix_fsr_full_dir(Some(&layer)).is_some());
+            assert!(crate::play::has_helix_fsr_vk(Some(&layer)));
         }
         let names = |folder: &str| { let mut all: Vec<_> = std::fs::read_dir(bin.join(folder)).unwrap().flatten().map(|f| f.file_name().into_string().unwrap()).collect(); all.sort(); all.join(" ") };
         println!("lite: {}\nfull: {}\n{}", names("helixsr-fsr"), names("helixsr-fsr-full"), bin.display());

@@ -229,10 +229,8 @@ impl App {
             // (What its row on the page is not even there for.)
             let idle = e.kind != Way::Pick && !self.applies(id);
             let held = self.held(id).or_else(|| idle.then(|| self.tr("No se usa ahora", "Sem uso agora", "Not used right now")));
-            let rdn = id == "rdn" && self.display_files().rdnative.is_some();
-            let flip = e.kind == Way::Flip || rdn;
             // (By its short name: a render size of its own is told by its number.)
-            let value = if e.kind == Way::Pick { self.short_value(id, self.s.get(id)) } else if idle { String::new() } else if rdn { self.t(if self.is_on(id) { "on" } else { "off" }).to_owned() } else { self.value_of(e) };
+            let value = if e.kind == Way::Pick { self.short_value(id, self.s.get(id)) } else if idle { String::new() } else { self.value_of(e) };
             let value = if value.is_empty() { "\u{2013}" } else { value.as_str() };
             // (Without what stands in brackets after it: there is no room for that.)
             let name = Self::pill_name(self.named(e.name));
@@ -290,11 +288,11 @@ impl App {
                     continue;
                 }
             } else {
-                let tone = if held.is_some() || (flip && !on) { c::DIM() } else { tone.lerp_to_gamma(c::SUB(), 0.3) };
+                let tone = if held.is_some() || (e.kind == Way::Flip && !on) { c::DIM() } else { tone.lerp_to_gamma(c::SUB(), 0.3) };
                 center(&p, key.center() + vec2(0., 1.), glyph, icon(11.5), tone);
             }
             if !folded {
-                if flip {
+                if e.kind == Way::Flip {
                     let sw = draw_switch(&p, res.id, pos2(right - 18., y), on, held.is_some(), ease_hover(&res));
                     cut(&p, Rect::from_min_max(pos2(words, row.top()), pos2(sw.left() - 8., row.bottom())), Align2::LEFT_CENTER, name, face("semibold", 13.), c::TEXT());
                 } else {
@@ -304,7 +302,7 @@ impl App {
             // A switch is flipped by the switch itself (and by Enter, and by its icon where the panel is folded); its name
             // opens it as any other pin's does, with the way off the panel in it. So does the right button, on them all.
             let at_name = !folded && res.interact_pointer_pos().is_some_and(|at| at.x < right - 44.);
-            if res.secondary_clicked() || (res.clicked() && (at_name || !flip || held.is_some())) {
+            if res.secondary_clicked() || (res.clicked() && (at_name || e.kind != Way::Flip || held.is_some())) {
                 // One that cannot be changed now says why there.
                 self.open_pop(Pop::One(id), row);
             } else if res.clicked() {

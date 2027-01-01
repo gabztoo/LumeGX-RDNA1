@@ -85,8 +85,8 @@ enum NoteAct {
     Do(Then),
     /// The updates there are, to choose from.
     Updates(Vec<Release>),
-    /// The game's last crash: the whole of what is said of it, whether RDNative was on, and the session whose logs can be sent.
-    Crash(Box<(String, bool, Option<String>)>),
+    /// The game's last crash: the whole of what is said of it, and the session whose logs can be sent.
+    Crash(Box<(String, Option<String>)>),
     /// More to read, in the launcher's own window: its title and its words.
     Read(Box<(String, String)>),
     /// A pin taken off the side panel: which, and its place there.
@@ -297,17 +297,24 @@ impl App {
         if e.group == Group::Bar { group.to_owned() } else if e.group == Group::Quick { self.named(Group::Bar.name()).to_owned() } else { format!("{} \u{203a} {group}", self.tab_name(tab_of(e.page))) }
     }
     fn upscales_here(&self) -> bool {
-        self.display_files().fsr && self.s.get("upscaler") != "game taa"
+        !crate::backend::vulkan(&self.s) && self.display_files().fsr && play::with_upscaler(self.s.get("upscaler"))
+    }
+    /// Whether the Vulkan layer is chosen and FSR upscales there: what is not XeSS's, with its file here, is FSR's.
+    fn fsr_on_vulkan(&self) -> bool {
+        crate::backend::vulkan(&self.s) && self.display_files().fsr_vk && play::with_upscaler(self.s.get("upscaler")) && !self.xess_on_vulkan()
+    }
+    /// The same for XeSS.
+    pub fn xess_on_vulkan(&self) -> bool {
+        crate::backend::vulkan(&self.s) && self.display_files().xess_sr && self.s.get("upscaler").starts_with("xess ")
     }
     /// Whether a setting does anything on this PC with what is chosen: else it is not shown.
     fn applies(&self, id: &str) -> bool {
-        let layer = self.root.layer.as_ref();
         match id {
             "fg_rate" => self.upscales_here() && self.s.get("frame_generation").starts_with("mvfg "),
             "render_size" => self.render_size().is_some(),
-            "sharpening" => self.upscales_here(),
-            "fsr_version" => self.upscales_here() && self.s.get("upscaler").starts_with("fsr "),
-            "dlss_model" => !self.has_rtx && self.display_files().helix_k.is_some() && self.s.get("upscaler").starts_with("dlss "),
+            "sharpening" => self.upscales_here() || self.fsr_on_vulkan(),
+            "fsr_version" => self.fsr_on_vulkan() || self.upscales_here() && self.s.get("upscaler").starts_with("fsr "),
+            "dlss_model" => !crate::backend::vulkan(&self.s) && !self.has_rtx && self.display_files().helix_k.is_some() && self.s.get("upscaler").starts_with("dlss "),
             "fg_queue" => {
                 let runs = play::fg_actual(self.s.get("frame_generation"), self.has_rtx, self.hw.as_ref().map(Hardware::is_intel), self.display_files().xess_fg, self.upscales_here(), self.display_files().helix_fg);
                 play::fg_queue_applies(&runs.0)
@@ -316,7 +323,6 @@ impl App {
             // With automated logs on there is nothing to ask.
             "crash_ask" => support::URL.is_some() && !support::may_send(&self.s),
             "rebar" => self.rebar_advice().is_some(),
-            "rdn" => self.extension_tier().is_some() && layer.is_some(),
             "driver" => self.hw.as_ref().is_some_and(|hw| hw.driver.is_some()),
             _ => !play::hidden(id),
         }
@@ -324,7 +330,7 @@ impl App {
     /// Why it cannot be changed now, if so.
     fn held(&self, id: &str) -> Option<&'static str> {
         match id {
-            "frame_generation" if !self.upscales_here() => Some(self.tr("Necesita un reescalado: elige uno primero.", "Precisa de um upscaling: escolha um primeiro.", "Needs an upscaler: choose one first.")),
+            "frame_generation" if !self.upscales_here() && !(crate::backend::vulkan(&self.s) && play::with_upscaler(self.s.get("upscaler"))) => Some(self.tr("Necesita un reescalado: elige uno primero.", "Precisa de um upscaling: escolha um primeiro.", "Needs an upscaler: choose one first.")),
             "async_compute" if self.s.get("recording_threads") != "5" => Some(self.t("async_compute_five")),
             "suggest" if self.hw.is_none() => Some(self.t("reco_wait")),
             _ => None,
@@ -456,13 +462,6 @@ impl App {
                 self.s.set(key, if on { "on" } else { "off" });
                 if on {
                     self.s.set("update_check", "on");
-                }
-            }
-            "rdn" if !on => self.s.set("rdnative", "off"),
-            // On with its caution accepted and its check's yes.
-            "rdn" => {
-                if self.task.is_none() && self.extension_rx.is_none() {
-                    self.turn_extension_on();
                 }
             }
             "fg_queue" if on => self.ask(fmt(self.t("m_fg_queue"), &[self.t("fg_queue_warn")]), Kind::Warning, Then::FgQueue),
@@ -743,6 +742,8 @@ impl App {
                     }
                     let ink = if on { c::INK() } else if held.is_some() || !there { c::DIM() } else { c::SUB().lerp_to_gamma(c::INK(), ease_hover(&res)) };
                     center(&p, seg.center(), label, body(), ink);
+                    // (On the button's upper edge: there is no room for it beside the name.)
+                    p.text(pos2(seg.right() - 3., seg.top() - 2.), Align2::RIGHT_CENTER, choice_tag(id, v), face("semibold", 7.5), c::CORAL());
                     if res.clicked() {
                         self.take_choice(id, v);
                         self.chosen();
@@ -870,31 +871,43 @@ impl App {
         let (here, key) = match kind {
             "dlss" if self.has_rtx => (files.dlss, "st_dlss"),
             "dlss" => (files.helix.is_some(), "st_helixsr"),
+            "fsr" if crate::backend::vulkan(&self.s) => (files.fsr_vk, "st_fsr"),
             "fsr" => (files.fsr, "st_fsr"),
+            // (The game's own needs no file.)
+            "taa" => return None,
             _ => (files.xess_sr, "st_xess"),
         };
         (!here).then_some(key)
     }
-    /// The upscalers as buttons, off the first of them; under them, for whichever is on, the version of it, the modes and the
+    /// The upscalers as buttons, off the first of them and the game's own at the full size the second; under them, for whichever is on, the version of it, the modes and the
     /// render size on a track, which are the same for all. One whose files are not here is gray and leads to them.
     fn upscalers(&mut self, ui: &mut egui::Ui) {
-        const KINDS: [(&str, &str); 3] = [("dlss", "DLSS"), ("fsr", "FSR"), ("xess", "XeSS")];
+        const KINDS: [(&str, &str); 4] = [("taa", "TAA"), ("dlss", "DLSS"), ("fsr", "FSR"), ("xess", "XeSS")];
         const ID: &str = "upscaler";
         let now = self.s.get(ID).to_owned();
         let (kind_now, mode_now) = now.split_once(' ').unwrap_or_default();
+        // (On the Vulkan layer a mode of DLSS runs as FSR's, and one of XeSS too where its file is not here.)
+        let vulkan = crate::backend::vulkan(&self.s);
+        let only_directx = |kind: &str| kind == "dlss";
+        let kind_now = if vulkan && (only_directx(kind_now) || kind_now == "xess" && !self.xess_on_vulkan()) { "fsr" } else { kind_now };
         let in_use = KINDS.iter().map(|(k, _)| *k).find(|k| *k == kind_now);
         // (Off, the game itself draws at Quality's size.)
         let percent = in_use.and(profiles::mode_percent(mode_now)).unwrap_or(67);
         let tip = crate::pccheck::texts::NEEDS_DOWNLOAD.get(self.lang);
         let alone = matches!(self.quick.pop, Some(Pop::One(_) | Pop::Choices(_) | Pop::Search));
         let (mut fetch, mut take) = (None, None);
-        let to = |kind: Option<&str>| kind.map_or("game taa".to_owned(), |kind| format!("{kind} {}", profiles::mode_at(percent)));
+        let to = |kind: Option<&str>| match kind {
+            None => "game taa".to_owned(),
+            Some("taa") => play::TAA_NATIVE.to_owned(),
+            Some(kind) => format!("{kind} {}", profiles::mode_at(percent)),
+        };
 
         // Which one.
-        let kinds: Vec<_> = std::iter::once((None, self.t("v_off"), None)).chain(KINDS.map(|(kind, name)| (Some(kind), name, self.upscaler_lacks(kind)))).collect();
+        let kinds: Vec<_> = std::iter::once((None, self.t("v_off"), None)).chain(KINDS.into_iter().filter(|(kind, _)| !(vulkan && only_directx(kind))).map(|(kind, name)| (Some(kind), name, self.upscaler_lacks(kind)))).collect();
         let at = kinds.iter().position(|(kind, _, lacks)| *kind == in_use && lacks.is_none());
         let tips: Vec<_> = kinds.iter().enumerate().filter_map(|(n, (kind, name, lacks))| match kind {
             None => Some((n, self.t("v_game_taa").to_owned(), false)),
+            Some("taa") => Some((n, play::TAA_NATIVE_NAME.to_owned(), false)),
             _ if lacks.is_some() => Some((n, format!("{WANTS}{tip}"), true)),
             Some("dlss") if !self.has_rtx => Some((n, format!("{name} (HelixSR)"), false)),
             _ => None,
@@ -928,7 +941,7 @@ impl App {
             // The setting; its choices as they are saved, by name and whether each is here; which is in use; what is said of
             // them, in their order; and the row in Components where one that is not here is had.
             let (key, choices, at, says, row) = if in_use == Some("fsr") {
-                let own = self.own_fsr4();
+                let own = self.own_fsr4() && !vulkan;
                 let first = words::FILE_FSR.get(self.lang);
                 let now = self.s.get("fsr_version");
                 if own {
@@ -937,8 +950,8 @@ impl App {
                     ("fsr_version", vec![("3.1", "3.1", true), ("newest", "4", true)], usize::from(now != "3.1"), says, "st_helixfsr")
                 } else {
                     let mut says = format!("{NAMED}FSR 3.1{NAMED}  {first}\n\n{NAMED}FSR 4.1 Lite{NAMED}  {}", words::FILE_HELIX_FSR.get(self.lang));
-                    let mut choices = vec![("newest", "3.1", true), ("helix", "4.1 Lite", files.helix_fsr.is_some())];
-                    if self.full_fsr4() || files.helix_fsr_full.is_some() {
+                    let mut choices = vec![("newest", "3.1", true), ("helix", "4.1 Lite", if vulkan { files.helix_fsr_vk } else { files.helix_fsr.is_some() })];
+                    if !vulkan && (self.full_fsr4() || files.helix_fsr_full.is_some()) {
                         choices.push(("helix-full", "4.1 Full", files.helix_fsr_full.is_some()));
                         says += &format!("\n\n{NAMED}FSR 4.1 Full{NAMED}  {}", self.tr("La red completa de FSR 4.1 de AMD. Más nítida que Lite, pero tarda más o menos el doble en las pruebas de HelixSR. La primera vez puede necesitar medio minuto para prepararse.", "A rede completa do FSR 4.1 da AMD. Mais nítida que a Lite, mas leva cerca do dobro do tempo nos testes do próprio HelixSR. Na primeira vez, pode precisar de meio minuto para se preparar.", "AMD's whole FSR 4.1 network. Sharper than Lite, but it takes about twice as long in HelixSR's own tests. The first time, it can need half a minute to get ready."));
                     }
@@ -965,9 +978,10 @@ impl App {
             }
         }
         // The modes. (With none on, the game's own size is marked, and nothing here changes it.)
-        let there = in_use.is_some();
+        let modes = in_use.filter(|kind| *kind != "taa");
+        let there = modes.is_some();
         let rows: Vec<_> = profiles::MODES.iter().map(|mode| {
-            let value = format!("{} {mode}", in_use.unwrap_or("fsr"));
+            let value = format!("{} {mode}", modes.unwrap_or("fsr"));
             (self.mode_name(&value), self.drawn_words(&value, true), value)
         }).collect();
         let items: Vec<KitChoice> = rows.iter().zip(profiles::MODE_PERCENTS).map(|((name, aside, _), n)| KitChoice { name, aside, there, on: n == percent, ..KitChoice::default() }).collect();
@@ -1011,7 +1025,7 @@ impl App {
     fn generator_lacks(&self, kind: &str) -> Option<&'static str> {
         let files = self.display_files();
         let (here, key) = match kind {
-            "fsr" => (files.fsr, "st_fsr"),
+            "fsr" => (if crate::backend::vulkan(&self.s) { files.fsr_vk } else { files.fsr }, "st_fsr"),
             "dlss" => (!self.has_rtx || files.dlss, "st_dlss"),
             "xess" => (files.xess_fg, "st_xess"),
             "helixsr" => (self.has_rtx || files.helix_fg, "st_helixsr"),
@@ -1039,6 +1053,7 @@ impl App {
         // A choice without the name of what makes it: "Auto 30".
         let rate_of = |name: &str| ["Intel XeSS ", "FSR ", "MVFG ", "DLSS ", "HelixSR "].iter().find_map(|k| name.strip_prefix(k)).unwrap_or(name).to_owned();
         let (get, wants) = (self.t("get_it"), format!("{WANTS}{}", crate::pccheck::texts::NEEDS_DOWNLOAD.get(self.lang)));
+        let (vulkan, without) = (crate::backend::vulkan(&self.s), self.t("vulkan_without"));
         // What Auto does and what goes with it, of the one in use or the first.
         let auto = fmt(self.t("fg_rate_auto"), &[now.split_once(" auto ").map_or("30", |(_, fps)| fps)]);
         // Each row's name, what stands at its end, what it does, and how it looks.
@@ -1054,6 +1069,13 @@ impl App {
             let on = in_use == Some(kind);
             // (HelixSR's says that it is experimental.)
             let name = if kind == "helixsr" { self.name_of(ID, play::HELIX_FG).split(": ").next().unwrap_or_default().to_owned() } else { name.to_owned() };
+            // What the Vulkan layer does not have is shown, and cannot be taken.
+            if vulkan && kind != "fsr" {
+                if on || kind != "dlss" || self.has_rtx {
+                    rows.push((name, String::new(), Act::Unfold, KitChoice { gray: true, tip: without, on, ..KitChoice::default() }));
+                }
+                continue;
+            }
             if let Some(key) = self.generator_lacks(kind) {
                 rows.push((name, get.to_owned(), Act::Fetch(key), KitChoice { gray: true, tip: &wants, on, ..there() }));
                 continue;
@@ -1162,7 +1184,7 @@ impl App {
         let names: Vec<String> = choices.0.iter().zip(choices.1.iter()).map(|(v, name)| self.choice_says(id, v, name)).collect();
         let ps5 = if id == "console" { self.ps5_says() } else { String::new() };
         let why = |v: &str| if v == profiles::PS5_PRO { ps5.as_str() } else { "" };
-        let items: Vec<KitChoice> = choices.0.iter().zip(&names).map(|(v, name)| KitChoice { name, why: why(v), on: v == now, there: self.offered(id, v), ..KitChoice::default() }).collect();
+        let items: Vec<KitChoice> = choices.0.iter().zip(&names).map(|(v, name)| KitChoice { name, why: why(v), tag: choice_tag(id, v), on: v == now, there: self.offered(id, v), ..KitChoice::default() }).collect();
         // Among other settings, what there is to know of it is with its choices too.
         if matches!(self.quick.pop, Some(Pop::More(_))) && let Some(note) = finder::entry(id).map(|e| self.long_note(e)).filter(|n| !n.is_empty()) {
             choice_note(ui, &note);
@@ -1246,7 +1268,7 @@ impl App {
                 let title = self.tr("Hay una actualización disponible", "Atualização disponível", "Update available");
                 self.ask(title, Kind::Info, Then::ShowCenter(releases));
             }
-            NoteAct::Crash(of) => self.crash_dialog(of.0, of.1, of.2),
+            NoteAct::Crash(of) => self.crash_dialog(of.0, of.1),
             NoteAct::Read(of) => self.reading = Some(*of),
             NoteAct::Pin(id, at) => {
                 let mut pins = self.pins();
@@ -2021,10 +2043,6 @@ impl App {
                     // (A pin stays where it is while what it is for is not in use.)
                     None if !self.applies(id) => banner(ui, self.tr("No se usa ahora", "Sem uso agora", "Not used right now"), true),
                     None if id == "extra" => self.extra_part(ui),
-                    None if id == "rdn" => {
-                        self.extension_rows(ui);
-                        self.extension_notes(ui);
-                    }
                     None => {
                         self.quick.first_row = true;
                         self.kit_setting(ui, id);
@@ -2076,6 +2094,7 @@ impl App {
                 let small = if self.small_card() { format!("\n{}", self.t("small_card_upscaler")) } else { String::new() };
                 format!("{} {}{small}", self.t("upscaling_note"), self.t(own))
             }
+            "graphics_api" => format!("{}{}", self.t(e.note), self.vulkan_says().map_or_else(String::new, |no| format!("\n{no}"))),
             "frame_generation" if self.small_card() => format!("{}\n{}", self.t(e.note), self.t("small_card_framegen")),
             // (What each gives is said beside its name, and more of the PS5 Pro at its "?".)
             "console" => crate::pccheck::texts::CONSOLE_SAYS.get(self.lang).to_owned(),
@@ -2508,6 +2527,7 @@ fn pin_glyph(id: &str) -> (&'static str, Color32) {
     match id {
         "console" => ("\u{e7fc}", PINK),
         "resolution" => ("\u{e7f4}", ORANGE),
+        "graphics_api" => ("\u{e950}", CYAN),
         "window_mode" => ("\u{e7c4}", ORANGE),
         "exposure" => ("\u{e706}", ORANGE),
         "upscaler" | "render_size" | "sharpening" | "fsr_version" | "dlss_model" => ("\u{e740}", PURPLE),
@@ -2519,7 +2539,7 @@ fn pin_glyph(id: &str) -> (&'static str, Color32) {
         "traffic_density" => ("\u{e804}", GREEN),
         "simple_light" => ("\u{e706}", GREEN),
         "texture_detail" => ("\u{e91b}", PURPLE),
-        "stream_budget" | "texture_memory" | "rdn" => ("\u{e950}", PURPLE),
+        "stream_budget" | "texture_memory" => ("\u{e950}", PURPLE),
         "extra" => (FLASK, PURPLE),
         "skip_intro" => ("\u{e893}", PINK),
         "first_person" => ("\u{e7b3}", PINK),
@@ -3426,7 +3446,6 @@ mod quick_tests {
                         "st_presetk" => &words::FILE_PRESET_K,
                         "st_helixfsr" => &words::FILE_HELIX_FSR,
                         "st_xess" => &words::FILE_XESS,
-                        "rdn_name" => &words::FILE_RDNATIVE,
                         key => panic!("{key} says nothing"),
                     };
                     assert!(row.tip.contains(what.get(lang)), "{lang:?} {}: {}", row.key, row.tip);
@@ -3546,6 +3565,56 @@ mod quick_tests {
             assert_eq!((app.quick.pop, app.quick.hot, app.s.get("fsr_version")), want);
         }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// With Vulkan chosen FSR's frame generation is a switch, the others are shown and cannot be taken, and the backend is
+    /// marked as a beta where it is chosen.
+    #[test]
+    fn vulkan_offers_fsrs_frame_generation_and_is_marked_as_a_beta() {
+        let (mut app, ctx, dir) = app("fg-vulkan");
+        app.has_rtx = false;
+        for (key, value) in [("graphics_api", "vulkan"), ("upscaler", "fsr quality"), ("frame_generation", "off")] {
+            app.s.set(key, value);
+        }
+        app.display_files_for_test().fsr_vk = true;
+        assert!(app.held("frame_generation").is_none());
+        let mut time = 1.;
+        let mut see = |app: &mut App, pop: Pop| {
+            app.open_pop(pop, Rect::NOTHING);
+            for _ in 0..4 {
+                time += 0.2;
+                frame(app, &ctx, time, vec![]);
+            }
+            time += 0.1;
+            frame(app, &ctx, time, vec![]).into_iter().filter(|(_, r)| r.left() > SIDE).collect::<Vec<_>>()
+        };
+        let there = see(&mut app, Pop::One("frame_generation"));
+        for words in ["Off", "FSR 2\u{d7}", "MVFG", "XeSS"] {
+            assert!(there.iter().any(|(t, _)| t == words), "{words}: {there:?}");
+        }
+        assert!(!there.iter().any(|(t, _)| t == "DLSS" || t == "1.1\u{d7}" || t == app.t("get_it")), "{there:?}");
+        let at = there.iter().rev().find(|(t, _)| t == "MVFG").unwrap().1.center();
+        click(&mut app, &ctx, 10., at);
+        assert_eq!(app.s.get("frame_generation"), "off", "not there, not taken");
+        let at = there.iter().rev().find(|(t, _)| t == "FSR 2\u{d7}").unwrap().1.center();
+        click(&mut app, &ctx, 11., at);
+        assert_eq!(app.s.get("frame_generation"), "fsr 2x");
+        time = 12.;
+        let mut see = |app: &mut App, pop: Pop| {
+            app.open_pop(pop, Rect::NOTHING);
+            for _ in 0..4 {
+                time += 0.2;
+                frame(app, &ctx, time, vec![]);
+            }
+            frame(app, &ctx, time + 0.1, vec![])
+        };
+        let there = see(&mut app, Pop::One("graphics_api"));
+        let beta = there.iter().rev().find(|(t, _)| t == "BETA").expect("the mark").1;
+        let name = there.iter().rev().find(|(t, _)| t == "Vulkan").expect("the choice").1;
+        assert!(beta.width() < name.width() && beta.center().y < name.center().y && beta.left() >= name.right() - 1., "{beta:?} {name:?}");
+        app.s.set("upscaler", "game taa");
+        assert!(app.held("frame_generation").is_some(), "it needs an upscaler there too");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Frame generation has its rates beside each name and MVFG's controls under its own; what is not here leads to its files.
@@ -3697,9 +3766,9 @@ mod quick_tests {
 
     /// What has a value of its own can be pinned, and opens from there; what is not in use says so.
     #[test]
-    fn the_caps_the_variables_and_rdnative_can_be_pinned() {
+    fn the_caps_and_the_variables_can_be_pinned() {
         let (mut app, ctx, dir) = app("pin-more");
-        let all = ["real_frame_cap", "render_size", "fg_rate", "extra", "rdn"];
+        let all = ["real_frame_cap", "render_size", "fg_rate", "extra"];
         app.s.set("pins", all.join(" "));
         app.s.set("extra", "LARP_X=1");
         assert_eq!(app.pins(), all);
@@ -3745,19 +3814,19 @@ mod quick_tests {
         frame(&mut app, &ctx, 3.6, vec![]);
         // One choice after the other: the menu stays, with the mouse and with the keys.
         for (i, (words, value)) in [("60 FPS", "60"), ("30 FPS", "30")].into_iter().enumerate() {
-            let t = 3.61 + 0.02 * i as f64;
+            let t = 3.61 + 0.12 * i as f64;
             let there = frame(&mut app, &ctx, t, vec![]);
             let at = there.iter().find(|(s, r)| s == words && r.left() > SIDE && r.top() < 800.).unwrap_or_else(|| panic!("{words}: {there:?}")).1.center();
             click(&mut app, &ctx, t + 0.01, at);
             assert_eq!((app.quick.pop, app.s.get("frame_rate")), (Some(Pop::One("frame_rate")), value));
         }
-        frame(&mut app, &ctx, 3.66, key(egui::Key::ArrowDown, NONE));
-        frame(&mut app, &ctx, 3.67, key(egui::Key::Enter, NONE));
+        frame(&mut app, &ctx, 3.86, key(egui::Key::ArrowDown, NONE));
+        frame(&mut app, &ctx, 3.87, key(egui::Key::Enter, NONE));
         assert_eq!(app.quick.pop, Some(Pop::One("frame_rate")));
-        let there = frame(&mut app, &ctx, 3.7, vec![]);
+        let there = frame(&mut app, &ctx, 3.9, vec![]);
         let off = there.iter().find(|(t, _)| t == "Take it off the panel").unwrap_or_else(|| panic!("{there:?}")).1;
         assert!(off.left() > SIDE);
-        click(&mut app, &ctx, 3.8, off.center());
+        click(&mut app, &ctx, 4., off.center());
         assert_eq!((app.quick.pop, app.pins().contains(&"frame_rate")), (None, false));
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -3825,7 +3894,8 @@ mod quick_tests {
         }
         app.quick.pop = Some(Pop::Search);
         frame(&mut app, &ctx, time + 0.01, vec![]);
-        assert!(app.quick.leaving.dim < 0.5);
+        // (At once with Windows' animations off.)
+        assert!(app.quick.leaving.dim < 0.5 || !system::animations());
         std::fs::remove_dir_all(dir).unwrap();
     }
     /// A card put away is over within a moment, also one the page was not dimmed for, and one whose page is left.
