@@ -9,7 +9,7 @@
 //! Nothing reads the list yet and nothing is deleted by it. Whoever will delete by it takes only
 //! entries that are older than the installed program's list and not in it, and keeps all of them where
 //! - there is no list of that program, or it does not begin with [`TAG`], or it holds [`NOT_ALL`];
-//! - that program's list of made pipelines (`made-pipelines.bin`) is not there, or is older than this
+//! - that program's list of made pipelines (`made-pipelines-*.bin`) is not there, or is older than this
 //!   list's beginning, which its head tells: then no start has looked at everything since.
 //!
 //! What it cannot tell: an entry made for a second card, or for an option that changes the keys, is

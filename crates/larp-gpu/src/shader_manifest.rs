@@ -32,6 +32,10 @@
 //! Each run keeps there, per profile, every program's rules digest and the
 //! digest of its translations, with the sources they were made from.
 //!
+//! Profiles that differ only by the light (`shader_cache::shared_signature`) share the kept
+//! translations of every program that is not `larp_shader::emit::light::by_light`: the run fails
+//! where such a program is made another way in one of them ([`shared_differ`]).
+//!
 //! A profile passes when its settings or its epoch and revisions changed
 //! (the key changes there: nothing kept is served), or when what it makes
 //! is the same as at the last verification, or differs only for programs
@@ -302,6 +306,8 @@ fn corpus_id(corpus: &BTreeMap<String, Vec<u8>>) -> String {
 /// form made (32 hex), and each form's (by its id, 16 hex).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct Made {
+    /// The cache keeps it for each light alone (`larp_shader::emit::light::by_light`).
+    by_light: bool,
     rules: String,
     out: String,
     forms: BTreeMap<String, String>,
@@ -347,7 +353,9 @@ fn translate_all(corpus: &BTreeMap<String, Vec<u8>>, records: bool) -> BTreeMap<
                     let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let Some(&(program, container)) = work.get(i) else { break };
                     let rules = blake3::Hash::from_bytes(larp_shader::emit::rules_for(container)).to_hex();
-                    let facts = native_programs(container).map(|p| Facts::of(&p));
+                    let programs = native_programs(container);
+                    let by_light = programs.as_ref().map_or(true, |p| larp_shader::emit::light::by_light(p));
+                    let facts = programs.map(|p| Facts::of(&p));
                     let stage = facts.as_ref().ok().and_then(|f| f.stage);
                     let mut all = blake3::Hasher::new();
                     let mut forms = BTreeMap::new();
@@ -360,7 +368,7 @@ fn translate_all(corpus: &BTreeMap<String, Vec<u8>>, records: bool) -> BTreeMap<
                     }
                     mine.push((
                         program.clone(),
-                        Made { rules: rules[..16].to_owned(), out: all.finalize().to_hex()[..32].to_owned(), forms },
+                        Made { by_light, rules: rules[..16].to_owned(), out: all.finalize().to_hex()[..32].to_owned(), forms },
                     ));
                 }
                 made.lock().unwrap().extend(mine);
@@ -375,6 +383,8 @@ fn translate_all(corpus: &BTreeMap<String, Vec<u8>>, records: bool) -> BTreeMap<
 #[derive(Debug, Default)]
 struct Results {
     signature: String,
+    /// Of what does not follow from the light: profiles with the same share kept translations.
+    shared: String,
     revisions: String,
     outputs: String,
     stamp: String,
@@ -392,12 +402,13 @@ fn outputs_of(programs: &BTreeMap<String, Made>) -> String {
 
 fn write_results(path: &Path, r: &Results) {
     let mut text = format!(
-        "signature {}\nrevisions {}\noutputs {}\nstamp {}\ncorpus {}\n",
-        r.signature, r.revisions, r.outputs, r.stamp, r.corpus
+        "signature {}\nshared {}\nrevisions {}\noutputs {}\nstamp {}\ncorpus {}\n",
+        r.signature, r.shared, r.revisions, r.outputs, r.stamp, r.corpus
     );
     for (program, m) in &r.programs {
         let forms: Vec<String> = m.forms.iter().map(|(id, d)| format!("{id}={d}")).collect();
-        text.push_str(&format!("p {program} {} {} {}\n", m.rules, m.out, forms.join(",")));
+        let light = if m.by_light { "light" } else { "p" };
+        text.push_str(&format!("{light} {program} {} {} {}\n", m.rules, m.out, forms.join(",")));
     }
     std::fs::write(path, text).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
 }
@@ -409,11 +420,12 @@ fn read_results(path: &Path) -> Option<Results> {
         let words: Vec<&str> = line.split_whitespace().collect();
         match words.as_slice() {
             ["signature", v] => r.signature = (*v).to_owned(),
+            ["shared", v] => r.shared = (*v).to_owned(),
             ["revisions", v] => r.revisions = (*v).to_owned(),
             ["outputs", v] => r.outputs = (*v).to_owned(),
             ["stamp", v] => r.stamp = (*v).to_owned(),
             ["corpus", v @ ..] => r.corpus = v.join(" "),
-            ["p", program, rules, out, forms @ ..] => {
+            [kind @ ("p" | "light"), program, rules, out, forms @ ..] => {
                 let forms = forms
                     .iter()
                     .flat_map(|f| f.split(','))
@@ -422,7 +434,7 @@ fn read_results(path: &Path) -> Option<Results> {
                     .collect();
                 r.programs.insert(
                     (*program).to_owned(),
-                    Made { rules: (*rules).to_owned(), out: (*out).to_owned(), forms },
+                    Made { by_light: *kind == "light", rules: (*rules).to_owned(), out: (*out).to_owned(), forms },
                 );
             }
             _ => {}
@@ -491,6 +503,18 @@ fn verdict(entry: Option<&Profile>, last: Option<&Results>, last_stamp: &str, co
     ))
 }
 
+/// The programs the profiles `a` and `b` would keep one translation of (the same settings but for the light, not made by it,
+/// the same rules by hash) and make another way, in a form the cache keeps; and how many they do share.
+fn shared_differ(a: &Results, b: &Results) -> (Vec<String>, usize) {
+    if a.shared != b.shared {
+        return (Vec::new(), 0);
+    }
+    let kept = |m: &Made| Form::ALL.iter().filter(|f| f.kept()).map(|f| m.forms.get(f.id()).cloned()).collect::<Vec<_>>();
+    let both = || a.programs.iter().filter_map(|(p, m)| Some((p, m, b.programs.get(p)?)));
+    let shared = || both().filter(|(_, m, n)| !m.by_light && !n.by_light && m.rules == n.rules);
+    (shared().filter(|(_, m, n)| kept(m) != kept(n)).map(|(p, ..)| p.clone()).collect(), shared().count())
+}
+
 /// The results at `path`, if a run now would only make them again: from the sources, settings and
 /// programs of `now` (which has no results yet), and whole.
 fn made_before(path: &Path, now: &Results) -> Option<Results> {
@@ -498,6 +522,7 @@ fn made_before(path: &Path, now: &Results) -> Option<Results> {
     let same = r.stamp == now.stamp
         && r.corpus == now.corpus
         && r.signature == now.signature
+        && r.shared == now.shared
         && r.revisions == now.revisions
         && !r.programs.is_empty()
         && r.outputs == outputs_of(&r.programs);
@@ -551,6 +576,7 @@ fn translation_profile() {
     assert_settings(host);
     let mut results = Results {
         signature: super::shader_cache::host_signature(),
+        shared: super::shader_cache::shared_signature(),
         revisions: larp_shader::emit::key::revisions_digest(),
         stamp: stamp(),
         corpus: corpus_id(&corpus),
@@ -632,6 +658,7 @@ fn translation_manifest() {
         profiles: Vec::new(),
     };
     let mut failed = Vec::new();
+    let mut all: Vec<(&str, Results)> = Vec::new();
     let with = checked_with();
     for host in HOSTS {
         // (with switches of its own a run writes to files no other run reads, also when it is cut short)
@@ -662,10 +689,21 @@ fn translation_manifest() {
         }
         new.profiles.push(Profile {
             name: host.name.to_owned(),
-            signature: fresh.signature,
-            revisions: fresh.revisions,
-            outputs: fresh.outputs,
+            signature: fresh.signature.clone(),
+            revisions: fresh.revisions.clone(),
+            outputs: fresh.outputs.clone(),
         });
+        for (other, before) in &all {
+            let (differ, shared) = shared_differ(before, &fresh);
+            if !differ.is_empty() {
+                let shown = differ.iter().take(20).map(String::as_str).collect::<Vec<_>>().join(" ");
+                eprintln!("{} and {other}: FAIL, {} programs kept once for both lights differ (`light::by_light`): {shown}", host.name, differ.len());
+                failed.push(host.name);
+            } else if shared != 0 {
+                eprintln!("{} and {other}: {shared} of {} programs are the same and kept once", host.name, fresh.programs.len());
+            }
+        }
+        all.push((host.name, fresh));
     }
     assert!(failed.is_empty(), "the manifest is not written; profiles failing: {failed:?}");
     if !with.is_empty() {
@@ -683,6 +721,7 @@ fn translation_manifest() {
 fn results(out: &str, programs: &[(&str, &str, &str, &[(&str, &str)])]) -> Results {
     Results {
         signature: "s".into(),
+        shared: "both".into(),
         revisions: "r".into(),
         outputs: out.into(),
         stamp: "stamp".into(),
@@ -691,7 +730,7 @@ fn results(out: &str, programs: &[(&str, &str, &str, &[(&str, &str)])]) -> Resul
             .iter()
             .map(|&(p, r, o, forms)| {
                 let forms = forms.iter().map(|&(f, d)| (f.to_owned(), d.to_owned())).collect();
-                (p.to_owned(), Made { rules: r.to_owned(), out: o.to_owned(), forms })
+                (p.to_owned(), Made { by_light: p.starts_with("ray"), rules: r.to_owned(), out: o.to_owned(), forms })
             })
             .collect(),
     }
@@ -753,13 +792,35 @@ fn a_change_of_the_mesh_records_alone_is_caught() {
 }
 
 #[test]
+fn a_program_kept_once_for_both_lights_must_be_the_same_with_both() {
+    let made = |ray: &'static str, fog: &'static str, plain: &'static str, vs: &'static str| {
+        results(
+            "o",
+            &[
+                ("ray", "r0", "x", &[("shader.dxil", ray)]),
+                ("fog", if fog == "f1" { "r1" } else { "r2" }, "y", &[("shader.dxil", fog)]),
+                ("plain", "r0", "z", &[("shader-mesh-records.dxil", plain), ("records-vs", vs)]),
+            ],
+        )
+    };
+    let simple = made("a", "f1", "p", "v");
+    // What the light makes, and what its rules by hash tell apart, may differ; so may what is not kept.
+    assert_eq!(shared_differ(&simple, &made("b", "f2", "p", "w")), (Vec::new(), 1));
+    assert_eq!(shared_differ(&simple, &made("b", "f1", "q", "v")), (vec!["plain".to_owned()], 2));
+    // Other hosts share nothing.
+    let other = Results { shared: "other".into(), ..made("b", "f1", "q", "v") };
+    assert_eq!(shared_differ(&simple, &other), (Vec::new(), 0));
+}
+
+#[test]
 fn results_read_back_with_their_forms() {
     let dir = std::env::temp_dir().join(format!("larp-manifest-test-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("p.detail");
-    let r = results("o", &[("a", "r0", "x", &[("shader.dxil", "d1"), ("shader-quad-mask.dxil", "d2")]), ("b", "r1", "y", &[])]);
+    let r = results("o", &[("a", "r0", "x", &[("shader.dxil", "d1"), ("shader-quad-mask.dxil", "d2")]), ("b", "r1", "y", &[]), ("ray", "r0", "z", &[])]);
     write_results(&path, &r);
     let back = read_results(&path).unwrap();
+    assert_eq!((back.shared.as_str(), back.programs["ray"].by_light, back.programs["b"].by_light), ("both", true, false));
     assert_eq!(back.programs, r.programs);
     assert_eq!((back.outputs, back.stamp, back.corpus), (r.outputs, r.stamp, r.corpus));
     let _ = std::fs::remove_dir_all(&dir);

@@ -116,6 +116,7 @@ pub mod half_check;
 #[cfg(any(feature = "host", all(test, windows)))]
 pub mod host;
 pub mod key;
+pub mod light;
 mod lower;
 mod made;
 mod mesh_records;
