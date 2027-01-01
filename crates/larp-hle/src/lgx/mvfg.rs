@@ -52,6 +52,10 @@ impl between::Generator for Ours {
         unsafe { self.engine.record(commands, &given, &works(&all)) }
     }
 
+    fn knows_bars(&self) -> bool {
+        true
+    }
+
     fn runs_beside(&self) -> bool {
         true
     }

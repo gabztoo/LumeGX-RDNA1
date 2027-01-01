@@ -54,6 +54,11 @@ pub trait Generator: Send {
     /// `moments`, which rise, into the output of the same place. Without one the frame is only kept for the next. With
     /// `reset` there is none before, and what is made is not shown.
     fn generate(&mut self, commands: *mut c_void, textures: &Textures, told: &Told, moments: &[f32], reset: bool) -> Result<(), String>;
+    /// Whether it goes by [`Textures::bars`]. Else it gets a picture with the scene beside each bar once more in its place,
+    /// and the bars are put over what it makes.
+    fn knows_bars(&self) -> bool {
+        false
+    }
     /// Whether it can make its pictures on a compute queue beside the title's work: [`Generator::keep`] and then
     /// [`Generator::make`] in place of [`Generator::generate`].
     fn runs_beside(&self) -> bool {
@@ -222,6 +227,8 @@ pub(super) struct Between {
     generator: Option<Box<dyn Generator>>,
     making: Option<Receiver<Result<Box<dyn Generator>, String>>>,
     outputs: Vec<Arc<CardImage>>,
+    /// The picture with the scene in the place of the title's bars, for a generator that cannot be told of them.
+    filled: Option<Arc<CardImage>>,
     kind: Option<Kind>,
     plan: Option<Planner>,
     last: Option<Instant>,
@@ -252,7 +259,7 @@ impl Between {
 
     /// Lets go what the card may still use.
     fn retire(&mut self) {
-        let gone = (self.generator.take(), std::mem::take(&mut self.outputs));
+        let gone = (self.generator.take(), std::mem::take(&mut self.outputs), self.filled.take());
         if gone.0.is_some() || !gone.1.is_empty() {
             foreign::later(Box::new(move || drop(gone)));
         }
@@ -351,21 +358,40 @@ impl Between {
                 }
             }
         }
+        let bars = given.bars.rows(picture.extent.height);
+        let fills = bars != 0 && !self.generator.as_ref().unwrap().knows_bars();
+        if fills && self.filled.is_none() {
+            self.filled = output(picture).ok();
+        }
+        let filled = self.filled.clone().filter(|_| fills);
         let textures = || Some(Textures {
             depth: viewed(&given.depth)?,
             vectors: viewed(&given.vectors)?,
-            picture: viewed(picture)?,
+            picture: viewed(filled.as_ref().unwrap_or(picture))?,
             outputs: self.outputs.iter().map(viewed).collect::<Option<_>>()?,
             apart,
-            bars: given.bars.rows(picture.extent.height),
+            bars,
         });
         let Some(textures) = textures() else {
             self.give_up("no view of a texture");
             return Vec::new();
         };
         crate::tex::image::full_barrier(d, cb);
+        let height = picture.extent.height;
+        if let Some(filled) = &filled {
+            rows(d, cb, picture, filled, [(0, 0, height)]);
+            crate::tex::image::full_barrier(d, cb);
+            rows(d, cb, picture, filled, [(bars, 0, bars), (height - 2 * bars, height - bars, bars)]);
+            crate::tex::image::full_barrier(d, cb);
+        }
         let made = self.generator.as_mut().unwrap().generate(ash::vk::Handle::as_raw(cb) as *mut c_void, &textures, &given.told, moments, step.anew);
         crate::tex::image::full_barrier(d, cb);
+        if filled.is_some() && made.is_ok() {
+            for made in &self.outputs[..moments.len()] {
+                rows(d, cb, picture, made, [(0, 0, bars), (height - bars, height - bars, bars)]);
+            }
+            crate::tex::image::full_barrier(d, cb);
+        }
         match made {
             Ok(()) if step.shows() => self.outputs[..moments.len()].to_vec(),
             Ok(()) => Vec::new(),
@@ -381,6 +407,16 @@ impl Between {
             (OFFER.get().unwrap().extra)(kind, count);
         }
     }
+}
+
+/// Copies rows of one picture to another of its size and format, both GENERAL: from, to, how many.
+fn rows<const N: usize>(d: &ash::Device, cb: vk::CommandBuffer, from: &CardImage, to: &CardImage, parts: [(u32, u32, u32); N]) {
+    let layers = vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 };
+    let at = |y: u32| vk::Offset3D { x: 0, y: y as i32, z: 0 };
+    let parts = parts.map(|(src, dst, height)| vk::ImageCopy { src_subresource: layers, src_offset: at(src), dst_subresource: layers, dst_offset: at(dst), extent: vk::Extent3D { width: from.extent.width, height, depth: 1 } });
+    // SAFETY: a recording command buffer outside a pass, between full barriers; the rows lie in both pictures, which live
+    // until the card is done.
+    unsafe { d.cmd_copy_image(cb, from.image, vk::ImageLayout::GENERAL, to.image, vk::ImageLayout::GENERAL, &parts) };
 }
 
 pub(crate) fn viewed(image: &Arc<CardImage>) -> Option<Viewed> {
@@ -418,6 +454,66 @@ mod tests {
         assert!(step(true, false).shows());
         assert!(!step(false, false).shows(), "the first, or one behind a frame without inputs");
         assert!(!step(true, true).shows(), "a cut");
+    }
+
+    /// A generator that is not told of the bars sees the scene in their place, and what it makes has them again.
+    #[test]
+    fn bars_are_filled_for_the_generator_and_put_back() {
+        use lgx_vk::HostBuffer;
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
+        /// Copies the picture it is given.
+        struct Copies;
+        impl Generator for Copies {
+            fn takes(&self, _: &Texture, _: &Told) -> bool {
+                true
+            }
+            fn generate(&mut self, cb: *mut c_void, t: &Textures, _: &Told, _: &[f32], _: bool) -> Result<(), String> {
+                use ash::vk::Handle;
+                let d = &crate::host::vk().unwrap().dev.raw;
+                let layers = vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 };
+                let all = vk::ImageCopy { src_subresource: layers, dst_subresource: layers, extent: vk::Extent3D { width: 64, height: 80, depth: 1 }, ..Default::default() };
+                let of = |v: &Viewed| vk::Image::from_raw(v.texture.image);
+                // SAFETY: the test's own images and command buffer.
+                unsafe { d.cmd_copy_image(vk::CommandBuffer::from_raw(cb as u64), of(&t.picture), vk::ImageLayout::GENERAL, of(&t.outputs[0]), vk::ImageLayout::GENERAL, &[all]) };
+                // (Kept for the test: what it saw.)
+                SAW.store(t.picture.texture.image, Ordering::Relaxed);
+                Ok(())
+            }
+        }
+        static SAW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let Some(host) = crate::host::vk() else { return println!("skipped: no Vulkan card") };
+        let (dev, d) = (&host.dev, &host.dev.raw);
+        let desc = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 64, Height: 80, DepthOrArraySize: 1, MipLevels: 1, Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, ..Default::default() };
+        let image = || CardImage::new(&desc).unwrap();
+        let (picture, depth, vectors) = (image(), image(), image());
+        let buffer = |usage| HostBuffer::new(dev, 64 * 80 * 4, usage, false).unwrap();
+        let (mut up, made, saw) = (buffer(vk::BufferUsageFlags::TRANSFER_SRC), buffer(vk::BufferUsageFlags::TRANSFER_DST), buffer(vk::BufferUsageFlags::TRANSFER_DST));
+        // Bars of 20 rows; each row of the scene has its number.
+        for (i, px) in up.bytes_mut().chunks_exact_mut(4).take(64 * 80).enumerate() {
+            let y = i / 64;
+            px.fill(if (20..60).contains(&y) { y as u8 } else { 0 });
+        }
+        let card = crate::tex::on_card::Card::get().expect("a card");
+        let mut between = Between { generator: Some(Box::new(Copies)), kind: Some(Kind::Fsr), ..Default::default() };
+        let given = Given { bars: Bars(20 << 16 | 80), ..Given::of(depth.clone(), vectors.clone()) };
+        card.run(|cb| {
+            let all = vk::BufferImageCopy { image_subresource: vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 },
+                image_extent: vk::Extent3D { width: 64, height: 80, depth: 1 }, ..Default::default() };
+            use ash::vk::Handle;
+            // SAFETY: the test's own images and buffers, alive until the card is done.
+            unsafe { d.cmd_copy_buffer_to_image(cb, up.buffer, picture.image, vk::ImageLayout::GENERAL, &[all]) };
+            let out = between.record(d, cb, &picture, &given, Step { anew: false }, &[0.5], false);
+            // SAFETY: as above.
+            unsafe {
+                d.cmd_copy_image_to_buffer(cb, out[0].image, vk::ImageLayout::GENERAL, made.buffer, &[all]);
+                d.cmd_copy_image_to_buffer(cb, vk::Image::from_raw(SAW.load(Ordering::Relaxed)), vk::ImageLayout::GENERAL, saw.buffer, &[all]);
+            }
+        });
+        let of = |b: &HostBuffer| (0..80).map(|y| b.bytes()[y * 64 * 4]).collect::<Vec<_>>();
+        let scene = |y: usize| match y { 0..20 => y + 20, 60.. => y - 20, _ => y } as u8;
+        assert_eq!(of(&saw), (0..80).map(scene).collect::<Vec<_>>(), "the scene in their place");
+        assert_eq!(of(&made), (0..80).map(|y| if (20..60).contains(&y) { y as u8 } else { 0 }).collect::<Vec<_>>(), "the bars again");
     }
 
     #[test]
