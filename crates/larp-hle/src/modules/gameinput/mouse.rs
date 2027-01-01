@@ -2098,6 +2098,7 @@ pub(super) fn discard_motion() {
     // otherwise clears this. Leave it set and the F10 Controls row (and
     // `[` / `]` adjustment) would read the ADS-scaled sensitivity.
     ARMED_AIMING.store(false, Ordering::Relaxed);
+    larp_gpu::smallturns::aims(false);
     crate::mousehook::clear_motion();
     let mut f = LOOK_FILTER.lock().unwrap_or_else(|e| e.into_inner());
     f.vx = 0.0;
@@ -3376,13 +3377,14 @@ pub(super) fn native_pad() -> PadState {
     RIGHT_STICK_MOUSE_ACTIVE.store(held, Ordering::Relaxed);
 
     ARMED_AIMING.store(
-        ads_multiplier() != 1.0
+        (ads_multiplier() != 1.0 || larp_gpu::smallturns::asked())
             && !wheel_open
             && crate::nativekeys::aim_held()
             && crate::vehicle::seat() == crate::vehicle::Seat::None
             && crate::vehicle::is_unarmed() == Some(false),
         Ordering::Relaxed,
     );
+    larp_gpu::smallturns::aims(ARMED_AIMING.load(Ordering::Relaxed));
 
     let (dx, dy) = RAW_MOTION.take();
     let play = !map_open && !crate::mousehook::is_menu_or_paused();
@@ -3524,7 +3526,7 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
 
     // Weapon-aware extras (off unless asked): unarmed LMB melee, and the
     // aiming sensitivity. The weapon is read only when one of them is on.
-    let weapon_extras = LMB_MELEE.load(Ordering::Relaxed) || ads_multiplier() != 1.0;
+    let weapon_extras = LMB_MELEE.load(Ordering::Relaxed) || ads_multiplier() != 1.0 || larp_gpu::smallturns::asked();
     let on_foot = weapon_extras && crate::vehicle::seat() == crate::vehicle::Seat::None;
     let unarmed = if weapon_extras && on_foot { crate::vehicle::is_unarmed() } else { None };
     apply_lmb_melee(on_foot, wheel_open, mb, LMB_MELEE.load(Ordering::Relaxed), unarmed, &mut buttons);
@@ -3532,6 +3534,7 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         on_foot && !wheel_open && unarmed == Some(false) && left_trigger > 0.5,
         Ordering::Relaxed,
     );
+    larp_gpu::smallturns::aims(ARMED_AIMING.load(Ordering::Relaxed));
 
     let (dx, dy) = RAW_MOTION.take();
     let (dx, dy) = (dx as f32, dy as f32);

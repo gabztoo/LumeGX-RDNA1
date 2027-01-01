@@ -48,14 +48,16 @@ const TABLES: u32 = 96;
 
 /// Whether the camera (`to_earlier`, [`packed`]) turned by more than a tenth of the picture since the frame before,
 /// about something close and without going far: only then may the vectors be lost. Driving on, the car would split.
-fn turned(to_earlier: &[[f32; 4]; 3], render: [u32; 2], planes: [f32; 2], depth_inverted: bool) -> bool {
+fn turned(to_earlier: &[[f32; 4]; 3], render: [u32; 2], planes: [f32; 2], depth_inverted: bool, around: f32) -> bool {
     let [x, y, w] = to_earlier;
     let far = if depth_inverted { 0.0 } else { 1.0 };
     let of = |row: &[f32; 4]| row[2] * far + row[3];
     let near = planes[0].min(planes[1]);
+    // (As the shader has it: by what is known of it, before what this one frame says.)
+    let close = if around > 0.0 { around < 4.0 } else { x[2].hypot(y[2]) * near < 4.0 * x[3].hypot(y[3]) };
     // (The middle of the picture, and half of it is one in clip space. Turned right round, it is behind the camera.)
     let turn = (of(x) / of(w) * render[0] as f32).hypot(of(y) / of(w) * render[1] as f32) / 2.0;
-    (of(w) < 1e-4 || turn > 0.1 * render[0] as f32) && x[2].hypot(y[2]) * near < 4.0 * x[3].hypot(y[3]) && w[2].abs() * near < 3.0
+    (of(w) < 1e-4 || turn > 0.1 * render[0] as f32) && close && w[2].abs() * near < 3.0
 }
 
 /// The constants' 32-bit values (`Constants` in the shader).
@@ -65,7 +67,7 @@ const CONSTANTS: u32 = 61;
 /// the shader).
 fn keys_more(render: [u32; 2], size: [u32; 2]) -> u32 {
     let blocks = |s: [u32; 2], of: u32| s[0].max(1).div_ceil(of) * s[1].max(1).div_ceil(of);
-    1 + 24 + 2 * (2 * blocks(render, 8) + 2 * blocks(size, 8) + blocks(size, 16)) + blocks(render, 2) + 1 + 4 * blocks(size, 8) + 1 + 5
+    1 + 24 + 2 * (2 * blocks(render, 8) + 2 * blocks(size, 8) + blocks(size, 16)) + blocks(render, 2) + 1 + 4 * blocks(size, 8) + 1 + 5 + 12
 }
 
 /// The passes, by the shader's PASS number.
@@ -86,12 +88,16 @@ const LIGHT: usize = 10;
 const GAIN: usize = 11;
 /// And the player over the picture, in a flick of the camera alone.
 const PLAYER: usize = 12;
-const PASSES: usize = 13;
+/// And, last, what there is spread to the edges that a camera turned on uncovers ([`uncovered`]).
+const SPREAD: usize = 13;
+/// How deep each made picture is ([`Frame::depths`]).
+const DEPTHS: usize = 14;
+const PASSES: usize = 15;
 /// Before all others where the view is narrow: whether it is one through a scope, and how much larger that shows it.
-const LENS: usize = 13;
+const LENS: usize = 15;
 /// And before that: where the scope's cross is in both frames, and each without it.
-const CROSS: usize = 14;
-const CLEAN: usize = 15;
+const CROSS: usize = 16;
+const CLEAN: usize = 17;
 
 // The shader's flags.
 const F_DEPTH_INVERTED: u32 = 1;
@@ -104,6 +110,7 @@ const F_CURVE: u32 = 65536;
 const F_CROSS: u32 = 131_072;
 const F_PANES: u32 = 524_288;
 const F_ROAD: u32 = 2_097_152;
+const F_LATE: u32 = 8_388_608;
 
 /// The rules turned off for comparing, as the shader's flag bits: `LARP_MVFG_OFF`, names separated by commas
 /// (nogap, noedge, noshade, nocore, noboth, nofringe, nopath, nostill, nosharp, noexact, noflick, nowide, nowheel, and nocamera, [`camera_on`]), and `mvflip` for vectors that point the other way.
@@ -353,6 +360,14 @@ pub(crate) struct Frame<'a> {
     /// The title's camera: this frame's clip space without jitter to that of the frame before, and back (a row vector
     /// times the matrix).
     pub camera: Option<[[[f32; 4]; 4]; 2]>,
+    /// For each of `outputs`, from the clip space of the camera at its moment to that of the one it is to be seen from
+    /// ([`crate::latecam`]); none: from the camera at its moment.
+    pub turns: &'a [[[f64; 4]; 4]],
+    /// For each of `outputs` a texture that is left with how deep it is ([`crate::betweens`]), in the state of unordered
+    /// access; or none.
+    pub depths: &'a [ID3D12Resource],
+    /// How far off what the title's camera goes round is, metres, where that is known ([`crate::latecam`]); else 0.
+    pub around: f32,
     /// The view is a narrow one ([`narrow`]): it may be one through a scope.
     pub narrow: bool,
     pub reset: bool,
@@ -475,6 +490,8 @@ fn pipeline(device: &ID3D12Device, root: &ID3D12RootSignature, pass: usize, hdr:
         LENS => (11, ""),
         CROSS => (12, ""),
         CLEAN => (13, ""),
+        SPREAD => (14, ""),
+        DEPTHS => (15, ""),
         REST => (RESOLVE, "#define REST\n"),
         PLAYER => (RESOLVE, "#define PLAYER\n"),
         STANDING => (7, ""),
@@ -646,6 +663,10 @@ struct History {
     bars: u32,
     /// It and the one after it without the scope's cross, made at the first look through one; `Some(None)`: could not be.
     clean: Option<Option<[ID3D12Resource; 2]>>,
+    /// A generated picture as [`SPREAD`] reads it, made at the first that needs it; `Some(None)`: could not be.
+    spread: Option<Option<ID3D12Resource>>,
+    /// By how much the last picture was spread.
+    ends: Ends,
     /// It was made with the passes for a narrow view.
     lens: bool,
     valid: bool,
@@ -799,6 +820,8 @@ impl Context {
                 bare: false,
                 bars: 0,
                 clean: None,
+                spread: None,
+                ends: Ends::default(),
                 lens: false,
                 valid: false,
             }),
@@ -858,6 +881,9 @@ impl Context {
         let show_b = !history.valid || f.reset || history.render != f.render || history.bare != hudless.is_some()
             || history.vectors_size != f.vectors_size || history.depth_inverted != f.depth_inverted;
         let mut flags = switches() | panes_and_road();
+        if !f.turns.is_empty() {
+            flags |= F_LATE;
+        }
         if f.depth_inverted {
             flags |= F_DEPTH_INVERTED;
         }
@@ -961,6 +987,16 @@ impl Context {
             unsafe { r.GetDesc() }.Format
         };
         // (Behind those, two that make the frames without the scope's cross.)
+        // (And of the made ones as [`SPREAD`] reads them. Not with the title's interface laid over them: it would go along.)
+        let spread = if count == 0 || f.turns.is_empty() || show_b || hudless.is_some() || way.is_none() {
+            None
+        } else {
+            history.spread.get_or_insert_with(|| {
+                let desc = texture_desc(f.size, write_format(f.format), D3D12_RESOURCE_FLAG_NONE);
+                make_resource(&desc, HISTORY_REST, "a picture to spread")
+                    .inspect_err(|e| tracing::warn!("MVFG frame generation: what a turn uncovers at the edges is mirrored: {e}")).ok()
+            }).clone()
+        };
         let mut tables = Vec::with_capacity(count + 2);
         for k in 0..count + if clean.is_some() { 2 } else { 0 } {
             let slot = (first + k as u32) % TABLES * TABLE;
@@ -995,6 +1031,55 @@ impl Context {
             tables.push(D3D12_GPU_DESCRIPTOR_HANDLE { ptr: shared.gpu + u64::from(slot * shared.step) });
         }
         let cleans = tables.split_off(count);
+        let first = if spread.is_some() { shared.next.fetch_add(count as u32, Relaxed) } else { 0 };
+        let spreads: Vec<_> = spread.iter().flat_map(|of| (0..count).map(move |k| (of, k))).map(|(of, k)| {
+            let slot = (first + k as u32) % TABLES * TABLE;
+            let cpu = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: shared.cpu + ((slot + at) * shared.step) as usize };
+            // SAFETY: slots of our heap: this one's, and the same view as the frame's own table has.
+            unsafe {
+                let own = cpu;
+                for at in 1..SRVS {
+                    srv(of, write_format(f.format), own(at));
+                }
+                uav_tex(&self.dilated, DXGI_FORMAT_R16G16B16A16_FLOAT, own(SRVS));
+                let keys = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                    Format: DXGI_FORMAT_R32_UINT,
+                    ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                    Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Buffer: D3D12_BUFFER_UAV { NumElements: 1, ..Default::default() } },
+                };
+                device.CreateUnorderedAccessView(&self.keys, None::<&ID3D12Resource>, Some(&keys), own(SRVS + 1));
+            }
+            for (l, level) in self.levels.iter().enumerate() {
+                uav_tex(level, DXGI_FORMAT_R16G16B16A16_FLOAT, cpu(SRVS + 2 + l as u32));
+            }
+            srv(of, write_format(f.format), cpu(0));
+            uav_tex(&f.outputs[k], write_format(f.format), cpu(TABLE - 1));
+            D3D12_GPU_DESCRIPTOR_HANDLE { ptr: shared.gpu + u64::from(slot * shared.step) }
+        }).collect();
+
+        // (And those that write how deep each is.)
+        let deep = f.depths.len().min(count);
+        let first = if deep != 0 { shared.next.fetch_add(deep as u32, Relaxed) } else { 0 };
+        let deeps: Vec<_> = (0..deep).map(|k| {
+            let slot = (first + k as u32) % TABLES * TABLE;
+            let cpu = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: shared.cpu + ((slot + at) * shared.step) as usize };
+            for at in 0..SRVS {
+                srv(f.picture, f.format, cpu(at));
+            }
+            uav_tex(&self.dilated, DXGI_FORMAT_R16G16B16A16_FLOAT, cpu(SRVS));
+            let keys = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_UINT,
+                ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Buffer: D3D12_BUFFER_UAV { NumElements: 1, ..Default::default() } },
+            };
+            // SAFETY: a live buffer and a slot of our heap.
+            unsafe { device.CreateUnorderedAccessView(&self.keys, None::<&ID3D12Resource>, Some(&keys), cpu(SRVS + 1)) };
+            for (l, level) in self.levels.iter().enumerate() {
+                uav_tex(level, DXGI_FORMAT_R16G16B16A16_FLOAT, cpu(SRVS + 2 + l as u32));
+            }
+            uav_tex(&f.depths[k], DXGI_FORMAT_R16_FLOAT, cpu(TABLE - 1));
+            D3D12_GPU_DESCRIPTOR_HANDLE { ptr: shared.gpu + u64::from(slot * shared.step) }
+        }).collect();
 
         let groups = |s: [u32; 2]| (s[0].div_ceil(8), s[1].div_ceil(8));
         let all_uav = D3D12_RESOURCE_BARRIER {
@@ -1019,7 +1104,7 @@ impl Context {
             list.SetDescriptorHeaps(&[Some(shared.views.clone())]);
             list.SetComputeRootSignature(&shared.root);
             // (Only then may the shader find the title's vectors lost.)
-            let flick = camera.is_some_and(|c| turned(&packed(&c[0]), f.render, f.planes, f.depth_inverted));
+            let flick = camera.is_some_and(|c| turned(&packed(&c[0]), f.render, f.planes, f.depth_inverted, f.around));
             if !show_b && let Some(&table) = tables.first() {
                 let camera = camera.map_or_else(Default::default, |c| packed(&c[0]));
                 if let (Some([a, b]), [to_a, to_b]) = (&clean, &cleans[..]) {
@@ -1035,22 +1120,41 @@ impl Context {
                 if lens.is_some() {
                     dispatch(LENS, table, &Constants { level: u32::from(!history.lens), ..base }, [8, 8]);
                 }
-                dispatch(PREP, table, &Constants { camera, ..base }, f.render);
+                let known = [[f.around, 0.0, 0.0, 0.0], [0.0; 4], [0.0; 4]];
+                dispatch(PREP, table, &Constants { camera, camera_at: known, ..base }, f.render);
                 // (Blocks of 16.)
                 dispatch(STANDING, table, &base, f.size.map(|s| s.div_ceil(2)));
                 dispatch(TEXT, table, &base, f.size);
                 dispatch(LIGHT, table, &base, f.size.map(|s| s.div_ceil(8)));
             }
+            let time = |k: usize| match f.phases {
+                Some(phases) => phases.get(k).copied().unwrap_or(1.0),
+                None => (k + 1) as f32 / (count + 1) as f32,
+            };
+            // The camera of each picture, from A and from B.
+            let seen = |k: usize| {
+                let from_a = way.as_ref().map(|w| w.at(time(k), &bent)).map(|m| f.turns.get(k).map_or(m, |turn| mul(&m, turn)));
+                (from_a, f.camera.zip(from_a).map(|(c, m)| mul(&c[0].map(|r| r.map(f64::from)), &m)))
+            };
+            let ends_of = |k: usize| match seen(k) {
+                (Some(a), Some(b)) => uncovered([&a, &b], f.size, f.depth_inverted),
+                _ => [[0.0; 2]; 4],
+            };
+            // (Within a frame of the title's more and more is uncovered, and with the next one little again: spread by that, the
+            // picture's sides would go in and out with every frame. So evenly from what the last frame's last picture had.)
+            let first_ends = history.ends.by;
+            if spread.is_some() {
+                history.ends.next(&ends_of(count - 1), f.size);
+            } else {
+                history.ends = Ends::default();
+            }
+            let last_ends = history.ends.by;
             for (k, &table) in tables.iter().enumerate() {
                 let mut c = base;
-                c.t = match f.phases {
-                    Some(phases) => phases.get(k).copied().unwrap_or(1.0),
-                    None => (k + 1) as f32 / (count + 1) as f32,
-                };
+                c.t = time(k);
                 // The camera at the time generated: from A, from B, and back to each.
                 let told = |m: Option<M4>| m.map_or_else(Default::default, |m| packed(&m.map(|r| r.map(|v| v as f32))));
-                let from_a = way.as_ref().map(|w| w.at(c.t, &bent));
-                let from_b = f.camera.zip(from_a).map(|(c, m)| mul(&c[0].map(|r| r.map(f64::from)), &m));
+                let (from_a, from_b) = seen(k);
                 if !show_b {
                     c.camera_at = told(from_b);
                     // (A's texels, where the camera can place them, beside B's.)
@@ -1074,6 +1178,9 @@ impl Context {
                     }
                     c.level = 0;
                 }
+                if let Some(&table) = deeps.get(k) {
+                    dispatch(DEPTHS, table, &c, f.size.map(|s| s.div_ceil(crate::betweens::DEPTHS_PART)));
+                }
                 (c.camera, c.camera_at) = (told(from_a.and_then(|m| inverse(&m))), told(from_b.and_then(|m| inverse(&m))));
                 if !show_b {
                     dispatch(GAIN, table, &c, f.size.map(|s| s.div_ceil(8)));
@@ -1083,6 +1190,15 @@ impl Context {
                     dispatch(REST, table, &c, f.size);
                     if flick {
                         dispatch(PLAYER, table, &c, f.size);
+                    }
+                    if let (Some(of), Some(&table)) = (&spread, spreads.get(k))
+                        && let Some(ends) = spread_by(&first_ends, &last_ends, &ends_of(k), f64::from(time(k) / time(count - 1).max(1e-3)), f.size)
+                    {
+                        let (made, uav, from, to) = (&f.outputs[k], D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+                        list.ResourceBarrier(&[transition(made, uav, from), transition(of, HISTORY_REST, to)]);
+                        list.CopyResource(of, made);
+                        list.ResourceBarrier(&[transition(made, from, uav), transition(of, to, HISTORY_REST)]);
+                        dispatch(SPREAD, table, &Constants { camera: ends, ..c }, f.size);
                     }
                 }
             }
@@ -1119,9 +1235,128 @@ impl Context {
     }
 }
 
+/// How far in from its edges a picture of `size` seen from another camera has what two frames show, by the matrices from
+/// their clip space to its, for what is far away: at the left, the right, the top and the bottom each a line along that
+/// edge (its start and its slope, in pixels); 0 where they show it all.
+fn uncovered(from: [&M4; 2], size: [u32; 2], depth_inverted: bool) -> [[f64; 2]; 4] {
+    let far = if depth_inverted { 0.0 } else { 1.0 };
+    let size = size.map(f64::from);
+    // Where a corner of a frame lies in the picture, pixels.
+    let at = |m: &M4, x: f64, y: f64| {
+        let v = [0, 1, 3].map(|c| x * m[0][c] + y * m[1][c] + far * m[2][c] + m[3][c]);
+        (v[2] > 1e-3).then(|| [(v[0] / v[2] + 1.0) * 0.5 * size[0], (1.0 - v[1] / v[2]) * 0.5 * size[1]])
+    };
+    // For each edge, by the frame that shows more of it: how far in it ends along the picture.
+    let ends = |axis: usize, high: bool| {
+        let along = 1 - axis;
+        let side = if high { 1.0 } else { -1.0 };
+        let of = |m: &M4| {
+            let [p, q] = if axis == 0 { [at(m, side, 1.0)?, at(m, side, -1.0)?] } else { [at(m, -1.0, -side)?, at(m, 1.0, -side)?] };
+            let run = q[along] - p[along];
+            if run.abs() < 0.25 * size[along] {
+                return None;
+            }
+            let slope = (q[axis] - p[axis]) / run;
+            let start = p[axis] - slope * p[along];
+            Some(if high { [size[axis] - start, -slope] } else { [start, slope] })
+        };
+        let middle = |line: &[f64; 2]| line[0] + line[1] * 0.5 * size[along];
+        // (A frame turned that far off shows nothing there.)
+        let least = from.iter().filter_map(|m| of(m)).min_by(|a, b| middle(a).total_cmp(&middle(b)));
+        least.filter(|line| line[0].max(line[0] + line[1] * size[along]) > 0.0).unwrap_or([0.0; 2])
+    };
+    [ends(0, false), ends(0, true), ends(1, false), ends(1, true)]
+}
+
+/// By how much the pictures are spread to their edges, frame by frame, as [`uncovered`] has it. What a turn uncovers is a
+/// little more in one frame and a little less in the next, as the title's frames take their time: in a slow turn the
+/// picture's sides were seen to swim. So by as much as was needed lately, and less again only slowly.
+#[derive(Clone, Copy, Default)]
+struct Ends {
+    by: [[f64; 2]; 4],
+    /// Frames since each last needed so much.
+    held: [u32; 4],
+}
+
+impl Ends {
+    fn next(&mut self, needed: &[[f64; 2]; 4], size: [u32; 2]) {
+        const HELD: u32 = 8;
+        for i in 0..4 {
+            let along = 0.5 * f64::from(size[usize::from(i < 2)]);
+            let middle = |line: &[f64; 2]| line[0] + line[1] * along;
+            let to = needed[i].map(|v| v * 1.15);
+            let share = if middle(&needed[i]) > middle(&self.by[i]) {
+                self.held[i] = 0;
+                1.0
+            } else if middle(&to) >= middle(&self.by[i]) {
+                self.held[i] = 0;
+                0.0
+            } else {
+                self.held[i] += 1;
+                if self.held[i] > HELD { 0.18 } else { 0.0 }
+            };
+            self.by[i] = [0, 1].map(|k| self.by[i][k] + (to[k] - self.by[i][k]) * share);
+        }
+    }
+}
+
+/// By what a picture is spread `t` of the way from the last one before (`first`) to the last of this frame's (`last`), and
+/// no less than it has to be (`own`), for the shader's [`SPREAD`]. `None`: not at all.
+fn spread_by(first: &[[f64; 2]; 4], last: &[[f64; 2]; 4], own: &[[f64; 2]; 4], t: f64, size: [u32; 2]) -> Option<[[f32; 4]; 3]> {
+    let long = |i: usize| f64::from(size[usize::from(i < 2)]);
+    let middle = |i: usize, line: &[f64; 2]| line[0] + line[1] * 0.5 * long(i);
+    let lines = [0, 1, 2, 3].map(|i| {
+        let even = [0, 1].map(|k| first[i][k] + (last[i][k] - first[i][k]) * t.clamp(0.0, 1.0));
+        if middle(i, &even) >= middle(i, &own[i]) { even } else { own[i] }
+    });
+    if (0..4).all(|i| lines[i][0].max(lines[i][0] + lines[i][1] * long(i)) < 1.0) {
+        return None;
+    }
+    let row = |a: [f64; 2], b: [f64; 2]| [a[0] as f32, a[1] as f32, b[0] as f32, b[1] as f32];
+    Some([row(lines[0], lines[1]), row(lines[2], lines[3]), [0.0; 4]])
+}
+
 #[cfg(test)]
 mod scatter {
     use super::*;
+
+    /// A camera turned to one side by `angle` uncovers that side alone, as far as the turn goes on the screen; and in an even
+    /// turn the pictures are spread by the same all the way, though each frame of the title's shows more again.
+    #[test]
+    fn a_turn_uncovers_one_side() {
+        let (half, size) = (0.84f64, [2560u32, 1440]);
+        let turned = |a: f64| -> M4 {
+            let (s, c) = a.sin_cos();
+            let from: M4 = [[half, 0.0, 0.0, 0.0], [0.0, half * 0.5625, 0.0, 0.0], [0.0, 0.0, 0.0, 10.0], [0.0, 0.0, -1.0, 0.0]];
+            let by: M4 = [[c, 0.0, s, 0.0], [0.0, 1.0, 0.0, 0.0], [-s, 0.0, c, 0.0], [0.0, 0.0, 0.0, 1.0]];
+            let to: M4 = [[1.0 / half, 0.0, 0.0, 0.0], [0.0, 1.0 / (half * 0.5625), 0.0, 0.0], [0.0, 0.0, 0.0, -1.0], [0.0, 0.0, 0.1, 0.0]];
+            mul(&mul(&from, &by), &to)
+        };
+        let middle = |line: [f64; 2]| line[0] + line[1] * 720.0;
+        for (angle, side) in [(0.1f64, 0), (0.1, 1)] {
+            let angle = if middle(uncovered([&turned(angle), &turned(angle)], size, true)[side]) > 0.0 { angle } else { -angle };
+            let got = uncovered([&turned(3.0 * angle), &turned(angle)], size, true);
+            let want = (half - (half.atan() - 0.1).tan()) / half * 1280.0;
+            assert!((middle(got[side]) - want).abs() < 1.0 && middle(got[1 - side]) == 0.0, "{got:?} {want}");
+        }
+        assert_eq!(uncovered([&turned(0.0), &turned(0.0)], size, true), [[0.0; 2]; 4]);
+        let ends = |a: f64| uncovered([&turned(a - 0.08), &turned(a)], size, true);
+        let (last, by) = (ends(0.12), |t: f64| spread_by(&ends(0.12), &ends(0.12), &ends(0.12 - 0.08 * (1.0 - t)), t, size).unwrap());
+        assert_eq!((by(0.3), by(0.7)), (by(1.0), by(1.0)));
+        // A slow turn that uncovers now more, now less: spread by the same all along, by enough, and after it by nothing.
+        let (mut kept, mut all) = (Ends::default(), Vec::new());
+        for n in 0..60 {
+            let needed = [60.0, 44.0, 71.0, 52.0, 66.0][n % 5];
+            kept.next(&[[needed, 0.0], [0.0; 2], [0.0; 2], [0.0; 2]], size);
+            all.push(kept.by[0][0]);
+            assert!(kept.by[0][0] >= needed);
+        }
+        let (least, most) = all[20..].iter().fold((f64::MAX, 0.0f64), |(a, b), &v| (a.min(v), b.max(v)));
+        assert!(most - least < 3.0, "{least} {most}");
+        (0..40).for_each(|_| kept.next(&[[0.0; 2]; 4], size));
+        assert!(kept.by[0][0] < 0.5);
+        assert!(last.iter().any(|l| l[0] > 50.0) && spread_by(&[[0.0; 2]; 4], &[[0.0; 2]; 4], &[[0.0; 2]; 4], 0.5, size).is_none());
+    }
     use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
     use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory4};
     use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
@@ -1173,7 +1408,7 @@ mod scatter {
 
     #[test]
     fn only_a_hard_turn_about_something_close_is_looked_at() {
-        let hard = |angle, aside, ahead| turned(&camera(angle, aside, ahead), [1920, 1080], [10000.0, 0.05], true);
+        let hard = |angle, aside, ahead| turned(&camera(angle, aside, ahead), [1920, 1080], [10000.0, 0.05], true, 0.0);
         assert!(!hard(0.0, 0.0, 0.0), "standing still");
         assert!(!hard(0.05, 0.1, 0.0), "a slow turn");
         assert!(hard(0.5, 0.8, 0.2), "a flick");
@@ -1689,6 +1924,9 @@ mod card {
                         depth_inverted: true,
                         jitter: [0.0, 0.0],
                         camera,
+                        turns: &[],
+                        depths: &[],
+                        around: 0.0,
                         narrow: false,
                         reset: false,
                     };
@@ -1877,7 +2115,10 @@ mod card {
                                     depth_inverted: true,
                                     jitter: [0.0, 0.0],
                                     camera,
-                                    narrow: false,
+                                    turns: &[],
+                                    depths: &[],
+                        around: 0.0,
+                        narrow: false,
                                     reset: false,
                                 };
                                 context.generate(list, &frame, &mut retired).unwrap();

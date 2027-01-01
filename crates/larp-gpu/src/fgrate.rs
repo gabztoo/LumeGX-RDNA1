@@ -91,6 +91,8 @@ pub(crate) struct Phases {
     n: usize,
     /// The last is the title's own picture.
     own: bool,
+    /// The time the frame stands for, ms: its pictures and the next one's come at even steps if it is shown for so long.
+    long: f32,
 }
 
 impl Phases {
@@ -101,6 +103,16 @@ impl Phases {
     /// Those to generate.
     pub(crate) fn generated(&self) -> &[f32] {
         &self.at[..self.n - usize::from(self.own)]
+    }
+
+    pub(crate) fn long(&self) -> Duration {
+        Duration::from_secs_f64(f64::from(self.long) / 1e3)
+    }
+
+    /// The same, the title's own picture made too where it is among them: turned on with the mouse ([`crate::latecam`]) it
+    /// is another than the title drew.
+    pub(crate) fn all_made(self) -> Phases {
+        Phases { own: false, ..self }
     }
 
     pub(crate) fn at(&self, k: u32) -> f64 {
@@ -146,11 +158,13 @@ pub(crate) struct Steps {
     /// The time between the title's frames, ms: a mean that keeps the sum of them, so
     /// that a target is met over time.
     frame: Option<f64>,
+    /// The same, a slow one, where the pictures are shown at even steps; and of how many frames it is.
+    even: Option<(f64, f64)>,
 }
 
 impl Steps {
     pub(crate) fn new() -> Steps {
-        Steps { owed: 1.0, frame: None }
+        Steps { owed: 1.0, frame: None, even: None }
     }
 
     /// The title's own picture is shown alone; the next follow it.
@@ -163,6 +177,28 @@ impl Steps {
         let step = step.as_secs_f64() * 1e3;
         let frame = self.frame.map_or(step, |was| was + (step - was) / 4.0);
         self.frame = Some(frame);
+        self.even = None;
+        self.pictures(rate, frame)
+    }
+
+    /// The same for pictures shown at even steps ([`crate::latecam`]). A title is seen to present its frames now 10 and now
+    /// 120 ms after one another, though the card makes them every 60: by [`Steps::next`]'s mean a turn went faster and slower
+    /// by a fifth. A new pace is taken once the quick mean is well off.
+    pub(crate) fn next_even(&mut self, rate: Rate, step: Duration) -> Phases {
+        let step = step.as_secs_f64() * 1e3;
+        let quick = self.frame.map_or(step, |was| was + (step - was) / 4.0);
+        self.frame = Some(quick);
+        const OF: f64 = 24.0;
+        let (frame, of) = match self.even {
+            Some((was, of)) if (quick - was).abs() < 0.3 * was => (was + (step - was) / of, (of + 0.5).min(OF)),
+            _ => (quick, 4.0),
+        };
+        self.even = Some((frame, of));
+        self.pictures(rate, frame)
+    }
+
+    /// Those of a frame that stands for `frame` ms.
+    fn pictures(&mut self, rate: Rate, frame: f64) -> Phases {
         let mut times = match rate {
             Rate::Tenths(n) => f64::from(n) / 10.0,
             Rate::Target(n) => f64::from(n) * frame / 1e3,
@@ -173,7 +209,7 @@ impl Steps {
             times = 1.0;
             self.owed = (self.owed + 0.05).min(1.0);
         }
-        let mut phases = Phases::default();
+        let mut phases = Phases { long: frame as f32, ..Phases::default() };
         // (Also one due just after the title's own is that one: made in the next frame it would be the same picture again.)
         let early = times * (1.0 - OWN);
         // (Not so far back that the next is the picture before it over again.)
@@ -196,6 +232,16 @@ mod tests {
 
     fn ms(ms: f64) -> Duration {
         Duration::from_secs_f64(ms / 1e3)
+    }
+
+    /// Shown at even steps a frame stands for as long as the others, though they are presented far from evenly; and a new
+    /// pace is taken within some frames.
+    #[test]
+    fn uneven_presents_stand_for_even_times() {
+        let mut steps = Steps::new();
+        (0..5).for_each(|_| drop(steps.next_even(Rate::Target(60), ms(240.0))));
+        let long: Vec<f64> = (0..60).map(|n| steps.next_even(Rate::Target(60), ms(if n % 2 == 0 { 25.0 } else { 100.0 })).long().as_secs_f64() * 1e3).collect();
+        assert!(long[20..].iter().all(|l| (55.0..70.0).contains(l)), "{long:.0?}");
     }
 
     #[test]

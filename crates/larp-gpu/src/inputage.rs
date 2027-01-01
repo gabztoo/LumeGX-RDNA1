@@ -164,7 +164,7 @@ fn age() -> MutexGuard<'static, Option<Age>> {
 }
 
 /// Microseconds since the first look, never 0.
-fn now() -> u64 {
+pub(crate) fn now() -> u64 {
     static FIRST: OnceLock<Instant> = OnceLock::new();
     FIRST.get_or_init(Instant::now).elapsed().as_micros() as u64 + 1
 }
@@ -174,6 +174,15 @@ pub fn tick_begins() {
     let now = now();
     TICK.store(now, Relaxed);
     age().get_or_insert_with(Age::default).tick_begins(now);
+}
+
+/// The start of the tick the update thread is in, 0 outside one; and of the frame's at the present under way, 0: none is
+/// known. For [`crate::latecam`].
+pub(crate) fn tick() -> u64 {
+    TICK.load(Relaxed)
+}
+pub(crate) fn presenting() -> u64 {
+    PRESENTING.load(Relaxed)
 }
 
 /// That tick has returned.

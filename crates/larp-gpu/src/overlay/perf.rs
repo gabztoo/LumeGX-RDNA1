@@ -949,6 +949,22 @@ mod sampler {
                 _ => (larp_core::i18n::text("menu.choice.off").to_owned(), Tone::Dim),
             };
             rows.push(line(larp_core::i18n::text("perf.frame_gen"), fg, fg_tone));
+            // Camera reprojection: how old the mouse's motion is in the title's camera and in its pictures' ([`crate::latecam`]),
+            // and how far apart the two look.
+            if let Some(ages) = crate::latecam::ages() {
+                rows.push(line(larp_core::i18n::text("perf.camera_own"), format!("{:.0} ms", ages.own), Tone::Value));
+                rows.push(line(larp_core::i18n::text("perf.camera_on"), format!("{:.0} ms", ages.on), Tone::Rgb(GENERATED)));
+                let apart = format!("{:.0} ms  {:.1}°", (ages.own - ages.on).max(0.0), ages.degrees);
+                rows.push(line(larp_core::i18n::text("perf.camera_apart"), apart, Tone::Value));
+            }
+            // Small turns with the hand: the most a picture was turned on by lately, of what there was ([`crate::smallturns`]).
+            if let Some([by, of]) = crate::smallturns::lately() {
+                rows.push(line(larp_core::i18n::text("perf.small_turns"), format!("{by:.1}° / {of:.1}°"), Tone::Value));
+            }
+            // What the game's frames begin later by ([`crate::latetick`]).
+            if let Some(held) = crate::latetick::held() {
+                rows.push(line(larp_core::i18n::text("perf.late_start"), format!("{:.0} ms", held.as_secs_f64() * 1e3), Tone::Value));
+            }
             // AMD Anti-Lag 2: on with the frames it paced, paused while frame generation runs.
             match crate::antilag::status() {
                 Some((true, paced)) => {

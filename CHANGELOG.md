@@ -3,6 +3,17 @@
 Changes of this fork (`iceboerg00/larp-amd`) on top of [gamingwithhomie/larp](https://github.com/gamingwithhomie/larp).
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Frame generation
+
+#### Added
+- **To try: camera reprojection for MVFG** (`F10` → Advanced → Quality, off; `LARP_CAMERA_REPROJECTION=medium`). Each picture is drawn from where the mouse has turned the camera by then, so looking around should feel quicker at a low frame rate. It needs MVFG at Auto or a step such as 1.5x, and does nothing for a pad. It rests where the camera is not the mouse's to turn: cutscenes, menus, the map and the weapon wheel. A turn is shown as your hand made it, on an even clock, though the game's frames come unevenly. Low is the calmest: it runs only a little ahead of the game, and next to nothing is made up at the picture's edges. Medium and high run ahead more: quicker, with more stretched at the edges.
+- **Experimental: a turning rate** (`F10` → Advanced → Quality, off; `LARP_TURNING_RATE=50`). While you turn the camera more pictures are shown than frame generation makes, up to the percentage of your screen's refresh rate you set: the last one again, turned on with the mouse. Only the turn is smoother, not what moves by itself. It needs camera reprojection and **Separate queue for frame generation**, and goes lower by itself, or rests, where the graphics card cannot keep up. With frame generation at Auto 30 or 40 the card makes fewer pictures and has more time for the game.
+- **Experimental: shorter input delay** (`F10` → Advanced → Quality, off; `LARP_LATE_START=1`). Each of the game's frames begins as late as the graphics card can take it, so what your mouse, keys and pad do is in a newer frame. It follows your frame rate wherever you are, with no cap to set, and works with frame generation.
+- **Experimental: match small turns while aiming** (`F10` → Advanced → Quality, off; `LARP_SMALL_TURNS=1`). While you aim a weapon each picture is turned with your newest mouse movement right before it is shown, so small turns go with your hand, slow or quick. Looking around without aiming stays as it is. It needs camera reprojection and **Separate queue for frame generation**.
+- The full `F9` panel shows, while camera reprojection is on, how old your mouse movement is in the game's own camera and in camera reprojection's, and the difference.
+
 ## [1.0.17] - 2026-12-28
 
 ### Stability

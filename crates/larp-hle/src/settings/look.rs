@@ -700,7 +700,7 @@ fn slide_to(s: &mut State, item: Option<Item>, to: usize) -> bool {
 
 /// Whether the option's row is a slider.
 fn is_slider(opt: &super::Opt) -> bool {
-    matches!(opt.def.target, Target::FrameGeneration | Target::RealFrameCap | Target::FieldOfView) && opt.env.is_none()
+    matches!(opt.def.target, Target::FrameGeneration | Target::RealFrameCap | Target::FieldOfView | Target::TurningRate) && opt.env.is_none()
 }
 
 /// The marked stops of a slider's values, which Enter goes through: off, the targets and the whole multipliers;
@@ -708,6 +708,7 @@ fn is_slider(opt: &super::Opt) -> bool {
 fn marks(opt: &super::Opt, picks: &[super::Pick]) -> Vec<usize> {
     let marked = |v: f64| match opt.def.target {
         Target::RealFrameCap => [15.0, 20.0, 25.0, 30.0, 40.0, 50.0, 60.0].contains(&v),
+        Target::TurningRate => v % 25.0 == 0.0,
         // (Whole numbers, the view's width among them.)
         _ => v.fract() == 0.0,
     };

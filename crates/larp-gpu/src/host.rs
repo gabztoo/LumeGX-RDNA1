@@ -10137,12 +10137,16 @@ impl Host {
         };
         let _host = crate::submitzones::within(crate::submitzones::Kind::Host);
         let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
+        if queue == crate::queues::GRAPHICS {
+            crate::latetick::sent(&clock.fences[queue], state.sent[queue]);
+        }
         state.sent[queue] += 1;
         // SAFETY: our queue and the clock's fence.
         let _ = unsafe { crate::listguard::signal(&self.queues[queue], &clock.fences[queue], state.sent[queue]) };
         if state.idle[queue].take().is_some() {
             if let Some((since, worked_then)) = state.none.take() {
                 CARD_CLOCK_US[0].fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
+                crate::latetick::idle(since.elapsed().as_micros() as u64);
                 CARD_CLOCK_US[1].fetch_add(worked().saturating_sub(worked_then), Ordering::Relaxed);
             }
             clock_both(&mut state);
