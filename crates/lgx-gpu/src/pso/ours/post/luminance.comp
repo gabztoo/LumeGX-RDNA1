@@ -1,0 +1,86 @@
+#version 460
+// The histogram of the scene's brightness in each tile of 64 x 64 pixels, 32 steps, for the exposure.
+// program: b2e8edc451fde1d94c876026856547a3 64
+// sampler: 0x92 0x00c00000 0x14500000 0
+//
+// Against the title's: the grade's share of a row and of a column is worked out once a tile, not once a pixel; only the
+// brightness is carried, not three colours; the threads' counts lie 33 words apart, so threads that add to the same step do
+// not wait for the same bank; the counts are summed as whole numbers by all threads.
+#include "post.glsl"
+#include "grade.glsl"
+
+layout(set = 0, binding = 0) uniform writeonly image3D volumes[];
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+const uint ROOM = 33;
+const float LEAST = 1e-8;
+
+shared uint s_count[64 * ROOM];    // low half: weight * 512, high half: brightness * weight * 512
+shared vec4 s_row[64], s_column[64];    // the grade's share, and the place in the picture
+
+void main() {
+    uint n = gl_LocalInvocationIndex;
+    [[unroll]] for (uint i = 0; i < ROOM; i++) s_count[n * ROOM + i] = 0;
+
+    vec2 range = texelFetch(IMG(A, 0), ivec2(4, 0), 0).yz;
+    float from = log2(range.x + LEAST), across = max(log2(range.y + LEAST) - from, LEAST), per = 1.0 / across;
+    vec4 c0 = ROW(A, 4, 0), c1 = ROW(A, 4, 1), c2 = ROW(A, 4, 2), c3 = ROW(A, 4, 3), c4 = ROW(A, 4, 4), c15 = ROW(A, 4, 15);
+    vec3 weight = WORD(B, 4, 0) * vec3(0.2125, 0.7154, 0.0721);
+    vec2 places = (vec2(gl_WorkGroupID.xy * 64 + n) + 0.5) * c15.xy;
+    s_row[n] = vec4(grade_row(slot(A, 4), 5, texelFetch(IMG(A, 0), ivec2(2, 0), 0).xyz, places.y) * weight, places.y);
+    s_column[n] = vec4(grade_column(slot(A, 4), 5, texelFetch(IMG(A, 0), ivec2(3, 0), 0).xyz, places.x), places.x);
+    barrier();
+
+    bool blends = floatBitsToUint(c0.x) != 0, darkens = floatBitsToUint(c2.w) != 0;
+    uvec2 size = floatBitsToUint(c15.zw), first = gl_WorkGroupID.xy * 64 + uvec2(n & 7, n >> 3);
+    [[dont_unroll]] for (uint i = 0; i < 8; i++) {
+        vec4 row = s_row[(n >> 3) + 8 * i];
+        float light[8];
+        [[unroll]] for (uint j = 0; j < 8; j++) {
+            vec4 column = s_column[(n & 7) + 8 * j];
+            vec3 c = SAMPLE(A, 1, 0, vec2(column.w, row.w)).rgb;
+            light[j] = dot(c, row.rgb * column.rgb);
+        }
+        [[branch]] if (blends) {
+            [[unroll]] for (uint j = 0; j < 8; j++) {
+                vec2 at = vec2(s_column[(n & 7) + 8 * j].w, row.w);
+                float dark = 0.0;
+                if (darkens) {
+                    vec2 off = at - c1.xy;
+                    float y = c1.w * (c3.z * off.x + c3.w * off.y), x = c1.z * (c3.x * off.x + c3.y * off.y);
+                    float d = max(c4.w * (x * x + y * y - c4.x), 0.0);
+                    dark = c2.w * (d < 1.0 ? 1.0 - exp2(-10.0 * d) : 0.99805 + (d > 1.0 ? exp2(10.0 * d - 20.0) : 0.0));
+                }
+                light[j] = mix(light[j], dot(SAMPLE(A, 2, 0, at).rgb, weight), saturate(saturate(dark) * c0.y + c0.x));
+            }
+        }
+        [[unroll]] for (uint j = 0; j < 8; j++) {
+            float t = saturate(per * (log2(min(max(light[j], range.x), range.y) + LEAST) - from));
+            float step_ = 31.0 * t, f = fract(step_), t512 = 512.0 * t;
+            uint to = n * ROOM + uint(step_);
+            if (first.y + 8 * i < size.y && first.x + 8 * j < size.x) {
+                // (At the last step f is 0: the word after it gets nothing.)
+                atomicAdd(s_count[to], uint(t512 * (1.0 - f)) << 16 | uint(512.0 * (1.0 - f)));
+                atomicAdd(s_count[to + 1], uint(t512 * f) << 16 | uint(512.0 * f));
+            }
+        }
+    }
+    barrier();
+
+    uint at = (n >> 5) * 32 * ROOM + (n & 31), count = 0, sum = 0;
+    [[unroll]] for (uint i = 0; i < 32; i++) {
+        uint w = s_count[at + i * ROOM];
+        count += w & 0xFFFFu;
+        sum += w >> 16;
+    }
+    // (By group memory: a swap of the wave's halves needs registers that they share.)
+    vec2 total = vec2(count, sum) / 512.0;
+    s_row[n].xy = total;
+    barrier();
+    if (n < 32) {
+        total += s_row[n + 32].xy;
+        float w = total.x, s = (w * from * per + total.y) * across;
+        imageStore(volumes[slot(A, 3)], ivec3(gl_WorkGroupID.xy, n), vec4(s, w, s, s));
+    }
+}

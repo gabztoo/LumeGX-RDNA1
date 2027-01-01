@@ -1,0 +1,141 @@
+#version 460
+// The scene's colour against the last frame's, before the depth of field: sharp and blurred texels are kept apart.
+// program: b6a86c2353423366129a574cfe142a8c 64
+// sampler: 0x92 0x00c00000 0x14500000 0
+// sampler: 0x92 0x00c00000 0x14000000 0
+//
+// Against the title's: a texel's tone weight is worked out once in the group, not nine times; one set of sums over the
+// texels that count, not two of which one is thrown away; a pixel whose history falls on the middle of a texel takes one
+// sample of it for five; the packed colour is worked out once for its two targets.
+#extension GL_KHR_shader_subgroup_vote : require
+#include "post.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+const vec3 LUMA = vec3(0.2125, 0.7154, 0.0721);
+
+shared vec4 s_colour[100];    // colour and 1, over 1 + k * luma; w < 0: a texel in focus
+
+float smoothed(float t) { return t * t * (3.0 - 2.0 * t); }
+
+// Whether the lens blurs this depth by half a pixel or more.
+bool blurred(vec2 at) {
+    float under = WORD(A, 12, 3) + 1.0 - SAMPLE(A, 2, 1, at).x;
+    float z = WORD(A, 12, 2) / under;
+    float near_ = WORD(A, 12, 36), far_ = WORD(A, 12, 37);
+    vec4 reach = ROW(A, 12, 5);    // from .. to of the near blur, of the far one
+    float closer = near_ * (smoothed(saturate((z - reach.x) / (reach.y - reach.x))) - 1.0);
+    float farther = far_ * smoothed(saturate((z - reach.z) / (reach.w - reach.z)));
+    float size;
+    if (floatBitsToUint(WORD(A, 12, 58)) == 0) {
+        float focal = WORD(A, 0, 1), aperture = WORD(A, 0, 2), focus = WORD(A, 0, 3);
+        float away = under == 0.0 ? 0.0 : 1.0 - focus / (1000.0 * z);
+        size = clamp(aperture * WORD(A, 12, 42) * (focal / (focus - focal)) * away, -1.0, 1.0) * 0.5 * WORD(A, 12, 55) * WORD(A, 12, 45);
+        if (near_ > 0.0 || far_ > 0.0) {
+            size = z < reach.y ? min(size, closer) : z > reach.z ? max(size, farther) : size;
+        }
+    } else {
+        size = z < reach.y ? closer : z > reach.z ? farther : 0.0;
+    }
+    return abs(size) >= 0.5;
+}
+
+void main() {
+    vec4 size = ROW(A, 13, 0);
+    float k = texelFetch(IMG(B, 18), ivec2(0), 0).x;
+    float scale = WORD(B, 4, 0);
+    ivec2 first = ivec2(gl_WorkGroupID.xy) * 8 - 1, last = ivec2(size.xy) - 1;
+    bool lens = WORD(A, 0, 1) < WORD(A, 0, 3);
+    [[loop]] for (uint n = gl_LocalInvocationIndex; n < 100; n += 64) {
+        vec2 at = (vec2(clamp(first + ivec2(n / 10, n % 10), ivec2(0), last)) + 0.5) * size.zw;
+        vec3 c = SAMPLE(A, 6, 0, at).rgb * scale;
+        float y = dot(c, LUMA);
+        // (A texel without end counts as nothing.)
+        float w = y >= 1e30 ? 0.0 : 1.0 / (1.0 + k * y);
+        bool blur = false;
+        if (lens) {
+            blur = blurred(at);
+        }
+        s_colour[n] = vec4(y >= 1e30 ? vec3(0.0) : c * w, blur ? w : -w);
+    }
+    barrier();
+
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    int corner = int(gl_LocalInvocationID.x * 10 + gl_LocalInvocationID.y);
+    // The texels that count: the blurred ones, or all where there are none.
+    float least = 1e30, most = -1e30;
+    [[unroll]] for (int i = 0; i < 9; i++) {
+        float w = s_colour[corner + i / 3 * 10 + i % 3].w;
+        least = min(least, w);
+        most = max(most, w);
+    }
+    bool mixed = least <= 0.0 && most > 0.0;
+    vec4 mean = vec4(0.0), square = vec4(0.0), here = vec4(0.0);
+    float share = 1.0 / 9.0;
+    if (subgroupAny(mixed)) {
+        float count = 0.0;
+        [[dont_unroll]] for (int x = 0; x < 3; x++) {
+            [[unroll]] for (int y = 0; y < 3; y++) {
+                vec4 c = s_colour[corner + x * 10 + y];
+                c = !mixed || c.w > 0.0 ? vec4(c.rgb, abs(c.w)) : vec4(0.0);
+                here = x == 1 && y == 1 ? c : here;
+                count += float(c.w > 0.0);
+                mean += c;
+                square += c * c;
+            }
+        }
+        share = mixed ? 1.0 / count : share;
+    } else {
+        [[dont_unroll]] for (int x = 0; x < 3; x++) {
+            [[unroll]] for (int y = 0; y < 3; y++) {
+                vec4 c = s_colour[corner + x * 10 + y];
+                mean += vec4(c.rgb, abs(c.w));
+                square += c * c;
+            }
+        }
+        here = abs(s_colour[corner + 11]);
+    }
+    mean *= share;
+
+    vec2 uv = (vec2(pixel) + 0.5) * size.zw;
+    vec2 motion = SAMPLE(A, 4, 0, uv).xy;
+    vec2 past = uv + motion * vec2(WORD(A, 1, 19), WORD(A, 1, 20));
+    vec4 result = mean;
+    vec3 other = vec3(0.0);
+    if (all(greaterThan(past, vec2(0.0))) && all(lessThan(past, vec2(1.0))) && floatBitsToUint(WORD(A, 13, 4)) == 0) {
+        // The history, by Catmull-Rom without its corners.
+        vec2 at = size.xy * past - 0.5, base = floor(at), f = at - base, per = 1.0 / size.xy;
+        vec3 history;
+        if (all(lessThan(min(f, 1.0 - f), vec2(1.0 / 1024.0)))) {
+            history = SAMPLE(A, 3, 0, past).rgb;
+        } else {
+            vec2 f2 = f * f, f3 = f2 * f;
+            vec2 w0 = f2 - 0.5 * (f3 + f), w3 = 0.5 * (f3 - f2), w1 = 1.5 * f3 - 2.5 * f2 + 1.0, w12 = 1.0 - w0 - w3;
+            vec2 p0 = (base - 0.5) * per, p3 = (base + 2.5) * per, p12 = (base + 0.5 + (w12 - w1) / w12) * per;
+            history = SAMPLE(A, 3, 0, vec2(p12.x, p0.y)).rgb * (w12.x * w0.y) + SAMPLE(A, 3, 0, vec2(p0.x, p12.y)).rgb * (w0.x * w12.y)
+                + SAMPLE(A, 3, 0, p12).rgb * (w12.x * w12.y) + SAMPLE(A, 3, 0, vec2(p3.x, p12.y)).rgb * (w3.x * w12.y)
+                + SAMPLE(A, 3, 0, vec2(p12.x, p3.y)).rgb * (w12.x * w3.y);
+            history /= w12.x * (w0.y + w3.y + w12.y) + w12.y * (w0.x + w3.x);
+        }
+        history *= WORD(B, 7, 0);
+        vec4 old = vec4(history, 1.0) / (1.0 + k * dot(history, LUMA));
+
+        vec4 g = textureGather(sampler2D(IMG(A, 5), samplers[OWN_SAMPLER(1)]), uv);
+        float marked = max(largest(g.x, g.y, g.z), g.w), fast = saturate(0.1 * length(motion));
+        float blend = 0.95 - 0.05 * fast + marked * (0.05 * fast - 0.7);
+        vec4 reach = sqrt(abs(square * share - mean * mean)) * (1.5 - 0.75 * fast);
+        result = mix(here, clamp(old, mean - reach, mean + reach), blend);
+        other = mixed ? result.rgb : old.rgb;
+    }
+
+    imageStore(OUT(A, 10), pixel, vec4(dot(result.rgb, LUMA), dot(other, LUMA), 0.0, 0.0).xyxx * k);
+    vec3 colour = result.rgb / result.w * WORD(B, 4, 1);
+    if (floatBitsToUint(WORD(A, 13, 6)) != 0) {
+        uvec4 packed_ = uvec4(rgb9e5(colour));
+        imageStore(ustores[slot(A, 9)], pixel, packed_);
+        imageStore(ustores[slot(A, 11)], pixel, packed_);
+    } else {
+        imageStore(OUT(A, 7), pixel, vec4(colour, 0.0));
+        imageStore(OUT(A, 8), pixel, vec4(colour, 0.0));
+    }
+}

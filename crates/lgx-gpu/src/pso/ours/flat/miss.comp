@@ -1,0 +1,45 @@
+#version 460
+// What a reflection shows that meets nothing on the screen, for the simple light: the sky outdoors, in a room its even light.
+// program: c845d2bb84c0fe3a5730d3153c32541b 32 when Flat(true)
+// sampler: 0x92 0xc00000 0x14500000 0x0
+#extension GL_GOOGLE_include_directive : require
+#include "flat.glsl"
+layout(local_size_x = 32) in;
+
+const uint COUNTS = 5, WHICH = 7, CAMERA = 8, FIRST = 9, PIXELS = 10, RAYS = 11, OUT = 13, BINS = 16; // table 5
+const uint VIEW = 129, LIGHT = 22;                                                                    // table 4
+#define CAM(byte) F(5, CAMERA, byte)
+
+void main() {
+    int bin = int(U(5, BINS, 0x4c) * push.user[8] + gl_WorkGroupID.y);
+    int list = int(texelFetch(lists[slot(5, WHICH)], bin).x);
+    uint k = gl_WorkGroupID.x * 32 + gl_LocalInvocationIndex;
+    if (k >= texelFetch(lists[slot(5, COUNTS)], list).x) return;
+    uint at = texelFetch(lists[slot(5, PIXELS)], int(texelFetch(lists[slot(5, FIRST)], list).x + k)).x;
+    uvec2 p = uvec2(at & 0xFFFF, at >> 16);
+    uint ray = texelFetch(uimages[slot(5, RAYS)], ivec2(p), 0).x;
+    if (ray >> 30 == 1) return;
+
+    // The pixel of the whole picture it was sent from.
+    uint mode = push.user[6], small = 16 * mode, full = 16 * (mode + 3);
+    uvec2 q = p;
+    if (F(4, VIEW, small) != F(4, VIEW, full)) {
+        uvec2 block = uvec2(roundEven(F2(4, VIEW, small + 8) * F2(4, VIEW, full))) * p;
+        q = block + traced_of(block, uvec2(U(4, VIEW, 16 * (mode + 32)), U(4, VIEW, 16 * (mode + 32) + 4)));
+    }
+    vec2 c = (vec2(q) + 0.5) * F2(4, VIEW, full + 8);
+    c = vec2(2.0 * c.x - 1.0, 1.0 - 2.0 * c.y);
+    vec3 v = vec3(CAM(0x10) * c.x + CAM(0x14) * c.y + CAM(0x18), CAM(0x1c) * c.x + CAM(0x20) * c.y + CAM(0x24), CAM(0x28) * c.x + CAM(0x2c) * c.y + CAM(0x30));
+    v *= inversesqrt(dot(v, v));
+    vec3 n = normalize(long12(ray));
+    vec3 d = v - 2.0 * dot(v, n) * n;
+
+    // (Eyes and glasses are not marked as a room's: what is around them is asked too.)
+    const int FAR = 32;
+    ivec2 o = ivec2(q);
+    uint votes = uint(room(o + ivec2(FAR, 0))) + uint(room(o - ivec2(FAR, 0))) + uint(room(o + ivec2(0, FAR))) + uint(room(o - ivec2(0, FAR)));
+    bool inside = room(o) || votes >= 3;
+    vec4 level = levels();
+    vec3 light = (inside ? in_room(level) : in_street(d, level, 1.0)) * F(4, LIGHT, 4);
+    imageStore(stores[slot(5, OUT)], ivec2(p), vec4(sound(light) ? light : vec3(0.0), 0.0));
+}

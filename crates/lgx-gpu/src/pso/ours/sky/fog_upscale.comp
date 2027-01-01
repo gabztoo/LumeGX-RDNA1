@@ -1,0 +1,429 @@
+#version 460
+// CS_ReconstructRaymarchClassifiedNoAlpha: the marched fog, one pixel in four, brought to all four of them with what the
+// frame before had there; where the sky or far land is seen, also the thin clouds and the far fog behind the march.
+// A group is the 8 x 8 pixels of a tile from the list.
+// program: 073eba85df3a5ea4eeab5705364e9525 32
+// sampler: 0x92 0xc00000 0x14500000 0
+// sampler: 0x92 0xc00000 0x18500000 0
+// sampler: 0x92 0xc00000 0x14000000 0
+// sampler: 0x0 0xc00000 0x18500000 0
+// (Two samplers of neighbouring numbers that one block uses are fetched as one, as if their slots were neighbours too: the order
+// keeps those apart.)
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_image_load_formatted : require
+#include "title.glsl"
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform texture1D lines[];
+layout(set = 0, binding = 0) uniform texture2D images[];
+layout(set = 0, binding = 0) uniform texture2DArray layers[];
+layout(set = 0, binding = 0) uniform utextureBuffer lists[];
+layout(set = 0, binding = 0) uniform writeonly image2D pictures[];
+layout(set = 0, binding = 0) uniform writeonly uimage2D packed_pictures[];
+layout(set = 2, binding = 0) uniform sampler samplers[];
+
+#define FRAME(at) slot(4, (at) / 32)
+#define OWN(at) slot(5, (at) / 32)
+#define NEAREST samplers[OWN_SAMPLER(2)]
+#define WRAPPED samplers[OWN_SAMPLER(3)]
+#define BILINEAR samplers[OWN_SAMPLER(0)]
+#define TRILINEAR samplers[OWN_SAMPLER(1)]
+#define F1(buffer_, at) constantf(buffer_, (at) / 4)
+#define F2(buffer_, at) vec2(F1(buffer_, at), F1(buffer_, (at) + 4))
+#define F3(buffer_, at) vec3(F1(buffer_, at), F1(buffer_, (at) + 4), F1(buffer_, (at) + 8))
+#define F4(buffer_, at) vec4(F2(buffer_, at), F2(buffer_, (at) + 8))
+
+float most(vec3 v) { return max(max(v.x, v.y), v.z); }
+float unit(float v) { return clamp(v, 0.0, 1.0); }
+// x to the power of -1.5
+float share_of(float x) { const float r = inversesqrt(x); return r * r * r; }
+
+// The marched pixels of the tile, 4 x 4, and two more on each side: light and which of its four pixels one is, what it leaves and its
+// distance (below 0 outside the picture), and its motion and the weight of that.
+shared vec4 lights[64], rests[64], motions[64];
+
+// The frame before, one tap: the four texels round a place that lie at this pixel's distance or let nothing through.
+struct Past { vec3 light, rest; float found; vec4 weights; };
+uint past_distance, past_rest, past_light;
+vec2 past_size;
+float distance, far_from, tolerance;
+
+vec2 corner(vec2 at, out vec4 weights)
+{
+    const vec2 place = fma(at, past_size, vec2(-0.5)), f = fract(place);
+    weights = vec4((1.0 - f.x) * f.y, f.x * f.y, f.x * (1.0 - f.y), (1.0 - f.x) * (1.0 - f.y));
+    return (floor(place) + 1.0) / past_size;
+}
+#define FOUR(image, at, part) textureGather(sampler2D(images[image], NEAREST), at, part)
+
+vec4 weighed(vec2 at, vec4 weights, out mat3x4 rest)
+{
+    const vec4 depth = FOUR(past_distance, at, 0);
+    rest = mat3x4(FOUR(past_rest, at, 0), FOUR(past_rest, at, 1), FOUR(past_rest, at, 2));
+    const vec4 closed = max(max(rest[0], rest[1]), rest[2]);
+    const bool far = far_from < distance;
+    [[unroll]] for (int n = 0; n < 4; ++n)
+        if (!(abs(depth[n] - distance) < tolerance * depth[n] || (far && !(far_from >= depth[n])) || closed[n] < 0.05))
+            weights[n] = 0.0;
+    return weights;
+}
+
+void tap(vec2 at, float weight, inout vec3 light, inout vec3 rest, inout float total)
+{
+    vec4 weights;
+    mat3x4 left;
+    const vec2 to = corner(at, weights);
+    weights = weighed(to, weights, left);
+    const float sum = dot(weights, vec4(1.0));
+    [[branch]] if (sum > 0.0) {
+        const float over = weight / sum;
+        rest += over * (weights * left);
+        light += over * (weights * mat3x4(FOUR(past_light, to, 0), FOUR(past_light, to, 1), FOUR(past_light, to, 2)));
+        total += weight;
+    }
+}
+
+// An angle by its cosine, as a polynomial, for a half circle: the angle itself of |c|, and that of -c.
+vec2 angles(float c)
+{
+    const float a = abs(c);
+    const float slope = sqrt(1.0 - a) * fma(a, fma(a, fma(a, -0.018729299, 0.074261002), -0.21211439), 1.5707288);
+    return vec2(slope, c > 0.0 ? 3.1415927 - slope : slope);
+}
+
+// The thin clouds' colours towards a light: a row of the table of halos, and a phase.
+struct Halo { float row; vec3 round_; };
+Halo halo(float facing, uint table, vec2 strength)
+{
+    const vec2 a = angles(facing);
+    const vec3 seen = textureLod(sampler2D(images[table], BILINEAR), vec2(facing > 0.0 ? 0.4375 : 0.5625, unit(2.864789 * a.x)), 0.0).xyz;
+    return Halo(unit(1.9098593 * (a.y - 0.5235988)), seen * (facing > 0.0 ? strength.x : strength.y));
+}
+vec3 coloured(Halo h, uint table, vec3 about)
+{
+    vec3 sum = vec3(0.0);
+    [[branch]] if (about.x > 0.0)
+        sum = about.x * textureLod(sampler2D(images[table], BILINEAR), vec2(0.3125 * about.y, h.row), 0.0).xyz;
+    return about.z > 0.0 ? fma(h.round_, vec3(about.z), sum) : sum;
+}
+
+// Light through a layer of cloud or fog in front of what is left of the view.
+void behind(vec3 scattered, vec3 stops, inout vec3 light, inout vec3 rest)
+{
+    const vec3 through = exp2(-1.442695 * stops);
+    light = fma(scattered * (1.0 - through) / max(vec3(1.0e-6), stops), rest, light);
+    rest *= through;
+}
+
+void thin_clouds(uvec2 pixel, vec3 view, uint fog, inout vec3 light, inout vec3 rest)
+{
+    const uint world = FRAME(0x120), reach = FRAME(0x100), sky = FRAME(0x160), air = FRAME(0xc60), eye = OWN(0x360), halos = FRAME(0x440);
+
+    // The cover, moved a little by noise.
+    const ivec2 tile = ivec2(pixel & 63u);
+    const float turn = 0.61803401 * float(constant(world, 0x5f0 / 4) & 15u);
+    const uint noise = FRAME(0x960);
+    const vec2 jitter = fma(fract(vec2(texelFetch(layers[noise], ivec3(tile, 0), 0).x, texelFetch(layers[noise], ivec3(tile.yx, 0), 0).x) + turn), vec2(0.0015), vec2(-0.00075));
+    const vec3 to_eye = -F3(eye, 0xc0), from = to_eye - vec3(F2(reach, 0x258), -F1(fog, 0x918));
+    const float b = dot(from, view);
+    const vec2 there = fma(view.xy, vec2(sqrt(fma(b, b, F1(fog, 0x528) - dot(from, from))) - b), to_eye.xy);
+    const float level = 4.0 * unit(5.0 * (0.19999999 - max(0.0, view.z)));
+    const uint clouds = FRAME(0x580);
+    const vec2 two = textureLod(sampler2D(images[clouds], WRAPPED), fma(vec2(2.0), fma(F1(fog, 0x51c).xx, there, F2(fog, 0x520)), jitter), level).xy;
+    const float one = textureLod(sampler2D(images[clouds], WRAPPED), fma(F1(fog, 0x518).xx, there, F2(fog, 0x520) + jitter), level).z;
+    const float cover = unit(fma(two.x * one, F1(fog, 0x530), two.y * (1.0 - one) * F1(fog, 0x534)));
+    const float cover2 = cover * cover;
+
+    // Two lights, the sun and the moon.
+    const vec2 facing = vec2(dot(F3(air, 0x90), view), dot(F3(air, 0xa0), view));
+    const vec2 strength = F2(fog, 0x470);
+    const Halo first = halo(facing.x, halos, strength), second = halo(facing.y, halos, strength);
+    const float g = F1(fog, 0x538), h = 0.6666667 * g;
+    const vec2 wide = vec2((1.0 - g * g) * share_of(fma(-2.0 * facing.x, g, fma(g, g, 1.0))), (1.0 - g * g) * share_of(fma(-2.0 * facing.y, g, fma(g, g, 1.0))));
+    const vec2 narrow = vec2((1.0 - h * h) * share_of(fma(-2.0 * facing.x, h, fma(h, h, 1.0))), (1.0 - h * h) * share_of(fma(-2.0 * facing.y, h, fma(h, h, 1.0))));
+    const vec2 phases = max(vec2(F1(fog, 0x87c)), 0.07957747 * fma(narrow, vec2(cover2), wide));
+    const vec3 colour = F3(fog, 0x450) * textureLod(sampler1D(lines[FRAME(0xb20)], BILINEAR), sqrt(sqrt(max(0.0, 0.000125 * F1(fog, 0x54c)))), 0.0).xyz;
+    const vec3 around = F3(sky, 0x48) * F1(fog, 0x23c);
+    const vec3 light_a = F1(world, 0x4e4) * F3(world, 0x4d8) * colour, light_b = F1(world, 0x4e8) * F3(world, 0x4f0) * colour;
+    const vec3 high = F3(fog, 0x2a0), low = F3(fog, 0x2b0);
+
+    vec3 lit = fma(light_a, phases.x + coloured(first, halos, high), fma(light_b, phases.y + coloured(second, halos, high), around));
+    behind(cover2 * F3(fog, 0x360) * lit, cover2 * F3(fog, 0x3c0), light, rest);
+
+    // And the haze at the horizon behind them.
+    const float phase = max(0.1, 0.07957747 * wide.x);
+    lit = fma(light_a, phase + coloured(first, halos, low), fma(light_b, phase + coloured(second, halos, low), around));
+    const float thick = F1(fog, 0x4d8) * exp2(F1(fog, 0x4dc) * log2(1.0 - max(0.0, view.z)));
+    behind(thick * F3(fog, 0x370) * lit, thick * F3(fog, 0x3d0), light, rest);
+}
+
+// How much of a rough surface one direction sees: Smith's term for the Beckmann distribution.
+float hidden(float x) { return x < 1.6 ? fma(fma(x, 0.160632, -0.502758), x, 0.413333) / (fma(fma(x, 0.598172, 0.812993), x, 1.46523) * x) : 0.0; }
+
+// What is seen of far land and sea below the fog: a flat sheet, lit by the sun and the sky.
+void far_sheet(vec3 ray, vec3 view, uint fog, uint scale, inout vec3 light, inout vec3 rest)
+{
+    const uint eye = OWN(0x360), sun = OWN(0x340), reach = FRAME(0x100), sky = FRAME(0x160);
+    const vec3 from_eye = ray * distance;
+    const vec2 at = from_eye.xy - F2(eye, 0xc0);
+    const float here = unit(distance / far_from), full = unit((2.0 / far_from) * fma(-0.5, far_from, distance));
+    const float seen = clamp(-view.z, 1.0e-4, 1.0), rough = F1(fog, 0x92c);
+
+    // What the clouds leave of the sun.
+    const vec3 over = vec3(dot(F3(sun, 0x210), from_eye), dot(F3(sun, 0x220), from_eye), dot(F3(sun, 0x230), from_eye)) + vec3(F1(sun, 0x21c), F1(sun, 0x22c), F1(sun, 0x23c));
+    const float rim = max(abs(fma(over.x, 2.0, -1.0)), abs(fma(over.y, 2.0, -1.0)));
+    float open = F1(reach, 0x244);
+    [[branch]] if (rim <= 1.0) {
+        const vec3 cloud = textureLod(sampler2D(images[FRAME(0x800)], BILINEAR), over.xy, 1.0).xyz;
+        open = mix(unit(exp2(-1.442695 * min(cloud.z, max(0.0, fma(cloud.y, over.z, -cloud.x)))) + F1(reach, 0x248)), open, unit(10.0 * (rim - 0.9)));
+    }
+
+    vec3 gloss = vec3(0.0), matt = vec3(0.0);
+    [[branch]] if (open > 0.0) {
+        const uint lamp = OWN(0), domes = FRAME(0x480);
+        // The sky's light from one direction, by three orders of harmonics.
+        const vec2 map = fma(from_eye.xy, F1(reach, 0x7d4).xx, F2(reach, 0x7cc));
+#define DOME(n) textureLod(sampler2DArray(layers[domes], BILINEAR), vec3(map, n), 0.0)
+        const vec4 d0 = DOME(0.0), d1 = DOME(1.0), d2 = DOME(2.0), d3 = DOME(3.0), d4 = DOME(4.0), d5 = DOME(5.0);
+        const vec3 d6 = DOME(6.0).xyz;
+        const vec3 n = F3(reach, 0xec);
+        vec3 dome = 0.88622755 * d0.xyz + 1.0233277 * (n.z * d2.xyz + n.y * d1.xyz + n.x * vec3(d0.w, d1.w, d2.w));
+        dome += (0.8580852 * n.y * n.z) * d4.xyz + (0.8580852 * n.x * n.z) * d3.xyz + (0.8580852 * n.x * n.y) * d5.xyz
+            + fma(n.z * n.z, 0.7431249, -0.2477083) * d6 + (0.4290426 * (n.x * n.x - n.y * n.y)) * vec3(d3.w, d4.w, d5.w);
+        dome = F1(reach, 0x110) * max(vec3(0.0), F1(scale, 8) * dome);
+
+        const float height = from_eye.z - F1(eye, 0xc8);
+        const vec3 direct = F1(sky, 0x54) * F3(lamp, 0x12c) * textureLod(sampler1D(lines[FRAME(0xb20)], BILINEAR), sqrt(sqrt(max(0.0, 0.000125 * height))), 0.0).xyz;
+        const vec3 lit = open * mix(direct, dome / max(0.001, open), F1(reach, 0x114) * (1.0 - open));
+
+        const vec3 to_sun = F3(lamp, 0x110), half_way = normalize(to_sun - view);
+        const float down = unit(-to_sun.z), up = unit(half_way.z), bent = unit(-dot(to_sun, half_way));
+        const float wider = mix(F1(reach, 0x10c), F1(reach, 0x108), open);
+        float alpha = max(0.001, rough * rough), behind_view = 0.0;
+        [[branch]] if (wider > 0.0) {
+            const float r = mix(rough, 1.0, wider);
+            alpha = max(0.01, r * r);
+            behind_view = hidden(seen * inversesqrt(1.0 - seen * seen) / alpha);
+        }
+        const float over_a2 = 1.0 / max(1.0e-4, alpha * alpha), over_up2 = 1.0 / max(1.0e-4, up * up);
+        const float facets = exp2(1.442695 * fma(-over_a2, over_up2, over_a2)) * over_up2 * over_up2 * over_a2 * 0.31830987 * down;
+        const float masked = max(1.0e-4, 4.0 * seen * down * (1.0 + behind_view + hidden(down * inversesqrt(fma(-down, down, 1.0)) / alpha)));
+        const float away = 1.0 - bent, away2 = away * away;
+        gloss = lit * (fma(away2 * away2 * away, 0.98, 0.02) * facets / masked);
+        matt = 0.07957747 * lit;
+    }
+
+    // What the sky mirrors in it.
+    const vec2 split = textureLod(sampler2D(images[FRAME(0x660)], TRILINEAR), vec2(seen, rough), 0.0).xy;
+    const float long_ = inversesqrt(dot(view, view));
+    const float mirrored = fma(0.02, split.y, 0.99 * split.x);
+    gloss += F1(scale, 8) * textureLod(sampler2D(images[FRAME(0x4e0)], WRAPPED), fma(view.xy, vec2(0.5 * long_ / fma(abs(view.z), long_, 1.0)), vec2(0.5)), 0.0).xyz;
+
+    // Its own colours: two constants, or maps of the land, the near one laid into the far one.
+    const uint ways = constant(fog, 0x73c / 4);
+    vec3 thick = F3(fog, 0x730), scattered = F3(fog, 0x740);
+    [[branch]] if ((ways & 8u) != 0u) {
+        const uint land = FRAME(0xce0);
+        const vec4 outer = F4(land, 0), inner = F4(land, 16);
+        const vec2 near_at = vec2(0.0, 1.0) + vec2(1.0, -1.0) * ((at - inner.xy) / inner.zw), far_at = vec2(0.0, 1.0) + vec2(1.0, -1.0) * ((at - outer.xy) / outer.zw);
+        const vec2 from_middle = clamp(abs(at - 0.5 * inner.zw - inner.xy) / (0.5 * inner.zw), 0.0, 1.0);
+        const float x = unit(5.0 * (max(from_middle.x, from_middle.y) - 0.8)), blend = x * x * fma(-2.0, x, 3.0);
+#define LAND(at, place) textureLod(sampler2D(images[FRAME(at)], BILINEAR), place, 0.0)
+        const vec4 a = mix(LAND(0x7e0, near_at), LAND(0x360, far_at), blend), b = mix(LAND(0xba0, near_at), LAND(0x2a0, far_at), blend);
+        const bool tinted = (ways & 40u) == 40u;
+        thick = a.xyz * a.w * (tinted ? thick : vec3(1.0));
+        scattered = b.xyz * b.w * (tinted ? scattered : vec3(1.0));
+    }
+    [[branch]] if ((ways & 16u) != 0u) {
+        const vec4 mist = F4(fog, 0x700);
+        thick = mix(thick, mist.xyz, mist.w);
+        scattered = mix(scattered, F3(fog, 0x710), mist.w);
+    }
+    const vec3 whole = max(scattered, thick);
+    matt = fma(F3(sky, 0x48), vec3(0.07957747), matt) * thick * (1.0 - exp2(-1442.6951 * whole)) / max(vec3(1.0e-6), whole);
+    const vec3 sheet = fma(gloss, vec3(mirrored * here), ((1.0 - mirrored) * full) * matt);
+    light = fma(sheet * rest, vec3(max(0.05, unit(fma(distance, F1(fog, 0xa10), F1(fog, 0xa14))))), light);
+    rest = vec3(0.0);
+}
+
+// Three colours as 9 9 9 5: a power of two shared by all.
+uint shared_power(vec3 v)
+{
+    v = clamp(v, 0.0, 65408.0);
+    const uint power = floatBitsToUint(max(1.52587890625e-05, most(v))) + 0x07804000u & 0x7F800000u;
+    const uvec3 bits = floatBitsToUint(v + uintBitsToFloat(power));
+    return (power << 4) + 0x10000000u | bits.z << 18 | (bits.y & 0x1FFu) << 9 | bits.x & 0x1FFu;
+}
+
+void main()
+{
+    const uint fog = FRAME(0xca0), scale = FRAME(0xc0), own = OWN(0x40);
+    const uint tile = texelFetch(lists[OWN(0x20)], int(constant(fog, 0xb90 / 4) * constant(fog, 0xb94 / 4) + gl_WorkGroupID.x)).x;
+    const uvec2 marched = (uvec2(tile >> 16, tile & 0xFFFFu) * 8u + gl_LocalInvocationID.xy) >> 1;
+    const uvec2 part = gl_LocalInvocationID.xy & 1u;
+    const vec2 marched_size = F2(fog, 0x1c8);
+    const uint marches = OWN(0x140);
+
+    {
+        const ivec2 near = ivec2(uvec2(tile >> 16, tile & 0xFFFFu) * 4u + gl_LocalInvocationID.xy) - 2;
+        vec4 light = vec4(0.0), rest = vec4(0.0, 0.0, 0.0, -1.0), motion = vec4(0.0);
+        [[branch]] if (near.x >= 0 && near.y >= 0 && marched_size.x > float(near.x) && marched_size.y > float(near.y)) {
+            const vec2 about = texelFetch(images[marches], near, 0).xy;
+            light = vec4(F1(scale, 0) * texelFetch(images[OWN(0x180)], near, 0).xyz, about.x);
+            rest = vec4(texelFetch(images[OWN(0x60)], near, 0).xyz, about.y);
+            motion = texelFetch(images[OWN(0x120)], near, 0);
+        }
+        lights[gl_LocalInvocationIndex] = light;
+        rests[gl_LocalInvocationIndex] = rest;
+        motions[gl_LocalInvocationIndex] = motion;
+    }
+    barrier();
+
+    // Which of the four pixels this thread does, and whether it is the one that was marched.
+    const uint which = part.x + 2u * part.y;
+    const uvec2 offset = uvec2(part.x ^ part.y, part.y);
+    const uvec2 pixel = 2u * marched + offset;
+    const uint place = 18u + (gl_LocalInvocationID.x >> 1) + 8u * (gl_LocalInvocationID.y >> 1);
+    const bool same = which == uint(lights[place].w);
+    distance = texelFetch(images[OWN(0x1e0)], ivec2(pixel), 0).x;
+    far_from = F1(own, 0x38);
+
+    // The marched pixels round it: weighed by distance on the picture and in depth; the nearest in both; and their mean and
+    // spread. Of 5 x 5 the middle nine, and half of the others by turns; the other half where nothing was found.
+    const uint odd = uint(F1(fog, 0x180)) & 1u;
+    const float strict = F1(fog, 0x4f8);
+    vec3 light = vec3(0.0), rest = vec3(0.0), best_light = vec3(0.0), best_rest = vec3(0.0);
+    vec3 light1 = vec3(0.0), light2 = vec3(0.0), rest1 = vec3(0.0), rest2 = vec3(0.0);
+    vec2 motion = vec2(0.0);
+    float motion_weight = 0.0, sum = 0.0, best = 0.0, count = 0.0;
+    uint left = odd != 0u ? 0x1577DD5u : 0xAFBBEAu;
+    for (uint pass = 0u; pass < 2u; ++pass) {
+        [[dont_unroll]] while (left != 0u) {
+            const uint n = uint(findLSB(left)), row = n * 13u >> 6;
+            left &= left - 1u;
+            const uint at = place + n + 3u * row - 18u;
+            const vec4 r = rests[at];
+            [[branch]] if (r.w >= 0.0) {
+                const vec4 l = lights[at], m = motions[at];
+                if (m.w > motion_weight)
+                    motion = m.xy;
+                motion_weight = max(motion_weight, m.w);
+                const uint pick = uint(l.w);
+                const vec2 away = vec2(ivec2(offset) + ivec2(4 - 2 * int(n - 5u * row), 4 - 2 * int(row)) - ivec2(pick + 1u >> 1 & 1u, pick >> 1));
+                const float away2 = dot(away, away), off = abs(r.w - distance), share = off / r.w;
+                const float weight = 1.0 / fma(away2, away2, 1.0);
+                const float close = weight * unit(fma(-strict, share, 1.0));
+                sum += close;
+                light = fma(l.xyz, vec3(close), light);
+                rest = fma(r.xyz, vec3(close), rest);
+                if (share < 0.5 || (far_from < r.w && far_from < distance)) {
+                    const float even = 1.0 / fma(away2, 2.0, 1.0);
+                    count += even;
+                    const vec3 el = l.xyz * even, er = r.xyz * even;
+                    light1 += el;
+                    rest1 += er;
+                    light2 = fma(l.xyz, el, light2);
+                    rest2 = fma(r.xyz, er, rest2);
+                }
+                const float good = weight / (1.0 + off);
+                if (good > best) {
+                    best_light = l.xyz;
+                    best_rest = r.xyz;
+                }
+                best = max(best, good);
+            }
+        }
+        [[branch]] if (same || sum > 0.0 || !(far_from < distance))
+            break;
+        left = odd != 0u ? 0xA8822Au : 0x1504415u;
+    }
+    if (!same && sum > 0.0) {
+        light *= 1.0 / sum;
+        rest *= 1.0 / sum;
+    } else {
+        light = best_light;
+        rest = best_rest;
+    }
+
+    // The frame before, where this was then: a smooth filter of five taps, each of texels at this distance only.
+    const vec2 uv = (vec2(pixel) + 0.5) * F2(fog, 0x1b0);
+    const vec2 then = motion + uv;
+    float age = 0.0;
+    [[branch]] if (all(greaterThan(then, vec2(0.0))) && all(lessThan(then, vec2(1.0))) && count > 0.0 && F1(fog, 0x1dc) > 0.0) {
+        past_distance = OWN(0x1a0);
+        past_rest = OWN(0x160);
+        past_light = OWN(0xe0);
+        past_size = F2(fog, 0x1b8);
+        tolerance = F1(fog, 0x4fc);
+        const vec2 middle = floor(fma(then, past_size, vec2(-0.5))) + 0.5, f = fma(then, past_size, -middle), f2 = f * f;
+        const vec2 w0 = f * fma(f, 1.0 - 0.5 * f, vec2(-0.5)), w1 = fma(f2, fma(f, vec2(1.5), vec2(-2.5)), vec2(1.0)), w3 = 0.5 * f2 * (f - 1.0);
+        const vec2 both = 1.0 - w3 - w0, over = 1.0 / past_size;
+        const vec2 at0 = (middle - 1.0) * over, at1 = (middle + (both - w1) / both) * over, at3 = (middle + 2.0) * over;
+
+        vec3 then_light = vec3(0.0), then_rest = vec3(0.0);
+        float total = 0.0;
+        tap(vec2(at1.x, at0.y), both.x * w0.y, then_light, then_rest, total);
+        tap(vec2(at0.x, at1.y), both.y * w0.x, then_light, then_rest, total);
+        tap(at1, both.x * both.y, then_light, then_rest, total);
+        tap(vec2(at3.x, at1.y), both.y * w3.x, then_light, then_rest, total);
+        tap(vec2(at1.x, at3.y), both.x * w3.y, then_light, then_rest, total);
+        if (total != 0.0) {
+            const float share = 1.0 / total;
+            then_light *= share;
+            then_rest *= share;
+        }
+
+        vec4 weights;
+        mat3x4 unused;
+        const vec2 to = corner(then, weights);
+        weights = weighed(to, weights, unused);
+        const float held = dot(weights, vec4(1.0));
+        [[branch]] if (held > 0.0) {
+            // How many frames are in it already, in thirds.
+            const int frames = min(4, int(ceil(fma(dot(FOUR(past_rest, to, 3), weights), 3.0 / held, 1.0))) + int(same));
+            age = float(frames - 1) * 0.33333334;
+            const float over_count = 1.0 / count;
+            light1 *= over_count;
+            rest1 *= over_count;
+            const vec3 light_wide = 2.0 * sqrt(abs(fma(light2, vec3(over_count), -light1 * light1))), rest_wide = 2.0 * sqrt(abs(fma(rest2, vec3(over_count), -rest1 * rest1)));
+            const vec3 weights_seen = vec3(0.2125, 0.7154, 0.0721);
+            then_light = F1(FRAME(0x1a0), 0) * max(vec3(0.0), then_light);
+            const float before = dot(then_light, weights_seen);
+            then_light = clamp(then_light, light1 - light_wide, light1 + light_wide);
+            then_rest = clamp(max(vec3(0.0), then_rest), rest1 - rest_wide, rest1 + rest_wide);
+            const float wide = dot(light_wide, weights_seen), cut = abs(before - dot(then_light, weights_seen));
+            const float keep = mix(same ? 1.0 - 1.0 / float(frames) : 1.0, 0.2, unit((cut - wide) / wide));
+            light = mix(light, then_light, keep);
+            rest = mix(rest, then_rest, keep);
+        }
+    }
+
+    vec3 full_light = light, full_rest = rest;
+    [[branch]] if (most(rest) > 0.0 && far_from < distance) {
+        const vec2 ndc = vec2(fma(uv.x, 2.0, -1.0), fma(uv.y, -2.0, 1.0));
+        const vec3 ray = fma(ndc.xxx, vec3(F1(own, 0x10), F1(own, 0x1c), F1(own, 0x28)),
+            fma(ndc.yyy, vec3(F1(own, 0x14), F1(own, 0x20), F1(own, 0x2c)), vec3(F1(own, 0x18), F1(own, 0x24), F1(own, 0x30))));
+        const vec3 view = ray * inversesqrt(dot(ray, ray));
+        [[branch]] if (distance == 2.0 * F1(fog, 0x91c))
+            thin_clouds(pixel, view, fog, full_light, full_rest);
+        else
+            far_sheet(ray, view, fog, scale, full_light, full_rest);
+    }
+
+    const ivec2 to = ivec2(pixel);
+    const float out_scale = F1(scale, 4);
+    light *= out_scale;
+    full_light *= out_scale;
+    [[branch]] if ((constant(fog, 0x96c / 4) & 32u) == 0u) {
+        imageStore(pictures[OWN(0x2e0)], to, vec4(light, 0.0));
+        imageStore(pictures[OWN(0x260)], to, vec4(full_light, 0.0));
+        imageStore(pictures[OWN(0x2a0)], to, vec4(0.0));
+    } else {
+        imageStore(packed_pictures[OWN(0x300)], to, uvec4(shared_power(light)));
+        imageStore(packed_pictures[OWN(0x2c0)], to, uvec4(shared_power(full_light)));
+        imageStore(pictures[OWN(0x240)], to, vec4(0.0));
+    }
+    imageStore(pictures[OWN(0x220)], to, vec4(rest, age));
+    imageStore(pictures[OWN(0x320)], to, vec4(full_rest, age));
+    imageStore(pictures[OWN(0x280)], to, vec4(1.0));
+}

@@ -1,0 +1,133 @@
+#version 460
+// CS_SkyMain: the sky where nothing stands before it: the light of two lamps from tables by height and by the turn from the lamp,
+// at night the stars, and a little noise.
+// program: 560ac0aae322671d71d20f0b5cdf45de 64
+// sampler: 0x92 0xc00000 0x18500000 0
+// sampler: 0x0 0xc00000 0x18503f80 0
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_image_load_formatted : require
+#extension GL_KHR_shader_subgroup_quad : require
+#include "title.glsl"
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform texture2D images[];
+layout(set = 0, binding = 0) uniform image2D pictures[];
+layout(set = 2, binding = 0) uniform sampler samplers[];
+
+#define FRAME(at) slot(4, (at) / 32)
+#define OWN(at) slot(5, (at) / 32)
+#define CLAMPED samplers[OWN_SAMPLER(0)]
+#define WRAPPED samplers[OWN_SAMPLER(1)]
+#define F1(buffer_, at) constantf(buffer_, (at) / 4)
+#define F2(buffer_, at) vec2(F1(buffer_, at), F1(buffer_, (at) + 4))
+#define F3(buffer_, at) vec3(F2(buffer_, at), F1(buffer_, (at) + 8))
+
+const float PI = 3.1415927;
+float unit(float v) { return clamp(v, 0.0, 1.0); }
+
+float angle(float c)
+{
+    const float a = abs(c), fall = sqrt(1.0 - a) * fma(a, fma(a, fma(a, -0.018729299, 0.074261002), -0.21211439), 1.5707288);
+    return c >= 0.0 ? fall : PI - fall;
+}
+
+// The angle of a direction, in turns.
+float turn(vec2 v)
+{
+    const vec2 a = abs(v);
+    const float t = min(a.x, a.y) / max(a.x, a.y), t2 = t * t;
+    float turns = t * fma(t2, fma(t2, fma(t2, fma(t2, 0.00331600911, -0.01354933796), 0.02867033091), -0.05256879759), 0.15913361773);
+    turns = a.y > a.x ? 0.25 - turns : turns;
+    turns = v.x < 0.0 ? 0.5 - turns : turns;
+    return v.y < 0.0 ? -turns : turns;
+}
+
+// A smooth filter of 4 x 4 texels by four looks: per axis the two places and the share of the second.
+vec3 smooth_(float at)
+{
+    const float low = floor(at), f = at - low, g = 1.0 - f, f2 = f * f, f3 = f2 * f;
+    const float w1 = fma(f3, 3.0, fma(f2, -6.0, 4.0)) * 0.16666667, first = fma(g * g, g * 0.16666667, w1), second = 1.0 - first;
+    return vec3(low - 0.5 + w1 / first, low + 1.5 + 0.16666667 * f3 / second, second);
+}
+
+const vec2 TABLE = vec2(192.0, 108.0);
+// `turned`: the cosine of the turn from the lamp.
+vec3 table(uint image, float turned, vec3 y)
+{
+    const vec3 x = smooth_(fma(sqrt(unit(fma(turned, -0.5, 0.5))), TABLE.x, -0.5));
+#define LOOK(i, j) textureLod(sampler2D(images[image], CLAMPED), vec2(x[i], y[j]) / TABLE, 0.0).xyz
+    return mix(mix(LOOK(0, 0), LOOK(1, 0), x.z), mix(LOOK(0, 1), LOOK(1, 1), x.z), y.z);
+}
+
+// The level of detail goes by four threads in a row, as in the title's.
+vec4 stars(uint image, vec2 at)
+{
+    const vec2 here = subgroupQuadBroadcast(at, 0);
+    return textureGrad(sampler2D(images[image], WRAPPED), at, subgroupQuadBroadcast(at, 1) - here, subgroupQuadBroadcast(at, 2) - here);
+}
+
+void main()
+{
+    const ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    if (texelFetch(images[OWN(0x100)], pixel, 0).x != 0.0)
+        return;
+    const uint eye = OWN(0), ball = FRAME(0x220), lamps = FRAME(0x080), own = OWN(0x160);
+    const vec2 size = F2(eye, 0x4c), uv = size * (vec2(pixel) + 0.5);
+    const vec3 ray = fma(vec3(F1(eye, 0x10), F1(eye, 0x1c), F1(eye, 0x28)), vec3(fma(uv.x, 2.0, -1.0)),
+        fma(vec3(F1(eye, 0x14), F1(eye, 0x20), F1(eye, 0x2c)), vec3(fma(uv.y, -2.0, 1.0)), vec3(F1(eye, 0x18), F1(eye, 0x24), F1(eye, 0x30))));
+    const vec3 view = ray * inversesqrt(dot(ray, ray)), lamp = F3(own, 0), lamp2 = F3(own, 0x10);
+
+    // In kilometres, from the middle of the earth.
+    const float radius = F1(ball, 0x20);
+    const vec3 place = -0.001 * F3(OWN(0x140), 0xc0);
+    const float high = max(place.z, 0.0005);
+    const vec3 middle = F3(ball, 0x24), from = vec3(place.xy - middle.xy, radius + high - middle.z);
+    const float b = dot(from, view), d = fma(b, b, -fma(high - middle.z, from.z + radius, dot(from.xy, from.xy)));
+
+    vec3 light = vec3(0.0);
+    [[branch]] if (!(d >= 0.0 && sqrt(d) > b)) {
+        // By height: from the horizon to straight above.
+        const vec3 up = vec3(place.xy, radius + high);
+        const float over2 = dot(place.xy, place.xy) + high * fma(radius, 2.0, high), over = inversesqrt(dot(up, up));
+        const vec3 above = up * over;
+        const float c = dot(view, above), edge = PI - angle(sqrt(max(0.0, over2)) * over);
+        const vec3 y = smooth_(fma(1.0 - sqrt(max(0.0, 1.0 - angle(c) / edge)), TABLE.y, -0.5));
+
+        // The turn between the view and a lamp, both laid flat.
+        const float across = max(1.0e-12, 1.0 - c * c), rise = dot(lamp, above), rise2 = dot(lamp2, above);
+        const vec3 colour = F3(lamps, 0x4d8), colour2 = F3(lamps, 0x4f0);
+        [[branch]] if (any(notEqual(colour, vec3(0.0))))
+            light = max(vec3(0.0), colour * table(OWN(0xc0), (dot(lamp, view) - c * rise) * inversesqrt(across * max(1.0e-12, dot(lamp, lamp) - rise * rise)), y));
+        [[branch]] if (any(notEqual(colour2, vec3(0.0))))
+            light += max(vec3(0.0), colour2 * table(OWN(0xa0), (dot(lamp2, view) - c * rise2) * inversesqrt(across * max(1.0e-12, dot(lamp2, lamp2) - rise2 * rise2)), y));
+    }
+    light = clamp(F1(ball, 0) * light, 0.0, F1(lamps, 0x4c8));
+
+    [[branch]] if (constantf(own, 0xdc / 4) != 0.0) {
+        // Stars: three layers of one picture, two on a cube and one by longitude and height, and how they flicker near the horizon.
+        const float random = fract(43758.547 * sin(dot(uv, vec2(12.9898, 78.233)))), near = unit(fma(-20000.0 * F1(own, 0x10c), view.z, 1.0));
+        const float flicker = fma(near * near, abs(sin(fma(PI, random, F1(own, 12)))) - 1.0, 1.0);
+        vec3 n = fma(F3(own, 0x50), view.xxx, fma(F3(own, 0x60), view.yyy, view.z * F3(own, 0x70)));
+        n *= inversesqrt(dot(n, n));
+        const vec3 a = abs(n);
+        const vec2 face = (a.z >= a.x && a.z >= a.y ? vec2(n.z < 0.0 ? -n.x : n.x, -n.y) / a.z
+            : a.y >= a.x ? vec2(n.x, n.y < 0.0 ? -n.z : n.z) / a.y : vec2(n.x < 0.0 ? n.z : -n.z, -n.y) / a.x) * 0.5 + 0.5;
+        const uint image = OWN(0x60);
+        const float one = stars(image, face * F1(own, 0x17c)).w, two = stars(image, face * F1(own, 0x18c)).y;
+        const float flat_ = 1.0 - a.z, band = unit(F1(own, 0x2c) * flat_) * textureLod(sampler2D(images[image], WRAPPED), vec2(fma(turn(n.yx), 2.0, 0.5), fma(n.z, 0.5, 0.5)), 0.0).x;
+        const float bright = one * one * flicker * band * unit(F1(own, 0x3c) * flat_);
+        const float more = two * two * unit(fma(fma(flicker, 2.0, -1.0), F1(own, 0x168), F1(own, 0x16c))) * fma(F1(own, 0x4c) - 1.0, sqrt(a.z), 1.0);
+        const float risen = unit(20000.0 * F1(own, 0xec) * view.z);
+        if (!(F1(own, 0x160) < dot(lamp2, view)))
+            light += risen * risen * (bright * F3(own, 0x30) + more * F3(own, 0x40) + band * band * band * F3(own, 0x20));
+    }
+
+    const float noise = textureGrad(sampler2D(images[OWN(0x20)], WRAPPED), 2.0 * uv, vec2(2.0 * size.x, 0.0), vec2(4.0 * size.x, 0.0)).x;
+    const float toward = F1(own, 0xfc) * unit(0.45454547 * (dot(lamp, view) + 1.2));
+    light = F1(FRAME(0x040), 4) * (fma(F3(own, 0xe0), vec3(noise), light) + F3(own, 0xf0) + toward * F3(FRAME(0x0a0), 0xd8));
+    const vec4 all = vec4(light, dot(light, vec3(0.2125, 0.7154, 0.0721)));
+    [[branch]] if (any(greaterThan(all, vec4(0.0)))) {
+        const uint to = OWN(0x120);
+        imageStore(pictures[to], pixel, imageLoad(pictures[to], pixel) + all);
+    }
+}

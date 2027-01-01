@@ -1,0 +1,22 @@
+#version 460
+// Lens flares sorted into the picture's 64 by 64 pixel cells, up to 64 to a cell.
+// program: 86d3f112a1bdee6d5aff8b42de4245ea 64
+//
+// Against the title's: one addition takes a place in a cell, where the title's reads the count and tries again each time
+// another thread was faster. One too many gives its count back, so a full cell ends at 64 as before.
+#include "post.glsl"
+
+layout(local_size_x = 256) in;
+layout(set = 1, binding = 0, std430) buffer Writes { uint w[]; } writes[];
+layout(set = 0, binding = 0) uniform utextureBuffer lists[];
+
+void main() {
+    uint own = gl_GlobalInvocationID.x;
+    if (own >= texelFetch(lists[slot(A, 2)], 1).x) return;
+    uint flare = slot(A, 0), count = slot(A, 1);
+    uint x = reads[flare].w[own * 12] >> 6, y = reads[flare].w[own * 12 + 1] >> 6;
+    uint cell = y * constant(slot(A, 4), 13) + x;
+    uint place = atomicAdd(writes[count].w[cell], 1u);
+    if (place < 64) writes[slot(A, 3)].w[cell * 64 + place] = own;
+    else atomicAdd(writes[count].w[cell], ~0u);
+}

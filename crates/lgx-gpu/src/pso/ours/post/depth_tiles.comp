@@ -1,0 +1,182 @@
+#version 460
+// Goes over the depth once: the depth with its surface relief, its nearest and farthest at a half and a quarter, and for each
+// tile of 16 x 16 pixels the depth range, where its nearest and farthest pixels are, and which materials and light passes
+// it needs. Marks the cells of the light volume that are seen.
+// program: 4ba45354ba99fe030e3d099c665fe562 64
+// sampler: 0x92 0x00c00000 0x14000000 0
+// sampler: 0x92 0x00c00000 0x18500000 0
+//
+// Against the title's: a cell of the volume is written by one thread of a tile and not by all that see it; the sides of its
+// eight corners are told apart without their lengths; the tile's three sets of bits are joined at once; the quarter-size
+// depth and the tile's numbers need no group memory; no second sample where the picture has no wet surfaces.
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_vote : require
+#extension GL_KHR_shader_subgroup_shuffle_relative : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#include "post.glsl"
+
+layout(set = 0, binding = 0) uniform writeonly uimageBuffer cells[];
+layout(set = 0, binding = 0, r32ui) uniform uimage2D joined[];
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+const uint SPECIAL = 1u << 21 | 1u << 22 | 1u << 29;    // materials that take no relief
+const float MOST = 3.40282347e38;
+
+// The cells of the volume around a point that face the eye.
+void mark(vec3 eye) {
+    vec3 ray = vec3(WORD(A, 0, 4), WORD(A, 0, 7), WORD(A, 0, 10)) * eye.x + vec3(WORD(A, 0, 5), WORD(A, 0, 8), WORD(A, 0, 11)) * eye.y
+        + vec3(WORD(A, 0, 6), WORD(A, 0, 9), WORD(A, 0, 12));
+    vec3 at = ray * eye.z;
+    uint volume = slot(B, 22);
+    uint last = min(constant(volume, 459) - 1u, 7u);
+    vec3 p;
+    bool inside;
+    uint level = 0;
+    [[loop]] for (uint i = 0; i < 8; i++) {
+        vec4 row = uintBitsToFloat(constants[volume].v[75 + i]);
+        p = vec3(row.w, row.w, constantf(volume, 323 + 4 * i)) * at + row.xyz;
+        inside = largest(abs(p.x), abs(p.y), abs(p.z)) <= 1.0;
+        level = i;
+        if (inside || i >= last) break;
+    }
+    uvec2 size = uvec2(constant(volume, 258), constant(volume, 259));
+    if (!inside || size.x == 0 || size.y == 0) return;
+
+    vec3 in_cells = (p * 0.5 + 0.5) * vec3(size.xxy) - 0.5;
+    ivec3 base = ivec3(in_cells);
+    vec3 from = (vec3(base) - in_cells) * ray;
+    bvec3 next = lessThan(uvec3(base) + 1u, size.xxy);
+    uvec3 step_ = uvec3(size.x * size.y, size.y, 1);
+    uint cell = level * size.x * step_.x + base.x * step_.x + base.y * size.y + base.z;
+    uint seen = 0;
+    [[unroll]] for (int i = 0; i < 8; i++) {
+        bvec3 on = bvec3((i & 1) != 0, (i & 2) != 0, (i & 4) != 0);
+        float side = (from.x + (on.x ? ray.x : 0.0)) + (from.y + (on.y ? ray.y : 0.0)) + (from.z + (on.z ? ray.z : 0.0));
+        seen |= side < 0.0 && (!on.x || next.x) && (!on.y || next.y) && (!on.z || next.z) ? 1u << i : 0u;
+    }
+    // Threads that look at the same cell leave it to one of them.
+    bool left = seen != 0;
+    [[loop]] for (int i = 0; i < 4 && subgroupAny(left); i++) {
+        if (left && cell == subgroupBroadcastFirst(cell)) {
+            uint all_ = subgroupOr(seen);
+            seen = subgroupElect() ? all_ : 0;
+            left = false;
+        }
+    }
+    [[unroll]] for (int i = 0; i < 8; i++) {
+        if ((seen >> i & 1u) != 0) {
+            uint to = cell + ((i & 1) != 0 ? step_.x : 0) + ((i & 2) != 0 ? step_.y : 0) + ((i & 4) != 0 ? 1 : 0);
+            imageStore(cells[slot(B, 169)], int(to), uvec4(2));
+        }
+    }
+}
+
+void main() {
+    uvec2 own = gl_LocalInvocationID.xy, half_ = gl_GlobalInvocationID.xy;
+    vec4 lens = ROW(A, 12, 0);    // a texel, and how depth becomes distance
+    float far = lens.w + 1.0;
+    vec2 uv = vec2(2 * half_ + 1) * lens.xy;
+#define GATHER(texture_, part) textureGather(texture_, uv, part)
+    vec4 depth = GATHER(sampler2D(IMG(B, 110), samplers[OWN_SAMPLER(0)]), 0);
+    uvec4 stencil = GATHER(usampler2D(UIMG(B, 54), samplers[OWN_SAMPLER(0)]), 1);
+    uvec4 material = uvec4(255.0 * GATHER(sampler2D(IMG(B, 73), samplers[OWN_SAMPLER(0)]), 3)) & 31u;
+    vec4 relief = GATHER(sampler2D(IMG(B, 125), samplers[OWN_SAMPLER(0)]), 0) * 2.0 - 1.0;
+    relief *= 2.8795209 * abs(relief);
+
+    // The four pixels: (0, 1), (1, 1), (1, 0), (0, 0).
+    vec4 away = lens.z / (far - depth);
+    bvec4 special;
+    float nearest = 1e7;
+    uint any_ = 0, every = 63, first = ~0u, last = 0;
+    [[unroll]] for (int i = 0; i < 4; i++) {
+        ivec2 to = ivec2(i == 1 || i == 2, i < 2);
+        uint kind = stencil[i] & 7u, low = stencil[i] & 3u;
+        bool sky = depth[i] == 0.0;
+        special[i] = low == 1u && (SPECIAL >> material[i] & 1u) != 0;
+        float d = depth[i];
+        if (!sky && (low == 0u || kind == 2u || (low == 1u && !special[i]))) {
+            away[i] = fma(-relief[i], WORD(B, 24, 77), away[i]);
+            d = far - lens.z / away[i];
+        }
+        nearest = min(nearest, d);
+        bool flipped = material[i] == 6u || (kind == 3u && material[i] == 5u);
+        imageStore(OUT(A, 10), ivec2(2 * half_) + to, vec4(flipped ? -d : d));
+        uint bits = (stencil[i] >> 1 & 4u) | (kind == 7u ? 2u : 0u) | (low == 1u ? 1u : 0u) | (kind == 3u ? 8u : 0u);
+        any_ |= bits;
+        every &= kind == 7u ? 45u : bits;
+        uint code = packFloat2x16(f16vec2(0.0hf, float16_t(away[i]))) | uint(to.x << 8 | to.y);
+        first = sky ? first : min(first, code);
+        last = sky ? last : max(last, code);
+    }
+    bool empty = all(equal(depth, vec4(0.0)));
+    uint place = (2u * own.x) << 8 | 2u * own.y;
+    first |= place;
+    last = empty ? 0u : last | place;
+
+    float low = min(min(away.x, away.y), min(away.z, away.w)), high = max(max(away.x, away.y), max(away.z, away.w));
+    imageStore(OUT(A, 9), ivec2(half_), vec4(high));
+    imageStore(OUT(A, 3), ivec2(half_), vec4(nearest));
+
+    uint quarter = floatBitsToUint(nearest);
+    quarter = min(quarter, subgroupShuffleXor(quarter, 1));
+    quarter = min(quarter, subgroupShuffleXor(quarter, 8));
+    if (((own.x | own.y) & 1u) == 0) {
+        imageStore(OUT(A, 5), ivec2(half_ >> 1), vec4(uintBitsToFloat(quarter)));
+    }
+
+    mark(vec3(2.0 * uv.x - 1.0, 1.0 - 2.0 * uv.y, ((half_.x ^ half_.y) & 1u) == 0 ? high : low));
+
+    // What passes the surfaces need.
+    uint needs = 0;
+    if (any(greaterThan(depth, vec4(0.0)))) {
+        vec4 wear = GATHER(sampler2D(IMG(B, 125), samplers[OWN_SAMPLER(0)]), 1);
+        float wet = 0.0;
+        if ((constant(slot(B, 22), 133) >> 12 & 1u) != 0 && (stencil.x & 0x48u) == 0) {
+            vec3 ray = vec3(2.0 * uv.x - 1.0, 1.0 - 2.0 * uv.y, 1.0);
+            float z = ((half_.x ^ half_.y) & 1u) == 0 ? high : low;
+            vec2 at = z * vec2(dot(ray, vec3(WORD(A, 0, 4), WORD(A, 0, 5), WORD(A, 0, 6))), dot(ray, vec3(WORD(A, 0, 7), WORD(A, 0, 8), WORD(A, 0, 9))));
+            vec2 scale = unpackHalf2x16(constant(slot(B, 22), 131)).yx, off = unpackHalf2x16(constant(slot(B, 22), 132)).yx;
+            vec2 rain = textureLod(sampler2D(IMG(A, 1), samplers[OWN_SAMPLER(1)]), (at - vec2(WORD(A, 11, 48), WORD(A, 11, 49))) * scale + off, 0.0).yz;
+            wet = saturate((rain.x - 0.1) * 1.11111116);
+            wet *= (stencil.x & 7u) == 4u ? rain.y : 1.0;
+        }
+        float steep = 1.0 / (0.48392156 - unpackHalf2x16(constant(slot(B, 22), 126)).y);
+        steep = isinf(steep) ? MOST : steep;
+        [[unroll]] for (int i = 0; i < 4; i++) {
+            uint s = stencil[i];
+            float worn = saturate(wear[i]), dry = saturate((worn - 0.02) * steep), shown = dry, h = wear[i];
+            if ((s & 8u) == 0 && ((s & 0x47u) == 0x43u || (s & 64u) == 0)) {
+                h = worn - saturate(1.0 - 10.0 * worn) * max(saturate(-h), wet);
+                shown = saturate((saturate(h) - 0.02) * steep);
+            }
+            bool is_sky = !(depth[i] > 0.0);
+            bool changed = abs(dry - shown) > 0.001 && !is_sky;
+            bool drops = (saturate(-h) - 0.02) * 1.0204082 > 0.02 && !is_sky && !special[i];
+            needs |= (special[i] ? 16u : 0u) | (material[i] != 0 ? 32u : 0u) | (shown > 0.02 && !is_sky && !special[i] ? 1u : 0u) | (changed || drops ? 4u : 0u);
+        }
+    }
+
+    // The tile's own.
+    uint bits = subgroupOr(any_ | (~every & 63u) << 8 | needs << 16);
+    bool all_empty = subgroupAll(empty);
+    low = subgroupMin(low);
+    float top = subgroupMax(high);
+    vec4 solid = mix(away, vec4(-MOST), equal(depth, vec4(0.0)));
+    solid.x = subgroupMax(max(max(solid.x, solid.y), max(solid.z, solid.w)));
+    first = subgroupMin(first);
+    last = subgroupMax(last);
+    if (gl_LocalInvocationIndex == 0) {
+        ivec2 tile = ivec2(gl_WorkGroupID.xy);
+        uint all_ = ~bits >> 8 & 63u;
+        imageStore(OUT(A, 2), tile, vec4(low, top, 0.0, 0.0));
+        imageStore(OUT(A, 7), tile, vec4(all_empty ? WORD(A, 0, 14) : max(solid.x, 0.0)));
+        imageStore(ustores[slot(A, 8)], tile, uvec4(first << 16 | (last & 0xFFFFu)));
+        imageStore(ustores[slot(A, 4)], tile, uvec4((bits & 15u) << 4 | ((all_ & 32u) != 0 ? 2u : all_ & 15u)));
+        if ((bits >> 16) != 0) {
+            imageAtomicOr(joined[slot(A, 6)], tile >> 1, bits >> 16);
+        }
+    }
+}

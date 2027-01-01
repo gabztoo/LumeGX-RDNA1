@@ -1,0 +1,47 @@
+#version 460
+// WindNew:CS_ProjectionIteration: one step towards the pressure that keeps the wind's volume: the mean of the six neighbours less
+// the divergence. Cells that are not a number are solid: they stay, and a neighbour takes its own value for theirs.
+// program: 6d152a2060557350f3c6d6dfd6d77280 64
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_image_load_formatted : require
+#include "title.glsl"
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
+
+layout(set = 0, binding = 0) uniform texture3D volumes[];
+layout(set = 0, binding = 0) uniform image3D pictures[];
+
+#define OWN(at) slot(5, (at) / 32)
+
+// The group's cells and one more on each side: x * 36 + y * 6 + z.
+shared float pressure[216];
+
+void main()
+{
+    const ivec3 l = ivec3(gl_LocalInvocationID), base = ivec3(gl_WorkGroupID) * 4 + 1;
+    const uint from = OWN(0x40);
+    const int own = l.x * 36 + l.y * 6 + l.z;
+    const vec2 here = texelFetch(volumes[from], base + l, 0).xy;
+    pressure[own + 43] = here.x;
+
+    // The sides are 96 cells: each thread reads one of four of them, and half the threads one of the other two.
+    const int end = (l.y & 1) * 5;
+    const ivec2 side = l.y < 2 ? ivec2(l.x + 1, end) : ivec2(end, l.x + 1);
+    pressure[side.x * 36 + side.y * 6 + l.z + 1] = texelFetch(volumes[from], base + ivec3(side - 1, l.z), 0).x;
+    [[branch]] if (l.z < 2)
+        pressure[own - l.z + l.z * 5 + 42] = texelFetch(volumes[from], base + ivec3(l.xy, l.z * 5 - 1), 0).x;
+    barrier();
+
+    [[branch]] if (!isnan(here.x)) {
+        float sum = 0.0;
+#define ADD(n) { const float p = pressure[own + n]; sum += isnan(p) ? here.x : p; }
+        ADD(7)
+        ADD(79)
+        ADD(49)
+        ADD(37)
+        ADD(44)
+        ADD(42)
+        const float size = constantf(OWN(0), 0xa8 / 4), next = 0.16666667 * fma(-size * size, here.y, sum);
+        const uint to = OWN(0x20);
+        imageStore(pictures[to], base + l, vec4(next, imageLoad(pictures[to], base + l).y, next, next));
+    }
+}

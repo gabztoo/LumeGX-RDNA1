@@ -1,0 +1,38 @@
+#version 460
+// Takes each moving pixel's depth to where it was in the last frame; the nearest wins.
+// program: 8bf77fe6e1c9df92ca278f4051158e4d 64
+//
+// Against the title's: the four texels' bounds and weights are tested together.
+#include "post.glsl"
+
+layout(set = 0, binding = 0, r32ui) uniform uimage2D depths[];
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+void main() {
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    vec4 size = ROW(A, 3, 0);
+    vec2 motion = texelFetch(IMG(A, 1), pixel, 0).xy;
+    motion = any(greaterThan(abs(motion), vec2(0.01))) ? motion : vec2(0.0);
+    vec2 share = motion * size.zw;
+    float far = dot(share, share);
+    if (far > 0.0 && far <= 0.04 && !all(equal(motion, vec2(-9999.0)))) {
+        uint depth = floatBitsToUint(texelFetch(IMG(A, 0), pixel, 0).x);
+        if (floatBitsToUint(WORD(A, 3, 4)) != 0) {
+            imageStore(depths[slot(A, 2)], pixel, uvec4(depth));
+        } else {
+            vec2 at = (vec2(pixel) + 0.5 + motion) * size.zw * size.xy - 0.5;
+            ivec2 base = ivec2(floor(at));
+            vec2 f = fract(at);
+            float both = f.x * f.y;
+            // (0, 0), (1, 0), (0, 1), (1, 1).
+            vec4 weights = vec4(1.0 - f.x - f.y + both, f.x - both, f.y - both, both);
+            [[unroll]] for (int i = 0; i < 4; i++) {
+                ivec2 to = base + ivec2(i & 1, i >> 1);
+                if (weights[i] > 0.1 && uint(to.x) < uint(size.x) && uint(to.y) < uint(size.y)) {
+                    imageAtomicMax(depths[slot(A, 2)], to, depth);
+                }
+            }
+        }
+    }
+}

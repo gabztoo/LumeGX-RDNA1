@@ -1,0 +1,69 @@
+#version 460
+// Which pixels had something in front of them in the last frame, and the kinds of surface around each.
+// program: 440b6e57cc6b637e8db6405bac7a41b8 64
+// sampler: 0x1b6 0x00c00000 0x14000000 0
+//
+// Against the title's: 25 threads fill the group's memory by gathers (200 loads in two rounds there), with the rim of the
+// screen marked in the depths, not tested nine times a pixel; the four texels of the last frame come by two gathers for eight
+// loads. The sampler's border gives the 0 that a load gives outside.
+#include "post.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+const float NOTHING = -3.40282347e38;
+shared float s_depth[100];
+shared uint s_kind[100];
+
+void main() {
+    ivec2 first = ivec2(gl_WorkGroupID.xy) * 8 - 1;
+    vec4 size = ROW(A, 8, 0);
+    uint own = gl_LocalInvocationIndex;
+    if (own < 25) {
+        ivec2 q = ivec2(own / 5, own % 5) * 2, at = first + q;
+        vec2 middle = vec2(at + 1) / vec2(textureSize(IMG(A, 1), 0));    // (depth and stencil are one picture)
+        // In a gather's order: (0, 1), (1, 1), (1, 0), (0, 0).
+        vec4 d = textureGather(sampler2D(IMG(A, 1), samplers[OWN_SAMPLER(0)]), middle);
+        uvec4 s = textureGather(usampler2D(UIMG(A, 2), samplers[OWN_SAMPLER(0)]), middle, 1);
+        if (any(lessThan(first, ivec2(0))) || any(greaterThan(first + 10, ivec2(size.xy)))) {
+            bvec2 low = lessThan(uvec2(at), uvec2(size.xy)), high = lessThan(uvec2(at + 1), uvec2(size.xy));
+            d = mix(vec4(NOTHING), d, bvec4(low.x && high.y, high.x && high.y, high.x && low.y, low.x && low.y));
+        }
+        s = mix(mix(uvec4(8), uvec4(4), equal(s & 7u, uvec4(2))), uvec4(1), equal(s & 3u, uvec4(1)));
+        uint to = q.x * 10 + q.y;
+        s_depth[to] = d.w;
+        s_depth[to + 1] = d.x;
+        s_depth[to + 10] = d.z;
+        s_depth[to + 11] = d.y;
+        s_kind[to] = s.w;
+        s_kind[to + 1] = s.x;
+        s_kind[to + 10] = s.z;
+        s_kind[to + 11] = s.y;
+    }
+    barrier();
+
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    int corner = int(gl_LocalInvocationID.x * 10 + gl_LocalInvocationID.y);
+    float depth = NOTHING;
+    uint nearest = 0, kinds = 0;    // column * 4 + row
+    [[unroll]] for (int i = 0; i < 9; i++) {
+        int at = corner + i / 3 * 10 + i % 3;
+        float d = s_depth[at];
+        nearest = d > depth ? uint(i / 3 * 4 + i % 3) : nearest;
+        depth = max(depth, d);
+        kinds |= s_kind[at];
+    }
+    vec2 motion = texelFetch(IMG(A, 4), pixel - 1 + ivec2(nearest >> 2, nearest & 3), 0).xy;
+    motion = any(greaterThan(abs(motion), vec2(0.01))) ? motion : vec2(0.0);
+    vec2 past = (vec2(pixel) + 0.5 + motion) * size.zw * size.xy - 0.5;
+    vec2 base = floor(past), f = past - base;
+
+    uvec4 seen = textureGather(usampler2D(UIMG(A, 3), samplers[OWN_SAMPLER(0)]), (base + 1.0) / vec2(textureSize(UIMG(A, 3), 0)));
+    vec4 old = textureGather(sampler2D(IMG(A, 5), samplers[OWN_SAMPLER(0)]), (base + 1.0) / vec2(textureSize(IMG(A, 5), 0)));
+    vec4 weights = vec4(f.y - f.x * f.y, f.x * f.y, f.x - f.x * f.y, (1.0 - f.x) * (1.0 - f.y));
+    float near = WORD(A, 0, 2), under = WORD(A, 0, 3) + 1.0, most = WORD(A, 8, 5);
+    vec4 behind = saturate(near / (under - depth) - near / (under - old));
+    float hidden = dot(weights, mix(vec4(greaterThan(behind, vec4(most))), vec4(1.0), equal(seen & kinds, uvec4(0))));
+
+    imageStore(ustores[slot(A, 6)], pixel, uvec4(kinds));
+    imageStore(OUT(A, 7), pixel, vec4(hidden));
+}

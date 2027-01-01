@@ -1,0 +1,53 @@
+#version 460
+// CS_InverseFFT_X: the sea's spectrum at this moment, as sway in two directions and height, and its transform along one row of
+// 256.
+// program: 306c3835cffac1a4796223843f76e3c7 32
+#extension GL_GOOGLE_include_directive : require
+#include "title.glsl"
+#define FFTS 3
+#include "sky/fft256.glsl"
+
+layout(set = 0, binding = 0) uniform texture2D images[];
+layout(set = 0, binding = 0) uniform writeonly image2D stores[];
+layout(set = 1, binding = 0) uniform Sea { float time; int cascade; vec2 _0; vec4 scale; vec4 height; vec4 sway; } seas[];
+
+void main()
+{
+    const uint t = gl_LocalInvocationID.x;
+    const int y = int(gl_WorkGroupID.y);
+    const uint own = slot(4, 3), spectrum = slot(4, 0);
+    const int cascade = seas[own].cascade;
+    const vec4 scales = seas[own].scale, heights = seas[own].height, sways = seas[own].sway;
+    const float scale = cascade == 2 ? scales.z : cascade == 1 ? scales.y : scales.x;
+    const float height = cascade == 2 ? heights.z : cascade == 1 ? heights.y : heights.x;
+    const float sway = height * (cascade == 2 ? sways.z : cascade == 1 ? sways.y : sways.x);
+    const float seconds = 0.001 * seas[own].time;
+    const float ky = scale * (float(y) - 128.0);
+    vec2 v[3][8];
+    [[unroll]] for (int j = 0; j < 8; ++j) {
+        const int n = int(t) + 32 * j;
+        const vec2 h = texelFetch(images[spectrum], ivec2(n, y), 0).xy;
+        const vec2 m = texelFetch(images[spectrum], ivec2(256 - n, 256 - y), 0).xy;
+        const float kx = scale * (float(t) + float(32 * j - 128));
+        const float square = fma(kx, kx, ky * ky);
+        const float over = min(1.0e6, inversesqrt(square));
+        const float k = max(1.0e-6, square * over);
+        // Whole turns go first, with the title's rounding: after hours of play there are many thousands of them.
+        const float angle = seconds * sqrt(9.81 * k);
+        const float turn = TAU * fma(angle, 1.0 / TAU, -trunc(angle * (1.0 / TAU)));
+        const float s = sin(turn), c = cos(turn);
+        const vec2 plus = h + m, minus = h - m;
+        const vec2 sea = vec2(fma(plus.x, c, -(plus.y * s)), fma(minus.x, s, minus.y * c));
+        const vec2 lean = turned(sea) * (sway * over);
+        v[0][j] = lean * kx;
+        v[1][j] = lean * ky;
+        v[2][j] = sea * height;
+    }
+    fft256(t, v);
+    const uint pair = slot(4, 1), single = slot(4, 2);
+    [[unroll]] for (uint j = 0; j < 8; ++j) {
+        const ivec2 at = ivec2(place(t, j), y);
+        imageStore(stores[pair], at, vec4(v[0][j].x, v[1][j].x, v[0][j].y, v[1][j].y));
+        imageStore(stores[single], at, v[2][j].xyxx);
+    }
+}

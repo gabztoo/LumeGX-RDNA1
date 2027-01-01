@@ -1,0 +1,354 @@
+#version 460
+// The temporal resolve at the size of the scene (first name) and with a rise in size (UP, second name).
+// program: 57c005f74d0392d422a6d5e2d49fcd9c 32
+// program: 9c17c2a7ccdffc196097034b226751fd 32 -DUP=1
+// sampler: 0x92 0x00c00000 0x14500000 0
+// sampler: 0x92 0x00c00000 0x14000000 0
+//
+// What costs less here than in the title's:
+// - UP: a group reads each scene texel once and works out its tone-mapped colour and perceived lightness once, for all the
+//   pixels around it. The title's does both nine times a pixel.
+// - The lightness takes |sin| of half the hue's angle from a and b themselves, without atan and sin.
+// - UP: the Lanczos and Gauss weights are products of a row's and a column's: 2 sines and 6 exponentials for 18 and 9.
+// - A pixel whose history falls on the middle of a texel (all that stand still) takes one sample of it for five.
+#extension GL_KHR_shader_subgroup_vote : require
+#extension GL_KHR_shader_subgroup_basic : require
+#include "post.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+#ifdef UP
+#define SIDE 12
+#else
+#define SIDE 10
+#endif
+#define TEXELS (SIDE * SIDE)
+
+// By x * SIDE + y from the group's first texel on.
+shared vec4 s_colour[TEXELS];    // Y, Co, Cg over 1 + k * Y; the scene's alpha
+shared float s_depth[TEXELS];
+shared float s_light[TEXELS];
+
+const vec2 PIXELS_1440 = vec2(2560.0, 1440.0);
+
+vec3 ycocg(vec3 c) {
+    return vec3(0.5 * c.g + 0.25 * (c.r + c.b), 0.5 * (c.r - c.b), 0.5 * c.g - 0.25 * (c.r + c.b));
+}
+
+float lab(float t, float linear) { return t > 0.008856 ? exp2(log2(t) * (1.0 / 3.0)) : linear + 0.137931034; }
+
+// L* with the Helmholtz-Kohlrausch term, by a hundred.
+float lightness(vec3 c) {
+    float x = dot(c, vec3(0.41245639, 0.35757610, 0.18043751));
+    float y = dot(c, vec3(0.21267290, 0.71515220, 0.07217500));
+    float z = dot(c, vec3(0.01933390, 0.11919200, 0.95030409));
+    float fx = lab(x * 1.05218852, 8.1933918 * x), fy = lab(y, 7.787 * y), fz = lab(z * 0.91844237, 7.1519108 * z);
+    float a = 500.0 * (fx - fy), b = 200.0 * (fy - fz);
+    float chroma = sqrt(a * a + b * b);
+    float hue = sqrt(0.5 * chroma * max(chroma - b, 0.0));    // chroma * |sin((hue - 90) / 2)|
+    return 0.01 * (116.0 * fy - 16.0 + max(2.9 - 2.9 * fy, 0.0) * (0.116 * hue + 0.085 * chroma));
+}
+
+void keep(uint at, vec4 c, float depth, float k, float scale, bool lights) {
+    c = max(c * scale, 0.0);
+    vec3 y = ycocg(c.rgb);
+    // (A texel without end counts as black.)
+    bool endless = y.x >= 1e30;
+    y = endless ? vec3(0.0) : y;
+    c.rgb = endless ? vec3(0.0) : c.rgb;
+    s_colour[at] = vec4(y / (1.0 + k * y.x), c.a);
+    s_depth[at] = depth;
+#ifdef UP
+    if (lights) {
+        s_light[at] = lightness(c.rgb * k);
+    }
+#endif
+}
+
+// Lanczos 2 at d = f + 1, f or f - 1 (n = 0, 1, 2), from the sine and cosine of pi / 2 * f:
+// sin(pi d) sin(pi d / 2) = 2 sin^2(pi d / 2) cos(pi d / 2).
+float lanczos(vec2 sc, float d, int n) {
+    float top = n == 1 ? sc.x * sc.x * sc.y : (n == 0 ? -sc.x : sc.x) * sc.y * sc.y;
+    return abs(d) > 2.0 ? 0.0 : abs(d) < 1e-4 ? 1.0 : top * 0.405284735 / (d * d);
+}
+
+void main() {
+    ivec2 group = ivec2(gl_WorkGroupID.xy) * 8;
+    vec4 r0 = ROW(A, 22, 0), r2 = ROW(A, 22, 2), r3 = ROW(A, 22, 3);
+    vec4 r5 = ROW(A, 22, 5), r6 = ROW(A, 22, 6);
+    uvec4 r4 = floatBitsToUint(ROW(A, 22, 4)), u5 = floatBitsToUint(r5), u6 = floatBitsToUint(r6);
+    vec4 r9 = ROW(A, 22, 9), r10 = ROW(A, 22, 10), r11 = ROW(A, 22, 11);
+    vec2 in_size = r0.xy, in_texel = r0.zw, out_size = r2.xy, out_texel = r2.zw;
+    float exposed = texelFetch(IMG(A, 9), ivec2(0), 0).x;
+    float k = r11.y * exposed + r11.z;
+    vec2 scale = vec2(WORD(B, 4, 0), WORD(B, 4, 1));    // the exposure and one over it
+    bool locks = floatBitsToUint(r10.y) != 0;
+
+    ivec2 last = ivec2(in_size - 1.0);
+#ifdef UP
+    ivec2 first = ivec2(floor((vec2(group) + 0.5) * out_texel * in_size)) - 1;
+    ivec2 end = ivec2(floor((vec2(group) + 7.5) * out_texel * in_size)) + 1;
+    ivec2 count = clamp(end - first + 1, ivec2(1), ivec2(SIDE));
+    [[loop]] for (uint n = gl_LocalInvocationIndex; n < uint(count.x * count.y) && n < TEXELS; n += 64) {
+        int x = int((float(n) + 0.5) / float(count.y));
+        ivec2 cell = ivec2(x, int(n) - x * count.y);
+        ivec2 at = clamp(first + cell, ivec2(0), last);
+#else
+    ivec2 first = group - 1;
+    [[loop]] for (uint n = gl_LocalInvocationIndex; n < TEXELS; n += 64) {
+        ivec2 cell = ivec2(n / SIDE, n % SIDE);
+        ivec2 at = first + cell;
+#endif
+        keep(cell.x * SIDE + cell.y, texelFetch(IMG(A, 7), at, 0), texelFetch(IMG(A, 4), at, 0).x, k, scale.x, locks);
+    }
+    barrier();
+
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    vec2 centre = vec2(pixel) + 0.5;
+    vec2 uv = centre * out_texel;
+    vec2 at_in = uv * in_size;
+    ivec2 texel = ivec2(floor(at_in));
+#ifdef UP
+    ivec2 cell = clamp(texel - first, ivec2(1), ivec2(SIDE - 2));
+#else
+    ivec2 cell = ivec2(gl_LocalInvocationID.xy) + 1;
+#endif
+    int corner = (cell.x - 1) * SIDE + cell.y - 1;    // of the nine texels around
+#define NEAR(i) (corner + (i) / 3 * SIDE + (i) % 3)
+
+    // The nearest of the nine depths and the motion there.
+    vec4 material = SAMPLE(A, 5, 0, uv);    // x, z and w are used
+    float depth_here = s_depth[NEAR(4)], depth = -3.40282347e38;
+    uint nearest = 0;    // column * 4 + row
+    [[unroll]] for (int i = 0; i < 9; i++) {
+        float d = s_depth[NEAR(i)];
+        nearest = d > depth ? uint(i / 3 * 4 + i % 3) : nearest;
+        depth = max(depth, d);
+    }
+    ivec2 nearest_texel = clamp(texel + ivec2(nearest >> 2, nearest & 3) - 1, ivec2(0), last);
+    vec2 motion = texelFetch(IMG(A, 10), nearest_texel, 0).xy;
+    vec2 motion_here = texelFetch(IMG(A, 10), texel, 0).xy;
+    motion = any(greaterThan(abs(motion), vec2(0.01))) ? motion : vec2(0.0);
+    motion_here = any(greaterThan(abs(motion_here), vec2(0.01))) ? motion_here : vec2(0.0);
+    bool reactive = material.w > 0.0;
+    if (reactive || length(motion * in_texel) > abs(r10.x)) {
+        motion = motion_here;
+        nearest_texel = texel;
+        depth = depth_here;
+    }
+    // (Read here, as bits: fewer registers from here on.)
+    bool sky = depth_here == 0.0;
+    bool person = (texelFetch(UIMG(B, 11), texel, 0).y & 23u) == 16u;
+    bool stays = r4.z != 0 && (texelFetch(UIMG(A, 1), texel, 0).y & 0x80u) != 0;
+    float speed = max(length(motion * PIXELS_1440 * in_texel), 1e-6);
+
+    float asked = SAMPLE(A, 13, 0, vec2(nearest_texel) * in_texel).x;
+
+    // The nine colours: their spread, their range and the scene filtered to this pixel.
+    vec3 mean = vec3(0.0), square = vec3(0.0), low = vec3(3.40282347e38), high = vec3(-3.40282347e38);
+    vec4 filtered = vec4(0.0);
+    float weights = 0.0;
+#ifdef UP
+    vec2 from = at_in - uintBitsToFloat(r4.xy) - 0.5 - vec2(texel);
+    vec4 sc = vec4(sin(1.57079633 * from), cos(1.57079633 * from));
+    float narrow = -0.577078009 * (1.0 + saturate(0.05 * speed));    // log2(e) * 0.4
+    vec3 wy, gy;
+    [[unroll]] for (int y = 0; y < 3; y++) {
+        // The first or last texel stands for its neighbour outside.
+        int n = texel.y == (y == 0 ? 0 : last.y) ? 1 : y;
+        float d = n == 1 ? from.y : from.y + 1.0 - float(y);
+        wy[y] = lanczos(sc.yw, d, n);
+        gy[y] = exp2(narrow * d * d);
+    }
+    bool first_x = texel.x == 0, last_x = texel.x == last.x;
+    float taken = 0.0, total = 0.0;
+    [[dont_unroll]] for (int x = 0; x < 3; x++) {    // a column at a time: fewer registers
+        int n = (x == 0 ? first_x : last_x) ? 1 : x;
+        float d = n == 1 ? from.x : from.x + 1.0 - float(x);
+        float across = lanczos(sc.xz, d, n), g = exp2(narrow * d * d);
+        [[unroll]] for (int y = 0; y < 3; y++) {
+            vec4 c = s_colour[corner + x * SIDE + y];
+            low = min(low, c.xyz);
+            high = max(high, c.xyz);
+            filtered += across * wy[y] * c;
+            vec3 part = g * gy[y] * c.xyz;
+            mean += part;
+            square += part * c.xyz;
+        }
+        taken += across;
+        total += g;
+    }
+    weights = taken * (wy.x + wy.y + wy.z);
+    float spread = 1.0 / max(total * (gy.x + gy.y + gy.z), 1e-6);
+#else
+    vec4 r7 = ROW(A, 22, 7), r8 = ROW(A, 22, 8);
+    float w[9] = float[9](r6.w, r7.x, r7.y, r7.z, r7.w, r8.x, r8.y, r8.z, r8.w);
+    [[dont_unroll]] for (int x = 0; x < 3; x++) {    // a column at a time: fewer registers
+        vec3 wx = x == 0 ? vec3(w[0], w[1], w[2]) : x == 1 ? vec3(w[3], w[4], w[5]) : vec3(w[6], w[7], w[8]);
+        [[unroll]] for (int y = 0; y < 3; y++) {
+            vec4 c = s_colour[corner + x * SIDE + y];
+            low = min(low, c.xyz);
+            high = max(high, c.xyz);
+            filtered += wx[y] * c;
+            weights += wx[y];
+            mean += c.xyz;
+            square += c.xyz * c.xyz;
+        }
+    }
+    const float spread = 1.0 / 9.0;
+#endif
+    filtered /= max(weights, 1.0);
+    filtered.xyz = clamp(filtered.xyz, low, high);
+    mean *= spread;
+    vec3 deviation = sqrt(abs(square * spread - mean * mean));
+
+    // The history, by Catmull-Rom without its corners.
+    vec2 past = uv + in_texel * motion;
+    vec2 at_past = out_size * past - 0.5;
+    vec2 base = floor(at_past), f = at_past - base;
+    vec2 per = 1.0 / out_size;
+    vec4 history;
+    if (all(lessThan(min(f, 1.0 - f), vec2(1.0 / 1024.0)))) {
+        history = SAMPLE(A, 14, 0, past);
+    } else {
+        vec2 f2 = f * f, f3 = f2 * f;
+        vec2 w0 = f2 - 0.5 * (f3 + f), w3 = 0.5 * (f3 - f2), w1 = 1.5 * f3 - 2.5 * f2 + 1.0, w12 = 1.0 - w0 - w3;
+        vec2 p0 = (base - 0.5) * per, p3 = (base + 2.5) * per, p12 = (base + 0.5 + (w12 - w1) / w12) * per;
+        history = SAMPLE(A, 14, 0, vec2(p12.x, p0.y)) * (w12.x * w0.y) + SAMPLE(A, 14, 0, vec2(p0.x, p12.y)) * (w0.x * w12.y)
+            + SAMPLE(A, 14, 0, p12) * (w12.x * w12.y) + SAMPLE(A, 14, 0, vec2(p3.x, p12.y)) * (w3.x * w12.y)
+            + SAMPLE(A, 14, 0, vec2(p12.x, p3.y)) * (w12.x * w3.y);
+        history /= w12.x * (w0.y + w3.y + w12.y) + w12.y * (w0.x + w3.x);
+    }
+    history = max(history, 0.0);
+    vec3 old = ycocg(history.rgb * WORD(B, 7, 0));
+    old = old.x >= 1e30 ? vec3(0.0) : old;
+    old /= 1.0 + k * old.x;
+
+    // How far the history is taken.
+    float moved = saturate(4.0 * length((old - filtered.xyz) * exposed));
+    float share = asked * (1.0 - 0.5 * material.x * moved);
+    float wide = reactive ? 1.0 : (u5.w & 4u) != 0 ? 2.5 : 2.0;
+
+    // What the camera's motion leaves of the pixel's.
+    uint frame = slot(A, 0);
+#define F(i) constantf(frame, i)
+    float under = F(3) + 1.0 - depth;
+    bool far = under == 0.0;
+    float distance_ = far ? F(2) * 1e20 : F(2) / under;
+    vec2 ndc = vec2(2.0 * uv.x - 1.0, 1.0 - 2.0 * uv.y);
+    vec3 ray = distance_ * vec3(F(4) * ndc.x + F(5) * ndc.y + F(6), F(7) * ndc.x + F(8) * ndc.y + F(9), F(10) * ndc.x + F(11) * ndc.y + F(12));
+    uint view = slot(A, 21);
+#define V(i) uintBitsToFloat(constants[view].v[i])
+    vec3 there = V(26).xyw * ray.x + V(27).xyw * ray.y + V(28).xyw * ray.z + V(29).xyw;
+    ray += r3.xyz;
+    vec3 before = V(22).xyw * ray.x + V(23).xyw * ray.y + V(24).xyw * ray.z + V(25).xyw;
+    // (Infinitely far away the title's products give 0.)
+    vec2 there_at = far ? vec2(0.0) : there.xy / there.z, before_at = far ? vec2(0.0) : before.xy / before.z;
+    vec2 own = in_size * (past - (there_at * vec2(0.5, -0.5) + 0.5));
+    vec2 camera = in_size * (uv - 0.5 - before_at * vec2(0.5, -0.5));
+    vec2 to_1440 = PIXELS_1440 * in_texel;
+    float own_speed = max(length(own * to_1440), 1e-6), camera_speed = max(length(camera * to_1440), 1e-6);
+
+    vec4 g = textureGather(sampler2D(IMG(A, 11), samplers[OWN_SAMPLER(0)]), uv);
+    float marked = max(largest(g.x, g.y, g.z), g.w);
+    wide = mix(wide, reactive ? 0.5 : 1.0, max(saturate(own_speed * (person ? 10.0 : 0.2)), saturate(0.05 * camera_speed)));
+    wide = mix(wide, 0.5, saturate(10.0 * marked));
+    wide = mix(wide, min(r11.x, wide), material.z);
+    if (reactive) {
+        wide = mix(wide, 0.25, saturate(length(camera)));
+        share = min(r9.x, share);
+    }
+    wide = mix(wide, 0.25, saturate(0.01 * speed) * saturate(1.0 - distance_ * (1.0 / 15.0)));
+
+    vec3 off = old - mean;
+    vec3 over = abs(off) / (deviation * (r9.z * wide) + 1e-8);
+    vec3 clipped = mean + off / max(largest(over.x, over.y, over.z), 1.0);
+
+    // Thin bright features are kept.
+    float speed_here = saturate(max(length(motion_here * to_1440), 1e-6));
+    float lock_ = 0.0, lock_left = 0.0, kept = 0.0, keeps = max(float(u6.x), 0.0);
+    if (locks && !(subgroupAll(speed_here >= 1.0) || subgroupAll(sky))) {
+#ifndef UP
+        // Each half of the group (a wave) works out the lightness around its own four rows, and only where it is asked for.
+        [[loop]] for (uint n = gl_LocalInvocationIndex & 31u; n < 60; n += 32) {
+            ivec2 at = ivec2(n / 6, (gl_LocalInvocationIndex >> 5) * 4 + n % 6);
+            vec3 c = max(texelFetch(IMG(A, 7), first + at, 0).rgb * scale.x, 0.0);
+            s_light[at.x * SIDE + at.y] = lightness(max(largest(c.r, c.g, c.b) >= 1e30 ? vec3(0.0) : c * k, 0.0));
+        }
+        subgroupMemoryBarrierShared();
+        subgroupBarrier();
+#endif
+        float before_lock = SAMPLE(A, 3, 0, uv + in_texel * motion_here).x;
+        float h4 = s_light[NEAR(4)], lowest = h4, highest = h4, sum = 0.0, sums = 0.0;
+        [[unroll]] for (int i = 0; i < 9; i++) {
+            float h = s_light[NEAR(i)];
+            lowest = min(lowest, h);
+            highest = max(highest, h);
+            sum += h;
+            sums += h * h;
+        }
+        float apart = 0.75 * (highest - lowest);
+        uint alike = 0;
+        [[unroll]] for (int i = 0; i < 9; i++) {
+            alike |= !(abs(s_light[NEAR(i)] - h4) > apart) ? 1u << i : 0u;
+        }
+        bool thin = !reactive && alike != 16u && (alike & 54u) != 54u && (alike & 27u) != 27u && (alike & 216u) != 216u && (alike & 432u) != 432u
+            && (alike & 495u) != 495u;
+        float fresh = thin ? saturate(3.0 * sqrt(abs(sums / 9.0 - sum * sum / 81.0))) : 0.0;
+        fresh = mix(fresh, before_lock, clamp(share, 0.0, 0.95));
+        float turned = sky && any(notEqual(r3, vec4(0.0))) ? 1.0 : 0.0;
+        float loss = max(largest(speed_here, turned, float(material.x > 0.0)), largest(thin ? 0.1 : 0.0, saturate(10.0 * material.z), float(marked > 0.0)));
+        lock_left = (1.0 - loss) * (history.a + 1.0 / 3.0);
+        lock_ = saturate(lock_left) * fresh;
+        kept = lock_ > 0.1 ? 1.0 : 0.0;
+        keeps = max(keeps, kept);
+    }
+
+    vec3 colour = mean;
+    if (all(greaterThanEqual(past, vec2(0.0))) && all(lessThanEqual(past, vec2(1.0)))) {
+        float most = r9.x + (r9.y - r9.x) * saturate(1.0 - 10.0 * speed) * saturate(1.0 - 500.0 * depth);
+        clipped += keeps * share * saturate(1.0 - 2.0 * own_speed) * (old - clipped);
+        float take = r9.w * share;
+        most = mix(most, 0.98 * take, kept);
+        colour = mix(mean, filtered.xyz, take);
+        colour = mix(colour, clipped, clamp(take, 0.0, most));
+    }
+    colour = vec3(colour.x + colour.y - colour.z, colour.x + colour.z, colour.x - colour.y - colour.z) * (scale.y / (1.0 - k * colour.x));
+
+    // The masks that go with the picture.
+    vec4 mask = vec4(0.0);
+    vec2 mask2 = vec2(0.0);
+    if (r4.z != 0) {
+        ivec2 at = ivec2(in_size * (stays ? uv : past));
+        uint m = texelFetch(UIMG(A, 2), at, 0).x, m2 = texelFetch(UIMG(A, 8), at, 0).x;
+        mask = int(r4.w) < 0 ? vec4(uvec4(m, m >> 4, m >> 8, m >> 12) & 15u) / 15.0 : vec4(float(m & 255u) / 255.0);
+        mask2 = int(u5.x) < 0 ? vec2(uvec2(m2, m2 >> 4) & 15u) / 15.0 : vec2(float(m2 & 255u) / 255.0);
+        if (u6.x == 0) {
+            const vec2 to[4] = vec2[4](vec2(0, -1), vec2(-1, 0), vec2(1, 0), vec2(0, 1));
+            vec4 c = SAMPLE(A, 12, 1, uv), lo = c, hi = c;
+            vec2 c2 = SAMPLE(A, 6, 1, uv).xy, lo2 = c2, hi2 = c2;
+            [[unroll]] for (int i = 0; i < 4; i++) {
+                vec4 n = SAMPLE(A, 12, 1, uv + to[i] * in_texel);
+                vec2 n2 = SAMPLE(A, 6, 1, uv + to[i] * in_texel).xy;
+                lo = min(lo, n);
+                hi = max(hi, n);
+                lo2 = min(lo2, n2);
+                hi2 = max(hi2, n2);
+            }
+            mask = c + r5.y * (clamp(mask, lo, hi) - c);
+            mask2 = c2 + r5.z * (clamp(mask2, lo2, hi2) - c2);
+        }
+    }
+
+    imageStore(OUT(A, 20), pixel, vec4(colour, filtered.a));
+    if (locks) {
+        imageStore(OUT(A, 18), pixel, vec4(lock_));
+    }
+    if (u6.z != 0) {
+        imageStore(ustores[slot(A, 19)], pixel, uvec4(rgb9e5(colour)));
+    } else {
+        imageStore(OUT(A, 17), pixel, vec4(colour, lock_left));
+    }
+    imageStore(OUT(A, 15), pixel, mask);
+    imageStore(OUT(A, 16), pixel, mask2.xyxx);
+}

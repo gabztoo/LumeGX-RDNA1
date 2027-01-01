@@ -1,0 +1,28 @@
+#version 460
+// The light dust, smoke and glass are drawn with, a cell of the screen by its depth, for the simple light: every ray of it
+// misses and brings the sky's light, so cells in front of a room take the room's.
+// program: bd89e6fffc571e4b78aff4640a52a425 64 when Flat(true)
+// sampler: 0x92 0xc00000 0x14500000 0x0
+#extension GL_GOOGLE_include_directive : require
+#include "flat.glsl"
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
+layout(set = 0, binding = 0) uniform texture3D volumes[];
+layout(set = 0, binding = 0) uniform writeonly image3D volume_stores[];
+
+const uint SIZE = 20; // table 4
+
+void main() {
+    uvec3 size = uvec3(U(4, SIZE, 0x3ec), U(4, SIZE, 0x3f0), U(4, SIZE, 0x3f4)), c = gl_GlobalInvocationID;
+    if (any(greaterThanEqual(c, size))) return;
+    // Main direction with flags in its alpha (bit 0: no light known here), and light.
+    uint flags = uint(texelFetch(volumes[slot(5, 0)], ivec3(c), 0).a * 255.0 + 0.5);
+    vec3 light = texelFetch(volumes[slot(5, 1)], ivec3(c), 0).rgb;
+    vec2 whole = vec2(textureSize(uimages[STENCIL], 0));
+    float rooms = 0.0;
+    for (uint i = 0; i < 9; i++) rooms += float(room(ivec2((vec2(c.xy) + (vec2(i % 3, i / 3) + 0.5) / 3.0) / vec2(size.xy) * whole)));
+    vec4 level = levels();
+    if ((flags & 1) != 0) light = STREET * WARM + GROUND * level.rgb;
+    light = mix(light, min(light, in_room(level)), rooms / 9.0);
+    imageStore(volume_stores[slot(5, 2)], ivec3(c), vec4(vec3(0.5), float(flags & ~1u) / 255.0));
+    imageStore(volume_stores[slot(5, 3)], ivec3(c), vec4(light, light.r));
+}

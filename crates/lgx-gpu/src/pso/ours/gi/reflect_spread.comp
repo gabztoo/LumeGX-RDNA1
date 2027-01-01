@@ -1,0 +1,178 @@
+#version 460
+// The reflections of a pixel from the rays of its neighbours: each is weighed as if it had been sent from here.
+// program: fd13532953811b0cd23ef4eb9c73a6cb 64
+// sampler: 0x92 0xc00000 0x14000000 0x0
+//
+// Cheaper than the title's: a neighbour's weight is one fraction, divided once (the title takes the parts of the surface
+// model one by one), and both lengths of a reflected ray come from one root.
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+layout(local_size_x = 8, local_size_y = 8) in;
+
+const uint PASS = 129, GAIN = 22;                            // table 4
+const uint CAMERA = 1, HITS = 2, MOTION = 3, RAYS = 4, VIEW = 11; // table 5
+#define P(byte) F(4, PASS, byte)
+#define CAM(byte) F(5, CAMERA, byte)
+const float FAR = 10000.0;
+
+// Motion: 8 bits and a sign a direction, 5 of exponent.
+vec3 motion(uint v) {
+    vec3 m = vec3(v & 0x1FEu, v >> 9 & 0x1FEu, v >> 18 & 0x1FEu) * exp2(float(int(v >> 27) - 24));
+    return uintBitsToFloat(floatBitsToUint(m) ^ uvec3(v << 31, v >> 9 << 31, v >> 18 << 31));
+}
+vec3 ray_of(vec2 centre) {
+    float x = 2.0 * centre.x * CAM(0x4c) - 1.0, y = 1.0 - 2.0 * centre.y * CAM(0x50);
+    return vec3(CAM(0x10) * x + CAM(0x14) * y + CAM(0x18), CAM(0x1c) * x + CAM(0x20) * y + CAM(0x24), CAM(0x28) * x + CAM(0x2c) * y + CAM(0x30));
+}
+// Where the ray of a pixel started and what it hit, no further than `most`; x and y of its picture are kept in `about`.
+struct Hit { vec3 from, at; vec2 about; };
+Hit hit_of(ivec2 p, uint state, uint ratio, float most) {
+    Hit h;
+    h.about = texelFetch(images[slot(5, HITS)], p, 0).xy;
+    if (!(h.about.x >= 0.0)) h.about.x = FAR;
+    vec3 ray = ray_of(vec2(uvec2(p) * ratio + uvec2(state >> 24 & 1, state >> 25 & 1)) + 0.5);
+    vec3 n = long12(state);
+    // one root for the lengths of both
+    float nn = dot(n, n);
+    vec3 away = ray * nn - 2.0 * dot(ray, n) * n;
+    h.from = texelFetch(images[slot(5, 7)], p, 0).x * ray;
+    h.at = h.from + min(h.about.x, most) * inversesqrt(dot(ray, ray) * nn * nn) * away;
+    return h;
+}
+bool good(uint state) { return state != ~0u && (state & 0x20000000u) == 0; }
+
+void main() {
+    vec2 size = F2(4, PASS, 0), texel = F2(4, PASS, 8), full = F2(4, PASS, 0x30);
+    uint n = size.x < full.x ? 1 : 2, part = gl_WorkGroupID.x % (n * n);
+    uint tile = texelFetch(lists[slot(5, 0)], int(gl_WorkGroupID.x / (n * n))).x;
+    uvec2 p = uvec2(tile & 0xFFFF, tile >> 16) + 8 * uvec2(part & n - 1, part >> n - 1) + gl_LocalInvocationID.xy;
+    if (any(greaterThanEqual(vec2(p), size))) return;
+    vec2 here = vec2(p) + 0.5;
+    uvec4 wanted = textureGather(usampler2D(uimages[slot(5, 5)], samplers[OWN_SAMPLER(0)]), texel * here, 1);
+    if ((wanted.x | wanted.y | wanted.z | wanted.w) == 0 || (wanted.x & wanted.y & wanted.z & wanted.w & 4) != 0) return;
+
+    uvec2 q = p;
+    if (size.x != full.x) {
+        // one of the pixels this one stands for
+        uvec2 block = uvec2(vec2(roundEven(texel.x * full.x), roundEven(full.y * texel.y))) * p;
+        q = block + traced_of(block, uvec2(U(4, PASS, 0x200), U(4, PASS, 0x204)));
+    }
+    vec4 s = texelFetch(images[slot(5, 6)], ivec2(q), 0);
+    vec3 N = normal12(s.xyz);
+    float a = max(0.001, s.w * s.w), a2 = a * a;
+    float d = U(4, PASS, 0x188) == 0 ? texelFetch(images[slot(4, 94)], ivec2(q), 0).x : abs(texelFetch(images[slot(4, 101)], ivec2(q), 0).x);
+    vec2 centre = vec2(q) + 0.5;
+    vec3 ray = ray_of(centre);
+    float nearer = (CAM(0xc) + 1.0 - d) / CAM(8);
+    vec3 at = ray / nearer, V = -normalize(ray);
+    float side = N.z >= 0.0 ? 1.0 : -1.0, r = 1.0 / (N.z + side);
+    vec3 T = vec3(N.x * r * N.x * side - 1.0, N.x * r * N.y * side, N.x * side), B = vec3(N.y * r * N.x, N.y * r * N.y - side, N.y);
+    vec3 v = vec3(dot(T, V), dot(B, V), dot(N, V));
+    float nv = max(v.z, 1e-4);
+
+    float scale = P(0x1f8), rough = scale != 0.0 ? clamp(s.w / scale, 0.0, 1.0) : float(s.w > 0.0);
+    uint count = uint((P(0x74) - 2.0) * rough + 2.0), ratio = uint(ceil(full.x / size.x));
+    float radius = texel.x * full.x * (P(0x78) + (P(0x7c) - P(0x78)) * rough);
+    if (radius < texel.y) count = 0;
+    float dark = texelFetch(images[slot(4, 86)], ivec2(0), 0).x * P(0x190), gain = F(4, GAIN, 0);
+
+    uint state = texelFetch(uimages[slot(5, RAYS)], ivec2(p), 0).x;
+    float seen = FAR, sum = 0.0;
+    vec3 light = vec3(0.0);
+    if ((state & 0x20000000u) == 0) {
+        float w = 1.0;
+        if (count == 0) {
+            seen = texelFetch(images[slot(5, HITS)], ivec2(p), 0).x;
+            if (!(seen >= 0.0)) seen = FAR;
+        } else {
+            seen = 0.0;
+            if (good(state)) {
+                Hit h = hit_of(ivec2(p), state, ratio, FAR);
+                seen = min(h.about.x, FAR);
+                float nl = max(dot(N, normalize(h.at - at)), 1e-4);
+                float l = 1.0 + sqrt(a2 * (1.0 - nv * nv) / (nv * nv) + 1.0);
+                if (seen > 0.0) w = l / (l + sqrt(a2 * (1.0 - nl * nl) / (nl * nl) + 1.0) - 1.0);
+            }
+        }
+        vec3 c = texelFetch(images[slot(5, 8)], ivec2(p), 0).xyz * gain;
+        sum = w;
+        light = c * (w / (grey(c) * dark + 1.0));
+    }
+    if (count != 0) {
+        vec2 along = vec2(1.0, 0.0), across = vec2(0.0, 1.0);
+        if ((U(4, PASS, 0x19c) & 1) != 0) {
+#define M(k) F(5, VIEW, 0x160 + 4 * (k))
+#define SEEN(o) ((vec2(M(0) * o.x + M(4) * o.y + M(8) * o.z + M(12), -(M(1) * o.x + M(5) * o.y + M(9) * o.z + M(13))) / (M(3) * o.x + M(7) * o.y + M(11) * o.z + M(15)) * 0.5 + 0.5) * full - centre)
+            vec3 o = at + T;
+            along = normalize(SEEN(o));
+            o = at + B;
+            across = normalize(SEEN(o));
+        }
+        const uint K = 0x915F77F5, C = 0x3C6EF35F;
+        uint z = U(4, PASS, 0x180) * K + C, y = q.y * K + C, x = y * z + q.x * K + C;
+        y += x * z;
+        z += x * y;
+        y ^= y >> 16;
+        z ^= z >> 16;
+        x = (x >> 16 ^ x) + y * z;
+        uint mixed = x * z + y;
+        float turn = float(x & 0xFFFF) * uintBitsToFloat(0x37800000u), each = 1.0 / float(count);
+        float flat_ = dot(at, N), reach = 0.5 * radius * size.y, k = -P(0x198) * nearer * nearer;
+        float sv = sqrt(nv * nv * (1.0 - a2) + a2);
+        for (uint i = 0; i < count && i < 256; i++) {
+            float e = fract((float(i) + 0.5) * each + turn) * 2.0 - 1.0, f = float(bitfieldReverse(i) ^ mixed) * uintBitsToFloat(0x30000000u) - 1.0;
+            // the square made round
+            bool flip = !(abs(e) > abs(f));
+            float big = flip ? f : e, angle = (flip ? e : f) / big * 0.78539819;
+            vec2 o = vec2(cos(angle), sin(angle)) * big;
+            if (flip) o = o.yx;
+            ivec2 to = ivec2((o.x * along + o.y * across) * reach + here);
+            if (any(lessThan(to, ivec2(0))) || any(greaterThanEqual(to, ivec2(size)))) continue;
+            uint theirs = texelFetch(uimages[slot(5, RAYS)], to, 0).x;
+            if (!good(theirs)) continue;
+            Hit h = hit_of(to, theirs, ratio, seen);
+            vec3 L = h.at - at;
+            L *= inversesqrt(dot(L, L));
+            float nl = dot(N, L);
+            if (h.about.y == 0.0) continue;
+            vec3 c = texelFetch(images[slot(5, 8)], to, 0).xyz * gain;
+            if (c == vec3(0.0)) continue;
+            vec3 H = vec3(dot(T, L), dot(B, L), nl) + v;
+            float xy = H.x * H.x + H.y * H.y, zz = max(H.z, 0.0) * max(H.z, 0.0), off = dot(h.from, N) - flat_;
+            float least = max(nl, 1e-4), all = xy + zz, spread = xy + zz * a2, l = grey(c) * dark + 1.0;
+            float under = h.about.y * spread * spread * (sv * least + sqrt(a2 + least * least * (1.0 - a2)) * nv);
+            float part = a2 * all * all * min(least, 1.0) * 0.15915494 * exp2(k * off * off) / (under * l);
+            if (!(part > 0.0)) continue;
+            sum += part * l;
+            light += part * c;
+        }
+    }
+    bool any_ = sum > 0.0;
+    if (any_) {
+        light /= sum;
+        light *= F(4, GAIN, 4) / (1.0 - grey(light) * dark);
+        if (light == vec3(0.0)) light = vec3(uintBitsToFloat(0x3727C5ACu));
+    } else light = vec3(0.0);
+
+    vec3 moved = vec3(0.0);
+    if (seen == FAR) {
+        // nothing hit from here: the first neighbour that did hit something
+        [[dont_unroll]] for (int i = 0; i < 9 && seen == FAR; i++) {
+            if (i == 4) continue;
+            ivec2 to = ivec2(p) + ivec2(i / 3, i % 3) - 1;
+            if ((texelFetch(uimages[slot(5, RAYS)], to, 0).x & 0x20000000u) != 0) continue;
+            float there = texelFetch(images[slot(5, HITS)], to, 0).x;
+            if (there >= 0.0 && there < FAR) {
+                seen = there;
+                moved = motion(texelFetch(uimages[slot(5, MOTION)], to, 0).x);
+            }
+        }
+    } else moved = motion(texelFetch(uimages[slot(5, MOTION)], ivec2(p), 0).x);
+
+#define WANTED(w, x, y) if (w != 0 && (w & 4) == 0) imageStore(stores[slot(5, 9)], ivec2(2 * p + uvec2(x, y)), vec4(light, 0.0))
+    WANTED(wanted.x, 0, 1);
+    WANTED(wanted.y, 1, 1);
+    WANTED(wanted.z, 1, 0);
+    WANTED(wanted.w, 0, 0);
+    imageStore(stores[slot(5, 10)], ivec2(p), vec4(any_ ? -seen : seen, moved));
+}
