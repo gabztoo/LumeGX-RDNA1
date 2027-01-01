@@ -720,3 +720,157 @@ fn bytes(data: &[u8], offset: u64, len: u64) -> Option<&[u8]> {
     let start = usize::try_from(offset).ok()?;
     data.get(start..start.checked_add(usize::try_from(len).ok()?)?)
 }
+
+/// What the console's own machine code needs beside a program's description to run in place on a card of its generation.
+/// (A translation needs none of it, so it has a name of its own: the shader cache's key does not see it.)
+///
+/// ```text
+/// record +0x44  u32 FLOAT_MODE of SPI_SHADER_PGM_RSRC1 (0xC0 in every program of the title: round to nearest even,
+///               32-bit denormals are zeros, 16- and 64-bit ones are kept)
+/// PS     E+0x12c u32 SPI_SHADER_Z_FORMAT, E+0x13c u32 CB_SHADER_MASK (4 bits a target)
+///        E+0x140 u32 where the position is taken: 0 the pixel's middle, 1 its centroid (`SV_Position`'s interpolation
+///               mode says the same of every program of the title); 2 would be the sample, by the register's numbers
+/// ```
+///
+/// 29 compute programs of the title are in no `DXIL` part but in an `ACCC` one, without any bitcode. Nobody asks for them,
+/// and nothing here reads them; so they look:
+///
+/// ```text
+/// +0x00  "FSPX" u32 version (1), u32 sections, u32 size of the part, then per section: u32 kind, u32 offset, u32 size, u32 0
+/// kind 0 u32 x2 (0x4005cf00, 0x6c090102: the same in all), u32 0, u16 threads of a group, u16 1, u32 flags: bit 20 wave32
+///        (else wave64), u32 COMPUTE_PGM_RSRC1 (VGPRs, FLOAT_MODE), u32 COMPUTE_PGM_RSRC2
+/// kind 1 a hash and 16 bytes, not read
+/// kind 6 the code
+/// kind 7 u32 x6, then entries of 32 B: u32 tag, 20 bytes, u32 -1, u32 0. Tag 0x41: an entry of the used-resource table
+///        of a `DXIL` part. Tags 0x42 (the register again) and 0x43 (a hash) are not read
+/// ```
+///
+/// The size of a group by its axes is in `PSV0`. The root signature's parameters (`RTS0`) lie in the user words from 4 on,
+/// in order: a table 1, a descriptor 2.
+#[cfg(feature = "spirv")]
+pub mod console {
+    use super::*;
+    use crate::dxbc::{Container, FourCC};
+
+    const RECORD_FLOAT_MODE: usize = 0x44;
+    const PS_SHADER_MASK: usize = 0x13c;
+    const PS_POSITION: usize = 0x140;
+    /// `SPI_PS_INPUT_ADDR`: weights at the sample, with perspective and without.
+    const AT_SAMPLE: u32 = 1 | 1 << 4;
+    /// The forms an export is kept in, by the number of its `SPI_SHADER_COL_FORMAT`.
+    pub const FORMS: usize = 10;
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct Console {
+        pub program: NativeProgram,
+        pub float_mode: u8,
+        /// Of a pixel program.
+        pub pixel: Option<Pixel>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct Pixel {
+        /// `CB_SHADER_MASK`: the channels written, 4 bits a target.
+        pub shader_mask: u32,
+        pub per_sample: bool,
+        pub exports: Vec<Export>,
+    }
+
+    /// The code that exports to one target, for each format the target may have.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct Export {
+        pub mrt: u8,
+        /// Where it goes in the code, in dwords.
+        pub offset: u32,
+        /// [`FORMS`] of them, all of one length.
+        pub forms: Vec<Vec<u32>>,
+    }
+
+    impl Console {
+        /// The code as the console has it for targets of 32 bits a channel. (Without what
+        /// [`NativeProgram::patched_code`] replaces for single programs: that is for translations.)
+        pub fn code(&self) -> Vec<u8> {
+            let mut code = self.program.code.clone();
+            if let StageIo::Ps { patches, .. } = &self.program.io {
+                for p in patches {
+                    let words = code[4 * p.offset as usize..].chunks_exact_mut(4);
+                    words.zip(&p.code).for_each(|(to, word)| to.copy_from_slice(&word.to_le_bytes()));
+                }
+            }
+            code
+        }
+
+        /// The user words its root signature fills.
+        pub fn user_words(&self) -> u32 {
+            self.program.layout.iter().filter(|r| r.sgprs != 0).map(|r| u32::from(r.user_data) + r.sgprs).max().unwrap_or(0)
+        }
+    }
+
+    /// The program of `stage` in a container.
+    pub fn of(container: &[u8], stage: HwStage) -> Result<Console, ShaderError> {
+        let all = programs(&Container::parse(container)?)?;
+        all.into_iter().find(|p| p.program.stage == stage).ok_or(Malformed("no console program of the stage"))
+    }
+
+    /// Every program of a container: as [`super::native_programs`] of its `DXIL` part.
+    pub fn programs(c: &Container) -> Result<Vec<Console>, ShaderError> {
+        let Some(part) = c.part(FourCC::DXIL).map(|p| p.data) else { return Ok(Vec::new()) };
+        let mut out = Vec::new();
+        let mut all = super::native_programs(part)?.into_iter().peekable();
+        if all.peek().is_none() {
+            return Ok(out);
+        }
+        // (What is read here is in bounds: the programs came out of it.)
+        for at in (0..u32_at(part, XDAT_OFFSET + 4)? as usize).map(|i| XDAT_OFFSET + 12 + 12 * i) {
+            if u32_at(part, at)? != KIND_NATIVE {
+                continue;
+            }
+            let blob = bytes(part, u32_at(part, at + 4)?.into(), u32_at(part, at + 8)?.into()).ok_or(Malformed("XDAT entry out of bounds"))?;
+            let fssm = super::unpack(blob)?;
+            let payload = &fssm[FSSM_HEADER..];
+            for (_, slot) in SLOTS {
+                let start = u64_at(payload, slot)?;
+                if start == ABSENT {
+                    continue;
+                }
+                let program = all.next().ok_or(Malformed("fewer programs than records"))?;
+                let float_mode = u32_at(payload, start as usize + RECORD_FLOAT_MODE)? as u8;
+                let pixel = match &program.io {
+                    StageIo::Ps { .. } => Some(pixel(&payload[(start + RECORD_SIZE) as usize..])?),
+                    _ => None,
+                };
+                out.push(Console { program, float_mode, pixel });
+            }
+        }
+        Ok(out)
+    }
+
+    fn pixel(data: &[u8]) -> Result<Pixel, ShaderError> {
+        let size = u32_at(data, PS_PATCH_SIZE)? as usize;
+        let mut exports = Vec::new();
+        for mrt in 0..MRTS {
+            let at = PS_PATCHES + mrt * PATCH_BYTES;
+            let offset = u32_at(data, at)?;
+            if offset == u32::MAX {
+                continue;
+            }
+            let form = |f: usize| (0..size).map(|i| u32_at(data, at + 4 + 4 * (f * PATCH_SLOT_DWORDS + i))).collect::<Result<Vec<_>, _>>();
+            exports.push(Export { mrt: mrt as u8, offset, forms: (0..FORMS).map(form).collect::<Result<_, _>>()? });
+        }
+        Ok(Pixel { shader_mask: u32_at(data, PS_SHADER_MASK)?, per_sample: u32_at(data, PS_INPUT_ADDR)? & AT_SAMPLE != 0 || u32_at(data, PS_POSITION)? == 2, exports })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::src_hash::canonical;
+
+    /// What is for the Vulkan layer alone changes no translation of D3D12's, so its kept ones stay good.
+    #[test]
+    fn the_shader_caches_key_does_not_see_the_console() {
+        let text = include_str!("native.rs").replace("\r\n", "\n");
+        let (before, rest) = text.split_once("\n/// What the console's own machine code needs").unwrap();
+        assert!(rest.contains("\n#[cfg(feature = \"spirv\")]\npub mod console {"));
+        assert_eq!(canonical(&text).unwrap(), canonical(before).unwrap());
+    }
+}
