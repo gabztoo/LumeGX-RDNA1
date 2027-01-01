@@ -128,7 +128,7 @@ fn costs(s: &State, item: &Item) -> Memory {
         return m;
     }
     let key = opt.def.key;
-    if !matches!(key, "upscaler_mode" | "upscaler" | "frame_generation" | "local_shadow_quality" | "lighting") {
+    if !matches!(key, "upscaler_mode" | "upscaler" | "frame_generation" | "local_shadow_quality") {
         return m;
     }
     let series_s = crate::console::current() == crate::console::Console::SeriesS;
@@ -137,7 +137,7 @@ fn costs(s: &State, item: &Item) -> Memory {
     if shadows && (s.manager.is_none() || matches!(opt.when(s.live), When::Start(_))) {
         return m;
     }
-    if !shadows && key != "lighting" {
+    if !shadows {
         use larp_gpu::{dlss, dlssfg};
         let Some((kind, [rw, rh, w, h])) = dlss::upscaled_picture() else { return m };
         if !upscaler_on(s) || (w, h) != output_size(s) {

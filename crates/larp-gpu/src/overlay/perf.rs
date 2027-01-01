@@ -142,14 +142,14 @@ pub(crate) fn presents() -> u64 {
     PRESENTS.load(Ordering::Relaxed)
 }
 
-/// Pictures shown so far: the presents, and what Intel's or AMD's swap chain shows between them.
+/// Pictures shown so far: the presents, and what Intel's or AMD's swap chain or the Vulkan layer shows between them.
 pub(crate) fn shown_so_far() -> u64 {
-    presents() + crate::xefg::generated() + crate::dlssfg::proxied()
+    presents() + crate::xefg::generated() + crate::dlssfg::proxied() + crate::fsrfg::vulkan::made()
 }
 
 /// Whether frame generation runs now, of whatever kind.
 pub(crate) fn generating() -> bool {
-    crate::dlssfg::generated_each() != 0 || crate::xefg::status().is_some()
+    crate::dlssfg::generated_each() != 0 || crate::xefg::status().is_some() || crate::fsrfg::vulkan::running().is_some()
 }
 
 /// A swap chain present was made.
@@ -170,8 +170,73 @@ pub(crate) fn second(busy_percent: f64, copied_mb: f64) {
 }
 
 pub(crate) use sampler::frame;
+
+/// The light the Vulkan layer draws.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VulkanLight {
+    /// The game's own, its rays traced by the card.
+    Card,
+    /// The game's own, its rays traced by ordinary programs.
+    Shaders,
+    /// The flat fill.
+    Simple,
+    None,
+}
+
+/// What the Vulkan layer knows of what the panel shows; the rows are made of it as of this layer's own figures.
+/// Queried only when the full panel is made anew.
+#[derive(Debug, Clone)]
+pub struct VulkanFigures {
+    pub adapter: String,
+    /// Bytes in use and the budget: of the card's own memory and of the PC's shared with it.
+    pub local: (u64, u64),
+    pub shared: (u64, u64),
+    /// What the layer aims to stay under, of the card's own.
+    pub target: u64,
+    /// The card's memory by what it is for, without what is free in the layer's blocks.
+    pub streamed: u64,
+    pub textures: u64,
+    /// Title memory that lies on the card, and the title's heap the processor writes there.
+    pub title_memory: u64,
+    pub fed_heap: u64,
+    pub ray_tracing: u64,
+    pub bind: u64,
+    pub free: u64,
+    pub light: VulkanLight,
+    /// Ray-tracing structures the title had built so far.
+    pub builds: u64,
+    /// Pipelines made so far, being made, and those with the queued ones.
+    pub pipelines: [u64; 3],
+}
+
+static VULKAN: std::sync::OnceLock<fn() -> Option<VulkanFigures>> = std::sync::OnceLock::new();
+
+/// A frame of the Vulkan layer's: where its figures are asked for, the KiB it copied, and the pipelines being made or
+/// queued with the title in play (else 0).
+pub fn vulkan_frame(figures: fn() -> Option<VulkanFigures>, copied_kib: u64, making: u64) {
+    /// Since when, the frames and the KiB.
+    static COUNTED: std::sync::Mutex<Option<(Instant, u64, u64)>> = std::sync::Mutex::new(None);
+    VULKAN.get_or_init(|| figures);
+    {
+        let mut counted = COUNTED.lock().unwrap_or_else(|e| e.into_inner());
+        let (since, frames, kib) = counted.get_or_insert_with(|| (Instant::now(), 0, 0));
+        (*frames, *kib) = (*frames + 1, *kib + copied_kib);
+        if since.elapsed() >= Duration::from_secs(1) {
+            // (The card's use is the system's word; there is no count of our own.)
+            second(f64::NAN, *kib as f64 * 1024.0 / 1e6 / *frames as f64);
+            *counted = None;
+        }
+    }
+    MAKING.store(making, Ordering::Relaxed);
+    presented();
+    frame();
+}
+
+/// The Vulkan layer's pipelines being made or queued, in play.
+static MAKING: AtomicU64 = AtomicU64::new(0);
+
 #[cfg(test)]
-pub(super) use sampler::{compact, full};
+pub(super) use sampler::{compact, full, full_of, lights};
 
 #[cfg(test)]
 mod ladder_tests {
@@ -246,6 +311,8 @@ mod sampler {
     use super::super::{Band, Panel, Row, Span, Tone, gpu, reader};
     use super::super::reader::{Card, Figures};
     use crate::hostmem::{Place, Pool};
+    use super::{VulkanFigures, VulkanLight};
+    use crate::lighting::Drawn;
     use super::{BUSY, CHANGES, COPIED, Ordering, View, view};
 
     /// The panel's width in characters, enough for "resolution" and a
@@ -267,6 +334,110 @@ mod sampler {
     /// How long after its count last moved ray tracing or the layer's
     /// upscaler counts as running.
     const LIVE: Duration = Duration::from_secs(1);
+
+    /// What the panel shows of the card, the light, the upscaler and the
+    /// pipelines, from the render layer that runs: the rows are the same and
+    /// made the same way for both.
+    pub(in crate::overlay) struct Facts {
+        /// The card's name.
+        card: Option<String>,
+        /// Budget and bytes in use, of the card's own memory and of the PC's shared with it.
+        groups: Option<[[u64; 2]; 2]>,
+        target: u64,
+        /// [`crate::cardmem::full_card`].
+        full: (bool, bool),
+        /// The card's memory by pool, and the free space of the layer's heaps.
+        pools: Vec<(Pool, u64)>,
+        free: u64,
+        light: Drawn,
+        /// The ray-tracing structures built so far, and whether the card can trace.
+        rays: (u64, bool),
+        /// [`crate::dlss::last_upscale`] and [`crate::dlss::told`].
+        upscale: (u64, u32, [u32; 4]),
+        told: u32,
+        /// Made and loaded, being made, and those with the queued ones.
+        pipelines: [u64; 3],
+        anti_lag: Option<(bool, u64)>,
+    }
+
+    impl Facts {
+        /// The layer's that runs.
+        fn now() -> Facts {
+            match super::VULKAN.get() {
+                Some(read) => Facts::of_vulkan(read()),
+                None => Facts::of_host(),
+            }
+        }
+
+        fn of_host() -> Facts {
+            let groups = crate::host::host().and_then(|h| h.video_memory_groups()).map(|g| g.map(|m| [m[0], m[1]]));
+            let held = crate::hostmem::now();
+            let [made, loaded, making, waiting] = crate::pipeline::host_counts();
+            Facts {
+                card: gpu_name().map(str::to_owned),
+                groups,
+                target: crate::cardmem::figures().map(|f| f.target()).or(groups.map(|g| g[0][0])).unwrap_or(0),
+                full: crate::cardmem::full_card(),
+                pools: held.largest(Place::Card),
+                free: held.free[Place::Card as usize],
+                light: crate::lighting::drawn(),
+                rays: crate::rt::activity(),
+                upscale: crate::dlss::last_upscale(),
+                told: crate::dlss::told(),
+                pipelines: [made + loaded, making, waiting],
+                anti_lag: crate::antilag::status(),
+            }
+        }
+
+        /// (The Vulkan layer has the title's own upscaler, FSR and XeSS where they are there, and no Anti-Lag 2.)
+        pub(in crate::overlay) fn of_vulkan(figures: Option<VulkanFigures>) -> Facts {
+            let (told, upscale) = match crate::dlss::told() {
+                crate::dlss::FSR if crate::fsr::ready() => (crate::dlss::FSR, crate::dlss::last_upscale()),
+                crate::dlss::XESS if crate::xess::loaded() => (crate::dlss::XESS, crate::dlss::last_upscale()),
+                crate::dlss::TAA_NATIVE => (crate::dlss::TAA_NATIVE, (0, crate::dlss::TAA_NATIVE, [0; 4])),
+                _ => (crate::dlss::OWN, (0, crate::dlss::OWN, [0; 4])),
+            };
+            let mut facts = Facts {
+                card: None,
+                groups: None,
+                target: 0,
+                full: (false, false),
+                pools: Vec::new(),
+                free: 0,
+                light: Drawn::LeftOut,
+                rays: (0, false),
+                upscale,
+                told,
+                pipelines: [0; 3],
+                anti_lag: None,
+            };
+            let Some(f) = figures else { return facts };
+            facts.card = Some(card_name(&f.adapter));
+            facts.groups = Some([f.local, f.shared].map(|(used, budget)| [budget, used]));
+            facts.target = f.target;
+            facts.pools = [
+                (Pool::Streamed, f.streamed),
+                (Pool::Textures, f.textures),
+                (Pool::Copies, f.title_memory),
+                (Pool::FedHeap, f.fed_heap),
+                (Pool::RayTracing, f.ray_tracing),
+                (Pool::Bind, f.bind),
+            ]
+            .into_iter()
+            .filter(|p| p.1 > 0)
+            .collect();
+            facts.free = f.free;
+            facts.light = match f.light {
+                VulkanLight::Card => Drawn::RaysOfCard,
+                VulkanLight::Shaders => Drawn::RaysOfShaders,
+                VulkanLight::Simple => Drawn::Simple,
+                VulkanLight::None => Drawn::LeftOut,
+            };
+            facts.rays = (f.builds, f.light == VulkanLight::Card);
+            facts.pipelines = f.pipelines;
+            facts
+        }
+    }
 
     /// A count kept elsewhere that grows while something runs, and when
     /// the panel last saw it move.
@@ -364,9 +535,13 @@ mod sampler {
         }
         reader::latest(&mut s.used);
         if s.view == View::Compact {
-            super::super::show_meter(compact(&s.times, rate_shown(&s.presents), s.used.cpu.clone(), card_busy(s.used.card), crate::pipeline::notice::for_the_meter()));
+            let making = match super::VULKAN.get() {
+                Some(_) => crate::pipeline::notice::meter_of(super::MAKING.load(Ordering::Relaxed)),
+                None => crate::pipeline::notice::for_the_meter(),
+            };
+            super::super::show_meter(compact(&s.times, rate_shown(&s.presents), s.used.cpu.clone(), card_busy(s.used.card), making));
         } else {
-            let panel = s.panel(now);
+            let panel = s.panel(now, &Facts::now());
             super::super::show_in_corner(panel);
         }
     }
@@ -416,6 +591,22 @@ mod sampler {
     /// A row of a label at the left and its value at the right.
     fn line(label: &str, value: impl Into<String>, tone: Tone) -> Row {
         pair(label, Tone::Dim, value, tone)
+    }
+
+    /// The row of the light that is drawn. Behind the game's own ray light stands who traces its rays: the shaders, or the
+    /// card and how its ray tracing stands (`rt`, a key). `text`: a key's text.
+    fn light(drawn: Drawn, rt: &'static str, text: impl Fn(&str) -> String) -> Row {
+        let (value, tone) = match drawn {
+            Drawn::RaysOfShaders => (text("perf.light_shaders"), Tone::Rgb(GENERATED)),
+            Drawn::RaysOfCard => {
+                let tone = if rt == "menu.choice.on" { Tone::Rgb(GENERATED) } else { Tone::Dim };
+                (format!("{} (RT {})", text("menu.choice.ray_light"), text(rt)), tone)
+            }
+            Drawn::Simple => (text("menu.choice.simple"), Tone::Value),
+            Drawn::Ours => ("LumeGX".to_owned(), Tone::Value),
+            Drawn::LeftOut => (text("menu.choice.off"), Tone::Dim),
+        };
+        line(&text("perf.light"), value, tone)
     }
 
     /// A row of a processor's or a card's name and its figures: without
@@ -479,9 +670,15 @@ mod sampler {
         if let Some(name) = NAME.get() {
             return Some(name);
         }
-        let name = bare(&crate::host::host()?.adapter_name());
+        let name = card_name(&crate::host::host()?.adapter_name());
+        Some(NAME.get_or_init(|| name))
+    }
+
+    /// A card's name as a driver gives it, as the panel says it.
+    fn card_name(given: &str) -> String {
+        let name = bare(given);
         let name = name.strip_prefix("AMD ").or_else(|| name.strip_prefix("NVIDIA ")).unwrap_or(&name);
-        Some(NAME.get_or_init(|| if name.is_empty() { "GPU".to_owned() } else { name.to_owned() }))
+        if name.is_empty() { "GPU".to_owned() } else { name.to_owned() }
     }
 
     /// The PC's memory: the share in use (percent, as the system gives it),
@@ -622,15 +819,13 @@ mod sampler {
     /// row for each of these of [`ROW_LEAST`] or more, its name in its
     /// colour and its size, with a bar of its share of the same scale
     /// under it; the smaller ones, whatever they are, in one row.
-    fn memory(rows: &mut Vec<Row>, budget: u64, used: u64) {
-        let a = crate::hostmem::now();
-        let mut parts: Vec<(&str, u64, [u8; 3])> =
-            a.largest(Place::Card).into_iter().map(|(p, bytes)| (p.name(), bytes, colour(p))).collect();
-        if a.free[Place::Card as usize] > 0 {
-            parts.push((larp_core::i18n::text("perf.heaps_free"), a.free[Place::Card as usize], FREE));
+    fn memory(rows: &mut Vec<Row>, budget: u64, used: u64, pools: &[(Pool, u64)], free: u64) {
+        let mut parts: Vec<(&str, u64, [u8; 3])> = pools.iter().map(|&(p, bytes)| (p.name(), bytes, colour(p))).collect();
+        if free > 0 {
+            parts.push((larp_core::i18n::text("perf.heaps_free"), free, FREE));
         }
         parts.sort_by_key(|&(_, bytes, _)| std::cmp::Reverse(bytes));
-        let named = a.total(Place::Card);
+        let named: u64 = parts.iter().map(|p| p.1).sum();
         let unnamed = used.saturating_sub(named);
         let scale = budget.max(used).max(named).max(1);
         let share = |bytes: u64| (u128::from(bytes) * u128::from(u16::MAX) / u128::from(scale)) as u16;
@@ -761,7 +956,7 @@ mod sampler {
             }
         }
 
-        fn panel(&mut self, now: Instant) -> Panel {
+        fn panel(&mut self, now: Instant, facts: &Facts) -> Panel {
             // The title's frames: the last second's rate, large, and its
             // frame time; after the rate, in brackets, what the swap chain
             // was given while frame generation runs.
@@ -797,7 +992,7 @@ mod sampler {
             // card with how busy the whole PC keeps it ([`card_busy`]) and
             // its own memory in use; and the time since the start.
             let mut rows = Vec::new();
-            let groups = crate::host::host().and_then(|h| h.video_memory_groups());
+            let groups = facts.groups;
             let busy = card_busy(self.used.card).map_or("-".to_owned(), |b| format!("{b}%"));
             let copied = f32::from_bits(COPIED.load(Ordering::Relaxed));
             let frame_time = if n > 0 { format!("{:.1} ms", sum / n as f32) } else { "-".to_owned() };
@@ -807,7 +1002,7 @@ mod sampler {
                 let total = format!("{:.0} GB RAM", gb(installed));
                 rows.push(pair(&total, Tone::Text, format!("{load}%  {:.1} GB", gb(used)), Tone::Value));
             }
-            if let Some(name) = gpu_name() {
+            if let Some(name) = &facts.card {
                 let figures = [
                     Some(busy.clone()),
                     groups.map(|g| format!("{:.1} GB", gb(g[0][1]))),
@@ -867,12 +1062,11 @@ mod sampler {
             // the card once it is used.
             rows.push(line("RAM", format!("{:.1} GB", gb(crate::host::private_resident())), Tone::Value));
             if let Some(g) = groups {
-                let over = |group: [u64; 4]| if group[1] > group[0] { Tone::Fixed } else { Tone::Value };
-                let target = crate::cardmem::figures().map_or(g[0][0], |f| f.target());
-                rows.push(line("VRAM", format!("{:.1} / {:.1} / {:.1} GB", gb(g[0][1]), gb(target), gb(g[0][0])), over(g[0])));
+                let over = |group: [u64; 2]| if group[1] > group[0] { Tone::Fixed } else { Tone::Value };
+                rows.push(line("VRAM", format!("{:.1} / {:.1} / {:.1} GB", gb(g[0][1]), gb(facts.target), gb(g[0][0])), over(g[0])));
                 // A full card (`crate::cardmem::second`): said under the
                 // figures, with the level the layer took off for it.
-                match crate::cardmem::full_card() {
+                match facts.full {
                     (false, false) => {}
                     (false, true) => rows.push(line("", larp_core::i18n::text("perf.vram_full"), Tone::Fixed)),
                     (true, full) => rows.push(line(
@@ -881,7 +1075,7 @@ mod sampler {
                         if full { Tone::Fixed } else { Tone::Dim },
                     )),
                 }
-                memory(&mut rows, g[0][0], g[0][1]);
+                memory(&mut rows, g[0][0], g[0][1], &facts.pools, facts.free);
                 if g[1][1] >= 1 << 29 {
                     rows.push(line(
                         larp_core::i18n::text("perf.shared"),
@@ -890,34 +1084,34 @@ mod sampler {
                     ));
                 }
             }
-            // Ray tracing: on while the host builds the title's structures
-            // (the title builds its top level every frame while it traces),
-            // idle while host ray tracing is set up but built nothing in the
-            // last second, off without it.
-            let (builds, host_rt) = crate::rt::activity();
-            let (rt, rt_tone) = match (self.rt.live(builds, now), host_rt) {
-                (true, _) => ("menu.choice.on", Tone::Rgb(GENERATED)),
-                (false, true) => ("perf.rt_idle", Tone::Dim),
-                (false, false) => ("menu.choice.off", Tone::Dim),
+            // The light, and who traces its rays ([`light`]): the card while it builds the title's structures (the title
+            // builds its top level every frame while it traces), idle where it built nothing in the last second, off where
+            // its ray tracing could not be set up.
+            let (builds, host_rt) = facts.rays;
+            let rt = match (self.rt.live(builds, now), host_rt) {
+                (true, _) => "menu.choice.on",
+                (false, true) => "perf.rt_idle",
+                (false, false) => "menu.choice.off",
             };
-            rows.push(line("RT", larp_core::i18n::text(rt), rt_tone));
+            rows.push(light(facts.light, rt, |key| larp_core::i18n::text(key).to_owned()));
             // The upscaler: while the title's upscaler dispatches reached
             // the layer in the last second, the one of the last (FSR with
             // the version AMD's runtime runs), its mode and its render and
             // output size; else the title's own, or, dim, the one the title
             // was last told (it upscales nothing now).
-            let (dispatches, kind, [rw, rh, ow, oh]) = crate::dlss::last_upscale();
+            let (dispatches, kind, [rw, rh, ow, oh]) = facts.upscale;
             let upscaling = self.upscales.live(dispatches, now);
             let named = |kind: u32| match kind {
                 crate::dlss::DLSS => "DLSS".to_owned(),
                 crate::dlss::FSR => fsr(crate::fsr::version()),
                 crate::dlss::XESS => "XeSS".to_owned(),
+                crate::dlss::TAA_NATIVE => "TAA (Native)".to_owned(),
                 _ => larp_core::i18n::text("perf.title_own").to_owned(),
             };
-            let told = crate::dlss::told();
+            let told = facts.told;
             let (upscaler, upscaler_tone) = match told {
                 _ if upscaling => (named(kind), Tone::Rgb(GENERATED)),
-                crate::dlss::OWN => (named(told), Tone::Value),
+                crate::dlss::OWN | crate::dlss::TAA_NATIVE => (named(told), Tone::Value),
                 _ => (named(told), Tone::Dim),
             };
             rows.push(line(larp_core::i18n::text("perf.upscaler"), upscaler, upscaler_tone));
@@ -939,6 +1133,8 @@ mod sampler {
                     let (v, shown) = crate::xefg::status().unwrap_or_default();
                     (format!("XeSS {v} {shown}x"), Tone::Rgb(GENERATED))
                 }
+                // (Of FSR 3.1, whose generator counts its versions from 1.)
+                _ if crate::fsrfg::vulkan::running().is_some() => (format!("FSR 3 ({}) 2x", crate::fsrfg::vulkan::running().unwrap_or_default()), Tone::Rgb(GENERATED)),
                 _ if crate::xefg::presents() => ("XeSS (waiting)".to_owned(), Tone::Dim),
                 Some(crate::dlssfg::Generator::Dlss) if each > 0 => (format!("DLSS {}x", each + 1), Tone::Rgb(GENERATED)),
                 Some(crate::dlssfg::Generator::Mvfg) if each > 0 => (format!("MVFG {}", crate::dlssfg::times()), Tone::Rgb(GENERATED)),
@@ -966,7 +1162,7 @@ mod sampler {
                 rows.push(line(larp_core::i18n::text("perf.late_start"), format!("{:.0} ms", held.as_secs_f64() * 1e3), Tone::Value));
             }
             // AMD Anti-Lag 2: on with the frames it paced, paused while frame generation runs.
-            match crate::antilag::status() {
+            match facts.anti_lag {
                 Some((true, paced)) => {
                     rows.push(line("ANTI-LAG 2", format!("{} ({paced})", larp_core::i18n::text("menu.choice.on")), Tone::Value))
                 }
@@ -976,8 +1172,8 @@ mod sampler {
             // Host pipelines made and loaded so far; and, while any is being
             // made, those being made now and those queued behind them (the
             // queue's count holds both).
-            let [made, loaded, making, waiting] = crate::pipeline::host_counts();
-            rows.push(line(larp_core::i18n::text("perf.pipelines"), format!("{}", made + loaded), Tone::Value));
+            let [made, making, waiting] = facts.pipelines;
+            rows.push(line(larp_core::i18n::text("perf.pipelines"), made.to_string(), Tone::Value));
             if waiting > 0 {
                 let queued = waiting.saturating_sub(making);
                 rows.push(line(
@@ -994,20 +1190,82 @@ mod sampler {
     /// use, for a picture of it.
     #[cfg(test)]
     pub(in crate::overlay) fn full(times: VecDeque<f32>, cpu: Row, card: Option<u8>) -> Panel {
+        full_of(times, cpu, card, &Facts::of_host())
+    }
+
+    #[cfg(test)]
+    pub(in crate::overlay) fn full_of(times: VecDeque<f32>, cpu: Row, card: Option<u8>, facts: &Facts) -> Panel {
         let now = Instant::now();
         let mut s = Sampler::new(0, View::Full, now, Figures { cpu: Some(cpu), card: Card::Use(card) });
         s.minute.clone_from(&times);
         s.times = times;
-        s.panel(now)
+        s.panel(now, facts)
+    }
+
+    /// The light's row in the language that is set, for a picture of each.
+    #[cfg(test)]
+    pub(in crate::overlay) fn lights() -> Panel {
+        let of = |drawn, rt| light(drawn, rt, |key| larp_core::i18n::text(key).to_owned());
+        let rows = vec![
+            of(Drawn::RaysOfShaders, "menu.choice.off"),
+            of(Drawn::RaysOfCard, "menu.choice.on"),
+            of(Drawn::RaysOfCard, "perf.rt_idle"),
+            of(Drawn::Simple, "menu.choice.off"),
+        ];
+        Panel { columns: COLUMNS, rows }
     }
 
     #[cfg(test)]
     mod tests {
         use super::super::super::{cpu, gpu};
-        use super::{COMPACT_COLUMNS, COMPACT_GRAPH, Card, bare, card_busy, compact, fit, fsr, mode_key, presents_a_second};
+        use super::{COLUMNS, COMPACT_COLUMNS, COMPACT_GRAPH, Card, Pool, bare, card_busy, compact, fit, fsr, light, mode_key, presents_a_second};
+        use crate::lighting::Drawn;
         use super::super::super::{Band, Tone};
         use std::collections::VecDeque;
         use std::time::{Duration, Instant};
+
+        /// Each row's first text, or what stands in its place.
+        fn rows_of(panel: &super::Panel) -> Vec<String> {
+            panel.rows.iter().map(|r| r.spans.first().map_or(format!("{:?}", std::mem::discriminant(&r.band)), |s| s.text.clone())).collect()
+        }
+
+        /// Of the same figures both render layers' panels are the same, row for row.
+        #[test]
+        fn both_layers_make_the_same_panel() {
+            const GB: u64 = 1 << 30;
+            let vulkan = super::super::VulkanFigures {
+                adapter: "AMD Radeon RX 5700 XT".into(), local: (6 * GB, 7 * GB), shared: (GB, 16 * GB), target: 6 * GB,
+                streamed: 2 * GB, textures: GB, title_memory: GB, fed_heap: GB / 2, ray_tracing: GB / 4, bind: GB / 8, free: GB / 16,
+                light: super::super::VulkanLight::Shaders, builds: 0, pipelines: [812, 3, 40],
+            };
+            let host = super::Facts {
+                card: Some("Radeon RX 5700 XT".into()),
+                groups: Some([[7 * GB, 6 * GB], [16 * GB, GB]]),
+                target: 6 * GB,
+                full: (false, false),
+                pools: vec![(Pool::Streamed, 2 * GB), (Pool::Textures, GB), (Pool::Copies, GB), (Pool::FedHeap, GB / 2), (Pool::RayTracing, GB / 4), (Pool::Bind, GB / 8)],
+                free: GB / 16,
+                light: Drawn::RaysOfShaders,
+                rays: (0, false),
+                upscale: (0, crate::dlss::OWN, [0; 4]),
+                told: crate::dlss::OWN,
+                pipelines: [812, 3, 40],
+                anti_lag: None,
+            };
+            let times: VecDeque<f32> = (0..300).map(|i| if i % 50 == 0 { 40.0 } else { 16.7 }).collect();
+            let of = |facts: &super::Facts| super::full_of(times.clone(), cpu::row(Some(40), &[40; 6], 6), Some(99), facts);
+            let (a, b) = (of(&host), of(&super::Facts::of_vulkan(Some(vulkan))));
+            // (The card's use is of the whole process, and another test may tell it between the two.)
+            let rows = |p| rows_of(p).into_iter().filter(|r| r != "GPU").collect::<Vec<_>>();
+            let (a_rows, b_rows) = (rows(&a), rows(&b));
+            assert_eq!(a_rows, b_rows);
+            for key in ["perf.light", "perf.upscaler", "perf.frame_gen", "perf.shared", "perf.pipelines", "perf.compiling"] {
+                assert!(b_rows.iter().any(|r| r == larp_core::i18n::text(key)), "{key}: {b_rows:?}");
+            }
+            // (The memory of the PC and of this process move between the two.)
+            let fixed = |p: &super::Panel| p.rows[p.rows.iter().position(|r| r.spans.first().is_some_and(|s| s.text == "VRAM")).unwrap()..].to_vec();
+            assert_eq!(fixed(&a), fixed(&b));
+        }
 
         #[test]
         fn the_compact_meter_is_the_rate_a_short_graph_the_processor_and_the_card() {
@@ -1116,6 +1374,44 @@ mod sampler {
             // 0.6 is none of the settings' modes; the full size is native.
             assert_eq!(mode_key(1152, 1920), None);
             assert_eq!(mode_key(1920, 1920), Some("menu.choice.native"));
+        }
+
+        /// A text of a language's own file.
+        fn text_of(language: &str) -> impl Fn(&str) -> String {
+            let path = format!("{}/../../locales/{language}.json", env!("CARGO_MANIFEST_DIR"));
+            let all = std::fs::read_to_string(path).expect("the catalog");
+            let language = language.to_owned();
+            move |key| {
+                let line = all.lines().find(|l| l.contains(&format!("\"{key}\""))).unwrap_or_else(|| panic!("{language}: {key}"));
+                line.split('"').nth(3).expect("a text").to_owned()
+            }
+        }
+
+        /// The light's row says each light in every language, whole, and no two of them alike.
+        #[test]
+        fn the_lights_row_fits_in_every_language() {
+            for (language, _) in larp_core::i18n::languages() {
+                let mut said = std::collections::BTreeSet::new();
+                for (drawn, rt) in [
+                    (Drawn::RaysOfShaders, "menu.choice.off"),
+                    (Drawn::RaysOfCard, "menu.choice.on"),
+                    (Drawn::RaysOfCard, "perf.rt_idle"),
+                    (Drawn::RaysOfCard, "menu.choice.off"),
+                    (Drawn::Simple, "menu.choice.off"),
+                    (Drawn::Ours, "menu.choice.off"),
+                    (Drawn::LeftOut, "menu.choice.off"),
+                ] {
+                    let text = text_of(language);
+                    let row = light(drawn, rt, &text);
+                    assert_eq!(row.spans[0].text, text("perf.light"), "{language}: the name is cut");
+                    let width = larp_core::i18n::display_width(&row.spans[1].text);
+                    assert_eq!(usize::from(row.spans[1].column) + width, usize::from(COLUMNS), "{language}");
+                    said.insert(row.spans[1].text.clone());
+                }
+                assert_eq!(said.len(), 7, "{language}: {said:?}");
+            }
+            let row = light(Drawn::RaysOfShaders, "menu.choice.off", text_of("en"));
+            assert_eq!((row.spans[1].text.as_str(), row.spans[1].tone), ("ray traced (shaders)", Tone::Rgb(super::GENERATED)));
         }
 
         #[test]
