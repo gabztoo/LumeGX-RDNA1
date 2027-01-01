@@ -110,7 +110,7 @@ const F_CURVE: u32 = 65536;
 const F_CROSS: u32 = 131_072;
 const F_PANES: u32 = 524_288;
 const F_ROAD: u32 = 2_097_152;
-const F_LATE: u32 = 8_388_608;
+const F_LATE: u32 = 16_777_216;
 
 /// The rules turned off for comparing, as the shader's flag bits: `LARP_MVFG_OFF`, names separated by commas
 /// (nogap, noedge, noshade, nocore, noboth, nofringe, nopath, nostill, nosharp, noexact, noflick, nowide, nowheel, and nocamera, [`camera_on`]), and `mvflip` for vectors that point the other way.

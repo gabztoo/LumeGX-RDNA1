@@ -260,7 +260,33 @@ fn pick_generator(asked: u32, can: impl Fn(Generator) -> bool) -> Generator {
 }
 
 fn chosen() -> Generator {
-    pick_generator(ASKED_GENERATOR.load(Relaxed), can)
+    // (The Vulkan layer has FSR's alone, whichever a run with D3D12 was given.)
+    if on_vulkan() { Generator::Fsr } else { pick_generator(ASKED_GENERATOR.load(Relaxed), can) }
+}
+
+/// Whether the run is on the Vulkan layer, which shows the pictures itself ([`crate::fsrfg::vulkan`]).
+pub fn on_vulkan() -> bool {
+    crate::ffx::vulkan().is_some()
+}
+
+/// [`prepare`] for the Vulkan layer: whether FSR's library is `found` there, or why not. No other generator runs on it.
+pub fn found_on_vulkan(found: Result<(), String>) {
+    for generator in Generator::ALL {
+        let _ = OFFERED[generator.index()].set(match generator {
+            Generator::Fsr => found.clone().map(|()| FSR_MOST),
+            _ => Err("not on Vulkan yet".to_owned()),
+        });
+    }
+}
+
+/// Whether the Vulkan layer is to generate now: the setting asks for it, and the layer's upscaler gives it its inputs.
+pub fn asked_on_vulkan() -> bool {
+    wanted().1 != 0 && crate::dlss::on()
+}
+
+/// The Vulkan layer makes no more pictures in this run.
+pub fn gave_up_on_vulkan(why: &str) {
+    give_up(Generator::Fsr, format_args!("{why}"));
 }
 
 /// The generator that generates when frames are asked for, and the most
@@ -745,7 +771,8 @@ pub fn status() -> String {
     }
     let rate = rate_of(generator);
     let count = rate.map_or(asked.min(most), Rate::most);
-    let mut said = if (running(), generated_each()) != (Some(generator), count) {
+    let runs = if on_vulkan() { crate::fsrfg::vulkan::running().is_some() } else { (running(), generated_each()) == (Some(generator), count) };
+    let mut said = if !runs {
         larp_core::i18n::format("status.fg_next_present", &[&generator.name()])
     } else {
         match generator {
@@ -783,6 +810,9 @@ pub fn status() -> String {
 /// named for the last context made, else the newest it offers, which it
 /// makes unless told otherwise.
 fn fsr_version() -> String {
+    if let Some(version) = crate::fsrfg::vulkan::running() {
+        return version;
+    }
     held(&FSR_RUNS).clone().unwrap_or_else(|| {
         FSR_VERSIONS.get().and_then(|v| v.first()).map_or_else(|| "?".to_owned(), |v| format!("{v} (offered)"))
     })
@@ -887,7 +917,8 @@ pub(crate) fn offer_for_test() {
 /// does not wait for ever for a thread that shows a picture and may itself
 /// stand still. After [`RESET_WAIT`] the next present turns it off (the hold).
 pub(crate) fn frame_reset() {
-    if asked() == 0 {
+    // (On the Vulkan layer the next upscaled frame says what is new.)
+    if asked() == 0 || on_vulkan() {
         return;
     }
     let turn = keep().turn(RESETS_SEEN.fetch_add(1, Relaxed));
@@ -1057,6 +1088,13 @@ static CAMERA_SOURCE: OnceLock<fn() -> Option<Camera>> = OnceLock::new();
 /// upscaler dispatch. Without one no frame is generated.
 pub fn set_camera_source(source: fn() -> Option<Camera>) {
     let _ = CAMERA_SOURCE.set(source);
+}
+
+/// The title's camera now (right, up, forward, position), if it is the one of an upscaler dispatch that names these
+/// planes and this field of view.
+pub(crate) fn camera_axes(planes: [f32; 2], fov: f32, depth_inverted: bool) -> Option<[[f32; 3]; 4]> {
+    let camera = CAMERA_SOURCE.get().and_then(|read| read())?;
+    Some(View::told(&camera, planes, fov, depth_inverted)?.axes())
 }
 
 /// Asks each generator whether it is there, and keeps the answers for
@@ -1502,6 +1540,11 @@ impl View {
     /// one and at right angles, and its projection the one the dispatch
     /// names.
     fn of(camera: &Camera, inputs: &Inputs) -> Option<View> {
+        View::told(camera, inputs.planes, inputs.fov, inputs.depth_inverted)
+    }
+
+    /// The same for a dispatch that named these planes and this field of view.
+    fn told(camera: &Camera, planes: [f32; 2], told_fov: f32, depth_inverted: bool) -> Option<View> {
         let m = camera.matrix;
         let axis = |i: usize| [f64::from(m[i][0]), f64::from(m[i][1]), f64::from(m[i][2])];
         let (right, up, back, at) = (axis(0), axis(1), axis(2), axis(3));
@@ -1524,9 +1567,9 @@ impl View {
             return None;
         }
         // The dispatch's planes and field of view come from this record.
-        let (least, most) = (f64::from(inputs.planes[0].min(inputs.planes[1])), f64::from(inputs.planes[0].max(inputs.planes[1])));
+        let (least, most) = (f64::from(planes[0].min(planes[1])), f64::from(planes[0].max(planes[1])));
         let close = |a: f64, b: f64| (a - b).abs() <= 1e-3 * a.abs().max(b.abs());
-        if !(close(near, least) && close(far, most) && close(fov, f64::from(inputs.fov))) {
+        if !(close(near, least) && close(far, most) && close(fov, f64::from(told_fov))) {
             return None;
         }
         let to_world = [
@@ -1545,7 +1588,7 @@ impl View {
         // The camera looks down its negative third axis; depth runs from 0
         // at the near plane to 1 at the far one, or the other way round.
         let (sx, sy) = (1.0 / ((fov / 2.0).tan() * aspect), 1.0 / (fov / 2.0).tan());
-        let (a, b) = if inputs.depth_inverted {
+        let (a, b) = if depth_inverted {
             (near / (far - near), near * far / (far - near))
         } else {
             (far / (near - far), near * far / (near - far))

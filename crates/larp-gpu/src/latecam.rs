@@ -108,7 +108,7 @@ impl Given {
 
 static GIVEN: Mutex<Option<Given>> = Mutex::new(None);
 /// Reads the mouse's counts not yet given to the title; none while the mouse does not turn the title's camera.
-static WAITING: OnceLock<fn() -> Option<(i32, i32)>> = OnceLock::new();
+static WAITING: OnceLock<fn() -> Option<[f64; 2]>> = OnceLock::new();
 
 /// The mouse's motion lately: when, and its counts.
 static MOVED: Mutex<VecDeque<(u64, i32, i32)>> = Mutex::new(VecDeque::new());
@@ -154,7 +154,7 @@ pub fn moved(dx: i32, dy: i32) {
 
 /// Sets what reads the mouse's counts that no camera has been given yet: `None` where the title's camera is not the mouse's
 /// to turn (a cutscene's or a script's, a menu, the weapon wheel).
-pub fn set_waiting(read: fn() -> Option<(i32, i32)>) {
+pub fn set_waiting(read: fn() -> Option<[f64; 2]>) {
     let _ = WAITING.set(read);
 }
 
@@ -186,8 +186,8 @@ struct Mouse {
 
 impl Mouse {
     fn read() -> Mouse {
-        let waiting = WAITING.get().map_or(Some((0, 0)), |read| read());
-        let (dx, dy) = waiting.unwrap_or((0, 0));
+        let waiting = WAITING.get().map_or(Some([0.0; 2]), |read| read());
+        let [dx, dy] = waiting.unwrap_or([0.0; 2]);
         if waiting.is_none() {
             // (What it does now no camera is ever given.)
             held(&MOVED).clear();
@@ -201,7 +201,7 @@ impl Mouse {
             taken: by.map_or(0, |b| b.1),
             free: waiting.is_some(),
             given: by.map(|b| b.0),
-            all: [all[0] + f64::from(dx) * each[0], all[1] + f64::from(dy) * each[1]],
+            all: [all[0] + dx * each[0], all[1] + dy * each[1]],
             lately: held(&MOVED).iter().map(|&(at, dx, dy)| (at, [f64::from(dx) * each[0], f64::from(dy) * each[1]])).collect(),
         }
     }
