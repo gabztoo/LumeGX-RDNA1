@@ -1,12 +1,13 @@
 //! Shows a present's pictures in their time, on a thread of its own.
-//! The title hands them over and goes on, waiting only for a free swapchain image.
+//! The title hands them over and goes on; it waits only where too many frames are still to be shown ([`Paced::room`]).
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use lgx_vk::present::Ticket;
+use ash::vk;
+use lgx_vk::present::{Picture, Screen};
 use lgx_vk::submit::Timeline;
 
 /// Frames further apart than this have no rhythm: a loading screen, a hitch.
@@ -15,6 +16,8 @@ const APART: Duration = Duration::from_millis(150);
 const LONGEST: Duration = Duration::from_millis(80);
 /// How long the card may take for a present's work before its pictures go out all the same.
 const PATIENCE_NS: u64 = 2_000_000_000;
+/// Frames handed over and not begun to be shown, at the most: the card still makes one or two.
+const WAITING: usize = 2;
 /// Shown pictures between two lines in the log.
 const REPORT: usize = 2400;
 
@@ -40,7 +43,7 @@ impl Rhythm {
 
 /// One present's pictures, in the order they are shown, and the point at which the card has made them.
 struct Frame {
-    pictures: Vec<(Ticket, f32)>,
+    pictures: Vec<(Arc<Picture>, f32)>,
     start: f32,
     point: u64,
 }
@@ -59,6 +62,8 @@ struct Shared {
     /// The swapchain no longer fits its window.
     stale: AtomicBool,
     timeline: Arc<Timeline>,
+    /// On the swapchain as it is now; none while it is made again, or where it could not be.
+    screen: Mutex<Option<Screen>>,
 }
 
 impl Shared {
@@ -88,8 +93,13 @@ impl Shared {
         next.is_some_and(|point| self.timeline.completed() >= point)
     }
 
-    fn show(&self, ticket: &Ticket) {
-        if !ticket.show().is_ok_and(|fits| fits) {
+    fn show(&self, picture: &Picture, point: u64) {
+        let shown = match self.screen.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            Some(screen) => screen.show(picture, (self.timeline.sem, point)),
+            None => Ok(false),
+        };
+        // (No image came free in time: this one is not shown.)
+        if !matches!(shown, Ok(true) | Err(lgx_vk::Error::Vk(vk::Result::TIMEOUT | vk::Result::NOT_READY))) {
             self.stale.store(true, Ordering::Release);
         }
     }
@@ -100,7 +110,7 @@ impl Shared {
             self.timeline.wait(frame.point, PATIENCE_NS);
             let done = Instant::now();
             let usual = rhythm.done(done);
-            for (ticket, moment, delay) in order(frame.pictures, frame.start, usual) {
+            for (picture, moment, delay) in order(frame.pictures, frame.start, usual) {
                 let until = done + delay;
                 while let Some(left) = until.checked_duration_since(Instant::now()).filter(|l| !l.is_zero()) {
                     if self.pressed() {
@@ -109,7 +119,7 @@ impl Shared {
                     }
                     std::thread::sleep(left.min(Duration::from_millis(1)));
                 }
-                self.show(&ticket);
+                self.show(&picture, frame.point);
                 told.shown(Instant::now(), moment < 1.0);
             }
         }
@@ -118,8 +128,12 @@ impl Shared {
 
 /// The time of each picture from the card's completion of the frame.
 fn order<T>(pictures: Vec<(T, f32)>, start: f32, usual: Duration) -> impl Iterator<Item = (T, f32, Duration)> {
-    pictures.into_iter().map(move |(ticket, moment)| (ticket, moment, usual.mul_f32(moment - start)))
+    pictures.into_iter().map(move |(picture, moment)| (picture, moment, usual.mul_f32(moment - start)))
 }
+
+/// Every picture shown, for the test of the whole presenter.
+#[cfg(test)]
+pub(super) static SHOWN: Mutex<Vec<(Instant, bool)>> = Mutex::new(Vec::new());
 
 /// What the log says of how evenly the pictures come.
 #[derive(Default)]
@@ -132,6 +146,8 @@ struct Gaps {
 
 impl Gaps {
     fn shown(&mut self, at: Instant, generated: bool) {
+        #[cfg(test)]
+        SHOWN.lock().unwrap().push((at, generated));
         if let Some(last) = self.last.replace(at) {
             self.ms.push((at - last).as_secs_f32() * 1e3);
         }
@@ -155,7 +171,7 @@ pub(super) struct Paced {
 
 impl Paced {
     pub(super) fn new(timeline: Arc<Timeline>) -> Option<Paced> {
-        let shared = Arc::new(Shared { line: Mutex::default(), told: Condvar::new(), stale: AtomicBool::new(false), timeline });
+        let shared = Arc::new(Shared { line: Mutex::default(), told: Condvar::new(), stale: AtomicBool::new(false), timeline, screen: Mutex::new(None) });
         let its = shared.clone();
         let thread = std::thread::Builder::new()
             .name("lgx shown pictures".to_owned())
@@ -170,7 +186,18 @@ impl Paced {
         Some(Paced { shared, thread: Some(thread) })
     }
 
-    pub(super) fn show(&self, pictures: Vec<(Ticket, f32)>, start: f32, point: u64) {
+    /// Shows on `screen` from now on. Behind [`Paced::drain`]; with `None` nothing of the swapchain is kept.
+    pub(super) fn on(&self, screen: Option<Screen>) {
+        *self.shared.screen.lock().unwrap_or_else(|e| e.into_inner()) = screen;
+    }
+
+    /// Waits until another frame may be handed over, at most `patience`.
+    pub(super) fn room(&self, patience: Duration) {
+        let line = self.shared.line();
+        drop(self.shared.told.wait_timeout_while(line, patience, |line| line.frames.len() >= WAITING));
+    }
+
+    pub(super) fn show(&self, pictures: Vec<(Arc<Picture>, f32)>, start: f32, point: u64) {
         self.shared.line().frames.push_back(Frame { pictures, start, point });
         self.shared.told.notify_all();
     }

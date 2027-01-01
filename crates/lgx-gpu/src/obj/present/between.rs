@@ -159,6 +159,13 @@ pub(super) fn taken() -> Option<Given> {
     held(&SUBMITTED).take().filter(|_| on())
 }
 
+#[cfg(test)]
+impl Given {
+    pub(super) fn of(depth: Arc<CardImage>, vectors: Arc<CardImage>) -> Given {
+        Given { depth, vectors, told: Arc::new(()), reset: false }
+    }
+}
+
 /// What a present does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Step {

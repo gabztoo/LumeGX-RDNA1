@@ -3,8 +3,7 @@
 use crate::submit::{SemOp, image_barrier};
 use crate::{Device, Error, Result};
 use ash::vk;
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
 
 /// Nanoseconds a present waits for an image.
 const PATIENCE: u64 = 100_000_000;
@@ -45,32 +44,117 @@ pub struct Swapchain {
     next: usize,
     /// Images beside the usual ones ([`Swapchain::hold_more`]).
     more: u32,
-    /// Held around each use of the swapchain once images are shown by another thread ([`Ticket`]).
-    used: Arc<Mutex<()>>,
 }
 
-/// A drawn image to be shown, by whichever thread: [`Ticket::show`]. The swapchain is not made again and not dropped before.
-pub struct Ticket {
+/// A picture in card memory, of a swapchain's format and size ([`Swapchain::picture`]), drawn now and shown later.
+pub struct Picture {
     dev: Arc<Device>,
-    chain: vk::SwapchainKHR,
-    index: u32,
-    rendered: vk::Semaphore,
-    used: Arc<Mutex<()>>,
+    pub image: vk::Image,
+    memory: vk::DeviceMemory,
+    pub view: vk::ImageView,
+    format: vk::Format,
+    extent: vk::Extent2D,
 }
 
-impl Ticket {
-    /// As [`Swapchain::present`].
-    pub fn show(&self) -> Result<bool> {
-        let (waits, chains, idx) = ([self.rendered], [self.chain], [self.index]);
-        let pi = vk::PresentInfoKHR::default().wait_semaphores(&waits).swapchains(&chains).image_indices(&idx);
-        let _one = self.used.lock().unwrap_or_else(|e| e.into_inner());
-        let q = self.dev.gfx.raw.lock().unwrap_or_else(|e| e.into_inner());
-        // SAFETY: an image of the live swapchain, acquired and drawn; the swapchain and the queue are held.
-        match unsafe { self.dev.swapchain.queue_present(*q, &pi) } {
-            Ok(suboptimal) => Ok(!suboptimal),
-            Err(e) => Err(e.into()),
+impl Drop for Picture {
+    fn drop(&mut self) {
+        // SAFETY: ours; whoever has it lets it go once the card is done with it.
+        unsafe {
+            self.dev.raw.destroy_image_view(self.view, None);
+            self.dev.raw.destroy_image(self.image, None);
+            if self.memory != vk::DeviceMemory::null() {
+                crate::ledger::free(&self.dev.raw, self.memory);
+            }
         }
     }
+}
+
+/// Shows [`Picture`]s on a swapchain from a thread of its own, one after another. Each takes its image of the swapchain only
+/// when it is shown: Mesa's driver has no more than two out at a time on Windows, and they are shown in the order of its own
+/// (`wsi_win32_acquire_next_image`). On [`Device::shows`] where the window takes pictures from it, so that none waits for the
+/// title's next frame.
+///
+/// While there is one the swapchain is not used by others; it goes before the swapchain is made again.
+pub struct Screen {
+    dev: Arc<Device>,
+    apart: bool,
+    chain: vk::SwapchainKHR,
+    images: Vec<vk::Image>,
+    acquired: Vec<vk::Semaphore>,
+    rendered: Vec<vk::Semaphore>,
+    next: usize,
+    extent: vk::Extent2D,
+    pool: vk::CommandPool,
+    cb: vk::CommandBuffer,
+    done: vk::Fence,
+}
+
+// SAFETY: Vulkan handles, used by the one thread that has it.
+unsafe impl Send for Screen {}
+
+impl Screen {
+    /// Shows `picture` (GENERAL layout), made by the card once `made` has reached its value. Behind it the card is done with
+    /// the picture. Ok(false): the swapchain is to be made again.
+    pub fn show(&mut self, picture: &Picture, made: (vk::Semaphore, u64)) -> Result<bool> {
+        use vk::{AccessFlags2 as A, ImageLayout as L, PipelineStageFlags2 as S};
+        let d = &self.dev.raw;
+        let queue = self.dev.shows.as_ref().filter(|_| self.apart).unwrap_or(&self.dev.gfx);
+        let acquired = self.acquired[self.next % self.acquired.len()];
+        // SAFETY: the live swapchain, which this thread alone uses, and objects of ours the card is done with.
+        unsafe {
+            let (index, _) = self.dev.swapchain.acquire_next_image(self.chain, PATIENCE, acquired, vk::Fence::null())?;
+            self.next += 1;
+            let (to, rendered) = (self.images[index as usize], self.rendered[index as usize]);
+            d.begin_command_buffer(self.cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))?;
+            let colour = vk::ImageAspectFlags::COLOR;
+            image_barrier(d, self.cb, to, colour, (L::UNDEFINED, S::ALL_COMMANDS, A::NONE), (L::TRANSFER_DST_OPTIMAL, S::ALL_COMMANDS, A::TRANSFER_WRITE));
+            let layers = vk::ImageSubresourceLayers { aspect_mask: colour, mip_level: 0, base_array_layer: 0, layer_count: 1 };
+            let extent = vk::Extent3D { width: self.extent.width, height: self.extent.height, depth: 1 };
+            let copy = vk::ImageCopy { src_subresource: layers, dst_subresource: layers, extent, ..Default::default() };
+            d.cmd_copy_image(self.cb, picture.image, L::GENERAL, to, L::TRANSFER_DST_OPTIMAL, &[copy]);
+            image_barrier(d, self.cb, to, colour, (L::TRANSFER_DST_OPTIMAL, S::ALL_COMMANDS, A::TRANSFER_WRITE), (L::PRESENT_SRC_KHR, S::ALL_COMMANDS, A::NONE));
+            d.end_command_buffer(self.cb)?;
+            let at = |sem| vk::SemaphoreSubmitInfo::default().semaphore(sem).stage_mask(S::ALL_COMMANDS);
+            let (cbs, waits, signals) = ([vk::CommandBufferSubmitInfo::default().command_buffer(self.cb)], [at(acquired), at(made.0).value(made.1)], [at(rendered)]);
+            let submit = vk::SubmitInfo2::default().command_buffer_infos(&cbs).wait_semaphore_infos(&waits).signal_semaphore_infos(&signals);
+            let shown = {
+                let q = queue.raw.lock().unwrap_or_else(|e| e.into_inner());
+                d.queue_submit2(*q, &[submit], self.done)?;
+                self.present(*q, index)
+            };
+            d.wait_for_fences(&[self.done], true, u64::MAX)?;
+            d.reset_fences(&[self.done])?;
+            shown
+        }
+    }
+
+    /// # Safety
+    /// `index` is drawn, and the queue held.
+    unsafe fn present(&self, queue: vk::Queue, index: u32) -> Result<bool> {
+        // SAFETY: as the caller says.
+        unsafe { show(&self.dev, queue, self.chain, index, self.rendered[index as usize]) }
+    }
+}
+
+impl Drop for Screen {
+    fn drop(&mut self) {
+        // SAFETY: ours; the card is done with the last picture shown.
+        unsafe {
+            self.dev.raw.destroy_fence(self.done, None);
+            self.dev.raw.destroy_command_pool(self.pool, None);
+        }
+    }
+}
+
+/// Ok(false): suboptimal.
+///
+/// # Safety
+/// An image of the live swapchain, acquired and drawn; the swapchain and the queue are held.
+unsafe fn show(dev: &Device, queue: vk::Queue, chain: vk::SwapchainKHR, index: u32, rendered: vk::Semaphore) -> Result<bool> {
+    let (waits, chains, idx) = ([rendered], [chain], [index]);
+    let pi = vk::PresentInfoKHR::default().wait_semaphores(&waits).swapchains(&chains).image_indices(&idx);
+    // SAFETY: as the caller says.
+    unsafe { dev.swapchain.queue_present(queue, &pi) }.map(|suboptimal| !suboptimal).map_err(Into::into)
 }
 
 /// An image to draw this frame.
@@ -119,7 +203,6 @@ impl Swapchain {
             rendered: Vec::new(),
             next: 0,
             more: 0,
-            used: Arc::default(),
         };
         s.recreate(size)?;
         Ok(s)
@@ -231,30 +314,64 @@ impl Swapchain {
         Ok(self.backbuffer(index, sem))
     }
 
-    /// As [`Swapchain::acquire`] while another thread shows images ([`Ticket`]), which it is let do between the tries.
-    pub fn acquire_beside(&mut self, patience: Duration) -> Result<Backbuffer> {
-        let sem = self.acquired[self.next % self.acquired.len()];
-        let from = Instant::now();
-        loop {
-            let got = {
-                let _one = self.used.lock().unwrap_or_else(|e| e.into_inner());
-                // SAFETY: the live swapchain, held; a semaphore no acquire waits with.
-                unsafe { self.dev.swapchain.acquire_next_image(self.raw, 0, sem, vk::Fence::null()) }
+    /// What shows pictures on it from another thread.
+    pub fn screen(&self) -> Result<Screen> {
+        let (dev, d) = (self.dev.clone(), &self.dev.raw);
+        // SAFETY: plain calls and creation on the live device.
+        unsafe {
+            let takes = |family| dev.surface.get_physical_device_surface_support(dev.pd, family, self.surface).unwrap_or(false);
+            let apart = dev.shows.as_ref().filter(|q| takes(q.family));
+            let family = apart.unwrap_or(&dev.gfx).family;
+            let pool = d.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None)?;
+            let mut made = Screen {
+                apart: apart.is_some(),
+                chain: self.raw,
+                images: self.images.clone(),
+                acquired: self.acquired.clone(),
+                rendered: self.rendered.clone(),
+                next: self.next,
+                extent: self.extent,
+                pool,
+                cb: vk::CommandBuffer::null(),
+                done: vk::Fence::null(),
+                dev: dev.clone(),
             };
-            match got {
-                Ok((index, _)) => {
-                    self.next += 1;
-                    return Ok(self.backbuffer(index, sem));
-                }
-                Err(vk::Result::NOT_READY | vk::Result::TIMEOUT) if from.elapsed() < patience => std::thread::sleep(Duration::from_micros(300)),
-                Err(e) => return Err(e.into()),
-            }
+            made.cb = d.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1))?[0];
+            made.done = d.create_fence(&vk::FenceCreateInfo::default(), None)?;
+            tracing::info!(own_queue = made.apart, "lgx: pictures are shown from a thread of their own");
+            Ok(made)
         }
     }
 
-    /// What shows `bb` after its rendered semaphore.
-    pub fn ticket(&self, bb: &Backbuffer) -> Ticket {
-        Ticket { dev: self.dev.clone(), chain: self.raw, index: bb.index, rendered: bb.rendered.sem, used: self.used.clone() }
+    /// A picture for [`Screen::show`], with nothing in it.
+    pub fn picture(&self) -> Result<Picture> {
+        let (dev, d) = (&self.dev, &self.dev.raw);
+        let (format, extent) = (self.format.format, self.extent);
+        let mut made = Picture { dev: dev.clone(), image: vk::Image::null(), memory: vk::DeviceMemory::null(), view: vk::ImageView::null(), format, extent };
+        let families: Vec<u32> = std::iter::once(dev.gfx.family).chain(dev.shows.as_ref().map(|q| q.family)).collect();
+        let usage = vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC;
+        let size = vk::Extent3D { width: extent.width, height: extent.height, depth: 1 };
+        let mut ci = vk::ImageCreateInfo::default().image_type(vk::ImageType::TYPE_2D).format(format).extent(size).mip_levels(1).array_layers(1).samples(vk::SampleCountFlags::TYPE_1).usage(usage);
+        if families.len() > 1 {
+            ci = ci.sharing_mode(vk::SharingMode::CONCURRENT).queue_family_indices(&families);
+        }
+        // SAFETY: a live device; what was made before a failure goes with `made`.
+        unsafe {
+            made.image = d.create_image(&ci, None)?;
+            let req = d.get_image_memory_requirements(made.image);
+            let ty = dev.mem_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL).ok_or(Error::NoMemoryType)?;
+            let info = vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(ty);
+            made.memory = crate::ledger::allocate(d, &dev.mem_props, &info, crate::ledger::Owner::Images)?;
+            d.bind_image_memory(made.image, made.memory, 0)?;
+            let range = vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 };
+            made.view = d.create_image_view(&vk::ImageViewCreateInfo::default().image(made.image).view_type(vk::ImageViewType::TYPE_2D).format(format).subresource_range(range), None)?;
+        }
+        Ok(made)
+    }
+
+    /// Whether `picture` is as [`Swapchain::picture`] makes them now.
+    pub fn takes(&self, picture: &Picture) -> bool {
+        (picture.format, picture.extent) == (self.format.format, self.extent)
     }
 
     fn backbuffer(&self, index: u32, sem: vk::Semaphore) -> Backbuffer {
@@ -270,15 +387,17 @@ impl Swapchain {
 
     /// Presents `bb` after its rendered semaphore. Ok(false): suboptimal, recreate soon.
     pub fn present(&self, bb: &Backbuffer) -> Result<bool> {
-        self.ticket(bb).show()
+        let q = self.dev.gfx.raw.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: an image of ours, acquired and drawn; the queue is held.
+        unsafe { show(&self.dev, *q, self.raw, bb.index, bb.rendered.sem) }
     }
 
-    /// Records the transition of a backbuffer from undefined to `layout` (the frame's writes follow).
-    pub fn begin_image(&self, cb: vk::CommandBuffer, bb: &Backbuffer, layout: vk::ImageLayout) {
+    /// Records the transition of a backbuffer, or a [`Picture`], from undefined to `layout` (the frame's writes follow).
+    pub fn begin_image(&self, cb: vk::CommandBuffer, image: vk::Image, layout: vk::ImageLayout) {
         image_barrier(
             &self.dev.raw,
             cb,
-            bb.image,
+            image,
             vk::ImageAspectFlags::COLOR,
             (vk::ImageLayout::UNDEFINED, vk::PipelineStageFlags2::ALL_COMMANDS, vk::AccessFlags2::NONE),
             (layout, vk::PipelineStageFlags2::ALL_COMMANDS, vk::AccessFlags2::MEMORY_WRITE),
