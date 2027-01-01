@@ -30,7 +30,7 @@ developer or publisher.
 | **[Controls, Mouse & Keyboard, DualSense & Mods](docs/controls-and-input.md)** | Raw Input mouse capture, default PC GTA keys, custom [`controls.example.ini`](docs/controls.example.ini), native DualSense USB/BT, `mods\` loader |
 | **[Community FAQ (Q&A)](docs/faq.md)** | Why RAM/FPS is better (UMA), Ray Tracing & resolution defaults, 5–10 min 8 GB crash fix, Profile Inspector `victory.exe` mistake, building from source |
 | **[CLI & Environment Variables Reference](docs/environment-variables.md)** | Every `larp.exe` command and `LARP_*` environment switch, the RDNA 1 ones included |
-| **[RDNative (experimental driver)](docs/rdnative.md)** | A separate closed-source program for RX 5000 cards that the launcher can download: getting it, turning it off, removing it |
+| **[RDNative Graphics API (experimental)](docs/rdnative.md)** | A separate closed-source program for RX 5000 cards that the launcher can download: getting it, turning it off, removing it |
 | **[RX 5700 XT GPU hang log](docs/rx5700xt-records-hang.md)** | The 18 runs that found and fixed the `DXGI_ERROR_DEVICE_HUNG` in draws of mesh records |
 | **[Mesh records cost on the RX 5700 XT](docs/plano-2026-12-08-mesh-records.md)** (pt-BR) | Measured runs play23–play40: where the frame's time goes and what each change gave |
 | **[Old Wolf v0.3.3 review](docs/oldwolf-v0.3.3-review.md)** | What an RX 580 fork of VIctory fixed, and what of it applies here |

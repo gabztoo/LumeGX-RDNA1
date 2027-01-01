@@ -15,25 +15,36 @@
 
 mod cachesize;
 mod community;
+mod configs;
+mod gear;
 mod keptcopy;
 mod lab;
 mod notes;
 mod deps;
 mod drivers;
+mod finder;
 mod gamefiles;
 mod paths;
+mod pccheck;
+mod pcfacts;
 mod play;
 mod profiles;
+mod ratings;
 mod rdnative;
 mod services;
+mod summary;
 mod support;
-mod settings; mod settings_check;
+mod sky; mod paint; mod sky_texts; mod coast; mod cyber_noir; mod icy; mod live; mod alive;
+mod scene_gl;
+mod settings; mod settings_check; mod shared;
 mod steam;
 mod steam_art;
 mod steam_page;
 mod system;
 mod launcher_audio;
+mod letters;
 mod texts;
+mod rtl;
 mod ui;
 mod update; mod recovery;
 mod waiter;
@@ -42,7 +53,10 @@ fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let lang = args.iter().position(|a| a == "--lang").and_then(|i| args.get(i + 1)).cloned();
     let page = args.iter().position(|a| a == "--page").and_then(|i| args.get(i + 1)).and_then(|p| p.parse::<usize>().ok());
+    // (Launchers up to this one ask for page 5 after an update, where the updates once were: now they are on Game.)
+    let page = page.map(|p| if p == 5 && args.iter().any(|a| a == ui::UPDATED) { 0 } else { p });
     let mut root = paths::Root::find();
+    shared::go_by(&root.dir);
     if args.iter().any(|a| a == "--dry-run") {
         std::process::exit(dry_run(&root));
     }
@@ -75,24 +89,34 @@ fn main() -> eframe::Result<()> {
     if let Some(layer) = &root.layer {
         rdnative::after_run(layer, rdnative::data().as_deref());
     }
+    if root.packaged {
+        shared::lay_down(&root.dir);
+    }
     let play_first = args.iter().any(|a| a == steam::PLAY);
     if play_first && let Some(code) = play_now(&root) {
         std::process::exit(code);
     }
-    // The window's scale (the button beside the language) is put back as the window is made,
+    // The window's scale (under Tools) is put back as the window is made,
     // at its size for it: no jump at start.
-    let zoom: f32 = if std::fs::read_to_string(root.dir.join("LumeVista.zoom")).is_ok_and(|s| s.trim() == "125") { 1.25 } else { 1.0 };
+    let zoom = std::fs::read_to_string(root.dir.join("LumeVista.zoom")).ok().and_then(|s| s.trim().parse::<u32>().ok());
+    let zoom = zoom.map_or(1., |z| z.clamp(ui::SCALE_LEAST, ui::SCALE_MOST) as f32 / 100.);
+    // The window is see-through where nothing is drawn: rounded, it stands inside a margin its
+    // shadow falls in.
+    let margin = 2. * ui::MARGIN;
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
-            .with_inner_size([1160. * zoom, 736. * zoom])
+            // 16:10.
+            .with_inner_size([(1440. + margin) * zoom, (900. + margin) * zoom])
             .with_decorations(false)
-            .with_min_inner_size([900.0, 560.0])
-            .with_title("LumeGX  •  Vista")
+            .with_transparent(true)
+            // (Under this the side panel, folded to its icons, and a page beside it no longer fit.)
+            .with_min_inner_size([(960.0 + margin) * zoom.min(1.), (560.0 + margin) * zoom.min(1.)])
+            .with_title("LumeGX")
             .with_icon(std::sync::Arc::new(ui::window_icon())),
         centered: true,
         ..Default::default()
     };
-    let left = root.layer.clone();
+    let dir = root.dir.clone();
     let closed = eframe::run_native(
         "LumeGX",
         options,
@@ -101,18 +125,38 @@ fn main() -> eframe::Result<()> {
             lumegx_hero::fonts::install_wordmark(&cc.egui_ctx);
             ui::style(&cc.egui_ctx);
             cc.egui_ctx.set_zoom_factor(zoom);
+            // (Ctrl with + and - is the launcher's own, which keeps the scale and sizes the window.)
+            cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
             let mut app = ui::App::new(root, lang, page);
             app.play_first = play_first;
+            app.see_through();
             app.updated(args.iter().any(|a| a == ui::UPDATED));
             app.say_recovered(recovered);
             Ok(Box::new(app))
         }),
     );
-    if let Some(layer) = &left {
+    // (As the folder is now: `larp.exe` may have been put back meanwhile.)
+    if let Some(layer) = &paths::Root::at(&dir).layer {
         rdnative::stop(&layer.bin);
     }
     waiter::leave();
+    if closed.is_err() {
+        no_window();
+    }
     closed
+}
+
+/// The window could not be made: Windows has no driver for the graphics card (its own basic one is too old for
+/// egui). Without a word the launcher would only seem not to start, on the very PC that has something to fix.
+fn no_window() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONWARNING, MB_OK, MessageBoxW};
+    let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    let (text, title) = (
+        wide("LumeGX could not open its window.\n\nThe graphics card's driver is missing or not working. Install the newest one from AMD, NVIDIA or Intel, restart the PC and start LumeGX again."),
+        wide("LumeGX"),
+    );
+    // SAFETY: both texts end in a zero and live until the call returns.
+    unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), MB_OK | MB_ICONWARNING) };
 }
 
 /// Fills the game's page in Steam while `on` says so and no newer process asks for it. Where one
@@ -167,8 +211,9 @@ fn play_now(root: &paths::Root) -> Option<i32> {
         rdnative::put_away(&layer.bin);
         return None;
     }
-    // (Where the game's files cannot be written the window says so first.)
-    let game = play::start(&mut s, layer, play::Go::default());
+    // (Where the game's files cannot be written the window says so first. The preset in use goes by the card, which takes
+    // seconds to read: the log says that it is not known.)
+    let game = play::start(&mut s, layer, play::Go::default(), None);
     // What the game's files hold now is kept with the choices.
     let _ = play::keep(&mut s, &mut on_disk, &root.ini());
     let game = std::cell::RefCell::new(game.ok()?);
@@ -243,7 +288,7 @@ fn update_now(root: &paths::Root) -> i32 {
         }
     };
     println!("installed {}, latest {}", root.version, release.version_text());
-    if !update::newer_stable(&root.version, release.version) {
+    if !release.newer(&root.version) {
         if release.version_text() != root.version || !recovery::damaged(root) {
             println!("up to date");
             return 0;
@@ -252,7 +297,7 @@ fn update_now(root: &paths::Root) -> i32 {
     }
     let progress: update::Progress = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
     match update::install(root, &release, &progress) {
-        Ok(()) => {
+        Ok(_) => {
             println!("updated to {}", release.version_text());
             0
         }

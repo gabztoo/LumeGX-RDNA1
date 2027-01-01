@@ -48,6 +48,10 @@ pub struct Snapshot {
     pub local: String,
     pub items: Vec<Item>,
     pub missed: u32,
+    /// The forks' branches found to have nothing of their own (as `Item::fingerprint`): not
+    /// compared again while neither they nor `main` move.
+    #[serde(default)]
+    pub level: HashSet<String>,
 }
 pub fn safe(url: &str) -> bool {
     url.starts_with("https://github.com/")
@@ -264,13 +268,13 @@ fn collect_forks(
     main: &str,
     common: &HashSet<String>,
     previous: &Snapshot,
-) -> Result<(Vec<Item>, u32)> {
+) -> Result<(Vec<Item>, u32, HashSet<String>)> {
     ensure!(valid_sha(main), "base");
-    let mut repos = list(&format!("{ORIGINAL}/forks?sort=newest&per_page=6"))?;
-    // Keep the lab branch visible even when it falls off the recent forks page.
-    repos.retain(|r|!field(&r["full_name"]).eq_ignore_ascii_case("SonicRaT/LumeGX-RDNA1"));
-    repos.insert(0,serde_json::json!({"full_name":"SonicRaT/LumeGX-RDNA1"}));
+    // The newest forks only. (One was once added by name for the Lab; that repository is gone,
+    // and asking for it failed every time, so every refresh was told of as partial.)
+    let repos = list(&format!("{ORIGINAL}/forks?sort=newest&per_page=6"))?;
     let mut missed = 0;
+    let mut level = HashSet::new();
     let mut changes = Vec::new();
     let mut compared = 0;
     for repo in repos {
@@ -309,8 +313,12 @@ fn collect_forks(
                 changes.push(record.clone());
                 continue;
             }
+            if previous.level.contains(&key) {
+                level.insert(key);
+                continue;
+            }
+            // Left for the next refresh, which goes on from here: not a miss to tell of.
             if compared >= 9 {
-                missed += 1;
                 if let Some(c) = cached {
                     changes.push(c.clone());
                 }
@@ -326,6 +334,7 @@ fn collect_forks(
             };
             let count = diff["ahead_by"].as_u64().unwrap_or(0);
             if count == 0 {
+                level.insert(key);
                 continue;
             }
             let Some(commits) = diff["commits"].as_array() else {
@@ -362,13 +371,14 @@ fn collect_forks(
             });
         }
     }
-    Ok((changes, missed))
+    Ok((changes, missed, level))
 }
 pub fn fetch() -> Result<Snapshot> {
     let previous = Snapshot::load();
     let mut items = Vec::new();
     let mut missed = 0;
-    let releases = list(&format!("{ORIGINAL}/releases?per_page=12"));
+    let mut level = previous.level.clone();
+    let releases = list(&format!("{ORIGINAL}/releases?per_page=30"));
     let commits = list(&format!("{ORIGINAL}/commits?per_page=50"));
     let issues = list(&format!(
         "{ORIGINAL}/issues?state=all&sort=updated&per_page=60"
@@ -396,7 +406,8 @@ pub fn fetch() -> Result<Snapshot> {
             row.stamp = field(&v["published_at"]).into();
             let body = field(&v["body"]);
             let part = body.split("## English").last().unwrap_or(body);
-            row.body = clean(part.split("### What improved").last().unwrap_or(part), 2500);
+            // Whole, and as it is written: its headings and lists are drawn as such.
+            row.body = part.split("### What improved").last().unwrap_or(part).trim().chars().take(16000).collect();
             row.gpu = gpu(&row.body);
             items.push(row);
         }
@@ -430,8 +441,9 @@ pub fn fetch() -> Result<Snapshot> {
         }
         let main = history.first().map(|v| field(&v["sha"])).unwrap_or("");
         match collect_forks(main, &common, &previous) {
-            Ok((forks, n)) => {
+            Ok((forks, n, same)) => {
                 missed += n;
+                level = same;
                 items.extend(forks);
             }
             Err(_) => {
@@ -481,6 +493,7 @@ pub fn fetch() -> Result<Snapshot> {
         local: paths::stamp_now(),
         items,
         missed,
+        level,
     };
     data.save()?;
     Ok(data)

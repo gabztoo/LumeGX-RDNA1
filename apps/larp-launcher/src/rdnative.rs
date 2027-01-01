@@ -406,6 +406,7 @@ fn is(file: &Path, hash: &str) -> bool {
 }
 
 /// All of it gone: its settings, logs and shaders in `data` ([`data`]) and the shaders in `shared` ([`shared`]) too.
+/// (But for its logs in LumeGX's own `logs`: [`drop_logs`], once they are not to be shared any more.)
 pub fn remove(layer: &Layer, data: Option<&Path>, shared: Option<&Path>) -> Result<()> {
     let bin = &layer.bin;
     ensure!(put_away(bin), "RDNative is in use: close the game first");
@@ -425,7 +426,6 @@ pub fn remove(layer: &Layer, data: Option<&Path>, shared: Option<&Path>) -> Resu
         // (Only if nothing else is in it.)
         let _ = std::fs::remove_dir(shared);
     }
-    drop_logs(&layer.home.join("logs"), false);
     Ok(())
 }
 
@@ -836,9 +836,13 @@ fn run_for(mut cmd: std::process::Command, time: Duration) -> Option<(i32, Strin
 
 // ---- the choice ----
 
+pub fn requested(s: &Settings) -> bool {
+    OFFERED && s.on("rdnative") && s.on("rdnative_agreed")
+}
+
 /// Whether the next start uses it: offered, chosen, its caution accepted, and here.
 pub fn on(s: &Settings, layer: Option<&Layer>) -> bool {
-    OFFERED && s.on("rdnative") && s.on("rdnative_agreed") && layer.is_some_and(|l| installed(&l.bin).is_some())
+    requested(s) && layer.is_some_and(|l| installed(&l.bin).is_some())
 }
 
 /// The variables among the player's own that do not count beside it, as they were set.
@@ -1309,6 +1313,8 @@ pub(crate) mod tests {
         remove(&l, Some(&data), Some(&shared)).unwrap();
         assert!(beside(&l.bin).is_empty() && !l.bin.join(FOLDER).exists() && !data.exists());
         assert!(!shared.join("cache").exists() && shared.join("theirs.txt").exists(), "its cache there and nothing else");
+        assert_eq!(std::fs::read_dir(d.join("logs")).unwrap().count(), 4, "its logs may be to be shared yet");
+        drop_logs(&d.join("logs"), false);
         assert_eq!(std::fs::read_dir(d.join("logs")).unwrap().count(), 1, "its logs go, the game's stay");
         std::fs::remove_file(shared.join("theirs.txt")).unwrap();
         remove(&l, Some(&data), Some(&shared)).unwrap();

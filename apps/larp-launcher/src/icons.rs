@@ -18,11 +18,40 @@ enum Ink {
 }
 use Ink::{InkArc, InkBox, InkDot, InkLine, InkRing};
 
+/// A cup (an achievement) and a padlock (a secret one).
+const CUP: &str = "\u{ed15}";
+const LOCK: &str = "\u{e72e}";
+/// A branch (the presets, fine-tuning) and hills (how far is drawn): of this set alone.
+const BRANCH: &str = "\u{f1a0}";
+const HILLS: &str = "\u{f1a1}";
+/// A memory module, and a spark (what fits this PC best).
+const MEMORY: &str = "\u{f1c0}";
+const SPARK: &str = "\u{f1c1}";
+/// A flask (what is for testers).
+const FLASK: &str = "\u{f1a2}";
+/// A screen with a pulse on it (this PC and how it does: a tower's or a laptop's alike).
+const PULSE: &str = "\u{f1a3}";
+
+/// A drop (the car's paint).
+const DROP_OF_PAINT: &str = "\u{f1fc}";
+
+/// A page that opens outside: what is to open in the browser has it after its words ([`web`]).
+const WEB: &str = "\u{e8a7}";
+
 fn icon_ink(glyph: char) -> Option<&'static [Ink]> {
     Some(match glyph {
+        '\u{e8a7}' => &[InkLine(&[(10.5, 5.5), (5., 5.5), (5., 19.), (18.5, 19.), (18.5, 13.5)], false), InkLine(&[(14., 4.5), (19.5, 4.5), (19.5, 10.)], false), InkLine(&[(11.5, 12.5), (19.5, 4.5)], false)],
+        '\u{f1fc}' => &[InkArc(12., 14.4, 6.1, -36., 216.), InkLine(&[(7.07, 10.8), (12., 3.4), (16.93, 10.8)], false), InkArc(12., 14.4, 3., 80., 165.)],
+        '\u{f1a3}' => &[
+            InkBox(2.5, 4., 19., 13., 2.2),
+            InkLine(&[(5.8, 10.8), (8.8, 10.8), (10.6, 7.4), (13.4, 13.8), (15.2, 10.8), (18.2, 10.8)], false),
+            InkLine(&[(8.5, 20.6), (15.5, 20.6)], false),
+        ],
         // Chevrons, arrows, window buttons.
         '\u{e70d}' => &[InkLine(&[(6., 9.5), (12., 15.5), (18., 9.5)], false)],
+        '\u{e70e}' => &[InkLine(&[(6., 15.), (12., 9.), (18., 15.)], false)],
         '\u{e76c}' => &[InkLine(&[(9.5, 6.), (15.5, 12.), (9.5, 18.)], false)],
+        '\u{e76b}' => &[InkLine(&[(14.5, 6.), (8.5, 12.), (14.5, 18.)], false)],
         '\u{e72a}' => &[InkLine(&[(4.5, 12.), (19., 12.)], false), InkLine(&[(13., 6.), (19., 12.), (13., 18.)], false)],
         '\u{e74a}' => &[
             InkLine(&[(8., 20.), (8., 4.5)], false),
@@ -32,6 +61,8 @@ fn icon_ink(glyph: char) -> Option<&'static [Ink]> {
         ],
         '\u{e73e}' => &[InkLine(&[(5., 12.5), (10., 17.5), (19., 7.)], false)],
         '\u{e8bb}' => &[InkLine(&[(6.5, 6.5), (17.5, 17.5)], false), InkLine(&[(17.5, 6.5), (6.5, 17.5)], false)],
+        '\u{e710}' => &[InkLine(&[(12., 4.5), (12., 19.5)], false), InkLine(&[(4.5, 12.), (19.5, 12.)], false)],
+        '\u{e711}' => &[InkLine(&[(6., 6.), (18., 18.)], false), InkLine(&[(18., 6.), (6., 18.)], false)],
         '\u{e921}' => &[InkLine(&[(6., 12.), (18., 12.)], false)],
         '\u{e922}' => &[InkBox(6., 6., 12., 12., 2.)],
         '\u{e923}' => &[InkBox(5., 9., 10., 10., 2.), InkLine(&[(9., 6.5), (9.5, 5.), (19., 5.), (19., 14.5), (17.5, 15.)], false)],
@@ -90,7 +121,54 @@ fn icon_ink(glyph: char) -> Option<&'static [Ink]> {
             InkLine(&[(12., 2.5), (12., 6.)], false),
             InkLine(&[(18., 6.5), (19.5, 5.)], false),
         ],
+        '\u{ed15}' => &[
+            InkLine(&[(7., 3.5), (17., 3.5), (17., 9.), (15.6, 12.4), (12., 14.), (8.4, 12.4), (7., 9.)], true),
+            InkLine(&[(7., 5.5), (3.5, 5.5), (3.8, 8.6), (7.4, 10.8)], false),
+            InkLine(&[(17., 5.5), (20.5, 5.5), (20.2, 8.6), (16.6, 10.8)], false),
+            InkLine(&[(12., 14.), (12., 20.)], false),
+            InkLine(&[(8., 20.5), (16., 20.5)], false),
+        ],
+        '\u{e72e}' => &[InkBox(5., 10.5, 14., 10., 2.), InkLine(&[(8., 10.5), (8., 7.5)], false), InkArc(12., 7.5, 4., 180., 360.), InkLine(&[(16., 7.5), (16., 10.5)], false), InkDot(12., 15.5, 1.3)],
+        '\u{e718}' => &[
+            InkLine(&[(8.5, 3.5), (15.5, 3.5)], false),
+            InkLine(&[(9.5, 3.5), (9.5, 10.), (6.5, 14.), (17.5, 14.), (14.5, 10.), (14.5, 3.5)], false),
+            InkLine(&[(12., 14.), (12., 21.)], false),
+        ],
+        '\u{f1a0}' => &[
+            InkRing(6.5, 5.5, 2.4),
+            InkRing(6.5, 18.5, 2.4),
+            InkRing(17.5, 7.5, 2.4),
+            InkLine(&[(6.5, 8.), (6.5, 16.)], false),
+            InkLine(&[(17.5, 10.), (17.2, 11.8), (15.8, 13.), (9., 13.6), (7., 14.6), (6.5, 16.)], false),
+        ],
         // Things.
+        '\u{e7c4}' => &[InkBox(3., 4.5, 18., 15., 2.), InkLine(&[(3., 9.), (21., 9.)], false)],
+        '\u{f1a1}' => &[InkLine(&[(2.5, 19.), (9., 8.5), (12.5, 14.), (15., 10.8), (21.5, 19.)], true), InkRing(17.5, 5.5, 1.7)],
+        '\u{f1a2}' => &[
+            InkLine(&[(9., 3.5), (15., 3.5)], false),
+            InkLine(&[(10., 3.5), (10., 9.5), (4.8, 18.5), (6., 20.5), (18., 20.5), (19.2, 18.5), (14., 9.5), (14., 3.5)], false),
+            InkLine(&[(7.4, 14.5), (16.6, 14.5)], false),
+        ],
+        '\u{e8fd}' => &[
+            InkDot(4.5, 6.5, 1.3),
+            InkDot(4.5, 12., 1.3),
+            InkDot(4.5, 17.5, 1.3),
+            InkLine(&[(9., 6.5), (20., 6.5)], false),
+            InkLine(&[(9., 12.), (20., 12.)], false),
+            InkLine(&[(9., 17.5), (20., 17.5)], false),
+        ],
+        '\u{e716}' => &[
+            InkRing(9., 8., 3.4),
+            InkArc(9., 20.5, 6.5, 180., 360.),
+            InkArc(15.8, 8., 3.2, -100., 100.),
+            InkArc(15.5, 20.5, 6.3, -72., 0.),
+        ],
+        '\u{e804}' => &[
+            InkLine(&[(3., 16.5), (3., 12.), (5.5, 11.), (8., 7.), (15.5, 7.), (18.5, 11.), (21., 12.), (21., 16.5)], true),
+            InkLine(&[(5.5, 11.), (18.5, 11.)], false),
+            InkRing(7.5, 17., 1.9),
+            InkRing(16.5, 17., 1.9),
+        ],
         '\u{e74d}' => &[
             InkLine(&[(4., 6.5), (20., 6.5)], false),
             InkLine(&[(9., 6.5), (9.5, 3.5), (14.5, 3.5), (15., 6.5)], false),
@@ -98,6 +176,8 @@ fn icon_ink(glyph: char) -> Option<&'static [Ink]> {
             InkLine(&[(10., 10.5), (10., 16.5)], false),
             InkLine(&[(14., 10.5), (14., 16.5)], false),
         ],
+        // A pencil.
+        '\u{e70f}' => &[InkLine(&[(4.5, 19.5), (5.5, 15.), (16., 4.5), (19.5, 8.), (9., 18.5)], true), InkLine(&[(13.5, 7.), (17., 10.5)], false)],
         '\u{e74e}' => &[
             InkBox(3.5, 3.5, 17., 17., 2.5),
             InkLine(&[(7.5, 3.5), (7.5, 8.5), (15., 8.5), (15., 3.5)], false),
@@ -113,10 +193,16 @@ fn icon_ink(glyph: char) -> Option<&'static [Ink]> {
             InkLine(&[(8., 14.), (16., 14.)], false),
         ],
         '\u{e962}' => &[InkBox(6.5, 3., 11., 18., 5.5), InkLine(&[(12., 6.5), (12., 10.)], false)],
+        // A speaker with its waves; and muted, the same one with a cross in their place.
         '\u{e767}' => &[
-            InkLine(&[(4., 9.5), (8., 9.5), (13., 5.), (13., 19.), (8., 14.5), (4., 14.5)], true),
-            InkArc(13., 12., 4., -40., 40.),
-            InkArc(13., 12., 7.5, -45., 45.),
+            InkLine(&[(4.6, 9.2), (7.4, 9.2), (8.3, 8.9), (11.6, 5.9), (12.3, 5.7), (12.8, 6.2), (13., 6.9), (13., 17.1), (12.8, 17.8), (12.3, 18.3), (11.6, 18.1), (8.3, 15.1), (7.4, 14.8), (4.6, 14.8), (3.8, 14.5), (3.5, 13.7), (3.5, 10.3), (3.8, 9.5)], true),
+            InkArc(12.6, 12., 4.2, -42., 42.),
+            InkArc(12.6, 12., 7.9, -46., 46.),
+        ],
+        '\u{e74f}' => &[
+            InkLine(&[(4.6, 9.2), (7.4, 9.2), (8.3, 8.9), (11.6, 5.9), (12.3, 5.7), (12.8, 6.2), (13., 6.9), (13., 17.1), (12.8, 17.8), (12.3, 18.3), (11.6, 18.1), (8.3, 15.1), (7.4, 14.8), (4.6, 14.8), (3.8, 14.5), (3.5, 13.7), (3.5, 10.3), (3.8, 9.5)], true),
+            InkLine(&[(16.6, 9.7), (21.2, 14.3)], false),
+            InkLine(&[(21.2, 9.7), (16.6, 14.3)], false),
         ],
         '\u{e774}' => &[
             InkRing(12., 12., 9.),
@@ -188,11 +274,15 @@ fn icon_ink(glyph: char) -> Option<&'static [Ink]> {
             InkLine(&[(7., 7.2), (7., 16.8)], false),
             InkLine(&[(17., 8.2), (17., 10.), (15.5, 12.), (9., 14.5), (7.5, 16.)], false),
         ],
+        // Components: a box.
+        '\u{e7b8}' => &[InkLine(&[(12., 3.), (20., 7.5), (20., 16.5), (12., 21.), (4., 16.5), (4., 7.5)], true), InkLine(&[(4., 7.5), (12., 12.), (20., 7.5)], false), InkLine(&[(12., 12.), (12., 21.)], false)],
         '\u{e8b7}' => &[InkLine(&[(3., 6.), (9.5, 6.), (11.5, 8.5), (21., 8.5), (21., 19.), (3., 19.)], true)],
         '\u{e8bd}' => &[
             InkLine(&[(6., 4.), (18., 4.), (21., 7.), (21., 14.), (18., 17.), (11., 17.), (7., 20.5), (7., 17.), (6., 17.), (3., 14.), (3., 7.)], true),
         ],
         '\u{e943}' => &[InkLine(&[(8., 6.5), (2.5, 12.), (8., 17.5)], false), InkLine(&[(16., 6.5), (21.5, 12.), (16., 17.5)], false), InkLine(&[(13.5, 4.5), (10.5, 19.5)], false)],
+        // A disk.
+        '\u{eda2}' => &[InkBox(3., 7., 18., 10., 2.), InkLine(&[(6.5, 13.5), (13., 13.5)], false), InkRing(17.3, 12., 1.)],
         '\u{e950}' => &[
             InkBox(6., 6., 12., 12., 2.),
             InkBox(9.5, 9.5, 5., 5., 1.),
@@ -205,6 +295,21 @@ fn icon_ink(glyph: char) -> Option<&'static [Ink]> {
             InkLine(&[(18., 9.5), (21., 9.5)], false),
             InkLine(&[(18., 14.5), (21., 14.5)], false),
         ],
+        '\u{f1c0}' => &[
+            InkBox(2.5, 6.5, 19., 9., 1.5),
+            InkLine(&[(7., 9.5), (7., 12.5)], false),
+            InkLine(&[(12., 9.5), (12., 12.5)], false),
+            InkLine(&[(17., 9.5), (17., 12.5)], false),
+            InkLine(&[(5.5, 15.5), (5.5, 18.5)], false),
+            InkLine(&[(9.8, 15.5), (9.8, 18.5)], false),
+            InkLine(&[(14.2, 15.5), (14.2, 18.5)], false),
+            InkLine(&[(18.5, 15.5), (18.5, 18.5)], false),
+        ],
+        '\u{f1c1}' => &[
+            InkLine(&[(10.5, 4.), (12.4, 10.1), (18.5, 12.), (12.4, 13.9), (10.5, 20.), (8.6, 13.9), (2.5, 12.), (8.6, 10.1)], true),
+            InkLine(&[(18.5, 3.), (18.5, 7.)], false),
+            InkLine(&[(16.5, 5.), (20.5, 5.)], false),
+        ],
         _ => return None,
     })
 }
@@ -212,6 +317,15 @@ fn icon_ink(glyph: char) -> Option<&'static [Ink]> {
 /// Draws `s` (one Segoe icon code point) at `center`, `size` points across, if this set has
 /// it. False when it hasn't: the caller then draws it from the font.
 fn draw_icon(p: &egui::Painter, center: Pos2, s: &str, size: f32, color: Color32) -> bool {
+    let from = crate::rtl::mark(p);
+    let drawn = ink_icon(p, center, s, size, color);
+    // Where the window reads from the right, what points the way is turned over with it, and nothing else is.
+    if drawn && !matches!(s, "\u{e76c}" | "\u{e76b}" | "\u{e72a}" | "\u{e72b}") {
+        crate::rtl::keep(p, from, Rect::from_center_size(center, vec2(size, size)), false);
+    }
+    drawn
+}
+fn ink_icon(p: &egui::Painter, center: Pos2, s: &str, size: f32, color: Color32) -> bool {
     let mut chars = s.chars();
     let (Some(glyph), None) = (chars.next(), chars.next()) else { return false };
     let Some(ink) = icon_ink(glyph) else { return false };

@@ -46,11 +46,18 @@
     .\scripts\build-windows.ps1 -Profile Diag -AllowDownloads
     Diagnostics profile: cargo build --profile diag -p larp
     --features diagnostics, output in target\diag.
+
+.EXAMPLE
+    .\scripts\build-windows.ps1 -Profile Dist -Package larp-launcher
+    The launcher for a release: cargo build --profile dist -p larp-launcher,
+    output in target\dist. The same program, about 1.7 MB smaller, for
+    some minutes more of building.
 #>
 [CmdletBinding()]
 param(
-    # Release (default), Diag (release + diagnostics feature), or Debug.
-    [ValidateSet('Release', 'Diag', 'Debug')]
+    # Release (default), Dist (release, optimised as one whole: smaller and slower
+    # to build), Diag (release + diagnostics feature), or Debug.
+    [ValidateSet('Release', 'Dist', 'Diag', 'Debug')]
     [string]$Profile = 'Release',
 
     # Cargo package to build. The game binary is 'larp'.
@@ -256,6 +263,7 @@ try {
     $cargoArgs = @('build', '--locked', '-p', $Package)
     switch ($Profile) {
         'Release' { $cargoArgs += '--release' }
+        'Dist' { $cargoArgs += @('--profile', 'dist') }
         'Diag' {
             $cargoArgs += @('--profile', 'diag')
             if ($Package -eq 'larp') { $cargoArgs += @('--features', 'diagnostics') }
@@ -292,6 +300,7 @@ try {
     # --- Verify output --------------------------------------------------------
     $profileDir = switch ($Profile) {
         'Release' { 'release' }
+        'Dist'    { 'dist' }
         'Diag'    { 'diag' }
         'Debug'   { 'debug' }
     }

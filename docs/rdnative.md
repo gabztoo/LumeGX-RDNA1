@@ -1,4 +1,4 @@
-# RDNative (experimental driver)
+# RDNative Graphics API (experimental)
 
 RDNative takes the place of AMD's Direct3D driver, for this game only, on RX 5000 (RDNA 1) cards. Nothing is installed in
 Windows, and no other program sees it.
@@ -17,7 +17,7 @@ for it. Its author permits this to the launcher of LumeGX's official releases, n
 
 ## Get it, turn it on
 
-1. Launcher > **Tools** > **RDNative (experimental driver)** > **Get it** (about 12 MB). The launcher compares the download with
+1. Launcher > **Tools** > **RDNative Graphics API (experimental)** > **Get it** (about 12 MB). The launcher compares the download with
    the SHA-256 of its release. The files are not signed.
 2. Read the question that follows and answer **Yes**. The launcher checks your PC (up to 40 seconds) and says whether it can be used.
 3. Press **PLAY**. The check runs again before every start.

@@ -135,6 +135,7 @@ api! {
     close_gamepad: c"SDL_CloseGamepad" => unsafe extern "C" fn(Gamepad),
     gamepad_connected: c"SDL_GamepadConnected" => unsafe extern "C" fn(Gamepad) -> bool,
     get_gamepad_name: c"SDL_GetGamepadName" => unsafe extern "C" fn(Gamepad) -> *const c_char,
+    get_gamepad_vendor: c"SDL_GetGamepadVendor" => unsafe extern "C" fn(Gamepad) -> u16,
     get_gamepad_button: c"SDL_GetGamepadButton" => unsafe extern "C" fn(Gamepad, c_int) -> bool,
     get_gamepad_axis: c"SDL_GetGamepadAxis" => unsafe extern "C" fn(Gamepad, c_int) -> i16,
     rumble_gamepad: c"SDL_RumbleGamepad" => unsafe extern "C" fn(Gamepad, u16, u16, u32) -> bool,
@@ -210,6 +211,7 @@ unsafe fn text(s: *const c_char) -> String {
 /// A slot's pad as the poll reads it.
 #[derive(Clone, Copy)]
 struct Snapshot {
+    sony: bool,
     state: PadState,
     /// What is down, in [`Packets`]' layout.
     down: u32,
@@ -238,7 +240,7 @@ impl Source for Sdl {
             return None;
         };
         self.packets.read(slot, pad.changes, pad.down, &pad.state);
-        Some(pad.state)
+        Some(super::profiles::mapped(pad.state, pad.sony))
     }
 
     fn keys(&mut self) -> Vec<KeyState> {
@@ -321,6 +323,8 @@ struct Pad {
     id: u32,
     gamepad: Gamepad,
     name: String,
+    /// Sony's: it takes the DualSense's layout, as it does without SDL.
+    sony: bool,
     raw: Raw,
     /// The speeds being held, and when they were last sent.
     rumble: Option<((u16, u16), Instant)>,
@@ -479,16 +483,20 @@ impl Thread<'_> {
             // SAFETY: an open gamepad; its name or null.
             let name = unsafe { text((self.api.get_gamepad_name)(gamepad)) };
             tracing::info!(slot, "host pads: connected: {name}");
+            // SAFETY: an open gamepad.
+            let sony = unsafe { (self.api.get_gamepad_vendor)(gamepad) } == 0x054C;
             let raw = Raw::read(&self.api, gamepad);
             self.pads[slot] = Some(Pad {
                 id,
                 gamepad,
                 name,
+                sony,
                 raw,
                 rumble: None,
             });
             self.changes[slot] = self.changes[slot].wrapping_add(1);
             lock(&self.shared.pads)[slot] = Some(Snapshot {
+                sony,
                 state: raw.state(),
                 down: raw.down(),
                 changes: self.changes[slot],
@@ -508,6 +516,7 @@ impl Thread<'_> {
                 pad.raw = raw;
                 self.changes[slot] = self.changes[slot].wrapping_add(1);
                 changed[slot] = Some(Snapshot {
+                    sony: pad.sony,
                     state: raw.state(),
                     down: raw.down(),
                     changes: self.changes[slot],

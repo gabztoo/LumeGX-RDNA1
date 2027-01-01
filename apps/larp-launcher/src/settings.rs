@@ -52,7 +52,7 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     // Off: a start waits only for the pipelines play is known to ask for, some seconds; `on`
     // waits for all of some 89,000, minutes with a new build. (Was `pipelines_all`, saved as `on`
     // in every file whether chosen or not: retired below.)
-    ("pipelines_at_menu", "off"),
+    ("pipelines_at_menu", "on"),
     ("pipeline_wait", "auto"),
     ("cpu_reuse", "on"),
     ("mesh_defer", "on"),
@@ -82,11 +82,16 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     // Where it stands and how big it is (`LARP_ACHIEVEMENT_PLACE`, `LARP_ACHIEVEMENT_SIZE`).
     ("achievement_place", "bottom"),
     ("achievement_size", "medium"),
+    // Home's pinned settings, by their keys (see `finder`).
+    ("pins", "resolution upscaler frame_generation console frame_rate simple_light"),
+    ("window_edge", "round"),
     ("music", "on"),
-    ("music_volume", "60"),
+    ("music_volume", "40"),
     // Hidden (no control in the window): how loud the music is at the slider's top, in percent
     // of full. At 35 the slider's 60 % default plays at about a fifth of full.
     ("music_cap", "35"),
+    // The songs left out of the shuffle, by their names.
+    ("music_skip", ""),
     ("nv_heap", "ask"),
     ("nv_heap_crash", "0"),
     ("update_check", "on"),
@@ -96,6 +101,11 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     // installed by itself a second time (the player may have gone back from it).
     ("update_skip", ""),
     ("update_done", ""),
+    // That one's package, its tag and SHA-256: another under the same tag is offered.
+    ("update_sum", ""),
+    // The update the dialog told of last, and the launcher's own put away on Home: each once.
+    ("update_told", ""),
+    ("launcher_told", ""),
     // The game's intro movie left out (`-skipToIIS`, `play::arguments`).
     ("skip_intro", "on"),
     // LumeGX and the game on the player's Discord profile, with nothing to set up, as on a console.
@@ -106,7 +116,7 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("game_seen", ""),
     ("crash_seen", "0"),
     // Hidden: the last log (its time) that said the card's memory was full and was told of, and the
-    // upscaler choice it was told for: each choice is told of once (see `App::offer_lighter`).
+    // upscaler choices it was told for: each choice is told of once (see `App::offer_lighter`).
     ("full_told", ""),
     // Hidden: the graphics driver the player was told is old, and when, or "never" again (see `drivers::is_due`).
     ("driver_told", ""),
@@ -114,6 +124,10 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("share_logs", "off"),
     ("install_id", ""),
     ("logs_sent", "0"),
+    // Hidden: the unix time until which the intake asked not to be asked again (see `support::Sent::Later`).
+    ("logs_later", "0"),
+    // Hidden: the runs whose logs the intake has, so that an old log is not sent again (see `support::remembered`).
+    ("logs_runs", ""),
     // "answered" once the player has said yes or no to automated logs (see `App::answer_logs`).
     ("logs_notice", ""),
     // The one session the player said "Send this time" to after a crash (see `support::once`).
@@ -130,6 +144,25 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     // Hidden: when a newer one was last looked for, and the latest release's tag then.
     ("rdnative_looked", "0"),
     ("rdnative_newest", ""),
+    // Hidden: the version removed whose last logs are still to be shared (see `App::send_logs`).
+    ("rdnative_gone", ""),
+    // ---- the time of day behind the window (see `sky`) ----
+    // The place in the day: 0 (midday) to 11 (moonlight) on the slider, or one of the morning's, 12 to 15. 4 is the classic sunset.
+    ("sky", "4"),
+    // It follows the PC's clock instead, with the sunrise and the sunset at these hours.
+    ("sky_clock", "off"),
+    ("sky_rise", "6:30"),
+    ("sky_set", "18:00"),
+    // Hidden: the sky was shown to change once, from the first tab opened, or its time was chosen before that.
+    ("sky_seen", "off"),
+    // The theme: the place the background shows, with its own accents in the menus (`sky::Theme`). Kept apart from the time.
+    ("sky_theme", "original"),
+    // The car's paint, in every theme, and the window's case with it (`paint::Paint`).
+    ("sky_paint", "black"),
+    // The background's live scenes; off, the picture stands still.
+    ("live_scenes", "on"),
+    // They stand still while another window is in front; off, they go on there. (Never while the game runs.)
+    ("scenes_pause", "on"),
 ];
 
 /// The world-load steps the title offers (`larp-game`'s `draw_scale`, `crowd_density` and
@@ -140,10 +173,12 @@ pub const DENSITY_STEPS: &[&str] = &["0%", "10%", "25%", "40%", "50%", "65%", "7
 /// The keys a Reset (`play::reset`) leaves; it puts the others back to their defaults: every choice of the pages (the game folder is
 /// kept by the caller) but the language, as its question says; the hidden keys are not touched. Nor is the player's answer about
 /// automated logs, nor a Discord profile turned off: a Reset must not turn them back on.
-pub const RESET_KEEPS: &[&str] = &["music", "music_volume", "music_cap", "game_dir", "language", "nv_heap", "nv_heap_crash", "update_check", "auto_install", "update_skip", "update_done", "saves_import", "crash_seen", "full_told", "driver_told", "texture_step", "share_logs", "logs_once", "crash_ask", "install_id", "logs_sent", "logs_notice", "discord", "game_seen", "rdnative_agreed", "rdnative_ran", "rdnative_lost", "rdnative_looked", "rdnative_newest"];
+pub const RESET_KEEPS: &[&str] = &["rdnative_gone", "sky_theme", "sky_paint", "live_scenes", "scenes_pause", "sky", "sky_clock", "sky_rise", "sky_set", "sky_seen", "window_edge", "pins", "music", "music_volume", "music_cap", "music_skip", "game_dir", "language", "nv_heap", "nv_heap_crash", "update_check", "auto_install", "update_skip", "update_done", "update_sum", "update_told", "launcher_told", "saves_import", "crash_seen", "full_told", "driver_told", "texture_step", "share_logs", "logs_once", "crash_ask", "install_id", "logs_sent", "logs_later", "logs_runs", "logs_notice", "discord", "game_seen", "rdnative_agreed", "rdnative_ran", "rdnative_lost", "rdnative_looked", "rdnative_newest"];
 
 /// Keys of earlier launchers that nothing reads any more: a file that has them loads as without
 /// them, and the next save leaves them out (they are not kept as another launcher's options).
+/// `theme` (LumeGX or Ember: both showed the sunset, and both are the classic sunset now) is not among
+/// them: nothing reads it either, and its line stays in the player's file as it was.
 pub const RETIRED: &[&str] = &["ui_language", "screen_size", "hdr", "metrics", "last_tab", "pipelines_all", "mesh_batch", "cpu_workers", "close_on_play"];
 
 /// `recording_threads` for the `cpu_workers` of an older file, which every launcher wrote whether
@@ -190,12 +225,17 @@ impl Settings {
             ("console", "series-s"), ("stream_budget", "auto"), ("upscaler", mode),
             ("world_lod", "0.5"), ("frame_generation", "off"),
             ("recording_threads", "auto"), ("async_compute", "off"), ("cpu_reuse", "on"),
-            ("mesh_defer", "on"), ("pipelines_at_menu", "off"), ("pipeline_wait", "auto"),
+            ("mesh_defer", "on"), ("pipelines_at_menu", "on"), ("pipeline_wait", "auto"),
             ("texture_detail", "1 level down"), ("sharpening", "0.2"), ("frame_rate", "30"),
             ("window_mode", "borderless"), ("dlss_model", "e"), ("fsr_version", "3.1"),
         ] {
             self.set(key, value);
         }
+    }
+
+    /// The choices that are not as in `was`, as they are now.
+    pub fn changed_since(&self, was: &Settings) -> Vec<(&'static str, String)> {
+        self.values.iter().filter(|(k, v)| was.get(k) != v).map(|(k, v)| (*k, v.clone())).collect()
     }
 
     pub fn on(&self, key: &str) -> bool {
@@ -349,6 +389,64 @@ mod tests {
         assert_eq!(back, s);
     }
 
+    /// The old look, whichever it was, showed the sunset: it is the classic sunset now.
+    #[test]
+    fn the_old_look_becomes_the_classic_sunset() {
+        for old in ["", "theme = lumegx\n", "theme = ember\n"] {
+            let s = Settings::parse(&format!("console = series-s\n{old}"));
+            assert_eq!((s.get("sky"), s.get("sky_clock"), s.get("sky_rise"), s.get("sky_set")), ("4", "off", "6:30", "18:00"));
+        }
+        // What was chosen since comes back as it was.
+        let mut s = Settings::default();
+        for (key, value) in [("sky", "7.25"), ("sky_clock", "on"), ("sky_rise", "5:30"), ("sky_set", "20:00")] {
+            s.set(key, value);
+        }
+        assert_eq!(Settings::parse(&s.text()), s);
+        // A Reset is for the game's options: the window stays as the player has it.
+        s.reset("", &Settings::default());
+        assert_eq!((s.get("sky"), s.get("sky_rise")), ("7.25", "5:30"));
+    }
+
+    /// A file from before the sky, loaded and saved, keeps every line it had, the old look's too.
+    #[test]
+    fn a_file_from_before_the_sky_keeps_every_line() {
+        let dir = std::env::temp_dir().join(format!("lumegx-before-sky-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("launcher.ini");
+        for theme in ["lumegx", "ember"] {
+            // Every key there was, with a value of the player's own in some, and one of another launcher's.
+            let mut old = String::from("; LumeGX launcher settings (written by the LumeGX launcher)\r\n");
+            for (key, value) in DEFAULTS.iter().filter(|(k, _)| !k.starts_with("sky")) {
+                let value = match *key {
+                    "console" => "series-x",
+                    "window_edge" => "plain",
+                    "music_volume" => "35",
+                    "game_dir" => r"D:\Games\VI",
+                    _ => value,
+                };
+                old += &format!("{key} = {value}\r\n");
+                if *key == "achievement_size" {
+                    old += &format!("theme = {theme}\r\n");
+                }
+            }
+            old += "another_launchers = 7\r\n";
+            std::fs::write(&path, &old).unwrap();
+            let mut s = Settings::load(&path);
+            assert_eq!((s.get("sky"), s.get("sky_clock"), s.get("sky_seen")), ("4", "off", "off"));
+            s.save(&path).unwrap();
+            // Saved once more, after the sky was chosen.
+            s.set("sky", "7");
+            s.save(&path).unwrap();
+            let now = std::fs::read_to_string(&path).unwrap();
+            for line in old.lines() {
+                assert_eq!(now.lines().filter(|l| *l == line).count(), 1, "{line}");
+            }
+            // (The sky's five, the theme and the paint; the live scenes, not a key of the sky by name, were among the old ones here.)
+            assert_eq!(now.lines().count(), old.lines().count() + 7);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn older_recording_threads_become_auto_unless_they_were_chosen() {
         let of = |text: &str| Settings::parse(text).get("recording_threads").to_owned();
@@ -439,7 +537,7 @@ mod tests {
         s.set("upscaler", "game taa");
         s.set("crash_seen", "42");
         s.set("nv_heap", "2048");
-        s.set("pipelines_at_menu", "on");
+        s.set("pipelines_at_menu", "off");
         assert_eq!(s.get("share_logs"), "off", "automated logs are off until the player says yes");
         s.set("logs_notice", "answered");
         s.set("crash_ask", "off");
@@ -458,8 +556,8 @@ mod tests {
         assert_eq!(s.get("crash_seen"), "42");
         assert_eq!(s.get("nv_heap"), "2048");
         assert_eq!(s.get("game_dir"), "C:\\g");
-        // Only the pipelines play needs made at the menu, and the rest of a new install's profile.
-        assert!(!s.on("pipelines_at_menu"));
+        // Every pipeline made at the menu, and the rest of a new install's profile.
+        assert!(s.on("pipelines_at_menu"));
         assert_eq!((s.get("frame_rate"), s.get("window_mode")), ("30", "borderless"));
     }
 

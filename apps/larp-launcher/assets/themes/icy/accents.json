@@ -1,0 +1,34 @@
+{
+ "note": "today -> Mountain pass. The last two digits, where there are eight, are the opacity and stay the same.",
+ "pairs": {
+  "#ff8a5e": "#9beee0",
+  "#ff7e50": "#5ac5ff",
+  "#e3a87c": "#84c3e5",
+  "#8f3d27": "#276b8f",
+  "#5f2517": "#17465f",
+  "#ffb797": "#a1deff",
+  "#fb8d67": "#71cbfb",
+  "#e06f4d": "#56b1e2",
+  "#fff1e6e0": "#f0faffe0",
+  "#fff1e630": "#f0faff30",
+  "#7a2f1ab0": "#1a587ab0",
+  "#ffd3bd66": "#c7ebff66",
+  "#2b0f0a": "#0a1f2b",
+  "#8f8c95": "#98959e",
+  "#ffeadf": "#e6fffa",
+  "#ffe2d4": "#def4ff",
+  "#ffb0a6": "#b0e3ff",
+  "#5a2f22cc": "#22465acc",
+  "#fff0ed": "#f0faff"
+ },
+ "text_by_day": {
+  "headings": [
+   "#9beee0",
+   "#e6fffa"
+  ],
+  "accent": [
+   "#5ac5ff",
+   "#def4ff"
+  ]
+ }
+}

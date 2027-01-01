@@ -31,6 +31,7 @@ mod haptics;
 mod taps;
 mod events;
 mod playstation;
+mod profiles;
 pub(crate) mod positions;
 pub(crate) mod rawmouse;
 mod ps5_trigger;
@@ -1988,7 +1989,7 @@ mod host {
                         | (u32::from(state.Gamepad.bRightTrigger >= TRIGGER_DOWN) << 17);
                     let pad = convert(&state.Gamepad);
                     self.packets.read(slot, state.dwPacketNumber, down, &pad);
-                    return Some(pad);
+                    return Some(super::profiles::mapped(pad, false));
                 }
                 CONNECTED[slot].store(false, Ordering::Relaxed);
                 self.packets.gone(slot);
@@ -2001,7 +2002,7 @@ mod host {
                 ps_slot(slot, ps_id);
                 ACTIVITY.observe(slot, &ps_pad, now());
                 pad_seen(&ps_pad);
-                return Some(ps_pad);
+                return Some(super::profiles::mapped(ps_pad, true));
             }
             ps_slot(slot, u64::MAX);
             None

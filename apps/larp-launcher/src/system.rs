@@ -17,11 +17,11 @@ pub struct Hardware {
     pub vram_gb: f64,
     pub screen_w: u32,
     pub screen_h: u32,
-    pub hz: u32,
     pub ram_gb: f64,
-    /// Physical cores and logical processors (0: not known).
-    pub cpu_cores: u32,
-    pub cpu_threads: u32,
+    /// The processor's name, as Windows shows it.
+    pub cpu_name: Option<String>,
+    /// `larp.exe` tried the cards and said which it takes, or that it takes none.
+    pub card_asked: bool,
     /// `larp.exe` can make its device on no card here, for want of a feature ([`card_refused`]).
     pub card_refused: bool,
     /// The cards it named so ([`cards_refused`]).
@@ -159,10 +159,19 @@ impl Driver {
     }
 }
 
+/// Whether this is the version RDNative gives itself (35.0.65535.65535), which stands in place of AMD's
+/// and says nothing of the driver under it: higher than any of AMD's, it is newer than none.
+pub fn is_rdnative(version: &str) -> bool {
+    version.trim().ends_with(".65535.65535")
+}
+
 /// Whether AMD's driver `version` is [`AMD_RUNS`] or later: "24.3.1", the PRO edition's "23.Q4" (the
 /// last month of its quarter), or Windows' own number, whose four parts do not grow with AMD's: only
 /// its first part tells, 32 being that of the drivers since 2024.
 pub fn amd_runs(version: &str) -> bool {
+    if is_rdnative(version) {
+        return false;
+    }
     let parts: Vec<&str> = version.trim().split('.').collect();
     let number = |i: usize| parts.get(i).and_then(|p| p.parse::<u32>().ok());
     let Some(first) = number(0) else { return false };
@@ -248,7 +257,9 @@ fn pci_ids(id: &str) -> Option<(u32, u32)> {
 
 /// What the player is told of a card that is [`too_old`].
 pub fn too_old_words(card: &str, lang: Lang) -> String {
-    fmt(text(lang, "m_card_old"), &[&card])
+    use crate::pccheck::{card_lacks, texts};
+    let lacks: Vec<_> = card_lacks(card).map(|t| t.get(lang)).collect();
+    format!("{}\n\n{card}\n\n{}\n\n{}", texts::CARD_TOO_OLD.get(lang), lacks.join("\n\n"), text(lang, "m_card_old"))
 }
 
 /// `line` without the terminal's colours.
@@ -363,6 +374,13 @@ pub fn fsr4_frames(card: &str) -> bool {
     card.contains("RADEON") && (card.contains("PRO R9") || number_after(&card, "RX ").is_some_and(|n| n >= 9000))
 }
 
+/// Whether HelixSR's full FSR 4.1 is for this `card`: an RX 5000, 6000 or 7000, as its readme has it. (The lighter one is
+/// for any.)
+pub fn fsr4_full(card: &str) -> bool {
+    let card = card.to_ascii_uppercase();
+    card.contains("RADEON") && number_after(&card, "RX ").is_some_and(|n| (5000..8000).contains(&n))
+}
+
 /// What the player is told of a driver before anything fails: that a newer one is strongly recommended.
 pub fn old_words(f: &Found, lang: Lang) -> String {
     let wanted = f.recommended().map_or_else(|| text(lang, "m_card_newest").to_owned(), |v| fmt(text(lang, "m_card_min"), &[&v]));
@@ -419,15 +437,49 @@ pub fn memory() -> (u64, u64) {
     (m.ullTotalPhys, m.ullTotalPageFile)
 }
 
-/// The primary screen's size in pixels and its refresh rate.
-fn screen() -> (u32, u32, u32) {
+/// What of the RAM is taken, and since when Windows runs.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct InUse {
+    pub ram_gb: f64,
+    pub free_gb: f64,
+    /// Since Windows last started, in hours. (A shutdown with Fast startup on does not start it anew.)
+    pub up_h: f64,
+}
+
+impl InUse {
+    pub fn used_gb(&self) -> f64 {
+        (self.ram_gb - self.free_gb).max(0.)
+    }
+}
+
+/// As it is now. None under Wine, whose figures are not Windows', and while the game runs: it is what most of it is for.
+pub fn in_use() -> Option<InUse> {
+    use windows_sys::Win32::System::SystemInformation::{GetTickCount64, GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    if on_wine() || crate::paths::game_running() {
+        return None;
+    }
+    let mut m = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+    // SAFETY: a sized structure, and no arguments.
+    let (read, up_ms) = unsafe { (GlobalMemoryStatusEx(&mut m) != 0, GetTickCount64()) };
+    let gb = |bytes: u64| bytes as f64 / f64::from(1u32 << 30);
+    read.then(|| InUse { ram_gb: gb(m.ullTotalPhys), free_gb: gb(m.ullAvailPhys), up_h: up_ms as f64 / 3_600_000. })
+}
+
+/// The same for the head of `play.log`, as the game is about to start ([`crate::summary`] reads it there: after a
+/// session the memory says nothing of what other programs held before).
+pub fn before_the_start(now: InUse) -> String {
+    format!("launcher       before the start: {:.1} of {:.1} GB RAM in use, Windows up {:.0} h", now.used_gb(), now.ram_gb, now.up_h.floor())
+}
+
+/// The primary screen's size in pixels.
+fn screen() -> (u32, u32) {
     use windows_sys::Win32::Graphics::Gdi::{DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW};
     let mut mode = DEVMODEW { dmSize: size_of::<DEVMODEW>() as u16, ..Default::default() };
     // SAFETY: the primary display's current mode, a sized structure.
     if unsafe { EnumDisplaySettingsW(std::ptr::null(), ENUM_CURRENT_SETTINGS, &mut mode) } == 0 {
-        return (1920, 1080, 60);
+        return (1920, 1080);
     }
-    (mode.dmPelsWidth.max(1), mode.dmPelsHeight.max(1), if mode.dmDisplayFrequency > 1 { mode.dmDisplayFrequency } else { 60 })
+    (mode.dmPelsWidth.max(1), mode.dmPelsHeight.max(1))
 }
 
 impl Hardware {
@@ -435,6 +487,25 @@ impl Hardware {
     pub fn is_intel(&self) -> bool {
         self.gpu.to_ascii_uppercase().contains("INTEL")
     }
+
+    /// Whether the game does not start on the card, with any driver. A card refused that may lack a
+    /// newer driver only is not among them.
+    pub fn cannot_run(&self) -> Option<Refusal> {
+        if self.too_old.is_some() {
+            return Some(Refusal::TooOld);
+        }
+        // Its name is asked only where the layer has not said that it takes the card.
+        ((self.card_refused || !self.card_asked) && crate::ratings::hardly_runs(&self.gpu)).then_some(Refusal::ByName)
+    }
+}
+
+/// Why the game does not start on a card.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    /// The layer refused it, and no driver helps ([`too_old`]).
+    TooOld,
+    /// No card of this name got the game started so far.
+    ByName,
 }
 
 /// Whether `larp.exe adapter` ended with this error, `said`: the device a run makes is refused, as
@@ -462,30 +533,6 @@ fn layer_adapter(layer: &Layer, refused: &mut (bool, Vec<String>, Option<String>
     Some((name, mib / 1024.0))
 }
 
-/// The processor's physical cores and logical processors, as Windows lists them; (0, 0) when it
-/// cannot be read.
-pub fn cpu() -> (u32, u32) {
-    use windows_sys::Win32::System::SystemInformation::{GetLogicalProcessorInformation, SYSTEM_LOGICAL_PROCESSOR_INFORMATION};
-    let mut bytes = 0u32;
-    // SAFETY: the documented size query: a null buffer, the length wanted comes back.
-    unsafe { GetLogicalProcessorInformation(std::ptr::null_mut(), &mut bytes) };
-    let n = bytes as usize / size_of::<SYSTEM_LOGICAL_PROCESSOR_INFORMATION>();
-    if n == 0 {
-        return (0, std::thread::available_parallelism().map_or(0, |n| n.get() as u32));
-    }
-    // SAFETY: plain data, zeroed.
-    let mut list: Vec<SYSTEM_LOGICAL_PROCESSOR_INFORMATION> = (0..n).map(|_| unsafe { std::mem::zeroed() }).collect();
-    let mut bytes = (n * size_of::<SYSTEM_LOGICAL_PROCESSOR_INFORMATION>()) as u32;
-    // SAFETY: a buffer of `bytes` bytes.
-    if unsafe { GetLogicalProcessorInformation(list.as_mut_ptr(), &mut bytes) } == 0 {
-        return (0, std::thread::available_parallelism().map_or(0, |n| n.get() as u32));
-    }
-    // Relationship 0 is RelationProcessorCore: one entry a core, its mask the logical processors.
-    let cores = list.iter().filter(|e| e.Relationship == 0);
-    let (c, t) = cores.fold((0u32, 0u32), |(c, t), e| (c + 1, t + e.ProcessorMask.count_ones()));
-    (c, t)
-}
-
 /// The card with the most memory, by the registry alone: its name and memory in GB. Nothing is
 /// started for it, so it can be asked before there is a window. `None` when not known.
 pub fn main_card() -> Option<(String, f64)> {
@@ -495,27 +542,38 @@ pub fn main_card() -> Option<(String, f64)> {
 
 pub fn hardware(layer: Option<&Layer>) -> Hardware {
     let mut refused = (false, Vec::new(), None);
-    let (gpu, vram_gb) = layer
-        .and_then(|l| layer_adapter(l, &mut refused))
-        .filter(|a| a.1 > 0.0)
+    let said = layer.and_then(|l| layer_adapter(l, &mut refused)).filter(|a| a.1 > 0.0);
+    let card_asked = said.is_some() || refused.0;
+    let (gpu, vram_gb) = said
         .or_else(main_card)
         .unwrap_or_else(|| ("?".to_owned(), 0.0));
-    let (w, h, hz) = screen();
+    let (w, h) = screen();
     let (ram, _) = memory();
-    let (cpu_cores, cpu_threads) = cpu();
     let driver = found(&gpu, &refused.1);
-    Hardware { gpu, driver, vram_gb, screen_w: w, screen_h: h, hz, ram_gb: ram as f64 / f64::from(1u32 << 30), cpu_cores, cpu_threads, card_refused: refused.0, refused: refused.1, too_old: refused.2 }
+    Hardware { gpu, driver, vram_gb, screen_w: w, screen_h: h, ram_gb: ram as f64 / f64::from(1u32 << 30), cpu_name: cpu_name(), card_asked, card_refused: refused.0, refused: refused.1, too_old: refused.2 }
 }
 
 /// The processor's name, as Windows shows it.
-fn cpu_name() -> Option<String> {
+pub fn cpu_name() -> Option<String> {
     let name = reg_text(r"HARDWARE\DESCRIPTION\System\CentralProcessor\0", "ProcessorNameString")?;
     let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
     (!name.is_empty()).then_some(name)
 }
 
 /// Windows' name, release and build: "Windows 11 Pro 24H2 (26100)".
-fn windows_name() -> Option<String> {
+/// Whether Windows is set to animate what is in windows ("Animation effects"): looked at once.
+pub fn animations() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{SPI_GETCLIENTAREAANIMATION, SystemParametersInfoW};
+        let mut on: i32 = 1;
+        // SAFETY: the call writes one BOOL to `on`, which outlives it.
+        let ok = unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, (&raw mut on).cast(), 0) };
+        ok == 0 || on != 0
+    })
+}
+
+pub(crate) fn windows_name() -> Option<String> {
     const KEY: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion";
     let product = reg_text(KEY, "ProductName")?;
     let build = reg_text(KEY, "CurrentBuild").unwrap_or_default();
@@ -527,7 +585,7 @@ fn windows_name() -> Option<String> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Rebar {
     On,
-    /// No session yet, or something was changed since that decides it.
+    /// No session yet, or something was changed since that decides it, and Windows does not say either.
     Unchecked,
     /// Windows before 24H2 gives it only with Developer Mode, which is off.
     DeveloperMode,
@@ -544,18 +602,26 @@ pub enum Rebar {
 }
 
 impl Rebar {
-    /// The text that says what to do; none where there is nothing to.
-    pub fn advice(&self, lang: Lang) -> Option<String> {
+    /// The text that says what to do, by its key, and what fills it; none where there is nothing to.
+    pub fn says(&self) -> Option<(&'static str, Option<&str>)> {
         match self {
             Rebar::On | Rebar::Unchecked | Rebar::Off => None,
-            Rebar::DeveloperMode => Some(text(lang, "dev_mode").to_owned()),
-            Rebar::Bios => Some(text(lang, "rebar_bios").to_owned()),
-            Rebar::Rx5000 => Some(text(lang, "rebar_rx5000").to_owned()),
-            Rebar::OldCard => Some(text(lang, "rebar_old_card").to_owned()),
-            Rebar::OtherDll(dll) => Some(fmt(text(lang, "rebar_other_dll"), &[dll])),
+            Rebar::DeveloperMode => Some(("dev_mode", None)),
+            Rebar::Bios => Some(("rebar_bios", None)),
+            Rebar::Rx5000 => Some(("rebar_rx5000", None)),
+            Rebar::OldCard => Some(("rebar_old_card", None)),
+            Rebar::OtherDll(dll) => Some(("rebar_other_dll", Some(dll))),
         }
     }
+
+    /// [`Self::says`] in words.
+    pub fn advice(&self, lang: Lang) -> Option<String> {
+        self.says().map(|(key, dll)| fmt(text(lang, key), &[dll.unwrap_or_default()]))
+    }
 }
+
+/// Windows' own page for its Developer Mode.
+pub const DEVELOPER_MODE: &str = "ms-settings:developers";
 
 /// [`Rebar`] from the start of the last session's `log`, Windows' `build`, whether its Developer Mode
 /// is on now, the Environment variables field (`extra`) and the card's name.
@@ -564,10 +630,6 @@ impl Rebar {
 /// another driver's set (`LARP_OWN_DLLS=trust`) refuses the request and has the heaps all the same,
 /// so there a refusal says nothing of Developer Mode.
 fn rebar_of(log: Option<&str>, build: Option<u32>, developer_mode: bool, extra: &str, card: &str) -> Rebar {
-    let off = |name: &str| {
-        let value = crate::play::extra_variables(extra).filter(|(n, _)| n == name).last();
-        value.is_some_and(|(_, v)| ["0", "off", "false"].iter().any(|w| v.eq_ignore_ascii_case(w)))
-    };
     let Some(log) = log else { return Rebar::Unchecked };
     // The last ones: a game that starts itself again goes on in the same log.
     let Some((before, has)) = log.rsplit_once("host can: GPU upload heaps: ") else { return Rebar::Unchecked };
@@ -575,7 +637,7 @@ fn rebar_of(log: Option<&str>, build: Option<u32>, developer_mode: bool, extra: 
     let asked = before.lines().rfind(|l| l.contains("LARP_UPLOAD_HEAPS_OPT_IN") && l.contains("GPU upload heaps")).unwrap_or("");
     let own_set = before.contains("LARP_OWN_DLLS=trust (for tests)");
     let needs_mode = build.is_some_and(|b| b < 26100) && !own_set;
-    if off("LARP_UPLOAD_HEAPS_OPT_IN") && needs_mode || off("LARP_GPU_UPLOAD_HEAPS") {
+    if switched_off(extra, needs_mode) {
         return Rebar::Off;
     }
     if has {
@@ -616,10 +678,44 @@ fn may_lack_rebar(card: &str) -> bool {
     card.contains("RADEON") && (["VEGA", "RADEON VII", "PRO VII"].iter().any(|v| card.contains(v)) || ["RX ", "R9 ", "R7 "].iter().any(|s| three(s)))
 }
 
-/// [`rebar_of`] this PC; none under Wine. Only reads: Windows' settings are the player's.
+/// Whether the processor reaches all of a card's memory, by the largest range of addresses Windows gave the card
+/// (`range`) and its memory, both in bytes. None where the card has too little of its own to tell.
+fn whole_range(range: u64, memory: u64) -> Option<bool> {
+    (memory >= 2 << 30).then_some(range > memory / 2)
+}
+
+/// What the last session's log leaves open, by what Windows says now (`whole`: [`whole_range`]). A session's own answer
+/// stays, but for "turn it on": that may have been done since.
+fn rebar_now(by_log: Rebar, whole: Option<bool>, build: Option<u32>, developer_mode: bool, extra: &str, card: &str) -> Rebar {
+    let needs_mode = build.is_some_and(|b| b < 26100);
+    match (by_log, whole) {
+        (Rebar::Unchecked, Some(_)) if switched_off(extra, needs_mode) => Rebar::Off,
+        (Rebar::Unchecked | Rebar::Bios | Rebar::Rx5000, Some(true)) => if needs_mode && !developer_mode { Rebar::DeveloperMode } else { Rebar::On },
+        (Rebar::Unchecked, Some(false)) if may_lack_rebar(card) => Rebar::OldCard,
+        (Rebar::Unchecked, Some(false)) => if rx_5000(card) { Rebar::Rx5000 } else { Rebar::Bios },
+        (by_log, _) => by_log,
+    }
+}
+
+/// Whether the player's variables keep it from being used.
+fn switched_off(extra: &str, needs_mode: bool) -> bool {
+    let off = |name: &str| {
+        let value = crate::play::extra_variables(extra).filter(|(n, _)| n == name).last();
+        value.is_some_and(|(_, v)| ["0", "off", "false"].iter().any(|w| v.eq_ignore_ascii_case(w)))
+    };
+    off("LARP_UPLOAD_HEAPS_OPT_IN") && needs_mode || off("LARP_GPU_UPLOAD_HEAPS")
+}
+
+/// [`rebar_of`] this PC, and [`rebar_now`]; none under Wine. Only reads: Windows' settings are the player's.
 pub fn rebar(log: Option<&str>, extra: &str, card: &str) -> Option<Rebar> {
     let build = reg_text(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion", "CurrentBuild").and_then(|b| b.trim().parse().ok());
-    (!on_wine()).then(|| rebar_of(log, build, developer_mode(), extra, card))
+    if on_wine() {
+        return None;
+    }
+    let memory = adapters().into_iter().find(|(name, ..)| name.eq_ignore_ascii_case(card.trim())).map(|(.., bytes)| bytes);
+    let whole = memory.zip(crate::pcfacts::card_range(card)).and_then(|(memory, range)| whole_range(range, memory));
+    let mode = developer_mode();
+    Some(rebar_now(rebar_of(log, build, mode, extra, card), whole, build, mode, extra, card))
 }
 
 /// Under Wine, which has no Developer Mode and where the layer does not ask for that memory.
@@ -666,29 +762,6 @@ pub fn report_lines(hw: &Hardware) -> (String, String) {
     (card.replace('?', "").trim().to_owned(), system)
 }
 
-/// A card the layer draws without mesh shaders, by its name: AMD's RX 5000 (RDNA 1), Vega (the
-/// Radeon VII is one) and the RX 400 / 500 (Polaris), NVIDIA's GTX (Pascal, Turing without RTX).
-pub fn no_mesh_shaders(gpu_upper: &str) -> bool {
-    let g = gpu_upper;
-    if g.contains("NVIDIA") {
-        return g.contains("GTX");
-    }
-    if !(g.contains("RADEON") || g.contains("AMD")) {
-        return false;
-    }
-    if ["VEGA", "RADEON VII", "PRO VII"].iter().any(|v| g.contains(v)) {
-        return true;
-    }
-    // "RX 5700 XT", "RX 5600", "RX 580", "RX 470": the model number after "RX".
-    let Some(at) = g.find("RX ") else { return false };
-    let digits: String = g[at + 3..].chars().take_while(char::is_ascii_digit).collect();
-    match digits.len() {
-        4 => digits.starts_with('5'),
-        3 => digits.starts_with('4') || digits.starts_with('5'),
-        _ => false,
-    }
-}
-
 /// Whether the card has ray queries (DXR 1.1), by its name: NVIDIA RTX, AMD RX 6000 and later
 /// (and the Radeon AI PRO R and PRO W 6000 and later), Intel Arc B. An unknown card says no, so
 /// ray-traced options are left out rather than forced.
@@ -723,12 +796,103 @@ pub fn n0(value: f64, lang: Lang) -> String {
 }
 
 fn free_and_total(drive: &str) -> Option<(f64, f64)> {
+    room(&format!("{drive}\\"))
+}
+
+/// The free and the whole space in GB where the folder `dir` is.
+pub fn room(dir: &str) -> Option<(f64, f64)> {
     use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
-    let root = wide(&format!("{drive}\\"));
+    let root = wide(dir);
     let (mut free, mut total) = (0u64, 0u64);
-    // SAFETY: a terminated root path; two outputs.
+    // SAFETY: a terminated path; two outputs.
     let ok = unsafe { GetDiskFreeSpaceExW(root.as_ptr(), &mut free, &mut total, std::ptr::null_mut()) } != 0;
     ok.then(|| (free as f64 / f64::from(1u32 << 30), total as f64 / f64::from(1u32 << 30)))
+}
+
+/// The top of the drive a folder is on, there or not yet: `D:\`, or the folder a drive is mounted at.
+pub fn top_of(dir: &str) -> Option<String> {
+    use windows_sys::Win32::Storage::FileSystem::GetVolumePathNameW;
+    let (path, mut top) = (wide(dir), [0u16; 1024]);
+    // SAFETY: a terminated path; a buffer of the length given.
+    let ok = !dir.is_empty() && unsafe { GetVolumePathNameW(path.as_ptr(), top.as_mut_ptr(), top.len() as u32) } != 0;
+    ok.then(|| String::from_utf16_lossy(&top[..top.iter().position(|&c| c == 0).unwrap_or(top.len())]))
+}
+
+/// What kind of drive a folder is on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Drive {
+    Nvme,
+    Ssd,
+    Hdd,
+}
+
+/// The drive the folder `dir` is on, a mounted one too. `None` where Windows does not say: a network's, some behind a
+/// USB adapter, a volume over several disks. No rights are asked for: the drive is opened for questions only.
+pub fn drive_of(dir: &str) -> Option<Drive> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::GetVolumeNameForVolumeMountPointW;
+    let (top, mut name) = (wide(&top_of(dir)?), [0u16; 64]);
+    // SAFETY: a terminated path; a buffer of the length given.
+    if unsafe { GetVolumeNameForVolumeMountPointW(top.as_ptr(), name.as_mut_ptr(), name.len() as u32) } == 0 {
+        return None;
+    }
+    let name = String::from_utf16_lossy(&name[..name.iter().position(|&c| c == 0)?]);
+    // (With its last `\` it would be the top folder, not the volume.)
+    let volume = std::fs::OpenOptions::new().access_mode(0).share_mode(7).open(name.trim_end_matches('\\')).ok()?;
+    let ask = |property: u32| {
+        const IOCTL_STORAGE_QUERY_PROPERTY: u32 = 0x002D_1400;
+        // STORAGE_PROPERTY_QUERY: the property, a standard query, no more.
+        let query = [property, 0, 0];
+        let mut out = [0u32; 256];
+        let mut got = 0u32;
+        // SAFETY: an open handle; the buffers and their sizes in bytes.
+        let ok = unsafe {
+            windows_sys::Win32::System::IO::DeviceIoControl(
+                volume.as_raw_handle(),
+                IOCTL_STORAGE_QUERY_PROPERTY,
+                query.as_ptr().cast(),
+                size_of_val(&query) as u32,
+                out.as_mut_ptr().cast(),
+                size_of_val(&out) as u32,
+                &mut got,
+                std::ptr::null_mut(),
+            )
+        } != 0;
+        ok.then_some((out, got))
+    };
+    // STORAGE_DEVICE_DESCRIPTOR's bus, its eighth number; DEVICE_SEEK_PENALTY_DESCRIPTOR's one byte, behind two numbers.
+    let bus = ask(0).filter(|(_, got)| *got >= 32).map(|(out, _)| out[7]);
+    let seeks = ask(7).filter(|(_, got)| *got >= 9).map(|(out, _)| out[2] & 0xff != 0);
+    drive_kind(bus, seeks)
+}
+
+/// By the bus it is on, and whether it takes time to move to another place.
+fn drive_kind(bus: Option<u32>, seeks: Option<bool>) -> Option<Drive> {
+    const NVME: u32 = 17;
+    if bus == Some(NVME) {
+        return Some(Drive::Nvme);
+    }
+    seeks.map(|seeks| if seeks { Drive::Hdd } else { Drive::Ssd })
+}
+
+/// Whether memory integrity (HVCI) runs now: what `Win32_DeviceGuard`'s `SecurityServicesRunning` tells with its 2, asked
+/// of Windows itself (`SystemCodeIntegrityInformation`), without WMI. Only read, never switched.
+pub fn memory_integrity() -> Option<bool> {
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn NtQuerySystemInformation(class: i32, out: *mut core::ffi::c_void, len: u32, needed: *mut u32) -> i32;
+    }
+    const CODE_INTEGRITY: i32 = 103;
+    const HVCI_KMCI_ENABLED: u32 = 0x400;
+    if on_wine() {
+        return None;
+    }
+    // Its own length, then the options.
+    let mut said = [8u32, 0];
+    // SAFETY: a buffer of the eight bytes it says it has.
+    let status = unsafe { NtQuerySystemInformation(CODE_INTEGRITY, said.as_mut_ptr().cast(), 8, std::ptr::null_mut()) };
+    (status >= 0).then_some(said[1] & HVCI_KMCI_ENABLED != 0)
 }
 
 /// The bytes that can still be written to the drive `folder` is on.
@@ -750,17 +914,38 @@ pub fn page_file_step(lang: Lang) -> String {
     fmt(text(lang, "m_memory_fixed"), &[&n0((NEED_GB - ram_gb).ceil().max(16.0) * 1024.0, lang)])
 }
 
-/// The warning when Windows can commit less than a run needs ([`NEED_GB`]), or
-/// `None`. A file of a fixed size counts at its maximum; one Windows manages grows only as far
-/// as the drive's free space and Windows' own cap for it (three times the RAM, at least 4 GB, at
-/// most an eighth of the drive). Mixed or unreadable: not judged.
-pub fn memory_warning(lang: Lang) -> Option<String> {
-    let (ram, limit) = memory();
-    if ram == 0 {
-        return None;
+/// What RAM and page files come to on this PC.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PageFile {
+    pub ram_gb: f64,
+    /// What Windows can give in all: RAM and the page files at their largest.
+    pub reach_gb: f64,
+    /// The page files at their largest.
+    pub file_gb: f64,
+    /// The drives where Windows sets the size itself; none where the player set it, or there is no page file.
+    pub managed: Vec<String>,
+    /// The drives' free space is what holds a managed one back.
+    pub by_disk: bool,
+}
+
+impl PageFile {
+    /// Enough for a run: the start does not ask ([`memory_warning`]).
+    pub fn is_enough(&self) -> bool {
+        self.reach_gb >= NEED_GB
     }
-    let ram_gb = ram as f64 / f64::from(1u32 << 30);
-    let files = reg_text(r"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management", "PagingFiles")?;
+
+    /// What is missing to that with the page file as it is, and the maximum to set for one, both in GB.
+    pub fn lacks_gb(&self) -> f64 {
+        (NEED_GB - self.reach_gb).ceil()
+    }
+    pub fn wanted_gb(&self) -> f64 {
+        (NEED_GB - self.ram_gb).ceil()
+    }
+}
+
+/// The page files as Windows' setting (`PagingFiles`) lists them: the maximum of those of a fixed size in GB, and the
+/// drives of those it manages. `system` is Windows' own drive.
+fn paging_files(files: &str, system: &str) -> (f64, Vec<String>) {
     let mut fixed_gb = 0.0;
     let mut managed: Vec<String> = Vec::new();
     for entry in files.split('\0') {
@@ -769,12 +954,7 @@ pub fn memory_warning(lang: Lang) -> Option<String> {
         let (min, max) = (p.get(1).and_then(|v| v.parse::<i64>().ok()), p.get(2).and_then(|v| v.parse::<i64>().ok()));
         let is_managed = first.starts_with('?') || p.len() < 3 || (min == Some(0) && max == Some(0));
         if is_managed {
-            let drive = if first.starts_with('?') {
-                std::env::var("SystemDrive").unwrap_or_else(|_| "C:".to_owned())
-            } else {
-                first.chars().take(2).collect()
-            }
-            .to_ascii_uppercase();
+            let drive = if first.starts_with('?') { system.to_owned() } else { first.chars().take(2).collect() }.to_ascii_uppercase();
             if !managed.contains(&drive) {
                 managed.push(drive);
             }
@@ -782,38 +962,49 @@ pub fn memory_warning(lang: Lang) -> Option<String> {
             fixed_gb += max.unwrap_or(0) as f64 / 1024.0;
         }
     }
-    let t = |k| text(lang, k);
-    if !managed.is_empty() {
-        if fixed_gb > 0.0 {
-            return None;
-        }
-        let now_gb = (limit.saturating_sub(ram)) as f64 / f64::from(1u32 << 30);
-        let (mut free, mut cap) = (0.0, 0.0);
-        for d in &managed {
-            let (f, total) = free_and_total(d)?;
-            free += f;
-            cap += (3.0 * ram_gb).max(4.0).min(total / 8.0);
-        }
-        let reach = ram_gb + (now_gb + free).min(cap);
-        if reach >= NEED_GB {
-            return None;
-        }
-        let by_disk = now_gb + free < cap && ram_gb + cap >= NEED_GB;
-        let fix = if by_disk {
-            fmt(t("m_memory_disk"), &[&n0((NEED_GB - reach).ceil(), lang), &managed.join(", ")])
-        } else {
-            fmt(t("m_memory_fixed"), &[&n0((NEED_GB - ram_gb).ceil() * 1024.0, lang)])
-        };
-        let now = fmt(t("m_memory_now"), &[&n0((now_gb + free).min(cap), lang)]);
-        return Some(fmt(t("m_memory"), &[&n0(reach, lang), &n0(ram_gb, lang), &now, &fix]));
-    }
-    let reach = ram_gb + fixed_gb;
-    if reach >= NEED_GB {
+    (fixed_gb, managed)
+}
+
+/// RAM and page files together. A file of a fixed size counts at its maximum; one Windows manages grows only as far
+/// as the drive's free space and Windows' own cap for it (three times the RAM, at least 4 GB, at
+/// most an eighth of the drive). Mixed or unreadable: `None`, not judged.
+pub fn page_file() -> Option<PageFile> {
+    let (ram, limit) = memory();
+    if ram == 0 {
         return None;
     }
-    let now = fmt(t("m_memory_now"), &[&n0(fixed_gb, lang)]);
-    let fix = fmt(t("m_memory_fixed"), &[&n0((NEED_GB - ram_gb).ceil() * 1024.0, lang)]);
-    Some(fmt(t("m_memory"), &[&n0(reach, lang), &n0(ram_gb, lang), &now, &fix]))
+    let ram_gb = ram as f64 / f64::from(1u32 << 30);
+    let files = reg_text(r"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management", "PagingFiles")?;
+    let (fixed_gb, managed) = paging_files(&files, &std::env::var("SystemDrive").unwrap_or_else(|_| "C:".to_owned()));
+    if managed.is_empty() {
+        return Some(PageFile { ram_gb, reach_gb: ram_gb + fixed_gb, file_gb: fixed_gb, managed, by_disk: false });
+    }
+    if fixed_gb > 0.0 {
+        return None;
+    }
+    let now_gb = (limit.saturating_sub(ram)) as f64 / f64::from(1u32 << 30);
+    let (mut free, mut cap) = (0.0, 0.0);
+    for d in &managed {
+        let (f, total) = free_and_total(d)?;
+        free += f;
+        cap += (3.0 * ram_gb).max(4.0).min(total / 8.0);
+    }
+    let file_gb = (now_gb + free).min(cap);
+    let by_disk = now_gb + free < cap && ram_gb + cap >= NEED_GB;
+    Some(PageFile { ram_gb, reach_gb: ram_gb + file_gb, file_gb, managed, by_disk })
+}
+
+/// The warning when Windows can commit less than a run needs ([`NEED_GB`], [`page_file`]), or `None`.
+pub fn memory_warning(lang: Lang) -> Option<String> {
+    let file = page_file().filter(|f| !f.is_enough())?;
+    let t = |k| text(lang, k);
+    let fix = if file.by_disk {
+        fmt(t("m_memory_disk"), &[&n0(file.lacks_gb(), lang), &file.managed.join(", ")])
+    } else {
+        fmt(t("m_memory_fixed"), &[&n0(file.wanted_gb() * 1024.0, lang)])
+    };
+    let now = fmt(t("m_memory_now"), &[&n0(file.file_gb, lang)]);
+    Some(fmt(t("m_memory"), &[&n0(file.reach_gb, lang), &n0(file.ram_gb, lang), &now, &fix]))
 }
 
 /// With less than this left to give before the start the player is asked. The game has taken
@@ -827,13 +1018,22 @@ static TOLD_OF_LEFT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBo
 /// The warning when Windows has too little memory left to give now, whatever its limit (other
 /// programs hold the rest), or `None`.
 pub fn left_warning(lang: Lang) -> Option<String> {
-    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-    let mut m = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
-    // SAFETY: a sized structure. (Wine's figures are not Windows'.)
-    let left = (!on_wine() && unsafe { GlobalMemoryStatusEx(&mut m) } != 0).then_some(m.ullAvailPageFile);
-    let text = left.and_then(|left| left_text(left, lang));
+    let text = memory_left().and_then(|left| left_text(left, lang));
     TOLD_OF_LEFT.store(text.is_some(), std::sync::atomic::Ordering::Relaxed);
     text
+}
+
+/// What Windows has left to give, in bytes. (Wine's figures are not Windows'.)
+fn memory_left() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut m = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+    // SAFETY: a sized structure.
+    (!on_wine() && unsafe { GlobalMemoryStatusEx(&mut m) } != 0).then_some(m.ullAvailPageFile)
+}
+
+/// Whether PLAY would ask by [`left_warning`] now. Only looks: that one notes that the player was told.
+pub fn little_memory_left() -> bool {
+    memory_left().is_some_and(|left| left_text(left, Lang::En).is_some())
 }
 
 fn left_text(left: u64, lang: Lang) -> Option<String> {
@@ -859,7 +1059,7 @@ mod tests {
             let said = left_text(18 * GB - 1, lang).expect("asked about");
             assert!(said.contains("17") && !said.contains('{') && said != "m_memory_left", "{said}");
         }
-        assert!(left_text(9 * GB + GB / 2, Lang::En).unwrap().contains("about 9 GB"));
+        assert!(left_text(9 * GB + GB / 2, Lang::En).unwrap().contains("Only 9 GB"));
     }
 
     /// A log's start with this said of the request, and this of the card.
@@ -872,6 +1072,47 @@ mod tests {
     const NATIVE: &str = "GPU upload heaps (LARP_UPLOAD_HEAPS_OPT_IN): this Windows offers them itself (24H2 or later), nothing asked";
     const OTHERS: &str = "GPU upload heaps (LARP_UPLOAD_HEAPS_OPT_IN): not asked for, as a winmm.dll beside LumeGX is loaded (another program's, such as OptiScaler): a device it has made already would be removed by the request";
     const CARD: &str = "AMD Radeon RX 6600";
+
+    #[test]
+    fn page_files_are_read_as_windows_lists_them() {
+        assert_eq!(paging_files("?:\\pagefile.sys", "c:"), (0.0, vec!["C:".to_owned()]));
+        assert_eq!(paging_files("C:\\pagefile.sys 0 0\0d:\\pagefile.sys 0 0\0", "C:"), (0.0, vec!["C:".to_owned(), "D:".to_owned()]));
+        assert_eq!(paging_files("C:\\pagefile.sys 1024 2048", "C:"), (2.0, vec![]));
+        assert_eq!(paging_files("", "C:"), (0.0, vec![]));
+    }
+
+    #[test]
+    fn a_drives_kind_is_known_by_its_bus_or_its_seeks() {
+        assert_eq!(drive_kind(Some(17), None), Some(Drive::Nvme));
+        assert_eq!(drive_kind(Some(11), Some(false)), Some(Drive::Ssd));
+        assert_eq!(drive_kind(Some(11), Some(true)), Some(Drive::Hdd));
+        assert_eq!(drive_kind(Some(7), None), None);
+        assert_eq!(drive_of(r"\\no-such-server\share"), None);
+        assert_eq!(drive_of(""), None);
+    }
+
+    /// Without a session Windows' own word counts: the range of addresses it gave the card.
+    #[test]
+    fn rebar_is_told_before_the_first_session() {
+        const GB: u64 = 1 << 30;
+        assert_eq!((whole_range(8 * GB, 8 * GB - (16 << 20)), whole_range(GB / 4, 8 * GB), whole_range(GB / 4, GB / 2)), (Some(true), Some(false), None));
+        let of = |by_log: Rebar, whole, build, mode, extra: &str, card: &str| rebar_now(by_log, whole, Some(build), mode, extra, card);
+        let none = Rebar::Unchecked;
+        assert_eq!(of(none.clone(), Some(true), 19044, true, "", CARD), Rebar::On);
+        assert_eq!(of(none.clone(), Some(true), 19044, false, "", CARD), Rebar::DeveloperMode);
+        assert_eq!(of(none.clone(), Some(true), 26100, false, "", CARD), Rebar::On);
+        assert_eq!(of(none.clone(), Some(true), 26100, false, "LARP_GPU_UPLOAD_HEAPS=0", CARD), Rebar::Off);
+        assert_eq!(of(none.clone(), Some(false), 26100, false, "", "AMD Radeon RX 6700 XT"), Rebar::Bios);
+        assert_eq!(of(none.clone(), Some(false), 26100, false, "", "AMD Radeon RX 5700 XT"), Rebar::Rx5000);
+        assert_eq!(of(none.clone(), Some(false), 26100, false, "", "AMD Radeon RX 580"), Rebar::OldCard);
+        assert_eq!(of(none.clone(), None, 26100, false, "", CARD), none, "not told");
+        // A session's answer stays, but where what it asked for was done since.
+        assert_eq!(of(Rebar::Bios, Some(true), 26100, false, "", CARD), Rebar::On);
+        for kept in [Rebar::On, Rebar::Off, Rebar::OldCard, Rebar::DeveloperMode, Rebar::OtherDll("dxgi.dll".into())] {
+            assert_eq!([Some(true), Some(false), None].map(|whole| of(kept.clone(), whole, 26100, true, "", CARD)), [kept.clone(), kept.clone(), kept]);
+        }
+        assert_eq!([Some(false), None].map(|whole| of(Rebar::Bios, whole, 26100, true, "", CARD)), [Rebar::Bios, Rebar::Bios]);
+    }
 
     #[test]
     fn rebar_is_told_as_the_last_session_found_it() {
@@ -992,7 +1233,7 @@ mod tests {
     fn a_refused_card_is_told_the_driver_found_and_the_one_needed() {
         let old = amd("AMD Radeon RX 5700 XT", "21.5.2");
         let said = driver_words(&old, Lang::En);
-        assert!(said.contains("Driver found: 21.5.2") && said.contains("Driver needed: 23.11.1 or newer") && said.contains("AMD's site"), "{said}");
+        assert!(said.contains("has driver 21.5.2") && said.contains("needs 23.11.1 or newer.") && said.contains("AMD's site"), "{said}");
         for lang in Lang::ALL {
             let said = driver_words(&old, lang);
             assert!(said.contains("21.5.2") && said.contains("23.11.1") && !said.contains('{'), "{lang:?}: {said}");
@@ -1139,8 +1380,9 @@ mod tests {
         }
         for lang in Lang::ALL {
             let said = too_old_words("AMD FirePro W5100", lang);
-            assert!(said.contains("AMD FirePro W5100") && ["RX 400", "RX 500", "RX 5000"].iter().all(|n| said.contains(n)) && !said.contains('{'), "{lang:?}: {said}");
-            assert_eq!(said.contains("too old"), lang == Lang::En, "{lang:?} has its own text");
+            assert!(said.contains("AMD FirePro W5100") && said.contains("RX 5000") && !said.contains('{'), "{lang:?}: {said}");
+            assert_eq!(said.contains("currently doesn't run"), lang == Lang::En, "{lang:?} has its own text");
+            assert!(said.contains("Enhanced Barriers"), "{lang:?}: {said}");
         }
     }
 
@@ -1203,15 +1445,15 @@ mod tests {
 
     #[test]
     fn report_lines_name_the_card_and_its_memory() {
-        let (card, system) = report_lines(&hw("AMD Radeon RX 5700 XT", 7.98, 1920, 1080, 60));
+        let (card, system) = report_lines(&hw("AMD Radeon RX 5700 XT", 7.98, 1920, 1080));
         assert_eq!(card, "AMD Radeon RX 5700 XT, 8 GB");
         assert!(system.contains("32 GB"), "{system}");
         // No answer from `larp.exe adapter` and none in the registry: the player fills it in.
-        assert_eq!(report_lines(&hw("?", 0.0, 1920, 1080, 60)).0, "");
+        assert_eq!(report_lines(&hw("?", 0.0, 1920, 1080)).0, "");
     }
 
-    fn hw(gpu: &str, vram: f64, w: u32, h: u32, hz: u32) -> Hardware {
-        Hardware { gpu: gpu.into(), vram_gb: vram, screen_w: w, screen_h: h, hz, ram_gb: 32.0, cpu_cores: 8, cpu_threads: 16, card_refused: false, refused: Vec::new(), too_old: None, driver: None }
+    fn hw(gpu: &str, vram: f64, w: u32, h: u32) -> Hardware {
+        Hardware { gpu: gpu.into(), vram_gb: vram, screen_w: w, screen_h: h, ram_gb: 32.0, cpu_name: None, card_asked: true, card_refused: false, refused: Vec::new(), too_old: None, driver: None }
     }
 
     #[test]
@@ -1230,21 +1472,5 @@ mod tests {
         assert_eq!(n0(31.6, Lang::En), "32");
         assert_eq!(n0(12288.0, Lang::En), "12,288");
         assert_eq!(n0(12288.0, Lang::Pt), "12.288");
-    }
-
-    #[test]
-    fn cards_without_mesh_shaders_are_known_by_name() {
-        use super::no_mesh_shaders as n;
-        assert!(n("AMD RADEON RX 5700 XT"));
-        assert!(n("AMD RADEON RX 580 2048SP"));
-        assert!(n("RADEON RX VEGA 56"));
-        assert!(n("AMD RADEON VII"));
-        assert!(n("AMD RADEON PRO VII"));
-        assert!(!n("AMD RADEON(TM) 780M GRAPHICS"));
-        assert!(n("NVIDIA GEFORCE GTX 1660 SUPER"));
-        assert!(!n("AMD RADEON RX 6700 XT"));
-        assert!(!n("AMD RADEON RX 7800 XT"));
-        assert!(!n("NVIDIA GEFORCE RTX 3060"));
-        assert!(!n("INTEL(R) ARC(TM) A770 GRAPHICS"));
     }
 }

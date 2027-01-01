@@ -4376,6 +4376,20 @@ mod tests {
         assert_eq!(keys_of(&bound, C::RightTrigger), vec![0x01]);
     }
 
+    /// The launcher's Controls page offers no key and no action that is not known here.
+    #[test]
+    fn the_launchers_keys_and_layout_are_the_games() {
+        let page = include_str!("../../../../../apps/larp-launcher/src/layout.rs");
+        let keys = page.split("const KEYS: &str = \"").nth(1).unwrap().split('"').next().unwrap();
+        for key in keys.split_whitespace().filter(|k| *k != "none") {
+            assert!(parse_vk(key).is_some(), "{key}");
+        }
+        let layout = page.split("const CLASSIC: &[(&str, &str)] = &[").nth(1).unwrap().split("\n];").next().unwrap();
+        let theirs: Vec<Vec<&str>> = layout.lines().map(str::trim).filter(|l| l.starts_with("(\"")).map(|l| l.split('"').skip(1).step_by(2).collect()).collect();
+        let ours: Vec<Vec<&str>> = CLASSIC_PRESET.iter().map(|&(k, v)| vec![k, v]).collect();
+        assert_eq!(theirs, ours);
+    }
+
     #[test]
     fn parse_vk_supports_extended_keys() {
         assert_eq!(parse_vk("SHIFT"), Some(0x10));
