@@ -388,7 +388,11 @@ pub(super) fn unseen_old(p: &Program, st: &Structured, res: &Resources, gone: &[
             }
         }
     }
-    let subst = |bools: &mut Bools, b: Bool| equiv.iter().fold(b, |b, &(var, f)| bools.compose(b, var, f));
+    // (the same few conditions are asked for at every use of every guard's values)
+    let mut done: HashMap<Bool, Bool> = HashMap::new();
+    let mut subst = |bools: &mut Bools, b: Bool| {
+        *done.entry(b).or_insert_with(|| equiv.iter().fold(b, |b, &(var, f)| bools.compose(b, var, f)))
+    };
     let mut out = HashSet::new();
     for (g0, cands) in by_guard {
         let g = subst(&mut bools, g0);
