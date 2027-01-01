@@ -126,6 +126,9 @@ pub const IMPACTS: &[Impact] = &[
     // docs/plano-fps-i3-10105-rx5700xt.md, "CompararAntiLag": 0.0025 ms a frame for the call itself; what the driver
     // does besides was not told apart, so no end is called the faster one.
     i("antilag2", Low, CPU, Unknown),
+    // Its `about`: loading takes more of the processor while it is late. Measured along one way with and without it on
+    // four cores: a few percent of the frame.
+    i("managed_loading", Low, CPU, Listed(&["off", "on"])),
     // The distance `draw_scale` scales. docs/plano-fps-i3-10105-rx5700xt.md, "Duas rodadas de LOD": 0.5 to 0.25 took
     // some 380 of 5650 draws and 0.7 ms off, so not high.
     i("lod_scale", Medium, CPU_GPU, Rising),
@@ -238,10 +241,7 @@ pub fn logged(key: &str, value: &str, base: &str, output: (u32, u32), rx5000: bo
         return missing;
     }
     let table: Values = match (key, output, rx5000) {
-        // Same PC, output, render size, upscaler, generation, cap and texture drop across
-        // starts, log draws in .12 bins with at least two intervals each. 9 PCs, median
-        // −22% (−30 to −19%). Same-light placebo −1.5% on 35 PCs. Memory was unstable.
-        ("lighting", (1920, 1080), true) => &[("normal", Some(1.0), Option::None), ("simple", Some(0.782), Option::None)],
+        // (The two lights have no figure: the logs are of 1.0.17, and the ray-traced one costs less since.)
         ("upscaler_mode", (1920, 1080), true) if value.ends_with('%') || base.ends_with('%') => {
             let gpu = render_time(value).zip(render_time(base)).map(|(x, y)| ((x / y - 1.0) * 100.0).round() as i32);
             // A small step can be below the error of the interpolation.
@@ -432,9 +432,7 @@ mod tests {
     fn the_light_custom_sizes_and_targets_only_have_supported_figures() {
         let full = (1920, 1080);
         let missing = (Option::None, Option::None);
-        assert_eq!(logged("lighting", "simple", "normal", full, true), (Some(-22), Option::None));
-        assert_eq!(logged("lighting", "normal", "simple", full, true), (Some(28), Option::None));
-        assert_eq!(logged("lighting", "simple", "normal", full, false), missing);
+        assert_eq!(logged("lighting", "simple", "normal", full, true), missing);
         assert_eq!(logged("frame_generation", "auto 60", "off", full, true), (Some(14), Some(275)));
         assert_eq!(logged("frame_generation", "auto 40", "off", full, true), missing);
         assert_eq!(logged("mvfg", "auto 40", "off", full, true), (Option::None, Some(110)));
