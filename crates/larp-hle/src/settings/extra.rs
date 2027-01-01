@@ -94,7 +94,7 @@ pub(super) const STARTS: &[Start] = &[
     // `presentqueue`): off, as the card was lost with it on some PCs.
     Start { key: FG_QUEUE, store: Store::Menu, values: OFF_ON, first: Some("LARP_FG_PRESENT_QUEUE") },
     Start {
-        key: "perf_overlay",
+        key: PERF_OVERLAY,
         store: Store::Menu,
         values: &[("0", "menu.choice.off"), ("compact", "look.perf.compact"), ("1", "look.perf.medium")],
         first: Some("LARP_PERF_OVERLAY"),
@@ -116,6 +116,9 @@ pub(super) const STARTS: &[Start] = &[
         first: Some("--card-budget"),
     },
 ];
+
+/// The performance panel: a change shows at once, and at each start after it.
+pub(super) const PERF_OVERLAY: &str = "perf_overlay";
 
 /// NVIDIA's MFG Unlocker: nothing for another maker's card.
 pub(super) const MFG_UNLOCKER: &str = "mfg_unlocker";
@@ -246,7 +249,15 @@ pub(super) fn set_unlisted(s: &mut State, i: usize, to: &str) {
             }
         }
     }
+    shown_now(o.key, to);
     println!("settings       menu: {} at the next start -> {to}", o.key);
+}
+
+/// What of a start option shows at once: the performance panel.
+fn shown_now(key: &str, value: &str) {
+    if key == PERF_OVERLAY {
+        larp_gpu::overlay::perf::show_as(value);
+    }
 }
 
 /// Whether what goes first (the environment, the command line) fixes the
@@ -288,6 +299,7 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
 pub(super) fn keep(s: &mut State, i: usize, to: usize) -> Result<(), String> {
     let o = &STARTS[i];
     let value = o.values[to].0;
+    shown_now(o.key, value);
     println!("settings       menu: {} at the next start -> {}", o.key, name(o.values[to].1));
     match o.store {
         Store::Menu => menu::keep_value(s, o.key, (to != 0 && !value.is_empty()).then_some(value)).map_err(|e| format!("menu_style.ini: {e}")),
@@ -319,6 +331,14 @@ pub(super) fn restart() -> &'static str {
             "look.restart.failed"
         }
     }
+}
+
+/// Ends the game, once no save is being written. Returns the note to show where it goes on instead.
+pub(super) fn quit() -> &'static str {
+    println!("settings       menu: quitting");
+    crate::modules::lifecycle::quit();
+    println!("settings       menu: not quit, a save is still being written");
+    "look.quit.saving"
 }
 
 // ------------------------------------------------------------ shader heap

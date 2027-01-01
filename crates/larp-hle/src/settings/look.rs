@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex};
 
 use larp_game::settings::{Page, Target, When};
 
-use crate::modules::gameinput::mouse;
+use crate::modules::gameinput::{combo, mouse};
 
 mod meter;
 
@@ -128,6 +128,10 @@ pub(super) enum Item {
     Start(usize),
     /// Starts the game again (two presses).
     Restart,
+    /// Ends the game (two presses).
+    Quit,
+    /// The two or three buttons of a pad that show and hide the performance panel: Enter listens for them.
+    PerfPad,
     /// Keyboard driving (takes effect after a restart).
     KeyboardDriving,
     /// The controls' profile (Classic PC, Modern PC, custom).
@@ -193,9 +197,9 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         "look.tab.more",
         &[
             ("look.section.menu", &["language", "*text", "*see", "*style"]),
-            ("look.section.indicators", &["+perf_overlay", "shader_notice", "+advisor"]),
+            ("look.section.indicators", &["+perf_overlay", "*perf_pad", "shader_notice", "+advisor"]),
             ("look.section.defaults", &["*restore_launch", "*restore_builtin"]),
-            ("look.section.share", &["*export", "*import", "*restart"]),
+            ("look.section.share", &["*export", "*import", "*restart", "*quit"]),
             ("look.section.compat", &["+mfg_unlocker"]),
         ],
     ),
@@ -296,6 +300,12 @@ fn all_tabs(s: &State) -> Vec<Tab> {
                             }
                             if k == "*restart" {
                                 return Some(Item::Restart);
+                            }
+                            if k == "*quit" {
+                                return Some(Item::Quit);
+                            }
+                            if k == "*perf_pad" {
+                                return Some(Item::PerfPad);
                             }
                             if k == "*restore_launch" {
                                 return Some(Item::RestoreLaunch);
@@ -449,7 +459,7 @@ fn set_to(s: &mut State, item: Item, to: usize) {
         }
         Item::KeyboardDriving => menu::set_keyboard_driving(s, to != 0),
         Item::Profile => set_profile(s, mouse::Profile::ALL[to.min(mouse::Profile::ALL.len() - 1)]),
-        Item::Restart | Item::Bind(_) | Item::ResetBinds | Item::Export | Item::Import | Item::RestoreLaunch | Item::RestoreBuiltin => {}
+        Item::Restart | Item::Quit | Item::PerfPad | Item::Bind(_) | Item::ResetBinds | Item::Export | Item::Import | Item::RestoreLaunch | Item::RestoreBuiltin => {}
     }
 }
 
@@ -486,6 +496,14 @@ fn set_profile(s: &mut State, p: mouse::Profile) {
 /// A profile's name in the language shown.
 fn profile_name(p: mouse::Profile) -> String {
     t(&format!("controls.profile.{}", p.as_str())).to_owned()
+}
+
+/// The performance panel's buttons as the row shows them.
+fn perf_pad_value(s: &State) -> String {
+    match menu::pad_binding(s).unwrap_or_else(combo::chosen) {
+        0 => "...".to_owned(),
+        buttons => combo::shown(buttons),
+    }
 }
 
 /// An action's keys as the row shows them.
@@ -795,6 +813,7 @@ fn press(s: &mut State, act: u32) {
                         menu::change(s, o, default);
                     }
                     Item::Start(i) if !super::extra::fixed(i) && !super::extra::is_default(s, i) => super::extra::set(s, i, 0),
+                    Item::PerfPad if combo::chosen() != combo::DEFAULT => menu::set_perf_pad(s, 0),
                     Item::Console if !menu::console_fixed() && menu::value(s, "console").is_some() => menu::set_value(s, "console", None),
                     Item::KeyboardDriving if mouse::keyboard_driving_wanted() != mouse::keyboard_driving_default() => {
                         menu::set_keyboard_driving(s, mouse::keyboard_driving_default());
@@ -880,6 +899,19 @@ fn press(s: &mut State, act: u32) {
                     } else {
                         s.menu.note = Some(t(super::extra::restart()).to_owned());
                     }
+                }
+            }
+            Some(Item::Quit) => {
+                if act & CONFIRM != 0 {
+                    let again = t("look.quit.again");
+                    s.menu.note = Some(if prev_note.as_deref() == Some(again) { t(super::extra::quit()) } else { again }.to_owned());
+                }
+            }
+            Some(Item::PerfPad) => {
+                if act & CONFIRM != 0 {
+                    menu::start_pad_bind(s);
+                } else if act & RESET != 0 {
+                    menu::set_perf_pad(s, 0);
                 }
             }
             Some(Item::Style) => {
@@ -1000,6 +1032,16 @@ enum Control {
     Choice,
     /// One of many in order: the value, a track with a knob on it, and both arrows.
     Slider { at: usize, marks: Vec<usize> },
+    /// A pad's buttons, each in a box of its own; `listening`: they are waited for.
+    Caps { names: Vec<&'static str>, listening: bool },
+}
+
+/// The boxes of [`Control::Caps`]: their size, the gap between two and where the last one ends.
+const CAP: (f32, f32, f32) = (46.0, 12.0, 931.0);
+
+/// Where the box `n` of [`Control::Caps`] begins.
+fn cap_from(n: usize) -> f32 {
+    CAP.2 - CAP.0 - (combo::MOST - 1 - n) as f32 * (CAP.0 + CAP.1)
 }
 
 /// A slider's track, from its first value to its last, in the reference's pixels.
@@ -1180,6 +1222,31 @@ fn view(s: &State) -> View {
                     dim: false,
                     pending: false,
                 },
+                Item::Quit => {
+                    let value = t("look.quit.value").to_owned();
+                    Line::Row {
+                        label: t("look.quit.label").to_owned(),
+                        values: vec![value.clone()],
+                        value,
+                        control: Control::Choice,
+                        dim: false,
+                        pending: false,
+                    }
+                }
+                Item::PerfPad => {
+                    let value = perf_pad_value(s);
+                    Line::Row {
+                        label: t("look.perf_pad.label").to_owned(),
+                        values: vec![value.clone()],
+                        value,
+                        control: Control::Caps {
+                            names: combo::names(menu::pad_binding(s).unwrap_or_else(combo::chosen)),
+                            listening: menu::pad_binding(s).is_some(),
+                        },
+                        dim: false,
+                        pending: menu::pad_binding(s).is_some(),
+                    }
+                }
                 Item::Export => Line::Row {
                     label: t("look.share.export.label").to_owned(),
                     value: t("look.share.export.value").to_owned(),
@@ -1242,7 +1309,8 @@ fn view(s: &State) -> View {
                     let values: Vec<String> = super::extra::listed(s, i).iter().map(|&j| super::extra::name(o.values[j].1).to_owned()).collect();
                     let off_on = o.values.len() == 2 && o.values.iter().all(|v| v.1.starts_with("menu.choice.o"));
                     // Kept for the next start: differs from what this run started with.
-                    let pending = o.store == super::extra::Store::Menu && s.launch.starts.get(i).is_some_and(|&was| was != at);
+                    // (The performance panel changed at once.)
+                    let pending = o.store == super::extra::Store::Menu && o.key != super::extra::PERF_OVERLAY && s.launch.starts.get(i).is_some_and(|&was| was != at);
                     pending_any |= pending;
                     Line::Row {
                         label: t(&format!("look.start.{}.label", o.key)).to_owned(),
@@ -1348,6 +1416,18 @@ fn view(s: &State) -> View {
             Vec::new(),
             Vec::new(),
         ),
+        Some(Item::Quit) => (
+            t("look.quit.label").to_owned(),
+            t("look.quit.about").to_owned(),
+            Vec::new(),
+            Vec::new(),
+        ),
+        Some(Item::PerfPad) => (
+            t("look.perf_pad.label").to_owned(),
+            t("look.perf_pad.about").to_owned(),
+            Vec::new(),
+            vec![format!("\t{}", larp_core::i18n::format("controls.bind.now", &[&perf_pad_value(s)]))],
+        ),
         Some(Item::Export) => (
             t("look.share.export.label").to_owned(),
             larp_core::i18n::format("look.share.export.about", &[&super::share::FILE_NAME]),
@@ -1412,7 +1492,10 @@ fn view(s: &State) -> View {
         Some(&Item::Start(i)) => {
             let o = &super::extra::STARTS[i];
             let at = super::extra::current(s, i);
-            let mut notes = vec![t("look.console.next").to_owned()];
+            let mut notes = Vec::new();
+            if o.key != super::extra::PERF_OVERLAY {
+                notes.push(t("look.console.next").to_owned());
+            }
             if super::extra::fixed(i) {
                 notes.push(larp_core::i18n::format("look.start.fixed_by", &[&o.first.unwrap_or("")]));
             }
@@ -2242,6 +2325,30 @@ impl Geo {
     }
 }
 
+/// A pad's button in the middle of its box: the sign that is on it, else its name.
+fn draw_button(c: &mut Canvas, geo: Geo, name: &str, cx: f32, cy: f32) {
+    let (r, t) = (geo.s(11.0), geo.s(2.6).max(1.4));
+    let at = |x: f32, y: f32| (cx + x * r, cy + y * r);
+    let strokes: &[[(f32, f32); 2]] = match name {
+        "Circle" => return c.ring(cx, cy, r, t, TEXT),
+        "Cross" => &[[(-0.9, -0.9), (0.9, 0.9)], [(-0.9, 0.9), (0.9, -0.9)]],
+        "Square" => &[[(-0.9, -0.9), (0.9, -0.9)], [(0.9, -0.9), (0.9, 0.9)], [(0.9, 0.9), (-0.9, 0.9)], [(-0.9, 0.9), (-0.9, -0.9)]],
+        "Triangle" => &[[(0.0, -1.1), (1.1, 0.8)], [(1.1, 0.8), (-1.1, 0.8)], [(-1.1, 0.8), (0.0, -1.1)]],
+        "Up" => &[[(0.0, 1.0), (0.0, -1.0)], [(-0.7, -0.3), (0.0, -1.0)], [(0.7, -0.3), (0.0, -1.0)]],
+        "Down" => &[[(0.0, -1.0), (0.0, 1.0)], [(-0.7, 0.3), (0.0, 1.0)], [(0.7, 0.3), (0.0, 1.0)]],
+        "Left" => &[[(1.0, 0.0), (-1.0, 0.0)], [(-0.3, -0.7), (-1.0, 0.0)], [(-0.3, 0.7), (-1.0, 0.0)]],
+        "Right" => &[[(-1.0, 0.0), (1.0, 0.0)], [(0.3, -0.7), (1.0, 0.0)], [(0.3, 0.7), (1.0, 0.0)]],
+        _ => {
+            let font = c.fit_font(name, (HEAD_FACE, geo.px(24.0), 400), geo.s(CAP.0 - 8.0));
+            let w = c.width(name, font);
+            return c.text(cx - w / 2.0, cy, name, font, TEXT);
+        }
+    };
+    for &[(ax, ay), (bx, by)] in strokes {
+        c.line(at(ax, ay), at(bx, by), t, TEXT);
+    }
+}
+
 /// A row's control at the right of the list, its middle at `mid`.
 #[allow(clippy::too_many_arguments)]
 fn draw_control(
@@ -2282,6 +2389,19 @@ fn draw_control(
             if values.len() > 1 {
                 c.chevron(left, mid, chevron_h, false, ink);
                 c.chevron(right, mid, chevron_h, true, ink);
+            }
+        }
+        Control::Caps { names, listening } => {
+            let half = geo.s(CAP.0) / 2.0;
+            for n in 0..combo::MOST {
+                let cx = geo.x(cap_from(n)) + half;
+                let name = names.get(n);
+                let edge = if *listening { ACCENT } else { SUB };
+                c.rect(cx - half, mid - half, cx + half, mid + half, FIELD, if name.is_some() { 1.0 } else { 0.5 }, true);
+                c.outline(cx - half, mid - half, cx + half, mid + half, geo.s(2.0).max(1.0), edge, if name.is_some() || *listening { 1.0 } else { 0.4 });
+                if let Some(name) = name {
+                    draw_button(c, geo, name, cx, mid);
+                }
             }
         }
         Control::Slider { at, marks } => {
@@ -2545,6 +2665,7 @@ fn paint_with(
                         free.clamp(geo.s(120.0), geo.s(520.0))
                     }
                     Control::Switch(_) => geo.s(520.0),
+                    Control::Caps { .. } => geo.x(cap_from(0) - 30.0) - geo.x(lx0 + 16.0),
                     // As wide as the widest value takes, so that nothing moves as the knob does.
                     Control::Slider { .. } => {
                         let widest = values.iter().map(|v| c.width(v, label_font)).fold(0.0, f32::max);
@@ -2557,6 +2678,7 @@ fn paint_with(
                 // What it weighs, where the value leaves room for the mark.
                 let value_from = match control {
                     Control::Slider { .. } => geo.x(TRACK.0 - 26.0) - values.iter().map(|v| c.width(v, label_font)).fold(0.0, f32::max),
+                    Control::Caps { .. } => geo.x(cap_from(0)),
                     _ => geo.x(855.0) - c.width(value, label_font),
                 };
                 let label_end = v.impact.draw_mark(&mut c, geo, i, label_end, mid, value_from - geo.s(40.0));
@@ -3487,6 +3609,26 @@ mod tests {
                 assert!(tabs(&s).iter().flat_map(rows).any(|i| i == Item::Opt(at)) && menu::has_row(&s, at), "{key}");
             }
         }
+    }
+
+    /// Quitting takes two presses, and the performance panel waits for no restart.
+    #[test]
+    fn quit_asks_first_and_the_performance_panel_is_not_marked_as_waiting() {
+        let mut s = crate::settings::test_state();
+        s.menu.values = Some(Default::default());
+        let find = |s: &State, item: Item| tabs(s).iter().enumerate().find_map(|(tab, t)| Some((tab, rows(t).iter().position(|r| *r == item)?))).unwrap();
+        let panel = Item::Start(super::super::extra::start("perf_overlay").unwrap());
+        let (tab, row) = find(&s, panel);
+        let (_, quit) = find(&s, Item::Quit);
+        s.menu.look.row.resize(tabs(&s).len(), 0);
+        s.menu.look.tab = tab;
+        s.menu.look.row[tab] = row;
+        s.menu.values = Some([("perf_overlay".to_owned(), "compact".to_owned())].into());
+        let v = view(&s);
+        assert!(v.lines.iter().all(|l| !matches!(l, Line::Row { pending: true, .. })) && v.foot_note.is_none());
+        s.menu.look.row[tab] = quit;
+        press(&mut s, CONFIRM);
+        assert_eq!(s.menu.note.as_deref(), Some(t("look.quit.again")));
     }
 
     /// Every option and every start option is in exactly one section, the

@@ -26,6 +26,7 @@ use crate::{HleExport, HleModule};
 
 pub mod mnk;
 pub mod mouse;
+pub(crate) mod combo;
 mod haptics;
 mod taps;
 mod events;
@@ -525,6 +526,16 @@ fn perf_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
     keys
 }
 
+/// The buttons of a pad that together do as F9 does, where the player chose some ([`combo`]). The title
+/// is not given them while they are held together.
+fn perf_combo(pads: &mut [Option<PadState>; PADS], blocked: bool) {
+    static HELD: std::sync::Mutex<Option<combo::Held>> = std::sync::Mutex::new(None);
+    let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
+    if held.get_or_insert_default().step(pads, combo::chosen(), blocked) {
+        larp_gpu::overlay::perf::toggle();
+    }
+}
+
 /// Diagnostics: F7 captures the next frame with its targets
 /// (`larp_gpu::capture::key`); F8, while the pass recorder is on
 /// (`larp_gpu::passrec`), starts or stops its continuous recording. The
@@ -593,13 +604,9 @@ fn menu_poll_state(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> (u32, 
         .filter(|(vk, _)| keys.iter().any(|k| k.virtual_key == *vk))
         .fold(0, |all, (_, action)| all | action);
     for pad in pads.iter().flatten() {
-        // Controller toggle for the F10 settings menu (Issue #32):
-        // View + Menu (Back+Start / Create+Options) or LB + RB + View.
-        const CHORD_VIEW_MENU: u32 = VIEW | MENU;
-        const CHORD_BUMPERS_VIEW: u32 = LEFT_SHOULDER | RIGHT_SHOULDER | VIEW;
-        if (pad.buttons & CHORD_VIEW_MENU) == CHORD_VIEW_MENU
-            || (pad.buttons & CHORD_BUMPERS_VIEW) == CHORD_BUMPERS_VIEW
-        {
+        // Controller toggle for the F10 settings menu (Issue #32): LB + RB + View. View + Menu is
+        // the performance panel's, where the player chose no other buttons for it (`combo`).
+        if pad.buttons & combo::OF_MENU == combo::OF_MENU {
             held |= menu::TOGGLE;
         }
         held |= BUTTONS.iter().filter(|(bit, _)| pad.buttons & bit != 0).fold(0, |all, (_, action)| all | action);
@@ -689,20 +696,23 @@ fn menu_poll_state_boundary_between_analog_drift_and_digital_close_button() {
     assert!(sw_deflected.active(held_past, btns_past, &vks_past, t1));
     assert!(!sw_deflected.active(held_past, btns_past, &vks_past, t0 + menu::SWALLOW_MAX));
 
-    // Controller close chord (View+Menu) with analog drift stays swallowed
+    // Controller close chord (LB+RB+View) with analog drift stays swallowed
     // across a slow (~1 s) hold while either chord button is held, then
     // releases despite ongoing drift (or at SWALLOW_MAX if held past the cap).
-    let chord_close = PadState { buttons: VIEW | MENU, left_x: 0.35, ..Default::default() };
+    let chord_close = PadState { buttons: combo::OF_MENU, left_x: 0.35, ..Default::default() };
     let (ch, cb, cv) = menu_poll_state(&[Some(chord_close), None, None, None], &[]);
-    assert_eq!((ch, cb), (menu::TOGGLE, VIEW | MENU));
+    assert_eq!((ch & menu::TOGGLE, cb), (menu::TOGGLE, combo::OF_MENU));
+    // (View + Menu is the performance panel's.)
+    let panel = PadState { buttons: combo::DEFAULT, ..Default::default() };
+    assert_eq!(menu_poll_state(&[Some(panel), None, None, None], &[]).0, 0);
     let sw_chord = menu::Swallow::start(ch, cb, &cv, t0);
     let at_1s = t0 + Duration::from_secs(1);
     assert!(sw_chord.active(ch, cb, &cv, at_1s));
     let view_only = PadState { buttons: VIEW, left_x: 0.35, ..Default::default() };
     let (vh, vb, vv) = menu_poll_state(&[Some(view_only), None, None, None], &[]);
     assert!(sw_chord.active(vh, vb, &vv, at_1s));
-    let menu_only = PadState { buttons: MENU, left_x: 0.35, ..Default::default() };
-    let (mh, mb, mv) = menu_poll_state(&[Some(menu_only), None, None, None], &[]);
+    let bumper_only = PadState { buttons: LEFT_SHOULDER, left_x: 0.35, ..Default::default() };
+    let (mh, mb, mv) = menu_poll_state(&[Some(bumper_only), None, None, None], &[]);
     assert!(sw_chord.active(mh, mb, &mv, at_1s));
     assert!(!sw_chord.active(held_drift, btns_drift, &vks_drift, at_1s + Duration::from_millis(50)));
     assert!(!sw_chord.active(ch, cb, &cv, t0 + menu::SWALLOW_MAX));
@@ -1017,7 +1027,7 @@ impl Hub {
     /// Reads the host once; device callbacks run on the calling thread.
     fn poll(&self) {
         stats::poll_begins();
-        let (pads, keys) = {
+        let (mut pads, keys) = {
             let asked = Instant::now();
             let mut source = lock(&self.source);
             let wait = asked.elapsed();
@@ -1046,6 +1056,7 @@ impl Hub {
         // Neutralise mapped mouse buttons as well as host keys/pads while
         // the settings overlay or pipeline prewarm owns input.
         let blocked = menu_input(&pads, &keys) || larp_gpu::pipeline::holding_input();
+        perf_combo(&mut pads, blocked);
         crate::nativekeys::block(blocked);
         crate::nativekeys::tick();
         let darners = mnk::mouse_captured();
