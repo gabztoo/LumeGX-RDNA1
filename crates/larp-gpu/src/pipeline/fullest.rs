@@ -9,15 +9,19 @@
 //!   group is one of the header's is followed too: the program compares its number with the header's
 //!   count of groups, or takes the rest by that count.
 //!
-//! For some that holds only where the four top bits of the first root constant are 0. With the first
-//! three the program packs copies of a one-group mesh into a group, with the fourth it takes the
-//! group's number from a list the title's culling wrote: neither can be followed.
+//! Most have two ways more, by the top bits of the first root constant ([`copies`]):
+//! - *A list* (bit 28): the group's number is read from a list the title's culling wrote. The number is
+//!   not followed there, only that the count is read at it in the same header. The title's two programs
+//!   that test groups write only numbers under the header's count; a number past it would name no group,
+//!   and the draw would be no mesh's today either.
+//! - *Copies* (bits 29 to 31, k): up to 2^k copies of the mesh's one group in a group, so 2^k times its
+//!   triangles. The title chooses k so that they stay within 128.
 //!
 //! In all of them the header's view is the raw buffer (a stride of 1) with the lowest register in the
 //! table of root parameter 1. Not listed are programs with tessellation, a few whose number passes
 //! through a register the walk does not follow, and any program not seen: they launch the full count.
 //!
-//! The list (`fullest.bin`): how many have no such condition, those, then those that have it; of each
+//! The list (`fullest.bin`): how many have neither way, those, then those that have one; of each
 //! the first 32 bits of its hash, in order. Made by `tools/mesh-fullest/fullest.py`, which does the
 //! walk, from what the test `the_mesh_programs_as_text` writes.
 
@@ -31,14 +35,21 @@ pub(crate) struct Header {
     /// The header's view: its table's root parameter and its place in the table, in bytes.
     pub(crate) table: u8,
     pub(crate) at: u32,
-    /// The root parameter whose first constant's top four bits ([`TOP`]) have to be 0.
-    pub(crate) zero: Option<u8>,
+    /// The root parameter whose first constant says how the program takes its groups ([`copies`]).
+    pub(crate) ways: Option<u8>,
 }
 
-/// Where the top four bits of a constant begin.
-pub(crate) const TOP: u32 = 28;
+/// The most copies of its mesh's group a program packs into one, as a power of two, by the first root
+/// constant. None where the constant is not as the title makes it for copies (always with bits 27 and 28).
+#[inline]
+pub(crate) fn copies(constant: u32) -> Option<u32> {
+    match constant >> 29 {
+        0 => Some(0),
+        k => (constant >> 27 & 3 == 3).then_some(k),
+    }
+}
 
-/// Whether the program whose hash begins with `hash` is listed, and with the condition.
+/// Whether the program whose hash begins with `hash` is listed, and with ways of its own.
 fn listed(hash: u32) -> Option<bool> {
     let (words, _) = PROGRAMS.as_chunks::<4>();
     let (first, words) = words.split_first()?;
@@ -60,7 +71,7 @@ fn header_by(conditional: bool, used: &[UsedResource], constants: impl IntoItera
         .iter()
         .filter(|u| u.kind == ResourceType::Srv && u.root == RootType::Table && u.slot == TABLE && u.stride == 1)
         .min_by_key(|u| u.lower_bound)?;
-    let zero = if conditional {
+    let ways = if conditional {
         let mut slots = constants.into_iter();
         let slot = slots.next()?;
         // (The title's programs have one root parameter of constants.)
@@ -71,7 +82,7 @@ fn header_by(conditional: bool, used: &[UsedResource], constants: impl IntoItera
     } else {
         None
     };
-    Some(Header { table: TABLE, at: view.table_offset_dwords * 4, zero })
+    Some(Header { table: TABLE, at: view.table_offset_dwords * 4, ways })
 }
 
 #[cfg(test)]
@@ -127,6 +138,17 @@ mod tests {
     }
 
     #[test]
+    fn copies_are_only_as_the_title_packs_them() {
+        for low in [0, 1 << 27, 1 << 28, 3 << 27, 0x07ff_ffff] {
+            assert_eq!(copies(low), Some(0));
+        }
+        for k in 1..8 {
+            assert_eq!(copies(k << 29 | 3 << 27 | 77), Some(k));
+            assert_eq!([0, 1 << 27, 1 << 28].map(|other| copies(k << 29 | other)), [None; 3]);
+        }
+    }
+
+    #[test]
     fn the_header_is_the_raw_buffer_with_the_lowest_register() {
         let view = |slot, lower_bound, at, stride| UsedResource {
             kind: ResourceType::Srv,
@@ -139,8 +161,8 @@ mod tests {
             slot,
         };
         let used = [view(0, 26, 672, 1), view(1, 15, 0, 128), view(1, 270, 96, 1), view(1, 75, 40, 1), view(1, 7, 56, 4)];
-        assert_eq!(header_by(false, &used, []), Some(Header { table: 1, at: 160, zero: None }));
-        assert_eq!(header_by(true, &used, [4, 4]), Some(Header { table: 1, at: 160, zero: Some(4) }));
+        assert_eq!(header_by(false, &used, []), Some(Header { table: 1, at: 160, ways: None }));
+        assert_eq!(header_by(true, &used, [4, 4]), Some(Header { table: 1, at: 160, ways: Some(4) }));
         // The constant is not there, or not known.
         assert_eq!(header_by(true, &used, []), None);
         assert_eq!(header_by(true, &used, [3, 4]), None);

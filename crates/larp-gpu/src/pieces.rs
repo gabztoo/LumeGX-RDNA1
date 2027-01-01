@@ -298,7 +298,7 @@ struct Buffer {
     /// The slots it takes.
     slots: u32,
     /// A large buffer's free units: first unit → units, apart.
-    free: Option<BTreeMap<u32, u32>>,
+    free: Option<Free>,
     /// A large buffer that is a reserved one: its memory follows its
     /// pieces' spans.
     sparse: Option<Arc<crate::sparse::Sparse>>,
@@ -346,9 +346,6 @@ struct State {
     /// What waits for lists not sent yet first ([`unsent`]), by the number of the last list that
     /// had begun at the release (so in order); then it rests.
     held: VecDeque<(u64, Rest)>,
-    /// Copies waiting for the next submission, and their bytes.
-    copies: Vec<crate::host::CopyUp>,
-    bytes: u64,
     upload: Option<Upload>,
     next_id: u64,
     large_made: u64,
@@ -361,7 +358,35 @@ unsafe impl Send for State {}
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 /// The number of the piece made last ([`latest`]).
 static LATEST: AtomicU64 = AtomicU64::new(0);
-/// Lock-free mirrors of `State::copies` non-empty and the earliest
+/// Copies waiting for the next submission, under a lock of their own that is
+/// held for no more than a push or a take. Taken inside [`STATE`]'s lock or
+/// alone, and nothing is locked under it: a submission takes them while a
+/// making holds the table's lock, which it does for up to 20 ms where its
+/// thread, one of the title's lowest, is given no processor.
+static QUEUED: Mutex<Vec<crate::host::CopyUp>> = Mutex::new(Vec::new());
+/// The bytes of [`QUEUED`] and of those still being read into upload memory. More of them
+/// only under the table's lock ([`wait_for_room`]), fewer at any time.
+static WAITING: AtomicU64 = AtomicU64::new(0);
+
+/// `LARP_PIECES_TAKEN_APART` (on; `0`: a submission waits for the table's lock to take the copies).
+fn taken_apart() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::perf_flags::speed_on("LARP_PIECES_TAKEN_APART"))
+}
+
+/// `copy` goes with the next submission.
+fn queue(copy: crate::host::CopyUp) {
+    let mut queued = QUEUED.lock().unwrap_or_else(|e| e.into_inner());
+    queued.push(copy);
+    HAS_COPIES.store(true, Ordering::Release);
+}
+
+/// `len` bytes fewer wait.
+fn fewer(len: u64) {
+    let _ = WAITING.fetch_update(Relaxed, Relaxed, |n| Some(n.saturating_sub(len)));
+}
+
+/// Lock-free mirrors of [`QUEUED`] non-empty and the earliest
 /// `State::resting` submission number so [`take`] skips `STATE` when idle.
 static HAS_COPIES: AtomicBool = AtomicBool::new(false);
 static NEXT_REST: AtomicU64 = AtomicU64::new(u64::MAX);
@@ -377,6 +402,8 @@ pub(crate) fn owed() -> u64 {
     }
     OWED.lock().unwrap_or_else(|e| e.into_inner()).len() as u64
 }
+/// How long a making that waits for room waits before it looks again.
+const DRAINED_LOOK: std::time::Duration = std::time::Duration::from_millis(4);
 /// Signalled when a submission took what waited.
 static DRAINED: Condvar = Condvar::new();
 
@@ -465,7 +492,7 @@ impl State {
             match rest {
                 Rest::Units(slot, first, n, span) => {
                     if let Some(free) = self.buffers.get_mut(&slot).and_then(|b| b.free.as_mut()) {
-                        give(free, first, n);
+                        free.give(first, n);
                     }
                     if let Some(span) = span {
                         dropped.push(SettledDrop::Span(span));
@@ -571,7 +598,7 @@ impl State {
             }
             crate::descriptor::stage::changed(start, start + u64::from(slots) * LARGE);
         }
-        let free = large.then(|| BTreeMap::from([(0, UNITS)]));
+        let free = large.then(|| Free::whole(UNITS));
         self.buffers.insert(slot, Buffer { resource, slots, free, sparse });
         if large {
             self.large_made += 1;
@@ -596,7 +623,7 @@ impl State {
         let mut found = None;
         for (&slot, b) in &mut self.buffers {
             let Some(free) = b.free.as_mut() else { continue };
-            if let Some(first) = take_units(free, n) {
+            if let Some(first) = free.take(n) {
                 found = Some((slot, first));
                 break;
             }
@@ -606,7 +633,7 @@ impl State {
             None => {
                 let slot = self.new_buffer(1, LARGE, true)?;
                 let free = self.buffers.get_mut(&slot)?.free.as_mut()?;
-                (slot, take_units(free, n)?)
+                (slot, free.take(n)?)
             }
         };
         let offset = u64::from(first) * UNIT;
@@ -616,7 +643,7 @@ impl State {
                 Some(span) => Some(span),
                 None => {
                     if let Some(free) = b.free.as_mut() {
-                        give(free, first, n);
+                        free.give(first, n);
                     }
                     add(NO_BUFFER, 1);
                     return None;
@@ -762,30 +789,81 @@ fn upload(len: u64) -> Option<Cut> {
     Some(cut)
 }
 
-/// `n` units from the first free run that has them.
-fn take_units(free: &mut BTreeMap<u32, u32>, n: u32) -> Option<u32> {
-    let (&first, &len) = free.iter().find(|&(_, &len)| len >= n)?;
-    free.remove(&first);
-    if len > n {
-        free.insert(first + n, len - n);
-    }
-    Some(first)
+/// The free units of a large buffer.
+///
+/// A piece gets the first run that has room. After a while in a city hundreds of short runs lie in
+/// front of that one, in every buffer, and each making walked them all with the table's lock held.
+/// So for each length `1 << c` the place is kept in front of which no run is that long, and a
+/// search begins there: at the same run in the end.
+#[derive(Default)]
+struct Free {
+    /// First unit -> units, apart.
+    runs: BTreeMap<u32, u32>,
+    /// No run that begins before `none_before[c]` has `1 << c` units or more.
+    none_before: [u32; LENGTHS],
 }
 
-/// Units `[first, first + n)` free again, joined with their neighbours.
-fn give(free: &mut BTreeMap<u32, u32>, mut first: u32, mut n: u32) {
-    if let Some((&a, &len)) = free.range(..first).next_back()
-        && a + len == first
-    {
-        free.remove(&a);
-        first = a;
-        n += len;
+/// Lengths up to a whole buffer's.
+const LENGTHS: usize = 21;
+const _: () = assert!(UNITS < 1 << LENGTHS);
+
+/// `LARP_PIECES_FROM` (on; `0`: every search begins at the buffer's start).
+fn from_known() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::perf_flags::speed_on("LARP_PIECES_FROM"))
+}
+
+impl Free {
+    fn whole(units: u32) -> Free {
+        Free { runs: BTreeMap::from([(0, units)]), ..Free::default() }
     }
-    if let Some(&len) = free.get(&(first + n)) {
-        free.remove(&(first + n));
-        n += len;
+
+    /// `n` units (one at least) from the first free run that has them.
+    fn take(&mut self, n: u32) -> Option<u32> {
+        let from = if from_known() { self.none_before[n.ilog2() as usize] } else { 0 };
+        let mut longest = 0;
+        let found = self.runs.range(from..).find(|&(_, &len)| {
+            let fits = len >= n;
+            if !fits {
+                longest = longest.max(len);
+            }
+            fits
+        });
+        let found = found.map(|(&first, &len)| (first, len));
+        // Of the lengths no run passed on the way has: in front of `from` there is none of them either.
+        let end = found.map_or(u32::MAX, |f| f.0);
+        for (c, before) in self.none_before.iter_mut().enumerate().skip(n.ilog2() as usize) {
+            if 1 << c > longest {
+                *before = (*before).max(end);
+            }
+        }
+        let (first, len) = found?;
+        self.runs.remove(&first);
+        if len > n {
+            self.runs.insert(first + n, len - n);
+        }
+        Some(first)
     }
-    free.insert(first, n);
+
+    /// Units `[first, first + n)` free again, joined with their neighbours.
+    fn give(&mut self, mut first: u32, mut n: u32) {
+        let runs = &mut self.runs;
+        if let Some((&a, &len)) = runs.range(..first).next_back()
+            && a + len == first
+        {
+            runs.remove(&a);
+            first = a;
+            n += len;
+        }
+        if let Some(&len) = runs.get(&(first + n)) {
+            runs.remove(&(first + n));
+            n += len;
+        }
+        runs.insert(first, n);
+        for before in &mut self.none_before[..=n.ilog2() as usize] {
+            *before = (*before).min(first);
+        }
+    }
 }
 
 static SAID_SLOTS: std::sync::Once = std::sync::Once::new();
@@ -989,11 +1067,9 @@ pub(crate) fn raise(to: &ID3D12Resource, at: u64, system: usize, len: usize) -> 
     if !crate::host::read_title(system as *const u8, into) {
         return false;
     }
-    let mut g = state();
-    let s = g.get_or_insert_with(State::default);
-    s.bytes += len as u64;
-    s.copies.push(crate::host::CopyUp { class: crate::host::CopyClass::Pieces, to: to.clone(), from, offset, at, len: len as u64 });
-    HAS_COPIES.store(true, Ordering::Release);
+    let _g = state();
+    WAITING.fetch_add(len as u64, Relaxed);
+    queue(crate::host::CopyUp { class: crate::host::CopyClass::Pieces, to: to.clone(), from, offset, at, len: len as u64 });
     true
 }
 
@@ -1036,10 +1112,9 @@ fn send(bytes: &Owed) -> bool {
         return true;
     };
     let (to, offset_in) = to;
-    // The number and the copy of the bytes it is of, under one lock: a list that finds the number
-    // is sent behind the copy.
-    s.fullest_of(address, id, len, fullest);
-    s.copies.push(crate::host::CopyUp {
+    // The copy of the bytes first, then the number: a list that finds the number is sent behind
+    // the copy.
+    queue(crate::host::CopyUp {
         class: crate::host::CopyClass::Pieces,
         to,
         from: buffer,
@@ -1047,7 +1122,7 @@ fn send(bytes: &Owed) -> bool {
         at: offset_in + at,
         len: len as u64,
     });
-    HAS_COPIES.store(true, Ordering::Release);
+    s.fullest_of(address, id, len, fullest);
     true
 }
 
@@ -1077,7 +1152,7 @@ fn pay_owed() {
         |o| state().as_ref().is_some_and(|s| s.pieces.get(&o.address).is_some_and(|p| p.id == o.id && !p.written)),
         |o| {
             // (Counted with no wait for room: the submission that makes room is this one.)
-            state().get_or_insert_with(State::default).bytes += o.len as u64;
+            WAITING.fetch_add(o.len as u64, Relaxed);
             send(o)
         },
     );
@@ -1094,20 +1169,27 @@ fn pay_owed() {
 /// took them (at most a second, counted); then counts `len` with them.
 fn wait_for_room(len: u64) {
     let mut g = state();
-    let busy = |g: &Option<State>| g.as_ref().is_some_and(|s| s.bytes > 0 && s.bytes + len > MOST);
-    if busy(&g) {
+    let busy = || {
+        let bytes = WAITING.load(Relaxed);
+        bytes > 0 && bytes + len > MOST
+    };
+    if busy() {
         add(WAITS, 1);
         let until = std::time::Instant::now() + std::time::Duration::from_secs(1);
-        while busy(&g) {
+        while busy() {
             let left = until.saturating_duration_since(std::time::Instant::now());
             if left.is_zero() {
                 add(WAIT_TIMEOUTS, 1);
                 break;
             }
+            // (In short waits: a submission that takes the copies without this lock can say so
+            // between the look and the wait.)
+            let left = if taken_apart() { left.min(DRAINED_LOOK) } else { left };
             g = DRAINED.wait_timeout(g, left).unwrap_or_else(|e| e.into_inner()).0;
         }
     }
-    g.get_or_insert_with(State::default).bytes += len;
+    WAITING.fetch_add(len, Relaxed);
+    drop(g);
 }
 
 /// A copy of `len` bytes counted by [`wait_for_room`] is given up (no
@@ -1115,9 +1197,8 @@ fn wait_for_room(len: u64) {
 /// lock), and a making waiting for room is woken once the lock is let go.
 /// Left unwoken, it slept out its whole second (from ka1qux/clancy-larp
 /// dfe0e1a).
-fn release_room(mut g: std::sync::MutexGuard<'_, Option<State>>, len: u64) {
-    let Some(s) = g.as_mut() else { return };
-    s.bytes = s.bytes.saturating_sub(len);
+fn release_room(g: std::sync::MutexGuard<'_, Option<State>>, len: u64) {
+    fewer(len);
     drop(g);
     DRAINED.notify_all();
 }
@@ -1134,15 +1215,27 @@ pub(crate) fn take() -> Vec<crate::host::CopyUp> {
     {
         return Vec::new();
     }
-    let mut g = state();
-    let Some(s) = g.as_mut() else { return Vec::new() };
-    let settled_drop = s.settle();
-    let copies = std::mem::take(&mut s.copies);
-    HAS_COPIES.store(false, Ordering::Release);
+    // Where another thread is in the table its freed spaces are settled by a later submission, or by
+    // the next making: nothing is late but their being free.
+    let mut g = if taken_apart() {
+        match STATE.try_lock() {
+            Ok(g) => Some(g),
+            Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        }
+    } else {
+        Some(state())
+    };
+    let settled_drop = g.as_mut().and_then(|g| g.as_mut()).map(State::settle).unwrap_or_default();
+    let copies = {
+        let mut queued = QUEUED.lock().unwrap_or_else(|e| e.into_inner());
+        HAS_COPIES.store(false, Ordering::Release);
+        std::mem::take(&mut *queued)
+    };
     // Only the bytes of the copies taken go: those of copies still being
     // read into upload memory stay counted until they are queued or given up.
     let taken: u64 = copies.iter().map(|c| c.len).sum();
-    s.bytes = s.bytes.saturating_sub(taken);
+    fewer(taken);
     drop(g);
     if !settled_drop.is_empty() {
         crate::host::reap_now(0, settled_drop);
@@ -1749,7 +1842,7 @@ pub(crate) fn report(frames: f64) {
             s.buffers.values().filter(|b| b.free.is_some()).count(),
             s.buffers.values().filter(|b| b.free.is_none()).count(),
             s.resting.len() + s.held.len(),
-            s.bytes,
+            WAITING.load(Relaxed),
         )
     });
     tracing::debug!(
@@ -2050,7 +2143,7 @@ pub(crate) mod source_tests {
 
         // The number of a mesh's fullest group stands from the making, and ends with every way its
         // bytes can change.
-        let known = || super::fullest::number(BASE).map(|n| n.corners(384));
+        let known = || super::fullest::number(BASE).map(|n| n.corners(0, 384));
         memory.fill(0);
         let made = |id: u64, count: Option<u8>| {
             place(BASE, id, &memory);
@@ -2102,6 +2195,60 @@ pub(crate) mod source_tests {
         assert!(!fill(memory.as_ptr() as u64, &mut into));
         assert_eq!(into, [0xaa; 64]);
         RANGE[1].store(0, Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod free_tests {
+    use super::{Free, UNITS};
+    use std::collections::BTreeMap;
+
+    /// The search from the start, as it was.
+    fn first_fit(runs: &BTreeMap<u32, u32>, n: u32) -> Option<u32> {
+        runs.iter().find(|&(_, &len)| len >= n).map(|(&first, _)| first)
+    }
+
+    #[test]
+    fn a_piece_lies_where_the_search_from_the_start_puts_it() {
+        assert!(super::from_known(), "on unless turned off");
+        let mut seed = 0x1234_5678_9abc_def1u64;
+        let mut random = |below: u32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 16) as u32 % below
+        };
+        let (mut full, mut passed, mut walked) = (0, 0u64, 0u64);
+        for units in [UNITS, 5000, 64] {
+            let mut free = Free::whole(units);
+            let mut live: Vec<(u32, u32)> = Vec::new();
+            for round in 0..20_000 {
+                // Filled and emptied by turns.
+                let making = random(100) < if round / 2500 % 2 == 0 { 70 } else { 40 };
+                if making {
+                    let order = random(units.ilog2());
+                    let n = 1 + random(1 << order);
+                    let at = first_fit(&free.runs, n);
+                    walked += free.runs.range(..at.unwrap_or(u32::MAX)).count() as u64;
+                    passed += free.runs.range(free.none_before[n.ilog2() as usize]..at.unwrap_or(u32::MAX)).count() as u64;
+                    assert_eq!(free.take(n), at, "round {round}, {n} units");
+                    match at {
+                        Some(at) => live.push((at, n)),
+                        None => full += 1,
+                    }
+                } else if !live.is_empty() {
+                    let (at, n) = live.swap_remove(random(live.len() as u32) as usize);
+                    free.give(at, n);
+                }
+            }
+            for (at, n) in live {
+                free.give(at, n);
+            }
+            assert_eq!(free.runs, BTreeMap::from([(0, units)]));
+        }
+        assert!(full > 100, "full {full} times");
+        assert!(passed * 3 < walked, "runs passed over: {passed}, from the start {walked}");
+        println!("runs passed over: {passed}, from the start {walked}");
     }
 }
 
@@ -2170,6 +2317,54 @@ mod owed_tests {
             true
         }));
         assert_eq!(into, [7; 8]);
+    }
+
+    /// A submission takes the copies while a making has the table, in their order, and one that waits
+    /// for room goes on once they are gone.
+    #[test]
+    fn copies_are_taken_while_a_making_holds_the_table() {
+        use super::{MOST, WAITING, fewer, queue, take, wait_for_room};
+        use std::sync::atomic::Ordering::Relaxed;
+        assert!(super::taken_apart(), "on unless turned off");
+        let _one = crate::softdevice::one();
+        let buffer = crate::rt::software_buffer();
+        let before = WAITING.load(Relaxed);
+        let copy = |at: u64| crate::host::CopyUp {
+            class: crate::host::CopyClass::Pieces,
+            to: buffer.clone(),
+            from: buffer.clone(),
+            offset: 0,
+            at,
+            len: MOST / 2,
+        };
+        for at in [1, 2, 3] {
+            WAITING.fetch_add(MOST / 2, Relaxed);
+            queue(copy(at));
+        }
+        std::thread::scope(|scope| {
+            let table = state();
+            let (tell, told) = std::sync::mpsc::channel();
+            scope.spawn(move || tell.send(take().iter().map(|c| c.at).collect::<Vec<_>>()));
+            let taken = told.recv_timeout(std::time::Duration::from_secs(20));
+            drop(table);
+            assert_eq!(taken.expect("it waits for the table"), [1, 2, 3]);
+        });
+        assert_eq!(WAITING.load(Relaxed), before);
+        assert!(take().is_empty());
+        // Full: a making waits, and is let on by a take that has not the table's lock.
+        WAITING.fetch_add(MOST, Relaxed);
+        std::thread::scope(|scope| {
+            let making = scope.spawn(|| {
+                let began = std::time::Instant::now();
+                wait_for_room(256);
+                began.elapsed()
+            });
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            fewer(MOST);
+            assert!(making.join().unwrap() < std::time::Duration::from_millis(900), "it slept its second out");
+        });
+        fewer(256);
+        assert_eq!(WAITING.load(Relaxed), before);
     }
 
     fn owed(id: u64) -> Owed {

@@ -333,7 +333,7 @@ pub(crate) fn part(indirect: bool) {
     }
 }
 
-/// `LARP_MESH_PART_ROOM=1`: the place of a part of an indirect record outside a batch holds all the
+/// `LARP_MESH_PART_ROOM` (on; `0`: not): the place of a part of an indirect record outside a batch holds all the
 /// groups the clamp may give the part ([`part_most`]).
 ///
 /// Without it the clamp gives a part up to what the whole buffer holds, and the place is made for
@@ -343,9 +343,9 @@ pub(crate) fn part(indirect: bool) {
 pub(crate) fn part_room() -> bool {
     static ROOM: OnceLock<bool> = OnceLock::new();
     *ROOM.get_or_init(|| {
-        let on = std::env::var("LARP_MESH_PART_ROOM").is_ok_and(|v| v.trim() == "1");
-        if on {
-            tracing::info!("mesh records: a part outside a batch has room for all the groups it may run (LARP_MESH_PART_ROOM=1)");
+        let on = crate::perf_flags::speed_on("LARP_MESH_PART_ROOM");
+        if !on {
+            tracing::info!("mesh records: a part outside a batch may run more groups than it has room for (LARP_MESH_PART_ROOM=0)");
         }
         on
     })
@@ -384,6 +384,18 @@ fn room_for(per_part: u32, record_bytes: u32, bytes: u64, most: u32, largest: u3
     }
     let asked = if largest > most { largest.saturating_add(largest / 4) } else { most };
     per_part.min(asked)
+}
+
+/// The most groups a record has in a batch, of the `per_part` the whole buffer holds. Without
+/// [`part_room`] at most [`crate::indirect::most_record_groups`]: a record of more (players' logs have up
+/// to 8,905) lost the rest, untold.
+pub(crate) fn batch_groups(per_part: u32) -> u32 {
+    if part_room() { per_part } else { per_part.min(crate::indirect::most_record_groups()) }
+}
+
+/// The largest record so far, for the parts of one outside a batch (0 without [`part_room`]).
+pub(crate) fn largest_asked() -> u32 {
+    if part_room() { LARGEST.load(std::sync::atomic::Ordering::Relaxed) } else { 0 }
 }
 
 /// An indirect execution of mesh dispatches run as records, of at most `most` records.
@@ -634,6 +646,11 @@ pub(crate) fn clamped_early(list: &crate::host::HostList, r: &Records, wait: boo
     in_one_call(list, &[TO_ARGUMENTS, TO_PLACES], wait.then_some((r, before, D3D12_BARRIER_SYNC_COMPUTE_SHADING)));
 }
 
+/// Between a batch's passes and a look at what they wrote (`crate::pieces::fullest::look`).
+pub(crate) fn before_look(list: &crate::host::HostList, r: &Records) {
+    barriers(&list.list(), &[Some(uav(r))]);
+}
+
 /// After a part's compute pass: its records written before its draw reads them, and `other` (a
 /// transition of the index list) is recorded.
 pub(crate) fn after_compute(list: &crate::host::HostList, r: &Records, other: Option<D3D12_RESOURCE_BARRIER>) {
@@ -664,7 +681,7 @@ pub(crate) fn batch_size() -> usize {
         let n = std::env::var("LARP_MESH_RECORDS_BATCH")
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok());
-        let n = batch_for(n, half_bytes());
+        let n = batch_for(n, half_bytes(), rule_of(BY_ROOM.on(), false));
         tracing::info!(n, "mesh records: indirect executions gathered into batches of at most this many (LARP_MESH_RECORDS_BATCH)");
         n
     })
@@ -674,9 +691,14 @@ pub(crate) fn batch_size() -> usize {
 /// [`HALF`] about half of what their size would give, so that each record has twice the room it has in a
 /// full half. The batches would shrink by themselves ([`Sizer`]), but only after one has asked for too
 /// much, and what does not fit until then is drawn late ([`again_now`]) or not at all.
-fn batch_for(set: Option<usize>, half: u64) -> usize {
+///
+/// By the room ([`BY_ROOM`]) twice as many: what 128 ask for has fitted a half of 96 MB in all of our
+/// runs since there is one, and what 64 ask for one of 64 MB.
+fn batch_for(set: Option<usize>, half: u64, rule: Rule) -> usize {
     match set {
         Some(n) => n.min(1024),
+        None if rule == Rule::ByRoom && half >= HALF_8GB => 128,
+        None if rule == Rule::ByRoom => ((half >> 20) as usize).clamp(BATCH_EASY, 128),
         None if half >= HALF => 128,
         None if half >= HALF_8GB => 64,
         None => ((half >> 21) as usize).clamp(BATCH_EASY, 128),
@@ -696,7 +718,9 @@ pub(crate) fn groups_asked(groups: u32) {
 /// ([`again_now`]). Alone, a record has the whole buffer, in parts.
 pub(crate) fn batch_holds(records: &Records, record_bytes: u32) -> bool {
     let largest = LARGEST.load(std::sync::atomic::Ordering::Relaxed);
-    holds(batch_room(records), record_bytes, largest)
+    // (one that the whole buffer does not hold runs in parts)
+    let whole = !part_room() || u64::from(largest) * u64::from(record_bytes) <= records.bytes;
+    whole && holds(batch_room(records), record_bytes, largest)
 }
 
 /// [`batch_holds`] for `room` bytes, the largest record so far having asked for `largest` groups:
@@ -715,7 +739,7 @@ pub(crate) fn batch_room(records: &Records) -> u64 {
 }
 
 /// The least a batch is made ahead of need. Smaller ones cost more barriers a frame, so they are
-/// made only where a batch of this many is about to ask for more than its room ([`full`]): in
+/// made only where a batch of this many is about to ask for more than its room ([`Rule::full`]): in
 /// players' logs eight records asked for up to 187 MB of 128 (RX 5700 XT), and what did not fit was
 /// not drawn. A record alone always fits (`crate::draw` `defer_mesh`, its groups a part).
 const BATCH_EASY: usize = 8;
@@ -723,6 +747,93 @@ const BATCH_EASY: usize = 8;
 const BATCH_SETTLES: u64 = 6;
 /// Frames in which no batch asked for much before batches grow again.
 const BATCH_CALM: u64 = 90;
+/// The same by the room ([`Rule::ByRoom`]).
+const BATCH_CALM_BY_ROOM: u64 = 30;
+
+/// `LARP_MESH_BATCH_ROOM` (on for cards of 8 GB and more, [`room_enough`]; `0`: off): batches are made smaller where one is about to ask for more than its
+/// room, not from three eighths of it on ([`Rule::ByRoom`]), and are larger to begin with
+/// ([`batch_for`]). Never in turns: the size is a memory of the last seconds, and the places of a pair's
+/// own are made for the largest batch at the start.
+static BY_ROOM: larp_core::turns::Switch = larp_core::turns::Switch::still_by("LARP_MESH_BATCH_ROOM", || room_enough(crate::cardmem::card_size()));
+
+/// Whether batches go by the room unless told otherwise: with halves of 96 MB and more. Those of the smaller cards were
+/// not tried on one.
+fn room_enough(size: crate::cardmem::CardSize) -> bool {
+    use crate::cardmem::CardSize::{Gb8, Larger};
+    matches!(size, Gb8 | Larger)
+}
+
+/// When batches are made smaller and larger ([`Sizer`]).
+///
+/// Half as many records do not ask for half as much: the large ones stand together. On one drive
+/// through the city batches of 64, 32 and 16 asked for 0.70, 0.53 and 0.44 of what 128 did. So the
+/// early step costs batches (some 8 us of the card's time each on an RX 5700 XT) and buys little room;
+/// and whether the most of a second came to 35 or to 37 of 96 MB decided if a run had 140 batches a
+/// frame or 230.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Rule {
+    /// Smaller past three eighths of the room, larger after [`BATCH_CALM`] frames under three
+    /// sixteenths: between the two the size stays what it happened to be.
+    Early,
+    /// Smaller past three quarters, larger after [`BATCH_CALM_BY_ROOM`] frames under three eighths.
+    ByRoom,
+}
+
+fn rule() -> Rule {
+    rule_of(BY_ROOM.on(), FELL_BACK.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+fn rule_of(by_room: bool, fell_back: bool) -> Rule {
+    if by_room && !fell_back { Rule::ByRoom } else { Rule::Early }
+}
+
+/// The most a batch holds after that: what it would without the switch.
+fn most_after_a_fall() -> usize {
+    batch_size().min(batch_for(None, half_bytes(), Rule::Early))
+}
+
+/// Whether batches by the room once had no room for a record: the old rule from then on, for the run.
+static FELL_BACK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A list's last run had `records` its batches had no room for, drawn after them or not at all. From
+/// here on every batch gathered is no larger than without the switch, and what has no room runs after it
+/// ([`again_now`]). Lists recorded before, as many as the card is behind, stay as they are.
+pub(crate) fn no_room(records: u32) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if records > 0 && rule() == Rule::ByRoom && !FELL_BACK.swap(true, Relaxed) {
+        tracing::warn!(records, "mesh records: a batch had no room for all its records, smaller batches from now on, as without LARP_MESH_BATCH_ROOM");
+        let mut sizer = SIZER.lock().unwrap_or_else(|e| e.into_inner());
+        sizer.fall_back(crate::frame::current(), most_after_a_fall());
+        BATCH_NOW.fetch_min(sizer.now, Relaxed);
+        AGAIN_UNTIL.fetch_max(sizer.again, Relaxed);
+    }
+}
+
+impl Rule {
+    /// Whether batches of `now` records that ask for `asked` of `room` bytes are to be smaller.
+    fn full(self, asked: u64, room: u64, now: usize) -> bool {
+        let eighths = match self {
+            _ if now <= BATCH_EASY => 7,
+            Rule::Early => 3,
+            Rule::ByRoom => 6,
+        };
+        now > 1 && asked * 8 > room * eighths
+    }
+
+    /// Whether batches of `now` records that ask for `asked` of `room` bytes are not to grow. (Twice as
+    /// large they ask for twice as much at the most, which is then not [`Rule::full`].)
+    fn busy(self, asked: u64, room: u64, now: usize) -> bool {
+        let sixteenths = if self == Rule::Early && now >= BATCH_EASY { 3 } else { 6 };
+        asked * 16 >= room * sixteenths
+    }
+
+    fn calm(self) -> u64 {
+        match self {
+            Rule::Early => BATCH_CALM,
+            Rule::ByRoom => BATCH_CALM_BY_ROOM,
+        }
+    }
+}
 
 /// The size of the batches as their room allows. How much a record asks for
 /// is known to the card alone, so the batches follow what the last ones
@@ -733,7 +844,7 @@ const BATCH_CALM: u64 = 90;
 /// [`batch_size`]. Twice as large, they stay below what makes them smaller.
 ///
 /// Three eighths, not five as before: the card says what a batch asked for some frames late, and a
-/// scene that asks for much more at once must fit until then.
+/// scene that asks for much more at once must fit until then. [`Rule::ByRoom`] has other bounds.
 struct Sizer {
     now: usize,
     changed: u64,
@@ -745,40 +856,50 @@ struct Sizer {
 /// Frames for which what a batch has no room for runs after it, from the last that asked for much.
 const BATCH_AGAIN: u64 = 30;
 
-/// Whether batches of `now` records that ask for `asked` of `room` bytes are to be smaller.
-fn full(asked: u64, room: u64, now: usize) -> bool {
-    now > 1 && asked * 8 > room * if now > BATCH_EASY { 3 } else { 7 }
-}
-
-/// Whether batches of `now` records that ask for `asked` of `room` bytes are not to grow.
-fn busy(asked: u64, room: u64, now: usize) -> bool {
-    asked * 16 >= room * if now < BATCH_EASY { 6 } else { 3 }
-}
-
 impl Sizer {
-    /// A batch asked for `asked` of `room` bytes, read in frame `frame`.
-    fn asked(&mut self, asked: u64, room: u64, frame: u64, most: usize) {
+    /// A batch asked for `asked` of `room` bytes, read in frame `frame`; the most one asked for
+    /// without its records of more than 4,096 groups was `rest`. Those ask for the same in any batch, so the
+    /// size goes by the rest. (One batch of one such record each would cost all others theirs.)
+    fn asked_beside(&mut self, rule: Rule, (whole, rest): (u64, u64), room: u64, frame: u64, most: usize) {
+        let asked = rest;
         self.now = self.now.min(most);
         let settled = frame >= self.changed + BATCH_SETTLES;
-        if busy(asked, room, self.now) {
+        if rule.busy(asked, room, self.now) {
             self.busy = frame;
         }
-        if full(asked, room, self.now) || asked > room {
+        if rule.full(asked, room, self.now) || whole > room {
             self.again = frame + BATCH_AGAIN;
         }
         let mut asked = asked;
-        if settled && full(asked, room, self.now) {
-            while full(asked, room, self.now) {
+        if settled && rule.full(asked, room, self.now) {
+            while rule.full(asked, room, self.now) {
                 // (stops at [`BATCH_EASY`] on its way down, for the other measure from there on)
                 let half = self.now / 2;
                 self.now = if self.now > BATCH_EASY { half.max(BATCH_EASY) } else { half };
                 asked /= 2;
                 self.changed = frame;
             }
-        } else if self.now < most && frame >= self.busy.max(self.changed) + BATCH_CALM {
+        } else if self.now < most && frame >= self.busy.max(self.changed) + rule.calm() {
             self.now = (self.now * 2).min(most);
             self.changed = frame;
         }
+    }
+
+    /// A record had no room ([`no_room`]): at most `most` a batch at once, however lately the size changed,
+    /// and the second run on.
+    fn fall_back(&mut self, frame: u64, most: usize) {
+        self.now = self.now.min(most);
+        self.again = self.again.max(frame + BATCH_AGAIN);
+    }
+
+    #[cfg(test)]
+    fn asked_by(&mut self, rule: Rule, asked: u64, room: u64, frame: u64, most: usize) {
+        self.asked_beside(rule, (asked, asked), room, frame, most);
+    }
+
+    #[cfg(test)]
+    fn asked(&mut self, asked: u64, room: u64, frame: u64, most: usize) {
+        self.asked_by(Rule::Early, asked, room, frame, most);
     }
 }
 
@@ -821,14 +942,18 @@ pub(crate) fn set_again_for_test(on: bool) {
     AGAIN_UNTIL.store(if on { u64::MAX } else { 0 }, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// The most a batch of a list's last run asked for, in bytes (0: it had none).
-pub(crate) fn asked(bytes: u64) {
+/// The most a batch of a list's last run asked for, in bytes (0: it had none), and the most one
+/// asked for without its records of more than 4,096 groups (not of the same batch, it may be).
+pub(crate) fn asked(bytes: u64, rest: u64) {
     if bytes == 0 {
         return;
     }
     let Some(records) = records() else { return };
     let mut sizer = SIZER.lock().unwrap_or_else(|e| e.into_inner());
-    sizer.asked(bytes, batch_room(records), crate::frame::current(), batch_size());
+    let rule = rule();
+    // (after a fall back no more than there would have been without the switch)
+    let most = if BY_ROOM.on() && rule == Rule::Early { most_after_a_fall() } else { batch_size() };
+    sizer.asked_beside(rule, (bytes, rest), batch_room(records), crate::frame::current(), most);
     BATCH_NOW.store(sizer.now, std::sync::atomic::Ordering::Relaxed);
     AGAIN_UNTIL.store(sizer.again, std::sync::atomic::Ordering::Relaxed);
 }
@@ -960,6 +1085,47 @@ fn draws_of_depth_alone_are_bound_once_unless_told_otherwise() {
 #[cfg(test)]
 pub(crate) static TEST_ONCE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
 
+/// `LARP_MESH_ARGS_ONCE` (on; `0` goes back): the root signatures and arguments of a mesh execution gathered for a
+/// batch go into the batch's item alone. As it was, its bind sent them to the list too, where nothing ran
+/// with them before the batch set them all again. The batch also sets the records' view once for items
+/// in a row under one root signature, and asks for a buffer's address once for items in a row that
+/// share it. After Shoouie's change for LumeGX-RDNA1 (pull request 403).
+pub(crate) fn args_once() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_ARGS.get() {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = larp_core::switch::on_or("LARP_MESH_ARGS_ONCE", true);
+        if on {
+            tracing::info!("mesh records: a gathered execution's root arguments are set by its batch alone (LARP_MESH_ARGS_ONCE)");
+        }
+        on
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: [`args_once`] on this thread from now on; none: as the switch says.
+    pub(crate) static TEST_ARGS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// The calls [`args_once`] left out where executions were gathered.
+static ARGS_LEFT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn args_left_out(calls: u64) {
+    if calls > 0 {
+        ARGS_LEFT.fetch_add(calls, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Tests: the calls left out since the last call.
+#[cfg(test)]
+pub(crate) fn args_left_for_test() -> u64 {
+    ARGS_LEFT.swap(0, std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Binds of draws left out by [`depth_bound_once`], and the executions in batches when the last line
 /// was written.
 static ONCE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
@@ -974,9 +1140,13 @@ pub(crate) fn taken_for_test() -> u64 {
     ONCE[0].swap(0, std::sync::atomic::Ordering::Relaxed)
 }
 
-/// The line of a window of `frames` frames, with the switch on.
+/// The lines of a window of `frames` frames, each with its switch on.
 pub(crate) fn window(frames: f64) {
     use std::sync::atomic::Ordering::Relaxed;
+    if args_once() {
+        let calls = ARGS_LEFT.swap(0, Relaxed) as f64 / frames.max(1.0);
+        tracing::info!("mesh records: root signatures and arguments not sent while gathering, a frame: {calls:.0} (LARP_MESH_ARGS_ONCE)");
+    }
     if !depth_bound_once() {
         return;
     }
@@ -1065,10 +1235,10 @@ mod tests {
         assert_eq!(half_for(Some(128), Gb4), 128 << 20);
         assert_eq!(half_for(Some(64), Larger), 64 << 20);
         assert_eq!(half_for(Some(1), Gb4), 16 << 20);
-        assert_eq!([128 << 20, 96 << 20, 64 << 20, 32 << 20, 16 << 20].map(|h| batch_for(None, h)), [128, 64, 32, 16, 8]);
-        assert_eq!(batch_for(None, 1 << 30), 128);
-        assert_eq!(batch_for(Some(128), 64 << 20), 128);
-        assert_eq!(batch_for(Some(0), 64 << 20), 0);
+        assert_eq!([128 << 20, 96 << 20, 64 << 20, 32 << 20, 16 << 20].map(|h| batch_for(None, h, Rule::Early)), [128, 64, 32, 16, 8]);
+        assert_eq!(batch_for(None, 1 << 30, Rule::Early), 128);
+        assert_eq!(batch_for(Some(128), 64 << 20, Rule::Early), 128);
+        assert_eq!(batch_for(Some(0), 64 << 20, Rule::Early), 0);
     }
 
     #[test]
@@ -1158,7 +1328,7 @@ mod tests {
     /// after.
     #[test]
     fn small_halves_keep_their_batches_and_shrink_as_far() {
-        let most = batch_for(None, HALF_6GB);
+        let most = batch_for(None, HALF_6GB, Rule::Early);
         let mut sizer = Sizer { now: usize::MAX, changed: 0, busy: 0, again: 0 };
         // (62 MB in 128 records)
         for frame in 10..1000 {
@@ -1190,5 +1360,197 @@ mod tests {
             sizer.asked(if sizer.now > 1 { 140 << 20 } else { 70 << 20 }, ROOM, frame, 128);
         }
         assert_eq!(sizer.now, 1);
+    }
+
+    /// The most a batch asked for in each second of a dense part of the city, in MB, with batches
+    /// of 128 throughout (RX 5700 XT).
+    const CITY: [u64; 32] = [
+        27, 31, 31, 32, 43, 55, 56, 38, 51, 67, 52, 63, 31, 28, 32, 32, 38, 36, 32, 35, 20, 29, 28, 27, 27, 24, 25, 25, 26, 26, 25, 26,
+    ];
+
+    /// Hundredths of what 128 records ask for that fewer ask for, from the same scene at other sizes.
+    fn share(now: usize) -> u64 {
+        match now {
+            128.. => 100,
+            64.. => 70,
+            32.. => 53,
+            16.. => 44,
+            _ => 36,
+        }
+    }
+
+    /// That scene at 28 frames a second, each figure read three frames late and `scale` hundredths of what
+    /// it was: executions in whole batches (4,500 a frame), a frame; frames in which what has no room runs
+    /// twice; the most of a batch, MB.
+    fn city(rule: Rule, half: u64, scale: u64) -> (usize, usize, u64) {
+        let most = batch_for(None, half, rule);
+        let mut sizer = Sizer { now: most, changed: 0, busy: 0, again: 0 };
+        let (mut batches, mut twice, mut top) = (0, 0, 0);
+        let mut late = std::collections::VecDeque::from([0; 3]);
+        for frame in 0..CITY.len() * 28 {
+            let asked = (CITY[frame / 28] << 20) * share(sizer.now) / 100 * scale / 100;
+            top = top.max(asked >> 20);
+            late.push_back(asked);
+            batches += 4_500 / sizer.now;
+            twice += usize::from((frame as u64) < sizer.again);
+            sizer.asked_by(rule, late.pop_front().unwrap(), half, frame as u64, most);
+        }
+        (batches / (CITY.len() * 28), twice, top)
+    }
+
+    #[test]
+    fn by_the_room_is_for_cards_of_8_gb_and_more() {
+        use crate::cardmem::CardSize::{Gb4, Gb6, Gb8, Larger};
+        assert_eq!([Gb4, Gb6, Gb8, Larger].map(room_enough), [false, false, true, true]);
+        // (The halves they have.)
+        assert!([Gb8, Larger].into_iter().all(|size| half_for(None, size) >= HALF_8GB));
+    }
+
+    #[test]
+    fn by_the_room_a_scene_keeps_its_batches_whatever_the_chance() {
+        // As it was: a tenth more or less asked for, and the batches of the same scene differ by half.
+        let early = [90, 100, 110].map(|scale| city(Rule::Early, HALF_8GB, scale));
+        let room = [90, 100, 110].map(|scale| city(Rule::ByRoom, HALF_8GB, scale));
+        for ((was, _, _), (is, twice, top)) in early.into_iter().zip(room) {
+            assert!(is * 2 < was, "{early:?} {room:?}");
+            assert!(is <= 40 && twice <= 2 * BATCH_AGAIN as usize && top <= 96, "{room:?}");
+        }
+        // 6 GB: 64 a batch, under the half too.
+        for scale in [90, 100, 110] {
+            let (was, is) = (city(Rule::Early, HALF_6GB, scale), city(Rule::ByRoom, HALF_6GB, scale));
+            assert!(is.0 * 2 < was.0 && is.2 <= 64, "{was:?} {is:?}");
+        }
+    }
+
+    #[test]
+    fn by_the_room_the_size_settles_and_what_is_too_much_is_split_as_ever() {
+        assert_eq!([128 << 20, 96 << 20, 64 << 20, 32 << 20, 4 << 20].map(|h| batch_for(None, h, Rule::ByRoom)), [128, 128, 64, 32, 8]);
+        assert_eq!(batch_for(Some(64), 96 << 20, Rule::ByRoom), 64);
+        // Twice as large asks for twice as much at the most: what may grow is never too full then.
+        for now in [1, 2, 4, 8, 16, 32, 64] {
+            for asked in 1..=96 {
+                if !Rule::ByRoom.busy(asked, 96, now) {
+                    assert!(!Rule::ByRoom.full(2 * asked, 96, 2 * now), "{now} {asked}");
+                }
+            }
+        }
+        // Eight records of 23 MB, for as long as the view stays: lost for the first figure at the most.
+        let mut sizer = Sizer { now: 128, changed: 0, busy: 0, again: 0 };
+        let mut over = 0;
+        for frame in 100..1000 {
+            let asked = (23 << 20) * sizer.now.min(8) as u64;
+            over += u32::from(asked > HALF_8GB && frame >= sizer.again);
+            sizer.asked_by(Rule::ByRoom, asked, HALF_8GB, frame, 128);
+        }
+        assert_eq!(over, 1);
+        assert_eq!([(false, false), (false, true), (true, false), (true, true)].map(|(on, fell)| rule_of(on, fell)), [
+            Rule::Early,
+            Rule::Early,
+            Rule::ByRoom,
+            Rule::Early
+        ]);
+        assert!(sizer.now <= 4);
+        // And back, a step each 30 calm frames.
+        for frame in 1000..1000 + 6 * 31 {
+            sizer.asked_by(Rule::ByRoom, 20 << 20, HALF_8GB, frame, 128);
+        }
+        assert_eq!(sizer.now, 128);
+    }
+
+    /// Calm for long, then a view that asks for more than both halves at 128 a batch and for more than one
+    /// at 64: only the frames recorded before the card told of it are without the second run, the batches
+    /// are those of the old rule from that frame on, and nothing brings the large ones back.
+    #[test]
+    fn a_sudden_ask_after_calm_falls_back_in_the_frame_it_is_told() {
+        const LATE: usize = 3;
+        let old = batch_for(None, HALF_8GB, Rule::Early);
+        for (peak, ends) in [(200u64, false), (100, false), (200, true)] {
+            let mut sizer = Sizer { now: 128, changed: 0, busy: 0, again: 0 };
+            let (mut fell, mut missing) = (false, 0);
+            // (what a batch asked for, and whether it had no room, on their way back)
+            let mut told = std::collections::VecDeque::from([(0, false); LATE]);
+            for frame in 0..2_000 {
+                let heavy = frame >= 500 && !(ends && frame >= 502);
+                let asked = ((if heavy { peak } else { 20 }) << 20) * share(sizer.now) / 100;
+                // (half a buffer is what is sure: the other batch of the pair may have the rest)
+                let lost = asked > HALF_8GB;
+                missing += u32::from(lost && frame >= sizer.again);
+                assert!(!fell || sizer.now <= old, "{frame}");
+                told.push_back((asked, lost));
+                let (asked, lost) = told.pop_front().unwrap();
+                if lost && !fell {
+                    fell = true;
+                    sizer.fall_back(frame, old);
+                    assert!(sizer.now <= old && frame + 1 < sizer.again, "at once");
+                }
+                let (rule, most) = if fell { (Rule::Early, old) } else { (Rule::ByRoom, 128) };
+                sizer.asked_by(rule, asked, HALF_8GB, frame, most);
+            }
+            assert!(fell);
+            assert_eq!(missing, if ends { 2 } else { LATE as u32 + 1 }, "{peak}");
+            assert_eq!(sizer.now == old, ends, "{}", sizer.now);
+        }
+    }
+
+    /// One record of 10,000 groups, 100 MB of them, does not cost the others their batches; what has no
+    /// room beside it runs after the batch.
+    #[test]
+    fn a_very_large_record_leaves_the_size_to_the_rest() {
+        for (rule, rest) in [(Rule::Early, 15 << 20), (Rule::ByRoom, 30 << 20)] {
+            let mut sizer = Sizer { now: 64, changed: 0, busy: 0, again: 0 };
+            for frame in 100..1000 {
+                sizer.asked_beside(rule, ((100 << 20) + rest, rest), HALF_8GB, frame, 64);
+            }
+            assert_eq!((sizer.now, sizer.again), (64, 999 + BATCH_AGAIN), "{rule:?}");
+            // Another batch of the list asks for 90 MB in small ones: that one is seen beside it.
+            sizer.asked_beside(rule, (100 << 20, 90 << 20), HALF_8GB, 1000, 64);
+            assert!(sizer.now < 64, "{rule:?}");
+        }
+    }
+
+    /// Outside a batch the parts hold the largest record so far, whatever fits one part.
+    #[test]
+    fn parts_hold_the_largest_record() {
+        for largest in [0, 2_754, 4_096, 4_097, 10_000, 65_535] {
+            for (bytes, rb) in [(128u64 << 20, 40_000u32), (192 << 20, 24_000), (192 << 20, 10_000), (256 << 20, 15_000)] {
+                let given = room_for((bytes / u64::from(rb)).min(65_535) as u32, rb, bytes, 4_096, largest);
+                let parts = crate::indirect::record_parts(given, largest, 1);
+                assert!(parts * given >= largest.max(4_096), "{largest} {rb}");
+                assert!(largest > 4_096 || parts == 4_096u32.div_ceil(given), "no part more than before");
+            }
+        }
+    }
+
+    /// A large record seen once drops no execution of many small ones and takes no part from one: with
+    /// 2,048 records each has at least the parts it had, with few as many as the large one needs.
+    #[test]
+    fn a_large_record_seen_before_costs_many_small_ones_nothing() {
+        use crate::indirect::{MOST_RECORD_PARTS, record_parts};
+        for per_part in [1_000u32, 2_730, 4_096, 5_000, 12_500] {
+            let before = 4_096u32.div_ceil(per_part);
+            for records in [1u32, 2, 100, 1_365, 1_366, 2_048, 4_096, 5_000] {
+                assert_eq!(record_parts(per_part, 0, records), before);
+                for largest in [4_097, 10_000, 65_535] {
+                    let parts = record_parts(per_part, largest, records);
+                    assert!(parts >= before);
+                    // Dropped only where it was before.
+                    assert_eq!(parts * records > MOST_RECORD_PARTS, before * records > MOST_RECORD_PARTS, "{per_part} {records} {largest}");
+                }
+            }
+        }
+        assert_eq!([1, 1_365, 1_366, 2_048].map(|records| record_parts(4_096, 10_000, records)), [3, 3, 2, 2]);
+        assert_eq!(record_parts(4_096, 10_000, 4_096), 1);
+    }
+
+    /// A size changed the frame before does not hold the fall back up.
+    #[test]
+    fn the_fall_back_waits_for_nothing() {
+        let mut sizer = Sizer { now: 128, changed: 700, busy: 700, again: 0 };
+        sizer.fall_back(701, 64);
+        assert_eq!((sizer.now, sizer.again), (64, 701 + BATCH_AGAIN));
+        // Smaller already, guarded for longer already: as it is.
+        let mut sizer = Sizer { now: 8, changed: 0, busy: 0, again: 900 };
+        sizer.fall_back(701, 64);
+        assert_eq!((sizer.now, sizer.again), (8, 900));
     }
 }

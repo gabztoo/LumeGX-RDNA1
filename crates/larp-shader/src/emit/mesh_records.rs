@@ -29,6 +29,10 @@
 //! makes the 32-bit float of them that the compute program made before (the same operation on
 //! the same bits, so the same value). `LARP_MESH_RECORDS_HALVES=0` gives each its own plane.
 //!
+//! A record may leave out per-vertex attributes nobody reads ([`with_records_keep`]): those have
+//! no plane, the compute program does not store them, and a vertex shader for a pixel program
+//! that reads one is refused, never given another value ([`records_read`] tells beforehand).
+//!
 //! The host then draws `DrawInstanced(max_primitives * 3, groups, 0, 0)` with a vertex shader
 //! of ours ([`mesh_records_vs`]) that reads the records through the same root UAV
 //! `u<`[`SLOT_MESH_RECORDS`]`>` (the buffer stays in one state: a UAV barrier between the two
@@ -39,6 +43,17 @@
 //! outputs are the pixel shader's inputs, register for register, so the two link; per-primitive
 //! values go out as flat (constant) ones. The triangles come in the order a mesh shader emits
 //! them: group by group, primitive by primitive.
+
+// (By path: what lies in `spirv` the shader cache's key does not see.)
+#[cfg(feature = "spirv")]
+#[path = "spirv/stream.rs"]
+pub(crate) mod stream;
+#[cfg(feature = "spirv")]
+#[path = "spirv/records.rs"]
+mod records;
+#[cfg(feature = "spirv")]
+#[path = "spirv/rect.rs"]
+mod rectangles;
 
 use super::HostShader;
 use super::bitcode::{Attr, Bin, Cast, Term, V, pred};
@@ -124,6 +139,20 @@ thread_local! {
     pub(crate) static TEST_HALVES: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
+thread_local! {
+    /// See [`with_records_keep`].
+    pub(super) static KEEP: std::cell::Cell<Option<u128>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f` with the records of mesh programs holding, of the per-vertex attributes, only those
+/// with a component in `keep` (bit `row * 4 + column`; `None`: all of them). Whole planes stay:
+/// a half stays with the other half of its dword. The position, the distances and every other
+/// value the rasterizer takes stay whatever `keep` says, and so do per-primitive outputs. For the
+/// layout and for the translation alike, which must agree.
+pub fn with_records_keep<R>(keep: Option<u128>, f: impl FnOnce() -> R) -> R {
+    crate::setting::with(&KEEP, keep, f)
+}
+
 /// Where a mesh program's group writes what it outputs ([`super::mesh_records`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MeshRecordLayout {
@@ -174,7 +203,64 @@ impl MeshRecordLayout {
     /// The layout for a mesh program's own outputs, its 16-bit ones two to a plane.
     pub(crate) fn of(ms: &MeshIo, io: &StageIo, outputs: &[SigElement], prims: &[SigElement]) -> Result<Self, &'static str> {
         let pairs = if halves_on() { super::lower::half_pairs(io, outputs) } else { Vec::new() };
-        Self::with_halves(outputs, prims, ms.max_vertices, ms.max_primitives, &pairs)
+        let whole = Self::with_halves(outputs, prims, ms.max_vertices, ms.max_primitives, &pairs)?;
+        Ok(match KEEP.get() {
+            Some(keep) => whole.keeping(keep),
+            None => whole,
+        })
+    }
+
+    /// This layout with only the vertex planes that hold a component of `keep` or a value of the
+    /// rasterizer's ([`with_records_keep`]), in the same order.
+    fn keeping(mut self, keep: u128) -> Self {
+        let keep = keep | self.rasterized();
+        let mut planes: Vec<u32> = self
+            .vertex_components
+            .iter()
+            .zip(&self.vertex_places)
+            .filter(|(c, _)| keep >> **c & 1 != 0)
+            .map(|(_, place)| place.0)
+            .collect();
+        planes.sort_unstable();
+        planes.dedup();
+        if planes.is_empty() {
+            return self;
+        }
+        let (components, places) = self
+            .vertex_components
+            .iter()
+            .zip(&self.vertex_places)
+            .filter_map(|(&c, &(plane, half))| Some((c, (planes.binary_search(&plane).ok()? as u32, half))))
+            .unzip();
+        (self.vertex_components, self.vertex_places) = (components, places);
+        self.record_dwords = (self.vertices_at + self.max_vertices * planes.len() as u32).next_multiple_of(4);
+        self
+    }
+
+    /// The per-vertex components the rasterizer takes, or that are no attribute: they are read
+    /// whatever the pixel program does.
+    fn rasterized(&self) -> u128 {
+        let of = |e: &SigElement| (0..e.cols).map(|k| 1u128 << Self::component(e.row.expect("rows checked"), e.col + k)).sum::<u128>();
+        self.outputs.iter().filter(|e| e.kind != 0).fold(0, |all, e| all | of(e))
+    }
+
+    /// Whether a per-vertex component the program declares is left out ([`with_records_keep`]).
+    pub(crate) fn leaves_out(&self, component: u32) -> bool {
+        self.vertex_components.binary_search(&component).is_err()
+            && self.outputs.iter().any(|e| {
+                let first = Self::component(e.row.expect("rows checked"), e.col);
+                (first..first + u32::from(e.cols)).contains(&component)
+            })
+    }
+
+    /// Whether the records hold every per-vertex component of `read` ([`records_read`]).
+    pub fn holds(&self, read: u128) -> bool {
+        (0..128).filter(|c| read >> c & 1 != 0).all(|c| self.place_of(false, c).is_some())
+    }
+
+    /// Dwords the records keep for each vertex.
+    pub fn planes(&self) -> u32 {
+        self.vertex_places.iter().map(|p| p.0 + 1).max().unwrap_or(0)
     }
 
     /// The layout for these output signatures (rows as the console's container has them) and
@@ -367,15 +453,13 @@ fn default_interp(kind: u8, comp: u8) -> u8 {
 /// does) at rows after them.
 fn outputs(layout: &MeshRecordLayout, ps_inputs: &[SigElement]) -> Result<Vec<(SigElement, Source)>, ShaderError> {
     let source = |e: &SigElement| {
-        let place = |els: &[SigElement], e: &SigElement, primitive: bool| {
-            els.iter().find(|h| same(e, h)).and_then(|h| {
-                let component = MeshRecordLayout::component(h.row.expect("rows checked"), h.col);
-                layout.place_of(primitive, component).map(|_| (component, h.cols))
-            })
+        let place = |els: &[SigElement], e: &SigElement| {
+            // (Declared: it has its planes, or the records leave it out, which who loads it finds.)
+            els.iter().find(|h| same(e, h)).map(|h| (MeshRecordLayout::component(h.row.expect("rows checked"), h.col), h.cols))
         };
-        if let Some((at, cols)) = place(&layout.outputs, e, false) {
+        if let Some((at, cols)) = place(&layout.outputs, e) {
             Source::Vertex(at, cols)
-        } else if let Some((at, cols)) = place(&layout.prims, e, true) {
+        } else if let Some((at, cols)) = place(&layout.prims, e) {
             Source::Prim(at, cols)
         } else {
             Source::Zero
@@ -440,9 +524,50 @@ fn read_masks(part: &[u8]) -> Vec<(String, u32, u8)> {
         .collect()
 }
 
+/// The part of `e`, an output of the vertex shader, that the pixel program reads, by the read
+/// masks `read` ([`read_masks`]); all of one they do not name.
+fn read_of(read: &[(String, u32, u8)], e: &SigElement) -> u8 {
+    read.iter()
+        .find(|(n, i, _)| e.kind == 0 && n.eq_ignore_ascii_case(&e.name) && *i == e.index)
+        .map_or(0xF, |&(_, _, m)| m >> e.col)
+}
+
+/// The per-vertex components `outputs` with their sources take from the records, those `read`
+/// says are read.
+fn loaded(outputs: &[(SigElement, Source)], read: &[(String, u32, u8)]) -> u128 {
+    let mut all = 0;
+    for (e, src) in outputs {
+        if let Source::Vertex(first, cols) = *src {
+            let wanted = u32::from(read_of(read, e));
+            (0..u32::from(e.cols.min(cols))).filter(|k| wanted >> k & 1 != 0).for_each(|k| all |= 1 << (first + k));
+        }
+    }
+    all
+}
+
+/// The per-vertex components (bit `row * 4 + column`) the vertex shader of these records loads
+/// for the translated pixel program `ps` ([`mesh_records_vs`]), or for none: what the pixel
+/// program reads of them, and what the rasterizer takes.
+pub fn records_read(layout: &MeshRecordLayout, ps: Option<&[u8]>) -> Result<u128, ShaderError> {
+    let (inputs, read) = ps_reads(ps)?;
+    Ok(loaded(&outputs(layout, &inputs)?, &read))
+}
+
+/// The inputs of the translated pixel program `ps`, and what it reads of them ([`read_masks`]).
+fn ps_reads(ps: Option<&[u8]>) -> Result<(Vec<SigElement>, Vec<(String, u32, u8)>), ShaderError> {
+    let Some(bytes) = ps else { return Ok(Default::default()) };
+    let c = Container::parse(bytes)?;
+    let Some(part) = c.part(FourCC::ISG1) else { return Ok(Default::default()) };
+    Ok((super::signature(part.data)?, if vs_by_use() { read_masks(part.data) } else { Vec::new() }))
+}
+
+/// What a vertex shader is refused with that would load what its records leave out.
+const LEFT_OUT: ShaderError =
+    ShaderError::Unsupported { offset: 0, what: "mesh records: the pixel program reads an output the records leave out" };
+
 /// The records vertex shader loads only the attribute components the pixel program reads.
 /// On by default; `LARP_RECORDS_VS_BY_USE=0` loads every component.
-fn vs_by_use() -> bool {
+pub fn vs_by_use() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("LARP_RECORDS_VS_BY_USE").map_or(true, |v| v.trim() != "0"))
 }
@@ -493,25 +618,9 @@ fn component_of(s: &mut Shader, b: usize, place: (u32, Half), read: &mut Vec<(u3
 /// The vertex shader (`vs_6_6`) that draws the records of a mesh program with this layout,
 /// linked to the translated pixel shader `ps` (its DXIL container), or to none.
 pub fn mesh_records_vs(layout: &MeshRecordLayout, ps: Option<&[u8]>) -> Result<HostShader, ShaderError> {
-    let ps_inputs = match ps {
-        Some(bytes) => {
-            let c = Container::parse(bytes)?;
-            match c.part(FourCC::ISG1) {
-                Some(part) => super::signature(part.data)?,
-                None => Vec::new(),
-            }
-        }
-        None => Vec::new(),
-    };
     let weights = ps.is_some_and(records_corner_weights);
     // An attribute component the pixel program never reads is written as zero, not loaded.
-    let read = match ps {
-        Some(bytes) if vs_by_use() => match Container::parse(bytes)?.part(FourCC::ISG1) {
-            Some(part) => read_masks(part.data),
-            None => Vec::new(),
-        },
-        _ => Vec::new(),
-    };
+    let (ps_inputs, read) = ps_reads(ps)?;
     records_vs(layout, &ps_inputs, &read, weights)
 }
 
@@ -520,11 +629,9 @@ pub fn mesh_records_vs(layout: &MeshRecordLayout, ps: Option<&[u8]>) -> Result<H
 /// `weights` ([`records_corner_weights`]).
 pub(crate) fn records_vs(layout: &MeshRecordLayout, ps_inputs: &[SigElement], read: &[(String, u32, u8)], weights: bool) -> Result<HostShader, ShaderError> {
     let outputs = outputs(layout, ps_inputs)?;
-    let read_of = |e: &SigElement| {
-        read.iter()
-            .find(|(n, i, _)| e.kind == 0 && n.eq_ignore_ascii_case(&e.name) && *i == e.index)
-            .map_or(0xF, |&(_, _, m)| m >> e.col)
-    };
+    if !layout.holds(loaded(&outputs, read)) {
+        return Err(LEFT_OUT);
+    }
     let mut s = Shader::new(false);
     let input = |name: &str, kind: u8, row: u32| SigElement {
         name: name.into(),
@@ -676,7 +783,7 @@ pub(crate) fn records_vs(layout: &MeshRecordLayout, ps_inputs: &[SigElement], re
             Source::Zero => (None, 0, 0),
         };
         let n = e.cols.min(cols);
-        let wanted = read_of(e);
+        let wanted = read_of(read, e);
         let loaded: Option<Vec<Option<V>>> = match from {
             Some((item, count)) if n > 0 => Some(
                 (0..u32::from(n))
@@ -775,6 +882,9 @@ pub fn mesh_records_vs_indexed(layout: &MeshRecordLayout, ps: Option<&[u8]>) -> 
     let outputs = outputs(layout, &ps_inputs)?;
     if outputs.iter().any(|(_, src)| matches!(src, Source::Prim(..))) {
         return Err(ShaderError::Unsupported { offset: 0, what: "mesh records: a per-primitive value, no indexed draw" });
+    }
+    if !layout.holds(loaded(&outputs, &[])) {
+        return Err(LEFT_OUT);
     }
     let mut s = Shader::new(false);
     s.inputs = vec![SigElement {
@@ -908,6 +1018,9 @@ pub fn mesh_records_vs_indexed(layout: &MeshRecordLayout, ps: Option<&[u8]>) -> 
     })
 }
 
+#[cfg(all(test, windows))]
+mod same_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -989,6 +1102,71 @@ mod tests {
         assert_eq!(l.record_bytes(), (4 + 64 + 64 * 7) * 4);
         let vs = mesh_records_vs(&l, None).unwrap();
         assert!(!vs.dxil.is_empty());
+    }
+
+    #[test]
+    fn records_keep_whole_planes_and_what_the_rasterizer_takes() {
+        let half = |e: SigElement| SigElement { half: true, ..e };
+        let out = vec![
+            el("SV_Position", 0, 3, 9, 0, 0, 4),
+            half(el("TEXCOORD", 0, 0, 9, 1, 0, 3)),
+            half(el("TEXCOORD", 1, 0, 9, 2, 0, 2)),
+            el("COLOR", 0, 0, 9, 3, 0, 4),
+            el("SV_ClipDistance", 0, 6, 9, 4, 0, 1),
+        ];
+        let prims = vec![el("TEXCOORD", 9, 0, 5, 0, 0, 1)];
+        let whole = MeshRecordLayout::with_halves(&out, &prims, 64, 32, &[(4, 5), (9, 8)]).unwrap();
+        assert_eq!(whole.planes(), 4 + 2 + 1 + 4 + 1);
+        // All kept: the same layout.
+        assert_eq!(whole.clone().keeping(u128::MAX), whole);
+        // One half of the first pair, and one column of the colour.
+        let l = whole.clone().keeping(1 << 5 | 1 << 14);
+        assert_eq!(l.planes(), 4 + 1 + 1 + 1);
+        assert_eq!((l.place_of(false, 4), l.place_of(false, 5)), (Some((4, Some(false))), Some((4, Some(true)))));
+        assert_eq!(l.place_of(false, 14), Some((5, None)));
+        assert_eq!(l.place_of(false, 16), Some((6, None)), "the clip distance");
+        for gone in [6, 8, 9, 12, 13, 15] {
+            assert!(l.leaves_out(gone) && l.place_of(false, gone).is_none(), "{gone}");
+        }
+        assert!(!l.leaves_out(7) && !l.leaves_out(14), "not declared, and kept");
+        assert_eq!(l.place_of(true, 0), Some((0, None)), "per primitive: as it was");
+        assert_eq!((l.indices_at(), l.plane(true), l.plane(false)), (whole.indices_at(), whole.plane(true), whole.plane(false)));
+        assert_eq!(l.record_bytes(), (4 + 32 + 32 + 64 * 7) * 4);
+        // Nothing read: the position and the distance.
+        assert_eq!(whole.clone().keeping(0).planes(), 5);
+        assert!(l.holds(0xF | 1 << 4 | 1 << 5 | 1 << 14 | 1 << 16) && !l.holds(1 << 13));
+    }
+
+    #[test]
+    fn a_vertex_shader_never_reads_what_its_records_leave_out() {
+        let out = vec![
+            el("SV_Position", 0, 3, 9, 0, 0, 4),
+            el("TEXCOORD", 0, 0, 9, 1, 0, 4),
+            el("TEXCOORD", 1, 0, 9, 2, 0, 4),
+        ];
+        let whole = MeshRecordLayout::new(&out, &[], 64, 64).unwrap();
+        let inputs = [el("TEXCOORD", 0, 0, 9, 0, 0, 4), el("TEXCOORD", 1, 0, 9, 1, 0, 4)];
+        // All of the first, the third column of the second.
+        let read = [("TEXCOORD".to_owned(), 0, 0xF), ("TEXCOORD".to_owned(), 1, 0b100)];
+        let needs = loaded(&outputs(&whole, &inputs).unwrap(), &read);
+        assert_eq!(needs, 0xFF | 1 << 10);
+        let l = whole.clone().keeping(needs);
+        assert_eq!(l.planes(), 9);
+        let vs = records_vs(&l, &inputs, &read, false).unwrap();
+        #[cfg(windows)]
+        if let Ok(mut v) = super::super::validator::Validator::load(super::super::validator::Validator::default_path().as_deref()) {
+            let mut copy = vs.dxil.clone();
+            v.validate(&mut copy).unwrap();
+        }
+        assert!(!vs.dxil.is_empty());
+        // A pixel program that reads one column more is refused, and so is one whose reads are not known.
+        let more = [read[0].clone(), ("TEXCOORD".to_owned(), 1, 0b110)];
+        assert!(records_vs(&l, &inputs, &more, false).is_err() && records_vs(&l, &inputs, &[], false).is_err());
+        assert!(records_vs(&whole, &inputs, &more, false).is_ok());
+        assert!(mesh_records_vs_indexed(&l, None).is_ok());
+        // No pixel program: the position alone.
+        assert_eq!(records_read(&whole, None).unwrap(), 0xF);
+        assert!(records_vs(&whole.clone().keeping(0), &[], &[], false).is_ok());
     }
 
     #[test]
