@@ -106,6 +106,9 @@ impl<'a> Lower<'a> {
             // dwords; no program of the title asks for it.
             return Err("a ray-tracing structure that returns triangle ids");
         }
+        #[cfg(feature = "spirv")]
+        // (Either way a place in the title's memory.)
+        let nodes = if crate::emit::vulkan::on() { BvhNodes::Memory { word1: 0, word3: 0 } } else { nodes };
         let guard = self.guard(b, i)?;
         let mut x = Vec::with_capacity(regs.len());
         for &r in &regs {
@@ -188,10 +191,17 @@ impl<'a> Lower<'a> {
                 }
             }
         };
+        #[cfg(feature = "spirv")]
+        let at = match at {
+            NodeAt::Memory { handle, byte, .. } if crate::emit::vulkan::on() => NodeAt::Buffer { handle, byte },
+            at => at,
+        };
         let zero = self.s.m.i32(0);
         let gate = self.begin_guarded(guard);
+        // The loads behind this test that read the same node once more.
+        let again = once.and_then(|_| crate::emit::by_hash::node_loads(inst.machine.offset));
         let at = match once {
-            Some(place) => NodeAt::Read { words: self.bvh_read(pointer, place) },
+            Some(place) => NodeAt::Read { words: self.bvh_read(pointer, place, again.is_some()) },
             None => at,
         };
         let head = self.cur;
@@ -235,11 +245,42 @@ impl<'a> Lower<'a> {
             );
             results.push((phi, zero));
         }
+        if let (Some(_), NodeAt::Read { words }) = (&again, at) {
+            // Its bytes 48 to 111.
+            results.extend(words[12..].iter().map(|&w| (w, zero)));
+        }
         let results = self.end_guarded(gate, &results);
-        for (k, &r) in results.iter().enumerate() {
+        if let Some((last, matrix)) = again {
+            self.give_node_words(last, matrix, &results[4..])?;
+        }
+        for (k, &r) in results[..4].iter().enumerate() {
             self.write(inst, Reg::V(dst + k as u8), r, guard);
         }
         Ok(())
+    }
+
+    /// Hands `words`, a node's bytes 48 to 111, to the loads by address that would read them again: the one at the code's byte
+    /// `last` (bytes 48 to 63, its address already behind the first 48) and those in `matrix`, whose offsets count from the
+    /// node. They run behind the test, and only in lanes it ran in.
+    fn give_node_words(&mut self, last: usize, matrix: std::ops::RangeInclusive<usize>, words: &[V]) -> Result<(), Why> {
+        let mut given = 0;
+        for (b, block) in self.x.p.blocks.iter().enumerate() {
+            for (k, load) in block.insts.iter().enumerate() {
+                let at = load.machine.offset;
+                let (is_last, is_matrix) = (at == last, matrix.contains(&at));
+                let Some(n) = load.name().strip_prefix("global_load_dword").filter(|_| is_last || is_matrix) else { continue };
+                let n = n.strip_prefix('x').map_or(Ok(1), str::parse::<usize>).map_err(|_| "a load of a node")?;
+                let Fields::Flat { offset, .. } = load.fields else { return Err("a load of a node") };
+                let from = match (is_last, usize::try_from(offset)) {
+                    (true, Ok(0)) if n == 4 => 0,
+                    (false, Ok(o @ 64..)) if o % 4 == 0 => (o - 48) / 4,
+                    _ => return Err("a load of a node"),
+                };
+                self.joined.insert((b, k), words.get(from..from + n).ok_or("a load of a node")?.to_vec());
+                given += n;
+            }
+        }
+        if given == words.len() { Ok(()) } else { Err("the loads of a node") }
     }
 
     /// `count` dwords of the node from its byte `base` + `offset` (`base`
@@ -296,14 +337,20 @@ impl<'a> Lower<'a> {
 
     /// The dwords of the node at the title address `low`, `high`, read through the one view of the part of title memory it
     /// lies in ([`Lower::structure_places`]): two ways, each with a view the whole wave shares, and no look in the directory.
-    /// Its two halves lie in one part. A node in neither is read by the directory, as without this.
-    fn bvh_read(&mut self, pointer: V, (low, high): (V, V)) -> [V; 28] {
+    /// Its two halves lie in one part. A node in neither is read by the directory, as without this. With `instances` an
+    /// instance's second half, its matrix, is read too.
+    fn bvh_read(&mut self, pointer: V, (low, high): (V, V), instances: bool) -> [V; 28] {
         let i32t = self.s.t.i32;
         let places = self.structure_places(low, high);
         let before = self.cur;
         let (kinds, k5, nothing) = (self.s.m.i32(7), self.s.m.i32(5), self.s.m.i32(0));
         let kind = self.s.m.bin(before, Bin::And, pointer, kinds);
-        let wide = self.s.m.cmp(before, pred::EQ, kind, k5);
+        let mut wide = self.s.m.cmp(before, pred::EQ, kind, k5);
+        if instances {
+            let k6 = self.s.m.i32(6);
+            let instance = self.s.m.cmp(before, pred::EQ, kind, k6);
+            wide = self.s.m.bin(before, Bin::Or, wide, instance);
+        }
         let join = self.s.m.new_block();
         let mut ways = Vec::with_capacity(3);
         for (handle, byte, there) in places {

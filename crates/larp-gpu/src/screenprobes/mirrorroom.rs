@@ -559,6 +559,9 @@ pub(crate) fn camera(list: &HostList, state: &mut State, views: &Views) {
         LOOKED[1].store(now + 1, Relaxed);
     }
 }
+pub(super) fn touches(hash: &str) -> bool {
+    [ACTIVATE, ROOMS, LAST, FILTER].contains(&hash) || GATHER.contains(&hash)
+}
 /// Whether something of ours goes before it.
 pub(crate) fn before(hash: &str) -> bool {
     hash == ROOMS && in_view(crate::frame::current())
@@ -795,7 +798,7 @@ mod tests {
         for file in [include_str!("../swrtworld.rs"), include_str!("world.rs"), include_str!("title.rs")] {
             assert!(!file.contains("mirrorroom"));
         }
-        let draw = include_str!("../draw.rs");
+        let draw = include_str!("../draw/around.rs");
         let at = draw.find("screenprobes::world::gathered(").expect("their walk");
         let asked = draw[..at].rfind("if crate::swrttitle::on() && ").expect("asked for");
         assert!(include_str!("mirrorroom.rs").contains(concat!("|| crate::swrtworld::on() && ", "world::goes_on())")), "one question for both");
@@ -804,7 +807,7 @@ mod tests {
     /// Each call that starts one of its passes asks first whether the frame's probes are our rays'; and not by a switch of theirs.
     #[test]
     fn no_pass_of_it_starts_beside_our_rays() {
-        let draw = include_str!("../draw.rs");
+        let draw = concat!(include_str!("../draw.rs"), include_str!("../draw/around.rs"), include_str!("../draw/native.rs"));
         let calls: Vec<_> = ["mirror(", "camera(", "rooms(", "dispatched("].iter().flat_map(|c| draw.match_indices(&format!("mirrorroom::{c}")).map(|m| m.0).collect::<Vec<_>>()).collect();
         assert_eq!(calls.len(), 5);
         for at in calls {

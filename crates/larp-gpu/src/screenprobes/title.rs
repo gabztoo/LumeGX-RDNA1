@@ -810,7 +810,7 @@ mod tests {
         assert!((50..=54).all(|now| super::used(51, now)));
         assert!((55..200).all(|now| !super::used(51, now)));
         // Every pass over them that the title's dispatches start asks for it.
-        let draw = include_str!("../draw.rs");
+        let draw = include_str!("../draw/around.rs");
         for call in ["bounce::rooms(", "bounce::gathered(", "bounce::summed(", "sun::traced(", "world::rooms(", "world::noted(", "world::gathered("] {
             let at = draw.find(&format!("crate::screenprobes::{call}")).expect(call);
             // (Of the world probes also over a pause, `world::goes_on`.)

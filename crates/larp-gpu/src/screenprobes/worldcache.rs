@@ -114,6 +114,9 @@ fn wanted(on: bool, hash: &str) -> bool {
 pub(super) fn watched(hash: &str) -> bool {
     wanted(on(), hash)
 }
+pub(super) fn touches(hash: &str) -> bool {
+    wanted(true, hash) || emitters_for(true, hash)
+}
 
 /// Whether the adaptive emitters are given their W after a dispatch of `hash`, for `on`.
 fn emitters_for(on: bool, hash: &str) -> bool {

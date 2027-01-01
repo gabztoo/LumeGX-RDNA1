@@ -17,10 +17,12 @@ pub(super) const REVISIONS: [&str; 2] = ["empty_walks", "lowered_walks"];
 pub(super) const BUILDER_BY_THREADS: [u64; 4] =
     [0xcaa7_8b8c_a62b_c3d6, 0x2891_8b71_50a7_aad5, 0x4ddd_6f97_02fa_b2a7, 0x5062_bc7a_48e8_42f8];
 
-/// Whether a container with these `programs` may be translated another way with the other light: one has a node test of the
-/// console's structures, or is of their builder (`crate::spill`). Says yes too often rather than too seldom.
-pub fn by_light(programs: &[NativeProgram]) -> bool {
-    programs.iter().any(|p| crate::spill::is_spilled(p) || node_test(&p.code) || node_test(&p.patched_code()))
+/// Whether `container` with these `programs` may be translated another way with the other light: one has a node test of the
+/// console's structures, or is of their builder (`crate::spill`, and [`BUILDER_BY_THREADS`] by name, as not every collection
+/// the check tool is run with has those). Says yes too often rather than too seldom.
+pub fn by_light(container: &[u8], programs: &[NativeProgram]) -> bool {
+    let name = u64::from_be_bytes(blake3::hash(container).as_bytes()[..8].try_into().expect("8 bytes"));
+    BUILDER_BY_THREADS.contains(&name) || programs.iter().any(|p| crate::spill::is_spilled(p) || node_test(&p.code) || node_test(&p.patched_code()))
 }
 
 /// Whether a dword of `code` could be the first of an `image_bvh_intersect_ray` or `image_bvh64_intersect_ray`: looked for

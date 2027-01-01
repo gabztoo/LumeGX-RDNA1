@@ -56,6 +56,9 @@ fn most(now: u64) -> u32 {
     }
     most.load(Relaxed)
 }
+pub(super) fn touches(hash: &str) -> bool {
+    FIRST.contains(&hash)
+}
 /// Whether the program of `hash` is the one it goes before, in a run where it was asked for.
 pub(crate) fn before(hash: &str) -> bool {
     static ON: OnceLock<bool> = OnceLock::new();

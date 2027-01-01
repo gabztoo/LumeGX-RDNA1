@@ -30,7 +30,6 @@ const OWN_RAYS: Switches = &[
     ("LARP_RT_RESOLVES", "1"),
     ("LARP_SHADOW_RAYS", "1"),
     ("LARP_AMBIENT_FILL", "0"),
-    ("LARP_ROOM_CELLS", "1"),
     ("LARP_FOG_STEPS", "20"),
     // (Not `LARP_PROBE_RAYS`: the rays it takes away are those the game aims at small lamps, whose light then boils.)
     ("LARP_NODE_READS", "1"),
@@ -350,9 +349,9 @@ mod tests {
 
     #[test]
     fn a_variable_set_by_hand_wins_and_an_empty_one_says_nothing() {
-        let set = wanted(false, vars(&[("LARP_ROOM_CELLS", "0"), ("LARP_FOG_STEPS", " ")]), || false, || true);
+        let set = wanted(false, vars(&[("LARP_NODE_READS", "0"), ("LARP_FOG_STEPS", " ")]), || false, || true);
         assert_eq!(set.len(), OWN_RAYS.len() - 1);
-        assert!(set.contains(&("LARP_FOG_STEPS", "20")) && set.iter().all(|(n, _)| *n != "LARP_ROOM_CELLS"));
+        assert!(set.contains(&("LARP_FOG_STEPS", "20")) && set.iter().all(|(n, _)| *n != "LARP_NODE_READS"));
         let set = wanted(true, vars(&[("LARP_SIMPLE_FLAT", "0")]), unasked, unasked);
         assert!(set.len() == FLAT_FILL.len() - 1 && set.iter().all(|(n, _)| *n != "LARP_SIMPLE_FLAT"));
         // A card told not to trace is one that does not; one told to run the game's programs is not asked either.
@@ -397,7 +396,7 @@ mod tests {
     #[test]
     fn a_run_in_anothers_place_takes_back_only_what_that_one_set() {
         let now = vars(&[("LARP_RT_LOWERED", "1"), ("LARP_FOG_STEPS", "10"), ("LARP_SWRT", "0")]);
-        assert_eq!(inherited("LARP_RT_LOWERED=1;LARP_FOG_STEPS=20;LARP_ROOM_CELLS=1", now), ["LARP_RT_LOWERED"]);
+        assert_eq!(inherited("LARP_RT_LOWERED=1;LARP_FOG_STEPS=20;LARP_NODE_READS=1", now), ["LARP_RT_LOWERED"]);
         assert!(inherited("", vars(&[])).is_empty());
     }
 

@@ -29,7 +29,7 @@
 //! number after it.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, Ordering::Relaxed};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
@@ -115,6 +115,34 @@ static REACH: [AtomicU64; 2] = [AtomicU64::new(u64::MAX), AtomicU64::new(0)];
 /// Pages whose answer changed since the directory last looked, and what is let go once it has.
 static CHANGED: Mutex<(BTreeSet<u64>, Vec<Held>)> = Mutex::new((BTreeSet::new(), Vec::new()));
 
+/// How often what is held changed: answers of [`end_at`] and [`copy_at`] stand while it is the same. (Counted with the table
+/// locked for the change, so an answer asked for after it was read is no older than it.)
+static HELD_CHANGES: AtomicU64 = AtomicU64::new(0);
+/// How many [`parts`] there are, and whether [`CHANGED`] holds anything.
+static SPACES: AtomicU64 = AtomicU64::new(0);
+static WAITING: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn held_changes() -> u64 {
+    HELD_CHANGES.load(Ordering::Acquire)
+}
+
+pub(crate) fn part_count() -> u64 {
+    SPACES.load(Ordering::Acquire)
+}
+
+/// Whether pages changed that the directory does not show yet ([`changed_pages`]).
+pub(crate) fn pages_wait() -> bool {
+    WAITING.load(Ordering::Acquire)
+}
+
+/// The directory shows what [`changed_pages`] gave, and what it handed out for that is told.
+pub(crate) fn pages_shown() {
+    if pages_wait() {
+        let c = changes();
+        WAITING.store(!(c.0.is_empty() && c.1.is_empty()), Ordering::Release);
+    }
+}
+
 fn table() -> std::sync::RwLockReadGuard<'static, Table> {
     TABLE.read().unwrap_or_else(|e| e.into_inner())
 }
@@ -199,7 +227,10 @@ pub(crate) fn changed_pages(mut set: impl FnMut(u64)) {
     }
 }
 
+/// Called with [`TABLE`] and [`CHANGED`] locked, for what came into the table or left it.
 fn note_pages(c: &mut BTreeSet<u64>, start: u64, end: u64) {
+    HELD_CHANGES.fetch_add(1, Ordering::AcqRel);
+    WAITING.store(true, Ordering::Release);
     c.extend(start / PAGE..=(end - 1) / PAGE);
 }
 
@@ -243,6 +274,7 @@ fn new_space(start: u64, stop: u64) -> Option<(u64, Arc<Sparse>)> {
         "the title's ray structures: a part of title memory they lie in has its buffer on the card"
     );
     table_mut().spaces.push(Space { start, end: stop, sparse: sparse.clone(), copy });
+    SPACES.fetch_add(1, Ordering::AcqRel);
     Some((start, sparse))
 }
 
@@ -270,6 +302,18 @@ fn hold(start: u64, len: u64, header: Option<usize>) -> Option<u64> {
     drop(t);
     crate::descriptor::stage::changed(start, end);
     Some(id)
+}
+
+/// [`hold`] and [`let_go`] in `[start, stop)`, whose buffer [`new_space`] makes at the first call.
+#[cfg(test)]
+pub(crate) fn hold_for_test((start, stop): (u64, u64), at: u64, len: Option<u64>) {
+    if table().space(start).is_none() {
+        new_space(start, stop).expect("a reserved buffer");
+    }
+    match len {
+        Some(len) => assert!(hold(at, len, None).is_some()),
+        None => let_go(at, at + 1),
+    }
 }
 
 /// Whether `[at, at + len)` lies in one block the title took for structures: its memory is there.
