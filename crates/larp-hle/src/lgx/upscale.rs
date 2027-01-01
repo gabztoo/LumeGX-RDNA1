@@ -80,10 +80,10 @@ impl between::Generator for Amds {
         told.downcast_ref().is_some_and(|told| resource(picture, false).is_some_and(|p| self.0.takes(&p, told)))
     }
 
-    fn generate(&mut self, commands: *mut std::ffi::c_void, t: &between::Textures, told: &between::Told, reset: bool) -> Result<(), String> {
+    fn generate(&mut self, commands: *mut std::ffi::c_void, t: &between::Textures, told: &between::Told, _moments: &[f32], reset: bool) -> Result<(), String> {
         let told = told.downcast_ref().ok_or("the frame's values are not FSR's")?;
         let name = |t, written| resource(t, written).ok_or("a texture in a format AMD's library has no name for");
-        let textures = [name(&t.depth, false)?, name(&t.vectors, false)?, name(&t.picture, false)?, name(&t.output, true)?];
+        let textures = [name(&t.depth, false)?, name(&t.vectors, false)?, name(&t.picture, false)?, name(t.outputs.first().ok_or("no texture for the picture")?, true)?];
         // SAFETY: the present's recording command buffer, outside a pass and between full barriers; the layer keeps the
         // textures until the card is done with it, in the GENERAL layout that both states are.
         unsafe { self.0.generate(commands, told, textures, reset) }

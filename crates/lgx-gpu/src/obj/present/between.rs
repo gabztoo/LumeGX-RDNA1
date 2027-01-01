@@ -32,17 +32,24 @@ pub struct Textures {
     pub depth: Texture,
     pub vectors: Texture,
     pub picture: Texture,
-    /// Of the picture's size and format, written.
-    pub output: Texture,
+    /// Of the picture's size and format, written: one for each moment.
+    pub outputs: Vec<Texture>,
+    /// The title gives its interface on a plane of its own: `picture` has none of it.
+    pub apart: bool,
 }
 
 /// A library's context for pictures of one size and format. It is let go once the card is done with what it recorded.
 pub trait Generator: Send {
     /// Whether it is for this picture and these inputs.
     fn takes(&self, picture: &Texture, told: &Told) -> bool;
-    /// Records the picture between the last frame's and this one's into the raw `VkCommandBuffer`; with `reset` there is none
-    /// before, and the output is this frame's.
-    fn generate(&mut self, commands: *mut c_void, textures: &Textures, told: &Told, reset: bool) -> Result<(), String>;
+    /// The most pictures it makes between two frames.
+    fn most(&self) -> usize {
+        1
+    }
+    /// Records the pictures between the last frame's (0) and this one's (1) into the raw `VkCommandBuffer`, one for each of
+    /// `moments`, which rise, into the output of the same place. Without one the frame is only kept for the next. With
+    /// `reset` there is none before, and what is made is not shown.
+    fn generate(&mut self, commands: *mut c_void, textures: &Textures, told: &Told, moments: &[f32], reset: bool) -> Result<(), String>;
 }
 
 /// Who generates, and when.
@@ -249,9 +256,9 @@ impl Between {
     /// Records the generation, between full barriers. The picture to show before `picture`.
     pub(super) fn record(&mut self, d: &ash::Device, cb: vk::CommandBuffer, picture: &CardImage, given: &Given, step: Step) -> Option<Arc<CardImage>> {
         let (generator, output) = (self.generator.as_mut()?, self.output.clone()?);
-        let textures = Textures { depth: foreign::texture(&given.depth), vectors: foreign::texture(&given.vectors), picture: foreign::texture(picture), output: foreign::texture(&output) };
+        let textures = Textures { depth: foreign::texture(&given.depth), vectors: foreign::texture(&given.vectors), picture: foreign::texture(picture), outputs: vec![foreign::texture(&output)], apart: false };
         crate::tex::image::full_barrier(d, cb);
-        let made = generator.generate(ash::vk::Handle::as_raw(cb) as *mut c_void, &textures, &given.told, step.anew);
+        let made = generator.generate(ash::vk::Handle::as_raw(cb) as *mut c_void, &textures, &given.told, &[0.5], step.anew);
         crate::tex::image::full_barrier(d, cb);
         match made {
             Ok(()) => step.shows().then_some(output),
