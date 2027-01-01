@@ -23,12 +23,9 @@ LumeGX and the launcher, your graphics card, processor, memory and Windows
 version, how the session ended, and the file names of DLLs of FSR, DLSS, XeSS or
 Direct3D that were replaced by another build.
 
-Before the zip, the launcher asks whether it is wanted. A `summary.json` goes with
-that question, so it is received also when the zip is turned down: the run, your
-graphics card and driver, the speed, the commonest warnings, what is known of a
-crash, and the game's settings that are not the default. Of `settings.ini` only
-the game's own settings with values the game knows are in it. (The zip has the
-whole file.)
+A `summary.json` in the zip has the main facts in short: the run, your graphics
+card and driver, the speed, the commonest warnings, what is known of a crash, and
+the game's settings that are not the default.
 
 Your Windows user and computer names are taken out. Nothing is sent while you play. It is kept for 7 days.
 
@@ -61,7 +58,6 @@ To get help from somebody, on Discord or GitHub, make the zip yourself:
 | `logs\play.log` | The last session's main log: settings applied, card memory, warnings, the error at the end |
 | `logs\play-out.log` | The same session's standard output (launcher runs) |
 | any other `logs\*.log` | The logs kept of runs that ended badly (`play-<date>-<time>.log`), and e.g. a debug log, if one was made |
-| `logs\rdnative.log`, `logs\rdnative-lost.log`, `logs\rdnative-check.log` | Only after a session with [RDNative](rdnative.md): its own log, what it noted of a lost graphics card, and the log of its check |
 | `options.ini`, `controls.ini` | Launcher-level options, if present |
 | `data\<title id>\settings.ini` | Your current in-game/F10 settings |
 | `data\<title id>\crashes.log` | Crash history (appended over many sessions, newest last) |

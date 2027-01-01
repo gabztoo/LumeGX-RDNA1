@@ -1,8 +1,9 @@
 //! "Support us with automated logs": the same zip "Save logs as ZIP" makes (`larp.exe zip-logs`:
 //! logs, settings and crash notes, user and computer names stripped), with a few lines about the
 //! upload added ([`ABOUT`]), is sent after a session to
-//! the project's log intake, so that patterns across cards and settings show. Where it goes is asked
-//! each time ([`send`]): a notice page says whether logs are wanted and where to ask, and the answer
+//! the project's log intake, so that patterns across cards and settings show. It goes straight to an
+//! intake that takes zips as they are ([`straight`]). Of a build that names a notice page instead, where it
+//! goes is asked each time ([`send`]): the page says whether logs are wanted and where to ask, and the answer
 //! there names an address that takes this one zip. Off until the player says yes ([`may_send`]): the launcher
 //! asks with a card on Home, at each open until it is answered, and no answer is not a
 //! yes. The switch on the Tools page changes the answer at any time, and a Reset
@@ -25,14 +26,21 @@ use anyhow::{Context, Result, bail, ensure};
 
 use crate::paths::Layer;
 
-/// The notice page's address: `LUMEGX_LOGS_URL`, given when the launcher is built, and written nowhere
-/// in the source. A build without it, or with it empty, has no automated logs: the switch is not shown
-/// and nothing is ever sent. Asking and sending stay on that page's host ([`origin`]).
+/// Where logs go, an intake ([`straight`]) or a notice page: `LUMEGX_LOGS_URL`, given when the launcher is
+/// built, and written nowhere in the source. A build without it, or with it empty, has no automated logs:
+/// the switch is not shown and nothing is ever sent. Asking and sending stay on that address's host
+/// ([`origin`]).
 #[cfg(not(test))]
 pub const URL: Option<&str> = match option_env!("LUMEGX_LOGS_URL") {
     Some(page) if !page.is_empty() => Some(page),
     _ => None,
 };
+
+/// Whether `page` is an intake that takes a zip as it is, with nothing asked first: one that ends in `/logs`.
+fn straight(page: &str) -> bool {
+    page.ends_with("/logs")
+}
+
 /// (A test's window offers automated logs whatever the build was given; nothing is fetched from it.)
 #[cfg(test)]
 pub const URL: Option<&str> = Some("https://logs.test/notice.json");
@@ -253,11 +261,6 @@ pub struct About {
     pub game: String,
     pub card: String,
     pub system: String,
-    /// What the session's log says of the experimental driver extension (`rdnative::said_in_log`), if it says anything.
-    /// In the zip only.
-    pub extension: Option<String>,
-    /// The version of that extension the player has removed since the last upload.
-    pub removed: Option<String>,
     /// The fetched DLLs found replaced ([`crate::deps::report_line`]), empty without any. In the zip only.
     pub dlls: String,
     /// In the zip only.
@@ -310,8 +313,6 @@ pub(crate) fn about_text(reason: Reason, about: &About) -> String {
         ("System", about.system.as_str()),
     ]
     .into_iter()
-    .chain(about.extension.as_deref().map(|e| ("RDNative", e)))
-    .chain(about.removed.as_deref().map(|e| ("RDNative uninstalled", e)))
     .map(|(name, value)| (name, header_safe(value)))
     // (Several sets of DLLs take more than a header may.)
     .chain((!about.dlls.is_empty()).then(|| ("DLLs", printable(&about.dlls, 600))))
@@ -600,7 +601,9 @@ pub fn send(layer: &Layer, session: &str, install: &str, reason: Reason, about: 
         larp_net::send_until(url, verb, headers, body, &|| stop.load(Ordering::Relaxed)).map_err(|_| anyhow::anyhow!("the log intake did not answer"))
     };
     let pack = pack_of(reason, about.ended);
-    send_by(layer, session, page, install, reason, about, stop, &|| crate::services::make_upload_zip(layer, pack, &about.received), &|| summary_of(layer, reason, about, stop), &net)
+    // (The intake itself gets the zip it has always got, its logs as text.)
+    let make = || if straight(page) { crate::services::make_log_zip(layer).map(|zip| (zip, false)) } else { crate::services::make_upload_zip(layer, pack, &about.received) };
+    send_by(layer, session, page, install, reason, about, stop, &make, &|| summary_of(layer, reason, about, stop), &net)
 }
 
 /// Thinned only where the game ended in order: before a crash or a freeze every line is wanted, and what was learned of
@@ -614,7 +617,7 @@ fn pack_of(reason: Reason, ended: Ended) -> crate::services::Pack {
     }
 }
 
-/// [`send`] with the notice page's address and its steps given: `make` makes the zip (and says whether a log in it
+/// [`send`] with the address of the intake or of a notice page and its steps given: `make` makes the zip (and says whether a log in it
 /// could not go as columns), `sum` the summary, `net` asks and sends.
 #[allow(clippy::too_many_arguments)]
 fn send_by(layer: &Layer, wanted: &str, page: &str, install: &str, reason: Reason, about: &About, stop: &AtomicBool, make: &dyn Fn() -> Option<(std::path::PathBuf, bool)>, sum: &dyn Fn() -> Option<String>, net: Net) -> Result<Sent> {
@@ -624,16 +627,22 @@ fn send_by(layer: &Layer, wanted: &str, page: &str, install: &str, reason: Reaso
     };
     let origin = origin(page).context("no log intake in this build")?;
     still()?;
-    // Read each time: a copy kept could name an address that is gone.
-    let (status, text) = net(page, "GET", &[], &[])?;
-    ensure!(status == 200, "the notice page answered {status}");
-    let (ask, logs) = notice(&text, origin)?;
-    match (logs, reason) {
-        (Wanted::None, _) => return Ok(Sent::Closed),
-        (Wanted::Crashes, Reason::Session) => return Ok(Sent::NotWanted),
-        (Wanted::All, _) | (Wanted::Crashes, Reason::Crash) => {}
-    }
-    still()?;
+    // Where to ask; none at an intake that is sent to without.
+    let ask = if straight(page) {
+        None
+    } else {
+        // Read each time: a copy kept could name an address that is gone.
+        let (status, text) = net(page, "GET", &[], &[])?;
+        ensure!(status == 200, "the notice page answered {status}");
+        let (ask, logs) = notice(&text, origin)?;
+        match (logs, reason) {
+            (Wanted::None, _) => return Ok(Sent::Closed),
+            (Wanted::Crashes, Reason::Session) => return Ok(Sent::NotWanted),
+            (Wanted::All, _) | (Wanted::Crashes, Reason::Crash) => {}
+        }
+        still()?;
+        Some(ask)
+    };
     // Without one (no log to read, or too large a one) the zip goes all the same.
     let summary = sum().filter(|s| s.len() <= crate::summary::MOST).unwrap_or_default();
     let run = run_of(layer);
@@ -641,7 +650,6 @@ fn send_by(layer: &Layer, wanted: &str, page: &str, install: &str, reason: Reaso
     let (made, not_columns) = make().context("no zip was made")?;
     // Said in the summary, so that a mistake in the columns is heard of.
     let summary = if not_columns { with_fact(&summary, "cols_failed") } else { summary };
-    let summary = if about.removed.is_some() { with_fact(&summary, "rdnative_uninstalled") } else { summary };
     let zip = made.with_file_name(UPLOAD_ZIP);
     let zip = if std::fs::rename(&made, &zip).is_ok() { zip } else { made };
     // Read before the last look, and these bytes sent: another launcher may put its own zip there.
@@ -668,16 +676,22 @@ fn send_by(layer: &Layer, wanted: &str, page: &str, install: &str, reason: Reaso
     let said = || said.iter().map(|(n, v)| (*n, v.as_str()));
     // The summary goes with the question, so that a session that is turned down is still counted.
     let json = (!summary.is_empty()).then_some(("Content-Type", "application/json"));
-    let (status, text) = net(&ask, "POST", &json.into_iter().chain(said()).chain([("X-Size", size.as_str())]).collect::<Vec<_>>(), summary.as_bytes())?;
-    let to = match answer(status, &text, origin)? {
-        Ok(to) => to,
-        Err(ended) => return Ok(ended),
+    let to = match &ask {
+        None => page.to_owned(),
+        Some(ask) => {
+            let (status, text) = net(ask, "POST", &json.into_iter().chain(said()).chain([("X-Size", size.as_str())]).collect::<Vec<_>>(), summary.as_bytes())?;
+            match answer(status, &text, origin)? {
+                Ok(to) => to,
+                Err(ended) => return Ok(ended),
+            }
+        }
     };
     still()?;
     let (status, _) = net(&to, "POST", &[("Content-Type", "application/zip")].into_iter().chain(said()).collect::<Vec<_>>(), &bytes)?;
     match status {
-        // 409: the address was used, which it is only once the zip has arrived (a first try cut off after that).
-        201 | 409 => Ok(Sent::Received(runs)),
+        201 => Ok(Sent::Received(runs)),
+        // The address was used, which it is only once the zip has arrived (a first try cut off after that).
+        409 if ask.is_some() => Ok(Sent::Received(runs)),
         _ => bail!("the log intake answered {status}"),
     }
 }
@@ -729,6 +743,37 @@ mod tests {
         assert_eq!(unsent_by(200, Some(160), Some(150), 100), Some((200, Reason::Session)), "in an earlier one, not sent");
         assert_eq!(unsent_by(200, Some(160), Some(150), 0), Some((200, Reason::Session)), "an old crash at the first send");
         assert_eq!(unsent_by(200, Some(140), Some(50), 100), Some((200, Reason::Session)), "the crash was already sent");
+    }
+
+    /// The intake gets one request, as the launchers before this one made it, and nothing is asked first.
+    #[test]
+    fn the_intake_is_sent_the_zip_straight_away() {
+        const INTAKE: &str = "https://logs.test/v1/logs";
+        assert!(straight(INTAKE) && !straight(PAGE));
+        let (layer, session) = a_session("straight");
+        for (status, received) in [(201, true), (409, false), (413, false), (405, false)] {
+            let asked = std::cell::RefCell::new(Vec::new());
+            let net = |url: &str, verb: &str, headers: &[(&str, &str)], body: &[u8]| {
+                let named: Vec<String> = headers.iter().map(|(n, _)| (*n).to_owned()).collect();
+                asked.borrow_mut().push((url.to_owned(), verb.to_owned(), named, body.len()));
+                Ok((status, String::new()))
+            };
+            let make = || {
+                let empty = [&0x0605_4B50u32.to_le_bytes()[..], &[0; 18]].concat();
+                let zip = layer.home.join("logs").join("larp-logs-1.zip");
+                std::fs::write(&zip, with_file(&empty, "logs/play.log", b"a line\n").unwrap()).unwrap();
+                Some((zip, false))
+            };
+            let done = send_by(&layer, &session, INTAKE, ID, Reason::Session, &an_about(), &AtomicBool::new(false), &make, &|| None, &net);
+            assert_eq!(matches!(done, Ok(Sent::Received(_))), received, "{status}");
+            let asked = asked.into_inner();
+            assert_eq!(asked.len(), 1);
+            let (url, verb, headers, bytes) = &asked[0];
+            assert_eq!((url.as_str(), verb.as_str()), (INTAKE, "POST"));
+            assert_eq!(headers[..], ["Content-Type", "X-Install-Id", "X-Reason", "X-Launcher-Version", "X-Larp-Version", "X-Card", "X-System"]);
+            assert!(*bytes > 0);
+        }
+        let _ = std::fs::remove_dir_all(&layer.home);
     }
 
     /// The log is looked at before the zip is made and again before it is sent, to less than a second.
@@ -1130,8 +1175,6 @@ mod tests {
             game: "1.0.11".into(),
             card: "AMD Radeon RX 5700 XT, 8 GB".into(),
             system: "AMD Ryzen 7 5800X, 32 GB,\r\nWindows 10 Pro 21H2 (19044)".into(),
-            extension: None,
-            removed: None,
             dlls: String::new(),
             ended: Ended::Stopped,
             presets: Presets { in_use: "custom", first: Some("balanced, 2026-12-29, 1.0.17".into()), changed: vec!["upscaler".into(), "draw_scale".into()], ratings: 8, kept: Some(false), first_change: Some(("upscaler".into(), 12)) },
@@ -1174,8 +1217,6 @@ mod tests {
              System: AMD Ryzen 7 5800X, 32 GB,Windows 10 Pro 21H2 (19044)\r\n";
         const PRESETS: &str = "Preset: custom\r\nFirst preset: balanced, 2026-12-29, 1.0.17\r\nChanged since preset: upscaler, draw_scale\r\nRatings: 8\r\n";
         assert_eq!(about_text(Reason::Crash, &an_about()), format!("{BEFORE}{PRESETS}"));
-        let with = About { extension: Some("on, 0.9.11".into()), ..an_about() };
-        assert_eq!(about_text(Reason::Crash, &with), format!("{BEFORE}RDNative: on, 0.9.11\r\n{PRESETS}"));
         let none = About { presets: Presets { in_use: "kept from before", ratings: 8, ..Presets::default() }, ..an_about() };
         assert_eq!(about_text(Reason::Crash, &none), format!("{BEFORE}Preset: kept from before\r\nFirst preset: none\r\nChanged since preset: \r\nRatings: 8\r\n"));
         // The replaced DLLs, whole though several: names of our own tables and nothing of where they lie.

@@ -56,10 +56,10 @@ pub struct Given<'a> {
 /// it is the player's own and not for a summary.
 const SETTINGS: &[&str] = &[
     "language", "resolution", "frame_rate", "real_frame_cap", "upscaler", "upscaler_mode", "upscaler_sharpening",
-    "exposure", "borderless", "frame_generation", "frame_generator", "reflex", "antilag2", "texture_detail", "texture_memory",
+    "exposure", "borderless", "frame_generation", "frame_generator", "reflex", "antilag2", "managed_loading", "texture_detail", "texture_memory",
     "first_person", "field_of_view", "darner_mouse", "shader_notice", "lighting", "draw_scale", "crowd_density",
     "traffic_density", "scaling_mode", "taa", "motion_blur", "motion_blur_limit", "motion_blur_scale", "vignette",
-    "film_grain", "lens_flares", "gamma", "sync_interval", "desired_fps", "directional_shadow_quality", "global_illumination_quality",
+    "film_grain", "lens_flares", "gamma", "sync_interval", "camera_reprojection", "turning_rate", "small_turns", "late_start", "desired_fps", "directional_shadow_quality", "global_illumination_quality",
     "graphics_quality_preset", "lighting_quality", "local_shadow_quality", "mirror_quality", "particle_quality",
     "reflection_quality", "subsurface_scatter_quality", "tessellation", "texture_quality", "volumetrics_quality",
     "water_quality", "async_compute_enabled", "alpha_transmission", "bvh_quality", "damage_models_enabled", "decal_quality",
@@ -80,7 +80,7 @@ const SETTINGS: &[&str] = &[
 const WORDS: &[&str] = &[
     "MB", "always", "auto", "balanced", "boost", "de", "dlss", "down", "en", "es", "fr", "fsr", "full", "helixsr",
     "high", "level", "levels", "low", "medium", "mvfg", "native", "needed", "normal", "off", "on", "performance",
-    "pl", "pt-BR", "quality", "simple", "tr", "ultra", "xess", "zh-CN", "zh-TW",
+    "pl", "pt-BR", "quality", "simple", "taa", "tr", "ultra", "xess", "zh-CN", "zh-TW",
 ];
 
 /// `key` where it is a setting of the game's.
@@ -737,8 +737,8 @@ mod tests {
     fn start(run: &str) -> String {
         format!(
             "launcher plan: resolution=\"2560x1440\"\n\
-             Mod LumeFlight loaded (C:\\Users\\Maria Silva\\Games\\LumeGX\\mods\\LumeFlight.asi).\n\
-             \u{1b}[2m2026-12-28T07:20:01.807063Z\u{1b}[0m \u{1b}[32m INFO\u{1b}[0m \u{1b}[2mlarp::mods\u{1b}[0m\u{1b}[2m:\u{1b}[0m mod loaded mod_name=LumeFlight path=C:\\Users\\Maria Silva\\Games\\LumeGX\\mods\\LumeFlight.asi\n\
+             Mod FreeCamera loaded (C:\\Users\\Maria Silva\\Games\\LumeGX\\mods\\FreeCamera.asi).\n\
+             \u{1b}[2m2026-12-28T07:20:01.807063Z\u{1b}[0m \u{1b}[32m INFO\u{1b}[0m \u{1b}[2mlarp::mods\u{1b}[0m\u{1b}[2m:\u{1b}[0m mod loaded mod_name=FreeCamera path=C:\\Users\\Maria Silva\\Games\\LumeGX\\mods\\FreeCamera.asi\n\
              run: started {run}, LumeGX 1.0.16 (commit 4770880b0f5c)\n\
              LumeGX         Copyright (C) 2026 the LumeGX contributors\n{CARD}"
         )
@@ -829,7 +829,7 @@ mod tests {
             "v": 1, "reason": "session", "ended": "closed", "run": "20261228-072001", "game": "1.0.16", "commit": "4770880b0f5c",
             "card": "1002:731f", "driver": "32.0.21045.35002", "vram_mb": 8150, "cpu": "AMD Ryzen 7 5800X", "ram": 32, "windows": "19044",
             "settings": {"upscaler": "fsr", "frame_rate": "60", "gamma": "other"}, "settings_at": "sent",
-            "preset": "balanced", "preset_ratings": 8, "preset_kept": false, "preset_first_change": {"setting": "upscaler", "minutes": 12}, "mods": ["LumeFlight"], "seconds": 139, "to_input_s": 29,
+            "preset": "balanced", "preset_ratings": 8, "preset_kept": false, "preset_first_change": {"setting": "upscaler", "minutes": 12}, "mods": ["FreeCamera"], "seconds": 139, "to_input_s": 29,
             "parts": [
                 {"changed": {}, "readings": 20, "ms": 16.7, "ms95": 16.7, "draws": 2400, "card_limit": 0.75, "cpu_limit": 0.25},
                 {"changed": {"upscaler": "dlss"}, "readings": 16, "ms": 11.1, "ms95": 11.1, "draws": 2600, "card_limit": 1.0, "cpu_limit": 0.0},
@@ -900,10 +900,10 @@ mod tests {
         let mut log = start("20261228-072001");
         log += "2026-12-28T07:20:01.900000Z  INFO larp::mods: mod loaded mod_name=Vi Body version=1.2.0 path=C:\\Users\\Maria Silva\\Games\\mods\\Vi Body.dll\n";
         log += "2026-12-28T07:20:01.950000Z  WARN larp::mods: mod failed to load mod_name=Kerosene path=C:\\Users\\Maria Silva\\error=5\\Kerosene.asi error=126\n";
-        log += "2026-12-28T07:20:04.306951Z  INFO larp_gpu::guests: swap chain: presents from the graphics queue; direct queues of LumeGX: graphics; other programs' modules: d3d11.dll (beside LumeGX, Some, Thing (R)), discordhook64.dll, dxgi.dll (beside LumeGX, ReShade), lumeflight.asi, rtsshooks64.dll, vi body.dll and 3 more\n";
+        log += "2026-12-28T07:20:04.306951Z  INFO larp_gpu::guests: swap chain: presents from the graphics queue; direct queues of LumeGX: graphics; other programs' modules: d3d11.dll (beside LumeGX, Some, Thing (R)), discordhook64.dll, dxgi.dll (beside LumeGX, ReShade), freecamera.asi, rtsshooks64.dll, vi body.dll and 3 more\n";
         let s = sum(&log, &given("session", "closed", ""));
         assert_eq!((&s["mods_failed"], &s["mod_versions"]), (&json!(["Kerosene 126"]), &json!(["Vi Body 1.2.0"])));
-        assert_eq!((&s["mods"], &s["programs"]), (&json!(["LumeFlight", "Vi"]), &Value::Null));
+        assert_eq!((&s["mods"], &s["programs"]), (&json!(["FreeCamera", "Vi"]), &Value::Null));
         for (reason, crashes) in [("crash", String::new()), ("session", crash("20261228-072001", "b99f876b74d4a77f", "0x8"))] {
             assert_eq!(sum(&log, &given(reason, "crashed", &crashes))["programs"], json!(["discordhook64.dll", "rtsshooks64.dll"]));
         }
