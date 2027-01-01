@@ -52,11 +52,7 @@ static LEARNED_PATH: OnceLock<PathBuf> = OnceLock::new();
 
 pub fn use_shader_cache(dir: PathBuf) {
     let learned_path = dir.join(LEARNED_FILE);
-    let learned: Vec<u64> = std::fs::read_to_string(&learned_path)
-        .unwrap_or_default()
-        .lines()
-        .filter_map(|l| u64::from_str_radix(l.trim(), 16).ok().filter(|_| l.trim().len() == 16))
-        .collect();
+    let learned = crate::records_learned::read(&learned_path);
     if !learned.is_empty() {
         tracing::info!(
             programs = %learned.iter().map(|h| format!("{h:016x}")).collect::<Vec<_>>().join(","),
@@ -374,29 +370,7 @@ pub(crate) fn learn_from_removal(programs: &[u64]) {
         return;
     }
     let Some(path) = LEARNED_PATH.get() else { return };
-    let known: Vec<u64> = std::fs::read_to_string(path)
-        .unwrap_or_default()
-        .lines()
-        .filter_map(|l| u64::from_str_radix(l.trim(), 16).ok())
-        .collect();
-    // (each list stopped at the same draw names its program: once each)
-    let mut new: Vec<u64> = Vec::new();
-    for &h in programs {
-        if !known.contains(&h) && !new.contains(&h) {
-            new.push(h);
-        }
-    }
-    if new.is_empty() {
-        return;
-    }
-    let text: String = new.iter().map(|h| format!("{h:016x}
-")).collect();
-    let written = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .and_then(|mut f| std::io::Write::write_all(&mut f, text.as_bytes()));
-    let names = new.iter().map(|h| format!("{h:016x}")).collect::<Vec<_>>().join(",");
+    let Some((names, written)) = crate::records_learned::note_new(path, programs) else { return };
     match written {
         Ok(()) => tracing::error!(
             programs = %names,
