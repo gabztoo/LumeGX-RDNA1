@@ -92,7 +92,7 @@ unsafe fn read_with(
     // read succeeded or failed (part may be written). No mapping is held still meanwhile: a slow
     // disk would hold up every thread that maps memory, and a page that is not there for the
     // moment only sends the read the other way.
-    larp_gpu::kernel_write_begins(buffer as usize, len as usize);
+    super::d3d12x::kernel_write_begins(buffer as usize, len as usize);
     let done = windows(file, buffer, len, read, overlapped.cast());
     // SAFETY: plain call.
     let mut error = unsafe { GetLastError() };
@@ -111,7 +111,7 @@ unsafe fn read_with(
             );
         }
     }
-    larp_gpu::kernel_wrote(buffer as usize, len as usize);
+    super::d3d12x::kernel_wrote(buffer as usize, len as usize);
     // (The errors title+0x314200 ends at; title+0x3142E0, which gives no place, ends at none.)
     let ends = matches!(error, ERROR_HANDLE_EOF | ERROR_INVALID_HANDLE | ERROR_INVALID_PARAMETER);
     if done != 0 || error == ERROR_IO_PENDING || ends && !overlapped.is_null() {
@@ -224,10 +224,10 @@ unsafe fn read_beside(
             }
         }
         let n = (n as usize).min(want);
-        larp_gpu::kernel_write_begins(buffer as usize + done, n);
+        super::d3d12x::kernel_write_begins(buffer as usize + done, n);
         // SAFETY: the title's buffer holds `len` bytes, and `done + n` is at most that.
         unsafe { std::ptr::copy_nonoverlapping(beside.0.as_ptr(), buffer.add(done), n) };
-        larp_gpu::kernel_wrote(buffer as usize + done, n);
+        super::d3d12x::kernel_wrote(buffer as usize + done, n);
         done += n;
         if n < want {
             break;

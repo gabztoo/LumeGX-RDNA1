@@ -28,11 +28,16 @@ macro_rules! assert_layout {
     }};
 }
 
+// `println!` and its like that end nothing where the log cannot be written (`larp_core::said`).
+#[cfg_attr(not(test), macro_use)]
+extern crate larp_core;
+
 pub mod achievements;
 mod chime;
 pub mod firstperson;
 mod host;
 pub mod fov;
+pub mod lgx;
 pub mod modules;
 pub mod mousehook;
 mod mousepath;
@@ -81,8 +86,9 @@ pub use larp_gpu::wcdemand;
 pub use larp_gpu::descriptor::view_slot_freed;
 pub use larp_gpu::descriptor::view_slot_freeing;
 pub use larp_gpu::heapfeed;
+pub use larp_gpu::entityfront;
 pub use larp_gpu::lightalarm;
-pub use larp_gpu::mips;
+pub mod mips;
 pub use larp_gpu::slotfree;
 pub use larp_gpu::recfree;
 pub use larp_gpu::shadowslots;

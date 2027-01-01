@@ -4,13 +4,9 @@ use std::sync::LazyLock;
 
 use crate::modules;
 
-/// One function we implement, under the name the title imports (`#n` for an
-/// ordinal).
-#[derive(Debug, Clone, Copy)]
-pub struct HleExport {
-    pub name: &'static str,
-    pub address: usize,
-}
+/// One function we implement (kept in `larp-core` so a render layer can
+/// list its own without depending on this crate).
+pub use larp_core::render::HleExport;
 
 /// A group of implementations and the DLL names they answer for.
 #[derive(Debug)]

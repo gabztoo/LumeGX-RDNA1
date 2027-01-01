@@ -32,6 +32,8 @@ use windows_sys::core::BOOL;
 
 use crate::{HleModule, hle_export};
 
+mod lgx;
+
 const MIB: usize = 1 << 20;
 
 /// Standard memory the title has handed to the system.
@@ -69,7 +71,16 @@ static LOW4G_CUSHION: Mutex<Option<usize>> = Mutex::new(None);
 pub fn reserve_low4g_cushion() {
     // (Asked by `main` first of all, and again by a run that did not start there.)
     static ASKED: std::sync::Once = std::sync::Once::new();
-    ASKED.call_once(reserve_low4g);
+    ASKED.call_once(|| {
+        // Under lgx the G slot `[2 GiB, 4 GiB)` is reserved in its place and
+        // 32-bit title memory goes there. (The render layer is chosen before
+        // the first ask: asking here for the one in use fixes the choice.)
+        if lgx::on() {
+            lgx::reserve_g_slot();
+        } else {
+            reserve_low4g();
+        }
+    });
 }
 
 fn reserve_low4g() {
@@ -173,7 +184,8 @@ pub extern "system" fn XMemVirtualAlloc(
     protect: u32,
 ) -> *mut c_void {
     let (asked_kind, asked_protect) = (kind, protect);
-    let (lowest, highest) = address_range(flags);
+    let lgx = lgx::on();
+    let (lowest, highest) = if lgx { lgx::address_range(flags) } else { address_range(flags) };
     let mut requirements = MEM_ADDRESS_REQUIREMENTS {
         LowestStartingAddress: lowest as *mut c_void,
         HighestEndingAddress: highest as *mut c_void,
@@ -196,15 +208,26 @@ pub extern "system" fn XMemVirtualAlloc(
     if placeholder {
         if kind & MEM_REPLACE_PLACEHOLDER != 0 {
             // Part of a placeholder the title split: it stays one.
-            larp_gpu::regions::reserved(base as usize, size, asked_kind, flags, asked_protect, true);
+            if lgx {
+                lgx_gpu::mem::ring::piece(base as u64, size as u64, asked_protect);
+            }
+            super::d3d12x::reserved(base as usize, size, asked_kind, flags, asked_protect, true);
             return base;
         }
         protect = PAGE_NOACCESS;
     }
+    // Under lgx, 32-bit and committed GPU memory at an address of ours is
+    // title memory's (`lgx`).
+    if lgx
+        && base.is_null()
+        && let Some(at) = lgx::virtual_alloc(size, asked_kind, flags, asked_protect)
+    {
+        return at;
+    }
     let mut kind = kind & !(PAGES_2M | PAGES_64K_BIT);
     // The write-combined heap is committed as the title allocates from it
     // (`larp_gpu::wcdemand`), where its allocator's entries are hooked.
-    let on_demand = base.is_null() && larp_gpu::wcdemand::on_demand(asked_kind, flags, asked_protect);
+    let on_demand = !lgx && base.is_null() && larp_gpu::wcdemand::on_demand(asked_kind, flags, asked_protect);
     if on_demand {
         kind &= !MEM_COMMIT;
     }
@@ -221,7 +244,7 @@ pub extern "system" fn XMemVirtualAlloc(
         // The GPU side copies only the pages the title wrote since its last
         // copy (`larp_gpu`, decision 0007); placeholders cannot be
         // watched (their physical-page views are copied whole).
-        if kind & MEM_RESERVE_PLACEHOLDER == 0 {
+        if kind & MEM_RESERVE_PLACEHOLDER == 0 && !lgx {
             kind |= MEM_WRITE_WATCH;
         }
     }
@@ -296,6 +319,16 @@ pub extern "system" fn XMemVirtualAlloc(
             log_low4g_map();
         }
     } else if base.is_null() {
+        if lgx && size >= 16 * MIB {
+            tracing::info!(
+                size_mb = size / MIB,
+                kind = format_args!("{asked_kind:#x}"),
+                flags = format_args!("{flags:#x}"),
+                protect = format_args!("{asked_protect:#x}"),
+                at = format_args!("{at:p}"),
+                "xmem: placed by the host, no window (lgx)"
+            );
+        }
         tracing::debug!(
             size,
             kind = format_args!("{kind:#x}"),
@@ -305,7 +338,7 @@ pub extern "system" fn XMemVirtualAlloc(
         );
     }
     if !at.is_null() {
-        larp_gpu::regions::reserved(at as usize, size, asked_kind, flags, asked_protect, !base.is_null());
+        super::d3d12x::reserved(at as usize, size, asked_kind, flags, asked_protect, !base.is_null());
     }
     if on_demand && !at.is_null() {
         larp_gpu::wcdemand::reserved(at as usize, size, protect);
@@ -632,7 +665,7 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
     // whole reservation, or a header-prefixed block.
     unsafe {
         if attributes & ALLOC_32BIT != 0 {
-            VirtualFree(address, 0, MEM_RELEASE);
+            lgx::virtual_free(address, 0, MEM_RELEASE);
             return;
         }
         let user = address.cast::<u8>();
@@ -793,6 +826,17 @@ impl Section {
     }
 }
 
+impl Section {
+    /// Gives a place back (a window section's, under lgx: `lgx::freed`).
+    fn give(&self, index: usize) {
+        let mut places = self.3.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(word) = places.taken.get_mut(index / 64) {
+            *word &= !(1 << (index % 64));
+            places.next = places.next.min(index);
+        }
+    }
+}
+
 // SAFETY: a section handle may be used from any thread.
 unsafe impl Send for Section {}
 // SAFETY: as above.
@@ -836,6 +880,9 @@ struct Physical {
     /// The placeholders known to cover exactly a range (`map` needs no
     /// split there).
     placeholders: Placeholders,
+    /// Under lgx: the window slots' sections, as sections of physical pages
+    /// (`lgx::home`).
+    windows: HashMap<u16, Arc<Section>>,
 }
 
 /// Placeholders known to cover exactly `[start, start + len)`, by start:
@@ -1002,7 +1049,11 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         }
     };
     let pool = n == ALIAS_POOL_PAGES.load(std::sync::atomic::Ordering::Relaxed);
-    let late = pool || pages_on_map();
+    // Under lgx most pages move to a window slot's section at their first
+    // map (`lgx::home`): the allocation's own section is reserved, its pages
+    // committed only where they stay.
+    let lgx = lgx::on();
+    let late = lgx || pool || pages_on_map();
     let mut handle = make(if late { SEC_RESERVE } else { SEC_COMMIT });
     let whole = !late && !handle.is_null();
     if !whole && !late {
@@ -1102,9 +1153,13 @@ pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> B
         return 0;
     }
     let mut physical = physical();
+    let lgx = lgx::on();
     for i in 0..n {
         // SAFETY: the title passes `n` page numbers.
-        physical.pages.remove(&unsafe { *pages.add(i) });
+        let page = physical.pages.remove(&unsafe { *pages.add(i) });
+        if lgx && let Some(page) = page {
+            lgx::freed(&physical, &page);
+        }
     }
     1
 }
@@ -1119,6 +1174,20 @@ pub extern "system" fn XMemMapPhysicalPages(
     let base = address as usize;
     #[cfg(feature = "diagnostics")]
     count_change(n, !pages.is_null());
+    // The title's 32-bit block: what lies in card memory has its pages already, and keeps them.
+    if lgx::on()
+        && let Some(parts) = lgx_gpu::mem::ring::ram_parts(base as u64, (n * PAGE) as u64)
+    {
+        for (at, len) in parts {
+            // SAFETY: the title passes `n` page numbers; the part lies in the range they are for.
+            let pages = if pages.is_null() { pages } else { unsafe { pages.add((at as usize - base) / PAGE) } };
+            if XMemMapPhysicalPages(at as *mut c_void, len as usize / PAGE, pages).is_null() {
+                return std::ptr::null_mut();
+            }
+        }
+        super::d3d12x::remapped(base, n * PAGE, 0);
+        return address;
+    }
     let mut physical = physical();
     // Pages already shown where the title maps them are left as they are.
     // Each change of mapping takes whole views away and maps them again,
@@ -1157,10 +1226,20 @@ pub extern "system" fn XMemMapPhysicalPages(
     let _changing = larp_gpu::title_memory_remapping(from, to - from);
     unmap(&mut physical, base, n * PAGE);
     if pages.is_null() {
+        // What stays of the views cut is mapped again read-write: the lgx
+        // layer hears of the whole reach (its texture watch re-arms there).
+        if lgx::on() {
+            drop(physical);
+            super::d3d12x::remapped(from, to - from, 0);
+        }
         return address;
     }
     // SAFETY: the title passes `n` page numbers.
     let pages = unsafe { std::slice::from_raw_parts(pages, n) };
+    // Under lgx, pages in a reservation the card reads live in its window
+    // slot's section (`lgx::home`).
+    let lgx = lgx::on();
+    let nonlinear = if lgx { lgx::home(&mut physical, base, pages) } else { 0 };
     // Pages mapped for the first time take their places by their
     // addresses (`Physical::slice`).
     let wanted = physical.wanted(base);
@@ -1200,6 +1279,13 @@ pub extern "system" fn XMemMapPhysicalPages(
             return std::ptr::null_mut();
         }
         i += run;
+    }
+    // Told over the whole reach: views cut or joined around the pages are
+    // mapped again read-write too.
+    if lgx {
+        drop(physical);
+        let (from, to) = (from.min(base), to.max(base + n * PAGE));
+        super::d3d12x::remapped(from, to - from, nonlinear);
     }
     address
 }
@@ -1905,10 +1991,15 @@ pub extern "system" fn XMemTransferMemory(kind: u32, size: usize) -> BOOL {
 
 pub(crate) fn module() -> HleModule {
     larp_gpu::regions::mapped_pages_from(mapped_pages);
+    lgx_gpu::mem::target_pool::pages_from(mapped_pages);
     HleModule {
         name: "xmem",
-        dlls: &["xmem.dll"],
+        dlls: &["xmem.dll", "api-ms-win-core-memory-*"],
         exports: vec![
+            crate::HleExport {
+                name: "VirtualFree",
+                address: lgx::virtual_free as *const () as usize,
+            },
             hle_export!(XMemAlloc),
             hle_export!(XMemFree),
             hle_export!(XMemAllocDefault),

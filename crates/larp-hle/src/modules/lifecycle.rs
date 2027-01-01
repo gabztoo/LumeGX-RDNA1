@@ -20,10 +20,12 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
 use windows_sys::Win32::UI::WindowsAndMessaging::{self as wm, HMENU};
 use windows_sys::core::{PCSTR, PCWSTR, w};
 
+use super::windowthread;
 use crate::{HleModule, hle_export};
 
 type Routine = extern "system" fn(quiesced: u8, context: *mut c_void);
@@ -110,16 +112,34 @@ pub extern "system" fn CreateWindowExW(
     instance: HINSTANCE,
     param: *const c_void,
 ) -> HWND {
-    let (x, y, width, height) = fit(parent, x, y, width, height);
-    // SAFETY: the title's own arguments, forwarded (the size fitted).
-    let hwnd = unsafe {
-        wm::CreateWindowExW(
-            ex_style, class, name, style, x, y, width, height, parent, menu, instance, param,
-        )
+    let given = Given((ex_style, class, name, style, x, y, width, height, parent, menu, instance, param));
+    let make = move || {
+        let (ex_style, class, name, style, x, y, width, height, parent, menu, instance, param) = given.all();
+        let (x, y, width, height) = fit(parent, x, y, width, height);
+        // SAFETY: the title's own arguments, forwarded (the size fitted).
+        let hwnd = unsafe {
+            wm::CreateWindowExW(
+                ex_style, class, name, style, x, y, width, height, parent, menu, instance, param,
+            )
+        };
+        hook(hwnd);
+        rename(hwnd, parent);
+        if parent.is_null() {
+            super::d3d12x::title_window(hwnd as usize);
+        }
+        hwnd
     };
-    hook(hwnd);
-    rename(hwnd, parent);
-    hwnd
+    let procedure = || {
+        // SAFETY: the title's own instance and class name, and room for the answer. (A class made
+        // for no module is the program's.)
+        unsafe {
+            let of_module = if instance.is_null() { GetModuleHandleW(std::ptr::null()) } else { instance };
+            let mut of: wm::WNDCLASSEXW = std::mem::zeroed();
+            of.cbSize = size_of::<wm::WNDCLASSEXW>() as u32;
+            (wm::GetClassInfoExW(of_module, class, &mut of) != 0).then_some(of.lpfnWndProc? as usize)
+        }
+    };
+    if windowthread::takes(parent, param, false, procedure) { windowthread::make(&make) } else { make() }
 }
 
 /// See [`CreateWindowExW`].
@@ -137,16 +157,53 @@ pub extern "system" fn CreateWindowExA(
     instance: HINSTANCE,
     param: *const c_void,
 ) -> HWND {
-    let (x, y, width, height) = fit(parent, x, y, width, height);
-    // SAFETY: the title's own arguments, forwarded (the size fitted).
-    let hwnd = unsafe {
-        wm::CreateWindowExA(
-            ex_style, class, name, style, x, y, width, height, parent, menu, instance, param,
-        )
+    let given = Given((ex_style, class, name, style, x, y, width, height, parent, menu, instance, param));
+    let make = move || {
+        let (ex_style, class, name, style, x, y, width, height, parent, menu, instance, param) = given.all();
+        let (x, y, width, height) = fit(parent, x, y, width, height);
+        // SAFETY: the title's own arguments, forwarded (the size fitted).
+        let hwnd = unsafe {
+            wm::CreateWindowExA(
+                ex_style, class, name, style, x, y, width, height, parent, menu, instance, param,
+            )
+        };
+        hook(hwnd);
+        rename(hwnd, parent);
+        if parent.is_null() {
+            super::d3d12x::title_window(hwnd as usize);
+        }
+        hwnd
     };
-    hook(hwnd);
-    rename(hwnd, parent);
-    hwnd
+    let procedure = || {
+        // SAFETY: the title's own instance and class name, and room for the answer. (A class made
+        // for no module is the program's.)
+        unsafe {
+            let of_module = if instance.is_null() { GetModuleHandleW(std::ptr::null()) } else { instance };
+            let mut of: wm::WNDCLASSEXA = std::mem::zeroed();
+            of.cbSize = size_of::<wm::WNDCLASSEXA>() as u32;
+            (wm::GetClassInfoExA(of_module, class, &mut of) != 0).then_some(of.lpfnWndProc? as usize)
+        }
+    };
+    if windowthread::takes(parent, param, true, procedure) { windowthread::make(&make) } else { make() }
+}
+
+/// The arguments of a call that makes a window, for the thread that makes it.
+#[derive(Clone, Copy)]
+struct Given<T>(T);
+
+// SAFETY: the title's own arguments, all good until its call returns, which waits for the window.
+unsafe impl<T> Send for Given<T> {}
+// SAFETY: as above; they are only read.
+unsafe impl<T> Sync for Given<T> {}
+
+impl<T: Copy> Given<T> {
+    fn all(&self) -> T {
+        self.0
+    }
+}
+
+pub extern "system" fn ShowWindow(hwnd: HWND, command: i32) -> i32 {
+    windowthread::show(hwnd, command)
 }
 
 /// The name `larp_gpu::name_window` gave for the title's window, over the title's own, before
@@ -265,17 +322,20 @@ fn mouse_and_keyboard(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) 
     None
 }
 
-extern "system" fn window_proc(
+pub(crate) extern "system" fn window_proc(
     hwnd: HWND,
     message: u32,
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if let Some(answer) = windowthread::shown(hwnd, message, wparam) {
+        return answer;
+    }
     say_window(message, wparam);
     crate::nativekeys::feed(message, wparam, lparam);
-    // A user close (close button, Alt+F4, window or taskbar menu); a
-    // console title never sees one, nor a WM_CLOSE from it.
-    if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize {
+    // LGX borrows this window. The default WM_CLOSE procedure would destroy its surface
+    // while the title and present queue were still running.
+    if close_command(message, wparam) || (message == wm::WM_CLOSE && crate::lgx::on()) {
         end_title("window closed", Box::new(|| {}));
         return 0;
     }
@@ -332,13 +392,17 @@ extern "system" fn window_proc(
     }
 }
 
+fn close_command(message: u32, wparam: usize) -> bool {
+    message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize
+}
+
 /// The layer's own window (shown where the title's is not visible) closed: ends the title as
 /// closing the title's window does. A WM_CLOSE from elsewhere (the task manager) counts too: the
 /// default handling would destroy the window and leave the title running unseen. True for a
 /// close, which goes no further: the window stays until the process ends.
 pub(crate) fn own_window_closed(message: u32, wparam: usize) -> bool {
     say_window(message, wparam);
-    let close = message == wm::WM_CLOSE || (message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize);
+    let close = message == wm::WM_CLOSE || close_command(message, wparam);
     if close {
         end_title("window closed", Box::new(|| {}));
     }
@@ -644,7 +708,7 @@ fn finish() -> ! {
     tests::last_work();
     larp_gpu::pager::pressure::at_end();
     // Compiled host pipelines kept for the next run.
-    larp_gpu::pipeline::save_pipeline_cache();
+    super::d3d12x::save_pipeline_cache();
     larp_core::runlog::ended();
     // SAFETY: ends this process, as the console ends a suspended title.
     unsafe { TerminateProcess(GetCurrentProcess(), 0) };
@@ -666,6 +730,7 @@ pub(crate) fn module() -> HleModule {
             hle_export!(UnregisterAppConstrainedChangeNotification),
             hle_export!(CreateWindowExW),
             hle_export!(CreateWindowExA),
+            hle_export!(ShowWindow),
         ],
     }
 }

@@ -10,6 +10,9 @@ publish.workspace = true
 [dependencies]
 larp-core.workspace = true
 larp-gpu.workspace = true
+lgx-gpu.workspace = true
+lgx-gpu-common.workspace = true
+lgx-present.workspace = true
 larp-loader.workspace = true
 larp-pe.workspace = true
 larp-formats.workspace = true
@@ -60,9 +63,13 @@ windows-sys = { workspace = true, features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
+[dev-dependencies]
+ash = "0.38"
+lgx-vk.workspace = true
+
 [features]
 # Debugging switches (scripted keys and the like).
-diagnostics = ["larp-gpu/diagnostics", "larp-loader/diagnostics"]
+diagnostics = ["larp-gpu/diagnostics", "larp-loader/diagnostics", "lgx-gpu/diagnostics"]
 # NVIDIA's Aftermath (`larp-gpu` `aftermath.rs`).
 aftermath = ["larp-gpu/aftermath"]
 
