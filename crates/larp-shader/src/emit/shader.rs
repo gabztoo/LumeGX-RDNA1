@@ -591,6 +591,9 @@ impl Shader {
         // AMD's driver bounds every buffer access itself (reads past the view give zeros), so the
         // clamp only costs a min per access and blocks load merging there.
         let clamp = !(super::raw_unclamped() && super::lower::host_is_amd());
+        // (The lowering bounds what goes by an address.)
+        #[cfg(feature = "spirv")]
+        let clamp = clamp && !super::vulkan::on();
         let args = match opcode {
             _ if !clamp => args,
             // rawBufferLoad, rawBufferStore: bytes. bufferLoad, bufferStore:
@@ -857,6 +860,10 @@ impl Shader {
         nonuniform: bool,
         props: (u32, u32),
     ) -> V {
+        #[cfg(feature = "spirv")]
+        if super::vulkan::on() {
+            return super::vulkan::slot(self, block, index, sampler, nonuniform, props);
+        }
         // On AMD cards under Windows (`super::lower::heap_first_lane`): in a pixel program, an
         // index without the non-uniform mark is read as one value for the wave first, ahead of
         // the clamps below, so the driver makes the handle from a scalar (a tester's
@@ -1366,6 +1373,10 @@ impl Shader {
         // dxil-spirv's structurizer (vkd3d-proton v3.1-83 and later) takes
         // the module as the lowering made it, once every loop has one latch.
         self.m.single_latches();
+        #[cfg(feature = "spirv")]
+        if super::vulkan::on() {
+            return super::vulkan::written(&mut self);
+        }
         let bitcode = self.m.write();
         let mut dxil = Vec::with_capacity(24 + bitcode.len());
         dxil.extend((kind << 16 | 0x66).to_le_bytes());

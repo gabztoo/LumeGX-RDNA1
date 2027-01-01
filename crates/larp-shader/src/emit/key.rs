@@ -64,11 +64,13 @@ pub const REVISIONS: &[(&str, u32)] = &[
     // ray queries by default).
     ("empty_walks", 1),
     // The console's structure walks kept (`lower::lowered_walks`, `LARP_RT_LOWERED=1`).
-    ("lowered_walks", 2),
+    ("lowered_walks", 3),
     // Guarded VGPR writes without the old-value pick no lane reads (on unless `LARP_TRIM_GUARDS=0`).
     ("trim_guards", 1),
     // Descriptors joined from loads at one fixed address alike in every lane (on unless `LARP_SAME_LOADS=0`).
     ("same_loads", 1),
+    // Normalized codes of typed loads by two products (`LARP_NORM_SHORT=1`).
+    ("norm_short", 1),
     // Joins shared with code outside a branch's region split (`LARP_STRUCTURED_EXITS`).
     ("structured_exits", 1),
     // Branches on a negation made branches on the condition, on AMD (on unless `LARP_AMD_BRANCHES=0`).
@@ -79,6 +81,8 @@ pub const REVISIONS: &[(&str, u32)] = &[
     ("nearest_reciprocals", 1),
     // Stores and atomics through a picked slot made only where a buffer is (`lower::guards_heap_loads`, AMD).
     ("heap_store_guard", 1),
+    // Medians of native halves, the minimum where one is a NaN (`lower::half_med3`, `host_native_half`).
+    ("native_half_median", 1),
 ];
 
 /// Whether this host takes the path of the revision named `name`; one not
@@ -101,11 +105,13 @@ fn takes(name: &str) -> bool {
         "lowered_walks" => lower::lowered_walks(),
         "trim_guards" => super::unseen_old::trim_guards(),
         "same_loads" => super::unseen_old::same_loads(),
+        "norm_short" => super::norm_short(),
         "structured_exits" => super::structured_exits(),
         "amd_branches" => super::amd_branches(),
         "hidden_user_rows" => lower::hidden_user_rows(),
         "nearest_reciprocals" => lower::nearest_reciprocals(),
         "heap_store_guard" => lower::guards_heap_loads(),
+        "native_half_median" => super::host_native_half(),
         _ => true,
     }
 }

@@ -107,7 +107,7 @@ mod buffer_tests;
 #[cfg(all(test, windows))]
 mod intersect_tests;
 pub(crate) mod by_hash;
-pub use by_hash::{cascade_point, code_identity, code_key, fog_steps, rules_for, rules_for_code, set_title_light};
+pub use by_hash::{Cheaper, cascade_point, cheaper_light, code_identity, code_key, fog_steps, read_room_cells_together, rules_for, rules_for_code, set_title_light};
 pub mod sites;
 mod container;
 mod counted;
@@ -131,6 +131,8 @@ mod half_tests;
 #[cfg(test)]
 mod max_tests;
 #[cfg(test)]
+mod list_base_tests;
+#[cfg(test)]
 mod meets_tests;
 #[cfg(test)]
 mod path_tests;
@@ -139,6 +141,9 @@ mod sampler;
 mod shader;
 mod threading;
 mod unseen_old;
+#[cfg(feature = "spirv")]
+#[path = "spirv/vulkan.rs"]
+pub mod vulkan;
 pub use unseen_old::{same_loads, trim_guards};
 pub mod validator;
 mod wave;
@@ -157,7 +162,7 @@ pub use bary::{barycentrics_gs, needs_barycentrics_gs};
 pub use mesh_records::records_corner_weights;
 pub use mesh_records::{
     MeshRecordLayout, SLOT_MESH_INDICES, SLOT_MESH_PLACE, SLOT_MESH_RECORDS, mesh_record_layout, mesh_record_layout_of, mesh_records_vs,
-    mesh_records_vs_indexed,
+    mesh_records_vs_indexed, records_read, vs_by_use, with_records_keep,
 };
 pub use rect::rect_list_gs;
 pub use shader::{
@@ -232,6 +237,10 @@ pub fn set_host_native_half(on: bool) {
 /// Whether the console's 16-bit float operations are translated as native halves: where the
 /// host has them, unless `LARP_NATIVE_HALF=0`. The shader cache keys on it.
 pub fn host_native_half() -> bool {
+    #[cfg(feature = "spirv")]
+    if let Some(t) = vulkan::target() {
+        return t.halves;
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| !std::env::var("LARP_NATIVE_HALF").is_ok_and(|v| v.trim() == "0"))
         && HOST_NATIVE_HALF.load(std::sync::atomic::Ordering::Relaxed)
@@ -256,6 +265,10 @@ pub fn host_half_convert(rtz: bool) -> half_check::CardHalf {
     if !on || !host_native_half() {
         return half_check::CardHalf::Off;
     }
+    #[cfg(feature = "spirv")]
+    if vulkan::on() {
+        return if rtz { half_check::CardHalf::All } else { half_check::CardHalf::Remainder };
+    }
     HOST_HALF_CONVERT.lock().unwrap()[usize::from(rtz)]
 }
 
@@ -268,15 +281,20 @@ pub fn set_host_half_adder(passes: bool) {
 }
 
 /// Whether the program of hash `h` rounds to halves by the adder where it would by the remainder
-/// (`half_check`): the listed ones on RDNA 1 whose card passed the check; `LARP_HALF_ADDER`: `0`
+/// (`half_check`): the listed ones on an AMD card that passed the check, RDNA 1 and the later ones each with a list of
+/// its own; `LARP_HALF_ADDER`: `0`
 /// none, `1` every program. The same bits either way. The key of a kept translation takes it for
 /// its own program ([`by_hash::rules_for`]).
 pub(crate) fn half_adder_of(h: u64) -> bool {
     let asked = half_adder_asked();
-    lower::host_rdna1()
+    #[cfg(feature = "spirv")]
+    if let Some(t) = vulkan::target() {
+        return t.halves && t.rdna1 && asked.unwrap_or_else(|| by_hash::half_adder_listed(h));
+    }
+    lower::host_is_amd()
         && HOST_HALF_ADDER.load(std::sync::atomic::Ordering::Relaxed)
         && host_half_convert(false) == half_check::CardHalf::Remainder
-        && asked.unwrap_or_else(|| by_hash::half_adder_listed(h))
+        && asked.unwrap_or_else(|| if lower::host_rdna1() { by_hash::half_adder_listed(h) } else { by_hash::half_adder_later_listed(h) })
 }
 
 /// `LARP_HALF_ADDER`: no program, every one, or (none) the listed ones. With `Some(false)` the host
@@ -293,6 +311,35 @@ pub fn half_adder_asked() -> Option<bool> {
 /// [`half_adder_of`] the program being translated on this thread.
 pub(crate) fn half_adder() -> bool {
     half_adder_of(by_hash::current_hash())
+}
+
+/// Whether the program of hash `h` finds the views of a table from one place worked out once a block
+/// (`Lower::list_byte`). `LARP_LIST_BASE`: `0` none, `1` every program, unset the listed ones.
+pub(crate) fn list_base_of(h: u64) -> bool {
+    #[cfg(feature = "spirv")]
+    if vulkan::on() {
+        return false;
+    }
+    #[cfg(test)]
+    if let Some(on) = TEST_LIST_BASE.get() {
+        return on;
+    }
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    ASKED.get_or_init(|| all_or_none("LARP_LIST_BASE")).unwrap_or_else(|| lower::host_rdna1() && by_hash::LIST_BASE.binary_search(&h).is_ok())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: [`list_base_of`] on this thread.
+    pub(crate) static TEST_LIST_BASE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+fn all_or_none(switch: &str) -> Option<bool> {
+    match std::env::var(switch).ok().as_deref().map(str::trim) {
+        Some("0") => Some(false),
+        Some("1") => Some(true),
+        _ => None,
+    }
 }
 
 /// Whether a listed program takes a shorter form with its switch at `value`: `1` yes, `0` no, anything
@@ -486,6 +533,33 @@ pub fn load_x4() -> bool {
     *ON.get_or_init(|| !std::env::var("LARP_LOAD_X4").is_ok_and(|v| v.trim() == "0"))
 }
 
+/// Normalized codes of typed loads become floats by two products and a sum ([`norm_parts`]), the
+/// same bits as the whole-number way for every code. Off unless `LARP_NORM_SHORT=1`. The shader
+/// cache keys on it.
+pub fn norm_short() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_NORM_SHORT.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_NORM_SHORT").is_ok_and(|v| v.trim() == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: [`norm_short`] on this thread, in place of the switch.
+    pub(in crate::emit) static TEST_NORM_SHORT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// The two factors of `a / (2^w - 1)`: `2^-w` and what is left of the quotient. `a * first +
+/// a * second`, each step rounded to `f32`, is the float nearest `a / (2^w - 1)` for every
+/// `0 <= a <= 2^w - 1` and `w` from 2 to 16, fused to one step or not (`buffer_tests`).
+pub(crate) fn norm_parts(w: u32) -> (f32, f32) {
+    let first = 1.0 / (1u32 << w) as f32;
+    let second = (1.0 / f64::from((1u32 << w) - 1) - f64::from(first)) as f32;
+    (first, second)
+}
+
 /// Branches on a negated condition (`select c, false, true` or `xor c, true`) branch on the
 /// condition itself with their two destinations exchanged (`bitcode::opt`), on an AMD host:
 /// AMD's Windows driver compiler (`amdxc64`) can take the wrong side of a branch on a negation.
@@ -549,7 +623,7 @@ fn parse_structured_exits(value: &str) -> Vec<u64> {
 /// Whether the program being translated on this thread takes [`structured_exits`].
 pub(crate) fn structured_exits_here() -> bool {
     let programs = structured_exits_programs();
-    programs == [0] || programs.contains(&by_hash::current_hash()) || parts::here() == Some(parts::Part::CarExits)
+    programs == [0] || programs.contains(&by_hash::current_hash()) || matches!(parts::here(), Some(parts::Part::CarExits | parts::Part::FogExits))
 }
 
 /// [`structured_exits`] for the shader cache's key: `None` when off.

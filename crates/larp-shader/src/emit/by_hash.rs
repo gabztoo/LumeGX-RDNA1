@@ -139,13 +139,44 @@ const OWN_HITS_CODE: &[Code] = include!("by_hash/own_hits.rs");
 pub(super) const ROOM_CELLS: u64 = 0x39f0_e9ae_b156_a61c;
 pub(super) const ROOM_CELLS_CODE: &[Code] = include!("by_hash/room_cells.rs");
 
+/// The same question in CS_ScreenProbes_ActivateProbes, for [`read_room_cells_together`] and a Vulkan target alone.
+const PROBE_CELLS_CODE: &[Code] = include!("by_hash/probe_cells.rs");
+
+/// [`ROOM_CELLS_CODE`] and [`PROBE_CELLS_CODE`] put in `code` (a program's GFX10 code as stored), for a translator that is not this one; false where it is
+/// not the program they are for.
+pub fn read_room_cells_together(code: &mut [u8]) -> bool {
+    let rules = || ROOM_CELLS_CODE.iter().chain(PROBE_CELLS_CODE);
+    if rules().all(|r| r.len != code.len()) {
+        return false;
+    }
+    let key = (code.len(), code_key(code));
+    let mut any = false;
+    for rule in ROOM_CELLS_CODE.iter().chain(PROBE_CELLS_CODE).filter(|r| (r.len, r.fnv) == key) {
+        put(rule, code);
+        any = true;
+    }
+    any
+}
+
+fn put(rule: &Code, code: &mut [u8]) {
+    let words = rule.words.iter().copied().chain(std::iter::repeat(S_NOP));
+    for (at, word) in (rule.from..rule.to).step_by(4).zip(words) {
+        code[at..at + 4].copy_from_slice(&word.to_le_bytes());
+    }
+}
+
+mod cheaper;
+pub use cheaper::{Cheaper, cheaper_light};
+
 /// Those that hold only with [`super::parts::Part::GatherHalf`]: the two forms of CS_FinalGather in use.
 pub(super) const GATHER_HALF: &[u64] = &[0x2dc3_64df_5d32_78b8, 0x940c_2635_dc13_12f4];
 pub(super) const GATHER_HALF_CODE: &[Code] = include!("by_hash/gather_half.rs");
 
-/// Those that hold only with [`super::parts::Part::GridHalf`]: CS_GatherAlphaVBuffer_WithFar and CS_ShadeAlpha.
-pub(super) const GRID_HALF: &[u64] = &[0x36f0_4a4e_d0ad_1d9b, 0xb80c_d30e_37e3_fa05];
-pub(super) const GRID_HALF_CODE: &[Code] = include!("by_hash/grid_half.rs");
+/// Those that hold only with [`super::parts::Part::NearRays`]: the programs that send the rays of soft light.
+pub(super) const NEAR_RAYS: &[u64] = &[0x3592_426e_3e91_42d8, 0x36f0_4a4e_d0ad_1d9b, 0xb58e_b3ca_6ee4_6427, 0xf22a_76fc_b967_ee59];
+pub(super) const NEAR_RAYS_CODE: &[Code] = include!("by_hash/near_rays.rs");
+/// `s_mov_b32 exec_lo, 0`, in place of a compare that says which lanes go on.
+const NO_LANE: &[u32] = &[0xBEFE_0380];
 
 /// The one that holds only with [`super::parts::Part::LampHold`]: CS_ScreenProbes_RadianceSpatialFilter.
 pub(super) const LAMP_HOLD: u64 = 0x8cb2_7ccf_2d50_c606;
@@ -169,12 +200,50 @@ struct RaySteps {
 
 const RAY_STEPS: &[RaySteps] = include!("by_hash/ray_steps.rs");
 
-/// `LARP_RAY_STEPS`, and for the reflections `LARP_REFLECTION_STEPS`: after how many steps a walk through the title's ray
+/// A program that walks the title's ray structures and reads the node it has just tested once more, by address.
+#[derive(Debug)]
+struct NodeLoads {
+    hash: u64,
+    /// Of each walk: where its test is, the load of the node's last 16 bytes, the first and last load of an instance's matrix.
+    walks: &'static [(usize, usize, usize, usize)],
+}
+
+const NODE_LOADS: &[NodeLoads] = include!("by_hash/node_once.rs");
+
+/// The loads by address of the program being emitted that read again what the node test at the code's byte `test` has read,
+/// where they need not ([`super::lower::node_once`]): the one of the node's last 16 bytes, and from where to where those of an
+/// instance's bytes 64 to 111.
+pub(super) fn node_loads(test: usize) -> Option<(usize, std::ops::RangeInclusive<usize>)> {
+    let h = current_hash();
+    if !super::lower::node_once(h) {
+        return None;
+    }
+    let walks = NODE_LOADS.iter().find(|e| e.hash == h)?.walks;
+    walks.iter().find(|w| w.0 == test).map(|w| (w.1, w.2..=w.3))
+}
+
+/// Whether the program of hash `h` reads a node it has tested once more.
+pub(super) fn reads_nodes_again(h: u64) -> bool {
+    NODE_LOADS.iter().any(|e| e.hash == h)
+}
+
+/// Programs that walk the title's ray structures and load nothing but those by address; how many loads each has.
+const TREE_LOADS: &[(u64, usize)] = include!("by_hash/tree_loads.rs");
+
+/// As [`TREE_LOADS`], proven the same way and not yet seen in play: CS_RaytraceShadows_Mixed, the reflections' shadows.
+const TREE_LOADS_ASKED: &[(u64, usize)] = &[(0x0873_f80d_d84a_3c5c, 50)];
+
+/// Whether the program of hash `h` is one of [`TREE_LOADS`], or, with `asked`, of [`TREE_LOADS_ASKED`].
+pub(super) fn loads_trees_only(h: u64, asked: bool) -> bool {
+    TREE_LOADS.iter().chain(if asked { TREE_LOADS_ASKED } else { &[] }).any(|e| e.0 == h)
+}
+
+/// `LARP_REFLECTION_STEPS`, for the reflections' rays alone: after how many steps a walk through the title's ray
 /// structures ends, in place of the title's 65,535: as the title ends one there. A pass of few rays lasts as long as its longest
 /// walk. 0, the title's limit, where it is not set or no number; 64 at most, what a check has room for ([`RaySteps::behind`]).
 fn ray_steps(reflections: bool) -> u32 {
-    static ASKED: std::sync::OnceLock<[u32; 2]> = std::sync::OnceLock::new();
-    ASKED.get_or_init(|| ["LARP_RAY_STEPS", "LARP_REFLECTION_STEPS"].map(|name| ray_steps_of(std::env::var(name).ok().as_deref())))[usize::from(reflections)]
+    static ASKED: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    if reflections { *ASKED.get_or_init(|| ray_steps_of(std::env::var("LARP_REFLECTION_STEPS").ok().as_deref())) } else { 0 }
 }
 
 fn ray_steps_of(value: Option<&str>) -> u32 {
@@ -250,6 +319,10 @@ pub(super) fn fog_step_at(offset: usize) -> bool {
 /// title's own steps, where it is not set or no number. In dense haze the title's march goes on in steps of some metres to
 /// the horizon, thousands of them from a place inside a fog volume that fills the picture.
 pub fn fog_steps() -> u32 {
+    #[cfg(feature = "spirv")]
+    if let Some(t) = super::vulkan::target() {
+        return t.cheaper.fog_steps;
+    }
     static ASKED: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *ASKED.get_or_init(|| fog_steps_of(std::env::var("LARP_FOG_STEPS").ok().as_deref()))
 }
@@ -298,6 +371,11 @@ pub(crate) fn replace_code(code: &mut [u8]) {
             rules.extend(list.iter().filter(|r| (r.len, r.fnv) == key));
         }
     }
+    #[cfg(feature = "spirv")]
+    if super::vulkan::target().is_some_and(|t| t.room_cells) && PROBE_CELLS_CODE.iter().any(|r| r.len == code.len()) {
+        let key = (code.len(), code_key(code));
+        rules.extend(PROBE_CELLS_CODE.iter().filter(|r| (r.len, r.fnv) == key));
+    }
     if fog_steps() != 0 && FOG_STEPS.iter().any(|e| e.len == code.len()) {
         let key = code_key(code);
         if let Some(e) = FOG_STEPS.iter().find(|e| (e.len, e.fnv) == (code.len(), key)) {
@@ -311,10 +389,7 @@ pub(crate) fn replace_code(code: &mut [u8]) {
         }
     }
     for rule in rules {
-        let words = rule.words.iter().copied().chain(std::iter::repeat(S_NOP));
-        for (at, word) in (rule.from..rule.to).step_by(4).zip(words) {
-            code[at..at + 4].copy_from_slice(&word.to_le_bytes());
-        }
+        put(rule, code);
     }
 }
 
@@ -632,6 +707,34 @@ const FAR_TREES: &[(u64, u32)] = include!("by_hash/far_trees.rs");
 /// What such a wait stands for was found by larp (ef8cd8579) and Mandy (7260e9967).
 const WATER_SUMS: (u64, &[u32]) = (0x6d3b_a582_b26a_ca9e, &[0x78, 0xD0, 0x128, 0x180, 0x1D8]);
 
+/// A program that takes colours of the rays' picture without asking whether a ray was sent there.
+struct WaterRays {
+    hash: u64,
+    /// Its first load of the rays' words, by which the picture of them is found.
+    asks: usize,
+    /// Its loads of a colour that ask nothing.
+    loads: &'static [usize],
+}
+
+/// The water's reflection: why, and what is asked, with the entry.
+const WATER_RAYS: WaterRays = include!("by_hash/water_rays.rs");
+
+/// Whether the loads of [`WATER_RAYS`] ask for the ray: unless `LARP_WATER_ASKS_RAYS` is `0`.
+fn water_asks_rays() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_WATER_ASKS.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_WATER_ASKS_RAYS").map_or(true, |v| v.trim() != "0"))
+}
+
+/// Where the load at `offset` of the program being translated is to give black without a ray: the offset of a load of the rays'
+/// words in the same program ([`WATER_RAYS`]).
+pub(super) fn asks_ray_at(offset: usize) -> Option<usize> {
+    (current_hash() == WATER_RAYS.hash && WATER_RAYS.loads.contains(&offset) && water_asks_rays()).then_some(WATER_RAYS.asks)
+}
+
 /// `LARP_FAR_TREES_MEET=1`: [`FAR_TREES`]. Off by default.
 fn far_trees_meet() -> bool {
     #[cfg(test)]
@@ -656,6 +759,8 @@ fn water_sums_meet() -> bool {
 thread_local! {
     /// For tests on this thread: both switches above, whatever the variables say.
     pub(super) static TEST_MEETS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// For tests on this thread: [`water_asks_rays`].
+    pub(super) static TEST_WATER_ASKS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// For tests on this thread: the details of any program.
     pub(super) static TEST_LOWERING: std::cell::Cell<Option<Lowering>> = const { std::cell::Cell::new(None) };
 }
@@ -803,6 +908,9 @@ pub(super) const STRIPPED_GONE: &[u64] = include!("by_hash/stripped_gone.rs");
 /// their own. Sorted.
 const HALF_LANES: &[u64] = include!("by_hash/half_lanes.rs");
 
+/// Programs with fewer instructions on the card where a table's views are found from one place ([`super::list_base_of`]).
+pub(super) const LIST_BASE: &[u64] = include!("by_hash/list_base.rs");
+
 /// Programs that round to halves so often that the shorter way shows ([`super::half_adder_of`]).
 /// Sorted.
 const HALF_ADDER: &[u64] = include!("by_hash/half_adder.rs");
@@ -827,7 +935,14 @@ const fn sorted(list: &[u64]) {
         i += 1;
     }
 }
-const _: () = (sorted(HALF_ADDER), sorted(HALF_LANES), sorted(CLASS_TESTS), sorted(LANE_NUMBERS), sorted(SIGNED_FIELDS), sorted(MAX_CONSTANTS)).0;
+const _: () = (sorted(HALF_ADDER), sorted(HALF_ADDER_LATER), sorted(LIST_BASE), sorted(HALF_LANES), sorted(CLASS_TESTS), sorted(LANE_NUMBERS), sorted(SIGNED_FIELDS), sorted(MAX_CONSTANTS)).0;
+
+/// The same on AMD cards after RDNA 1.
+const HALF_ADDER_LATER: &[u64] = include!("by_hash/half_adder_later.rs");
+
+pub(super) fn half_adder_later_listed(h: u64) -> bool {
+    HALF_ADDER_LATER.binary_search(&h).is_ok()
+}
 
 pub(super) fn half_adder_listed(h: u64) -> bool {
     HALF_ADDER.binary_search(&h).is_ok()
@@ -1022,10 +1137,32 @@ pub fn rules_for_code(container: &[u8], code: Option<(usize, u64)>) -> [u8; 32] 
         f.u64(31);
         any = true;
     }
+    // a node read once for its test and for what is read of it behind that ([`super::lower::node_once`])
+    if super::lower::node_once(h) {
+        f.u64(34);
+        any = true;
+    }
+    // what is loaded of the title's structures read as their nodes are ([`super::lower::tree_loads`])
+    if super::lower::tree_loads(h) {
+        f.u64(35);
+        any = true;
+    }
+    // a table's views from one place ([`super::list_base_of`])
+    if super::list_base_of(h) {
+        f.u64(36);
+        any = true;
+    }
     // the walks' limit of steps ([`ray_steps`])
     if let Some(e) = RAY_STEPS.iter().find(|e| e.hash == h && ray_steps(e.reflections) != 0) {
         f.u64(32);
         f.u32(ray_steps(e.reflections));
+        any = true;
+    }
+    // colours taken only where a ray was sent ([`WATER_RAYS`])
+    if h == WATER_RAYS.hash && water_asks_rays() {
+        f.u64(33);
+        f.usize(WATER_RAYS.asks);
+        f.list(WATER_RAYS.loads, |f, &at| f.usize(at));
         any = true;
     }
     // [`WHOLE`]
@@ -1166,6 +1303,9 @@ mod reflection_tests;
 
 #[cfg(test)]
 mod water_fog_tests;
+
+#[cfg(test)]
+mod water_rays_tests;
 
 #[cfg(test)]
 mod light_tile_tests;
@@ -1343,6 +1483,64 @@ mod fog_steps_tests {
             assert_eq!(code[e.at..e.at + 4], e.longer(20)[0].to_le_bytes());
         }
         assert_eq!([None, Some(""), Some("0"), Some("20"), Some(" 7 "), Some("9999"), Some("x")].map(fog_steps_of), [0, 0, 0, 20, 7, 500, 0]);
+    }
+}
+
+#[cfg(test)]
+mod node_loads_tests {
+    use super::*;
+
+    #[test]
+    fn each_walk_reads_its_node_again_behind_its_test() {
+        assert!(NODE_LOADS.is_sorted_by_key(|e| e.hash));
+        for e in NODE_LOADS {
+            let mut end = 0;
+            for &(test, last, from, to) in e.walks {
+                assert!(end < test && test < last && last < from && from < to, "{:016x}: {test:x}", e.hash);
+                // (The walks have one shape: a longer way than the longest of them is a wrong number.)
+                assert!(last - test <= 0x68 && from - last < 0x180 && to - from < 0x70, "{:016x}: {test:x}", e.hash);
+                end = to;
+            }
+            // The walks are those the limit of steps knows, one check of the count each.
+            let steps = RAY_STEPS.iter().find(|s| s.hash == e.hash).expect("a walking program");
+            assert_eq!(steps.checks.len(), e.walks.len(), "{:016x}", e.hash);
+            assert!(steps.checks.iter().zip(e.walks).all(|(c, w)| c.0 < w.0 && w.0 - c.0 < 0x200), "{:016x}", e.hash);
+        }
+        // Only where the nodes are read past the directory: not on a card that traces the rays itself.
+        assert!(NODE_LOADS.iter().all(|e| !super::super::lower::node_once(e.hash)));
+        super::super::lower::TEST_NODE_READS.set(true);
+        assert!(NODE_LOADS.iter().all(|e| super::super::lower::node_once(e.hash)));
+        // The light probes' rays and the reflections' shadows stay as they were.
+        assert!([0xf22a_76fc_b967_ee59, 0x0873_f80d_d84a_3c5c].into_iter().all(|h| !super::super::lower::node_once(h)));
+        super::super::lower::TEST_NODE_READS.set(false);
+    }
+
+    /// What is read as the structures' is so only with their nodes: not on a card that traces the rays itself.
+    #[test]
+    fn the_structures_loads_go_with_their_nodes() {
+        use super::super::lower;
+        assert!(TREE_LOADS.is_sorted_by_key(|e| e.0));
+        assert!(TREE_LOADS.iter().all(|e| !lower::tree_loads(e.0)));
+        lower::TEST_NODE_READS.set(true);
+        assert!(TREE_LOADS.iter().all(|e| lower::tree_loads(e.0)));
+        // The light probes' rays read all they load so as it is, by a rule of their own; the reflections and their shadows stay as they were.
+        assert!([0xf22a_76fc_b967_ee59, 0x0873_f80d_d84a_3c5c, 0x6d7f_e774_5ab9_c6d8].into_iter().all(|h| !lower::tree_loads(h)));
+        lower::TEST_NODE_READS.set(false);
+    }
+
+    /// The title's own programs (`LARP_SHADER_CORPUS`, a private folder of containers) load by address as many times as was read
+    /// there one by one.
+    #[test]
+    fn every_load_by_address_was_looked_at() {
+        let Some(dir) = std::env::var_os("LARP_SHADER_CORPUS") else {
+            return eprintln!("LARP_SHADER_CORPUS names no folder: skipped");
+        };
+        for &(h, count) in TREE_LOADS.iter().chain(TREE_LOADS_ASKED) {
+            let bytes = std::fs::read(std::path::Path::new(&dir).join(format!("{h:016x}.bin"))).expect("the program is in the folder");
+            let program = super::super::translated_program(&Container::parse(&bytes).unwrap()).expect("native code");
+            let loads = crate::gfx10::decode(&program.code).unwrap().iter().filter(|i| i.text(false).trim().starts_with("global_")).count();
+            assert_eq!(loads, count, "{h:016x}");
+        }
     }
 }
 

@@ -145,6 +145,23 @@ fn normalized_quotients_are_nearest_for_every_code() {
     }
 }
 
+/// The two products of `norm_parts` and their sum give the nearest float for every code up to and
+/// including the top one, and with the sign for the signed codes.
+#[test]
+fn two_products_give_every_normalized_quotient() {
+    for w in 2..=16u32 {
+        let d = (1u32 << w) - 1;
+        let (first, second) = super::norm_parts(w);
+        for a in 0..=d {
+            let q = a as f32 * first + a as f32 * second;
+            let want = if a == d { 1.0f32.to_bits() } else { nearest(a, d) };
+            assert_eq!(q.to_bits(), want, "{w}-bit code {a}");
+            let negative = -(a as f32) * first + -(a as f32) * second;
+            assert_eq!(negative, -q, "{w}-bit code -{a}");
+        }
+    }
+}
+
 #[cfg(windows)]
 pub(super) mod gpu {
     use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
@@ -1112,6 +1129,15 @@ pub(super) mod gpu {
     /// formats' two lowest codes both -1.0.
     #[test]
     fn normalized_buffer_formats_load_their_ends_exactly() {
+        // As is, then by `LARP_NORM_SHORT=1`.
+        for short in [false, true] {
+            super::super::TEST_NORM_SHORT.set(Some(short));
+            normalized_buffer_formats_load_their_ends_exactly_as_set();
+        }
+        super::super::TEST_NORM_SHORT.set(None);
+    }
+
+    fn normalized_buffer_formats_load_their_ends_exactly_as_set() {
         // tbuffer_load_format_x; (format, dword stored, value loaded).
         let cases: &[(u8, u32, f32)] = &[
             (1, 0xFF, 1.0),   // 8_UNORM
@@ -1137,6 +1163,15 @@ pub(super) mod gpu {
     /// bits, the signed formats' two lowest codes -1.0.
     #[test]
     fn normalized_buffer_formats_load_correctly_rounded_quotients() {
+        // As is, then by `LARP_NORM_SHORT=1`.
+        for short in [false, true] {
+            super::super::TEST_NORM_SHORT.set(Some(short));
+            normalized_buffer_formats_load_correctly_rounded_quotients_as_set();
+        }
+        super::super::TEST_NORM_SHORT.set(None);
+    }
+
+    fn normalized_buffer_formats_load_correctly_rounded_quotients_as_set() {
         // (format, bits, signed): 8_UNORM, 16_UNORM, 8_SNORM, 16_SNORM,
         // 2_10_10_10_UNORM and _SNORM.
         for (format, bits, signed) in [(1u8, 8u32, false), (7, 16, false), (2, 8, true), (8, 16, true), (50, 10, false), (51, 10, true)] {
@@ -1166,6 +1201,15 @@ pub(super) mod gpu {
     /// back as itself, which a quotient one ulp low breaks.
     #[test]
     fn normalized_codes_truncate_back_to_themselves() {
+        // As is, then by `LARP_NORM_SHORT=1`.
+        for short in [false, true] {
+            super::super::TEST_NORM_SHORT.set(Some(short));
+            normalized_codes_truncate_back_to_themselves_as_set();
+        }
+        super::super::TEST_NORM_SHORT.set(None);
+    }
+
+    fn normalized_codes_truncate_back_to_themselves_as_set() {
         for (format, bits) in [(1u8, 8u32), (7, 16)] {
             let scale = (((1u32 << bits) - 1) as f32).to_bits();
             let mut body = buffer_store_dword(1, 8, 0).to_vec();
