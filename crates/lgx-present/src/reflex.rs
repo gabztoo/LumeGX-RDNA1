@@ -15,7 +15,7 @@
 //!   thread: the tick runs the job graph that reads the pads, updates the
 //!   game, then waits for the render thread and builds the frame's draws.
 //! - The submission begins where the title's submit thread begins a frame
-//!   (the origin event, [`crate::frame`]) and ends at its present; the
+//!   (the origin event, the render layer's frame clock) and ends at its present; the
 //!   present's markers stand around the layer's present of it. With frame
 //!   generation that is where the frame is handed over: the driver puts the
 //!   number on the swap chain's next present, whichever picture that shows.
@@ -227,8 +227,8 @@ fn give(wanted: u8) {
 
 fn load() -> Result<Api, String> {
     use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
-    crate::uploadheaps::maker_left_alone()?;
-    let host = crate::host::host().ok_or("no host device")?;
+    crate::host::host().ok_or("no host")?.maker_left_alone()?;
+    let device = crate::host::device().ok_or("no host device")?;
     let name: Vec<u16> = "nvapi64.dll\0".encode_utf16().collect();
     // SAFETY: a terminated name.
     let module = unsafe { LoadLibraryW(name.as_ptr()) };
@@ -267,7 +267,7 @@ fn load() -> Result<Api, String> {
     if status != 0 {
         return Err(format!("NvAPI_Initialize: status {status}"));
     }
-    Ok(Api { device: host.device.as_raw() as usize, set_sleep_mode, sleep, marker })
+    Ok(Api { device: device.as_raw() as usize, set_sleep_mode, sleep, marker })
 }
 
 /// The counter the frames' numbers come from (the first is 1).
@@ -393,7 +393,7 @@ pub fn frame_posted(token: u64) {
 
 /// The title's submit thread begins a frame at the origin event: the oldest
 /// posted one, or with none posted one of its own.
-pub(crate) fn submit_begin() {
+pub fn submit_begin() {
     let Some(api) = api() else { return };
     let frame = {
         let mut submitting = submitting();
@@ -406,7 +406,7 @@ pub(crate) fn submit_begin() {
 
 /// The title presents: the frame its submission ends and its present
 /// begins with, for [`present_end`]; 0 without the mode.
-pub(crate) fn present_begin() -> u64 {
+pub fn present_begin() -> u64 {
     let Some(api) = api() else { return 0 };
     let (frame, ticked) = submitting().current.take().unwrap_or_else(|| (number(), false));
     if ticked { &OF_A_TICK } else { &OF_THEIR_OWN }.fetch_add(1, Relaxed);
@@ -416,7 +416,7 @@ pub(crate) fn present_begin() -> u64 {
 }
 
 /// The present [`present_begin`] opened has been made.
-pub(crate) fn present_end(frame: u64) {
+pub fn present_end(frame: u64) {
     if frame != 0
         && let Some(api) = api()
     {
@@ -425,7 +425,7 @@ pub(crate) fn present_end(frame: u64) {
 }
 
 /// The log's line of what was counted since the last, while the mode is on.
-pub(crate) fn line() {
+pub fn line() {
     if !ACTIVE.load(Relaxed) {
         return;
     }

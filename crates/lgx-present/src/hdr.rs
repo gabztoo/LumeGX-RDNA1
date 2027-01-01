@@ -112,7 +112,7 @@ pub fn display_info() -> Option<[f32; 3]> {
 
 /// Configures the swap chain color space for HDR10 when `LARP_HDR=1` is active
 /// and the back buffer is 10-bit (`DXGI_FORMAT_R10G10B10A2_UNORM`).
-pub(crate) fn apply_swap_chain(swap_chain: &IDXGISwapChain3, format: DXGI_FORMAT) {
+pub fn apply_swap_chain(swap_chain: &IDXGISwapChain3, format: DXGI_FORMAT) {
     let want_hdr = display_info().is_some() && format == DXGI_FORMAT_R10G10B10A2_UNORM;
     let cs = if want_hdr {
         DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020

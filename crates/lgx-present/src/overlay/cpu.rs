@@ -1,5 +1,5 @@
 //! How busy the PC's processor is, whole and by core, for the performance
-//! panel and the compact meter ([`super::perf`]). It is the whole PC's use,
+//! panel and the compact meter (the layer's). It is the whole PC's use,
 //! not the title's alone.
 //!
 //! The times come from the system's count of each hardware thread's time
@@ -220,7 +220,7 @@ pub(super) fn pending() -> Row {
 
 /// The row: the whole processor's use (a dash before there is one) and a
 /// bar for each core, the first `fast` of them of the faster kind.
-pub(super) fn row(whole: Option<u8>, loads: &[u8], fast: usize) -> Row {
+pub fn row(whole: Option<u8>, loads: &[u8], fast: usize) -> Row {
     Row { band: Band::Cores { loads: loads.to_vec(), fast }, spans: label("CPU", whole) }
 }
 

@@ -1,5 +1,5 @@
 //! How busy the graphics card is, for the performance panel and the
-//! compact meter ([`super::perf`]): the figure Windows' Task Manager draws
+//! compact meter (the layer's): the figure Windows' Task Manager draws
 //! as the card's 3D graph. It is the whole PC's use, not the title's alone.
 //!
 //! The system counts how long each of the card's engines ran, over all
@@ -20,19 +20,19 @@ use super::{Band, Row};
 static ADAPTER: OnceLock<LUID> = OnceLock::new();
 
 /// The host's device is made, on the adapter of this LUID.
-pub(crate) fn adapter(low: u32, high: i32) {
+pub fn adapter(low: u32, high: i32) {
     let _ = ADAPTER.set(LUID { LowPart: low, HighPart: high });
 }
 
 /// The adapter given to [`adapter`].
-pub(crate) fn of_host() -> Option<LUID> {
+pub fn of_host() -> Option<LUID> {
     ADAPTER.get().copied()
 }
 
 /// The compact meter's row: the card's use (a dash before there is a
 /// figure) and a bar of it. A card at its full is as it should be, so its
 /// colour is the same at any use.
-pub(super) fn row(busy: Option<u8>) -> Row {
+pub fn row(busy: Option<u8>) -> Row {
     Row { band: Band::Gauge(busy.unwrap_or(0)), spans: label("GPU", busy) }
 }
 

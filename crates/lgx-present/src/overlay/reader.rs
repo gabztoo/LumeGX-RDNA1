@@ -19,7 +19,7 @@ const EVERY: Duration = Duration::from_secs(1);
 
 /// The card's use as the system gives it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Card {
+pub enum Card {
     /// In percent; `None` before the first figure.
     Use(Option<u8>),
     /// The system does not give it.
@@ -28,20 +28,20 @@ pub(super) enum Card {
 
 /// What a reading makes.
 #[derive(Debug, Clone, PartialEq)]
-pub(super) struct Figures {
+pub struct Figures {
     /// The processor's row; `None` where the system does not give its use.
-    pub(super) cpu: Option<Row>,
-    pub(super) card: Card,
+    pub cpu: Option<Row>,
+    pub card: Card,
 }
 
 impl Figures {
     /// Before the first reading.
-    pub(super) fn pending() -> Figures {
+    pub fn pending() -> Figures {
         Figures { cpu: Some(cpu::pending()), card: Card::Use(None) }
     }
 
     /// Where the thread could not be started.
-    pub(super) fn none() -> Figures {
+    pub fn none() -> Figures {
         Figures { cpu: None, card: Card::NotGiven }
     }
 }
@@ -155,7 +155,7 @@ static LINK: Link = Link::new();
 
 /// A readout shows: the thread reads from now on. `false` if it could not
 /// be started. Nothing waits for the thread, at the end neither.
-pub(super) fn show() -> bool {
+pub fn show() -> bool {
     static THREAD: OnceLock<Option<Thread>> = OnceLock::new();
     let change = LINK.set(true);
     let thread = THREAD.get_or_init(|| {
@@ -176,12 +176,12 @@ pub(super) fn show() -> bool {
 }
 
 /// No readout shows any more: the thread parks when it next wakes.
-pub(super) fn hide() {
+pub fn hide() {
     LINK.set(false);
 }
 
 /// [`Link::latest`] of the thread's.
-pub(super) fn latest(kept: &mut Figures) {
+pub fn latest(kept: &mut Figures) {
     LINK.latest(kept);
 }
 

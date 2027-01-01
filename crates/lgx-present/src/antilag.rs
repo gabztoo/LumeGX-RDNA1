@@ -23,7 +23,7 @@
 //!   once, and then nothing more (the interface stays, unused).
 //! - Automatically off while frame generation runs (Anti-Lag 2 and
 //!   generated frames both pace the queue): the driver is told off once as
-//!   soon as [`crate::dlssfg`] or Streamline's DLSS-G generates, and on
+//!   soon as the layer's frame generation or Streamline's DLSS-G generates, and on
 //!   again once it stops.
 //! - A silent no-op, logged once, when the AMD driver extension is
 //!   unavailable: a card of another make (`amdxc64.dll` not loaded) or a
@@ -144,17 +144,20 @@ fn wanted() -> bool {
     WANTED.load(Relaxed)
 }
 
-/// Whether frames are being generated: the same condition `crate::dlssfg`
-/// takes its generation gate by, so Anti-Lag yields exactly while a
-/// generated frame is pacing the queue.
-///
-/// - larp's own NGX/FSR path: a count was taken at a present
-///   (`generated_each() != 0`);
-/// - Streamline's DLSS-G: it owns the frame generation and a count is asked
-///   for (`slfg::live() && dlssfg::asked_count() != 0`), since that backend
-///   generates at each present without a count of ours.
+/// Whether frames are being generated, as the render layer's frame
+/// generation tells it ([`generating_from`]); never, until a layer does.
+static GENERATING: OnceLock<fn() -> bool> = OnceLock::new();
+
+/// The render layer's answer to whether frames are being generated: the
+/// same condition its frame generation takes its generation gate by, so
+/// Anti-Lag yields exactly while a generated frame is pacing the queue.
+/// Registered once, until frame generation moves into this crate.
+pub fn generating_from(probe: fn() -> bool) {
+    let _ = GENERATING.set(probe);
+}
+
 fn fg_enabled() -> bool {
-    crate::dlssfg::generated_each() != 0 || crate::xefg::presents()
+    GENERATING.get().is_some_and(|probe| probe())
 }
 
 /// The driver's interface, or why there is none; looked for at the first
@@ -165,8 +168,8 @@ static API: OnceLock<Result<Api, String>> = OnceLock::new();
 fn api(make: bool) -> Option<&'static Api> {
     let loaded = if make {
         API.get_or_init(|| {
-            let made = crate::host::host()
-                .map(|h| h.device.clone())
+            let made = crate::host::device()
+                .cloned()
                 .ok_or_else(|| "no host device".to_owned())
                 .and_then(|device| create(&device));
             match &made {
@@ -189,7 +192,7 @@ fn create(device: &windows::Win32::Graphics::Direct3D12::ID3D12Device) -> Result
         riid: *const GUID,
         out: *mut *mut c_void,
     ) -> HRESULT;
-    crate::uploadheaps::maker_left_alone()?;
+    crate::host::host().ok_or("no host")?.maker_left_alone()?;
     // SAFETY: queries already-loaded AMD D3D12 user-mode driver DLL.
     let module = unsafe { GetModuleHandleA(s!("amdxc64.dll")) }
         .map_err(|_| "amdxc64.dll not loaded".to_owned())?;
