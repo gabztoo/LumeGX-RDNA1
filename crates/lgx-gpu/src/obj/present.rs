@@ -88,6 +88,7 @@ use lgx_vk::submit::Timeline;
 
 use super::once;
 
+pub(crate) mod bars;
 pub mod between;
 mod paced;
 mod panels;

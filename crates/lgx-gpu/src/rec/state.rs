@@ -195,6 +195,8 @@ pub struct ListState {
     pub(super) bound: Option<super::draw::Bound>,
     /// The programs of the draw last prepared.
     pub(super) drawing_with: [crate::pso::key::Hash; 2],
+    /// Where the title's black bars are, by the scene's last composite in this list.
+    pub(crate) bars: Option<crate::obj::present::bars::Bars>,
     pub kind: u32,
     pub g: BindPoint,
     pub c: BindPoint,
@@ -326,6 +328,7 @@ impl ListState {
             held: Default::default(),
             bound: None,
             drawing_with: [[0; 32]; 2],
+            bars: None,
             kind,
             g: BindPoint::default(),
             c: BindPoint::default(),

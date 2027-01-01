@@ -415,6 +415,9 @@ pub(super) fn prepare_as(s: &mut ListState, indexed: bool, mesh: bool) -> Option
         Ok(made) => {
             crate::tex::look::call(names, "");
             s.drawing_with = names;
+            if targets.n == 1 && targets.depth == vk::Format::UNDEFINED && s.n_scissors > 0 {
+                s.bars = crate::obj::present::bars::Bars::drawn(&t.ps, [extent.width, extent.height], &s.scissors[0]).or(s.bars);
+            }
             made
         }
         Err(why) => {

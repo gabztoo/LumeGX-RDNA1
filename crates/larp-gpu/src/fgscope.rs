@@ -74,6 +74,12 @@ impl Hold {
     }
 }
 
+/// [`Hold::frame`] for the Vulkan layer, called once for each of the title's frames.
+pub fn held(fov: f32) -> bool {
+    static HOLD: std::sync::Mutex<Hold> = std::sync::Mutex::new(Hold { left: 0, lines: 0 });
+    HOLD.lock().unwrap_or_else(|e| e.into_inner()).frame(fov)
+}
+
 #[test]
 fn a_scope_is_held_and_eight_frames_after_and_nothing_else_is() {
     let mut image = vec![0u8; SPECIAL_VIEW + 2];

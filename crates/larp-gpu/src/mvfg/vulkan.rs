@@ -2,7 +2,8 @@
 //! constants, as a list ([`Plan::frame`]) that the layer's own generator records (`lgx_gpu::rec::foreign::mvfg`).
 //!
 //! The programs are `mvfg.hlsl` compiled ahead (`mvfg/compile.sh`), as no compiler for them comes with Windows. Not here
-//! yet: a view through a scope, the title's black bars, and the camera turned on with the mouse.
+//! yet: the camera turned on with the mouse, and a view through a scope where the title does not say that it is one
+//! ([`crate::fgscope`]).
 
 use std::time::Instant;
 
@@ -84,8 +85,8 @@ impl Plan {
     }
 
     /// The passes for the pictures at `moments` between the frame before and this one. `anew`: there is none before, and the
-    /// pictures are this frame's. `apart`: the title's interface is not in the picture.
-    pub fn frame(&mut self, told: &Told, moments: &[f32], apart: bool, anew: bool) -> Vec<Work> {
+    /// pictures are this frame's. `apart`: the title's interface is not in the picture. `bars`: the rows of its black bars.
+    pub fn frame(&mut self, told: &Told, moments: &[f32], apart: bool, bars: u32, anew: bool) -> Vec<Work> {
         let now = Instant::now();
         let view = told.axes.and_then(|axes| View::by_axes(axes, told.planes, told.fov, self.size, told.depth_inverted)).filter(|_| camera_on());
         let same = |last: &Last| {
@@ -112,7 +113,8 @@ impl Plan {
         ];
         let vectors = if told.vectors_at_output { self.size } else { told.render };
         let vscale = render_motion_scale(told.vectors_scale, told.render, vectors);
-        let own = Constants { rsz: told.render.map(|s| s.max(1)), vscale, vsz: vectors, jitter: told.jitter, ..Default::default() };
+        let bars = bars.min(self.size[1] / 4);
+        let own = Constants { rsz: told.render.map(|s| s.max(1)), vscale, vsz: vectors, jitter: told.jitter, bars: bars << 16, ..Default::default() };
         let of_a = last.as_ref().map_or(own, |l| l.base);
         let base = Constants {
             rsz_a: of_a.rsz,
@@ -124,6 +126,8 @@ impl Plan {
             far: told.planes[1],
             vsz_a: of_a.vsz,
             jitter_a: of_a.jitter,
+            // (Those of the picture before in the low half.)
+            bars: of_a.bars >> 16 | bars << 16,
             camera: camera.map_or_else(Default::default, |c| packed(&c[1])),
             camera_older: older.map_or_else(Default::default, |c| packed(&c)),
             ..own
@@ -222,19 +226,19 @@ mod tests {
     #[test]
     fn the_first_frame_and_one_behind_a_cut_are_shown_as_they_are() {
         let mut plan = Plan::new(SIZE, &told());
-        let first = plan.frame(&told(), &[0.5], true, false);
+        let first = plan.frame(&told(), &[0.5], true, 0, false);
         assert_eq!(passes(&first, 0), [RESOLVE]);
         assert_ne!(flags(&first[0]) & F_SHOW_B, 0);
-        assert!(plan.frame(&told(), &[0.5], true, false).len() > 1);
-        assert_eq!(plan.frame(&told(), &[0.5], true, true).len(), 1);
-        assert_eq!(plan.frame(&Told { reset: true, ..told() }, &[0.5], true, false).len(), 1);
+        assert!(plan.frame(&told(), &[0.5], true, 0, false).len() > 1);
+        assert_eq!(plan.frame(&told(), &[0.5], true, 0, true).len(), 1);
+        assert_eq!(plan.frame(&Told { reset: true, ..told() }, &[0.5], true, 0, false).len(), 1);
     }
 
     #[test]
     fn what_goes_for_all_pictures_is_done_once() {
         let mut plan = Plan::new(SIZE, &told());
-        assert!(plan.frame(&told(), &[], true, false).is_empty());
-        let works = plan.frame(&told(), &[0.25, 0.5, 0.75], true, false);
+        assert!(plan.frame(&told(), &[], true, 0, false).is_empty());
+        let works = plan.frame(&told(), &[0.25, 0.5, 0.75], true, 0, false);
         for pass in [PREP, STANDING, TEXT, LIGHT] {
             assert_eq!(works.iter().filter(|w| w.pass == pass).count(), 1);
         }
@@ -248,12 +252,24 @@ mod tests {
     }
 
     #[test]
+    fn each_picture_has_its_own_bars() {
+        let of = |w: &Work| w.constants[std::mem::offset_of!(Constants, bars) / 4];
+        let mut plan = Plan::new(SIZE, &told());
+        assert_eq!(of(&plan.frame(&told(), &[0.5], true, 60, false)[0]), 60 << 16 | 60);
+        for (bars, both) in [(138, 138 << 16 | 60), (138, 138 << 16 | 138), (0, 138), (0, 0)] {
+            assert!(plan.frame(&told(), &[0.5], true, bars, false).iter().all(|w| of(w) == both));
+        }
+        plan.frame(&told(), &[], true, 9999, false);
+        assert_eq!(of(&plan.frame(&told(), &[0.5], true, 0, false)[0]), 270, "a quarter at most");
+    }
+
+    #[test]
     fn another_render_size_begins_anew_and_a_greater_one_does_not_fit() {
         let mut plan = Plan::new(SIZE, &told());
-        plan.frame(&told(), &[], true, false);
+        plan.frame(&told(), &[], true, 0, false);
         let smaller = Told { render: [800, 450], ..told() };
         assert!(plan.takes(SIZE, &smaller) && !plan.takes(SIZE, &Told { render: [1280, 720], ..told() }));
-        assert_eq!(plan.frame(&smaller, &[0.5], true, false).len(), 1);
+        assert_eq!(plan.frame(&smaller, &[0.5], true, 0, false).len(), 1);
     }
 
     /// The programs are of the shader as it is: `mvfg/compile.sh` writes them, and the source's hash beside them.

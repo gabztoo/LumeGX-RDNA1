@@ -46,7 +46,7 @@ impl between::Generator for Ours {
         let told = told.downcast_ref::<fsr::Told>().ok_or("the frame's values are not the upscaler's")?;
         let given = Given { depth: &t.depth, vectors: &t.vectors, picture: &t.picture, outputs: &t.outputs };
         let follows = self.engine.follows(&given, false)?;
-        let all = self.plan.frame(told, moments, t.apart, reset || !follows);
+        let all = self.plan.frame(told, moments, t.apart, t.bars, reset || !follows);
         // SAFETY: the present's recording command buffer, outside a pass and between full barriers; the layer keeps the
         // textures until the card is done with it.
         unsafe { self.engine.record(commands, &given, &works(&all)) }
@@ -60,7 +60,7 @@ impl between::Generator for Ours {
         let told = told.downcast_ref::<fsr::Told>().ok_or("the frame's values are not the upscaler's")?;
         let given = Given { depth: &t.depth, vectors: &t.vectors, picture: &t.picture, outputs: &[] };
         let follows = self.engine.follows(&given, true)?;
-        self.kept = self.plan.frame(told, moments, t.apart, reset || !follows);
+        self.kept = self.plan.frame(told, moments, t.apart, t.bars, reset || !follows);
         // SAFETY: as in `generate`; the present waits for what was last sent to the other queue.
         unsafe { self.engine.keep(commands, &given) }
     }

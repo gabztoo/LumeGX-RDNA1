@@ -74,6 +74,10 @@ fn generator(kind: between::Kind) -> dlssfg::Generator {
 fn upscaled(title_list: usize, depth_and_vectors: [usize; 2], told: &dyn Fn() -> generation::Told) {
     if between::on() {
         let told = told();
+        // (None through a scope, whose cross is in neither depth nor motion: as with D3D12. What follows one starts anew.)
+        if dlssfg::asked_on_vulkan().is_some_and(|(g, _)| g == dlssfg::Generator::Mvfg) && larp_gpu::fgscope::held(told.fov) {
+            return;
+        }
         between::upscaled(title_list, depth_and_vectors, Arc::new(told), told.reset);
     }
 }

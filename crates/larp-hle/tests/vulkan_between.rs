@@ -122,7 +122,7 @@ fn a_disc_crosses(kind: Kind, moments: &[f32], beside: bool) {
             (queue, cb, d.create_semaphore(&vk::SemaphoreCreateInfo::default(), None).unwrap())
         });
         assert!(!beside || generator.runs_beside());
-        let textures = Textures { depth: depth.1, vectors: vectors.1, picture: shown.1, outputs: outputs.iter().map(|o| o.1).collect(), apart: false };
+        let textures = Textures { depth: depth.1, vectors: vectors.1, picture: shown.1, outputs: outputs.iter().map(|o| o.1).collect(), apart: false, bars: 0 };
 
         const GENERAL: vk::ImageLayout = vk::ImageLayout::GENERAL;
         let all = |cb| {

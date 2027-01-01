@@ -12,7 +12,7 @@
 
 use std::any::Any;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
@@ -21,6 +21,7 @@ use ash::vk;
 use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 
+use super::bars::Bars;
 use crate::obj::{This, once};
 use crate::rec::foreign::{self, Texture, Viewed};
 use crate::tex::CardImage;
@@ -37,6 +38,8 @@ pub struct Textures {
     pub outputs: Vec<Viewed>,
     /// The title gives its interface on a plane of its own: `picture` has none of it.
     pub apart: bool,
+    /// The rows of the title's black bar at the top of the picture, and of that at the bottom.
+    pub bars: u32,
 }
 
 /// A library's context for pictures of one size and format. It is let go once the card is done with what it recorded.
@@ -112,6 +115,7 @@ pub(super) struct Given {
     vectors: Arc<CardImage>,
     told: Told,
     reset: bool,
+    bars: Bars,
 }
 
 /// Inputs recorded on title lists that were not submitted yet.
@@ -119,6 +123,8 @@ static RECORDED: Mutex<Vec<(usize, Given)>> = Mutex::new(Vec::new());
 static ANY_RECORDED: AtomicBool = AtomicBool::new(false);
 /// The last frame submitted.
 static SUBMITTED: Mutex<Option<Given>> = Mutex::new(None);
+/// The bars of the last composite submitted, until a present takes them.
+static BARS: AtomicU32 = AtomicU32::new(0);
 
 fn held<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -140,12 +146,15 @@ pub fn upscaled(title_list: usize, depth_and_vectors: [usize; 2], told: Told, re
     if recorded.len() >= 8 {
         recorded.remove(0);
     }
-    recorded.push((title_list, Given { depth, vectors, told, reset }));
+    recorded.push((title_list, Given { depth, vectors, told, reset, bars: Bars::default() }));
     ANY_RECORDED.store(true, Ordering::Release);
 }
 
 /// The title submits `lists`, in this order, on the thread that presents.
 pub(crate) fn submitted(lists: &[This]) {
+    if on() && let Some(bars) = lists.iter().rev().find_map(|&l| crate::obj::list::state(l).bars) {
+        BARS.store(bars.0, Ordering::Relaxed);
+    }
     if !ANY_RECORDED.load(Ordering::Acquire) {
         return;
     }
@@ -169,13 +178,17 @@ fn put(slot: &mut Option<Given>, mut given: Given) {
 pub(super) fn taken() -> Option<Given> {
     // (Turned off in between: the copies go all the same.)
     OFFER.get()?;
-    held(&SUBMITTED).take().filter(|_| on())
+    let bars = Bars(BARS.swap(0, Ordering::Relaxed));
+    if bars != Bars::default() {
+        once!(info, rows = bars.rows(1080), of = 1080, "lgx: frame generation: the title's black bars are no part of the scene");
+    }
+    held(&SUBMITTED).take().filter(|_| on()).map(|given| Given { bars, ..given })
 }
 
 #[cfg(test)]
 impl Given {
     pub(super) fn of(depth: Arc<CardImage>, vectors: Arc<CardImage>) -> Given {
-        Given { depth, vectors, told: Arc::new(()), reset: false }
+        Given { depth, vectors, told: Arc::new(()), reset: false, bars: Bars::default() }
     }
 }
 
@@ -307,7 +320,7 @@ impl Between {
 
     /// Keeps the frame for [`Between::make`]. False: no pictures come of it.
     pub(super) fn keep(&mut self, d: &ash::Device, cb: vk::CommandBuffer, picture: &Arc<CardImage>, given: &Given, step: Step, moments: &[f32], apart: bool) -> bool {
-        let textures = || Some(Textures { depth: viewed(&given.depth)?, vectors: viewed(&given.vectors)?, picture: viewed(picture)?, outputs: Vec::new(), apart });
+        let textures = || Some(Textures { depth: viewed(&given.depth)?, vectors: viewed(&given.vectors)?, picture: viewed(picture)?, outputs: Vec::new(), apart, bars: given.bars.rows(picture.extent.height) });
         let Some(textures) = textures() else {
             self.give_up("no view of a texture");
             return false;
@@ -344,6 +357,7 @@ impl Between {
             picture: viewed(picture)?,
             outputs: self.outputs.iter().map(viewed).collect::<Option<_>>()?,
             apart,
+            bars: given.bars.rows(picture.extent.height),
         });
         let Some(textures) = textures() else {
             self.give_up("no view of a texture");
