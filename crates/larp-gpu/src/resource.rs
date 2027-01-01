@@ -1724,18 +1724,35 @@ impl Hosted {
     }
 }
 
-/// The host copy of texture `this`, which the title cannot go on without (its
-/// CPU reads it by address): with memory of its own where the alias pool has
-/// none, also right after a refusal, and asked for again while memory is short.
+/// The host copy of texture `this`, which the title's CPU reads by address:
+/// with memory of its own where the alias pool has none, and asked for also
+/// right after a refusal. Not waited for: with none the title gets its buffer
+/// all the same (`crate::copyback::buffers`), and the copy comes with a later
+/// use.
 pub(crate) fn host_copy_needed(this: This) -> Option<std::sync::Arc<HostTexture>> {
     use std::sync::atomic::Ordering::Relaxed;
     let refused = &resource(this).host.refused;
-    crate::poolheap::alone(|| {
-        crate::shortmem::repeated_some("a texture the game's processor reads", || {
-            let _ = refused.fetch_update(Relaxed, Relaxed, |at| (at != NEVER).then_some(0));
-            host_copy(this)
-        })
-    })
+    let _ = refused.fetch_update(Relaxed, Relaxed, |at| (at != NEVER).then_some(0));
+    crate::poolheap::alone(|| host_copy(this))
+}
+
+/// The host copy of texture `this` if it is there. Neither makes it nor waits
+/// for a thread that does.
+pub(crate) fn host_copy_there(this: This) -> Option<std::sync::Arc<HostTexture>> {
+    let made = match resource(this).host.made.try_lock() {
+        Ok(made) => made,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return None,
+    };
+    made.as_ref().map(|(host, _)| host.clone())
+}
+
+/// What the host copy of texture `this` is made with, also while there is none.
+pub(crate) fn host_copy_desc(this: This) -> windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC {
+    let d = host_desc(&resource(this).desc);
+    // SAFETY: the description has the host layout (checked size, same
+    // fields).
+    unsafe { std::ptr::from_ref(&d).cast::<windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC>().read() }
 }
 
 /// A barrier of the title's takes the whole of texture `this` to `layout`

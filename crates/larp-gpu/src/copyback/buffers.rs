@@ -45,6 +45,18 @@
 //! its last list, then hands the title its bottom-of-pipe values and fence
 //! signals).
 //!
+//! **Without memory.** The title keeps a buffer's address for the texture's
+//! life and does not look whether it is one, so the ask is answered also
+//! while the host has no memory for the texture or for the buffer: zeros, as
+//! before a first copy, and the water is flat to the title's CPU until then.
+//! With no host copy the buffer is made from the texture's description, and
+//! the first copy goes behind the next submission once the copy is there
+//! ([`Kepts::late`]). With no readback buffer the title gets plain pages of
+//! ours ([`Pages`]); the buffer is asked for again behind the submissions that
+//! have something for it, and what is copied into it is taken to the pages
+//! once the copy has run ([`ran`]). Only a card that is lost, or no memory for
+//! the pages either, leaves the title without an address.
+//!
 //! **An item's block** ([`item_block`]): the readback items the title makes
 //! over a texture the card writes (the RGBA8 capture target, the studio
 //! shot's target, any other) read the texture in place, two or three
@@ -67,7 +79,8 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, LazyLock, Mutex, RwLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, RwLock};
+use std::time::Instant;
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -169,6 +182,84 @@ impl Block {
     }
 }
 
+/// Zeroed pages the title reads where no readback buffer was to be had; they
+/// go with it.
+struct Pages {
+    data: usize,
+    size: u64,
+}
+
+impl Pages {
+    fn make(size: u64) -> Option<Pages> {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        let size = size.max(1);
+        // SAFETY: fresh pages at an address of the system's choice.
+        let data = unsafe { VirtualAlloc(std::ptr::null(), size as usize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        (!data.is_null()).then_some(Pages { data: data as usize, size })
+    }
+
+    /// Takes the first bytes at `from`, as many as there are pages for.
+    ///
+    /// # Safety
+    /// `from` is readable for the pages' size.
+    unsafe fn land(&self, from: usize) {
+        // SAFETY: by the caller; the pages are ours and committed. (The
+        // title's reader may read them meanwhile, as it may read a mapped
+        // buffer the card writes: its own rule keeps it off.)
+        unsafe { std::ptr::copy_nonoverlapping(from as *const u8, self.data as *mut u8, self.size as usize) };
+    }
+}
+
+impl Drop for Pages {
+    fn drop(&mut self) {
+        use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+        // SAFETY: an allocation of [`Pages::make`]'s, freed once.
+        unsafe { VirtualFree(self.data as *mut _, 0, MEM_RELEASE) };
+    }
+}
+
+/// What a read has behind its address.
+enum Memory {
+    Buffer(Block),
+    Pages(Pages),
+}
+
+impl Memory {
+    /// A readback buffer of `size` bytes, or pages while there is none;
+    /// `Err` with the card lost, or with no memory for either.
+    fn make(size: u64, block: impl FnOnce() -> Option<Block>) -> Result<Memory, &'static str> {
+        if let Some(block) = block() {
+            return Ok(Memory::Buffer(block));
+        }
+        if card_lost() {
+            return Err(LOST);
+        }
+        Pages::make(size).map(Memory::Pages).ok_or("no read-back buffer")
+    }
+
+    fn data(&self) -> usize {
+        match self {
+            Memory::Buffer(b) => b.data,
+            Memory::Pages(p) => p.data,
+        }
+    }
+
+    fn size(&self) -> u64 {
+        match self {
+            Memory::Buffer(b) => b.size,
+            Memory::Pages(p) => p.size,
+        }
+    }
+}
+
+const LOST: &str = "the host GPU device was removed";
+
+/// Whether the host device was removed: it refuses all that is made after.
+fn card_lost() -> bool {
+    // SAFETY: a plain query.
+    crate::host::host().is_some_and(|host| unsafe { host.device.GetDeviceRemovedReason() }.is_err())
+}
+
 /// The one place a buffer goes: released once no submission in flight
 /// copies into it (`crate::host::retire`). Its address is no longer
 /// memory from then on: a buffer of its own, its mapping goes with it (see
@@ -182,9 +273,16 @@ fn release(block: Block) {
 /// A texture's buffer.
 pub(crate) struct Kept {
     case: Case,
-    buffer: ID3D12Resource,
+    /// What the title reads: `buffer`'s mapping, or `pages`.
     data: usize,
     size: u64,
+    /// What is copied into; none yet where there was no memory for it.
+    buffer: OnceLock<Block>,
+    /// Where `buffer` was not to be had when the title asked: what it reads
+    /// for the texture's life, `buffer`'s bytes after each copy.
+    pages: Option<Pages>,
+    /// Refused until then for a test ([`refused_for_test`]).
+    refused_until: Option<Instant>,
     /// The host texture's subresource 0 in the buffer, at offset 0.
     footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
     /// The frames the copies in the air were sent in, oldest first.
@@ -199,7 +297,8 @@ pub(crate) struct Kept {
 
 /// An item's block.
 struct ItemBlock {
-    block: Block,
+    /// (Pages: nothing is copied into them, the picture stays black.)
+    memory: Memory,
     resource: usize,
     subresource: u32,
     footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
@@ -218,6 +317,9 @@ struct Kepts {
     /// ask), or owed a copy that no list could take: copied once behind
     /// the next submission.
     first: Vec<(Arc<Kept>, Arc<HostTexture>)>,
+    /// Asked for while the host had no memory for the texture (the resource):
+    /// copied once behind the first submission that finds its host copy made.
+    late: Vec<(Arc<Kept>, usize)>,
     /// The blocks of live items, by address.
     items: HashMap<usize, ItemBlock>,
 }
@@ -290,7 +392,9 @@ fn add(i: usize, n: u64) {
 /// title's CPU for `case`: the address of its buffer, made at the first
 /// ask (the row pitch and rows of the host texture's one level in a copy).
 /// `Err` says why there is none: the texture is no resource of ours,
-/// depth or multisampled, at a handle, or has no host copy or buffer.
+/// depth or multisampled, at a handle, the card is lost, or there is no
+/// memory at all. A texture or buffer the host has no memory for now is none
+/// of these (see the module's comment).
 pub fn texture_buffer(resource: usize, case: Case) -> Result<usize, &'static str> {
     add(ASKED + case as usize, 1);
     if let Some(k) = kept().by_resource.get(&resource) {
@@ -335,14 +439,23 @@ fn make_kept(resource: usize, case: Case) -> Result<usize, &'static str> {
     if desc.flags() & DEPTH != 0 || desc.samples() > 1 {
         return Err("a depth or multisampled texture");
     }
+    let refused_until = refused_for_test();
     // A host copy made before the ask may hold a write sent before it.
-    let before = crate::resource::host_copy_made(this);
-    let Some(copy) = before.clone().or_else(|| crate::resource::host_copy_needed(this)) else {
-        return Err("no host copy of the texture");
+    let before = crate::resource::host_copy_made(this).filter(|_| refused_until.is_none());
+    let copy = match &before {
+        Some(copy) => Some(copy.clone()),
+        None if refused_until.is_some() => None,
+        None => crate::resource::host_copy_needed(this),
     };
+    if copy.is_none() && card_lost() {
+        return Err(LOST);
+    }
     let host = crate::host::host().ok_or("no host")?;
-    // SAFETY: a live texture.
-    let d = unsafe { copy.texture.GetDesc() };
+    let d = match &copy {
+        // SAFETY: a live texture.
+        Some(copy) => unsafe { copy.texture.GetDesc() },
+        None => crate::resource::host_copy_desc(this),
+    };
     let parts = u32::from(d.MipLevels).max(1)
         * if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { 1 } else { u32::from(d.DepthOrArraySize).max(1) };
     if parts > 1 {
@@ -398,33 +511,54 @@ fn make_kept(resource: usize, case: Case) -> Result<usize, &'static str> {
              (console: plain, row pitch): its readers find texels elsewhere than the console's"
         );
     }
-    let block = Block::make(total).ok_or("no read-back buffer")?;
+    let memory = Memory::make(total, || if refused_until.is_some() { None } else { Block::make(total) })?;
+    let (no_copy, no_buffer) = (copy.is_none(), matches!(memory, Memory::Pages(_)));
+    if no_copy || no_buffer {
+        // (Each: they are few, and what the player sees of it is the water.)
+        tracing::warn!(
+            ?case,
+            ?desc,
+            no_copy,
+            no_buffer,
+            refused = crate::resource::last_texture_refusal(),
+            "readback buffers: no memory for a texture the card writes and the CPU reads: the game reads zeros until \
+             there is some"
+        );
+    }
+    let (data, size) = (memory.data(), memory.size());
+    let (buffer, pages) = match memory {
+        Memory::Buffer(block) => (OnceLock::from(block), None),
+        Memory::Pages(pages) => (OnceLock::new(), Some(pages)),
+    };
     let k = Arc::new(Kept {
         case,
-        buffer: block.buffer,
-        data: block.data,
-        size: block.size,
+        data,
+        size,
+        buffer,
+        pages,
+        refused_until,
         footprint,
         in_air: Mutex::default(),
         ran_sent: AtomicU64::new(0),
         #[cfg(feature = "diagnostics")]
         checked: AtomicU64::new(0),
     });
-    let data = k.data;
     {
         let mut kepts = kept_mut();
         if let Some(other) = kepts.by_resource.get(&resource) {
             // Asked for on two threads at once: the first made stands.
             let data = other.data;
             drop(kepts);
-            release(Block { buffer: k.buffer.clone(), data: k.data, size: k.size });
+            k.let_go();
             return Ok(data);
         }
         kepts.by_resource.insert(resource, k.clone());
         #[cfg(feature = "diagnostics")]
         kepts.by_data.insert(data, k.clone());
-        if before.is_some() {
-            kepts.first.push((k.clone(), copy));
+        match copy {
+            Some(copy) if before.is_some() => kepts.first.push((k.clone(), copy)),
+            Some(_) => {}
+            None => kepts.late.push((k.clone(), resource)),
         }
     }
     add(MADE_BY + case as usize, 1);
@@ -453,9 +587,68 @@ pub(crate) fn forget(resource: usize) {
         #[cfg(feature = "diagnostics")]
         kepts.by_data.remove(&k.data);
         kepts.first.retain(|(f, _)| !Arc::ptr_eq(f, &k));
+        kepts.late.retain(|(l, _)| !Arc::ptr_eq(l, &k));
         k
     };
-    release(Block { buffer: k.buffer.clone(), data: k.data, size: k.size });
+    k.let_go();
+}
+
+impl Kept {
+    /// Its buffer goes ([`release`]). (Its pages go with it: a copy in the
+    /// air lands in them yet.)
+    fn let_go(&self) {
+        if let Some(b) = self.buffer.get() {
+            release(Block { buffer: b.buffer.clone(), data: b.data, size: b.size });
+        }
+    }
+
+    /// Whether a test has it refused yet.
+    fn refused(&self) -> bool {
+        self.refused_until.is_some_and(|until| Instant::now() < until)
+    }
+
+    /// Whether it has a buffer to copy into, one refused before asked for
+    /// again: all of them together once in [`AGAIN_MS`].
+    fn has_buffer(&self) -> bool {
+        const AGAIN_MS: u64 = 1_000;
+        static NOT_BEFORE: AtomicU64 = AtomicU64::new(0);
+        if self.buffer.get().is_some() {
+            return true;
+        }
+        let now = crate::shortmem::now_ms();
+        if self.refused() || now < NOT_BEFORE.load(Relaxed) {
+            return false;
+        }
+        let Some(block) = Block::make(self.size) else {
+            NOT_BEFORE.store(now + AGAIN_MS, Relaxed);
+            return false;
+        };
+        if let Err(other) = self.buffer.set(block) {
+            release(other);
+        }
+        tracing::info!(case = ?self.case, "readback buffers: one refused before is there now");
+        true
+    }
+}
+
+/// Until when a texture asked for now is refused, by `LARP_TEST_REFUSE`
+/// (`water=20`: seconds).
+fn refused_for_test() -> Option<Instant> {
+    let time = crate::shortmem::water_refused_for();
+    (!time.is_zero()).then(|| Instant::now() + time)
+}
+
+/// Moves into `work` what `late` waits for and `there` now has, and takes out
+/// of `late` what `work` has by itself.
+fn come<K, C>(late: &mut Vec<(Arc<K>, usize)>, work: &mut Vec<(Arc<K>, C)>, there: impl Fn(&K, usize) -> Option<C>) {
+    late.retain(|(k, resource)| {
+        if work.iter().any(|(w, _)| Arc::ptr_eq(w, k)) {
+            return false;
+        }
+        let Some(copy) = there(k, *resource) else { return true };
+        work.push((k.clone(), copy));
+        false
+    });
 }
 
 /// The buffers to copy behind a submission of `runs`: of each texture the
@@ -463,7 +656,7 @@ pub(crate) fn forget(resource: usize) {
 /// submission with a host copy already made.
 pub(super) fn written(runs: &[&HostList]) -> Vec<(Arc<Kept>, Arc<HostTexture>)> {
     let mut work: Vec<(Arc<Kept>, Arc<HostTexture>)> = Vec::new();
-    let any_first = {
+    let (any_first, any_late) = {
         let kepts = kept();
         if kepts.by_resource.is_empty() {
             return work;
@@ -477,13 +670,27 @@ pub(super) fn written(runs: &[&HostList]) -> Vec<(Arc<Kept>, Arc<HostTexture>)> 
                 }
             }
         }
-        !kepts.first.is_empty()
+        (!kepts.first.is_empty(), !kepts.late.is_empty())
     };
     if any_first {
         let mut first = std::mem::take(&mut kept_mut().first);
         first.retain(|(f, _)| !work.iter().any(|(w, _)| Arc::ptr_eq(w, f)));
         add(FIRST_COPIES, first.len() as u64);
         work.extend(first);
+    }
+    if any_late {
+        // (Under the lock a texture named here lives: [`forget`] waits for it.)
+        let mut kepts = kept_mut();
+        let before = work.len();
+        come(&mut kepts.late, &mut work, |k, resource| {
+            if k.refused() { None } else { crate::resource::host_copy_there(resource as crate::object::This) }
+        });
+        add(FIRST_COPIES, (work.len() - before) as u64);
+    }
+    // One with no buffer yet is owed its copy.
+    let without: Vec<_> = work.extract_if(.., |(k, _)| !k.has_buffer()).collect();
+    if !without.is_empty() {
+        owe(&without);
     }
     work
 }
@@ -493,12 +700,14 @@ pub(super) fn written(runs: &[&HostList]) -> Vec<(Arc<Kept>, Arc<HostTexture>)> 
 /// source state (`super::behind`'s barriers).
 pub(super) fn record(list: &ID3D12GraphicsCommandList, work: &[(Arc<Kept>, Arc<HostTexture>)]) {
     for (k, copy) in work {
+        // (All of [`written`]'s have one.)
+        let Some(to) = k.buffer.get() else { continue };
         // SAFETY: an open list; the buffer and the texture are live (the
         // map and the work hold them; a released buffer is retired past
         // this submission).
         unsafe {
             let dst = D3D12_TEXTURE_COPY_LOCATION {
-                pResource: std::mem::transmute_copy(&k.buffer),
+                pResource: std::mem::transmute_copy(&to.buffer),
                 Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
                 Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: k.footprint },
             };
@@ -525,6 +734,12 @@ pub(super) fn sent(work: &[(Arc<Kept>, Arc<HostTexture>)], frame: u64) {
 /// behind the next submission, while its texture lives.
 pub(super) fn not_recorded(work: &[(Arc<Kept>, Arc<HostTexture>)]) {
     add(NOT_RECORDED, work.len() as u64);
+    owe(work);
+}
+
+/// The copies of `work` go behind the next submission, while their textures
+/// live.
+fn owe(work: &[(Arc<Kept>, Arc<HostTexture>)]) {
     let mut kepts = kept_mut();
     for (k, copy) in work {
         if kepts.by_resource.values().any(|live| Arc::ptr_eq(live, k)) && !kepts.first.iter().any(|(f, _)| Arc::ptr_eq(f, k)) {
@@ -533,9 +748,14 @@ pub(super) fn not_recorded(work: &[(Arc<Kept>, Arc<HostTexture>)]) {
     }
 }
 
-/// A copy sent in `frame` has run (its submission's lists have): counted,
-/// nothing else to do.
+/// A copy sent in `frame` has run (its submission's lists have): counted, and
+/// taken to the pages where the title reads those.
 pub(super) fn ran(k: &Kept, frame: u64) {
+    if let (Some(pages), Some(b)) = (&k.pages, k.buffer.get()) {
+        // SAFETY: the buffer is mapped while `k` holds it, and was made with
+        // the pages' size.
+        unsafe { pages.land(b.data) };
+    }
     k.in_air.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
     k.ran_sent.store(frame + 1, Relaxed);
     let waited = crate::frame::current().saturating_sub(frame);
@@ -599,12 +819,18 @@ pub fn item_block(resource: usize, level: u32, slice: u32, pitch: u32, size: u32
         once!(pitch, host = footprint.Footprint.RowPitch, "a readback item's row pitch is not one the host's copy can write: its block's rows are at the host's");
     }
     let bytes = u64::from(footprint.Footprint.RowPitch) * u64::from(rows) * u64::from(footprint.Footprint.Depth.max(1));
-    let block = Block::make(bytes.max(u64::from(size))).ok_or("no read-back buffer")?;
-    let data = block.data;
+    let bytes = bytes.max(u64::from(size));
+    // (A picture is taken once, so its buffer is worth a wait.)
+    let block = || crate::shortmem::repeated_some("memory for a picture the game reads", || Block::make(bytes));
+    let memory = Memory::make(bytes, block)?;
+    if matches!(memory, Memory::Pages(_)) {
+        tracing::warn!(bytes, "readback buffers: no memory for a picture the game reads: it is black");
+    }
+    let data = memory.data();
     add(MADE_BY + Case::Item as usize, 1);
-    add(MADE_BYTES_BY + Case::Item as usize, block.size);
+    add(MADE_BYTES_BY + Case::Item as usize, memory.size());
     add(ITEMS, 1);
-    kept_mut().items.insert(data, ItemBlock { block, resource, subresource, footprint, rows });
+    kept_mut().items.insert(data, ItemBlock { memory, resource, subresource, footprint, rows });
     Ok(data)
 }
 
@@ -613,10 +839,19 @@ pub fn item_block(resource: usize, level: u32, slice: u32, pitch: u32, size: u32
 /// level into the block, recorded there (`crate::list::copy_into_block`).
 /// False if `block` is no block of ours.
 pub fn item_copy(list: usize, block: usize) -> bool {
-    let found =
-        kept().items.get(&block).map(|b| (b.block.buffer.clone(), b.resource, b.subresource, b.footprint, b.rows));
+    let found = kept().items.get(&block).map(|b| {
+        let buffer = match &b.memory {
+            Memory::Buffer(block) => Some(block.buffer.clone()),
+            Memory::Pages(_) => None,
+        };
+        (buffer, b.resource, b.subresource, b.footprint, b.rows)
+    });
     let Some((buffer, resource, subresource, footprint, rows)) = found else {
         return false;
+    };
+    let Some(buffer) = buffer else {
+        add(ITEM_NOT_COPIED, 1);
+        return true;
     };
     if crate::list::copy_into_block(list as crate::object::This, resource as crate::object::This, subresource, &buffer, footprint) {
         add(ITEM_COPIES, 1);
@@ -636,7 +871,9 @@ pub fn item_free(block: usize) -> bool {
         return false;
     };
     add(ITEMS_FREED, 1);
-    release(b.block);
+    if let Memory::Buffer(block) = b.memory {
+        release(block);
+    }
     true
 }
 
@@ -699,7 +936,7 @@ pub(super) fn report(frames: f64) {
         }
         by_case[Case::Item as usize] = kepts.items.len() as u64;
         let bytes = kepts.by_resource.values().map(|k| k.size).sum::<u64>()
-            + kepts.items.values().map(|b| b.block.size).sum::<u64>();
+            + kepts.items.values().map(|b| b.memory.size()).sum::<u64>();
         (by_case.iter().sum::<u64>(), bytes, by_case)
     };
     let sum = |at: usize| (0..CASES).map(|c| ever[at + c]).sum::<u64>();
@@ -792,4 +1029,45 @@ pub(super) fn report(frames: f64) {
         ever[READ_LATE + 1],
         ever[READ_LATE + 4],
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pages_are_zeros_and_take_what_a_copy_left() {
+        let pages = Pages::make(70_000).unwrap();
+        // SAFETY: the pages just made.
+        let read = || unsafe { std::slice::from_raw_parts(pages.data as *const u8, 70_000) }.to_vec();
+        assert!(read().iter().all(|&b| b == 0));
+        let copied: Vec<u8> = (0..70_000u32).map(|i| i as u8 | 1).collect();
+        // SAFETY: as many bytes as there are pages for.
+        unsafe { pages.land(copied.as_ptr() as usize) };
+        assert_eq!(read(), copied);
+    }
+
+    #[test]
+    fn with_no_buffer_the_title_has_an_address_all_the_same() {
+        let memory = Memory::make(256 * 1024, || None).unwrap();
+        assert!(matches!(memory, Memory::Pages(_)) && memory.data() != 0);
+        assert_eq!(memory.size(), 256 * 1024);
+    }
+
+    #[test]
+    fn a_texture_that_comes_late_is_copied_once() {
+        let k = [0, 1, 2].map(Arc::new);
+        let mut late: Vec<_> = k.iter().map(|k| (k.clone(), 100 + **k)).collect();
+        // The first is written in this submission, the second is there, the third is not.
+        let mut work = vec![(k[0].clone(), "written")];
+        come(&mut late, &mut work, |_, resource| (resource == 101).then_some("there"));
+        assert_eq!(work, [(k[0].clone(), "written"), (k[1].clone(), "there")]);
+        assert_eq!(late, [(k[2].clone(), 102)]);
+        work.clear();
+        come(&mut late, &mut work, |_, _| None);
+        assert!(work.is_empty() && late.len() == 1, "it waits on");
+        come(&mut late, &mut work, |_, _| Some("there"));
+        assert_eq!(work, [(k[2].clone(), "there")]);
+        assert!(late.is_empty());
+    }
 }

@@ -34,8 +34,11 @@
 //!   `width * bytes` with nothing between, a block's lie on 256 bytes, so
 //!   the layout gets the block's.
 //!
-//! A buffer the layer cannot make is said and stops the process: there is
-//! no memory of the title's behind these addresses to fall back on.
+//! With no memory for a texture or its buffer the title gets zeros to read
+//! until there is some (`buffers`, whose comment says how). An address the
+//! layer cannot give at all (the card is lost, no memory for the zeros
+//! either) is said and stops the process: there is no memory of the title's
+//! to fall back on.
 //! In diagnostics builds the water's samplers and the query step judge the
 //! buffers they read (`larp_gpu::copyback` `check`); in a release build
 //! no reader is detoured.
