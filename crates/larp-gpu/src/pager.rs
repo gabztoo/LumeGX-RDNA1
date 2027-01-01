@@ -151,6 +151,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 
+mod grown;
 pub(crate) mod hollow;
 pub mod limit;
 pub mod needed;
@@ -478,6 +479,10 @@ fn lower_budget() {
     OWN.store(own, Relaxed);
     LOWERED.store(asked, Relaxed);
     needed::SHARE.store(lowered.iter().sum(), Relaxed);
+    // (A number of MB is the player's own word: it stays.)
+    if ASKED.load(Relaxed) == AUTO_BUDGET {
+        grown::lowered(titles, own, asked);
+    }
     let mb = |c: [u64; CATEGORIES]| c.map(|c| format!("{:.1}", c as f64 / 1048576.0)).join(", ");
     tracing::info!(
         "streamed memory: the title's pool budget lowered from {} MB to {} MB (--stream-budget), its category budgets from {} MB to {} MB",
@@ -486,6 +491,36 @@ fn lower_budget() {
         mb(titles),
         mb(lowered)
     );
+}
+
+/// The budget a launch asked for, for a front end with a pager of its own that
+/// makes no loans: the large category budgets go down in the ratio of `asked`
+/// to the title's pool budget ([`category_budgets`]), so that the title's fit
+/// thins textures. The pool's budget, past which a hand-out is refused, stays
+/// the title's: lowered with nothing lent, a load the title waits on can be
+/// refused until its own deadlock check ends the run. Returns the title's pool
+/// budget and the category budgets before and after; `None` where `asked` is 0
+/// or not below the title's, and nothing is written.
+///
+/// # Safety
+/// `budget` is the title's pool budget (eight bytes) and `categories` its
+/// category budgets (eight bytes each, ten of them), with no hand-out made yet.
+pub unsafe fn lower_categories(budget: usize, categories: usize, asked: u64) -> Option<(u64, [u64; CATEGORIES], [u64; CATEGORIES])> {
+    let asked = asked & !0xFFFF;
+    // SAFETY: the caller's pool budget.
+    let own = unsafe { (budget as *const u64).read_volatile() };
+    if asked == 0 || asked >= own {
+        return None;
+    }
+    let at = |i: usize| (categories + i * 8) as *mut u64;
+    // SAFETY: the caller's ten budgets.
+    let before: [u64; CATEGORIES] = std::array::from_fn(|i| unsafe { at(i).read_volatile() });
+    let after = category_budgets(before, asked, own);
+    for (i, &c) in after.iter().enumerate() {
+        // SAFETY: as above.
+        unsafe { at(i).write_volatile(c) };
+    }
+    Some((own, before, after))
 }
 
 /// The arena `[base, base + len)` was reserved (in place of
@@ -3559,5 +3594,29 @@ mod tests {
     fn unarm_lend_after(f: impl FnOnce()) -> bool {
         f();
         unarm_lend()
+    }
+}
+
+#[cfg(test)]
+mod category_tests {
+    use super::{CATEGORIES, lower_categories};
+
+    #[test]
+    fn the_large_categories_go_down_and_the_pool_stays() {
+        let mb = |v: [u64; CATEGORIES]| v.map(|c| c << 20);
+        let budget = 3977u64 << 20;
+        let mut categories = mb([1029, 96, 100, 80, 100, 16, 8, 16, 1, 0]);
+        let (at, pool) = (categories.as_mut_ptr() as usize, &raw const budget as usize);
+        // SAFETY: a pool budget and ten category budgets of this test.
+        let lowered = unsafe { lower_categories(pool, at, 2000 << 20) };
+        let (own, before, after) = lowered.expect("lowered");
+        assert_eq!((own, budget), (3977 << 20, 3977 << 20));
+        assert_eq!(before, mb([1029, 96, 100, 80, 100, 16, 8, 16, 1, 0]));
+        assert_eq!(categories, after);
+        assert_eq!(after[0], ((1029u64 << 20) * 2000 / 3977) & !0xFFFF);
+        assert_eq!(after[5..], before[5..]);
+        // SAFETY: as above. Nothing asked, or no less than the title's: nothing written.
+        assert!(unsafe { lower_categories(pool, at, 0) }.is_none() && unsafe { lower_categories(pool, at, 3977 << 20) }.is_none());
+        assert_eq!(categories, after);
     }
 }

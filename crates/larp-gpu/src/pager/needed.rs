@@ -59,6 +59,7 @@ use std::sync::Condvar;
 
 mod clips;
 pub(super) mod held;
+pub mod managed;
 pub(super) mod processors;
 mod totals;
 use std::time::{Duration, Instant};
@@ -218,7 +219,7 @@ fn lines_asked() -> bool {
 }
 
 /// What loads leave free of the card's room under its target, whose margin under the budget is `margin`.
-fn leaves(lines: bool, margin: u64) -> u64 {
+pub(super) fn leaves(lines: bool, margin: u64) -> u64 {
     if lines { crate::cardmem::LOADS_LEAVE.saturating_sub(margin).max(RESERVE_LINES) } else { RESERVE }
 }
 
@@ -1020,10 +1021,13 @@ pub unsafe fn before_issue(manager: *mut u8) -> Option<(u32, u32)> {
     // SAFETY: by the contract.
     unsafe {
         let now = Instant::now();
-        if loads >= bound {
-            held::before_issue(manager, now);
-        }
+        let held = if loads >= bound { held::before_issue(manager, now) } else { Duration::ZERO };
         clips::before_issue(manager, loads >= bound, now);
+        if managed::on() {
+            if let Some(was) = managed::before_issue(manager, loads, bound, held, now) {
+                return was;
+            }
+        }
     }
     if LOWERED.load(Relaxed) == 0 || mode() == Lent::Nobody {
         return None;
@@ -2210,7 +2214,7 @@ pub(super) mod tests {
 
     /// A request manager with a list a thread, each of the requests' sources.
     pub(super) struct Manager {
-        at: Vec<u8>,
+        pub(super) at: Vec<u8>,
         lists: Vec<u8>,
         requests: Vec<Vec<u8>>,
     }
@@ -2237,11 +2241,11 @@ pub(super) mod tests {
             m.at[LIST_AT..LIST_AT + 8].copy_from_slice(&at.to_le_bytes());
             m
         }
-        fn loads(&self) -> u32 {
+        pub(super) fn loads(&self) -> u32 {
             u32::from_le_bytes(self.at[LOADS..LOADS + 4].try_into().unwrap())
         }
         /// The numbers of the requests in list `i`.
-        fn numbers(&self, i: usize) -> Vec<u32> {
+        pub(super) fn numbers(&self, i: usize) -> Vec<u32> {
             let n = u32::from_le_bytes(self.lists[i * LIST_SIZE + LIST_COUNT..][..4].try_into().unwrap());
             (0..n as usize).map(|r| u32::from_le_bytes(self.requests[i][r * REQUEST..][..4].try_into().unwrap())).collect()
         }

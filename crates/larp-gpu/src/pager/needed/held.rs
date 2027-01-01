@@ -119,6 +119,11 @@ impl Held {
         self.begins(store);
     }
 
+    fn age(&self, id: u32, now: Instant) -> Duration {
+        let b = self.back.get(&id).filter(|b| now.duration_since(b.seen) < GAP);
+        b.map_or(Duration::ZERO, |b| now.duration_since(b.since))
+    }
+
     fn begins(&mut self, store: u8) {
         self.all.entry(store).or_default().waited += 1;
         RECENT[0].fetch_add(1, Relaxed);
@@ -150,7 +155,7 @@ impl Held {
 ///
 /// # Safety
 /// As [`before_issue`].
-pub(super) unsafe fn before_issue(manager: *const u8, now: Instant) {
+pub(super) unsafe fn before_issue(manager: *const u8, now: Instant) -> Duration {
     let mut asked = Vec::new();
     // SAFETY: the lists the title is about to read, on this thread, as in [`keep_needed`].
     unsafe {
@@ -170,12 +175,27 @@ pub(super) unsafe fn before_issue(manager: *const u8, now: Instant) {
             }
         }
     }
+    left(&asked, now).into_iter().max().unwrap_or_default()
+}
+
+/// These, numbers and whether for an animation, are not handed over at `now`: for how long each is held
+/// back so far.
+pub(super) fn left(asked: &[(u32, bool)], now: Instant) -> Vec<Duration> {
+    let mut ages = Vec::with_capacity(asked.len());
     for part in asked.chunks(PART) {
         let mut k = known();
         for &(id, animation) in part {
             k.held.asked(id, animation, now, || store_of(id));
+            ages.push(k.held.age(id, now));
         }
     }
+    ages
+}
+
+/// For how long each of these is held back at `now`, if it is.
+pub(super) fn ages(ids: impl Iterator<Item = u32>, now: Instant) -> Vec<Duration> {
+    let k = known();
+    ids.map(|id| k.held.age(id, now)).collect()
 }
 
 /// The run ends: what was held back in it, by kind. (Not where the lock is held: that thread may be gone.)
