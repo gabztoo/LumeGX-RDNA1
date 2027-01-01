@@ -1,6 +1,7 @@
 // mvfg.hlsl - the layer's own frame generation from the title's motion vectors and depth (crate::mvfg). From
-// Larp-Navi (kazin1898/Larp-Navi, GPL-3.0-or-later), where Yve added it (8f9b63f), ported from a PS5 frame generator
-// of the same title. One source, compiled once per pass with PASS defined.
+// Larp-Navi (kazin1898/Larp-Navi, GPL-3.0-or-later), where Yve added it (8f9b63f), ported from the PS5 frame generator
+// ps5-mvfg (Swordpdf/ps5-mvfg, now ps5-fgng, GPL-3.0-or-later; native/m3b3/mvfg.comp) by Swordpdf and contributors.
+// Changed in LumeGX by SonicRaT, Ticklect and gabztoo. One source, compiled once per pass with PASS defined.
 //
 // Convention: motion vectors in render pixels after the title's scale, pointing from frame B (the newer, t = 1) to
 // frame A (the older, t = 0): A(p + m(p)) = B(p). Depth is kept as rz, 1 at the near plane and 0 at the far one
