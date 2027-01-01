@@ -548,6 +548,27 @@ fn invalid_bound(m: &mut super::bitcode::Module, block: usize, bits: V) -> V {
     m.cmp(block, pred::IUGT, magnitude, limit)
 }
 
+/// The median of three native halves. With a NaN among them the hardware gives the minimum of
+/// the three instead, as [`Lower::med3`] gives it for 32-bit floats: tested on the bits too, which
+/// no driver folds away.
+fn half_med3(s: &mut Shader, block: usize, [a, b, third]: [V; 3]) -> V {
+    let (half, i16t) = (s.m.half(), s.m.int(16));
+    let two = |s: &mut Shader, op: u32, x: V, y: V| s.op(block, "binary.f16", Attr::ReadNone, half, op, &[x, y]);
+    let (lo, hi) = (two(s, 36, a, b), two(s, 35, a, b));
+    let t = two(s, 36, hi, third);
+    let (median, least) = (two(s, 35, lo, t), two(s, 36, lo, third));
+    let (magnitude, infinity) = (s.m.i32(0x7FFF), s.m.i32(0x7C00));
+    let [nan_a, nan_b, nan_3] = [a, b, third].map(|x| {
+        let bits = s.m.cast(block, Cast::Bitcast, x, i16t);
+        let bits = s.m.cast(block, Cast::ZExt, bits, s.t.i32);
+        let bits = s.m.bin(block, Bin::And, bits, magnitude);
+        s.m.cmp(block, pred::IUGT, bits, infinity)
+    });
+    let nan = s.m.bin(block, Bin::Or, nan_a, nan_b);
+    let nan = s.m.bin(block, Bin::Or, nan, nan_3);
+    s.m.select(block, nan, least, median)
+}
+
 #[test]
 fn instance_bound_rejects_large_finite_coordinates_and_nonfinite_values() {
     use super::bitcode::{Module, opt};
@@ -13933,12 +13954,7 @@ impl<'a> Lower<'a> {
                 let t = self.half_op(36, &[a, b]);
                 self.half_op(36, &[t, d])
             }
-            ("med3", &[a, b, d]) => {
-                let lo = self.half_op(36, &[a, b]);
-                let hi = self.half_op(35, &[a, b]);
-                let t = self.half_op(36, &[hi, d]);
-                self.half_op(35, &[lo, t])
-            }
+            ("med3", &[a, b, d]) => half_med3(&mut self.s, c, [a, b, d]),
             _ => return None,
         };
         Some(if clamp { self.half_op(7, &[r]) } else { r })
@@ -13955,13 +13971,14 @@ impl<'a> Lower<'a> {
             return Err("a 16-bit result outside a VGPR");
         };
         let mut high = v.opsel >> 3 & 1 != 0;
-        // SDWA: the word written, the other one kept (preserve) or zero
-        // (pad; a sign extension above the high word adds nothing).
-        let mut keep = true;
+        // SDWA: the word written, the other one kept (preserve), zero (pad) or, above the low
+        // word, its sign (sext; above the high word that adds nothing).
+        let (mut keep, mut sext) = (true, false);
         if let Some(sd) = v.sdwa {
             match (sd.dst_sel, sd.dst_unused) {
                 (4, 2) => {}
                 (5, 2) => high = true,
+                (4, 1) => (keep, sext) = (false, true),
                 (4 | 6, _) => keep = false,
                 (5, _) => (high, keep) = (true, false),
                 _ => return Err("an SDWA destination of a 16-bit operation"),
@@ -13978,6 +13995,9 @@ impl<'a> Lower<'a> {
             let o = self.s.m.bin(c, Bin::And, old, low);
             let x = self.s.m.bin(c, Bin::Shl, x, k16);
             self.s.m.bin(c, Bin::Or, o, x)
+        } else if sext {
+            let x = self.s.m.bin(c, Bin::Shl, x, k16);
+            self.s.m.bin(c, Bin::AShr, x, k16)
         } else {
             let keep = self.s.m.i32(0xFFFF_0000);
             let o = self.s.m.bin(c, Bin::And, old, keep);
@@ -19897,6 +19917,63 @@ mod round_limit_tests {
         for (pixel, vertices) in [(true, false), (false, true), (false, false)] {
             assert_eq!(rounds_of(LOOP_LIMIT, pixel, vertices, true), 4096);
             assert_eq!(rounds_of(64, pixel, vertices, true), 64);
+        }
+    }
+}
+
+#[cfg(test)]
+mod half_med3_tests {
+    use super::super::bitcode::{Cast, Term};
+    use super::super::shader::Shader;
+    use super::{Attr, V, half_med3};
+
+    /// What [`half_med3`] gives for the halves with bits `x`.
+    fn median(x: [u16; 3]) -> u16 {
+        let mut s = Shader::new(false);
+        let e = s.entry;
+        let (half, i16t) = (s.m.half(), s.m.int(16));
+        let halves: [V; 3] = std::array::from_fn(|k| {
+            let k = s.m.i32(k as u32);
+            let bits = s.op(e, "threadId.i32", Attr::ReadNone, s.t.i32, 93, &[k]);
+            let bits = s.m.cast(e, Cast::Trunc, bits, i16t);
+            s.m.cast(e, Cast::Bitcast, bits, half)
+        });
+        let r = half_med3(&mut s, e, halves);
+        let r = s.m.cast(e, Cast::Bitcast, r, i16t);
+        let r = s.m.cast(e, Cast::ZExt, r, s.t.i32);
+        s.op(e, "test.out", Attr::NoUnwind, s.t.void, 0, &[r]);
+        s.m.terminate(e, Term::Ret);
+        let out = std::cell::Cell::new(None);
+        s.m.trace(1, 1, &|name, args| {
+            if name == "test.out" {
+                out.set(Some(args[0] as u16));
+            }
+            name.starts_with("threadId").then(|| u64::from(x[args[0] as usize]))
+        });
+        out.get().expect("a result")
+    }
+
+    /// The middle one of three numbers; the smallest number where one is a NaN, wherever that stands.
+    #[test]
+    fn the_median_of_native_halves_is_the_consoles() {
+        const NAN: u16 = 0x7E00;
+        // In order: -infinity, -2, -0.5, 0, 0.5, 1, the largest, infinity.
+        let numbers = [0xFC00u16, 0xC000, 0xB800, 0, 0x3800, 0x3C00, 0x7BFF, 0x7C00];
+        for i in 0..numbers.len() {
+            for j in 0..numbers.len() {
+                for k in 0..numbers.len() {
+                    let mut order = [i, j, k];
+                    order.sort_unstable();
+                    assert_eq!(median([i, j, k].map(|n| numbers[n])), numbers[order[1]], "{i} {j} {k}");
+                }
+                let (x, y, least) = (numbers[i], numbers[j], numbers[i.min(j)]);
+                for with in [[NAN, x, y], [x, NAN, y], [x, y, NAN], [NAN | 0x8000, x, y]] {
+                    assert_eq!(median(with), least, "{with:04x?}");
+                }
+            }
+            for with in [[NAN, NAN, numbers[i]], [NAN, numbers[i], NAN], [numbers[i], NAN, NAN]] {
+                assert_eq!(median(with), numbers[i], "{with:04x?}");
+            }
         }
     }
 }

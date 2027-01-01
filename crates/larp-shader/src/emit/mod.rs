@@ -126,6 +126,8 @@ mod class_tests;
 #[cfg(test)]
 mod field_tests;
 #[cfg(test)]
+mod half_tests;
+#[cfg(test)]
 mod max_tests;
 #[cfg(test)]
 mod meets_tests;

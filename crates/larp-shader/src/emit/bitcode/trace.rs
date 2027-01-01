@@ -410,6 +410,18 @@ impl Run<'_> {
                         Val::N(32) => return Val::N(u64::from((nums[0] as u32).trailing_zeros())),
                         _ => {}
                     },
+                    // (exact: the maximum and minimum of two native halves, of which one that is no number gives the other)
+                    "binary" if name == "binary.f16" => {
+                        let (x, y) = (f32::from_bits(half_bits(nums[0] as u16)), f32::from_bits(half_bits(nums[1] as u16)));
+                        let first = match self.get(args[0]) {
+                            Val::N(35) => Some(x >= y),
+                            Val::N(36) => Some(x < y),
+                            _ => None,
+                        };
+                        if let Some(first) = first {
+                            return keep(if y.is_nan() || !x.is_nan() && first { nums[0] } else { nums[1] });
+                        }
+                    }
                     "waveIsFirstLane" => return keep(1),
                     "waveGetLaneCount" => return keep(32),
                     "waveActiveBallot" => {
