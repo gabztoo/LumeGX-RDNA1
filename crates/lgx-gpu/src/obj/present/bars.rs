@@ -24,15 +24,16 @@ pub(crate) struct Bars(pub(super) u32);
 
 impl Bars {
     /// A draw of the pixel program `program` into all of a colour target of `size` alone: the bars, if it is the composite.
-    /// (Nearly every draw leaves at the first question.)
+    /// None: another program.
     pub(crate) fn drawn(program: &Hash, [width, height]: [u32; 2], scissor: &RECT) -> Option<Bars> {
-        let (top, bottom) = (scissor.top.max(0) as u32, height.saturating_sub(scissor.bottom.max(0) as u32));
-        let across = scissor.left <= 0 && scissor.right >= width as i32;
-        if top == 0 || top != bottom || !across || top + SPARE > height / 4 || height > 0xFFFF {
+        let name = u64::from_be_bytes(program[..8].try_into().unwrap());
+        if !COMPOSITES.contains(&name) {
             return None;
         }
-        let name = u64::from_be_bytes(program[..8].try_into().unwrap());
-        COMPOSITES.contains(&name).then_some(Bars((top + SPARE) << 16 | height))
+        let (top, bottom) = (scissor.top.max(0) as u32, height.saturating_sub(scissor.bottom.max(0) as u32));
+        let across = scissor.left <= 0 && scissor.right >= width as i32;
+        let bars = top != 0 && top == bottom && across && top + SPARE <= height / 4;
+        Some(Bars(if bars { (top + SPARE) << 16 } else { 0 } | height.min(0xFFFF)))
     }
 
     /// The rows of each bar in the same picture at `height` rows.
@@ -50,7 +51,7 @@ fn the_bars_are_read_from_the_composites_scissor_alone() {
     let read = |program: &Hash, r| Bars::drawn(program, [1920, 1080], &r).map(|b| (b.rows(1080), b.rows(2160)));
     assert_eq!(read(&composite, scissor(0, 122, 1920, 958)), Some((138, 276)));
     for other in [scissor(0, 0, 1920, 1080), scissor(0, 122, 1920, 1080), scissor(10, 122, 1900, 958), scissor(0, 400, 1920, 680)] {
-        assert_eq!(read(&composite, other), None);
+        assert_eq!(read(&composite, other), Some((0, 0)), "the scene without bars");
     }
     assert_eq!(read(&[7; 32], scissor(0, 122, 1920, 958)), None, "another program");
     assert_eq!(Bars::default().rows(1080), 0);

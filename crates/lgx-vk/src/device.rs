@@ -828,13 +828,15 @@ impl HostBuffer {
     fn of(dev: &Arc<Device>, len: u64, usage: vk::BufferUsageFlags, vram: bool, cached: bool, among: u32) -> Result<HostBuffer> {
         unsafe {
             let d = &dev.raw;
-            let buffer = d.create_buffer(
-                &vk::BufferCreateInfo::default()
-                    .size(len)
-                    .usage(usage | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST)
-                    .shared(),
-                None,
-            )?;
+            // (Also by pictures made beside the title's work, where the run asks for no compute queue.)
+            let families = [dev.gfx.family, dev.makes.as_ref().map_or(dev.gfx.family, |q| q.family)];
+            let mut ci = vk::BufferCreateInfo::default()
+                .size(len)
+                .usage(usage | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST);
+            if families[0] != families[1] {
+                ci = ci.sharing_mode(vk::SharingMode::CONCURRENT).queue_family_indices(&families);
+            }
+            let buffer = d.create_buffer(&ci.shared(), None)?;
             let req = d.get_buffer_memory_requirements(buffer);
             let bits = req.memory_type_bits & among;
             let compatible = |i: &u32| bits & (1u32 << *i) != 0;

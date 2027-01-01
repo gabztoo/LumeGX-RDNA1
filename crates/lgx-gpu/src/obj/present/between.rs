@@ -173,6 +173,13 @@ pub(crate) fn submitted(lists: &[This]) {
     ANY_RECORDED.store(!recorded.is_empty(), Ordering::Release);
 }
 
+/// `title_list` begins anew, or its frame is to go without pictures: what was recorded on it before is not this frame's.
+pub fn forget(title_list: usize) {
+    if ANY_RECORDED.load(Ordering::Acquire) {
+        held(&RECORDED).retain(|(list, _)| *list != title_list);
+    }
+}
+
 fn put(slot: &mut Option<Given>, mut given: Given) {
     // A frame no present took: its cut still counts.
     given.reset |= slot.as_ref().is_some_and(|earlier| earlier.reset);
@@ -184,7 +191,7 @@ pub(super) fn taken() -> Option<Given> {
     // (Turned off in between: the copies go all the same.)
     OFFER.get()?;
     let bars = Bars(BARS.swap(0, Ordering::Relaxed));
-    if bars != Bars::default() {
+    if bars.rows(1080) != 0 {
         once!(info, rows = bars.rows(1080), of = 1080, "lgx: frame generation: the title's black bars are no part of the scene");
     }
     held(&SUBMITTED).take().filter(|_| on()).map(|given| Given { bars, ..given })
@@ -348,10 +355,18 @@ impl Between {
 
     /// Records all the pictures of a frame between full barriers.
     pub(super) fn record(&mut self, d: &ash::Device, cb: vk::CommandBuffer, picture: &Arc<CardImage>, given: &Given, step: Step, moments: &[f32], apart: bool) -> Vec<Arc<CardImage>> {
+        // (Made in this very command buffer's time: their first layout is set here.)
+        let begin = |image: &CardImage| {
+            use vk::{AccessFlags2 as A, ImageLayout as L, PipelineStageFlags2 as S};
+            lgx_vk::submit::image_barrier(d, cb, image.image, vk::ImageAspectFlags::COLOR, (L::UNDEFINED, S::ALL_COMMANDS, A::NONE), (L::GENERAL, S::ALL_COMMANDS, A::MEMORY_READ | A::MEMORY_WRITE));
+        };
         if self.outputs.is_empty() {
             let most = self.generator.as_ref().unwrap().most();
             match (0..most).map(|_| output(picture)).collect::<Result<Vec<_>, _>>() {
-                Ok(outputs) => self.outputs = outputs,
+                Ok(outputs) => {
+                    outputs.iter().for_each(|o| begin(o));
+                    self.outputs = outputs;
+                }
                 Err(why) => {
                     self.give_up(&why);
                     return Vec::new();
@@ -362,6 +377,7 @@ impl Between {
         let fills = bars != 0 && !self.generator.as_ref().unwrap().knows_bars();
         if fills && self.filled.is_none() {
             self.filled = output(picture).ok();
+            self.filled.iter().for_each(|f| begin(f));
         }
         let filled = self.filled.clone().filter(|_| fills);
         let textures = || Some(Textures {
@@ -402,6 +418,12 @@ impl Between {
         }
     }
 
+    /// What was last recorded did not reach the card: the generator goes by frames that are not there. Another is made.
+    pub(super) fn broken(&mut self) {
+        self.retire();
+        self.follows = false;
+    }
+
     pub(super) fn extra(&self, count: usize) {
         if let Some(kind) = self.kind && self.generator.is_some() {
             (OFFER.get().unwrap().extra)(kind, count);
@@ -438,7 +460,7 @@ fn output(picture: &CardImage) -> Result<Arc<CardImage>, String> {
         Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
         ..Default::default()
     };
-    let made = CardImage::new(&desc).map_err(|e| format!("no texture for the pictures ({e})"))?;
+    let made = CardImage::streamed(&desc).map_err(|e| format!("no texture for the pictures ({e})"))?;
     if made.format != picture.format || !made.storage {
         return Err(format!("no texture of {:?} that programs write", picture.format));
     }

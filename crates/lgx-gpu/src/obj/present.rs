@@ -188,14 +188,18 @@ struct Beside {
     /// What was last sent there: the point of its present.
     sent: u64,
     over: planes::Beside,
+    /// Something could not be recorded or sent there: the title's queue makes the pictures from then on.
+    refused: bool,
 }
 
 impl Beside {
     fn new(dev: &Arc<lgx_vk::Device>) -> Option<Beside> {
         let info = vk::CommandPoolCreateInfo::default().queue_family_index(dev.makes.as_ref()?.family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER);
+        let (timeline, over) = (Arc::new(Timeline::new(dev, 0).ok()?), planes::Beside::new(dev).ok()?);
+        // (Last: nothing is left behind where one of the others cannot be made.)
         // SAFETY: a pool on that queue's family, owned by the presenter.
         let pool = unsafe { dev.raw.create_command_pool(&info, None) }.ok()?;
-        Some(Beside { pool, cbs: Vec::new(), timeline: Arc::new(Timeline::new(dev, 0).ok()?), sent: 0, over: planes::Beside::new(dev).ok()? })
+        Some(Beside { pool, cbs: Vec::new(), timeline, sent: 0, over, refused: false })
     }
 
     /// The point up to which all is done that the presents sent there.
@@ -269,7 +273,7 @@ fn make_presenter() -> Option<Presenter> {
     crate::pacing::pacing().use_points(Arc::new(PresentPoints(timeline.clone())));
     tracing::info!(width = swap.extent.width, height = swap.extent.height, format = ?swap.format.format,
         colour_space = ?swap.format.color_space, "lgx: Vulkan swapchain on the title's window");
-    Some(Presenter { swap, panels: panels::Panels::default(), over: None, hwnd, made_for: client_size(hwnd), pool, cbs: Vec::new(), timeline, next: 0, waits: [0; 2], paced: None, pictures: Vec::new(), between: between::Between::default(), beside: Beside::new(&host.dev).filter(|_| beside_asked()) })
+    Some(Presenter { swap, panels: panels::Panels::default(), over: None, hwnd, made_for: client_size(hwnd), pool, cbs: Vec::new(), timeline, next: 0, waits: [0; 2], paced: None, pictures: Vec::new(), between: between::Between::default(), beside: if beside_asked() { Beside::new(&host.dev) } else { None } })
 }
 
 impl Presenter {
@@ -402,6 +406,7 @@ impl Presenter {
                 Some(cb)
             }
             Err(why) => {
+                beside.refused = true;
                 once!(warn, "lgx: frame generation: nothing made beside the title's work: {why}");
                 None
             }
@@ -447,14 +452,14 @@ impl Presenter {
         // The pictures between are made on the other queue, straight into what is shown: of one size, in
         // the format programs write.
         let like_shown = (image.extent.width, image.extent.height) == (self.swap.extent.width, self.swap.extent.height) && self.swap.format.format == vk::Format::R8G8B8A8_UNORM;
-        let on_other = step.is_some() && planes::Beside::takes(later) && like_shown && self.between.runs_beside() && self.beside.is_some();
+        let on_other = step.is_some() && planes::Beside::takes(later) && like_shown && self.between.runs_beside() && self.beside.as_ref().is_some_and(|b| !b.refused);
         if step.is_some() && !on_other && beside_asked() && self.between.runs_beside() {
             once!(info, picture = ?(image.format, image.extent), shown = ?(self.swap.format.format, self.swap.extent), queue = self.beside.is_some(),
                 planes = ?later.iter().map(|p| (p.0.format, p.2)).collect::<Vec<_>>(), "lgx: frame generation: the pictures are made on the title's queue");
         }
         // (What the panels' texts were sent for.)
         let panels_done = done.min(self.beside.as_ref().map_or(u64::MAX, Beside::done));
-        let (mut made, mut beside_cb) = (Vec::new(), None);
+        let (mut made, mut beside_cb, mut lost) = (Vec::new(), None, 0);
         let [l, t, r, b] = rect.unwrap_or([0, 0, image.extent.width as i32, image.extent.height as i32]);
         let src = [vk::Offset3D { x: l, y: t, z: 0 }, vk::Offset3D { x: r.max(l + 1), y: b.max(t + 1), z: 1 }];
         let dst = [vk::Offset3D::default(), vk::Offset3D { x: self.swap.extent.width as i32, y: self.swap.extent.height as i32, z: 1 }];
@@ -527,24 +532,43 @@ impl Presenter {
             crate::sub::sender::all_sent();
             let from = Instant::now();
             let q = host.dev.gfx.raw.lock().unwrap_or_else(|e| e.into_inner());
-            d.queue_submit2(*q, &[submit], vk::Fence::null()).map_err(|e| e.to_string())?;
+            let sent = d.queue_submit2(*q, &[submit], vk::Fence::null());
             drop(q);
+            if let Err(e) = sent {
+                // (Nothing of it ran: the buffers are free, and what the generator kept is not there.)
+                self.cbs.iter_mut().filter(|(c, _)| *c == cb).for_each(|(_, at)| *at = 0);
+                self.beside.iter_mut().flat_map(|b| &mut b.cbs).filter(|(c, _)| Some(*c) == beside_cb).for_each(|(_, at)| *at = 0);
+                self.between.broken();
+                return Err(e.to_string());
+            }
+            self.cbs.iter_mut().filter(|(c, _)| *c == cb).for_each(|(_, at)| *at = point);
             crate::rec::program_time::sent(from, crate::rec::program_time::PRESENT, &[cb], wi.len());
             if let (Some(cb), Some(beside), Some(queue)) = (beside_cb, &mut self.beside, &host.dev.makes) {
                 let cbi = [vk::CommandBufferSubmitInfo::default().command_buffer(cb)];
                 let wi = [vk::SemaphoreSubmitInfo::default().semaphore(self.timeline.sem).value(point).stage_mask(all)];
                 let si = [vk::SemaphoreSubmitInfo::default().semaphore(beside.timeline.sem).value(point).stage_mask(all)];
                 let submit = vk::SubmitInfo2::default().command_buffer_infos(&cbi).wait_semaphore_infos(&wi).signal_semaphore_infos(&si);
-                d.queue_submit2(*queue.raw.lock().unwrap_or_else(|e| e.into_inner()), &[submit], vk::Fence::null()).map_err(|e| e.to_string())?;
-                beside.sent = point;
-                crate::rec::foreign::sent_beside(&beside.timeline, point);
+                let sent = d.queue_submit2(*queue.raw.lock().unwrap_or_else(|e| e.into_inner()), &[submit], vk::Fence::null());
+                match sent {
+                    Ok(()) => {
+                        beside.sent = point;
+                        crate::rec::foreign::sent_beside(&beside.timeline, point);
+                    }
+                    Err(e) => {
+                        // (The title's own picture is there, and shown alone.)
+                        beside.refused = true;
+                        beside.cbs.iter_mut().filter(|(c, _)| *c == cb).for_each(|(_, at)| *at = 0);
+                        lost = generated;
+                        once!(warn, "lgx: frame generation: the other queue took nothing: {e}");
+                    }
+                }
+            }
+            if self.beside.as_ref().is_some_and(|b| b.refused) && on_other {
+                self.between.broken();
             }
         }
         crate::pso::spirv::spent_budgets();
         crate::rec::trail::submitted(&host.dev, &[cb], self.timeline.sem, point);
-        if let Some(e) = self.cbs.iter_mut().find(|(c, _)| *c == cb) {
-            e.1 = point;
-        }
         let sampled = sample.map(|_| Instant::now());
         let from = Instant::now();
         let shown = match &self.paced {
@@ -552,7 +576,7 @@ impl Presenter {
                 if step.is_some_and(|s| s.shows()) {
                     self.between.extra(pictures.len() - 1);
                 }
-                paced.show(pictures.into_iter().zip(moments).collect(), start, match &self.beside {
+                paced.show(pictures.into_iter().zip(moments).skip(lost).collect(), start, match &self.beside {
                     Some(beside) if beside.sent == point => (beside.timeline.clone(), point),
                     _ => (self.timeline.clone(), point),
                 });
@@ -784,7 +808,9 @@ mod tests {
                 d.queue_submit(*dev.gfx.raw.lock().unwrap(), &[vk::SubmitInfo::default().command_buffers(&work)], vk::Fence::null()).unwrap();
             }
             with_presenter(|p| p.present(&[(picture.clone(), None, false), (interface.clone(), None, false)], Some(&given), Instant::now(), true)).expect("a presenter").unwrap();
-            std::thread::sleep((begun + FRAME * (frame + 1)).saturating_duration_since(Instant::now()));
+            // (As a title's frames come: now sooner, now later.)
+            let off = Duration::from_millis([5, 0, 8, 3, 10, 1, 6][frame as usize % 7]);
+            std::thread::sleep((begun + FRAME * (frame + 1) + off).saturating_duration_since(Instant::now()));
         }
         // (With the title's interface on a plane of its own too, where the card has the queue.)
         let beside = with_presenter(|p| (p.beside.is_some(), p.beside.as_ref().is_some_and(|b| b.sent > 60))).unwrap();
