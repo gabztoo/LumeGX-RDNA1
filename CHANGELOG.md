@@ -13,6 +13,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **Experimental: shorter input delay** (`F10` → Advanced → Quality, off; `LARP_LATE_START=1`). Each of the game's frames begins as late as the graphics card can take it, so what your mouse, keys and pad do is in a newer frame. It follows your frame rate wherever you are, with no cap to set, and works with frame generation.
 - **Experimental: match small turns while aiming** (`F10` → Advanced → Quality, off; `LARP_SMALL_TURNS=1`). While you aim a weapon each picture is turned with your newest mouse movement right before it is shown, so small turns go with your hand, slow or quick. Looking around without aiming stays as it is. It needs camera reprojection and **Separate queue for frame generation**.
 - The full `F9` panel shows, while camera reprojection is on, how old your mouse movement is in the game's own camera and in camera reprojection's, and the difference.
+### Streaming
+
+#### Fixed
+- **An SSD that is a dynamic disk is read as an SSD.** Windows does not say of a volume on a dynamic disk whether its drive seeks, so LumeGX took it for a drive it cannot tell and read each of the game's files one read at a time, as on a hard disk; `LARP_DSTORAGE_DIRECT` did nothing there either. LumeGX now asks the disks the volume lies on, and the log says once that it did. The log's `files on a drive that seeks: ..., not known: ...` shows what a PC's drive counted as before. Seen on one PC with the game on a dynamic SATA SSD, where the world, its textures and animations came in late. One run of each there, the same three minutes from the start into the world: a read took 1.3 ms at the drive instead of 2.2, and in the second and third minutes a read waited for a worker 348 and 33 ms instead of 785 and 79. The first minute, the load itself, waited as long as before. A long play session is not measured yet.
 
 ## [1.0.17] - 2026-12-28
 
