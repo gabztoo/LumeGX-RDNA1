@@ -148,7 +148,8 @@ mod tests {
         assert_eq!(start((2026, 12, 31), 23), Opening::Short);
         assert_eq!(start((2027, 1, 1), 0), Opening::Short);
         assert_eq!(start((2027, 1, 1), 23), Opening::Short);
-        assert_eq!(start((2027, 1, 2), 0), Opening::Everyday);
+        assert_eq!(start((2027, 1, 2), 23), Opening::Short);
+        assert_eq!(start((2027, 1, 3), 0), Opening::Everyday);
         // first start of the season on Jan 1: the surprise then
         let mut marker2: Option<i32> = None;
         let mut start2 = |day: (i32, u32, u32), hour: u32| {

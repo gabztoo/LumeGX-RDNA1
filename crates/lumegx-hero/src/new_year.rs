@@ -4,7 +4,7 @@
 //!
 //! Everything is egui meshes: no shader, no font to install, nothing to download.
 //!
-//! * [`greeting_year`]: is it time, and which year is coming in (noon of Dec 31 to the end of Jan 1).
+//! * [`greeting_year`]: is it time, and which year is coming in (noon of Dec 31 to the end of Jan 2).
 //! * [`splash_due`] and [`mark_shown`]: the splash plays once a year; a small file remembers.
 //! * [`NewYear::paint_splash`]: the splash from [`TURN`] on. Before that the normal logo opens.
 //! * [`NewYear::paint_home`]: the night home page, in place of `HeroScene::paint`.
@@ -38,7 +38,7 @@ pub use glyphs::Outline;
 
 /// The first and the last day of it, as (month, day). Change them here.
 pub const FIRST_DAY: (u32, u32) = (12, 31);
-pub const LAST_DAY: (u32, u32) = (1, 1);
+pub const LAST_DAY: (u32, u32) = (1, 2);
 /// The hour of the first day it starts at, by the player's own clock: noon.
 pub const FIRST_HOUR: u32 = 12;
 
@@ -2098,11 +2098,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn it_comes_on_new_years_eve_and_goes_after_new_years_day() {
+    fn it_comes_on_new_years_eve_and_goes_after_the_second_of_january() {
         assert_eq!(season((2026, 12, 30)), None);
         assert_eq!(season((2026, 12, 31)), Some(2027));
         assert_eq!(season((2027, 1, 1)), Some(2027));
-        assert_eq!(season((2027, 1, 2)), None);
+        assert_eq!(season((2027, 1, 2)), Some(2027));
+        assert_eq!(season((2027, 1, 3)), None);
         assert_eq!(season((2027, 1, 8)), None);
         assert_eq!(season((2027, 6, 1)), None);
         // The first day counts from noon; the last one to its end.
@@ -2110,8 +2111,8 @@ mod tests {
         assert_eq!(season_at((2026, 12, 31), 12), Some(2027));
         assert_eq!(season_at((2026, 12, 31), 23), Some(2027));
         assert_eq!(season_at((2027, 1, 1), 0), Some(2027));
-        assert_eq!(season_at((2027, 1, 1), 23), Some(2027));
-        assert_eq!(season_at((2027, 1, 2), 0), None);
+        assert_eq!(season_at((2027, 1, 2), 23), Some(2027));
+        assert_eq!(season_at((2027, 1, 3), 0), None);
     }
 
     #[test]
