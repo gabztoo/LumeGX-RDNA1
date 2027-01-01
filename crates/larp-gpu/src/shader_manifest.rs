@@ -86,7 +86,6 @@ impl Host {
 const LIGHT_BY_SHADERS: &[(&str, &str)] = &[
     ("LARP_RT_LOWERED", "1"),
     ("LARP_EMPTY_WALKS", "0"),
-    ("LARP_ROOM_CELLS", "1"),
     ("LARP_FOG_STEPS", "20"),
     ("LARP_NODE_READS", "1"),
     ("LARP_GATHER_HALF", "1"),
@@ -354,7 +353,7 @@ fn translate_all(corpus: &BTreeMap<String, Vec<u8>>, records: bool) -> BTreeMap<
                     let Some(&(program, container)) = work.get(i) else { break };
                     let rules = blake3::Hash::from_bytes(larp_shader::emit::rules_for(container)).to_hex();
                     let programs = native_programs(container);
-                    let by_light = programs.as_ref().map_or(true, |p| larp_shader::emit::light::by_light(p));
+                    let by_light = programs.as_ref().map_or(true, |p| larp_shader::emit::light::by_light(container, p));
                     let facts = programs.map(|p| Facts::of(&p));
                     let stage = facts.as_ref().ok().and_then(|f| f.stage);
                     let mut all = blake3::Hasher::new();
@@ -468,6 +467,8 @@ fn verdict(entry: Option<&Profile>, last: Option<&Results>, last_stamp: &str, co
     };
     let mut changed = Vec::new();
     let [mut by_rules, mut unkept] = [0; 2];
+    // A form no program had then is a new one, which no cache holds yet: its key needs no change.
+    let had = |form: &Form| last.programs.values().any(|m| m.forms.contains_key(form.id()));
     for (program, m) in &fresh.programs {
         let Some(was) = last.programs.get(program) else { continue };
         if was.out == m.out {
@@ -480,7 +481,7 @@ fn verdict(entry: Option<&Profile>, last: Option<&Results>, last_stamp: &str, co
         // Which forms changed: one the cache keeps needs a change of the key.
         let kept: Vec<&str> = Form::ALL
             .iter()
-            .filter(|f| f.kept() && was.forms.get(f.id()) != m.forms.get(f.id()))
+            .filter(|f| f.kept() && was.forms.get(f.id()) != m.forms.get(f.id()) && had(f))
             .map(|f| f.id())
             .collect();
         if kept.is_empty() && !was.forms.is_empty() {
@@ -573,6 +574,7 @@ fn translation_profile() {
     // its own facts over the profile's.
     crate::pipeline::set_mesh_records_on(host.records);
     let corpus = corpus(&corpus_file);
+    crate::pipeline::use_mesh_reads(include_str!("../../larp-game/src/mesh_reads.txt"));
     assert_settings(host);
     let mut results = Results {
         signature: super::shader_cache::host_signature(),

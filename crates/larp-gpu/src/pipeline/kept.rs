@@ -208,6 +208,11 @@ impl Container {
         Container(Mutex::new(Bytes::Own(Arc::from(bytes))))
     }
 
+    /// The same bytes for another shader of the program, not counted again.
+    pub(super) fn shared(&self) -> Container {
+        Container(Mutex::new(self.bytes()))
+    }
+
     /// Counted among the shader table's.
     pub(super) fn count(&self) {
         CONTAINERS.fetch_add(1, Relaxed);

@@ -225,13 +225,22 @@ const FOG_APPLY: &str = "577248728544d74b";
 /// The one program of the fog and cloud march with a replacement (`CS_Gather_Classified_4`), which walks in the title's steps:
 /// left out where the translations of the march walk in longer ones (`LARP_FOG_STEPS`).
 const FOG_MARCH: &str = "7c1419b5888b6d38";
-/// Lights of our own that are used only where their switch is `1`: the switch, the programs, what they light.
-const ON_REQUEST: [(&str, &[&str], &str); 4] = [
-    ("LARP_NIGHT_GROUND", &["7e39ed4b99383eeb"], "ground with glints while no sun shines"),
-    ("LARP_SEE_THROUGH", &["1702071f810bed34", "a9a0b814cd938ec0"], "surfaces that light comes through"),
-    ("LARP_SKIN_LIGHT", &["e3bcc5316b65b7b0", "01999631eaafe981"], "skin"),
-    ("LARP_HAIR_LIGHT", &["a944b2f732760372", "e5a6ec7657990b89"], "hair"),
+/// Lights of our own with a switch: the switch, the programs, what they light, and whether they are used while it is not set.
+const LIGHTS: [(&str, &[&str], &str, bool); 4] = [
+    ("LARP_NIGHT_GROUND", &["7e39ed4b99383eeb"], "ground with glints while no sun shines", false),
+    ("LARP_SEE_THROUGH", &["1702071f810bed34", "a9a0b814cd938ec0"], "surfaces that light comes through", true),
+    ("LARP_SKIN_LIGHT", &["e3bcc5316b65b7b0", "01999631eaafe981"], "skin", true),
+    ("LARP_HAIR_LIGHT", &["a944b2f732760372", "e5a6ec7657990b89"], "hair", true),
 ];
+
+/// Whether a light of [`LIGHTS`] is used with its switch at `set`: `0` and `off` are the way back to the title's own.
+fn light_on(set: Option<&str>, unset: bool) -> bool {
+    match set.map(str::trim) {
+        None | Some("") => unset,
+        Some(v) if unset => !matches!(v, "0" | "off"),
+        Some(v) => v == "1",
+    }
+}
 
 /// Replacements that LumeGX had once and ships no more: a newer version unpacked over an old one
 /// leaves their files in the folder. The tiled sun shadows' (1.0.0) is slower than the
@@ -285,9 +294,9 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
         tracing::info!(thousandths = larp_shader::emit::fog_steps(), "the fog and cloud march goes in longer steps the farther it is (LARP_FOG_STEPS)");
         paths.retain(|p| !left_out(p, FOG_MARCH));
     }
-    for (switch, programs, what) in ON_REQUEST {
-        if std::env::var(switch).is_ok_and(|v| v.trim() == "1") {
-            tracing::info!("shader replacements: {what}: our own light ({switch}=1)");
+    for (switch, programs, what, unset) in LIGHTS {
+        if light_on(std::env::var(switch).ok().as_deref(), unset) {
+            tracing::info!("shader replacements: {what}: our own light ({switch}; 0: the title's)");
         } else {
             paths.retain(|p| !programs.iter().any(|program| left_out(p, program)));
         }
@@ -1060,11 +1069,23 @@ mod tests {
     #[test]
     fn a_switch_leaves_its_own_program_out_alone() {
         let shipped = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
-        for &program in super::ON_REQUEST.iter().flat_map(|(_, programs, _)| *programs).chain([&super::FOG_APPLY]) {
+        for &program in super::LIGHTS.iter().flat_map(|(_, programs, ..)| *programs).chain([&super::FOG_APPLY]) {
             let of: Vec<_> = std::fs::read_dir(&shipped).unwrap().flatten().filter(|f| super::left_out(&f.path(), program)).collect();
             assert_eq!(of.iter().filter(|f| f.path().extension().is_some_and(|e| e == "hlsl")).count(), 1, "{program} is one that ships");
             assert!(of.iter().all(|f| f.file_name().to_str().unwrap().starts_with(program)));
         }
+    }
+
+    /// Skin, hair and what light comes through are lit by our own programs unless told not to; the ground at night only on request.
+    #[test]
+    fn our_own_lights_by_their_switches() {
+        let unset = |name: &str| super::LIGHTS.iter().find(|l| l.0 == name).unwrap().3;
+        for name in ["LARP_SEE_THROUGH", "LARP_SKIN_LIGHT", "LARP_HAIR_LIGHT"] {
+            assert!(super::light_on(None, unset(name)) && super::light_on(Some(" "), unset(name)) && super::light_on(Some("1"), unset(name)));
+            assert!(!super::light_on(Some(" 0 "), unset(name)) && !super::light_on(Some("off"), unset(name)));
+        }
+        let night = unset("LARP_NIGHT_GROUND");
+        assert!(!super::light_on(None, night) && !super::light_on(Some("0"), night) && super::light_on(Some(" 1 "), night));
     }
 
     /// A replacement left out for what the host lacks says so; one the host can run lacks nothing.

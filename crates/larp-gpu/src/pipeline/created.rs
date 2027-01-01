@@ -878,6 +878,54 @@ mod tests {
         list.iter().map(|(key, _)| key.as_str()).collect()
     }
 
+    /// The program sets (`larp_game::hot_programs`' lines) of the pipelines whose keys are the second word of a line of
+    /// `LARP_KEYS`, a list as `larp_game::hot_pipelines` is, written to `LARP_SETS_OUT`.
+    #[test]
+    #[ignore = "offline: LARP_LIST_BENCH_DIR is a private, populated pipeline cache"]
+    fn the_program_sets_of_keys() {
+        let var = |n: &str| std::env::var_os(n).map(std::path::PathBuf::from);
+        let (Some(dir), Some(keys), Some(out)) = (var("LARP_LIST_BENCH_DIR"), var("LARP_KEYS"), var("LARP_SETS_OUT")) else { return };
+        let keys = std::fs::read_to_string(keys).unwrap();
+        let mut wanted: HashSet<&str> = keys.lines().filter(|l| !l.starts_with('#')).filter_map(|l| l.split_whitespace().nth(1)).collect();
+        let all = wanted.len();
+        let mut sets = std::collections::BTreeSet::new();
+        for listed in &parse(&std::fs::read(dir.join(FILE)).unwrap()).0 {
+            if !wanted.remove(listed.key()) {
+                continue;
+            }
+            let of = |stage: &str| listed.shaders.iter().find(|s| s.0 == stage).map(|s| s.1.as_str());
+            if let Some(cs) = of("compute") {
+                sets.insert(format!("c {cs}\n"));
+            } else if let Some(first) = of("mesh").or(of("vertex")) {
+                sets.insert(format!("g {first} {}", of("pixel").unwrap_or_default()).trim_end().to_owned() + "\n");
+            }
+        }
+        std::fs::write(out, sets.iter().map(String::as_str).collect::<String>()).unwrap();
+        println!("{all} keys, {} of no creation, {} sets", wanted.len(), sets.len());
+    }
+
+    /// The places in the list of creations of the pipelines the shipped list names a quad mask variant of, a line each,
+    /// written to `LARP_PLACES_OUT`: for the Vulkan layer's list (`pso::batch`'s tool there).
+    #[test]
+    #[ignore = "offline: LARP_LIST_BENCH_DIR is a private, populated pipeline cache"]
+    fn the_places_of_masked_keys() {
+        let var = |n: &str| std::env::var_os(n).map(std::path::PathBuf::from);
+        let (Some(dir), Some(out)) = (var("LARP_LIST_BENCH_DIR"), var("LARP_PLACES_OUT")) else { return };
+        let text = include_str!("../../../larp-game/src/hot_pipelines/b99f876b74d4a77f.txt");
+        let wanted: HashSet<&str> = text.lines().filter_map(|l| l.strip_prefix("q ")).filter_map(|l| l.split_whitespace().next()).collect();
+        let (list, _) = parse(&std::fs::read(dir.join(FILE)).unwrap());
+        let mut found = HashSet::new();
+        let mut places = String::new();
+        for (i, listed) in list.iter().enumerate() {
+            if let Some(k) = wanted.get(listed.key()) {
+                found.insert(*k);
+                places += &format!("{i}\n");
+            }
+        }
+        std::fs::write(out, &places).unwrap();
+        println!("{} creations, {} of {} keys found at {} places", list.len(), found.len(), wanted.len(), places.lines().count());
+    }
+
     #[test]
     fn catalogue_retry_and_stale_offsets_do_not_destroy_warm_records() {
         let dir = std::env::temp_dir().join(format!("larp-cache-retry-{}", std::process::id()));

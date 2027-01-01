@@ -192,6 +192,9 @@ fn host_values(hash: &mut blake3::Hasher, light: bool) {
     if larp_shader::emit::legacy_mul_plain() {
         hash.update(b"LARP_LEGACY_MUL_PLAIN=1");
     }
+    if larp_shader::emit::norm_short() {
+        hash.update(b"LARP_NORM_SHORT=1");
+    }
     if larp_shader::emit::trim_guards() {
         hash.update(b"LARP_TRIM_GUARDS=1");
     }
@@ -426,6 +429,9 @@ pub(crate) enum Form {
     /// `larp_shader::emit::translate_mesh_records`: a mesh program as the compute program that
     /// writes its records, on a host without mesh shaders.
     MeshRecords,
+    /// The same without the outputs no pixel program reads (`larp_shader::emit::with_records_keep`),
+    /// for a program `crate::pipeline::readoutputs` lists; what it keeps is part of its key.
+    MeshRecordsRead,
     /// `larp_shader::emit::mesh_records_vs`: the vertex shader that draws the records.
     RecordsVs,
     /// `larp_shader::emit::mesh_records_vs_indexed`: the same, drawn by the records' index list.
@@ -434,8 +440,8 @@ pub(crate) enum Form {
 
 impl Form {
     #[cfg(test)]
-    pub(crate) const ALL: [Form; 5] =
-        [Form::Ordinary, Form::QuadMasked, Form::MeshRecords, Form::RecordsVs, Form::RecordsVsIndexed];
+    pub(crate) const ALL: [Form; 6] =
+        [Form::Ordinary, Form::QuadMasked, Form::MeshRecords, Form::MeshRecordsRead, Form::RecordsVs, Form::RecordsVsIndexed];
 
     /// The entry's name (the converter's id, part of its key), or the form's for one not kept.
     pub(crate) fn id(self) -> &'static str {
@@ -443,6 +449,7 @@ impl Form {
             Form::Ordinary => "shader.dxil",
             Form::QuadMasked => "shader-quad-mask.dxil",
             Form::MeshRecords => "shader-mesh-records.dxil",
+            Form::MeshRecordsRead => "shader-mesh-records-read.dxil",
             Form::RecordsVs => "records-vs",
             Form::RecordsVsIndexed => "records-vs-indexed",
         }
@@ -450,7 +457,7 @@ impl Form {
 
     /// Whether the cache keeps it.
     pub(crate) fn kept(self) -> bool {
-        matches!(self, Form::Ordinary | Form::QuadMasked | Form::MeshRecords)
+        matches!(self, Form::Ordinary | Form::QuadMasked | Form::MeshRecords | Form::MeshRecordsRead)
     }
 
     /// The kept form the layer asks for: a quad mask variant (`quad`), the records of a mesh
@@ -472,7 +479,7 @@ impl Form {
     pub(crate) fn asked(stage: Option<HwStage>, records: bool) -> &'static [Form] {
         match stage {
             Some(HwStage::Ps) => &[Form::Ordinary, Form::QuadMasked],
-            Some(HwStage::Ms) if records => &[Form::MeshRecords, Form::RecordsVs, Form::RecordsVsIndexed],
+            Some(HwStage::Ms) if records => &[Form::MeshRecords, Form::MeshRecordsRead, Form::RecordsVs, Form::RecordsVsIndexed],
             _ => &[Form::Ordinary],
         }
     }
@@ -484,6 +491,11 @@ impl Form {
             Form::Ordinary => larp_shader::emit::translate(container),
             Form::QuadMasked => larp_shader::emit::translate_quad_masked(container),
             Form::MeshRecords => larp_shader::emit::translate_mesh_records(container),
+            // (One not listed keeps all: the same as above.)
+            Form::MeshRecordsRead => {
+                let keep = crate::pipeline::readoutputs::listed(container);
+                larp_shader::emit::with_records_keep(keep, || larp_shader::emit::translate_mesh_records(container))
+            }
             Form::RecordsVs | Form::RecordsVsIndexed => {
                 let layout = larp_shader::emit::mesh_record_layout(container)?;
                 records_vs(&layout, None, self)
@@ -840,7 +852,7 @@ fn kept_or_made(cache: &Cache, shared: &CacheKey, by_light: &CacheKey, form: For
         return Ok((entry, true));
     }
     let programs = native_programs(container);
-    let lit = programs.as_ref().map_or(true, |p| larp_shader::emit::light::by_light(p));
+    let lit = programs.as_ref().map_or(true, |p| larp_shader::emit::light::by_light(container, p));
     cache.get_or_insert_with(
         if lit { by_light } else { shared },
         usable,
@@ -894,10 +906,15 @@ fn key_of(
     learned: bool,
     container: &[u8],
 ) -> CacheKey {
-    CacheKey::from_parts(
-        &EntryKey { id: form.id() },
-        &[build, &[u8::from(wave32)], &[u8::from(diagnostics)], rules, &[u8::from(learned)], container],
-    )
+    let common: [&[u8]; 6] = [build, &[u8::from(wave32)], &[u8::from(diagnostics)], rules, &[u8::from(learned)], container];
+    let entry = EntryKey { id: form.id() };
+    if form != Form::MeshRecordsRead {
+        return CacheKey::from_parts(&entry, &common);
+    }
+    // What it keeps: a list that says another thing makes it again.
+    let keep = crate::pipeline::readoutputs::listed(container).unwrap_or(u128::MAX).to_le_bytes();
+    let [b, w, d, r, l, c] = common;
+    CacheKey::from_parts(&entry, &[b, w, d, r, l, c, &keep])
 }
 
 const MAGIC: &[u8; 4] = b"VSH2";
@@ -1344,6 +1361,7 @@ mod tests {
                 Form::Ordinary => b"mesh program",
                 Form::QuadMasked => b"quad",
                 Form::MeshRecords => records,
+                Form::MeshRecordsRead => b"records read",
                 Form::RecordsVs | Form::RecordsVsIndexed => b"vs",
             };
             Ok(Entry { facts: facts(HwStage::Ms), rules: [7; 32], made: Ok(shader(dxil)) })
@@ -1454,7 +1472,7 @@ mod tests {
     #[test]
     fn every_kept_form_has_an_entry_of_its_own() {
         let kept: Vec<Form> = Form::ALL.into_iter().filter(|f| f.kept()).collect();
-        assert_eq!(kept, [Form::Ordinary, Form::QuadMasked, Form::MeshRecords]);
+        assert_eq!(kept, [Form::Ordinary, Form::QuadMasked, Form::MeshRecords, Form::MeshRecordsRead]);
         let ids: std::collections::HashSet<_> = Form::ALL.iter().map(|f| f.id()).collect();
         assert_eq!(ids.len(), Form::ALL.len());
         // The ids of the entries the cache kept before stay theirs.
@@ -1464,7 +1482,7 @@ mod tests {
         assert_eq!(Form::kept_for(false, false), Form::Ordinary);
         // A host without mesh shaders asks for the records and their vertex shaders; one with
         // them, the mesh program as it is; every host, a pixel program and its variant.
-        assert_eq!(Form::asked(Some(HwStage::Ms), true), [Form::MeshRecords, Form::RecordsVs, Form::RecordsVsIndexed]);
+        assert_eq!(Form::asked(Some(HwStage::Ms), true), [Form::MeshRecords, Form::MeshRecordsRead, Form::RecordsVs, Form::RecordsVsIndexed]);
         assert_eq!(Form::asked(Some(HwStage::Ms), false), [Form::Ordinary]);
         assert_eq!(Form::asked(Some(HwStage::Ps), true), [Form::Ordinary, Form::QuadMasked]);
         assert_eq!(Form::asked(None, true), [Form::Ordinary]);

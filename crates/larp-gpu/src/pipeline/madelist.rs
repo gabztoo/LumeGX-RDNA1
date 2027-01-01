@@ -171,14 +171,21 @@ fn name_of(stamp: &[u8; 32]) -> String {
     format!("{begin}-{}{end}", &blake3::Hash::from_bytes(*stamp).to_hex()[..16])
 }
 
+/// Whether a file of this name is such a list: [`name_of`]'s, or the one list of the builds before there were several.
+fn is_list(name: &str) -> bool {
+    let [begin, end] = FILE;
+    name.strip_prefix(begin).and_then(|n| n.strip_suffix(end)).is_some_and(|n| {
+        n.is_empty() || n.strip_prefix('-').is_some_and(|n| n.len() == 16 && n.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+    })
+}
+
 /// Deletes the lists beside `file`, just written, but for the [`LISTS`] written last. One that goes, or cannot, costs little:
 /// the next start it was good for looks at each pipeline again.
 fn tidy(file: &Path) {
-    let [begin, end] = FILE;
     let Some(files) = file.parent().and_then(|dir| std::fs::read_dir(dir).ok()) else { return };
     let mut others: Vec<_> = files
         .flatten()
-        .filter(|f| f.file_name().to_str().is_some_and(|n| n.starts_with(begin) && n.ends_with(end)) && f.path() != file)
+        .filter(|f| f.file_name().to_str().is_some_and(is_list) && f.path() != file)
         .filter_map(|f| Some((f.metadata().ok().filter(|m| m.is_file())?.modified().ok()?, f.path())))
         .collect();
     others.sort_unstable_by(|a, b| b.cmp(a));
@@ -230,8 +237,9 @@ fn stamp_of(parts: &[Vec<u8>]) -> [u8; 32] {
 const BY_PROGRAM: &[&str] = &[
     "LARP_ALIKE_READS", "LARP_BOX_DWORDS", "LARP_CAR_EXITS", "LARP_FAR_TREES_MEET", "LARP_KILL_SPLITS", "LARP_LIGHT_WALK", "LARP_LIGHT_WALKS", "LARP_LOOP_EXITS",
     "LARP_CLASS_SHORT", "LARP_LANE_SHORT", "LARP_FIELD_SHORT", "LARP_MAX_SHORT", "LARP_HALF_ADDER", "LARP_HALF_LANES", "LARP_QUAD_GONE", "LARP_WATER_SUMS_MEET",
-    "LARP_ROOM_CELLS", "LARP_FOG_STEPS", "LARP_GATHER_HALF", "LARP_LIGHT_HALF", "LARP_FOLD_COUNT_TEST", "LARP_NODE_WALKS", "LARP_LOADS_TOGETHER", "LARP_GRID_HALF",
-    "LARP_LAMP_HOLD", "LARP_RAY_STEPS", "LARP_REFLECTION_STEPS",
+    "LARP_ROOM_CELLS", "LARP_FOG_STEPS", "LARP_GATHER_HALF", "LARP_FOLD_COUNT_TEST", "LARP_NODE_WALKS", "LARP_LOADS_TOGETHER",
+    "LARP_LAMP_HOLD", "LARP_NEAR_RAYS", "LARP_NODE_ONCE", "LARP_REFLECTION_STEPS", "LARP_FOG_EXITS", "LARP_WATER_ASKS_RAYS", "LARP_TREE_LOADS",
+    "LARP_LIST_BASE",
 ];
 
 /// Those of them that are set, with their values.
@@ -552,14 +560,18 @@ mod tests {
         std::fs::write(&old, b"old").unwrap();
         std::fs::File::options().write(true).open(&old).unwrap().set_modified(std::time::UNIX_EPOCH).unwrap();
         std::fs::create_dir(dir.join("ab")).unwrap();
-        std::fs::write(dir.join("host-driver.txt"), b"other").unwrap();
+        let others = ["host-driver.txt", "made-pipelines-backup.bin", "made-pipelines-0123456789abcdef-old.bin", "made-pipelines-0123456789ABCDEF.bin"];
+        for other in others {
+            std::fs::write(dir.join(other), b"other").unwrap();
+            std::fs::File::options().write(true).open(dir.join(other)).unwrap().set_modified(std::time::UNIX_EPOCH).unwrap();
+        }
         for (n, age) in [(3, 70), (4, 60)] {
             save(&[n; 32], age);
         }
         assert!(!old.exists() && start(&traced) == "read", "the four written last are kept");
         save(&[5; 32], 50);
         assert_eq!([1, 2, 3, 4, 5].map(|n| start(&[n; 32]) == "read"), [false, true, true, true, true]);
-        assert!(dir.join("ab").is_dir() && dir.join("host-driver.txt").exists());
+        assert!(dir.join("ab").is_dir() && others.iter().all(|other| dir.join(other).exists()));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -113,6 +113,21 @@ fn program(target: &str, entry: &str) -> Vec<u8> {
     code
 }
 
+/// A pipeline of `device` with each of `roots`, of mesh programs or of vertex ones, that takes no root argument.
+pub(crate) fn draws_for_test(device: &ID3D12Device, roots: &[ID3D12RootSignature], mesh: bool) -> Vec<ID3D12PipelineState> {
+    let vs = crate::host::compile(vertex_source(), windows::core::s!("vs"), windows::core::s!("vs_5_0")).expect("a program");
+    let (ms, ps) = if mesh { (program("ms_6_5", "ms"), program("ps_6_0", "ps")) } else { Default::default() };
+    let of = |code: &[u8]| D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() };
+    let state = GraphicsState::of_a_cascade(None);
+    let none = D3D12_SHADER_BYTECODE::default();
+    let one = |root| match mesh {
+        true => mesh_pipeline(device, root, of(&ms), of(&ps), &state, u32::MAX, false, "mesh"),
+        // SAFETY: the description points at live data.
+        false => unsafe { device.CreateGraphicsPipelineState(&state.host_desc(root, [of(&vs), none, none], u32::MAX)) },
+    };
+    roots.iter().map(|root| one(root).expect("a pipeline")).collect()
+}
+
 struct Bench {
     device: ID3D12Device,
     root: ID3D12RootSignature,
