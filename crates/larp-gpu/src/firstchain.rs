@@ -570,4 +570,86 @@ mod tests {
             OVER.iter().for_each(|w| w.store(0, Relaxed));
         }
     }
+
+    /// The title's window on a thread of its own (`LARP_MOUSE_THREAD`): presents, new buffer sizes, and
+    /// the window's size and frame changed meanwhile, with the thread that asked for the window standing still.
+    #[test]
+    fn a_window_with_a_thread_of_its_own_changes_while_another_thread_presents() {
+        extern "system" fn changes(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+            // SAFETY: the window's own thread.
+            unsafe {
+                if message == WM_APP {
+                    let (style, wide) = if wparam.0 % 2 == 0 { (WS_POPUP, 400) } else { (WS_OVERLAPPEDWINDOW, 320) };
+                    SetWindowLongPtrW(hwnd, GWL_STYLE, (style | WS_VISIBLE).0 as isize);
+                    let _ = SetWindowPos(hwnd, None, -3000, 0, wide, 300, SWP_NOACTIVATE | SWP_NOZORDER | SWP_FRAMECHANGED);
+                    CHANGED.fetch_add(1, Relaxed);
+                    return LRESULT(0);
+                }
+                DefWindowProcW(hwnd, message, wparam, lparam)
+            }
+        }
+        static CHANGED: AtomicUsize = AtomicUsize::new(0);
+        let _one = crate::softdevice::one();
+        let (made, window) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            // SAFETY: a window of this thread and its loop.
+            unsafe {
+                let ex = WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
+                let hwnd = CreateWindowExW(ex, w!("STATIC"), w!("test"), WS_POPUP | WS_VISIBLE, -3000, 0, 320, 200, None, None, None, None);
+                if let Ok(hwnd) = hwnd {
+                    SetWindowLongPtrW(hwnd, GWLP_WNDPROC, changes as *const () as isize);
+                }
+                let _ = made.send(hwnd.map_or(0, |hwnd| hwnd.0 as usize));
+                crate::host::pump();
+            }
+        });
+        let hwnd = window.recv().unwrap();
+        if hwnd == 0 {
+            eprintln!("no desktop: not tested");
+            return;
+        }
+        let (done, presented) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            // SAFETY: plain creations on the software adapter; no buffer is held at a resize.
+            unsafe {
+                let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).expect("a factory");
+                let adapter: IDXGIAdapter = factory.EnumWarpAdapter().expect("the software adapter");
+                let mut device: Option<ID3D12Device> = None;
+                D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).expect("a device");
+                let queue = D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() };
+                let queue: ID3D12CommandQueue = device.expect("a device").CreateCommandQueue(&queue).expect("a queue");
+                let desc = DXGI_SWAP_CHAIN_DESC1 {
+                    Width: 320,
+                    Height: 200,
+                    Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                    BufferCount: 2,
+                    SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+                    ..Default::default()
+                };
+                let hwnd = HWND(hwnd as *mut _);
+                let chain = factory.CreateSwapChainForHwnd(&queue, hwnd, &desc, None, None).expect("a swap chain");
+                factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER).expect("no Alt+Enter");
+                for n in 0..60u32 {
+                    PostMessageW(Some(hwnd), WM_APP, WPARAM(n as usize), LPARAM(0)).expect("asked");
+                    chain.Present(0, DXGI_PRESENT(0)).ok().expect("presented");
+                    if n % 6 == 5 {
+                        chain.ResizeBuffers(2, 320 + n, 200, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0)).expect("another size");
+                    }
+                }
+                drop(chain);
+                let _ = done.send(());
+                let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+        });
+        // This thread waits as the title's may: nobody needs it.
+        presented.recv_timeout(Duration::from_secs(30)).expect("the present and the window do not wait for each other");
+        // (The changes were posted, and 60 pictures on the software device can be quicker than they: each is still made.)
+        let asked = std::time::Instant::now();
+        while CHANGED.load(Relaxed) < 60 && asked.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(CHANGED.load(Relaxed), 60);
+    }
 }

@@ -594,9 +594,12 @@ pub(crate) fn forget(resource: usize) {
 }
 
 impl Kept {
-    /// Its buffer goes ([`release`]). (Its pages go with it: a copy in the
-    /// air lands in them yet.)
-    fn let_go(&self) {
+    /// Its buffer goes ([`release`]), and its pages as late: the title may be
+    /// reading them, and a copy in the air lands in them yet.
+    fn let_go(self: &Arc<Self>) {
+        if self.pages.is_some() {
+            crate::host::retire(self.clone());
+        }
         if let Some(b) = self.buffer.get() {
             release(Block { buffer: b.buffer.clone(), data: b.data, size: b.size });
         }
@@ -871,8 +874,9 @@ pub fn item_free(block: usize) -> bool {
         return false;
     };
     add(ITEMS_FREED, 1);
-    if let Memory::Buffer(block) = b.memory {
-        release(block);
+    match b.memory {
+        Memory::Buffer(block) => release(block),
+        Memory::Pages(pages) => crate::host::retire(pages),
     }
     true
 }
