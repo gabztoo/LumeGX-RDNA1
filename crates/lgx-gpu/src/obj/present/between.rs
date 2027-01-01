@@ -51,6 +51,19 @@ pub trait Generator: Send {
     /// `moments`, which rise, into the output of the same place. Without one the frame is only kept for the next. With
     /// `reset` there is none before, and what is made is not shown.
     fn generate(&mut self, commands: *mut c_void, textures: &Textures, told: &Told, moments: &[f32], reset: bool) -> Result<(), String>;
+    /// Whether it can make its pictures on a compute queue beside the title's work: [`Generator::keep`] and then
+    /// [`Generator::make`] in place of [`Generator::generate`].
+    fn runs_beside(&self) -> bool {
+        false
+    }
+    /// Keeps the frame, in the present's command buffer. `textures` has no outputs. The card is done with the last `make`.
+    fn keep(&mut self, _commands: *mut c_void, _textures: &Textures, _told: &Told, _moments: &[f32], _reset: bool) -> Result<(), String> {
+        Err("it makes nothing beside the title's work".to_owned())
+    }
+    /// Records the pictures of the frame last kept into a command buffer of the other queue.
+    fn make(&mut self, _commands: *mut c_void, _outputs: &[Viewed]) -> Result<(), String> {
+        Err("it makes nothing beside the title's work".to_owned())
+    }
 }
 
 /// Which generator a present belongs to.
@@ -279,19 +292,52 @@ impl Between {
                 Ok(Err(why)) => self.give_up(&why),
                 Ok(Ok(made)) => {
                     self.making = None;
-                    match (0..made.most()).map(|_| output(picture)).collect::<Result<Vec<_>, _>>() {
-                        // (Used from the next frame on, if it still fits.)
-                        Ok(outputs) => (self.generator, self.outputs) = (Some(made), outputs),
-                        Err(why) => self.give_up(&why),
-                    }
+                    // (Used from the next frame on, if it still fits.)
+                    self.generator = Some(made);
                 }
             },
         }
         None
     }
 
+    /// Whether the pictures may be made on a queue beside the title's work.
+    pub(super) fn runs_beside(&self) -> bool {
+        self.generator.as_ref().is_some_and(|g| g.runs_beside())
+    }
+
+    /// Keeps the frame for [`Between::make`]. False: no pictures come of it.
+    pub(super) fn keep(&mut self, d: &ash::Device, cb: vk::CommandBuffer, picture: &Arc<CardImage>, given: &Given, step: Step, moments: &[f32], apart: bool) -> bool {
+        let textures = || Some(Textures { depth: viewed(&given.depth)?, vectors: viewed(&given.vectors)?, picture: viewed(picture)?, outputs: Vec::new(), apart });
+        let Some(textures) = textures() else {
+            self.give_up("no view of a texture");
+            return false;
+        };
+        crate::tex::image::full_barrier(d, cb);
+        let kept = self.generator.as_mut().unwrap().keep(ash::vk::Handle::as_raw(cb) as *mut c_void, &textures, &given.told, moments, step.anew);
+        crate::tex::image::full_barrier(d, cb);
+        if let Err(why) = &kept {
+            self.give_up(why);
+        }
+        kept.is_ok() && step.shows() && !moments.is_empty()
+    }
+
+    /// Records the pictures of the frame last kept, on the queue beside the title's.
+    pub(super) fn make(&mut self, cb: vk::CommandBuffer, outputs: &[Viewed]) -> Result<(), String> {
+        self.generator.as_mut().ok_or("no generator")?.make(ash::vk::Handle::as_raw(cb) as *mut c_void, outputs)
+    }
+
     /// Records all the pictures of a frame between full barriers.
     pub(super) fn record(&mut self, d: &ash::Device, cb: vk::CommandBuffer, picture: &Arc<CardImage>, given: &Given, step: Step, moments: &[f32], apart: bool) -> Vec<Arc<CardImage>> {
+        if self.outputs.is_empty() {
+            let most = self.generator.as_ref().unwrap().most();
+            match (0..most).map(|_| output(picture)).collect::<Result<Vec<_>, _>>() {
+                Ok(outputs) => self.outputs = outputs,
+                Err(why) => {
+                    self.give_up(&why);
+                    return Vec::new();
+                }
+            }
+        }
         let textures = || Some(Textures {
             depth: viewed(&given.depth)?,
             vectors: viewed(&given.vectors)?,

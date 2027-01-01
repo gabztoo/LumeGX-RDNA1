@@ -45,8 +45,11 @@ impl Rhythm {
 struct Frame {
     pictures: Vec<(Arc<Picture>, f32)>,
     start: f32,
-    point: u64,
+    made: Made,
 }
+
+/// A value of a timeline, which the card reaches behind a frame's last picture.
+pub(super) type Made = (Arc<Timeline>, u64);
 
 #[derive(Default)]
 struct Line {
@@ -61,7 +64,6 @@ struct Shared {
     told: Condvar,
     /// The swapchain no longer fits its window.
     stale: AtomicBool,
-    timeline: Arc<Timeline>,
     /// On the swapchain as it is now; none while it is made again, or where it could not be.
     screen: Mutex<Option<Screen>>,
 }
@@ -89,13 +91,13 @@ impl Shared {
 
     /// The card has made the next present's pictures too: what is held back is late.
     fn pressed(&self) -> bool {
-        let next = self.line().frames.front().map(|f| f.point);
-        next.is_some_and(|point| self.timeline.completed() >= point)
+        let next = self.line().frames.front().map(|f| f.made.clone());
+        next.is_some_and(|(timeline, point)| timeline.completed() >= point)
     }
 
-    fn show(&self, picture: &Picture, point: u64) {
+    fn show(&self, picture: &Picture, made: &Made) {
         let shown = match self.screen.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-            Some(screen) => screen.show(picture, (self.timeline.sem, point)),
+            Some(screen) => screen.show(picture, (made.0.sem, made.1)),
             None => Ok(false),
         };
         // (No image came free in time: this one is not shown.)
@@ -107,7 +109,7 @@ impl Shared {
     fn run(&self) {
         let (mut rhythm, mut told) = (Rhythm::default(), Gaps::default());
         while let Some(frame) = self.next() {
-            self.timeline.wait(frame.point, PATIENCE_NS);
+            frame.made.0.wait(frame.made.1, PATIENCE_NS);
             let done = Instant::now();
             let usual = rhythm.done(done);
             for (picture, moment, delay) in order(frame.pictures, frame.start, usual) {
@@ -119,7 +121,7 @@ impl Shared {
                     }
                     std::thread::sleep(left.min(Duration::from_millis(1)));
                 }
-                self.show(&picture, frame.point);
+                self.show(&picture, &frame.made);
                 told.shown(Instant::now(), moment < 1.0);
             }
         }
@@ -170,8 +172,8 @@ pub(super) struct Paced {
 }
 
 impl Paced {
-    pub(super) fn new(timeline: Arc<Timeline>) -> Option<Paced> {
-        let shared = Arc::new(Shared { line: Mutex::default(), told: Condvar::new(), stale: AtomicBool::new(false), timeline, screen: Mutex::new(None) });
+    pub(super) fn new() -> Option<Paced> {
+        let shared = Arc::new(Shared { line: Mutex::default(), told: Condvar::new(), stale: AtomicBool::new(false), screen: Mutex::new(None) });
         let its = shared.clone();
         let thread = std::thread::Builder::new()
             .name("lgx shown pictures".to_owned())
@@ -197,8 +199,8 @@ impl Paced {
         drop(self.shared.told.wait_timeout_while(line, patience, |line| line.frames.len() >= WAITING));
     }
 
-    pub(super) fn show(&self, pictures: Vec<(Arc<Picture>, f32)>, start: f32, point: u64) {
-        self.shared.line().frames.push_back(Frame { pictures, start, point });
+    pub(super) fn show(&self, pictures: Vec<(Arc<Picture>, f32)>, start: f32, made: Made) {
+        self.shared.line().frames.push_back(Frame { pictures, start, made });
         self.shared.told.notify_all();
     }
 

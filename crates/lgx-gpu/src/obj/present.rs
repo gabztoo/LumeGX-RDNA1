@@ -175,6 +175,50 @@ pub struct Presenter {
     /// What they are kept in until then.
     pictures: Vec<Arc<Picture>>,
     between: between::Between,
+    beside: Option<Beside>,
+}
+
+/// The queue on which pictures are made beside the title's work ([`lgx_vk::Device::makes`]).
+struct Beside {
+    pool: vk::CommandPool,
+    /// As [`Presenter::cbs`], with the points of `timeline`.
+    cbs: Vec<(vk::CommandBuffer, u64)>,
+    timeline: Arc<Timeline>,
+    /// What was last sent there: the point of its present.
+    sent: u64,
+}
+
+impl Beside {
+    fn new(dev: &Arc<lgx_vk::Device>) -> Option<Beside> {
+        let info = vk::CommandPoolCreateInfo::default().queue_family_index(dev.makes.as_ref()?.family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER);
+        // SAFETY: a pool on that queue's family, owned by the presenter.
+        let pool = unsafe { dev.raw.create_command_pool(&info, None) }.ok()?;
+        Some(Beside { pool, cbs: Vec::new(), timeline: Arc::new(Timeline::new(dev, 0).ok()?), sent: 0 })
+    }
+
+    /// The point up to which all is done that the presents sent there.
+    fn done(&self) -> u64 {
+        let completed = self.timeline.completed();
+        if completed >= self.sent { u64::MAX } else { completed }
+    }
+}
+
+/// `LGX_MVFG_QUEUE=0`: the pictures between are made on the title's own queue.
+fn beside_asked() -> bool {
+    static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| larp_core::switch::on_or("LGX_MVFG_QUEUE", true))
+}
+
+/// A command buffer of `pool` that the card is done with at `done`.
+fn free_buffer(d: &ash::Device, pool: vk::CommandPool, cbs: &mut Vec<(vk::CommandBuffer, u64)>, done: u64) -> Option<vk::CommandBuffer> {
+    if let Some((cb, point)) = cbs.iter_mut().find(|(_, p)| *p <= done) {
+        *point = u64::MAX;
+        return Some(*cb);
+    }
+    // SAFETY: a command buffer of the presenter's pool.
+    let cb = unsafe { d.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1)) }.ok()?[0];
+    cbs.push((cb, u64::MAX));
+    Some(cb)
 }
 
 // SAFETY: Vulkan handles, used under the presenter's lock.
@@ -223,22 +267,10 @@ fn make_presenter() -> Option<Presenter> {
     crate::pacing::pacing().use_points(Arc::new(PresentPoints(timeline.clone())));
     tracing::info!(width = swap.extent.width, height = swap.extent.height, format = ?swap.format.format,
         colour_space = ?swap.format.color_space, "lgx: Vulkan swapchain on the title's window");
-    Some(Presenter { swap, panels: panels::Panels::default(), over: None, hwnd, made_for: client_size(hwnd), pool, cbs: Vec::new(), timeline, next: 0, waits: [0; 2], paced: None, pictures: Vec::new(), between: between::Between::default() })
+    Some(Presenter { swap, panels: panels::Panels::default(), over: None, hwnd, made_for: client_size(hwnd), pool, cbs: Vec::new(), timeline, next: 0, waits: [0; 2], paced: None, pictures: Vec::new(), between: between::Between::default(), beside: Beside::new(&host.dev).filter(|_| beside_asked()) })
 }
 
 impl Presenter {
-    fn command_buffer(&mut self, d: &ash::Device, done: u64) -> Option<vk::CommandBuffer> {
-        if let Some(i) = self.cbs.iter().position(|&(_, p)| p <= done) {
-            let cb = self.cbs[i].0;
-            self.cbs[i].1 = u64::MAX;
-            return Some(cb);
-        }
-        // SAFETY: a command buffer of the presenter's pool.
-        let cb = unsafe { d.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(self.pool).command_buffer_count(1)) }.ok()?[0];
-        self.cbs.push((cb, u64::MAX));
-        Some(cb)
-    }
-
     /// What draws planes on the swapchain's images as they are now.
     fn over(&mut self, dev: &Arc<lgx_vk::Device>) -> Option<&planes::Over> {
         let format = self.swap.format.format;
@@ -278,15 +310,15 @@ impl Presenter {
 
     /// Frame generation goes on or off: the thread that shows the pictures in their time comes or goes, and the swapchain is
     /// made again. Without the thread it stays off, and is tried again at the next present.
-    fn generation(&mut self, on: bool) -> Result<(), String> {
+    fn generation(&mut self, on: bool, format: vk::Format) -> Result<(), String> {
         // (What it still has to show goes out as it ends.)
         self.paced = None;
         if on {
-            self.paced = paced::Paced::new(self.timeline.clone());
+            self.paced = paced::Paced::new();
         }
         let on = self.paced.is_some();
         self.made_for = client_size(self.hwnd);
-        self.remade(|swap, size| swap.hold_more(u32::from(on), size))?;
+        self.remade(|swap, size| swap.hold_more(u32::from(on), Some(format).filter(|_| on && beside_asked()), size))?;
         if !on {
             // (The card is done with them: the swapchain was made again.)
             self.pictures.clear();
@@ -324,6 +356,55 @@ impl Presenter {
         Ok(free)
     }
 
+    /// Records the making of `pictures` from the frame just kept, for the other queue, with the panels over them.
+    fn make_beside(&mut self, dev: &Arc<lgx_vk::Device>, pictures: &[Arc<Picture>], panels_done: u64, point: u64) -> Option<vk::CommandBuffer> {
+        use vk::{AccessFlags2 as A, Handle, ImageLayout as L, PipelineStageFlags2 as S};
+        let d = &dev.raw;
+        let beside = self.beside.as_mut()?;
+        let cb = free_buffer(d, beside.pool, &mut beside.cbs, beside.timeline.completed())?;
+        lgx_vk::queues::own(beside.pool, cb);
+        let outputs: Vec<_> = pictures.iter().map(|p| crate::rec::foreign::Viewed {
+            view: p.view.as_raw(),
+            texture: crate::rec::foreign::Texture { image: p.image.as_raw(), format: p.format.as_raw(), extent: [p.extent.width, p.extent.height], layers: 1, mips: 1, sides: 2, depth: false, stencil: false },
+        }).collect();
+        let (colour, any) = (vk::ImageAspectFlags::COLOR, A::MEMORY_READ | A::MEMORY_WRITE);
+        let (kept, copied) = ((L::GENERAL, S::ALL_COMMANDS, any), (L::TRANSFER_DST_OPTIMAL, S::ALL_TRANSFER, A::TRANSFER_WRITE));
+        // SAFETY: a free command buffer of our pool; the pictures were shown, and live until they are again.
+        let recorded = unsafe {
+            d.reset_command_buffer(cb, vk::CommandBufferResetFlags::empty())
+                .and_then(|()| d.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)))
+                .map_err(|e| e.to_string())
+                .and_then(|()| {
+                    for p in pictures {
+                        lgx_vk::submit::image_barrier(d, cb, p.image, colour, (L::UNDEFINED, S::ALL_COMMANDS, A::NONE), kept);
+                    }
+                    self.between.make(cb, &outputs)?;
+                    if overlay_enabled() && (lgx_present::overlay::shown() || self.panels.active()) {
+                        for p in pictures {
+                            lgx_vk::submit::image_barrier(d, cb, p.image, colour, kept, copied);
+                            self.panels.record(dev, cb, p.image, p.extent, p.format, false, self.hwnd as usize, panels_done, point);
+                            lgx_vk::submit::image_barrier(d, cb, p.image, colour, copied, kept);
+                        }
+                    }
+                    lgx_vk::submit::barrier(d, cb, S::ALL_COMMANDS, A::MEMORY_WRITE, S::ALL_COMMANDS, any);
+                    d.end_command_buffer(cb).map_err(|e| e.to_string())
+                })
+        };
+        let sent = recorded.is_ok();
+        // (Not sent: free again at once.)
+        beside.cbs.iter_mut().filter(|(c, _)| *c == cb).for_each(|(_, at)| *at = if sent { point } else { 0 });
+        match recorded {
+            Ok(()) => {
+                once!(info, "lgx: frame generation: the pictures are made on a compute queue of their own");
+                Some(cb)
+            }
+            Err(why) => {
+                once!(warn, "lgx: frame generation: nothing made beside the title's work: {why}");
+                None
+            }
+        }
+    }
+
     /// Copies the first of `shown` (GENERAL, its rectangle or all of it) into the next swapchain image, lays the others
     /// over it and presents it; the point the present's copy reaches on the card.
     /// With `given`, pictures may also be made and shown between the last frame and this one.
@@ -335,7 +416,7 @@ impl Presenter {
         let asked = between::asked();
         self.between.choose(asked.map(|(kind, _)| kind));
         if asked.is_some() != self.paced.is_some() {
-            self.generation(asked.is_some())?;
+            self.generation(asked.is_some(), image.format)?;
         }
         // (A driver may go on with the old size, stretched, and say nothing: Alt+Enter changes it.)
         if self.paced.as_ref().is_some_and(paced::Paced::stale) || resized(self.made_for, client_size(self.hwnd)) {
@@ -359,7 +440,13 @@ impl Presenter {
             self.waits[0] += t.elapsed().as_micros() as u64;
         }
         let done = self.timeline.completed();
-        let cb = self.command_buffer(d, done).ok_or("no command buffer")?;
+        let cb = free_buffer(d, self.pool, &mut self.cbs, done).ok_or("no command buffer")?;
+        // The pictures between are made on the other queue, straight into what is shown: one format and size, and nothing to draw.
+        let like_shown = (image.format, image.extent.width, image.extent.height) == (vk::Format::R8G8B8A8_UNORM, self.swap.extent.width, self.swap.extent.height);
+        let on_other = step.is_some() && later.is_empty() && like_shown && self.swap.format.format == image.format && self.between.runs_beside() && self.beside.is_some();
+        // (What the panels' texts were sent for.)
+        let panels_done = done.min(self.beside.as_ref().map_or(u64::MAX, Beside::done));
+        let (mut made, mut beside_cb) = (Vec::new(), None);
         let [l, t, r, b] = rect.unwrap_or([0, 0, image.extent.width as i32, image.extent.height as i32]);
         let src = [vk::Offset3D { x: l, y: t, z: 0 }, vk::Offset3D { x: r.max(l + 1), y: b.max(t + 1), z: 1 }];
         let dst = [vk::Offset3D::default(), vk::Offset3D { x: self.swap.extent.width as i32, y: self.swap.extent.height as i32, z: 1 }];
@@ -372,19 +459,22 @@ impl Presenter {
             d.reset_command_buffer(cb, vk::CommandBufferResetFlags::empty()).map_err(|e| e.to_string())?;
             d.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).map_err(|e| e.to_string())?;
             crate::rec::program_time::begins(cb);
-            let made = match (step, given) {
-                (Some(step), Some(given)) => {
-                    self.between.record(d, cb, image, given, step, &moments[..generated], apart)
+            match (step, given) {
+                (Some(step), Some(given)) if on_other => {
+                    if self.between.keep(d, cb, image, given, step, &moments[..generated], apart) {
+                        beside_cb = self.make_beside(&host.dev, &pictures[..generated], panels_done, point);
+                    }
                 }
-                _ => Vec::new(),
-            };
+                (Some(step), Some(given)) => made = self.between.record(d, cb, image, given, step, &moments[..generated], apart),
+                _ => {}
+            }
             let read = (vk::PipelineStageFlags2::ALL_TRANSFER | vk::PipelineStageFlags2::FRAGMENT_SHADER, vk::AccessFlags2::TRANSFER_READ | vk::AccessFlags2::SHADER_SAMPLED_READ);
             lgx_vk::submit::barrier(d, cb, vk::PipelineStageFlags2::ALL_COMMANDS, vk::AccessFlags2::MEMORY_WRITE, read.0, read.1);
             let extent = self.swap.extent;
             let hdr10 = self.swap.hdr10();
             // A first plane in the picture's own colour space is copied; one to be converted is drawn like the others.
             let convert = planes::way(*pq, hdr10) != planes::AS_IS && self.over(&host.dev).is_some();
-            for (i, &(to, view)) in drawn.iter().enumerate() {
+            for (i, &(to, view)) in drawn.iter().enumerate().skip(if beside_cb.is_some() { generated } else { 0 }) {
                 let image = made.get(i).unwrap_or(image);
                 self.swap.begin_image(cb, to, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
                 if !convert {
@@ -400,7 +490,7 @@ impl Presenter {
                     lgx_vk::submit::image_barrier(d, cb, to, vk::ImageAspectFlags::COLOR, drawn, copied);
                 }
                 if overlay_enabled() && (lgx_present::overlay::shown() || self.panels.active()) {
-                    self.panels.record(&host.dev, cb, to, self.swap.extent, self.swap.format.format, hdr10, self.hwnd as usize, done, point);
+                    self.panels.record(&host.dev, cb, to, self.swap.extent, self.swap.format.format, hdr10, self.hwnd as usize, panels_done, point);
                 }
                 match &bb {
                     Some(bb) => self.swap.end_image(cb, bb, vk::ImageLayout::TRANSFER_DST_OPTIMAL),
@@ -417,6 +507,8 @@ impl Presenter {
             let mut wi: Vec<_> = bb.iter().map(|b| vk::SemaphoreSubmitInfo::default().semaphore(b.acquired.sem).stage_mask(b.acquired.stages)).collect();
             wi.extend(lgx_vk::mem::bound_wait());
             let all = vk::PipelineStageFlags2::ALL_COMMANDS;
+            // What this present writes for the other queue may still be read there.
+            wi.extend(self.beside.iter().filter(|b| b.sent > 0).map(|b| vk::SemaphoreSubmitInfo::default().semaphore(b.timeline.sem).value(b.sent).stage_mask(all)));
             let mut si: Vec<_> = bb.iter().map(|b| vk::SemaphoreSubmitInfo::default().semaphore(b.rendered.sem).stage_mask(all)).collect();
             si.push(vk::SemaphoreSubmitInfo::default().semaphore(self.timeline.sem).value(point).stage_mask(all));
             let submit = vk::SubmitInfo2::default().command_buffer_infos(&cbi).wait_semaphore_infos(&wi).signal_semaphore_infos(&si);
@@ -429,6 +521,15 @@ impl Presenter {
             d.queue_submit2(*q, &[submit], vk::Fence::null()).map_err(|e| e.to_string())?;
             drop(q);
             crate::rec::program_time::sent(from, crate::rec::program_time::PRESENT, &[cb], wi.len());
+            if let (Some(cb), Some(beside), Some(queue)) = (beside_cb, &mut self.beside, &host.dev.makes) {
+                let cbi = [vk::CommandBufferSubmitInfo::default().command_buffer(cb)];
+                let wi = [vk::SemaphoreSubmitInfo::default().semaphore(self.timeline.sem).value(point).stage_mask(all)];
+                let si = [vk::SemaphoreSubmitInfo::default().semaphore(beside.timeline.sem).value(point).stage_mask(all)];
+                let submit = vk::SubmitInfo2::default().command_buffer_infos(&cbi).wait_semaphore_infos(&wi).signal_semaphore_infos(&si);
+                d.queue_submit2(*queue.raw.lock().unwrap_or_else(|e| e.into_inner()), &[submit], vk::Fence::null()).map_err(|e| e.to_string())?;
+                beside.sent = point;
+                crate::rec::foreign::sent_beside(&beside.timeline, point);
+            }
         }
         crate::pso::spirv::spent_budgets();
         crate::rec::trail::submitted(&host.dev, &[cb], self.timeline.sem, point);
@@ -442,7 +543,10 @@ impl Presenter {
                 if step.is_some_and(|s| s.shows()) {
                     self.between.extra(pictures.len() - 1);
                 }
-                paced.show(pictures.into_iter().zip(moments).collect(), start, point);
+                paced.show(pictures.into_iter().zip(moments).collect(), start, match &self.beside {
+                    Some(beside) if beside.sent == point => (beside.timeline.clone(), point),
+                    _ => (self.timeline.clone(), point),
+                });
                 Ok(true)
             }
             None => self.swap.present(bb.as_ref().unwrap()),
@@ -489,6 +593,11 @@ pub fn shut() {
         host.dev.wait_idle();
         // SAFETY: the card is idle; the pool is ours.
         unsafe { host.dev.raw.destroy_command_pool(p.pool, None) };
+        if let Some(beside) = &p.beside {
+            lgx_vk::queues::forget(beside.pool);
+            // SAFETY: as above; its queue was waited for too.
+            unsafe { host.dev.raw.destroy_command_pool(beside.pool, None) };
+        }
     }
 }
 
@@ -593,6 +702,15 @@ mod tests {
             3
         }
         fn generate(&mut self, _: *mut std::ffi::c_void, _: &between::Textures, _: &between::Told, _: &[f32], _: bool) -> Result<(), String> {
+            Ok(())
+        }
+        fn runs_beside(&self) -> bool {
+            true
+        }
+        fn keep(&mut self, _: *mut std::ffi::c_void, _: &between::Textures, _: &between::Told, _: &[f32], _: bool) -> Result<(), String> {
+            Ok(())
+        }
+        fn make(&mut self, _: *mut std::ffi::c_void, _: &[crate::rec::foreign::Viewed]) -> Result<(), String> {
             Ok(())
         }
     }

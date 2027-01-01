@@ -90,7 +90,11 @@ impl Own {
         let aspect = if depth { vk::ImageAspectFlags::DEPTH } else { vk::ImageAspectFlags::COLOR };
         let mut own = Own { dev: dev.clone(), image: vk::Image::null(), memory: vk::DeviceMemory::null(), view: vk::ImageView::null(), format, extent, aspect };
         let size = vk::Extent3D { width: extent[0], height: extent[1], depth: 1 };
-        let ci = vk::ImageCreateInfo::default().image_type(vk::ImageType::TYPE_2D).format(format).extent(size).mip_levels(1).array_layers(1).samples(vk::SampleCountFlags::TYPE_1).usage(usage);
+        let mut ci = vk::ImageCreateInfo::default().image_type(vk::ImageType::TYPE_2D).format(format).extent(size).mip_levels(1).array_layers(1).samples(vk::SampleCountFlags::TYPE_1).usage(usage);
+        let families: Vec<u32> = std::iter::once(dev.gfx.family).chain(dev.makes.as_ref().map(|q| q.family)).collect();
+        if families.len() > 1 {
+            ci = ci.sharing_mode(vk::SharingMode::CONCURRENT).queue_family_indices(&families);
+        }
         // SAFETY: a live device; what was made before a failure goes with `own`.
         unsafe {
             own.image = d.create_image(&ci, None)?;
@@ -141,7 +145,12 @@ impl Keys {
         let mut keys = Keys { dev: dev.clone(), buffer: vk::Buffer::null(), memory: vk::DeviceMemory::null(), view: vk::BufferView::null() };
         // SAFETY: a live device; what was made before a failure goes with `keys`.
         unsafe {
-            keys.buffer = d.create_buffer(&vk::BufferCreateInfo::default().size(bytes).usage(vk::BufferUsageFlags::STORAGE_TEXEL_BUFFER), None)?;
+            let families: Vec<u32> = std::iter::once(dev.gfx.family).chain(dev.makes.as_ref().map(|q| q.family)).collect();
+            let mut ci = vk::BufferCreateInfo::default().size(bytes).usage(vk::BufferUsageFlags::STORAGE_TEXEL_BUFFER);
+            if families.len() > 1 {
+                ci = ci.sharing_mode(vk::SharingMode::CONCURRENT).queue_family_indices(&families);
+            }
+            keys.buffer = d.create_buffer(&ci, None)?;
             let req = d.get_buffer_memory_requirements(keys.buffer);
             let ty = dev.mem_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL).ok_or(lgx_vk::Error::NoMemoryType)?;
             let info = vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(ty);
@@ -182,8 +191,10 @@ pub struct Engine {
     levels: Vec<Own>,
     keys: Keys,
     constants: HostBuffer,
-    /// The picture, the depth and the motion vectors of the frame before.
-    before: Option<[Own; 3]>,
+    /// The picture, the depth and the motion vectors of the frame before; with the passes on a queue beside the title's,
+    /// this one's too, at `at`.
+    kept: Vec<[Own; 3]>,
+    at: usize,
     /// Frames recorded so far.
     frames: u64,
     /// The passes' own textures, and those of the frame before, are in their layout.
@@ -202,22 +213,26 @@ impl Engine {
         let levels = levels.iter().map(level).collect::<Result<_, _>>()?;
         let keys = Keys::new(dev, u64::from(keys) * 4).map_err(|e| format!("a buffer for the keys ({e})"))?;
         let constants = HostBuffer::new(dev, FRAMES * DISPATCHES * STEP, vk::BufferUsageFlags::UNIFORM_BUFFER, true).map_err(|e| format!("a buffer for the constants ({e})"))?;
-        Ok(Engine { dev: dev.clone(), dilated, levels, keys, constants, before: None, frames: 0, begun: [false; 2] })
+        Ok(Engine { dev: dev.clone(), dilated, levels, keys, constants, kept: Vec::new(), at: 0, frames: 0, begun: [false; 2] })
     }
 
     /// Whether what is kept of the frame before is like this one's; if not, there is none before, and the textures for it
-    /// are made anew.
-    pub fn follows(&mut self, given: &Given) -> Result<bool, String> {
+    /// are made anew. `beside`: the passes run on a queue beside the title's ([`Engine::keep`], [`Engine::run`]).
+    pub fn follows(&mut self, given: &Given, beside: bool) -> Result<bool, String> {
         let now = [given.picture, given.depth, given.vectors].map(|v| &v.texture);
-        if self.before.as_ref().is_some_and(|b| b.iter().zip(now).all(|(own, t)| own.fits(t))) {
+        let frames = 1 + usize::from(beside);
+        if self.kept.len() == frames && self.kept[0].iter().zip(now).all(|(own, t)| own.fits(t)) {
             return Ok(true);
         }
-        if let Some(old) = self.before.take() {
+        let old = std::mem::take(&mut self.kept);
+        if !old.is_empty() {
             super::later(Box::new(move || drop(old)));
         }
-        let [a, b, c] = now.map(|t| Own::like(&self.dev, t).map_err(|e| format!("a texture for the frame before ({e})")));
-        self.before = Some([a?, b?, c?]);
-        self.begun[1] = false;
+        for _ in 0..frames {
+            let [a, b, c] = now.map(|t| Own::like(&self.dev, t).map_err(|e| format!("a texture for the frame before ({e})")));
+            self.kept.push([a?, b?, c?]);
+        }
+        (self.at, self.begun[1]) = (0, false);
         Ok(false)
     }
 
@@ -227,25 +242,98 @@ impl Engine {
     /// `commands`, a raw `VkCommandBuffer`, is recording outside a pass; what came before is visible to compute
     /// programs and copies; the textures live until the card is done with it.
     pub unsafe fn record(&mut self, commands: *mut std::ffi::c_void, given: &Given, works: &[Work]) -> Result<(), String> {
+        let cb = vk::CommandBuffer::from_raw(commands as u64);
+        let of = |v: &Viewed| vk::ImageView::from_raw(v.view);
+        self.begin_kept(cb)?;
+        // SAFETY: the caller's word.
+        unsafe {
+            self.passes(cb, 0, [given.picture, given.depth, given.vectors].map(of), given.outputs, works)?;
+            // (Read by the passes above until now.)
+            self.copy(cb, 0, given);
+        }
+        Ok(())
+    }
+
+    /// Keeps this frame, for [`Engine::run`] on the other queue. Behind [`Engine::follows`].
+    ///
+    /// # Safety
+    /// As [`Engine::record`]; the card is done with the last [`Engine::run`] by then.
+    pub unsafe fn keep(&mut self, commands: *mut std::ffi::c_void, given: &Given) -> Result<(), String> {
+        let cb = vk::CommandBuffer::from_raw(commands as u64);
+        self.begin_kept(cb)?;
+        self.at = (self.at + 1) % self.kept.len();
+        // SAFETY: the caller's word.
+        unsafe { self.copy(cb, self.at, given) };
+        Ok(())
+    }
+
+    /// Records `works`, from the frame last kept and the one before it, into `outputs`.
+    ///
+    /// # Safety
+    /// As [`Engine::record`]; the card is past [`Engine::keep`] when it begins.
+    pub unsafe fn run(&mut self, commands: *mut std::ffi::c_void, outputs: &[Viewed], works: &[Work]) -> Result<(), String> {
+        if self.kept.len() != 2 {
+            return Err("no frame was kept".to_owned());
+        }
+        let now = [0, 1, 2].map(|i: usize| self.kept[self.at][i].view);
+        // SAFETY: the caller's word.
+        unsafe { self.passes(vk::CommandBuffer::from_raw(commands as u64), 1 - self.at, now, outputs, works) }
+    }
+
+    /// The textures for the frames kept, in their layout.
+    fn begin_kept(&mut self, cb: vk::CommandBuffer) -> Result<(), String> {
+        if self.kept.is_empty() {
+            return Err("nothing to keep the frame in".to_owned());
+        }
+        if !std::mem::replace(&mut self.begun[1], true) {
+            self.kept.iter().flatten().for_each(|own| self.begin(cb, own));
+        }
+        Ok(())
+    }
+
+    fn begin(&self, cb: vk::CommandBuffer, own: &Own) {
+        use vk::{AccessFlags2 as A, ImageLayout as L, PipelineStageFlags2 as S};
+        let general = (L::GENERAL, S::ALL_COMMANDS, A::MEMORY_READ | A::MEMORY_WRITE);
+        lgx_vk::submit::image_barrier(&self.dev.raw, cb, own.image, own.aspect, (L::UNDEFINED, S::ALL_COMMANDS, A::NONE), general);
+    }
+
+    /// Copies the frame to the textures at `to`.
+    ///
+    /// # Safety
+    /// As [`Engine::record`].
+    unsafe fn copy(&self, cb: vk::CommandBuffer, to: usize, given: &Given) {
+        use vk::{AccessFlags2 as A, PipelineStageFlags2 as S};
+        let d = &self.dev.raw;
+        lgx_vk::submit::barrier(d, cb, S::COMPUTE_SHADER, A::SHADER_STORAGE_WRITE, S::ALL_TRANSFER, A::TRANSFER_READ | A::TRANSFER_WRITE);
+        for (own, from) in self.kept[to].iter().zip([given.picture, given.depth, given.vectors]) {
+            let layers = vk::ImageSubresourceLayers { aspect_mask: own.aspect, mip_level: 0, base_array_layer: 0, layer_count: 1 };
+            let extent = vk::Extent3D { width: own.extent[0], height: own.extent[1], depth: 1 };
+            let copy = vk::ImageCopy { src_subresource: layers, dst_subresource: layers, extent, ..Default::default() };
+            // SAFETY: the caller's word; two textures of one size and format.
+            unsafe { d.cmd_copy_image(cb, vk::Image::from_raw(from.texture.image), vk::ImageLayout::GENERAL, own.image, vk::ImageLayout::GENERAL, &[copy]) };
+        }
+    }
+
+    /// Records `works`, with the frame before at `before` of those kept, and `now`: this one's picture, depth and vectors.
+    ///
+    /// # Safety
+    /// As [`Engine::record`].
+    unsafe fn passes(&mut self, cb: vk::CommandBuffer, before: usize, now: [vk::ImageView; 3], outputs: &[Viewed], works: &[Work]) -> Result<(), String> {
         let programs = PROGRAMS.get().and_then(|p| p.as_ref().ok()).ok_or("no programs")?;
-        let before = self.before.as_ref().ok_or("nothing to keep the frame in")?;
-        if works.len() as u64 > DISPATCHES || works.iter().any(|w| w.picture >= given.outputs.len() || w.pass >= programs.pipes.len()) {
+        if works.len() as u64 > DISPATCHES || works.iter().any(|w| w.picture >= outputs.len() || w.pass >= programs.pipes.len()) {
             return Err("more passes or pictures than there is room for".to_owned());
         }
-        let (d, cb) = (&self.dev.raw, vk::CommandBuffer::from_raw(commands as u64));
         use vk::{AccessFlags2 as A, ImageLayout as L, PipelineStageFlags2 as S};
-        let anew = (L::UNDEFINED, S::ALL_COMMANDS, A::NONE);
-        let general = (L::GENERAL, S::ALL_COMMANDS, A::MEMORY_READ | A::MEMORY_WRITE);
-        let begun = std::mem::replace(&mut self.begun, [true; 2]);
-        let passes = std::iter::once(&self.dilated).chain(&self.levels).filter(|_| !begun[0]);
-        for own in passes.chain(before.iter().filter(|_| !begun[1])) {
-            lgx_vk::submit::image_barrier(d, cb, own.image, own.aspect, anew, general);
+        if !std::mem::replace(&mut self.begun[0], true) {
+            std::iter::once(&self.dilated).chain(&self.levels).for_each(|own| self.begin(cb, own));
         }
+        let (d, before) = (&self.dev.raw, &self.kept[before]);
         let first = self.frames % FRAMES * DISPATCHES;
         self.frames += 1;
         let image = |view| vk::DescriptorImageInfo::default().image_view(view).image_layout(L::GENERAL);
         let of = |v: &Viewed| vk::ImageView::from_raw(v.view);
-        let read = [before[0].view, of(given.picture), of(given.depth), of(given.vectors), before[1].view, before[2].view, of(given.picture)].map(|v| [image(v)]);
+        let [picture, depth, vectors] = now;
+        let read = [before[0].view, picture, depth, vectors, before[1].view, before[2].view, picture].map(|v| [image(v)]);
         let dilated = [image(self.dilated.view)];
         let levels: Vec<_> = self.levels.iter().map(|l| image(l.view)).collect();
         let keys = [self.keys.view];
@@ -259,7 +347,7 @@ impl Engine {
                 self.constants.ptr.add(at as usize).cast::<[u32; CONSTANTS / 4]>().write(*work.constants);
                 let constants = [vk::DescriptorBufferInfo { buffer: self.constants.buffer, offset: at, range: CONSTANTS as u64 }];
                 let write = |at, ty| vk::WriteDescriptorSet::default().dst_binding(at).descriptor_type(ty);
-                let output = [image(of(&given.outputs[work.picture]))];
+                let output = [image(of(&outputs[work.picture]))];
                 let mut writes = vec![write(0, vk::DescriptorType::UNIFORM_BUFFER).buffer_info(&constants)];
                 if bound.replace(work.picture) != Some(work.picture) {
                     writes.extend(read.iter().zip(READ..).map(|(r, at)| write(at, vk::DescriptorType::SAMPLED_IMAGE).image_info(r)));
@@ -270,14 +358,6 @@ impl Engine {
                 programs.push.cmd_push_descriptor_set(cb, vk::PipelineBindPoint::COMPUTE, programs.layout, 0, &writes);
                 d.cmd_dispatch(cb, work.groups[0], work.groups[1], 1);
                 lgx_vk::submit::barrier(d, cb, written.0, written.1, S::COMPUTE_SHADER, A::SHADER_STORAGE_READ | A::SHADER_STORAGE_WRITE);
-            }
-            // (Read by the passes above until now.)
-            lgx_vk::submit::barrier(d, cb, S::COMPUTE_SHADER, A::SHADER_STORAGE_WRITE, S::ALL_TRANSFER, A::TRANSFER_READ | A::TRANSFER_WRITE);
-            for (own, from) in before.iter().zip([given.picture, given.depth, given.vectors]) {
-                let layers = vk::ImageSubresourceLayers { aspect_mask: own.aspect, mip_level: 0, base_array_layer: 0, layer_count: 1 };
-                let extent = vk::Extent3D { width: own.extent[0], height: own.extent[1], depth: 1 };
-                let copy = vk::ImageCopy { src_subresource: layers, dst_subresource: layers, extent, ..Default::default() };
-                d.cmd_copy_image(cb, vk::Image::from_raw(from.texture.image), L::GENERAL, own.image, L::GENERAL, &[copy]);
             }
         }
         Ok(())

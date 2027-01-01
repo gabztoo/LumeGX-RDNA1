@@ -130,6 +130,8 @@ pub struct Device {
     /// A queue of its own for showing pictures in their time ([`crate::present::Screen`]), which waits for none of the title's
     /// work; of the family for compute alone, where that has one to spare.
     pub shows: Option<Queue>,
+    /// Another of that family, where it has one left: pictures between the title's are made there beside its drawing.
+    pub makes: Option<Queue>,
     /// A transfer-only queue, when the card has one.
     pub transfer: Option<Queue>,
     pub db: ash::ext::descriptor_buffer::Device,
@@ -536,14 +538,16 @@ impl Device {
             // (Behind the title's own, where that has one of them.)
             let shows_at = u32::from(compute_family.is_some());
             let shows_family = apart_family.filter(|&f| fams[f as usize].queue_count > shows_at);
-            let prio = [1.0f32; 2];
+            let makes_at = shows_at + 1;
+            let makes_family = shows_family.filter(|&f| fams[f as usize].queue_count > makes_at);
+            let prio = [1.0f32; 3];
             let gfx_prio = &prio[..1];
             let mut qci = vec![vk::DeviceQueueCreateInfo::default().queue_family_index(gfx_family).queue_priorities(gfx_prio)];
             if let Some(x) = xfer_family {
                 qci.push(vk::DeviceQueueCreateInfo::default().queue_family_index(x).queue_priorities(gfx_prio));
             }
             if let Some(c) = compute_family.or(shows_family) {
-                let count = usize::from(compute_family.is_some()) + usize::from(shows_family.is_some());
+                let count = usize::from(compute_family.is_some()) + usize::from(shows_family.is_some()) + usize::from(makes_family.is_some());
                 qci.push(vk::DeviceQueueCreateInfo::default().queue_family_index(c).queue_priorities(&prio[..count]));
             }
             let mut dci = vk::DeviceCreateInfo::default().queue_create_infos(&qci).enabled_extension_names(&exts);
@@ -660,6 +664,7 @@ impl Device {
                 gfx: Queue { family: gfx_family, raw: Mutex::new(raw.get_device_queue(gfx_family, 0)) },
                 compute,
                 shows: shows_family.map(|f| Queue { family: f, raw: Mutex::new(raw.get_device_queue(f, shows_at)) }),
+                makes: makes_family.map(|f| Queue { family: f, raw: Mutex::new(raw.get_device_queue(f, makes_at)) }),
                 transfer,
                 db: ash::ext::descriptor_buffer::Device::new(&instance, &raw),
                 emh: ash::ext::external_memory_host::Device::new(&instance, &raw),
@@ -734,7 +739,7 @@ impl Device {
 
     /// Waits for the queues to drain (tests, teardown).
     pub fn wait_idle(&self) {
-        for q in std::iter::once(&self.gfx).chain(&self.compute).chain(&self.shows) {
+        for q in std::iter::once(&self.gfx).chain(&self.compute).chain(&self.makes).chain(&self.shows) {
             let q = q.raw.lock().unwrap();
             // SAFETY: a live queue, held.
             unsafe {

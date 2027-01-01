@@ -49,17 +49,20 @@ fn half(v: f32) -> u16 {
 fn a_disc_stands_halfway_in_the_picture_between() {
     ffx::on_vulkan(ffx::Vulkan { device: foreign::device, record: |_, _, _| Err("no list"), later: foreign::later, upscaled: |_, _, _| () });
     println!("{} on {}", fsrfg_vulkan::prepare(&std::env::var("LGX_FSR_FG").expect("LGX_FSR_FG")).expect("the library"), lgx_gpu::host::vk().expect("a card").dev.caps.name);
-    a_disc_crosses(Kind::Fsr, &[0.5]);
+    a_disc_crosses(Kind::Fsr, &[0.5], false);
 }
 
 #[test]
 #[ignore = "needs a Vulkan card"]
 fn mvfgs_discs_stand_at_their_moments() {
-    a_disc_crosses(Kind::Mvfg, &[0.5]);
-    a_disc_crosses(Kind::Mvfg, &[0.25, 0.5, 0.75]);
+    for beside in [false, true] {
+        a_disc_crosses(Kind::Mvfg, &[0.5], beside);
+        a_disc_crosses(Kind::Mvfg, &[0.25, 0.5, 0.75], beside);
+    }
 }
 
-fn a_disc_crosses(kind: Kind, moments: &[f32]) {
+/// `beside`: the pictures are made on the queue beside the title's, each frame's while the next is drawn.
+fn a_disc_crosses(kind: Kind, moments: &[f32], beside: bool) {
     let host = lgx_gpu::host::vk().expect("a card");
     let (dev, d) = (&host.dev, &host.dev.raw);
     // SAFETY: plain Vulkan on the card's own device, one submission at a time, each waited for.
@@ -67,6 +70,8 @@ fn a_disc_crosses(kind: Kind, moments: &[f32]) {
         let props = dev.instance.get_physical_device_memory_properties(dev.pd);
         let image = |format, [width, height]: [u32; 2], usage| {
             let ci = vk::ImageCreateInfo::default().image_type(vk::ImageType::TYPE_2D).format(format).extent(vk::Extent3D { width, height, depth: 1 }).mip_levels(1).array_layers(1);
+            let families: Vec<u32> = std::iter::once(dev.gfx.family).chain(dev.makes.as_ref().map(|q| q.family)).collect();
+            let ci = if families.len() > 1 { ci.sharing_mode(vk::SharingMode::CONCURRENT).queue_family_indices(&families) } else { ci };
             let image = d.create_image(&ci.samples(vk::SampleCountFlags::TYPE_1).usage(usage | vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC), None).unwrap();
             let req = d.get_image_memory_requirements(image);
             let ty = (0..props.memory_type_count).find(|&i| req.memory_type_bits >> i & 1 != 0 && props.memory_types[i as usize].property_flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)).unwrap();
@@ -109,6 +114,14 @@ fn a_disc_crosses(kind: Kind, moments: &[f32]) {
         let told: lgx_gpu::obj::present::between::Told = std::sync::Arc::new(told);
         let mut generator = upscale::make(kind, &shown.1.texture, &told).expect("the generator");
         println!("made in {} ms", started.elapsed().as_millis());
+        let other = beside.then(|| {
+            let queue = dev.makes.as_ref().expect("a queue beside the title's");
+            let pool = d.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(queue.family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None).unwrap();
+            let cb = d.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1)).unwrap()[0];
+            lgx_vk::queues::own(pool, cb);
+            (queue, cb, d.create_semaphore(&vk::SemaphoreCreateInfo::default(), None).unwrap())
+        });
+        assert!(!beside || generator.runs_beside());
         let textures = Textures { depth: depth.1, vectors: vectors.1, picture: shown.1, outputs: outputs.iter().map(|o| o.1).collect(), apart: false };
 
         const GENERAL: vk::ImageLayout = vk::ImageLayout::GENERAL;
@@ -147,15 +160,33 @@ fn a_disc_crosses(kind: Kind, moments: &[f32]) {
             }
             all(cb);
             d.cmd_write_timestamp(cb, vk::PipelineStageFlags::BOTTOM_OF_PIPE, times, 0);
-            generator.generate(cb.as_raw() as *mut _, &textures, &told, moments, frame == 0).unwrap_or_else(|e| panic!("frame {frame}: {e}"));
+            if let Some((_, other, _)) = other {
+                generator.keep(cb.as_raw() as *mut _, &textures, &told, moments, frame == 0).unwrap();
+                d.begin_command_buffer(other, &vk::CommandBufferBeginInfo::default()).unwrap();
+                generator.make(other.as_raw() as *mut _, &textures.outputs).unwrap_or_else(|e| panic!("frame {frame}: {e}"));
+                all(other);
+                for (output, back) in outputs.iter().zip(&backs) {
+                    d.cmd_copy_image_to_buffer(other, output.0, GENERAL, back.buffer, &[whole(colour, DISPLAY)]);
+                }
+                all(other);
+                d.end_command_buffer(other).unwrap();
+            } else {
+                generator.generate(cb.as_raw() as *mut _, &textures, &told, moments, frame == 0).unwrap_or_else(|e| panic!("frame {frame}: {e}"));
+            }
             all(cb);
             d.cmd_write_timestamp(cb, vk::PipelineStageFlags::BOTTOM_OF_PIPE, times, 1);
-            for (output, back) in outputs.iter().zip(&backs) {
+            for (output, back) in outputs.iter().zip(&backs).filter(|_| !beside) {
                 d.cmd_copy_image_to_buffer(cb, output.0, GENERAL, back.buffer, &[whole(colour, DISPLAY)]);
             }
             all(cb);
             d.end_command_buffer(cb).unwrap();
-            d.queue_submit(*dev.gfx.raw.lock().unwrap(), &[vk::SubmitInfo::default().command_buffers(&[cb])], fence).unwrap();
+            if let Some((queue, other, kept)) = &other {
+                let (kept, stages) = ([*kept], [vk::PipelineStageFlags::ALL_COMMANDS]);
+                d.queue_submit(*dev.gfx.raw.lock().unwrap(), &[vk::SubmitInfo::default().command_buffers(&[cb]).signal_semaphores(&kept)], vk::Fence::null()).unwrap();
+                d.queue_submit(*queue.raw.lock().unwrap(), &[vk::SubmitInfo::default().command_buffers(&[*other]).wait_semaphores(&kept).wait_dst_stage_mask(&stages)], fence).unwrap();
+            } else {
+                d.queue_submit(*dev.gfx.raw.lock().unwrap(), &[vk::SubmitInfo::default().command_buffers(&[cb])], fence).unwrap();
+            }
             d.wait_for_fences(&[fence], true, 5_000_000_000).expect("the card is done");
             d.reset_fences(&[fence]).unwrap();
             let mut at = [0u64; 2];
@@ -167,7 +198,7 @@ fn a_disc_crosses(kind: Kind, moments: &[f32]) {
         // The time with the card busy: between frames that far apart its clock drops. (Of the same frame again, whose vectors
         // are as they were: the work is the same. What came out above is already copied.)
         let mut busy_ms = Vec::new();
-        for _ in 0..BUSY {
+        for _ in 0..if beside { 0 } else { BUSY } {
             d.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default()).unwrap();
             d.cmd_reset_query_pool(cb, times, 0, 2);
             for i in 0..BUSY {
@@ -188,7 +219,8 @@ fn a_disc_crosses(kind: Kind, moments: &[f32]) {
             busy_ms.push((at[1] - at[0]) as f64 * tick / 1e6);
         }
         busy_ms.sort_by(f64::total_cmp);
-        println!("{} pictures to a frame: card {:.2} ms busy, {:.2} ms with pauses", moments.len(), busy_ms[busy_ms.len() / 2], { card_ms.sort_by(f64::total_cmp); card_ms[card_ms.len() / 2] });
+        let busy = busy_ms.get(busy_ms.len() / 2).copied().unwrap_or(f64::NAN);
+        println!("{} pictures to a frame, beside the title's work: {beside}; on the title's queue {busy:.2} ms busy, {:.2} ms with pauses", moments.len(), { card_ms.sort_by(f64::total_cmp); card_ms[card_ms.len() / 2] });
 
         for (&moment, back) in moments.iter().zip(&backs) {
             if let Some(to) = std::env::var_os("LGX_FSR_KEEP") {

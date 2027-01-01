@@ -44,6 +44,8 @@ pub struct Swapchain {
     next: usize,
     /// Images beside the usual ones ([`Swapchain::hold_more`]).
     more: u32,
+    /// The format taken first, where the surface offers it.
+    like: Option<vk::Format>,
 }
 
 /// A picture in card memory, of a swapchain's format and size ([`Swapchain::picture`]), drawn now and shown later.
@@ -52,8 +54,8 @@ pub struct Picture {
     pub image: vk::Image,
     memory: vk::DeviceMemory,
     pub view: vk::ImageView,
-    format: vk::Format,
-    extent: vk::Extent2D,
+    pub format: vk::Format,
+    pub extent: vk::Extent2D,
 }
 
 impl Drop for Picture {
@@ -202,15 +204,16 @@ impl Swapchain {
             acquired: Vec::new(),
             rendered: Vec::new(),
             next: 0,
-            more: 0,
+            more: 0, like: None,
         };
         s.recreate(size)?;
         Ok(s)
     }
 
     /// Made again with `more` images beside the usual ones.
-    pub fn hold_more(&mut self, more: u32, size: (u32, u32)) -> Result<()> {
+    pub fn hold_more(&mut self, more: u32, like: Option<vk::Format>, size: (u32, u32)) -> Result<()> {
         self.more = more;
+        self.like = like;
         self.recreate(size)
     }
 
@@ -223,7 +226,7 @@ impl Swapchain {
             let caps = si.get_physical_device_surface_capabilities(dev.pd, self.surface)?;
             let formats = si.get_physical_device_surface_formats(dev.pd, self.surface)?;
             let modes = si.get_physical_device_surface_present_modes(dev.pd, self.surface)?;
-            self.format = surface_format(&formats, self.want_hdr);
+            self.format = surface_format(&formats, self.want_hdr, self.like);
             self.extent = if caps.current_extent.width != u32::MAX {
                 caps.current_extent
             } else {
@@ -349,7 +352,11 @@ impl Swapchain {
         let (format, extent) = (self.format.format, self.extent);
         let mut made = Picture { dev: dev.clone(), image: vk::Image::null(), memory: vk::DeviceMemory::null(), view: vk::ImageView::null(), format, extent };
         let families: Vec<u32> = std::iter::once(dev.gfx.family).chain(dev.shows.as_ref().map(|q| q.family)).collect();
-        let usage = vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC;
+        let mut usage = vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC;
+        if format == vk::Format::R8G8B8A8_UNORM {
+            // (Programs write it too: every card's storage format.)
+            usage |= vk::ImageUsageFlags::STORAGE;
+        }
         let size = vk::Extent3D { width: extent.width, height: extent.height, depth: 1 };
         let mut ci = vk::ImageCreateInfo::default().image_type(vk::ImageType::TYPE_2D).format(format).extent(size).mip_levels(1).array_layers(1).samples(vk::SampleCountFlags::TYPE_1).usage(usage);
         if families.len() > 1 {
@@ -428,10 +435,11 @@ impl Drop for Swapchain {
     }
 }
 
-fn surface_format(formats: &[vk::SurfaceFormatKHR], hdr: bool) -> vk::SurfaceFormatKHR {
+fn surface_format(formats: &[vk::SurfaceFormatKHR], hdr: bool, like: Option<vk::Format>) -> vk::SurfaceFormatKHR {
     let sdr = |f: &&vk::SurfaceFormatKHR| f.color_space == vk::ColorSpaceKHR::SRGB_NONLINEAR;
     (hdr && formats.contains(&HDR10))
         .then_some(HDR10)
+        .or_else(|| formats.iter().filter(sdr).copied().find(|f| Some(f.format) == like))
         .or_else(|| formats.iter().filter(sdr).copied().find(|f| f.format == vk::Format::B8G8R8A8_UNORM))
         .or_else(|| formats.iter().filter(sdr).copied().find(|f| f.format == vk::Format::R8G8B8A8_UNORM))
         .unwrap_or(formats[0])
@@ -442,9 +450,11 @@ fn hdr10_is_taken_only_when_wanted_and_offered() {
     let srgb = |format| vk::SurfaceFormatKHR { format, color_space: vk::ColorSpaceKHR::SRGB_NONLINEAR };
     let sdr = [srgb(vk::Format::B8G8R8A8_UNORM), srgb(vk::Format::R8G8B8A8_UNORM)];
     let both = [sdr[0], sdr[1], HDR10];
-    assert_eq!(surface_format(&both, true), HDR10);
-    assert_eq!(surface_format(&both, false), sdr[0]);
-    assert_eq!(surface_format(&sdr, true), sdr[0]);
+    let rgba = Some(vk::Format::R8G8B8A8_UNORM);
+    assert_eq!(surface_format(&both, true, rgba), HDR10);
+    assert_eq!(surface_format(&both, false, None), sdr[0]);
+    assert_eq!(surface_format(&sdr, true, None), sdr[0]);
+    assert_eq!(surface_format(&sdr, false, rgba), sdr[1]);
 }
 
 /// With synchronized display and a slow compositor, allow replacing a pending image without tearing.

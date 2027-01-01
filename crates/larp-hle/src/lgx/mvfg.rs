@@ -1,9 +1,9 @@
 //! MVFG on the Vulkan layer: the passes of `larp_gpu::mvfg_vulkan`, run by `lgx_gpu::rec::foreign::mvfg` in the present.
 
 use larp_gpu::fsrfg_vulkan as fsr;
-use larp_gpu::mvfg_vulkan::{PROGRAMS, Plan};
+use larp_gpu::mvfg_vulkan::{self, PROGRAMS, Plan};
 use lgx_gpu::obj::present::between;
-use lgx_gpu::rec::foreign::Texture;
+use lgx_gpu::rec::foreign::{Texture, Viewed};
 use lgx_gpu::rec::foreign::mvfg::{Engine, Given, Work};
 
 /// The most pictures between two of the title's (4x).
@@ -18,13 +18,19 @@ pub fn make(picture: &Texture, told: &between::Told) -> Result<Box<dyn between::
     let sizes = plan.sizes();
     let engine = Engine::make(dev, &PROGRAMS, &sizes.levels, sizes.keys)?;
     tracing::info!(ms = started.elapsed().as_millis() as u64, picture = ?picture.extent, render = ?told.render, "MVFG frame generation: made for Vulkan");
-    Ok(Box::new(Ours { format: picture.format, plan, engine }))
+    Ok(Box::new(Ours { format: picture.format, plan, engine, kept: Vec::new() }))
 }
 
 struct Ours {
     format: i32,
     plan: Plan,
     engine: Engine,
+    /// What the frame last kept is to go through.
+    kept: Vec<mvfg_vulkan::Work>,
+}
+
+fn works(all: &[mvfg_vulkan::Work]) -> Vec<Work<'_>> {
+    all.iter().map(|w| Work { pass: w.pass, picture: w.picture, constants: &w.constants, groups: w.groups }).collect()
 }
 
 impl between::Generator for Ours {
@@ -39,11 +45,28 @@ impl between::Generator for Ours {
     fn generate(&mut self, commands: *mut std::ffi::c_void, t: &between::Textures, told: &between::Told, moments: &[f32], reset: bool) -> Result<(), String> {
         let told = told.downcast_ref::<fsr::Told>().ok_or("the frame's values are not the upscaler's")?;
         let given = Given { depth: &t.depth, vectors: &t.vectors, picture: &t.picture, outputs: &t.outputs };
-        let follows = self.engine.follows(&given)?;
-        let works = self.plan.frame(told, moments, t.apart, reset || !follows);
-        let works: Vec<_> = works.iter().map(|w| Work { pass: w.pass, picture: w.picture, constants: &w.constants, groups: w.groups }).collect();
+        let follows = self.engine.follows(&given, false)?;
+        let all = self.plan.frame(told, moments, t.apart, reset || !follows);
         // SAFETY: the present's recording command buffer, outside a pass and between full barriers; the layer keeps the
         // textures until the card is done with it.
-        unsafe { self.engine.record(commands, &given, &works) }
+        unsafe { self.engine.record(commands, &given, &works(&all)) }
+    }
+
+    fn runs_beside(&self) -> bool {
+        true
+    }
+
+    fn keep(&mut self, commands: *mut std::ffi::c_void, t: &between::Textures, told: &between::Told, moments: &[f32], reset: bool) -> Result<(), String> {
+        let told = told.downcast_ref::<fsr::Told>().ok_or("the frame's values are not the upscaler's")?;
+        let given = Given { depth: &t.depth, vectors: &t.vectors, picture: &t.picture, outputs: &[] };
+        let follows = self.engine.follows(&given, true)?;
+        self.kept = self.plan.frame(told, moments, t.apart, reset || !follows);
+        // SAFETY: as in `generate`; the present waits for what was last sent to the other queue.
+        unsafe { self.engine.keep(commands, &given) }
+    }
+
+    fn make(&mut self, commands: *mut std::ffi::c_void, outputs: &[Viewed]) -> Result<(), String> {
+        // SAFETY: as in `generate`, on the other queue, behind the present that kept the frame.
+        unsafe { self.engine.run(commands, outputs, &works(&self.kept)) }
     }
 }
