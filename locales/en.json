@@ -684,6 +684,7 @@
     "look.note.small_card.frame_generation": "This card has less than 7 GB of VRAM. If it fills up, turn off frame generation to free memory.",
     "look.note.small_card.upscaler": "This card has less than 7 GB of memory. Native from 1080p on, and Quality from 1440p on, take more of it than frame generation does.",
     "look.slider.steps_need_mvfg": "Steps such as 1.2x need MVFG: turn this on, then set “{0}” to MVFG.",
+    "look.note.idle": "Not in use while {0} is {1}.",
     "look.note.upscaler_back": "The upscaler is on again: frame generation needs one.",
     "look.value.game": "Game default",
     "look.value.dlss_or_fsr": "Auto (DLSS or FSR)",

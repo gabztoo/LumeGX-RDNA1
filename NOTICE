@@ -75,6 +75,13 @@ The inverse transform of the game's XMA sound with AVX2
 contributors, GPL-3.0-or-later: the approach is theirs, and the loop over the
 four lanes matches theirs nearly line for line.
 
+The LumeGX row of the game's pause menu and the page it opens in the game's
+own Settings screen (crates/larp-hle/src/pauserow.rs and pausepage.rs) follow
+PengVIn (https://git.gtahub.st/joshdude/PengVIn, commit 868b0c8,
+apps/pengvin/src/pengvin_menu), GPL-3.0: where the game's menus are hooked is
+theirs, and the layout of a setting item and the search for the row a widget
+shows follow theirs closely. What the page shows was written for LumeGX.
+
 The second sharpening pass (crates/larp-gpu/src/sharpen_more.hlsl) follows the
 Robust Contrast Adaptive Sharpening of AMD's FidelityFX FSR 1, Copyright (c)
 2021 Advanced Micro Devices, Inc., under the same license.

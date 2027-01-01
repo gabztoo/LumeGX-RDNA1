@@ -684,6 +684,7 @@
     "look.note.small_card.frame_generation": "Diese Karte hat weniger als 7 GB VRAM. Wird er knapp, schalte die Bildgenerierung aus, um Speicher freizugeben.",
     "look.note.small_card.upscaler": "Diese Karte hat weniger als 7 GB Speicher. Nativ ab 1080p und Qualität ab 1440p belegen davon mehr als die Bildgenerierung.",
     "look.slider.steps_need_mvfg": "Stufen wie 1.2x brauchen MVFG: dies einschalten, dann „{0}“ auf MVFG stellen.",
+    "look.note.idle": "Ohne Wirkung, solange {0} auf {1} steht.",
     "look.note.upscaler_back": "Der Upscaler ist wieder an: Die Bildgenerierung braucht einen.",
     "look.value.game": "Spielstandard",
     "look.value.dlss_or_fsr": "Auto (DLSS oder FSR)",

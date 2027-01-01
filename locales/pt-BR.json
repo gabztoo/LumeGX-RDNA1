@@ -684,6 +684,7 @@
     "look.note.small_card.frame_generation": "Esta placa tem menos de 7 GB de VRAM. Se faltar memória, desative a geração de quadros para liberar espaço.",
     "look.note.small_card.upscaler": "Esta placa tem menos de 7 GB de memória. Nativo a partir de 1080p e Qualidade a partir de 1440p ocupam mais do que a geração de quadros.",
     "look.slider.steps_need_mvfg": "Passos como 1.2x precisam do MVFG: ligue isto e ponha “{0}” em MVFG.",
+    "look.note.idle": "Sem uso enquanto {0} estiver em {1}.",
     "look.note.upscaler_back": "O upscaler está ligado de novo: a geração de quadros precisa dele.",
     "look.value.game": "Padrão do jogo",
     "look.value.dlss_or_fsr": "Automático (DLSS ou FSR)",

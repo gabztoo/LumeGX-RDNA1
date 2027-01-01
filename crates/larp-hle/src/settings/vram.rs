@@ -293,6 +293,18 @@ fn seconds() -> f64 {
 /// Option `o` goes from what it has to `to` in this run.
 pub(super) fn changed(s: &State, o: usize, to: Pick, reset: bool) {
     let opt = &s.opts[o];
+    // Changed with the menu closed (on the title's own page, `crate::pausepage`): the memory is looked at
+    // while the menu is open only, so no measurement is begun, and none is said to have failed.
+    if !super::menu_open() {
+        let mut v = vram();
+        v.looks.clear();
+        v.run = None;
+        if v.dropped == Some(opt.def.key) {
+            v.dropped = None;
+        }
+        v.was_reset |= reset;
+        return;
+    }
     let c = Change { context: context(s, opt.def.key), key: opt.def.key, from: name(opt, opt.wanted), to: name(opt, to), reset };
     vram().change(c, seconds());
 }

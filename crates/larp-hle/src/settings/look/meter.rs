@@ -504,7 +504,90 @@ impl Impacts {
             arrow(c, geo, x, mid, than);
         }
     }
+
+    /// The meter of the row picked in words, for a page that has only text (`crate::pausepage`): lines of parts,
+    /// each with how it reads. The rating's title with what it loads; its bars and word with how the value
+    /// compares with the default; then what players' logs and this PC's own measure say. As [`Self::draw_meter`]
+    /// shows them.
+    pub(super) fn words(&self) -> Vec<Vec<(Tone, String)>> {
+        let Some(m) = &self.picked else { return Vec::new() };
+        let mut out = Vec::new();
+        let rating = match m.impact.weight {
+            Weight::Unmeasured | Weight::None => None,
+            Weight::Low => Some("look.impact.low"),
+            Weight::Medium => Some("look.impact.medium"),
+            Weight::High => Some("look.impact.high"),
+        };
+        if let Some(rating) = rating {
+            let mut title = t("look.impact.title").to_owned();
+            for load in m.impact.loads {
+                title.push_str(" · ");
+                title.push_str(load);
+            }
+            out.push(vec![(Tone::Quiet, title)]);
+            let bars = m.impact.weight.bars().min(3);
+            let mut line = vec![(Tone::Accent, vec![BAR; bars].join(" "))];
+            if bars < 3 {
+                line.push((Tone::Off, format!(" {}", vec![BAR; 3 - bars].join(" "))));
+            }
+            line.push((Tone::Strong, format!("  {}", t(rating))));
+            if let Some(than) = m.values.get(m.now).copied().flatten() {
+                let (tone, text) = match than {
+                    Ordering::Less => (Tone::Lighter, format!("↓ {}", t("look.impact.lighter"))),
+                    Ordering::Greater => (Tone::Heavier, format!("↑ {}", t("look.impact.heavier"))),
+                    Ordering::Equal => (Tone::Quiet, t("look.impact.same").to_owned()),
+                };
+                line.push((tone, format!("   {text}")));
+            }
+            out.push(line);
+        }
+        if let Some(text) = &m.memory.logged {
+            out.push(vec![(Tone::Quiet, text.clone())]);
+        }
+        match m.memory.totals.get(m.now).and_then(Option::as_ref) {
+            Some(mb) => out.push(vec![(Tone::Plain, larp_core::i18n::format("look.vram.total", &[mb]))]),
+            // (Of the memory only what is known: none is measured on that page, where a change waits for the
+            // page to be left, so nothing there is being measured or is to be tried again.)
+            None => out.extend(m.memory.line.filter(|&key| key == "look.vram.known").map(|key| vec![(Tone::Quiet, t(key).to_owned())])),
+        }
+        out
+    }
+
+    /// The heads of what [`Self::figure_words`] says beside the values: the card's time, its memory, or both.
+    pub(super) fn figure_heads(&self) -> Option<String> {
+        let figures = || self.picked.iter().flat_map(|m| m.memory.figures.iter().flatten());
+        let gpu = figures().any(|cost| cost.gpu.is_some()).then(|| t("look.impact.gpu"));
+        let vram = figures().any(|cost| cost.vram.is_some()).then_some("VRAM");
+        let heads: Vec<&str> = gpu.into_iter().chain(vram).collect();
+        (!heads.is_empty()).then(|| heads.join(" · "))
+    }
+
+    /// Beside value `value` of the help's list, in words: what it takes more or less of the card's time and of
+    /// its memory than the value the option has ([`Self::draw_figure`]), or where no value has a figure, which
+    /// way it goes from the default ([`Self::draw_value`]).
+    pub(super) fn figure_words(&self, value: usize) -> Vec<(Tone, String)> {
+        let Some(m) = &self.picked else { return Vec::new() };
+        let tone = |than: Ordering| match than {
+            Ordering::Less => Tone::Lighter,
+            Ordering::Greater => Tone::Heavier,
+            Ordering::Equal => Tone::Quiet,
+        };
+        if m.memory.figures.iter().all(Option::is_none) {
+            return match m.values.get(value).copied().flatten() {
+                Some(Ordering::Less) => vec![(Tone::Lighter, "↓".to_owned())],
+                Some(Ordering::Greater) => vec![(Tone::Heavier, "↑".to_owned())],
+                _ => Vec::new(),
+            };
+        }
+        let Some(cost) = m.memory.figures.get(value).and_then(Option::as_ref) else { return Vec::new() };
+        let gpu = cost.gpu.iter().map(|text| (if text.starts_with('−') { Tone::Lighter } else { Tone::Heavier }, text.clone()));
+        let vram = cost.vram.iter().map(|text| (tone(cost.memory_order), text.clone()));
+        gpu.chain(vram).collect()
+    }
 }
+
+/// A bar of the meter in words.
+const BAR: &str = "—";
 
 #[derive(Clone, Copy)]
 pub(super) struct Columns {
@@ -772,6 +855,30 @@ mod tests {
         let m = with_logs(&s, opt, own, true, true, false);
         assert_eq!(m.totals[at].as_deref(), Some("+165 MB"));
         assert!(!m.logged.unwrap().contains("MB"));
+    }
+
+    #[test]
+    fn the_meter_in_words_says_what_the_meter_draws() {
+        let _one = RATES.lock().unwrap_or_else(|e| e.into_inner());
+        larp_core::i18n::initialize(Some("en"));
+        let key = "local_shadow_quality";
+        let mut s = on(picked(key, None, "small"), "1920x1080");
+        let opt = s.opts.iter_mut().find(|o| o.def.key == key).unwrap();
+        opt.title = Some(opt.def.choices.iter().find(|c| c.text == "low").unwrap().value);
+        let impact = sample_view(&s, key).impact;
+        let words = impact.words();
+        // Its title with what it loads, then three bars and the rating's word.
+        assert_eq!(words[0][0].0, Tone::Quiet);
+        assert!(words[0][0].1.starts_with(t("look.impact.title")), "{:?}", words[0]);
+        let bars: String = words[1].iter().filter(|part| matches!(part.0, Tone::Accent | Tone::Off)).map(|part| part.1.as_str()).collect();
+        assert_eq!(bars.matches(BAR).count(), 3, "{:?}", words[1]);
+        assert!(words[1].iter().any(|part| part.0 == Tone::Strong && !part.1.trim().is_empty()));
+        // Beside a value, what it takes more than the value set, under the heads of what is said.
+        assert!(impact.figure_heads().is_some_and(|heads| heads.contains("VRAM")));
+        assert!(impact.figure_words(2).contains(&(Tone::Heavier, "+205 MB".to_owned())), "{:?}", impact.figure_words(2));
+        // Nothing is said of a row that has no meter.
+        let none = Impacts::default();
+        assert!(none.words().is_empty() && none.figure_heads().is_none() && none.figure_words(0).is_empty());
     }
 
     #[test]
