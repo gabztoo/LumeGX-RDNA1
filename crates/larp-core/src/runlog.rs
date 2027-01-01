@@ -170,6 +170,9 @@ pub fn record_noted() -> &'static str {
     "run: a crash record was written\n"
 }
 
+/// What the line of a crash record starts with that says the PC's memory may be the cause: the launcher looks for it.
+pub const FAULTY_RAM: &str = "  the PC's memory (RAM) may be faulty, test it: ";
+
 /// What a run says as Windows ends the session it runs in; the process is gone moments later, with no end mark.
 pub const SESSION: &str = "window: Windows ends the session (shut down, restarted or signed out)";
 

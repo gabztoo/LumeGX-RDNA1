@@ -144,6 +144,10 @@ Match the **`+0x...`** offset after `dll` to the table below:
 - **What they are:** a full stack, a damaged heap, and a program's own emergency stop. Newer builds write a record for the first two, and the launcher takes the third from Windows' event log. A line `another program's file: ...` in the record names a mod or overlay the crash happened in: take it out or close that program first.
 - **`the report of it failed itself`** at the end of a record: LumeGX's own report of the crash could not be made on that thread, mostly because its memory was damaged. The record's second line is still the first fault, the one to look at.
 
+### `the PC's memory (RAM) may be faulty, test it` — Crashes at a Different Address Every Time
+- **What it is:** a pointer in the crash had one bit wrong, or its highest byte, and earlier runs on this PC crashed at other places with the same damage. A fault of the game or of LumeGX seldom looks like that; a bad or unstable memory module does. It is a sign, not a proof.
+- **Fix:** Test the memory with *Windows Memory Diagnostic* (Start menu) or MemTest86 (more thorough; let it run several passes). If the memory runs with XMP/EXPO or an overclock, turn that off in the BIOS first and see whether the crashes stop. With several modules, try them one at a time.
+
 ### `+0x2215c35` or `+0x23cf683` — Freeze for 30 Seconds Followed by Crash
 - **Exact Cause:** The title's 30-second hang watchdog fired because the main loop stalled (usually heavy first-time shader compilation or disk I/O stall).
 - **To see what stalled:** `set LARP_STACKS_AT_KILL=1` prints every thread's stack at the kill. **To ride out a stall:** `set LARP_TITLE_WATCHDOG=0` tells the watchdog to quit (a real hang then no longer ends by itself).

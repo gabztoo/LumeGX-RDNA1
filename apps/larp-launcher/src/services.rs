@@ -30,6 +30,8 @@ pub struct Crash {
     /// The most memory Windows could give (RAM and page file, MB), where it refused some shortly before
     /// the end (`larp_core::refused`).
     pub memory: Option<u64>,
+    /// Earlier runs crashed at other places with the same damage to a number: the PC's memory may be faulty.
+    pub ram: bool,
     /// A file of another program (a mod, an overlay) that it crashed in, as the record names it.
     pub foreign: Option<String>,
     /// What the next start does otherwise after a lost card, the first word of it in the record
@@ -77,7 +79,7 @@ pub fn full_crash(layer: &Layer) -> Option<Crash> {
         return None;
     }
     let tail = log_tail(&layer.home.join("logs").join("play.log"), larp_core::runlog::SESSION_TAIL as u64)?;
-    (!ended(&tail)).then(|| Crash { when: log, what: FULL_CRASH.to_owned(), files: Vec::new(), unopened: None, memory: None, foreign: None, next: None })
+    (!ended(&tail)).then(|| Crash { when: log, what: FULL_CRASH.to_owned(), files: Vec::new(), unopened: None, memory: None, ram: false, foreign: None, next: None })
 }
 
 /// Whether the end of a `play.log` shows the game closing by itself: the line larp writes when
@@ -257,8 +259,9 @@ fn newest_in(text: &str) -> Option<Crash> {
             let limit = |l: &str| l.split_once(larp_core::refused::MEMORY_LIMIT)?.1.split(' ').next()?.parse().ok();
             let memory = said(larp_core::refused::MEMORY_LINE).and_then(limit);
             let foreign = said("  another program's file: ").map(str::to_owned);
+            let ram = said(larp_core::runlog::FAULTY_RAM).is_some();
             let next = said("  next start: ").and_then(|n| n.split_once(':')).map(|(word, _)| word.to_owned());
-            return Some(Crash { when, what: what_ended(&lines, i), files, unopened, memory, foreign, next });
+            return Some(Crash { when, what: what_ended(&lines, i), files, unopened, memory, ram, foreign, next });
         }
     }
     None
@@ -722,7 +725,7 @@ mod tests {
     #[test]
     fn the_newest_crash_of_a_log() {
         let text = "unix time 100, process 1\nlarp: old\nunix time 200, process 2\nlarp: host GPU failure: device removed\n";
-        assert_eq!(newest_in(text), Some(Crash { when: 200, what: "larp: host GPU failure: device removed".into(), files: Vec::new(), unopened: None, memory: None, foreign: None, next: None }));
+        assert_eq!(newest_in(text), Some(Crash { when: 200, what: "larp: host GPU failure: device removed".into(), files: Vec::new(), unopened: None, memory: None, ram: false, foreign: None, next: None }));
         let text = "unix time 200, process 2\nlarp: host GPU failure: device removed\n  next start: copies: LumeGX copies another way\n  card marks: x\n";
         assert_eq!(newest_in(text).unwrap().next.as_deref(), Some("copies"));
         let text = "unix time 100, process 1\nlarp: unhandled exception 0x80000003 at x\n  #0  x\n  damaged game file: data\\ttdb\\x (1).ttpf (at 5)\n  damaged game file: b (at 9)\n";
@@ -752,10 +755,14 @@ mod tests {
         assert_eq!(newest_in(text).unwrap().memory, Some(16_306));
         let text = "unix time 100, process 1\nlarp: unhandled exception 0xc0000005 at x\n  #0  x\n  another program's file: a mod.dll\n";
         assert_eq!(newest_in(text).unwrap().foreign.as_deref(), Some("a mod.dll"));
+        let faulty = format!("unix time 100, process 1\nlarp: x\n{}2 earlier crashes of this PC at other places show the same damage\n", larp_core::runlog::FAULTY_RAM);
+        assert!(newest_in(&faulty).unwrap().ram);
+        // An older record's, too, is not the newest one's.
+        assert!(!newest_in(&format!("{faulty}unix time 200, process 2\nlarp: y\n")).unwrap().ram);
         // The short form, of a report that failed itself (`larp_loader`'s `crash::first`).
         let text = "unix time 400, process 9, LumeGX 1.0.15 (commit 0123456789ab), run r\nlarp: unhandled exception 0xc0000005 at larp.exe+0x1f (read 0x18: thread 77)\n  the report of it failed itself: 0xc0000005 at larp.exe+0x2 (read 0x28: thread 77)\n";
         let what = "larp: unhandled exception 0xc0000005 at larp.exe+0x1f (read 0x18: thread 77)".to_owned();
-        assert_eq!(newest_in(text), Some(Crash { when: 400, what, files: Vec::new(), unopened: None, memory: None, foreign: None, next: None }));
+        assert_eq!(newest_in(text), Some(Crash { when: 400, what, files: Vec::new(), unopened: None, memory: None, ram: false, foreign: None, next: None }));
         assert!(is_gpu_crash("larp: host GPU failure: device removed after 1 submissions"));
         assert!(is_gpu_crash("A instância (0x887A0005)"));
         assert!(!is_gpu_crash("larp: unhandled exception 0xc0000005"));

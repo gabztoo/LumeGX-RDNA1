@@ -1262,6 +1262,14 @@ impl App {
                 ),
                 &[&when, &system::n0(crash.memory.unwrap_or(0) as f64 / 1024.0, self.lang), &system::page_file_step(self.lang)],
             ),
+            [] if crash.ram => fmt(
+                self.tr(
+                    "El juego se cerró con un error el {0}. Un número en la memoria estaba dañado de la misma manera que en cierres anteriores, que ocurrieron en otros puntos del programa.\n\nEso apunta a la memoria (RAM) de este PC, aunque no lo demuestra. Haz una prueba de memoria: busca \"Diagnóstico de memoria de Windows\" en el menú Inicio, o usa MemTest86, que es más completo. Si la memoria funciona con XMP/EXPO u overclock, prueba primero a desactivarlo en la BIOS.",
+                    "O jogo fechou com um erro em {0}. Um número na memória estava danificado da mesma maneira que em falhas anteriores, que ocorreram em outros pontos do programa.\n\nIsso aponta para a memória (RAM) deste PC, embora não seja uma prova. Faça um teste de memória: procure \"Diagnóstico de Memória do Windows\" no menu Iniciar, ou use o MemTest86, que é mais completo. Se a memória funciona com XMP/EXPO ou overclock, tente primeiro desativá-lo na BIOS.",
+                    "The game closed with an error on {0}. A number in memory was damaged in the same way as in earlier crashes, which happened at other places in the program.\n\nThat points to this PC's memory (RAM), though it does not prove it. Test the memory: look for \"Windows Memory Diagnostic\" in the Start menu, or use MemTest86, which is more thorough. If the memory runs with XMP/EXPO or an overclock, first try turning that off in the BIOS.",
+                ),
+                &[&when],
+            ),
             [] => match &crash.foreign {
                 Some(file) => fmt(
                     self.tr(
@@ -3247,6 +3255,22 @@ mod game_watch {
         let (d, m) = (doy - (153 * mp + 2) / 5 + 1, if mp < 10 { mp + 3 } else { mp - 9 });
         let y = yoe + era * 400 + i64::from(m <= 2);
         std::fs::write(dir.join("logs").join("play.log"), format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}.000000Z  INFO larp: began\n", s / 3600, s / 60 % 60, s % 60)).unwrap();
+    }
+
+    #[test]
+    fn a_crash_that_points_to_the_memory_says_how_to_test_it() {
+        let (mut app, dir) = crashed("ram", 60);
+        let said = |app: &mut App, more: &str| {
+            let text = format!("unix time {}, process 1\nlarp: unhandled exception 0xc0000005 at larp.exe+0x1 (read 0x800000008: nothing mapped there)\n{more}", paths::unix_now() - 5);
+            std::fs::write(dir.join("data").join("7952987A").join("crashes.log"), text).unwrap();
+            app.s.set("crash_seen", "0");
+            app.offer_crash();
+            app.dialogs.pop_front().unwrap().text
+        };
+        let faulty = format!("{}1 earlier crashes of this PC at other places show the same damage\n", larp_core::runlog::FAULTY_RAM);
+        assert!(said(&mut app, &faulty).contains("Windows Memory Diagnostic"));
+        assert!(!said(&mut app, "  that address is an empty pointer with bit 35 set\n").contains("Windows Memory Diagnostic"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// What the uploads of this test's window said they are of, by its folder.

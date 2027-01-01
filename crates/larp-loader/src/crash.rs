@@ -154,37 +154,6 @@ fn card() -> &'static str {
     CARD.get().map_or(", no card opened yet", String::as_str)
 }
 
-/// The bit an address has that would else be an empty pointer plus a field's place: one bit from 32 on, and
-/// nothing else above the first 64 KiB. No memory of the title's or ours lies there. A program seldom makes
-/// such a number; a memory module with a bad cell or line does, and always with the same bit.
-fn stray_bit(address: usize) -> Option<u32> {
-    let high = address >> 32;
-    (high.is_power_of_two() && address >> 47 == 0 && address & 0xffff_ffff < 0x1_0000).then(|| 32 + high.trailing_zeros())
-}
-
-/// Where in the code the records of `log` faulted whose address has this [`stray_bit`].
-fn with_stray_bit(log: &[u8], bit: u32) -> Vec<String> {
-    String::from_utf8_lossy(log)
-        .lines()
-        .filter_map(|l| l.strip_prefix("larp: unhandled exception 0xc0000005 at ")?.rsplit_once(" ("))
-        .filter(|(_, fault)| {
-            let at = fault.split_whitespace().nth(1).map(|at| at.trim_start_matches("0x").trim_end_matches(':'));
-            at.and_then(|at| usize::from_str_radix(at, 16).ok()).and_then(stray_bit) == Some(bit)
-        })
-        .map(|(place, _)| place.to_owned())
-        .collect()
-}
-
-/// `here`: where this one is, `before`: the earlier ones. (At one place it can be a fault of the code: two
-/// numbers of 32 bits read as one pointer. The same bit at two places is hardly that.)
-fn stray_bit_said(bit: u32, here: &str, before: &[String]) -> String {
-    let what = format!("  that address is an empty pointer with bit {bit} set");
-    if before.iter().all(|place| place == here) {
-        return what;
-    }
-    format!("{what}, as in {} earlier records of this PC at other places: its memory (RAM) may be faulty, test it", before.len())
-}
-
 /// How long the end of the game waits for [`add_stacks`].
 const STACKS_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
@@ -1120,11 +1089,12 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool, sta
             }
         }
     }
-    if to_file && code == EXCEPTION_ACCESS_VIOLATION
-        && let Some(bit) = stray_bit(p[1])
-    {
-        let log = LOG.get().and_then(|file| std::fs::read(file).ok()).unwrap_or_default();
-        line(stray_bit_said(bit, &locate(at), &with_stray_bit(&log, bit)));
+    if to_file && code == EXCEPTION_ACCESS_VIOLATION {
+        let registers = std::array::from_fn::<u64, 16, _>(|n| register(context, n as u8));
+        if let Some(damage) = ram::damage(p[1] as u64, &registers) {
+            let log = LOG.get().and_then(|file| std::fs::read(file).ok()).unwrap_or_default();
+            line(ram::said(p[1] as u64, damage, &locate(at), &ram::earlier(&log, damage, std::process::id())));
+        }
     }
     if to_file {
         let said = pointed_to(context) + &larp_core::refused::line() + larp_core::refused::memory_line().as_str() + &damaged_files() + &title_output();
@@ -1419,6 +1389,8 @@ fn memory_at(address: usize, named: bool) -> String {
 
 #[path = "crash/first.rs"]
 mod first;
+#[path = "crash/ram.rs"]
+mod ram;
 #[path = "crash/words.rs"]
 mod words;
 
@@ -1787,21 +1759,19 @@ mod end_tests {
         }
     }
 
+    /// (This crash's own short record is in the file by then, and is not one of the earlier ones.)
     #[test]
-    fn an_empty_pointer_with_one_bit_set_is_told() {
-        assert_eq!([0x8_0000_0000, 0x8_0000_00b0, 0x2_0000_000c].map(stray_bit), [Some(35), Some(35), Some(33)]);
-        assert_eq!([0, 0x18, 0x5be_c05d_9600, 0xd_0000_00aa, 0x8_0002_0000, 0x8000_0000_0000].map(stray_bit), [None; 6]);
-        let log = "unix time 1, process 2\nlarp: unhandled exception 0xc0000005 at title.dll+0x1 (read 0x800000008: reserved, never committed)\n  rax 0x0\n\
-            larp: unhandled exception 0xc0000005 at title.dll+0x2 (write 0x800000000: reserved, never committed)\n\
-            larp: unhandled exception 0xc0000005 at title.dll+0x3 (read 0x0: nothing mapped there)\n\
-            larp: unhandled exception 0xc0000374 at ntdll.dll+0x4 (memory of the heap was written over: by whom, the frames below need not say)\n";
-        let before = with_stray_bit(log.as_bytes(), 35);
-        assert_eq!(before, ["title.dll+0x1", "title.dll+0x2"]);
-        assert!(with_stray_bit(log.as_bytes(), 33).is_empty());
-        assert!(stray_bit_said(35, "title.dll+0x1", &before).contains("2 earlier"));
-        // At one place alone, once or more: not said.
-        assert!(!stray_bit_said(35, "title.dll+0x1", &[]).contains("faulty"));
-        assert!(!stray_bit_said(35, "title.dll+0x1", &[before[0].clone(), before[0].clone()]).contains("faulty"));
+    fn the_same_damage_in_an_earlier_run_is_told() {
+        let text = record_of("the_same_damage_in_an_earlier_run_is_told", || {
+            let earlier = "unix time 1, process 0\nlarp: unhandled exception 0xc0000005 at title.dll+0x1 (read 0x800000010: nothing mapped there)\n";
+            std::fs::write(std::env::var_os(CHILD).unwrap(), earlier).unwrap();
+            // SAFETY: none: on purpose.
+            unsafe { std::ptr::without_provenance::<u32>(0x8_0000_0008).read_volatile() };
+        });
+        if let Some(text) = text {
+            let told = format!("\n  that address is an empty pointer with bit 35 set\n{}1 earlier crashes", larp_core::runlog::FAULTY_RAM);
+            assert!(text.contains(&told), "{text}");
+        }
     }
 
     /// The title's watchdog writes to nothing: the record has the threads the frame waits for.
