@@ -743,8 +743,26 @@ mod tests {
         fn keep(&mut self, _: *mut std::ffi::c_void, _: &between::Textures, _: &between::Told, _: &[f32], _: bool) -> Result<(), String> {
             Ok(())
         }
-        fn make(&mut self, _: *mut std::ffi::c_void, _: &[crate::rec::foreign::Viewed]) -> Result<(), String> {
+        fn make(&mut self, cb: *mut std::ffi::c_void, _: &[crate::rec::foreign::Viewed]) -> Result<(), String> {
+            if let Some(&(filled, count)) = BESIDE.get() {
+                // SAFETY: the recording command buffer of the queue beside the title's, and a buffer that lives for the test.
+                unsafe { fill(&crate::host::vk().unwrap().dev.raw, vk::Handle::from_raw(cb as u64), filled, count) };
+            }
             Ok(())
+        }
+    }
+
+    /// What the card fills on the queue the pictures are made on, and how often: their work, about 4 ms.
+    static BESIDE: std::sync::OnceLock<(vk::Buffer, u32)> = std::sync::OnceLock::new();
+
+    /// # Safety
+    /// A recording command buffer and a live buffer.
+    unsafe fn fill(d: &ash::Device, cb: vk::CommandBuffer, filled: vk::Buffer, n: u32) {
+        let all = vk::PipelineStageFlags2::ALL_COMMANDS;
+        for _ in 0..n {
+            // SAFETY: as the caller says.
+            unsafe { d.cmd_fill_buffer(cb, filled, 0, vk::WHOLE_SIZE, 7) };
+            lgx_vk::submit::barrier(d, cb, all, vk::AccessFlags2::MEMORY_WRITE, all, vk::AccessFlags2::MEMORY_WRITE);
         }
     }
 
@@ -759,32 +777,22 @@ mod tests {
         assert!((11.0..16.0).contains(&at[1]) && at[2] < 20.0, "not at even steps");
     }
 
-    /// 60 pictures a second of a title that presents its frames very unevenly, and whose frames are not alike for the card
+    /// A rate for a title that presents its frames very unevenly, and whose frames are not alike for the card
     /// either: as played in heavy places.
     #[test]
     #[ignore = "as the test before, and each in a process of its own"]
     fn a_rate_is_shown_evenly_of_an_uneven_title() {
         // (As `larp_gpu::fgrate` chooses them.)
         let plan: fn(between::Kind) -> between::Planner = |_| {
-            let (mut owed, mut mean, mut of) = (1.0f32, 40.0f32, 4.0f32);
+            let (mut mean, mut of) = (40.0f32, 4.0f32);
             Box::new(move |gap, anew| {
                 mean += (gap.as_secs_f32() * 1e3 - mean) / of;
                 of = (of + 0.5).min(24.0);
-                if anew {
-                    return (vec![1.0], 1.0, Duration::ZERO);
-                }
-                let (times, mut all) = (60.0 * mean / 1e3, Vec::new());
-                while owed <= times * 1.02 {
-                    let t = (owed / times).min(1.0);
-                    all.push(if t >= 0.98 { 1.0 } else { t });
-                    owed += 1.0;
-                }
-                owed = (owed - times).max(0.0);
-                (all, 0.0, Duration::from_secs_f32(mean / 1e3))
+                if anew { (vec![1.0], 1.0, Duration::ZERO) } else { (vec![1.0 / 3.0, 2.0 / 3.0, 1.0], 1.0 / 3.0, Duration::from_secs_f32(mean / 1e3)) }
             })
         };
         let (_, _, at) = beside_a_busy_title(plan, 250, |k| [0, 22, 5, 30, 11, 0, 27, 3, 16, 8, 34][k % 11], |k| [1.0, 0.8, 1.15, 0.9, 1.1][k % 5]);
-        assert!((15.5..17.8).contains(&at[1]) && at[0] > 12.0 && at[2] < 21.0, "not at even steps");
+        assert!((12.3..14.3).contains(&at[1]) && at[0] > 7.5 && at[2] < 21.0, "not at even steps");
     }
 
     /// Runs the presenter for `frames` at 25 a second, each presented `off(k)` ms late and `heavy(k)` of the usual work for
@@ -813,18 +821,17 @@ mod tests {
         };
         let (picture, interface, given) = (image(), image(), between::Given::of(image(), image()));
         card.run(|_| ());
-        // The title's drawing: about 30 ms of filling.
+        // The title's drawing: about 22 ms of filling.
         let dev = &crate::host::vk().unwrap().dev;
-        let (d, all) = (&dev.raw, vk::PipelineStageFlags2::ALL_COMMANDS);
-        let filled = lgx_vk::HostBuffer::new(dev, 64 << 20, vk::BufferUsageFlags::TRANSFER_DST, true).unwrap();
-        let fills = |cb, n| (0..n).for_each(|_| {
-            // SAFETY: a recording command buffer and a live buffer.
-            unsafe { d.cmd_fill_buffer(cb, filled.buffer, 0, vk::WHOLE_SIZE, 7) };
-            lgx_vk::submit::barrier(d, cb, all, vk::AccessFlags2::MEMORY_WRITE, all, vk::AccessFlags2::MEMORY_WRITE);
-        });
+        let d = &dev.raw;
+        // (Shared by both queues.)
+        let filled = std::mem::ManuallyDrop::new(lgx_vk::HostBuffer::new(dev, 64 << 20, vk::BufferUsageFlags::TRANSFER_DST, true).unwrap());
+        // SAFETY: recording command buffers only, and a buffer that stays.
+        let fills = |cb, n| unsafe { fill(d, cb, filled.buffer, n) };
         let from = Instant::now();
         card.run(|cb| fills(cb, 200));
-        let count = (200.0 * 0.030 / from.elapsed().as_secs_f32()) as u32;
+        let count = (200.0 * 0.022 / from.elapsed().as_secs_f32()) as u32;
+        BESIDE.get_or_init(|| (filled.buffer, count * 2 / 11));
         // SAFETY: a pool of our own on the graphics queue, its buffers sent once each.
         let work = unsafe {
             let pool = d.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(dev.gfx.family), None).unwrap();

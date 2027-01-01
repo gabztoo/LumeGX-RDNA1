@@ -110,7 +110,7 @@ use crate::fgclock::{Clock, ClockPart, What};
 use crate::fgdrain::{self, Drained};
 use crate::fgpace::{self, Due, Next, PAUSE, Shown};
 use crate::fgplace::{self, How, MARK, Way};
-use crate::fgrate::{Phases, Rate, Steps};
+use crate::fgrate::{Phases, Rate, Steps, Whole};
 use crate::host::{Host, HostList, transition};
 use crate::object::This;
 use crate::presentqueue::{self, PresentQueue};
@@ -291,32 +291,35 @@ pub fn asked_on_vulkan() -> Option<(Generator, u32)> {
 }
 
 /// The moments shown, the title's own among them where due, and the time the frame stands for (zero: as long as they come).
-fn vulkan_moments(steps: &mut Steps, rate: Option<Rate>, count: u32, gap: Duration, reset: bool) -> (Vec<f32>, Duration) {
+fn vulkan_moments((steps, whole): (&mut Steps, &mut Whole), rate: Option<Rate>, count: u32, gap: Duration, reset: bool) -> (Vec<f32>, Duration) {
+    let even = |each: u32| (1..=each).map(|n| n as f32 / each as f32).collect();
     if reset {
         steps.anew();
         return (vec![1.0], Duration::ZERO);
     }
     if let Some(rate) = rate {
         let phases = steps.next_even(rate, gap);
+        if let Rate::Target(target) = rate {
+            return (even(whole.next(target, phases.long())), phases.long());
+        }
         return ((0..phases.len()).map(|k| phases.at(k) as f32).collect(), phases.long());
     }
     steps.anew();
-    let each = count + 1;
-    ((1..=each).map(|n| n as f32 / each as f32).collect(), Duration::ZERO)
+    (even(count + 1), Duration::ZERO)
 }
 
 /// One planner per presenter, started anew when the generator changes.
 pub fn plan_on_vulkan(generator: Generator) -> impl FnMut(Duration, bool) -> (Vec<f32>, f32, Duration) + Send {
-    let mut steps = Steps::new();
+    let (mut steps, mut whole) = (Steps::new(), Whole::default());
     move |gap, reset| {
         let (rate, count) = match generator {
             Generator::Mvfg => (rate_of(generator), asked().min(crate::mvfg::MOST)),
             _ => (None, FSR_MOST),
         };
         let reset = reset || generator == Generator::Mvfg && gap > PAUSE;
-        let (moments, long) = vulkan_moments(&mut steps, rate, count, gap, reset);
-        // At a fractional rate the first moment moves from frame to frame.
-        let start = if rate.is_some() && !reset { 0.0 } else { moments[0] };
+        let (moments, long) = vulkan_moments((&mut steps, &mut whole), rate, count, gap, reset);
+        // At a multiplier that is no whole number the first moment moves from frame to frame.
+        let start = if matches!(rate, Some(Rate::Tenths(_))) && !reset { 0.0 } else { moments[0] };
         (moments, start, long)
     }
 }
@@ -4023,7 +4026,8 @@ mod queue_tests {
     #[test]
     fn vulkan_shows_only_the_pictures_due_and_starts_again_at_a_cut() {
         let mut steps = Steps::new();
-        let mut frame = |rate, count, reset| vulkan_moments(&mut steps, rate, count, Duration::from_millis(50), reset).0;
+        let mut whole = Whole::default();
+        let mut frame = |rate, count, reset| vulkan_moments((&mut steps, &mut whole), rate, count, Duration::from_millis(50), reset).0;
         assert_eq!(frame(None, 1, false), [0.5, 1.0]);
         assert_eq!(frame(None, 3, false), [0.25, 0.5, 0.75, 1.0]);
         let rate = Some(Rate::Tenths(15));
@@ -4032,7 +4036,7 @@ mod queue_tests {
         assert_eq!(frame(rate, 1, false), [2.0 / 3.0]);
         assert_eq!(frame(rate, 1, true), [1.0]);
         assert_eq!(frame(rate, 1, false), [2.0 / 3.0]);
-        for (target, pictures) in [(30, 3), (40, 4), (60, 6)] {
+        for (target, pictures) in [(30, 4), (40, 4), (60, 6)] {
             let auto = Some(Rate::Target(target));
             frame(auto, 1, true);
             assert_eq!(frame(auto, 1, false).len() + frame(auto, 1, false).len(), pictures);

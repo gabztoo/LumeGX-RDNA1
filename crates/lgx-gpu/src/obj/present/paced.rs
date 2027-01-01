@@ -17,8 +17,8 @@ const LONGEST: Duration = Duration::from_millis(80);
 /// How long the card may take for a present's work before its pictures go out all the same.
 const PATIENCE_NS: u64 = 2_000_000_000;
 /// How much of what the steps are off the card's times each frame makes up for, and at most how much of a frame.
-const BACK: f32 = 0.1;
-const BACK_MOST: f32 = 0.05;
+const BACK: f32 = 0.15;
+const BACK_MOST: f32 = 0.06;
 /// A picture this much behind its step counts as late in the log.
 const LATE: Duration = Duration::from_millis(3);
 /// Frames handed over and not begun to be shown, at the most: the card still makes one or two.
@@ -48,7 +48,7 @@ impl Rhythm {
 
 /// Where each frame's pictures are reckoned from: even steps, which follow the card's own times only slowly. By each frame's
 /// completion alone its pictures come now sooner, now later, by all that the title's frames differ. The steps stay behind the
-/// card by half of what its frames are off them, so that few frames are made too late for theirs.
+/// card by a quarter of what its frames are off them, so that fewer are made too late for theirs; by more a turn feels late.
 #[derive(Default)]
 struct Steps {
     /// When the last frame was made, and where the next one's pictures are to start.
@@ -68,13 +68,13 @@ impl Steps {
                 let took = made.saturating_duration_since(was).as_secs_f32();
                 self.off += ((took - step).abs() - self.off) / 12.0;
                 let short = made.saturating_duration_since(next).as_secs_f32() - next.saturating_duration_since(made).as_secs_f32();
-                let behind = (0.5 * self.off).clamp(0.001, most);
+                let behind = (0.25 * self.off).min(most);
                 // (What is not made yet cannot be shown; and never far behind, whatever the title does.)
                 after(next, (BACK * (short + behind)).clamp(-BACK_MOST * step, BACK_MOST * step)).clamp(made, after(made, 2.0 * most))
             }
             // A start, or a hitch: from here on anew.
             _ if long.is_zero() => made,
-            _ => after(made, (0.5 * self.off).min(most)),
+            _ => after(made, (0.25 * self.off).min(most)),
         };
         self.last = Some((made, from + long));
         from
@@ -88,6 +88,8 @@ struct Frame {
     /// The time its moments were chosen for. Steps by another mean of the title's frames are not even.
     long: Duration,
     made: Made,
+    /// When the title presented it.
+    since: Instant,
 }
 
 /// A value of a timeline, which the card reaches behind a frame's last picture.
@@ -141,11 +143,9 @@ impl Shared {
         }
     }
 
-    fn show(&self, picture: &Picture, made: &Made) {
-        let shown = match self.screen.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-            Some(screen) => screen.show(picture, (made.0.sem, made.1)),
-            None => Ok(false),
-        };
+    /// Does `what` with the screen; whether that went well.
+    fn on_screen(&self, what: impl FnOnce(&mut Screen) -> Result<bool, lgx_vk::Error>) {
+        let shown = self.screen.lock().unwrap_or_else(|e| e.into_inner()).as_mut().map_or(Ok(false), what);
         // (No image came free in time: this one is not shown.)
         if !matches!(shown, Ok(true) | Err(lgx_vk::Error::Vk(vk::Result::TIMEOUT | vk::Result::NOT_READY))) {
             self.stale.store(true, Ordering::Release);
@@ -167,13 +167,18 @@ impl Shared {
             let from = steps.next(done, usual);
             for (picture, moment, delay) in order(frame.pictures, frame.start, usual) {
                 let until = from + delay;
+                // (At once: the copy waits for what the card has to do before it, and a picture drawn at its time came late.)
+                self.on_screen(|screen| screen.draw(&picture, (frame.made.0.sem, frame.made.1)).map(|()| true));
                 while let Some(left) = until.checked_duration_since(Instant::now()).filter(|l| !l.is_zero()) {
                     self.look(&mut seen);
                     std::thread::sleep(left.min(Duration::from_millis(1)));
                 }
                 told.late += u32::from(until.elapsed() > LATE);
-                self.show(&picture, &frame.made);
+                self.on_screen(Screen::flip);
                 told.shown(Instant::now(), moment < 1.0);
+                if moment >= 1.0 {
+                    told.own.push(frame.since.elapsed().as_secs_f32() * 1e3);
+                }
             }
         }
     }
@@ -198,6 +203,8 @@ struct Gaps {
     /// The last frame the card made, and the ms between each two.
     made: Option<Instant>,
     frames: Vec<f32>,
+    /// The ms from the title's presents to its own pictures on the screen.
+    own: Vec<f32>,
 }
 
 impl Gaps {
@@ -218,12 +225,13 @@ impl Gaps {
             let seconds = self.ms.iter().sum::<f32>() / 1e3;
             self.ms.sort_by(f32::total_cmp);
             self.frames.sort_by(f32::total_cmp);
+            self.own.sort_by(f32::total_cmp);
             let of = |ms: &[f32], part: f32| format!("{:.1}", ms.get((ms.len().saturating_sub(1) as f32 * part) as usize).copied().unwrap_or_default());
             let at = |part| of(&self.ms, part);
             let made = |part| of(&self.frames, part);
             tracing::info!(shown = self.ms.len(), generated = self.generated, a_second = format!("{:.1}", self.ms.len() as f32 / seconds.max(1e-3)),
                 gap_ms_5 = at(0.05), gap_ms_half = at(0.5), gap_ms_95 = at(0.95), gap_ms_99 = at(0.99), late = self.late,
-                made_ms_5 = made(0.05), made_ms_half = made(0.5), made_ms_95 = made(0.95), "lgx: pictures shown with frame generation");
+                made_ms_5 = made(0.05), made_ms_half = made(0.5), made_ms_95 = made(0.95), own_after_ms_half = of(&self.own, 0.5), own_after_ms_95 = of(&self.own, 0.95), "lgx: pictures shown with frame generation");
             *self = Gaps { last: self.last, made: self.made, ..Gaps::default() };
         }
     }
@@ -264,7 +272,7 @@ impl Paced {
     }
 
     pub(super) fn show(&self, pictures: Vec<(Arc<Picture>, f32)>, (start, long): (f32, Duration), made: Made) {
-        self.shared.line().frames.push_back(Frame { pictures, start, long, made });
+        self.shared.line().frames.push_back(Frame { pictures, start, long, made, since: Instant::now() });
         self.shared.told.notify_all();
     }
 

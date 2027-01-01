@@ -226,9 +226,37 @@ impl Steps {
     }
 }
 
+/// A target met with a whole number of pictures to each of the title's frames, as many as it takes: the title's own are among
+/// them, and only `1 - 1 / count` of a frame late. At moments that go over the frames ([`Steps`]) each was held for a whole
+/// frame, and nearly every picture shown was a generated one.
+#[derive(Debug, Default)]
+pub(crate) struct Whole {
+    count: u32,
+}
+
+impl Whole {
+    /// The pictures to a frame that stands for `long`, one of them the title's own, for `target` a second.
+    pub(crate) fn next(&mut self, target: u32, long: Duration) -> u32 {
+        let times = f64::from(target) * long.as_secs_f64();
+        // (One more only when it is well short of the target, one less only when that is enough: not to and fro.)
+        if times > f64::from(self.count) + 0.12 || times < f64::from(self.count) - 1.0 {
+            self.count = (times - 0.06).ceil().clamp(1.0, MOST as f64) as u32;
+        }
+        self.count
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_target_takes_whole_numbers_that_do_not_go_to_and_fro() {
+        let mut whole = Whole::default();
+        let of = |whole: &mut Whole, fps: f64| whole.next(60, ms(1e3 / fps));
+        assert_eq!([31.0, 30.0, 29.0, 28.0, 29.0, 31.0].map(|fps| of(&mut whole, fps)), [2, 2, 2, 3, 3, 2]);
+        assert_eq!([45.0, 59.0, 61.0, 57.0, 52.0, 19.0, 9.0].map(|fps| of(&mut whole, fps)), [2, 2, 1, 1, 2, 4, 4]);
+    }
 
     fn ms(ms: f64) -> Duration {
         Duration::from_secs_f64(ms / 1e3)

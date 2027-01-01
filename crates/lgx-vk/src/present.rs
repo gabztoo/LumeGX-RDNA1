@@ -124,15 +124,17 @@ pub struct Screen {
     pool: vk::CommandPool,
     cb: vk::CommandBuffer,
     done: vk::Fence,
+    /// The image of the swapchain that is drawn and not shown yet.
+    drawn: Option<u32>,
 }
 
 // SAFETY: Vulkan handles, used by the one thread that has it.
 unsafe impl Send for Screen {}
 
 impl Screen {
-    /// Shows `picture` (GENERAL layout), made by the card once `made` has reached its value. Behind it the card is done with
-    /// the picture. Ok(false): the swapchain is to be made again.
-    pub fn show(&mut self, picture: &Picture, made: (vk::Semaphore, u64)) -> Result<bool> {
+    /// Draws `picture` (GENERAL layout), made by the card once `made` has reached its value, for the next [`Screen::flip`].
+    /// Ahead of its time: the card may have much else to do first. Each is flipped before the next is drawn.
+    pub fn draw(&mut self, picture: &Picture, made: (vk::Semaphore, u64)) -> Result<()> {
         use vk::{AccessFlags2 as A, ImageLayout as L, PipelineStageFlags2 as S};
         let d = &self.dev.raw;
         let queue = self.dev.shows.as_ref().filter(|_| self.apart).unwrap_or(&self.dev.gfx);
@@ -154,13 +156,22 @@ impl Screen {
             let at = |sem| vk::SemaphoreSubmitInfo::default().semaphore(sem).stage_mask(S::ALL_COMMANDS);
             let (cbs, waits, signals) = ([vk::CommandBufferSubmitInfo::default().command_buffer(self.cb)], [at(acquired), at(made.0).value(made.1)], [at(rendered)]);
             let submit = vk::SubmitInfo2::default().command_buffer_infos(&cbs).wait_semaphore_infos(&waits).signal_semaphore_infos(&signals);
-            let shown = {
-                let q = queue.raw.lock().unwrap_or_else(|e| e.into_inner());
-                d.queue_submit2(*q, &[submit], self.done)?;
-                self.present(*q, index)
-            };
-            d.wait_for_fences(&[self.done], true, u64::MAX)?;
-            d.reset_fences(&[self.done])?;
+            d.queue_submit2(*queue.raw.lock().unwrap_or_else(|e| e.into_inner()), &[submit], self.done)?;
+            self.drawn = Some(index);
+        }
+        Ok(())
+    }
+
+    /// Shows what [`Screen::draw`] drew, now. Behind it the card is done with the picture. Ok(false): the swapchain is to be
+    /// made again.
+    pub fn flip(&mut self) -> Result<bool> {
+        let Some(index) = self.drawn.take() else { return Ok(true) };
+        let queue = self.dev.shows.as_ref().filter(|_| self.apart).unwrap_or(&self.dev.gfx);
+        // SAFETY: as in `draw`, which took the image; the fence is that of its submission.
+        unsafe {
+            let shown = self.present(*queue.raw.lock().unwrap_or_else(|e| e.into_inner()), index);
+            self.dev.raw.wait_for_fences(&[self.done], true, u64::MAX)?;
+            self.dev.raw.reset_fences(&[self.done])?;
             shown
         }
     }
@@ -362,6 +373,7 @@ impl Swapchain {
             let family = apart.unwrap_or(&dev.gfx).family;
             let pool = d.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None)?;
             let mut made = Screen {
+                drawn: None,
                 apart: apart.is_some(),
                 chain: self.raw,
                 images: self.images.clone(),
