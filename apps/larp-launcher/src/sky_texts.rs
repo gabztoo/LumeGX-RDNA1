@@ -17,7 +17,7 @@ pub static SKY: [(&str, [&str; 7]); 39] = [
     ("Follow PC's time", ["Suivre l'heure du PC", "Zgodnie z czasem komputera", "Следовать за временем ПК", "Der PC-Uhrzeit folgen", "Bilgisayarın saatini takip et", "跟随电脑时间", "跟隨電腦時間"]),
     ("Golden hour", ["Heure dorée", "Złota godzina", "Золотой час", "Goldene Stunde", "Altın saat", "黄金时刻", "黃金時刻"]),
     ("Green", ["Vert", "Zielony", "Зелёный", "Grün", "Yeşil", "绿色", "綠色"]),
-    ("It's New Year's night until the end of Jan 1", ["C'est la nuit du Nouvel An jusqu'à la fin du 1er janvier", "Noc noworoczna trwa do końca 1 stycznia", "Новогодняя ночь — до конца 1 января", "Es ist Neujahrsnacht bis zum Ende des 1. Januar", "1 Ocak'ın sonuna kadar Yılbaşı gecesi", "新年之夜持续到 1 月 1 日结束", "新年之夜持續到 1 月 1 日結束"]),
+    ("It's New Year's night until the end of Jan 2", ["C'est la nuit du Nouvel An jusqu'à la fin du 2 janvier", "Noc noworoczna trwa do końca 2 stycznia", "Новогодняя ночь — до конца 2 января", "Es ist Neujahrsnacht bis zum Ende des 2. Januar", "2 Ocak'ın sonuna kadar Yılbaşı gecesi", "新年之夜持续到 1 月 2 日结束", "新年之夜持續到 1 月 2 日結束"]),
     ("Last light", ["Dernière lumière", "Ostatnie światło", "Последний свет", "Letztes Licht", "Son ışık", "最后的光", "最後的光"]),
     ("Live scenes", ["Scènes animées", "Żywe sceny", "Живые сцены", "Lebendige Szenen", "Canlı sahneler", "动态场景", "動態場景"]),
     ("Loading {0}", ["Chargement de {0}", "Wczytywanie: {0}", "Загрузка: {0}", "{0} wird geladen", "{0} yükleniyor", "正在加载 {0}", "正在載入 {0}"]),

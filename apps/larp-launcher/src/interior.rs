@@ -365,8 +365,10 @@ mod rate_slider {
             out.textures_delta.clear();
             out.shapes.iter().filter_map(|s| if let egui::Shape::Text(t) = &s.shape { Some((t.galley.text().to_owned(), t.visual_bounding_rect())) } else { None }).collect::<Vec<_>>()
         };
-        app.s.set("upscaler", "game taa");
-        assert!(frame(&mut app, vec![]).is_empty());
+        for own in ["game taa", "taa native"] {
+            app.s.set("upscaler", own);
+            assert!(frame(&mut app, vec![]).is_empty(), "{own}");
+        }
         app.s.set("upscaler", "xess quality");
         let seen = frame(&mut app, vec![]);
         assert_eq!(app.s.get("upscaler"), "xess quality", "drawn, not changed");
@@ -474,7 +476,7 @@ impl App {
     }
     /// The upscaler's render size in percent of each side, where it has one: not the game's own anti-aliasing.
     fn render_size(&self) -> Option<(&str, u32)> {
-        let (kind, mode) = self.s.get("upscaler").split_once(' ')?;
+        let (kind, mode) = Some(self.s.get("upscaler")).filter(|u| play::with_upscaler(u))?.split_once(' ')?;
         Some((kind, profiles::mode_percent(mode)?))
     }
     /// That size on a track, the same value as the list over it has: a mode moves the knob, and off the modes'
@@ -497,7 +499,6 @@ impl App {
     fn is_on(&self, id: &str) -> bool {
         match id {
             "simple_light" => self.light_is_simple(self.s.get(id)),
-            "rdn" => self.s.on("rdnative"),
             _ => self.s.on(id),
         }
     }
@@ -697,7 +698,6 @@ impl App {
                     deps::Set::Helixsr => (paths::HELIXSR_PAGE, ""),
                     deps::Set::PresetK => (paths::HELIXSR_PAGE, ""),
                     deps::Set::HelixFsr => (paths::HELIXSR_PAGE, ""),
-                    deps::Set::RdNative => (rdnative::PAGE, "rdn_note"),
                 };
                 // (What it weighs is at its "?": a row says what it is.)
                 let tip = [size, if how.is_empty() { "" } else { self.t(how) }, page].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n");
@@ -734,8 +734,9 @@ impl App {
             });
         }
         all.push(set("st_agility", self.tr("De Microsoft. LumeGX no arranca sin él.", "Da Microsoft. O LumeGX não abre sem ele.", "Microsoft's. LumeGX can't start without it."), deps::Set::Agility, files.agility.then(|| at(r"D3D12\D3D12Core.dll")), FileIs::Missing, ""));
+        let vulkan = crate::backend::vulkan(&self.s);
         let sharper = self.tr("Una imagen reescalada más nítida.", "Uma imagem com upscaling mais nítida.", "A sharper upscaled picture.");
-        all.push(set("st_fsr", sharper, deps::Set::Fsr, files.fsr.then(|| at("fsr")), absent(upscaler.is_some() || self.s.get("frame_generation").starts_with("fsr ")), ""));
+        all.push(set("st_fsr", sharper, deps::Set::Fsr, (files.fsr && (!vulkan || files.fsr_vk)).then(|| at("fsr")), absent(upscaler.is_some() || self.s.get("frame_generation").starts_with("fsr ")), ""));
         if self.has_rtx {
             all.push(set("st_dlss", self.tr("El reescalado de NVIDIA para tarjetas RTX.", "O upscaler da NVIDIA para placas RTX.", "NVIDIA's upscaler for RTX cards."), deps::Set::Dlss, files.dlss.then(|| at("dlss")), absent(upscaler == Some("DLSS")), ""));
         } else {
@@ -751,12 +752,12 @@ impl App {
             // HelixSR's FSR 4, beside AMD's files. (Not where the card has AMD's own.)
             if files.helix_fsr.is_some() || !self.own_fsr4() {
                 let what = self.tr("Port de la comunidad de FSR 4.1 para tarjetas anteriores. Más nítido, pero más exigente.", "Port da comunidade do FSR 4.1 para placas mais antigas. Mais nítido, mas mais exigente.", "Community port of FSR 4.1 to older cards. Sharper, but more demanding.");
-                if files.helix_fsr.is_some() && files.helix_fsr_full.is_none() && self.full_fsr4() {
+                if files.helix_fsr.is_some() && files.helix_fsr_full.is_none() && self.full_fsr4() && !vulkan {
                     // One of the two is there; the other comes from the same release.
                     let is = if self.s.get("fsr_version") == "helix-full" { FileIs::Wanted } else { FileIs::Offered };
                     all.push(FilePart { key: "st_helixfsr", name: name("st_helixfsr"), note: self.tr("4.1 Lite está instalada. Se puede añadir 4.1 Full (281 MB).", "A 4.1 Lite está instalada. A 4.1 Full pode ser adicionada (281 MB).", "4.1 Lite is here. 4.1 Full can be added (281 MB).").to_owned(), is, get: Some(deps::Set::HelixFsr), tip: String::new() });
                 } else {
-                    all.push(set("st_helixfsr", what, deps::Set::HelixFsr, files.helix_fsr.as_ref().map(|dir| dir.display().to_string()), absent(self.s.get("fsr_version").starts_with("helix")), "281 MB"));
+                    all.push(set("st_helixfsr", what, deps::Set::HelixFsr, files.helix_fsr.as_ref().filter(|_| !vulkan || files.helix_fsr_vk).map(|dir| dir.display().to_string()), absent(self.s.get("fsr_version").starts_with("helix")), "281 MB"));
                 }
             }
             // Its optional Preset K network, built from what HelixSR's own is.
@@ -768,11 +769,6 @@ impl App {
         }
         let what = self.tr("Reescalado y generación de fotogramas para cualquier tarjeta.", "Upscaling e geração de quadros para qualquer placa.", "Upscaling and frame generation for any card.");
         all.push(set("st_xess", what, deps::Set::Xess, (files.xess_fg && files.xess_sr).then(|| at("xess")), absent(upscaler == Some("XeSS")), "73 MB"));
-        if self.extension_tier().is_some() {
-            let here = files.rdnative.as_ref().map(|have| format!("{}  \u{b7}  {}", have.version, self.t(if self.s.on("rdnative") { "on" } else { "off" })));
-            let note = here.clone().unwrap_or_else(|| crate::pccheck::texts::FILE_RDNATIVE.get(self.lang).to_owned());
-            all.push(FilePart { key: "rdn_name", name: self.t("rdn_name").to_owned(), note, is: if here.is_some() { FileIs::Here } else { FileIs::Offered }, get: here.is_none().then_some(deps::Set::RdNative), tip: self.t("rdn_note").to_owned() });
-        }
         // What each is comes first at its "?"; under that where it is, and where it is had from, there or not.
         for f in &mut all {
             use crate::pccheck::texts as words;
@@ -783,18 +779,10 @@ impl App {
                 "st_dlss" => paths::DLSS_PAGE,
                 "st_xess" => paths::XESS_PAGE,
                 "st_helixsr" | "st_presetk" | "st_helixfsr" => paths::HELIXSR_PAGE,
-                "rdn_name" => rdnative::PAGE,
                 _ => "",
             };
             let from = if f.tip.contains(from) { "" } else { from };
             let what = match f.key {
-                "rdn_name" => {
-                    // (Its own words say what it is.)
-                    let at = if f.is == FileIs::Here { at("RDNative") } else { String::new() };
-                    let size = if f.is == FileIs::Here { "" } else { "12 MB" };
-                    f.tip = [f.tip.as_str(), words::FILE_RDNATIVE.get(self.lang), size, &at, from].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n\n");
-                    continue;
-                }
                 "st_game" => &words::FILE_TITLE,
                 "st_layer" => &words::FILE_LAYER,
                 "st_agility" => &words::FILE_AGILITY,
@@ -853,10 +841,10 @@ impl App {
         self.quick.first_row = false;
         let wait = self.task.is_some() || self.root.layer.is_none();
         let (mut get, mut browse, mut layer) = (None, false, false);
-        // What is under way is told in its own row, with the way to stop it. (RDNative's few MB are there in a moment.)
+        // What is under way is told in its own row, with the way to stop it.
         let fetching = self.fetching();
         let under_way = match self.task.as_ref().map(|t| &t.work) {
-            Some(Work::Deps(sets)) => all.iter().find(|f| f.get.is_some_and(|s| s != deps::Set::RdNative && sets.contains(&s))).map(|f| f.key),
+            Some(Work::Deps(sets)) => all.iter().find(|f| f.get.is_some_and(|s| sets.contains(&s))).map(|f| f.key),
             _ => None,
         };
         // Gone (an antivirus took it): the release that brings it back, and what it weighs.
@@ -945,8 +933,6 @@ impl App {
         if set == deps::Set::Helixsr && play::helix_fg_missing(self.root.layer.as_ref()) {
             // Nothing is built: a file of a program the player has agreed to already.
             self.start_task(Work::Deps(vec![set]));
-        } else if set == deps::Set::RdNative {
-            self.get_extension();
         } else if self.swaps.iter().any(|(s, _)| *s == set) {
             // Files the player may have put there.
             let text = self.tr(
@@ -1002,7 +988,7 @@ impl App {
             |app, ui| {
                 app.kit_section(ui, app.named(Group::Speed.name()), |app, ui| {
                     // The finer ones are there only while they do something with what is chosen.
-                    for id in ["frame_rate", "upscaler", "render_size", "sharpening", "fsr_version", "dlss_model", "frame_generation", "fg_rate", "fg_queue", "real_frame_cap"] {
+                    for id in ["graphics_api", "frame_rate", "upscaler", "render_size", "sharpening", "fsr_version", "dlss_model", "frame_generation", "fg_rate", "fg_queue", "real_frame_cap"] {
                         app.kit_setting(ui, id);
                     }
                 });
@@ -1065,9 +1051,6 @@ impl App {
         if self.small_card() && self.s.get("frame_generation") != "off" {
             banner(ui, self.t("small_card_framegen"), false);
         }
-        if rdnative::requested(&self.s) && files.rdnative.is_some() {
-            banner(ui, self.t("rdn_native"), false);
-        }
         if play::helix_fg_refused(&self.s, self.root.layer.as_ref()) {
             banner(ui, self.t("helixsr_fg_refused"), true);
         }
@@ -1079,7 +1062,7 @@ impl App {
                 banner(ui, &fmt(self.t("fg_queue_dxgi"), &[dll]), true);
             }
         }
-        if !files.fsr {
+        if !files.fsr && !crate::backend::vulkan(&self.s) {
             banner(ui, self.t("no_fsr"), true);
         }
     }
@@ -1211,8 +1194,8 @@ impl App {
             audio.set_intro_volume(intro_gain(&self.s));
         }
     }
-    /// Tools: what helps when something is wrong, and what is shared, at the left; the launcher itself and
-    /// what is experimental at the right.
+    /// Tools: what helps when something is wrong, and what is shared, at the left; the launcher itself at
+    /// the right.
     fn page_tools(&mut self, ui: &mut egui::Ui) {
         self.kit_columns(
             ui,
@@ -1232,11 +1215,9 @@ impl App {
                 });
                 // In the shorter column: under the themes it was out of sight.
                 app.kit_section(ui, app.named(Group::Testers.name()), |app, ui| {
-                    app.extension_rows(ui);
                     app.more_row(ui, More::Testers);
                     app.kit_setting(ui, "page");
                 });
-                app.extension_notes(ui);
             },
             |app, ui| {
                 app.kit_section(ui, app.named(Group::Launcher.name()), |app, ui| {
@@ -1291,90 +1272,15 @@ impl App {
     }
     /// What a row is doing, in its note's place, while it does it.
     fn doing(&self, id: &str) -> Option<String> {
+        match id {
+            "graphics_api" => return self.vulkan_says(),
+            "upscaler" if crate::backend::vulkan(&self.s) && !self.display_files().fsr_vk && !self.xess_on_vulkan() => return Some(self.t("vulkan_upscaler").to_owned()),
+            _ => {}
+        }
         let task = self.task.as_ref().filter(|t| id == "cache" && matches!(t.work, Work::ClearCache | Work::ClearOld))?;
         // The files removed so far.
         let n = task.progress.lock().map(|p| p.clone()).unwrap_or_default();
         Some(fmt(self.t("b_clearing"), &[if n.is_empty() { "0" } else { &n }]))
-    }
-    /// What the experimental driver is, in one line.
-    fn rdnative_says(&self) -> String {
-        format!("{} 12 MB.", self.tr("Una API gráfica que se usa en lugar de Direct3D de AMD, solo para este juego.", "Uma API gráfica usada no lugar do Direct3D da AMD, só para este jogo.", "A graphics API used in place of AMD's Direct3D, for this game only."))
-    }
-    /// The experimental driver extension, where this PC's card has a use for it: got by its button, then
-    /// its switch, its versions, its terms and the way to be rid of it.
-    fn extension_rows(&mut self, ui: &mut egui::Ui) {
-        let (Some(tier), Some(layer)) = (self.extension_tier(), self.root.layer.clone()) else { return };
-        let free = self.task.is_none() && self.extension_rx.is_none();
-        let note = self.rdnative_says();
-        // (On which card it was tried is said of it alone, not of what stands under it.)
-        let also = (self.t(if tier == rdnative::Tier::Tried { "rdn_tried" } else { "rdn_untested" }), tier == rdnative::Tier::Untested);
-        let title = self.t("rdn_name");
-        let whole = |ui: &egui::Ui, done: &KitDone, words: &str| row_tips(ui, done, "rdn_whole", &titled(title, words));
-        let Some(have) = rdnative::installed(&layer.bin) else {
-            let state = if self.extension_busy() && self.task.is_some() { self.fetching().unwrap_or_default() } else { note };
-            let done = self.kit_row(ui, KitRow { id: "rdn", glyph: "\u{e896}", name: self.t("rdn_name"), note: &state, also, ctl: Ctl::Button(self.t("get_it")), wait: !free, ..KitRow::default() });
-            whole(ui, &done, self.t("rdn_note"));
-            if done.clicked {
-                self.get_extension();
-            }
-            return;
-        };
-        self.look_for_extension(true);
-        let on = self.s.on("rdnative");
-        let done = self.kit_row(ui, KitRow { id: "rdn", glyph: "\u{e950}", name: self.t("rdn_use"), note: note.trim_end_matches(" 12 MB."), also, ctl: Ctl::Switch(on), pin: Some("rdn"), ..KitRow::default() });
-        whole(ui, &done, self.t("rdn_note"));
-        if done.clicked {
-            self.turn("rdn");
-        }
-        // (A newer one is taken only by a click.)
-        let newer = rdnative::newer(self.s.get("rdnative_newest"), &have).map(str::to_owned);
-        let (name, note) = match &newer {
-            Some(to) => (fmt(self.t("rdn_update_to"), &[to]), fmt(self.t("rdn_newer"), &[to, &have.version])),
-            None => (self.t("rdn_update").to_owned(), format!("RDNative {}", have.version)),
-        };
-        let note = if self.extension_busy() { self.fetching().unwrap_or(note) } else { note };
-        let label = if newer.is_some() { self.tr("Actualizar ahora", "Atualizar agora", "Update now") } else { self.t("b_check") };
-        if self.kit_row(ui, KitRow { id: "rdn_update", glyph: "\u{e895}", name: &name, note: &note, ctl: Ctl::Button(label), wait: !free || self.extension_look.is_some(), ..KitRow::default() }).clicked {
-            if newer.is_some() { self.get_extension() } else { self.look_for_extension(false) }
-        }
-        let licence = rdnative::licence(&layer);
-        if self.kit_row(ui, KitRow { id: "rdn_licence", glyph: "\u{e8a5}", name: self.t("rdn_licence"), note: self.t("rdn_licence_note"), ctl: Ctl::Button(self.t("b_open")), wait: licence.is_none(), ..KitRow::default() }).clicked
-            && let Some(file) = licence
-        {
-            // Read here, in the launcher's own window; Notepad only where it cannot be read.
-            match std::fs::read_to_string(&file) {
-                Ok(words) => self.reading = Some((self.t("rdn_licence").to_owned(), words)),
-                Err(_) => paths::open(&file.display().to_string()),
-            }
-        }
-        let name = self.tr("Quitar RDNative", "Remover o RDNative", "Remove RDNative");
-        if self.kit_row(ui, KitRow { id: "rdn_remove", glyph: "\u{e74d}", name, note: self.t("rdn_remove_note"), ctl: Ctl::Danger(self.t("rdn_remove")), wait: !free, ..KitRow::default() }).clicked {
-            // What goes to the team with it is said before the answer.
-            let shares = if self.shares_a_removal() {
-                format!(" {}", self.tr(
-                    "Se comparten los registros de la última sesión, con una nota de que se quitó RDNative.",
-                    "Os logs da última sessão são compartilhados, com uma nota de que o RDNative foi removido.",
-                    "The last session's logs are shared, with a note that RDNative was removed.",
-                ))
-            } else {
-                String::new()
-            };
-            self.ask(format!("{}{shares}", self.t("m_rdn_remove_ask")), Kind::Question, Then::ExtensionRemove);
-            self.with_more(self.tr("Leer más", "Ler mais", "Read more"), self.t("m_rdn_remove"));
-        }
-    }
-    /// What there is to know of it, under its rows.
-    fn extension_notes(&mut self, ui: &mut egui::Ui) {
-        let (Some(_), Some(layer)) = (self.extension_tier(), self.root.layer.clone()) else { return };
-        if self.extension_rx.is_some() {
-            banner(ui, self.t("rdn_checking"), false);
-        }
-        if rdnative::on(&self.s, Some(&layer)) {
-            let own = rdnative::overridden(&self.s);
-            if !own.is_empty() {
-                banner(ui, &fmt(self.t("rdn_vars"), &[&own.join("; ")]), true);
-            }
-        }
     }
     /// For testers: the environment variables the game is started with.
     fn testers_pop(&mut self, ui: &mut egui::Ui) {
@@ -1468,7 +1374,6 @@ fn set_key(set: deps::Set) -> &'static str {
         deps::Set::Helixsr => "st_helixsr",
         deps::Set::PresetK => "st_presetk",
         deps::Set::HelixFsr => "st_helixfsr",
-        deps::Set::RdNative => "rdn_name",
     }
 }
 /// One of the game's files, as its pop-up lists it.
@@ -1840,9 +1745,9 @@ mod preset_tests {
         known(&mut app);
         let rows = app.preset_rows();
         assert_eq!(rows.iter().map(|r| r.name).collect::<Vec<_>>(), ["Optimized", "Balanced", "High Quality"]);
-        assert_eq!(rows.iter().map(|r| r.rate.as_str()).collect::<Vec<_>>(), ["60 FPS", "30 FPS", "30 FPS"]);
+        assert_eq!(rows.iter().map(|r| r.rate.as_str()).collect::<Vec<_>>(), ["60 FPS", "60 FPS", "30 FPS"]);
         assert!(rows.iter().all(|r| r.textures == "textures 1 lower"), "{rows:?}");
-        assert_eq!(rows.iter().map(|r| r.draw.as_str()).collect::<Vec<_>>(), ["draw distance 90%", "world as set in the F10 menu", "world as set in the F10 menu"]);
+        assert_eq!(rows.iter().map(|r| r.draw.as_str()).collect::<Vec<_>>(), ["draw distance 90%", "draw distance 90%", "world as set in the F10 menu"]);
         assert_eq!(rows.iter().map(|r| r.best).collect::<Vec<_>>(), [None, Some(profiles::By::Processor), None]);
         app.hw = None;
         assert!(app.preset_rows().iter().all(|r| r.best.is_none()));

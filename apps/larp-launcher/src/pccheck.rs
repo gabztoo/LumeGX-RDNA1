@@ -413,7 +413,7 @@ fn driver_line(hw: &Hardware) -> Line {
         (Level::Recent, _) => State::Ok,
         (Level::Unknown, _) => State::Told,
     };
-    let version = if system::is_rdnative(&d.version) { "RDNative" } else { d.version.trim() };
+    let version = d.version.trim();
     let mut line = Line::new(kind, &texts::DRIVER, Words::Plain(version.to_owned()), state);
     line.name = Words::Own(&texts::DRIVER, vec![Arg::Said(d.maker.name().to_owned())]);
     if matches!(state, State::Fix | State::Better) {
@@ -1500,12 +1500,6 @@ mod tests {
         assert_eq!(line(&better, LineKind::Driver).action.as_ref().map(|a| en(&a.label())).as_deref(), Some("AMD driver page"));
         assert_eq!(en(&line(&better, LineKind::Driver).text[0]), "26.11.2 or newer is recommended.");
         assert_eq!(line(&of(None), LineKind::Driver).state, State::Unidentified);
-        // RDNative's own number: read, and not taken for a new driver.
-        for date in ["", "12-15-2026"] {
-            let own = of(Some(Found::of(amd("35.0.65535.65535", date), false)));
-            assert_eq!((en(&line(&own, LineKind::Driver).value).as_str(), line(&own, LineKind::Driver).state), ("RDNative", State::Told));
-            assert_eq!(own.done(), (3, 3));
-        }
     }
 
     #[test]

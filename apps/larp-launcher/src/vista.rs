@@ -45,7 +45,7 @@ thread_local! {
     /// Whether it is the short New Year one, on every start after the surprise until the season ends.
     static NEW_YEAR_SHORT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
-/// `f` on the New Year edition, from noon of Dec 31 to the end of Jan 1; `None` on any other day.
+/// `f` on the New Year edition, from noon of Dec 31 to the end of Jan 2; `None` on any other day.
 fn with_new_year<R>(f: impl FnOnce(&mut new_year::NewYear) -> R) -> Option<R> {
     NEW_YEAR.with_borrow_mut(|n| {
         n.get_or_insert_with(|| new_year::greeting_year().map(new_year::NewYear::new)).as_mut().map(f)
@@ -2087,7 +2087,7 @@ mod tabs {
         }
         app.root = Root::at(&dir);
         app.page = 2;
-        for (upscaler, sharpening, fsr) in [("game taa", false, false), ("dlss quality", true, false), ("fsr quality", true, true)] {
+        for (upscaler, sharpening, fsr) in [("game taa", false, false), ("taa native", false, false), ("dlss quality", true, false), ("fsr quality", true, true)] {
             app.s.set("upscaler", upscaler);
             for _ in 0..3 {
                 frame(&mut app, &ctx, [1160., 1600.], vec![]);

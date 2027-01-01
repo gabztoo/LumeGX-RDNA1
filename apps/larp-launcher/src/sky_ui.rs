@@ -1022,7 +1022,7 @@ impl App {
         let p = ui.painter();
         p.rect_filled(r.shrink2(vec2(0., 2.)), 8., c::GOLD().gamma_multiply(0.12));
         // (A little taller than the letters: Arabic's reach further down.)
-        fit(p, area(r.left() + 12., r.top() + 2., r.width() - 24., 22.), Align2::LEFT_CENTER, self.tr("Es la noche de Año Nuevo hasta el final del 1 de enero", "É a noite de Ano-Novo até o fim de 1º de janeiro", "It's New Year's night until the end of Jan 1"), face("semibold", 13.), c::GOLD());
+        fit(p, area(r.left() + 12., r.top() + 2., r.width() - 24., 22.), Align2::LEFT_CENTER, self.tr("Es la noche de Año Nuevo hasta el final del 2 de enero", "É a noite de Ano-Novo até o fim de 2 de janeiro", "It's New Year's night until the end of Jan 2"), face("semibold", 13.), c::GOLD());
         fit(p, area(r.left() + 12., r.top() + 20., r.width() - 24., 22.), Align2::LEFT_CENTER, self.tr("Puedes cambiarla. Al reabrir, vuelve la noche.", "Você pode mudar. Ao reabrir, a noite volta.", "You can change it. Night's back next start."), desc(), c::SUB());
     }
     fn live_says(&self) -> &'static str {
