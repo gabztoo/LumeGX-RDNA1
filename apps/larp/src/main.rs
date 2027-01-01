@@ -3,6 +3,10 @@
 //! Every command reads the user's own files and writes only to stdout or to
 //! the user's cache directory (outside the repository).
 
+// `println!` and its like that end nothing where the log cannot be written (`larp_core::said`).
+#[cfg_attr(not(test), macro_use)]
+extern crate larp_core;
+
 mod advisor;
 mod agility;
 mod cascadeturns;
@@ -14,9 +18,11 @@ mod discord;
 mod heap_events;
 mod hooks;
 mod inspect;
+mod jobworkers;
 mod logthin;
 mod mips;
 mod mods;
+mod native;
 mod ownheap;
 #[cfg(windows)]
 mod nvprofile;
@@ -30,11 +36,16 @@ mod lampmaps;
 mod run;
 mod session_end;
 mod shader;
+mod stream_writes;
 mod stuck;
+mod tablelocks;
+mod taskbits;
 mod stuckjoin;
+mod title_ends;
 mod subrender;
 mod translate;
 mod updatewaits;
+mod vulkanstart;
 mod title_lock;
 mod wait_pools;
 mod ziplogs;
@@ -180,6 +191,10 @@ enum Command {
         /// programs share, or to run as a smaller card.
         #[arg(long, value_name = "MB")]
         card_budget: Option<u64>,
+        /// The render layer that serves the title's D3D12, in place of
+        /// `LUMEGX_RENDER`'s; beta2 when neither says.
+        #[arg(long, value_enum)]
+        render: Option<Render>,
         /// Arguments for the title, after `--` (it reads the whole command
         /// line; a title that relaunches itself passes some).
         #[arg(last = true)]
@@ -293,8 +308,57 @@ fn load_held_back() {
     }
 }
 
+/// `--render`: the words of `LUMEGX_RENDER`.
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum Render {
+    Beta2,
+    Lgx,
+}
+
+impl Render {
+    fn layer(self) -> larp_core::render::Layer {
+        match self {
+            Render::Beta2 => larp_core::render::Layer::Beta2,
+            Render::Lgx => larp_core::render::Layer::Lgx,
+        }
+    }
+}
+
 fn main() -> Result<()> {
     ownheap::named();
+    if std::env::args_os().nth(1).is_some_and(|a| a == "vulkan-check") {
+        // (With the switches and the driver a run would take: what the device is asked for hangs on them.)
+        // SAFETY: the start of the process: one thread, no switch of the layer's was read, and Vulkan is not loaded yet.
+        unsafe {
+            larp_hle::lgx::switches_by_card();
+            let _ = larp_hle::lgx::choose_driver();
+        }
+        std::process::exit(vulkanstart::check());
+    }
+    // A run through the Vulkan layer may go on in a second process, whose addresses are held from its start.
+    if let Ok(Cli { command: Command::Run { execute: true, render, .. }, .. }) = Cli::try_parse()
+        && render.map(Render::layer).or_else(larp_core::render::Layer::from_env) == Some(larp_core::render::Layer::Lgx)
+    {
+        // SAFETY: the start of the process: one thread, and no switch of the layer's was read.
+        let set = unsafe { larp_hle::lgx::switches_by_card() };
+        if set != 0 {
+            println!("render         {set} switches for this PC's card (LGX_BY_CARD=0 leaves them out)");
+        }
+        // SAFETY: as above, and Vulkan is not loaded yet.
+        match unsafe { larp_hle::lgx::choose_driver() } {
+            Some(Ok(path)) => println!("render         our own Vulkan driver: {}", path.display()),
+            Some(Err(why)) => println!("render         not our own Vulkan driver (LGX_DRIVER): {why}"),
+            None => {}
+        }
+        // SAFETY: as above.
+        if unsafe { vulkanstart::choose() } {
+            // SAFETY: as above.
+            unsafe { larp_hle::lgx::recorder_by_card() };
+            if let Some(code) = larp_hle::lgx::again() {
+                std::process::exit(code as i32);
+            }
+        }
+    }
     larp_core::logging::init();
     let _settled = larp_core::logqueue::Settled;
     #[cfg(feature = "diagnostics")]
@@ -342,11 +406,23 @@ fn main() -> Result<()> {
             console,
             stream_budget,
             card_budget,
+            render,
             title_args,
         } => {
+            // The render layer before all else (the flag, else `LUMEGX_RENDER`, else beta2): what is
+            // reserved below 4 GB goes by it, and the first question about it fixes the choice.
+            let asked = render.map(Render::layer).or_else(larp_core::render::Layer::from_env).unwrap_or_default();
+            let layer = vulkanstart::layer(asked);
+            if layer != asked {
+                tracing::warn!("the Vulkan layer was asked for and this PC cannot run it now: D3D12 (the line \"render\" above says why; LGX_FALLBACK=0 tries Vulkan all the same)");
+            }
+            larp_hle::modules::d3d12x::select(layer)?;
             // The start options chosen in the settings menu, where the
             // environment and the command line leave them.
             let (stream_budget, card_budget) = run::menu_choices(&exe, stream_budget, card_budget);
+            if execute && layer == larp_core::render::Layer::Lgx {
+                vulkanstart::watch();
+            }
             if execute {
                 #[cfg(feature = "diagnostics")]
                 larp_gpu::bigblocks::moments();
@@ -364,6 +440,7 @@ fn main() -> Result<()> {
                 console,
                 stream_budget,
                 card_budget,
+                layer,
                 &title_args,
             )
             .inspect_err(|e| {

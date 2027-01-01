@@ -757,6 +757,33 @@ impl Layout {
         }
     }
 
+    /// Where bit `i` of a coordinate goes in the address inside a block, for
+    /// x, y and z: nibble `i` of each word. In the modes [`Layout::offset`]
+    /// covers every bit has one place and no two share one.
+    pub fn places(&self) -> Option<[u32; 3]> {
+        if self.desc.swizzle == Swizzle::LINEAR {
+            // A block is 256 bytes of one row.
+            let element = self.desc.element_bytes.trailing_zeros();
+            return Some([(0..u32::from(self.block_log2[0])).map(|i| (element + i) << (4 * i)).sum(), 0, 0]);
+        }
+        let axes = &self.table?.0.axes;
+        Some(std::array::from_fn(|a| {
+            (0..axes[a].len().trailing_zeros()).map(|i| axes[a][1 << i].trailing_zeros() << (4 * i)).sum()
+        }))
+    }
+
+    /// Where mip `mip` of array slice (or thick slab) `slice` starts, in
+    /// bytes from the texture's start; the block of the tail for a mip in it.
+    pub fn start(&self, mip: u32, slice: u32) -> Option<u64> {
+        self.mips.get(mip as usize).map(|m| self.slice_base(m, slice))
+    }
+
+    /// Bytes from one array slice (or thick slab) of mip `mip` to the next.
+    pub fn slab_bytes(&self, mip: u32) -> Option<u64> {
+        let m = self.mips.get(mip as usize)?;
+        Some(self.slice_base(m, 1) - self.slice_base(m, 0))
+    }
+
     /// Byte offset of element (`x`, `y`) of mip `mip` in array slice or
     /// depth slice `z`. Coordinates must lie inside the mip.
     pub fn offset(&self, mip: u32, x: u32, y: u32, z: u32) -> Result<u64, Error> {
@@ -852,7 +879,51 @@ impl Layout {
         row_pitch: usize,
         depth_pitch: usize,
     ) -> Result<(), Error> {
-        self.walk::<true>(tiled, linear, mip, slice, row_pitch, depth_pitch)
+        self.walk::<true>(tiled, linear, mip, slice, row_pitch, depth_pitch, None)
+    }
+
+    /// [`Layout::detile`] for bytes that are a part of the texture: `tiled` is the texture's bytes from `base` on
+    /// (a read that began `base` bytes into it), not the whole texture. The subresource must lie inside them: `base`
+    /// at or before where mip `mip` of slice `slice` starts, and `tiled` reaching the end of its place
+    /// (`place`: the mip's rows, or the tail's block). Only for textures whose slices follow each other (not a
+    /// volume, thick or multisampled), and, tiled, a `base` that is a multiple of [`Layout::alignment`].
+    /// A part from `base` 0 too: where slices follow each other `detile` asks for the whole texture's bytes
+    /// ([`Layout::bytes_from`] is its size), and a read of one slice's levels alone has fewer.
+    #[allow(clippy::too_many_arguments)]
+    pub fn detile_at(
+        &self,
+        tiled: &[u8],
+        base: u64,
+        mip: u32,
+        slice: u32,
+        linear: &mut [u8],
+        row_pitch: usize,
+        depth_pitch: usize,
+    ) -> Result<(), Error> {
+        let m = self.mips.get(mip as usize).ok_or(Error::Invalid)?;
+        if slice >= self.slices {
+            return Err(Error::Invalid);
+        }
+        if self.thick
+            || self.packed_slabs
+            || self.desc.dimension == Dimension::Tex3d
+            || self.desc.samples != 1
+            || (self.desc.swizzle != Swizzle::LINEAR && !base.is_multiple_of(self.alignment))
+        {
+            return Err(Error::Unsupported);
+        }
+        let start = self.slice_base(m, slice);
+        let extent = match m.tail {
+            Some(_) => self.alignment,
+            None => u64::from(m.pitch) * u64::from(m.rows) * u64::from(self.desc.element_bytes),
+        };
+        if base > start {
+            return Err(Error::TooSmall);
+        }
+        if (tiled.len() as u64) < start + extent - base {
+            return Err(Error::TooSmall);
+        }
+        self.walk::<true>(tiled, linear, mip, slice, row_pitch, depth_pitch, Some(base as usize))
     }
 
     /// The reverse of [`Layout::detile`]: linear rows into tiled memory.
@@ -865,7 +936,7 @@ impl Layout {
         row_pitch: usize,
         depth_pitch: usize,
     ) -> Result<(), Error> {
-        self.walk::<false>(linear, tiled, mip, slice, row_pitch, depth_pitch)
+        self.walk::<false>(linear, tiled, mip, slice, row_pitch, depth_pitch, None)
     }
 
     /// Copies contiguous runs in one direction between the two layouts.
@@ -878,7 +949,9 @@ impl Layout {
         slice: u32,
         row_pitch: usize,
         depth_pitch: usize,
+        part: Option<usize>,
     ) -> Result<(), Error> {
+        let rebase = part.unwrap_or(0);
         let m = self.mips.get(mip as usize).ok_or(Error::Invalid)?;
         let depth = m.depth;
         let first = if self.desc.dimension == Dimension::Tex3d {
@@ -908,13 +981,13 @@ impl Layout {
         } else {
             (dst.len(), src.len())
         };
-        if tiled_len < self.bytes_from(mip) as usize || linear_len < need || row_pitch < bytes {
+        if (part.is_none() && tiled_len < self.bytes_from(mip) as usize) || linear_len < need || row_pitch < bytes {
             return Err(Error::TooSmall);
         }
         if self.desc.swizzle == Swizzle::LINEAR {
             for z in 0..depth {
                 let (s, _) = self.split(first + z);
-                let base = u64::from(s) * self.slice_size + m.offset;
+                let base = u64::from(s) * self.slice_size + m.offset - rebase as u64;
                 for y in 0..m.height {
                     let linear_row = z as usize * depth_pitch + y as usize * row_pitch;
                     let tiled_row = (base + u64::from(y) * u64::from(m.pitch) * n as u64) as usize;
@@ -961,7 +1034,7 @@ impl Layout {
                 });
                 for z in 0..depth {
                     let (s, inner) = self.split(first + z);
-                    let base = self.slice_base(m, s) as usize;
+                    let base = self.slice_base(m, s) as usize - rebase;
                     let z_off = table.axes[2][tz + inner as usize] as usize;
                     let linear_z = z as usize * depth_pitch;
                     for y in 0..m.height as usize {
@@ -1003,7 +1076,7 @@ impl Layout {
 
         for z in 0..depth {
             let (s, inner) = self.split(first + z);
-            let base = self.slice_base(m, s) as usize;
+            let base = self.slice_base(m, s) as usize - rebase;
             let z_off = table.axes[2][inner as usize] as usize;
             let linear_z = z as usize * depth_pitch;
 
@@ -2335,5 +2408,60 @@ mod tests {
             checked > 100,
             "only {checked} random descriptions were valid"
         );
+    }
+
+    /// `detile_at` on the part of the image a read brought gives what `detile` gives on the whole image.
+    #[test]
+    fn detile_at_a_part_matches_detile_of_the_whole() {
+        let cases = [
+            // 2D block-compressed, an array
+            (Desc { dimension: Dimension::Tex2d, width: 256, height: 256, depth: 3, mips: 7, element_bytes: 16, block: 4, samples: 1, swizzle: Swizzle::SW_64KB_S }),
+            // 2D uncompressed, odd size, an array
+            (Desc { dimension: Dimension::Tex2d, width: 100, height: 70, depth: 2, mips: 6, element_bytes: 4, block: 1, samples: 1, swizzle: Swizzle::SW_4KB_S }),
+            // one slice
+            (Desc { dimension: Dimension::Tex2d, width: 512, height: 128, depth: 1, mips: 8, element_bytes: 8, block: 1, samples: 1, swizzle: Swizzle::SW_64KB_S }),
+            // linear
+            (Desc { dimension: Dimension::Tex2d, width: 300, height: 40, depth: 2, mips: 4, element_bytes: 4, block: 1, samples: 1, swizzle: Swizzle::LINEAR }),
+        ];
+        let mut rng = Rng(0x1234_5678_9ABC_DEF1);
+        for desc in cases {
+            let l = Layout::new(&desc).expect("a layout");
+            let mut whole = vec![0u8; l.size as usize];
+            fill_pattern(&mut whole, rng.next());
+            for mip in 0..l.desc.mips {
+                for slice in 0..l.slices {
+                    let m = &l.mips[mip as usize];
+                    let n = l.desc.element_bytes as usize;
+                    let (row_pitch, rows) = (m.width as usize * n, m.height as usize);
+                    let mut want = vec![0u8; row_pitch * rows];
+                    l.detile(&whole, mip, slice, &mut want, row_pitch, row_pitch * rows).expect("the whole detiles");
+                    let start = l.slice_base(m, slice);
+                    let extent = match m.tail {
+                        Some(_) => l.alignment,
+                        None => u64::from(m.pitch) * u64::from(m.rows) * n as u64,
+                    };
+                    // Exactly the subresource's place, and with bytes after it.
+                    let least = start + extent;
+                    for end in [least, (least + 4096).min(l.size)] {
+                        let mut got = vec![0u8; want.len()];
+                        let r = l.detile_at(&whole[start as usize..end as usize], start, mip, slice, &mut got, row_pitch, row_pitch * rows);
+                        assert_eq!(r, Ok(()), "{:?} mip {mip} slice {slice}", l.desc);
+                        assert_eq!(got, want, "{:?} mip {mip} slice {slice} from {start}", l.desc);
+                    }
+                    if start > 0 {
+                        // One byte short of its place, or a base after its start: refused, never a read past the bytes.
+                        let mut got = vec![0u8; want.len()];
+                        let short = &whole[start as usize..(start + extent - 1) as usize];
+                        assert_eq!(l.detile_at(short, start, mip, slice, &mut got, row_pitch, row_pitch * rows), Err(Error::TooSmall));
+                        let late = l.detile_at(&whole[start as usize..], start + 1, mip, slice, &mut got, row_pitch, row_pitch * rows);
+                        assert!(matches!(late, Err(Error::TooSmall | Error::Unsupported)), "{late:?}");
+                    }
+                }
+            }
+        }
+        // A part of a volume is not served.
+        let vol = Layout::new(&Desc { dimension: Dimension::Tex3d, width: 64, height: 64, depth: 16, mips: 4, element_bytes: 4, block: 1, samples: 1, swizzle: Swizzle::SW_64KB_S }).expect("a volume");
+        let mut out = vec![0u8; 64 * 64 * 4 * 16];
+        assert_eq!(vol.detile_at(&[0u8; 64], 64 << 10, 0, 0, &mut out, 64 * 4, 64 * 64 * 4), Err(Error::Unsupported));
     }
 }
