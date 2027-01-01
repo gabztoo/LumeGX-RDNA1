@@ -78,8 +78,13 @@ fn icon(points: f32) -> FontId {
 /// The system fonts the launcher draws with (Segoe UI, its bold and black, Segoe's icons), egui's own
 /// where one is missing.
 pub fn fonts(ctx: &egui::Context) {
+    ctx.set_fonts(faces(&std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into())).join("Fonts")));
+}
+
+/// [`fonts`] with those `dir` has. egui stops the program over a face that names a font it was not given, so none does:
+/// Wine and some cut-down systems have not one of them.
+fn faces(dir: &std::path::Path) -> egui::FontDefinitions {
     let mut defs = egui::FontDefinitions::default();
-    let dir = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into())).join("Fonts");
     let mut load = |name: &str, files: &[&str]| -> bool {
         for f in files {
             if let Ok(bytes) = std::fs::read(dir.join(f)) {
@@ -97,7 +102,10 @@ pub fn fonts(ctx: &egui::Context) {
     let italic=load("italic",&["seguibli.ttf","segoeuiz.ttf"]);
     let icons = load("icons", &["SegoeIcons.ttf", "segmdl2.ttf"]);
     let fallback: Vec<String> = defs.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
-    let with = |first: &[&str]| -> Vec<String> { first.iter().map(|s| (*s).to_owned()).chain(fallback.iter().cloned()).collect() };
+    let there: std::collections::BTreeSet<String> = defs.font_data.keys().cloned().collect();
+    let with = |first: &[&str]| -> Vec<String> {
+        first.iter().filter(|s| there.contains(**s)).map(|s| (*s).to_owned()).chain(fallback.iter().cloned()).collect()
+    };
     if ui {
         defs.families.insert(FontFamily::Proportional, with(&["segoe"]));
     }
@@ -109,7 +117,7 @@ pub fn fonts(ctx: &egui::Context) {
     defs.families.insert(FontFamily::Name("icons".into()), if icons { with(&["icons"]) } else { fallback.clone() });
     defs.families.insert(FontFamily::Name("poster".into()), if impact{with(&["impact"])}else{with(&["segoe-bold"])});
     defs.families.insert(FontFamily::Name("italic".into()), if italic{with(&["italic"])}else{with(&["segoe-bold"])});
-    ctx.set_fonts(defs);
+    defs
 }
 
 /// Windows' Chinese font, behind every face the window uses: Microsoft YaHei for the simplified
@@ -2944,6 +2952,41 @@ impl eframe::App for App {
 pub fn window_icon()->egui::IconData {
     let im=image::load_from_memory(include_bytes!("../assets/vista.png")).expect("embedded icon").into_rgba8();
     egui::IconData{width:im.width(),height:im.height(),rgba:im.into_raw()}
+}
+
+#[cfg(test)]
+mod font_tests {
+    use super::*;
+
+    /// Every face names only fonts that were found, whichever of Windows' are missing; and with none of them
+    /// (Wine) text of each face is laid out.
+    #[test]
+    fn a_missing_font_is_not_asked_for() {
+        const FILES: [&str; 8] = ["segoeui.ttf", "seguisb.ttf", "segoeuib.ttf", "seguibl.ttf", "impact.ttf", "seguibli.ttf", "segoeuiz.ttf", "segmdl2.ttf"];
+        let dir = std::env::temp_dir().join(format!("larp-fonts-{}", std::process::id()));
+        for some in 0..1u32 << FILES.len() {
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let there: Vec<_> = (0..FILES.len()).filter(|i| some >> i & 1 != 0).map(|i| FILES[i]).collect();
+            there.iter().for_each(|f| std::fs::write(dir.join(f), b"a font").unwrap());
+            let faces = faces(&dir);
+            for (face, names) in &faces.families {
+                assert!(!names.is_empty() && names.iter().all(|n| faces.font_data.contains_key(n)), "{face:?} of {names:?}, with {there:?}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        let ctx = egui::Context::default();
+        ctx.set_fonts(faces(&dir));
+        let named = ["semibold", "cond", "head", "icons", "poster", "italic"].map(|n| FontFamily::Name(n.into()));
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            for face in named.iter().chain([&FontFamily::Proportional]) {
+                let text = ui.painter().layout_no_wrap("LumeGX".to_owned(), FontId::new(14.0, face.clone()), Color32::WHITE);
+                assert!(text.size().x > 0.0, "{face:?}");
+            }
+        })
+        .textures_delta
+        .clear();
+    }
 }
 
 #[cfg(test)]
