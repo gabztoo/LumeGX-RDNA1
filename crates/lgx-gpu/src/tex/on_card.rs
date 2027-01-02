@@ -372,7 +372,7 @@ fn depth_bias_and_clipping() {
         let at_draw = GraphicsState { rare: Rare { bias_at_draw: true, ..Default::default() }, ..plain.clone() };
         let set = |cb, clamp| {
             // SAFETY: a recording command buffer.
-            unsafe { card.host.dev.raw.cmd_set_depth_bias(cb, tenth * lgx_vk::pipeline::bias_unit(depth.format), clamp, 0.0) };
+            unsafe { card.host.dev.raw.cmd_set_depth_bias(cb, tenth * lgx_vk::pipeline::bias_unit(&card.host.dev.caps, depth.format), clamp, 0.0) };
         };
         card.run(|cb| {
             assert!(depth.clear_depth(cb, 1, 1.0, 0));

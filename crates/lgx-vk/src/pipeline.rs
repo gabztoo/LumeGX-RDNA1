@@ -140,11 +140,11 @@ pub fn has_stencil(f: vk::Format) -> bool {
     matches!(f, vk::Format::D32_SFLOAT_S8_UINT | vk::Format::D24_UNORM_S8_UINT | vk::Format::D16_UNORM_S8_UINT | vk::Format::S8_UINT)
 }
 
-/// The constant factor that moves depth format `f` by one of D3D's units (1/2^16 for 16-bit depth). The card's driver
-/// moves 16-bit depth by twice that a unit (measured, `depth_bias_and_clipping`), which Vulkan allows it; 32-bit
-/// float depth follows D3D's rule.
-pub fn bias_unit(f: vk::Format) -> f32 {
-    if matches!(f, vk::Format::D16_UNORM | vk::Format::D16_UNORM_S8_UINT) { 0.5 } else { 1.0 }
+/// The constant factor that moves depth format `f` by one of D3D's units (1/2^16 for 16-bit depth). AMD's own driver
+/// moves 16-bit depth by twice that a unit (measured, `depth_bias_and_clipping`), which Vulkan allows it; Mesa's, which
+/// comes with us, by one. 32-bit float depth follows D3D's rule.
+pub fn bias_unit(caps: &Caps, f: vk::Format) -> f32 {
+    if caps.amd_driver && matches!(f, vk::Format::D16_UNORM | vk::Format::D16_UNORM_S8_UINT) { 0.5 } else { 1.0 }
 }
 
 /// Fixed-function state baked into a graphics carrier (and into every pipeline made from it). Viewport, scissor,
@@ -452,7 +452,7 @@ pub fn with_graphics_ci<R>(
         // (Without the extension the clamp decides the clipping too.)
         .depth_clamp_enable(caps.depth_clip || !state.depth_clip)
         .depth_bias_enable(state.depth_bias.is_some() || state.rare.bias_at_draw)
-        .depth_bias_constant_factor(f32::from_bits(bias.constant) * bias_unit(state.depth_format))
+        .depth_bias_constant_factor(f32::from_bits(bias.constant) * bias_unit(caps, state.depth_format))
         .depth_bias_clamp(f32::from_bits(bias.clamp))
         .depth_bias_slope_factor(f32::from_bits(bias.slope))
         .line_width(1.0)
