@@ -242,7 +242,8 @@ impl Whole {
         if times > f64::from(self.count) + 0.12 || times < f64::from(self.count) - 1.0 {
             self.count = (times - 0.06).ceil().clamp(1.0, MOST as f64) as u32;
         }
-        self.count
+        // (None yet: a first frame too short to ask for one.)
+        self.count.max(1)
     }
 }
 
@@ -256,6 +257,7 @@ mod tests {
         let of = |whole: &mut Whole, fps: f64| whole.next(60, ms(1e3 / fps));
         assert_eq!([31.0, 30.0, 29.0, 28.0, 29.0, 31.0].map(|fps| of(&mut whole, fps)), [2, 2, 2, 3, 3, 2]);
         assert_eq!([45.0, 59.0, 61.0, 57.0, 52.0, 19.0, 9.0].map(|fps| of(&mut whole, fps)), [2, 2, 1, 1, 2, 4, 4]);
+        assert_eq!([0.0, 1.0, 2.0, 16.7].map(|gap| Whole::default().next(60, ms(gap))), [1; 4]);
     }
 
     fn ms(ms: f64) -> Duration {

@@ -145,12 +145,13 @@ impl Shared {
     }
 
     /// Does `what` with the screen; whether that went well.
-    fn on_screen(&self, what: impl FnOnce(&mut Screen) -> Result<bool, lgx_vk::Error>) {
+    fn on_screen(&self, what: impl FnOnce(&mut Screen) -> Result<bool, lgx_vk::Error>) -> bool {
         let shown = self.screen.lock().unwrap_or_else(|e| e.into_inner()).as_mut().map_or(Ok(false), what);
         // (No image came free in time: this one is not shown.)
         if !matches!(shown, Ok(true) | Err(lgx_vk::Error::Vk(vk::Result::TIMEOUT | vk::Result::NOT_READY))) {
             self.stale.store(true, Ordering::Release);
         }
+        shown.is_ok()
     }
 
     fn run(&self) {
@@ -169,13 +170,16 @@ impl Shared {
             for (picture, moment, delay) in order(frame.pictures, frame.start, usual) {
                 let until = from + delay;
                 // (At once: the copy waits for what the card has to do before it, and a picture drawn at its time came late.)
-                self.on_screen(|screen| screen.draw(&picture, (frame.made.0.sem, frame.made.1)).map(|()| true));
+                let drawn = self.on_screen(|screen| screen.draw(&picture, (frame.made.0.sem, frame.made.1)).map(|()| true));
                 while let Some(left) = until.checked_duration_since(Instant::now()).filter(|l| !l.is_zero()) {
                     self.look(&mut seen);
                     std::thread::sleep(left.min(Duration::from_millis(1)));
                 }
                 told.late += u32::from(until.elapsed() > LATE);
-                self.on_screen(Screen::flip);
+                if !(self.on_screen(Screen::flip) && drawn) {
+                    told.dropped += 1;
+                    continue;
+                }
                 told.shown(Instant::now(), moment < 1.0);
                 if moment >= 1.0 {
                     told.own.push(frame.since.elapsed().as_secs_f32() * 1e3);
@@ -202,6 +206,8 @@ struct Gaps {
     ms: Vec<f32>,
     generated: u32,
     late: u32,
+    /// Not shown: no image of the swapchain came free in time, or it no longer fits its window.
+    dropped: u32,
     /// The last frame the card made, and the ms between each two.
     made: Option<Instant>,
     frames: Vec<f32>,
@@ -235,7 +241,7 @@ impl Gaps {
             let at = |part| of(&self.ms, part);
             let made = |part| of(&self.frames, part);
             tracing::info!(shown = self.ms.len(), generated = self.generated, a_second = format!("{:.1}", self.ms.len() as f32 / seconds.max(1e-3)),
-                gap_ms_5 = at(0.05), gap_ms_half = at(0.5), gap_ms_95 = at(0.95), gap_ms_99 = at(0.99), late = self.late,
+                gap_ms_5 = at(0.05), gap_ms_half = at(0.5), gap_ms_95 = at(0.95), gap_ms_99 = at(0.99), late = self.late, dropped = self.dropped,
                 made_ms_5 = made(0.05), made_ms_half = made(0.5), made_ms_95 = made(0.95), own_after_ms_half = of(&self.own, 0.5), own_after_ms_95 = of(&self.own, 0.95),
                 input_ms_half = of(&self.input, 0.5), input_ms_95 = of(&self.input, 0.95), "lgx: pictures shown with frame generation");
             *self = Gaps { last: self.last, made: self.made, ..Gaps::default() };
