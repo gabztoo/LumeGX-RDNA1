@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use windows_sys::Win32::System::Memory::{
     MEM_FREE, MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_NOACCESS, VirtualAlloc, VirtualFree, VirtualQuery,
 };
+use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 
 use super::WINDOW;
 use lgx_vk::mem::TitleMemory;
@@ -141,6 +142,8 @@ fn pieces(size: u64) -> impl Iterator<Item = (u64, u64)> {
 pub(crate) struct Mixed {
     at: u64,
     card: u64,
+    /// The ray-tracing area has no span in the card's part: nothing reads it, and it lies in RAM.
+    unread: bool,
     taken: AtomicBool,
 }
 
@@ -156,6 +159,21 @@ fn has_room(len: u64, used: u64, budget: u64, beside: Option<u64>) -> bool {
     budget.saturating_sub(used) >= len.saturating_add(beside.unwrap_or((budget / 3).min(8 << 30)))
 }
 
+/// The PC's RAM, bytes; 0 where Windows does not say.
+fn installed() -> u64 {
+    // SAFETY: plain data, for which zeros are valid.
+    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    m.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+    // SAFETY: a structure of the length it names.
+    if unsafe { GlobalMemoryStatusEx(&mut m) } != 0 { m.ullTotalPhys } else { 0 }
+}
+
+/// Whether a PC with `ram` bytes can take the ray-tracing area from the card: 16 GB for the 256 MiB of a Series S, 32 GB for
+/// the 512 of a Series X. (Windows reports a little less than is sold.)
+fn ram_for(rays: u64, ram: u64) -> bool {
+    ram / 60 >= rays
+}
+
 impl Mixed {
     /// Holds the heap's addresses and maps card memory into them, before the title runs and before its window is claimed.
     /// `None` where nothing was asked, the card has no room for it, or it did not work out: the heap is RAM as before.
@@ -165,6 +183,10 @@ impl Mixed {
             tracing::error!(asked = text, "lgx: {CARD_HEAP} is not an even number of MiB from 32 to under {TITLE_MIB}; the heap stays in RAM");
             return None;
         };
+        // (The title's ray-tracing area has a span in it, which nothing reads with the light without rays.)
+        let rays = super::by_class::rays_span();
+        let unread = size >= rays + LEAST && crate::trees::area_unread(dev) && ram_for(rays, installed());
+        let size = if unread { size - rays } else { size };
         let ty = dev.caps.rebar_type?;
         let heap = dev.mem_props.memory_types[ty as usize].heap_index as usize;
         let (used, budget, local) = *dev.heap_budgets().get(heap)?;
@@ -201,8 +223,8 @@ impl Mixed {
             // (Reservations and placeholders of ours that are left keep some addresses of the window; there is room beside them.)
             return None;
         }
-        tracing::info!(at = format_args!("{at:#x}"), mib = size >> 20, pieces = made.len(), ms = started.elapsed().as_millis() as u64, "lgx: the first part of the title's heap is mapped card memory ({CARD_HEAP})");
-        Some(Self { at, card: size, taken: AtomicBool::new(false) })
+        tracing::info!(at = format_args!("{at:#x}"), mib = size >> 20, rays_in_ram = unread, pieces = made.len(), ms = started.elapsed().as_millis() as u64, "lgx: the first part of the title's heap is mapped card memory ({CARD_HEAP})");
+        Some(Self { at, card: size, unread, taken: AtomicBool::new(false) })
     }
 
     /// The heap, if this is the request for it. Its card memory is zeros, as fresh pages are.
@@ -221,9 +243,10 @@ fn mixed(at: u64) -> Option<&'static Mixed> {
     (at.wrapping_sub(m.at) < TITLE_MIB << 20 && m.taken.load(Ordering::Acquire)).then_some(m)
 }
 
-/// How much of the title's heap at `base` is card memory for [`super::by_class`] to fill, from its start.
-pub(super) fn card_heap(base: u64) -> Option<u64> {
-    mixed(base).filter(|m| m.at == base).map(|m| m.card)
+/// How much of the title's heap at `base` is card memory for [`super::by_class`] to fill, from its start, and whether the
+/// ray-tracing area belongs in RAM.
+pub(super) fn card_heap(base: u64) -> Option<(u64, bool)> {
+    mixed(base).filter(|m| m.at == base).map(|m| (m.card, m.unread))
 }
 
 /// Where RAM the system has to commit begins in `[from, to)`: behind the card memory mapped into the title's heap.
@@ -276,6 +299,14 @@ mod tests {
             assert_eq!(at, mib << 20);
         }
         assert_eq!(pieces(736 << 20).count(), 12);
+    }
+
+    #[test]
+    fn a_pc_short_of_ram_keeps_the_area_on_the_card() {
+        const M: u64 = 1 << 20;
+        let sold = |gb: u64| gb * 1024 * M - 200 * M;
+        assert!(ram_for(256 * M, sold(16)) && ram_for(512 * M, sold(32)));
+        assert!(!ram_for(256 * M, sold(12)) && !ram_for(512 * M, sold(16)) && !ram_for(256 * M, 0));
     }
 
     #[test]

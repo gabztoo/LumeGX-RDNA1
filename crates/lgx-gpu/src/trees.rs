@@ -65,6 +65,19 @@ pub fn simple_asked() -> bool {
     route::simple_asked()
 }
 
+/// `LGX_SIMPLE_FREES_RAYS`, on: with the light without rays, what is for rays alone takes no card memory. `0` goes back.
+pub const FREES: &str = "LGX_SIMPLE_FREES_RAYS";
+
+pub fn frees() -> bool {
+    larp_core::switch::on_or(FREES, true)
+}
+
+/// Whether nothing will read the title's ray-tracing area, before the host is made: the light without rays was asked for, or
+/// the card is too small for any other.
+pub(crate) fn area_unread(dev: &lgx_vk::Device) -> bool {
+    frees() && route::without_rays(dev.mem_props.memory_heaps_as_slice())
+}
+
 /// The light that is drawn, for the performance panel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Light {
