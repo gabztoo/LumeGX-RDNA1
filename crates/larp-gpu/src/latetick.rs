@@ -30,6 +30,8 @@ static IDLE: AtomicU64 = AtomicU64::new(0);
 static LINE: AtomicU64 = AtomicU64::new(0);
 /// The next list sent is a frame's first.
 static FIRST: AtomicBool = AtomicBool::new(false);
+/// On Vulkan the cap is held at the present alone: what it holds there is told here ([`slept`]), and the ticks follow it.
+static AT_PRESENT: AtomicBool = AtomicBool::new(false);
 /// The mean of what the ticks are held by, microseconds, for the panel.
 static HELD: AtomicU32 = AtomicU32::new(0);
 
@@ -42,8 +44,18 @@ pub fn ask(on: bool) {
     }
 }
 
-pub(crate) fn wanted() -> bool {
+pub fn wanted() -> bool {
     ASKED.load(Relaxed)
+}
+
+/// The Vulkan layer tells of its frames.
+pub fn by_vulkan() {
+    AT_PRESENT.store(true, Relaxed);
+}
+
+/// A cap of the player's own holds the ticks itself.
+fn capped() -> bool {
+    crate::frame::real::set_to() != 0 && !AT_PRESENT.load(Relaxed)
 }
 
 /// What the ticks are held by now, in the mean.
@@ -56,7 +68,7 @@ pub fn status() -> String {
     use larp_core::i18n;
     if !wanted() {
         String::new()
-    } else if crate::frame::real::set_to() != 0 {
+    } else if capped() {
         i18n::text("status.late_start_cap").to_owned()
     } else {
         i18n::format("status.late_start", &[&((HELD.load(Relaxed) + 500) / 1000)])
@@ -69,8 +81,7 @@ fn hold() -> MutexGuard<'static, Option<Hold>> {
 
 /// The update thread is about to run a game tick: holds it until its time.
 pub fn tick_begins() {
-    // (A cap of the player's own holds the ticks itself.)
-    if !wanted() || crate::frame::real::set_to() != 0 {
+    if !wanted() || capped() {
         return;
     }
     let now = crate::inputage::now() as f64;
@@ -83,7 +94,7 @@ pub fn tick_begins() {
 }
 
 /// The submit thread begins a frame: the one before is done with.
-pub(crate) fn submit_begins() {
+pub fn submit_begins() {
     if !wanted() {
         return;
     }
@@ -102,13 +113,18 @@ pub(crate) fn submit_begins() {
 }
 
 /// The submit thread held a present for `us`.
-pub(crate) fn slept(us: u64) {
+pub fn slept(us: u64) {
     SLEPT.fetch_add(us, Relaxed);
 }
 
 /// The card had nothing to do for `us`.
-pub(crate) fn idle(us: u64) {
+pub fn idle(us: u64) {
     IDLE.fetch_add(us, Relaxed);
+}
+
+/// A frame's first work lay `us` before the card came to it.
+pub fn line(us: u64) {
+    LINE.store(us, Relaxed);
 }
 
 /// Lists are about to go to the card's graphics queue, behind the signal `before` of `fence`: the first of a frame is waited
@@ -193,9 +209,9 @@ impl Hold {
         self.spare += (spare - self.spare) * 0.3;
         self.off += ((spare - self.spare).abs() - self.off) * 0.1;
         // What stays in line evens out frames that take longer than others.
-        let reserve = (0.08 * self.each + 1.5 * self.off).clamp(3_000.0, 0.4 * self.each.max(7_500.0));
+        let reserve = self.off.clamp(1_500.0, 0.4 * self.each.max(7_500.0));
         let over = self.spare - reserve;
-        self.by = if over > 0.0 { (0.08 * over).min(0.04 * self.each) } else { (0.3 * over).max(-0.25 * self.each) };
+        self.by = if over > 0.0 { (0.2 * over).min(0.06 * self.each) } else { (0.45 * over).max(-0.25 * self.each) };
         for (sum, of) in self.sums.iter_mut().zip([1.0, 0.0, line, idle, long]) {
             *sum += of;
         }

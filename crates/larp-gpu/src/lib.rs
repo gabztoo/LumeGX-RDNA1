@@ -163,6 +163,7 @@ mod thrown;
 pub mod fsr;
 mod fsrfg;
 pub use fsrfg::vulkan as fsrfg_vulkan;
+pub use mvfg::vulkan as mvfg_vulkan;
 mod helixfg;
 mod fgcar;
 mod fgaside;

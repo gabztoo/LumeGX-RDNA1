@@ -127,6 +127,11 @@ pub struct Device {
     /// A queue for compute alone, beside the graphics queue, where the run asks for it and the card has one
     /// ([`crate::queues`]).
     pub compute: Option<Queue>,
+    /// A queue of its own for showing pictures in their time ([`crate::present::Screen`]), which waits for none of the title's
+    /// work; of the family for compute alone, where that has one to spare.
+    pub shows: Option<Queue>,
+    /// Another of that family, where it has one left: pictures between the title's are made there beside its drawing.
+    pub makes: Option<Queue>,
     /// A transfer-only queue, when the card has one.
     pub transfer: Option<Queue>,
     pub db: ash::ext::descriptor_buffer::Device,
@@ -525,18 +530,25 @@ impl Device {
                 .iter()
                 .position(|q| q.queue_flags.contains(vk::QueueFlags::TRANSFER) && !q.queue_flags.intersects(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE))
                 .map(|i| i as u32);
-            let compute_family = fams
+            let apart_family = fams
                 .iter()
                 .position(|q| q.queue_flags.contains(vk::QueueFlags::COMPUTE) && !q.queue_flags.contains(vk::QueueFlags::GRAPHICS))
-                .map(|i| i as u32)
-                .filter(|_| crate::queues::asked());
-            let prio = [1.0f32];
-            let mut qci = vec![vk::DeviceQueueCreateInfo::default().queue_family_index(gfx_family).queue_priorities(&prio)];
+                .map(|i| i as u32);
+            let compute_family = apart_family.filter(|_| crate::queues::asked());
+            // (Behind the title's own, where that has one of them.)
+            let shows_at = u32::from(compute_family.is_some());
+            let shows_family = apart_family.filter(|&f| fams[f as usize].queue_count > shows_at);
+            let makes_at = shows_at + 1;
+            let makes_family = shows_family.filter(|&f| fams[f as usize].queue_count > makes_at);
+            let prio = [1.0f32; 3];
+            let gfx_prio = &prio[..1];
+            let mut qci = vec![vk::DeviceQueueCreateInfo::default().queue_family_index(gfx_family).queue_priorities(gfx_prio)];
             if let Some(x) = xfer_family {
-                qci.push(vk::DeviceQueueCreateInfo::default().queue_family_index(x).queue_priorities(&prio));
+                qci.push(vk::DeviceQueueCreateInfo::default().queue_family_index(x).queue_priorities(gfx_prio));
             }
-            if let Some(c) = compute_family {
-                qci.push(vk::DeviceQueueCreateInfo::default().queue_family_index(c).queue_priorities(&prio));
+            if let Some(c) = compute_family.or(shows_family) {
+                let count = usize::from(compute_family.is_some()) + usize::from(shows_family.is_some()) + usize::from(makes_family.is_some());
+                qci.push(vk::DeviceQueueCreateInfo::default().queue_family_index(c).queue_priorities(&prio[..count]));
             }
             let mut dci = vk::DeviceCreateInfo::default().queue_create_infos(&qci).enabled_extension_names(&exts);
             dci.p_next = (&raw const f2).cast();
@@ -651,6 +663,8 @@ impl Device {
             Ok(Device {
                 gfx: Queue { family: gfx_family, raw: Mutex::new(raw.get_device_queue(gfx_family, 0)) },
                 compute,
+                shows: shows_family.map(|f| Queue { family: f, raw: Mutex::new(raw.get_device_queue(f, shows_at)) }),
+                makes: makes_family.map(|f| Queue { family: f, raw: Mutex::new(raw.get_device_queue(f, makes_at)) }),
                 transfer,
                 db: ash::ext::descriptor_buffer::Device::new(&instance, &raw),
                 emh: ash::ext::external_memory_host::Device::new(&instance, &raw),
@@ -725,7 +739,7 @@ impl Device {
 
     /// Waits for the queues to drain (tests, teardown).
     pub fn wait_idle(&self) {
-        for q in std::iter::once(&self.gfx).chain(&self.compute) {
+        for q in std::iter::once(&self.gfx).chain(&self.compute).chain(&self.makes).chain(&self.shows) {
             let q = q.raw.lock().unwrap();
             // SAFETY: a live queue, held.
             unsafe {
@@ -814,13 +828,15 @@ impl HostBuffer {
     fn of(dev: &Arc<Device>, len: u64, usage: vk::BufferUsageFlags, vram: bool, cached: bool, among: u32) -> Result<HostBuffer> {
         unsafe {
             let d = &dev.raw;
-            let buffer = d.create_buffer(
-                &vk::BufferCreateInfo::default()
-                    .size(len)
-                    .usage(usage | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST)
-                    .shared(),
-                None,
-            )?;
+            // (Also by pictures made beside the title's work, where the run asks for no compute queue.)
+            let families = [dev.gfx.family, dev.makes.as_ref().map_or(dev.gfx.family, |q| q.family)];
+            let mut ci = vk::BufferCreateInfo::default()
+                .size(len)
+                .usage(usage | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST);
+            if families[0] != families[1] {
+                ci = ci.sharing_mode(vk::SharingMode::CONCURRENT).queue_family_indices(&families);
+            }
+            let buffer = d.create_buffer(&ci.shared(), None)?;
             let req = d.get_buffer_memory_requirements(buffer);
             let bits = req.memory_type_bits & among;
             let compatible = |i: &u32| bits & (1u32 << *i) != 0;

@@ -83,11 +83,12 @@ use std::time::{Duration, Instant};
 
 use ash::vk;
 use lgx_present::swap::Window;
-use lgx_vk::present::Swapchain;
-use lgx_vk::submit::{SemOp, Timeline};
+use lgx_vk::present::{Backbuffer, Picture, Swapchain};
+use lgx_vk::submit::Timeline;
 
 use super::once;
 
+pub(crate) mod bars;
 pub mod between;
 mod paced;
 mod panels;
@@ -111,10 +112,10 @@ fn planes_enabled() -> bool {
     *ENABLED.get_or_init(|| larp_core::switch::on("LGX_PLANES"))
 }
 
-/// Images of the swapchain beside the usual ones with frame generation: two are drawn at a time, and one is held back.
-const MORE_IMAGES: u32 = 2;
-/// How long a present waits for an image while others are still to be shown.
-const IMAGE_PATIENCE: Duration = Duration::from_millis(100);
+/// How long a present waits while frames before it are still to be shown.
+const ROOM_PATIENCE: Duration = Duration::from_millis(100);
+/// The most pictures kept: of the frames that wait, the one shown and the one made.
+const PICTURES: usize = 16;
 
 /// The presenter, made at the first present; `None` after it could not be made.
 static PRESENTER: Mutex<Option<Option<Presenter>>> = Mutex::new(None);
@@ -172,7 +173,58 @@ pub struct Presenter {
     waits: [u64; 2],
     /// Shows the pictures in their time, with frame generation; none: each is shown as it is handed in.
     paced: Option<paced::Paced>,
+    /// What they are kept in until then.
+    pictures: Vec<Arc<Picture>>,
     between: between::Between,
+    beside: Option<Beside>,
+}
+
+/// The queue on which pictures are made beside the title's work ([`lgx_vk::Device::makes`]).
+struct Beside {
+    pool: vk::CommandPool,
+    /// As [`Presenter::cbs`], with the points of `timeline`.
+    cbs: Vec<(vk::CommandBuffer, u64)>,
+    timeline: Arc<Timeline>,
+    /// What was last sent there: the point of its present.
+    sent: u64,
+    over: planes::Beside,
+    /// Something could not be recorded or sent there: the title's queue makes the pictures from then on.
+    refused: bool,
+}
+
+impl Beside {
+    fn new(dev: &Arc<lgx_vk::Device>) -> Option<Beside> {
+        let info = vk::CommandPoolCreateInfo::default().queue_family_index(dev.makes.as_ref()?.family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER);
+        let (timeline, over) = (Arc::new(Timeline::new(dev, 0).ok()?), planes::Beside::new(dev).ok()?);
+        // (Last: nothing is left behind where one of the others cannot be made.)
+        // SAFETY: a pool on that queue's family, owned by the presenter.
+        let pool = unsafe { dev.raw.create_command_pool(&info, None) }.ok()?;
+        Some(Beside { pool, cbs: Vec::new(), timeline, sent: 0, over, refused: false })
+    }
+
+    /// The point up to which all is done that the presents sent there.
+    fn done(&self) -> u64 {
+        let completed = self.timeline.completed();
+        if completed >= self.sent { u64::MAX } else { completed }
+    }
+}
+
+/// `LGX_MVFG_QUEUE=0`: the pictures between are made on the title's own queue.
+fn beside_asked() -> bool {
+    static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| larp_core::switch::on_or("LGX_MVFG_QUEUE", true))
+}
+
+/// A command buffer of `pool` that the card is done with at `done`.
+fn free_buffer(d: &ash::Device, pool: vk::CommandPool, cbs: &mut Vec<(vk::CommandBuffer, u64)>, done: u64) -> Option<vk::CommandBuffer> {
+    if let Some((cb, point)) = cbs.iter_mut().find(|(_, p)| *p <= done) {
+        *point = u64::MAX;
+        return Some(*cb);
+    }
+    // SAFETY: a command buffer of the presenter's pool.
+    let cb = unsafe { d.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1)) }.ok()?[0];
+    cbs.push((cb, u64::MAX));
+    Some(cb)
 }
 
 // SAFETY: Vulkan handles, used under the presenter's lock.
@@ -221,22 +273,10 @@ fn make_presenter() -> Option<Presenter> {
     crate::pacing::pacing().use_points(Arc::new(PresentPoints(timeline.clone())));
     tracing::info!(width = swap.extent.width, height = swap.extent.height, format = ?swap.format.format,
         colour_space = ?swap.format.color_space, "lgx: Vulkan swapchain on the title's window");
-    Some(Presenter { swap, panels: panels::Panels::default(), over: None, hwnd, made_for: client_size(hwnd), pool, cbs: Vec::new(), timeline, next: 0, waits: [0; 2], paced: None, between: between::Between::default() })
+    Some(Presenter { swap, panels: panels::Panels::default(), over: None, hwnd, made_for: client_size(hwnd), pool, cbs: Vec::new(), timeline, next: 0, waits: [0; 2], paced: None, pictures: Vec::new(), between: between::Between::default(), beside: if beside_asked() { Beside::new(&host.dev) } else { None } })
 }
 
 impl Presenter {
-    fn command_buffer(&mut self, d: &ash::Device, done: u64) -> Option<vk::CommandBuffer> {
-        if let Some(i) = self.cbs.iter().position(|&(_, p)| p <= done) {
-            let cb = self.cbs[i].0;
-            self.cbs[i].1 = u64::MAX;
-            return Some(cb);
-        }
-        // SAFETY: a command buffer of the presenter's pool.
-        let cb = unsafe { d.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(self.pool).command_buffer_count(1)) }.ok()?[0];
-        self.cbs.push((cb, u64::MAX));
-        Some(cb)
-    }
-
     /// What draws planes on the swapchain's images as they are now.
     fn over(&mut self, dev: &Arc<lgx_vk::Device>) -> Option<&planes::Over> {
         let format = self.swap.format.format;
@@ -256,70 +296,180 @@ impl Presenter {
             .as_ref()
     }
 
-    fn acquire(&mut self) -> lgx_vk::Result<lgx_vk::present::Backbuffer> {
-        if self.paced.is_some() { self.swap.acquire_beside(IMAGE_PATIENCE) } else { self.swap.acquire() }
-    }
-
     /// The swapchain for the window as it is now, once nothing of the old one is still to be shown.
     fn recreate(&mut self) -> Result<(), String> {
+        self.made_for = client_size(self.hwnd);
+        self.remade(|swap, size| swap.recreate(size))
+    }
+
+    fn remade(&mut self, make: impl FnOnce(&mut Swapchain, (u32, u32)) -> lgx_vk::Result<()>) -> Result<(), String> {
         if let Some(paced) = &self.paced {
             paced.drain();
+            paced.on(None);
         }
-        self.made_for = client_size(self.hwnd);
-        self.swap.recreate(self.made_for).map_err(|e| e.to_string())
+        make(&mut self.swap, self.made_for).map_err(|e| e.to_string())?;
+        if let Some(paced) = &self.paced {
+            paced.on(Some(self.swap.screen().map_err(|e| e.to_string())?));
+        }
+        Ok(())
     }
 
     /// Frame generation goes on or off: the thread that shows the pictures in their time comes or goes, and the swapchain is
-    /// made again with the images it needs. Without the thread it stays off, and is tried again at the next present.
+    /// made again. Without the thread it stays off, and is tried again at the next present.
     fn generation(&mut self, on: bool) -> Result<(), String> {
-        if let Some(paced) = self.paced.take() {
-            paced.drain();
-        }
+        // (What it still has to show goes out as it ends.)
+        self.paced = None;
         if on {
-            self.paced = paced::Paced::new(self.timeline.clone());
-        } else {
-            self.between.rests();
+            self.paced = paced::Paced::new();
         }
         let on = self.paced.is_some();
         self.made_for = client_size(self.hwnd);
-        self.swap.hold_more(if on { MORE_IMAGES } else { 0 }, self.made_for).map_err(|e| e.to_string())?;
+        self.remade(|swap, size| swap.hold_more(u32::from(on), Some(vk::Format::R8G8B8A8_UNORM).filter(|_| on && beside_asked()), size))?;
+        if !on {
+            // (The card is done with them: the swapchain was made again.)
+            self.pictures.clear();
+        }
         tracing::info!(on, "lgx: frame generation: the swapchain is made for it");
         Ok(())
     }
 
+    /// An image of the swapchain to draw this present in.
+    fn backbuffer(&mut self) -> Result<Backbuffer, String> {
+        match self.swap.acquire() {
+            Ok(bb) => Ok(bb),
+            // (No image came free in time: this frame is not shown.)
+            Err(e @ lgx_vk::Error::Vk(vk::Result::TIMEOUT | vk::Result::NOT_READY)) => Err(e.to_string()),
+            Err(_) => {
+                self.recreate()?;
+                self.swap.acquire().map_err(|e| e.to_string())
+            }
+        }
+    }
+
+    /// `count` pictures that are shown, or that no present has yet.
+    fn free_pictures(&mut self, count: usize) -> Result<Vec<Arc<Picture>>, String> {
+        let swap = &self.swap;
+        self.pictures.retain(|p| swap.takes(p) || Arc::strong_count(p) > 1);
+        let mut free: Vec<_> = self.pictures.iter().filter(|p| Arc::strong_count(p) == 1 && swap.takes(p)).take(count).cloned().collect();
+        while free.len() < count {
+            if self.pictures.len() >= PICTURES {
+                return Err("too many pictures are still to be shown".to_owned());
+            }
+            let made = Arc::new(swap.picture().map_err(|e| format!("no texture for a picture ({e})"))?);
+            self.pictures.push(made.clone());
+            free.push(made);
+        }
+        Ok(free)
+    }
+
+    /// Records the making of `pictures` from the frame just kept, for the other queue, with the panels over them.
+    fn make_beside(&mut self, dev: &Arc<lgx_vk::Device>, pictures: &[Arc<Picture>], panels_done: u64, point: u64) -> Option<vk::CommandBuffer> {
+        use vk::{AccessFlags2 as A, Handle, ImageLayout as L, PipelineStageFlags2 as S};
+        let d = &dev.raw;
+        let beside = self.beside.as_mut()?;
+        let cb = free_buffer(d, beside.pool, &mut beside.cbs, beside.timeline.completed())?;
+        lgx_vk::queues::own(beside.pool, cb);
+        let outputs: Vec<_> = pictures.iter().map(|p| crate::rec::foreign::Viewed {
+            view: p.view.as_raw(),
+            texture: crate::rec::foreign::Texture { image: p.image.as_raw(), format: p.format.as_raw(), extent: [p.extent.width, p.extent.height], layers: 1, mips: 1, sides: 2, depth: false, stencil: false },
+        }).collect();
+        let (colour, any) = (vk::ImageAspectFlags::COLOR, A::MEMORY_READ | A::MEMORY_WRITE);
+        let (kept, copied) = ((L::GENERAL, S::ALL_COMMANDS, any), (L::TRANSFER_DST_OPTIMAL, S::ALL_TRANSFER, A::TRANSFER_WRITE));
+        // SAFETY: a free command buffer of our pool; the pictures were shown, and live until they are again.
+        let recorded = unsafe {
+            d.reset_command_buffer(cb, vk::CommandBufferResetFlags::empty())
+                .and_then(|()| d.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)))
+                .map_err(|e| e.to_string())
+                .and_then(|()| {
+                    for p in pictures {
+                        lgx_vk::submit::image_barrier(d, cb, p.image, colour, (L::UNDEFINED, S::ALL_COMMANDS, A::NONE), kept);
+                    }
+                    self.between.make(cb, &outputs)?;
+                    pictures.iter().for_each(|p| beside.over.record(cb, p));
+                    if overlay_enabled() && (lgx_present::overlay::shown() || self.panels.active()) {
+                        for p in pictures {
+                            lgx_vk::submit::image_barrier(d, cb, p.image, colour, kept, copied);
+                            self.panels.record(dev, cb, p.image, p.extent, p.format, false, self.hwnd as usize, panels_done, point);
+                            lgx_vk::submit::image_barrier(d, cb, p.image, colour, copied, kept);
+                        }
+                    }
+                    lgx_vk::submit::barrier(d, cb, S::ALL_COMMANDS, A::MEMORY_WRITE, S::ALL_COMMANDS, any);
+                    d.end_command_buffer(cb).map_err(|e| e.to_string())
+                })
+        };
+        let sent = recorded.is_ok();
+        // (Not sent: free again at once.)
+        beside.cbs.iter_mut().filter(|(c, _)| *c == cb).for_each(|(_, at)| *at = if sent { point } else { 0 });
+        match recorded {
+            Ok(()) => {
+                once!(info, "lgx: frame generation: the pictures are made on a compute queue of their own");
+                Some(cb)
+            }
+            Err(why) => {
+                beside.refused = true;
+                once!(warn, "lgx: frame generation: nothing made beside the title's work: {why}");
+                None
+            }
+        }
+    }
+
     /// Copies the first of `shown` (GENERAL, its rectangle or all of it) into the next swapchain image, lays the others
     /// over it and presents it; the point the present's copy reaches on the card.
-    /// With `given`, the frame's inputs for frame generation, a picture between the last frame's and this one's goes before it
-    /// where there can be one.
-    fn present(&mut self, shown: &[planes::Shown], given: Option<&between::Given>) -> Result<u64, String> {
+    /// With `given`, pictures may also be made and shown between the last frame and this one.
+    fn present(&mut self, shown: &[planes::Shown], given: Option<&between::Given>, (now, tick): (Instant, Option<Instant>), apart: bool) -> Result<u64, String> {
         let ((image, rect, pq), later) = shown.split_first().ok_or("no plane")?;
         let host = crate::host::vk().ok_or("no card")?;
         let d = &host.dev.raw;
         let sample = profile_waits().then(Instant::now);
-        if between::on() != self.paced.is_some() {
-            self.generation(self.paced.is_none())?;
+        let asked = between::asked();
+        self.between.choose(asked.map(|(kind, _)| kind));
+        if asked.is_some() != self.paced.is_some() {
+            self.generation(asked.is_some())?;
         }
         // (A driver may go on with the old size, stretched, and say nothing: Alt+Enter changes it.)
         if self.paced.as_ref().is_some_and(paced::Paced::stale) || resized(self.made_for, client_size(self.hwnd)) {
             self.recreate()?;
         }
-        let bb = match self.acquire() {
-            Ok(bb) => bb,
-            // (No image came free in time: this frame is not shown.)
-            Err(e @ lgx_vk::Error::Vk(vk::Result::TIMEOUT | vk::Result::NOT_READY)) => return Err(e.to_string()),
-            Err(_) => {
-                self.recreate()?;
-                self.acquire().map_err(|e| e.to_string())?
-            }
+        // (A frame that waits here for the screen could have begun later by it.)
+        let held = Instant::now();
+        if let Some(paced) = &self.paced {
+            paced.room(ROOM_PATIENCE);
+            crate::late::slept(held.elapsed());
+        }
+        let (step, moments, start, long) = if self.paced.is_some() {
+            self.between.ready(image, rect.is_none_or(|r| whole(r, image.extent)) && !*pq && !self.swap.hdr10(), given, now)
+        } else {
+            (None, vec![1.0], 1.0, Duration::ZERO)
         };
-        let step = if self.paced.is_some() { self.between.ready(image, rect.is_none_or(|r| whole(r, image.extent)) && !*pq && !self.swap.hdr10(), given) } else { None };
-        // (No second image free: the frame goes to the library all the same, and is shown alone.)
-        let before = step.filter(|s| s.shows()).and_then(|_| self.acquire().ok());
+        // Only a moment of 1 is the title's own picture.
+        let generated = moments.len() - usize::from(moments.last() == Some(&1.0));
+        // Drawn straight into the swapchain, or kept until their time.
+        let bb = if self.paced.is_some() {
+            None
+        } else {
+            let held = Instant::now();
+            let bb = self.backbuffer()?;
+            crate::late::slept(held.elapsed());
+            Some(bb)
+        };
+        let pictures = if bb.is_none() { self.free_pictures(moments.len())? } else { Vec::new() };
+        let drawn: Vec<(vk::Image, vk::ImageView)> = bb.iter().map(|b| (b.image, b.view)).chain(pictures.iter().map(|p| (p.image, p.view))).collect();
         if let Some(t) = sample {
             self.waits[0] += t.elapsed().as_micros() as u64;
         }
         let done = self.timeline.completed();
-        let cb = self.command_buffer(d, done).ok_or("no command buffer")?;
+        let cb = free_buffer(d, self.pool, &mut self.cbs, done).ok_or("no command buffer")?;
+        // The pictures between are made on the other queue, straight into what is shown: of one size, in
+        // the format programs write.
+        let like_shown = (image.extent.width, image.extent.height) == (self.swap.extent.width, self.swap.extent.height) && self.swap.format.format == vk::Format::R8G8B8A8_UNORM;
+        let on_other = step.is_some() && planes::Beside::takes(later) && like_shown && self.between.runs_beside() && self.beside.as_ref().is_some_and(|b| !b.refused);
+        if step.is_some() && !on_other && beside_asked() && self.between.runs_beside() {
+            once!(info, picture = ?(image.format, image.extent), shown = ?(self.swap.format.format, self.swap.extent), queue = self.beside.is_some(),
+                planes = ?later.iter().map(|p| (p.0.format, p.2)).collect::<Vec<_>>(), "lgx: frame generation: the pictures are made on the title's queue");
+        }
+        // (What the panels' texts were sent for.)
+        let panels_done = done.min(self.beside.as_ref().map_or(u64::MAX, Beside::done));
+        let (mut made, mut beside_cb, mut lost) = (Vec::new(), None, 0);
         let [l, t, r, b] = rect.unwrap_or([0, 0, image.extent.width as i32, image.extent.height as i32]);
         let src = [vk::Offset3D { x: l, y: t, z: 0 }, vk::Offset3D { x: r.max(l + 1), y: b.max(t + 1), z: 1 }];
         let dst = [vk::Offset3D::default(), vk::Offset3D { x: self.swap.extent.width as i32, y: self.swap.extent.height as i32, z: 1 }];
@@ -332,50 +482,59 @@ impl Presenter {
             d.reset_command_buffer(cb, vk::CommandBufferResetFlags::empty()).map_err(|e| e.to_string())?;
             d.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).map_err(|e| e.to_string())?;
             crate::rec::program_time::begins(cb);
-            let made = match (step, given) {
-                (Some(step), Some(given)) => self.between.record(d, cb, image, given, step),
-                _ => None,
-            };
+            match (step, given) {
+                (Some(step), Some(given)) if on_other => {
+                    if self.between.keep(d, cb, image, given, step, &moments[..generated], apart) {
+                        let kept = self.beside.as_mut().unwrap().over.keep(cb, later);
+                        beside_cb = kept.ok().and_then(|()| self.make_beside(&host.dev, &pictures[..generated], panels_done, point));
+                    }
+                }
+                (Some(step), Some(given)) => made = self.between.record(d, cb, image, given, step, &moments[..generated], apart),
+                _ => {}
+            }
             let read = (vk::PipelineStageFlags2::ALL_TRANSFER | vk::PipelineStageFlags2::FRAGMENT_SHADER, vk::AccessFlags2::TRANSFER_READ | vk::AccessFlags2::SHADER_SAMPLED_READ);
             lgx_vk::submit::barrier(d, cb, vk::PipelineStageFlags2::ALL_COMMANDS, vk::AccessFlags2::MEMORY_WRITE, read.0, read.1);
             let extent = self.swap.extent;
             let hdr10 = self.swap.hdr10();
             // A first plane in the picture's own colour space is copied; one to be converted is drawn like the others.
             let convert = planes::way(*pq, hdr10) != planes::AS_IS && self.over(&host.dev).is_some();
-            // (Without a picture between them the title's own goes into both.)
-            let from = [Some((&bb, image)), before.as_ref().map(|b| (b, made.as_ref().unwrap_or(image)))];
-            for (bb, image) in from.into_iter().flatten() {
-                self.swap.begin_image(cb, bb, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
+            for (i, &(to, view)) in drawn.iter().enumerate().skip(if beside_cb.is_some() { generated } else { 0 }) {
+                let image = made.get(i).unwrap_or(image);
+                self.swap.begin_image(cb, to, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
                 if !convert {
-                    d.cmd_blit_image(cb, image.image, vk::ImageLayout::GENERAL, bb.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[blit], vk::Filter::LINEAR);
+                    d.cmd_blit_image(cb, image.image, vk::ImageLayout::GENERAL, to, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[blit], vk::Filter::LINEAR);
                 }
                 let drawn_planes = if convert { shown } else { later };
                 if !drawn_planes.is_empty() && let Some(over) = self.over(&host.dev) {
                     use vk::{AccessFlags2 as A, ImageLayout as L, PipelineStageFlags2 as S};
                     let copied = (L::TRANSFER_DST_OPTIMAL, S::ALL_TRANSFER, A::TRANSFER_WRITE);
                     let drawn = (L::COLOR_ATTACHMENT_OPTIMAL, S::COLOR_ATTACHMENT_OUTPUT, A::COLOR_ATTACHMENT_READ | A::COLOR_ATTACHMENT_WRITE);
-                    lgx_vk::submit::image_barrier(d, cb, bb.image, vk::ImageAspectFlags::COLOR, copied, drawn);
-                    over.record(cb, bb.view, extent, drawn_planes, hdr10, lgx_present::hdr::paper_white(), convert);
-                    lgx_vk::submit::image_barrier(d, cb, bb.image, vk::ImageAspectFlags::COLOR, drawn, copied);
+                    lgx_vk::submit::image_barrier(d, cb, to, vk::ImageAspectFlags::COLOR, copied, drawn);
+                    over.record(cb, view, extent, drawn_planes, hdr10, lgx_present::hdr::paper_white(), convert);
+                    lgx_vk::submit::image_barrier(d, cb, to, vk::ImageAspectFlags::COLOR, drawn, copied);
                 }
                 if overlay_enabled() && (lgx_present::overlay::shown() || self.panels.active()) {
-                    self.panels.record(&host.dev, cb, bb.image, self.swap.extent, self.swap.format.format, hdr10, self.hwnd as usize, done, point);
+                    self.panels.record(&host.dev, cb, to, self.swap.extent, self.swap.format.format, hdr10, self.hwnd as usize, panels_done, point);
                 }
-                self.swap.end_image(cb, bb, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
+                match &bb {
+                    Some(bb) => self.swap.end_image(cb, bb, vk::ImageLayout::TRANSFER_DST_OPTIMAL),
+                    None => {
+                        let (all, write) = (vk::PipelineStageFlags2::ALL_COMMANDS, vk::AccessFlags2::MEMORY_WRITE);
+                        let (was, kept) = ((vk::ImageLayout::TRANSFER_DST_OPTIMAL, all, write), (vk::ImageLayout::GENERAL, all, vk::AccessFlags2::MEMORY_READ));
+                        lgx_vk::submit::image_barrier(d, cb, to, vk::ImageAspectFlags::COLOR, was, kept);
+                    }
+                }
             }
             crate::rec::trail::note_other(cb, "present blit (image)", ash::vk::Handle::as_raw(image.image), 0);
             d.end_command_buffer(cb).map_err(|e| e.to_string())?;
             let cbi = [vk::CommandBufferSubmitInfo::default().command_buffer(cb)];
-            let SemOp { sem: asem, stages: astages, .. } = bb.acquired;
-            let mut wi = vec![vk::SemaphoreSubmitInfo::default().semaphore(asem).stage_mask(astages)];
-            wi.extend(before.as_ref().map(|b| vk::SemaphoreSubmitInfo::default().semaphore(b.acquired.sem).stage_mask(b.acquired.stages)));
+            let mut wi: Vec<_> = bb.iter().map(|b| vk::SemaphoreSubmitInfo::default().semaphore(b.acquired.sem).stage_mask(b.acquired.stages)).collect();
             wi.extend(lgx_vk::mem::bound_wait());
             let all = vk::PipelineStageFlags2::ALL_COMMANDS;
-            let mut si = vec![
-                vk::SemaphoreSubmitInfo::default().semaphore(bb.rendered.sem).stage_mask(all),
-                vk::SemaphoreSubmitInfo::default().semaphore(self.timeline.sem).value(point).stage_mask(all),
-            ];
-            si.extend(before.as_ref().map(|b| vk::SemaphoreSubmitInfo::default().semaphore(b.rendered.sem).stage_mask(all)));
+            // What this present writes for the other queue may still be read there.
+            wi.extend(self.beside.iter().filter(|b| b.sent > 0).map(|b| vk::SemaphoreSubmitInfo::default().semaphore(b.timeline.sem).value(b.sent).stage_mask(all)));
+            let mut si: Vec<_> = bb.iter().map(|b| vk::SemaphoreSubmitInfo::default().semaphore(b.rendered.sem).stage_mask(all)).collect();
+            si.push(vk::SemaphoreSubmitInfo::default().semaphore(self.timeline.sem).value(point).stage_mask(all));
             let submit = vk::SubmitInfo2::default().command_buffer_infos(&cbi).wait_semaphore_infos(&wi).signal_semaphore_infos(&si);
             // (Ahead of the submission, as the queues do.)
             crate::mem::retire::submitted(crate::mem::retire::PRESENT_LANE, point);
@@ -383,23 +542,57 @@ impl Presenter {
             crate::sub::sender::all_sent();
             let from = Instant::now();
             let q = host.dev.gfx.raw.lock().unwrap_or_else(|e| e.into_inner());
-            d.queue_submit2(*q, &[submit], vk::Fence::null()).map_err(|e| e.to_string())?;
+            let sent = d.queue_submit2(*q, &[submit], vk::Fence::null());
             drop(q);
+            if let Err(e) = sent {
+                // (Nothing of it ran: the buffers are free, and what the generator kept is not there.)
+                self.cbs.iter_mut().filter(|(c, _)| *c == cb).for_each(|(_, at)| *at = 0);
+                self.beside.iter_mut().flat_map(|b| &mut b.cbs).filter(|(c, _)| Some(*c) == beside_cb).for_each(|(_, at)| *at = 0);
+                self.between.broken();
+                return Err(e.to_string());
+            }
+            self.cbs.iter_mut().filter(|(c, _)| *c == cb).for_each(|(_, at)| *at = point);
             crate::rec::program_time::sent(from, crate::rec::program_time::PRESENT, &[cb], wi.len());
+            if let (Some(cb), Some(beside), Some(queue)) = (beside_cb, &mut self.beside, &host.dev.makes) {
+                let cbi = [vk::CommandBufferSubmitInfo::default().command_buffer(cb)];
+                let wi = [vk::SemaphoreSubmitInfo::default().semaphore(self.timeline.sem).value(point).stage_mask(all)];
+                let si = [vk::SemaphoreSubmitInfo::default().semaphore(beside.timeline.sem).value(point).stage_mask(all)];
+                let submit = vk::SubmitInfo2::default().command_buffer_infos(&cbi).wait_semaphore_infos(&wi).signal_semaphore_infos(&si);
+                let sent = d.queue_submit2(*queue.raw.lock().unwrap_or_else(|e| e.into_inner()), &[submit], vk::Fence::null());
+                match sent {
+                    Ok(()) => {
+                        beside.sent = point;
+                        crate::rec::foreign::sent_beside(&beside.timeline, point);
+                    }
+                    Err(e) => {
+                        // (The title's own picture is there, and shown alone.)
+                        beside.refused = true;
+                        beside.cbs.iter_mut().filter(|(c, _)| *c == cb).for_each(|(_, at)| *at = 0);
+                        lost = generated;
+                        once!(warn, "lgx: frame generation: the other queue took nothing: {e}");
+                    }
+                }
+            }
+            if self.beside.as_ref().is_some_and(|b| b.refused) && on_other {
+                self.between.broken();
+            }
         }
         crate::pso::spirv::spent_budgets();
         crate::rec::trail::submitted(&host.dev, &[cb], self.timeline.sem, point);
-        if let Some(e) = self.cbs.iter_mut().find(|(c, _)| *c == cb) {
-            e.1 = point;
-        }
         let sampled = sample.map(|_| Instant::now());
         let from = Instant::now();
         let shown = match &self.paced {
             Some(paced) => {
-                paced.show(before.as_ref().map(|b| self.swap.ticket(b)), self.swap.ticket(&bb), point);
+                if step.is_some_and(|s| s.shows()) {
+                    self.between.extra(pictures.len() - 1);
+                }
+                paced.show(pictures.into_iter().zip(moments).skip(lost).collect(), (start, long), tick, match &self.beside {
+                    Some(beside) if beside.sent == point => (beside.timeline.clone(), point),
+                    _ => (self.timeline.clone(), point),
+                });
                 Ok(true)
             }
-            None => self.swap.present(&bb),
+            None => self.swap.present(bb.as_ref().unwrap()),
         };
         crate::rec::program_time::sent(from, crate::rec::program_time::PRESENT + 1, &[], 0);
         match shown {
@@ -443,6 +636,11 @@ pub fn shut() {
         host.dev.wait_idle();
         // SAFETY: the card is idle; the pool is ours.
         unsafe { host.dev.raw.destroy_command_pool(p.pool, None) };
+        if let Some(beside) = &p.beside {
+            lgx_vk::queues::forget(beside.pool);
+            // SAFETY: as above; its queue was waited for too.
+            unsafe { host.dev.raw.destroy_command_pool(beside.pool, None) };
+        }
     }
 }
 
@@ -493,12 +691,14 @@ pub(crate) extern "system" fn present_x(this: This, count: u32, planes: *const P
     if let Some(t) = before {
         AUTHORIZE_US.fetch_add(t.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
     }
+    let (now, tick) = (Instant::now(), crate::late::tick());
+    let apart = planes.len() > 1;
     let shown = shown(planes);
     if let Some((image, ..)) = shown.first() {
         crate::tex::image::presents(image.extent.width, image.extent.height);
     }
     let given = between::taken();
-    let present: Box<dyn FnOnce() + Send> = Box::new(move || show(token, &shown, given.as_ref()));
+    let present: Box<dyn FnOnce() + Send> = Box::new(move || show(token, &shown, given.as_ref(), (now, tick), apart));
     match super::host() {
         Ok(host) => host.present(super::queue::host_index(this), present),
         Err(_) => present(),
@@ -507,9 +707,9 @@ pub(crate) extern "system" fn present_x(this: This, count: u32, planes: *const P
 }
 
 /// Runs a present in its turn: shows `planes`, then tells the pacing and the counters.
-fn show(token: u64, planes: &[planes::Shown], given: Option<&between::Given>) {
+fn show(token: u64, planes: &[planes::Shown], given: Option<&between::Given>, when: (Instant, Option<Instant>), apart: bool) {
     let point = match planes {
-        [_, ..] => match with_presenter(|p| p.present(planes, given)) {
+        [_, ..] => match with_presenter(|p| p.present(planes, given, when, apart)) {
             Some(Ok(point)) => Some(point),
             Some(Err(e)) => {
                 once!(error, "lgx: a present failed: {e}");
@@ -533,7 +733,155 @@ fn show(token: u64, planes: &[planes::Shown], given: Option<&between::Given>) {
 
 #[cfg(test)]
 mod tests {
-    use super::resized;
+    use super::*;
+
+    /// Makes nothing: where the pictures go is what is looked at.
+    struct Blank;
+    impl between::Generator for Blank {
+        fn takes(&self, _: &crate::rec::foreign::Texture, _: &between::Told) -> bool {
+            true
+        }
+        fn most(&self) -> usize {
+            3
+        }
+        fn generate(&mut self, _: *mut std::ffi::c_void, _: &between::Textures, _: &between::Told, _: &[f32], _: bool) -> Result<(), String> {
+            Ok(())
+        }
+        fn runs_beside(&self) -> bool {
+            true
+        }
+        fn keep(&mut self, _: *mut std::ffi::c_void, _: &between::Textures, _: &between::Told, _: &[f32], _: bool) -> Result<(), String> {
+            Ok(())
+        }
+        fn make(&mut self, cb: *mut std::ffi::c_void, _: &[crate::rec::foreign::Viewed]) -> Result<(), String> {
+            if let Some(&(filled, count)) = BESIDE.get() {
+                // SAFETY: the recording command buffer of the queue beside the title's, and a buffer that lives for the test.
+                unsafe { fill(&crate::host::vk().unwrap().dev.raw, vk::Handle::from_raw(cb as u64), filled, count) };
+            }
+            Ok(())
+        }
+    }
+
+    /// What the card fills on the queue the pictures are made on, and how often: their work, about 4 ms.
+    static BESIDE: std::sync::OnceLock<(vk::Buffer, u32)> = std::sync::OnceLock::new();
+
+    /// # Safety
+    /// A recording command buffer and a live buffer.
+    unsafe fn fill(d: &ash::Device, cb: vk::CommandBuffer, filled: vk::Buffer, n: u32) {
+        let all = vk::PipelineStageFlags2::ALL_COMMANDS;
+        for _ in 0..n {
+            // SAFETY: as the caller says.
+            unsafe { d.cmd_fill_buffer(cb, filled, 0, vk::WHOLE_SIZE, 7) };
+            lgx_vk::submit::barrier(d, cb, all, vk::AccessFlags2::MEMORY_WRITE, all, vk::AccessFlags2::MEMORY_WRITE);
+        }
+    }
+
+    /// 25 frames a second, with two pictures between each two, while the card has work of the title's nearly all the time:
+    /// all of them are shown, and at even steps.
+    #[test]
+    #[ignore = "opens a window, needs a card with our driver (VK_DRIVER_FILES): with AMD's a picture waits for the title's work"]
+    fn every_picture_is_shown_in_its_time_beside_a_busy_title() {
+        let plan: fn(between::Kind) -> between::Planner = |_| Box::new(|_, anew| if anew { (vec![1.0], 1.0, Duration::ZERO) } else { (vec![1.0 / 3.0, 2.0 / 3.0, 1.0], 1.0 / 3.0, Duration::ZERO) });
+        let (shown, generated, at) = beside_a_busy_title(plan, 75, |k| [5, 0, 8, 3, 10, 1, 6][k % 7], |_| 1.0);
+        assert!(shown >= 174 && generated >= 116, "pictures are missing");
+        assert!((11.0..16.0).contains(&at[1]) && at[2] < 20.0, "not at even steps");
+    }
+
+    /// A rate for a title that presents its frames very unevenly, and whose frames are not alike for the card
+    /// either: as played in heavy places.
+    #[test]
+    #[ignore = "as the test before, and each in a process of its own"]
+    fn a_rate_is_shown_evenly_of_an_uneven_title() {
+        // (As `larp_gpu::fgrate` chooses them.)
+        let plan: fn(between::Kind) -> between::Planner = |_| {
+            let (mut mean, mut of) = (40.0f32, 4.0f32);
+            Box::new(move |gap, anew| {
+                mean += (gap.as_secs_f32() * 1e3 - mean) / of;
+                of = (of + 0.5).min(24.0);
+                if anew { (vec![1.0], 1.0, Duration::ZERO) } else { (vec![1.0 / 3.0, 2.0 / 3.0, 1.0], 1.0 / 3.0, Duration::from_secs_f32(mean / 1e3)) }
+            })
+        };
+        let (_, _, at) = beside_a_busy_title(plan, 250, |k| [0, 22, 5, 30, 11, 0, 27, 3, 16, 8, 34][k % 11], |k| [1.0, 0.8, 1.15, 0.9, 1.1][k % 5]);
+        assert!((12.3..14.3).contains(&at[1]) && at[0] > 7.5 && at[2] < 21.0, "not at even steps");
+    }
+
+    /// Runs the presenter for `frames` at 25 a second, each presented `off(k)` ms late and `heavy(k)` of the usual work for
+    /// the card: how many pictures were shown, how many of them generated, and the ms between them at 5 %, half, 95 % and most.
+    fn beside_a_busy_title(plan: fn(between::Kind) -> between::Planner, frames: u32, off: fn(usize) -> u64, heavy: fn(usize) -> f32) -> (usize, usize, [f32; 4]) {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows_sys::Win32::UI::WindowsAndMessaging::*;
+        const FRAME: Duration = Duration::from_millis(40);
+        let card = crate::tex::on_card::Card::get().expect("a card");
+        let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+        // SAFETY: a plain window of this thread, which outlives the presenter.
+        let hwnd = unsafe { CreateWindowExW(0, class.as_ptr(), class.as_ptr(), WS_POPUP | WS_VISIBLE, 100, 100, 1280, 720, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null()) };
+        use_window(Window::Title { hwnd: hwnd as usize });
+        between::offer(between::Offer {
+            make: |_, _, _| Ok(Box::new(Blank)),
+            asked: || Some((between::Kind::Mvfg, 3)),
+            plan,
+            extra: |_, _| (),
+            gave_up: |_, why| panic!("{why}"),
+        });
+        let image = || {
+            let sample = windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 };
+            let desc = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 1280, Height: 720, DepthOrArraySize: 1, MipLevels: 1, SampleDesc: sample,
+                Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM, Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, ..Default::default() };
+            crate::tex::CardImage::new(&desc).unwrap()
+        };
+        let (picture, interface, given) = (image(), image(), between::Given::of(image(), image()));
+        card.run(|_| ());
+        // The title's drawing: about 22 ms of filling.
+        let dev = &crate::host::vk().unwrap().dev;
+        let d = &dev.raw;
+        // (Shared by both queues.)
+        let filled = std::mem::ManuallyDrop::new(lgx_vk::HostBuffer::new(dev, 64 << 20, vk::BufferUsageFlags::TRANSFER_DST, true).unwrap());
+        // SAFETY: recording command buffers only, and a buffer that stays.
+        let fills = |cb, n| unsafe { fill(d, cb, filled.buffer, n) };
+        let from = Instant::now();
+        card.run(|cb| fills(cb, 200));
+        let count = (200.0 * 0.022 / from.elapsed().as_secs_f32()) as u32;
+        BESIDE.get_or_init(|| (filled.buffer, count * 2 / 11));
+        // SAFETY: a pool of our own on the graphics queue, its buffers sent once each.
+        let work = unsafe {
+            let pool = d.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(dev.gfx.family), None).unwrap();
+            let all = d.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(5)).unwrap();
+            for (k, &cb) in all.iter().enumerate() {
+                d.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::SIMULTANEOUS_USE)).unwrap();
+                fills(cb, (count as f32 * heavy(k)) as u32);
+                d.end_command_buffer(cb).unwrap();
+            }
+            all
+        };
+        let begun = Instant::now();
+        for frame in 0..frames {
+            // SAFETY: as above, and messages of this thread's window.
+            unsafe {
+                let mut msg: MSG = std::mem::zeroed();
+                while PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+                    DispatchMessageW(&msg);
+                }
+                d.queue_submit(*dev.gfx.raw.lock().unwrap(), &[vk::SubmitInfo::default().command_buffers(&work[frame as usize % 5..][..1])], vk::Fence::null()).unwrap();
+            }
+            with_presenter(|p| p.present(&[(picture.clone(), None, false), (interface.clone(), None, false)], Some(&given), (Instant::now(), None), true)).expect("a presenter").unwrap();
+            // (As a title's frames come: now sooner, now later.)
+            let off = Duration::from_millis(off(frame as usize));
+            std::thread::sleep((begun + FRAME * (frame + 1) + off).saturating_duration_since(Instant::now()));
+        }
+        // (With the title's interface on a plane of its own too, where the card has the queue.)
+        let beside = with_presenter(|p| (p.beside.is_some(), p.beside.as_ref().is_some_and(|b| b.sent > 60))).unwrap();
+        println!("a queue for the pictures between: {}, used: {}", beside.0, beside.1);
+        assert_eq!(beside.0, beside.1, "the pictures were made on the title's queue");
+        shut();
+        let shown = paced::SHOWN.lock().unwrap();
+        // (The first frames find the generator still being made, and the rhythm.)
+        let late: Vec<_> = shown.iter().filter(|(at, _)| *at > begun + FRAME * 15).collect();
+        let mut gaps: Vec<f32> = late.windows(2).map(|w| (w[1].0 - w[0].0).as_secs_f32() * 1e3).collect();
+        gaps.sort_by(f32::total_cmp);
+        let at = |part: f32| gaps[((gaps.len() - 1) as f32 * part) as usize];
+        println!("{} shown, {} of them generated; ms apart: {:.1} at 5 %, {:.1} half, {:.1} at 95 %, {:.1} most", late.len(), late.iter().filter(|s| s.1).count(), at(0.05), at(0.5), at(0.95), at(1.0));
+        (late.len(), late.iter().filter(|s| s.1).count(), [at(0.05), at(0.5), at(0.95), at(1.0)])
+    }
 
     #[test]
     fn a_window_of_another_size_gets_a_swapchain_of_it_and_a_minimised_one_none() {

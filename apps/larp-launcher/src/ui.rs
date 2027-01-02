@@ -2790,6 +2790,8 @@ impl App {
             }
             "frame_generation" if let Some(runs) = play::fg_on_vulkan(&self.s, self.root.layer.as_ref()) => {
                 let mut v: Vec<_> = ["off", play::FG_VULKAN].map(|c| named(c.to_owned())).into();
+                v.extend(play::FG_TARGETS.map(|n| named(format!("mvfg auto {n}"))));
+                v.extend(play::FG_TENTHS.map(|n| named(format!("mvfg {}", play::fg_times(n)))));
                 // (As below: the choice kept is shown with what runs in its place.)
                 let current = self.s.get("frame_generation").to_owned();
                 if current != runs {

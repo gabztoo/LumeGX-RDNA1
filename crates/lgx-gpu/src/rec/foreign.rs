@@ -14,6 +14,7 @@ use crate::obj::{This, list, resource};
 use crate::tex::CardImage;
 
 mod heal;
+pub mod mvfg;
 mod pass;
 mod shared_exponent;
 
@@ -286,9 +287,28 @@ impl super::ListState {
     }
 }
 
-/// Runs `f` once the card is past every list opened so far: what those may use is let go there.
+/// What was last sent to [`lgx_vk::Device::makes`], beside the lists.
+static BESIDE: Mutex<Option<(Arc<lgx_vk::submit::Timeline>, u64)>> = Mutex::new(None);
+
+pub(crate) fn sent_beside(timeline: &Arc<lgx_vk::submit::Timeline>, point: u64) {
+    *BESIDE.lock().unwrap_or_else(|e| e.into_inner()) = Some((timeline.clone(), point));
+}
+
+/// Runs `f` once the card is past every list opened so far, and what runs beside them: what those may use is let go there.
 pub fn later(f: Box<dyn FnOnce() + Send>) {
-    crate::mem::retire::retire(crate::mem::retire::Thing::Run(Box::new(move |_| f())));
+    let beside = BESIDE.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    behind(beside, f);
+}
+
+fn behind(beside: Option<(Arc<lgx_vk::submit::Timeline>, u64)>, f: Box<dyn FnOnce() + Send>) {
+    crate::mem::retire::retire(crate::mem::retire::Thing::Run(Box::new(move |_| {
+        // (Nearly always long done: it is sent with the frame's present. Else, and on a lost card, it is looked at again.)
+        let waits = beside.as_ref().is_some_and(|(timeline, point)| {
+            let at = timeline.completed();
+            at < *point || at == lgx_vk::submit::LOST
+        });
+        if waits { behind(beside, f) } else { f() }
+    })));
 }
 
 #[cfg(test)]

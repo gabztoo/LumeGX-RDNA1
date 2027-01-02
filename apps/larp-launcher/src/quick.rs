@@ -310,7 +310,7 @@ impl App {
     /// Whether a setting does anything on this PC with what is chosen: else it is not shown.
     fn applies(&self, id: &str) -> bool {
         match id {
-            "fg_rate" => self.upscales_here() && self.s.get("frame_generation").starts_with("mvfg "),
+            "fg_rate" => (self.upscales_here() || self.fsr_on_vulkan() || self.xess_on_vulkan()) && self.s.get("frame_generation").starts_with("mvfg "),
             "render_size" => self.render_size().is_some(),
             "sharpening" => self.upscales_here() || self.fsr_on_vulkan(),
             "fsr_version" => self.fsr_on_vulkan() || self.upscales_here() && self.s.get("upscaler").starts_with("fsr "),
@@ -1070,7 +1070,7 @@ impl App {
             // (HelixSR's says that it is experimental.)
             let name = if kind == "helixsr" { self.name_of(ID, play::HELIX_FG).split(": ").next().unwrap_or_default().to_owned() } else { name.to_owned() };
             // What the Vulkan layer does not have is shown, and cannot be taken.
-            if vulkan && kind != "fsr" {
+            if vulkan && !matches!(kind, "fsr" | "mvfg") {
                 if on || kind != "dlss" || self.has_rtx {
                     rows.push((name, String::new(), Act::Unfold, KitChoice { gray: true, tip: without, on, ..KitChoice::default() }));
                 }
@@ -3567,7 +3567,7 @@ mod quick_tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    /// With Vulkan chosen FSR's frame generation is a switch, the others are shown and cannot be taken, and the backend is
+    /// With Vulkan chosen FSR's frame generation is a switch, MVFG has its rates, and the backend is
     /// marked as a beta where it is chosen.
     #[test]
     fn vulkan_offers_fsrs_frame_generation_and_is_marked_as_a_beta() {
@@ -3595,7 +3595,8 @@ mod quick_tests {
         assert!(!there.iter().any(|(t, _)| t == "DLSS" || t == "1.1\u{d7}" || t == app.t("get_it")), "{there:?}");
         let at = there.iter().rev().find(|(t, _)| t == "MVFG").unwrap().1.center();
         click(&mut app, &ctx, 10., at);
-        assert_eq!(app.s.get("frame_generation"), "off", "not there, not taken");
+        assert_eq!(app.quick.fg_open, Some(true));
+        assert_eq!(app.s.get("frame_generation"), "off", "unfolding leaves the choice alone");
         let at = there.iter().rev().find(|(t, _)| t == "FSR 2\u{d7}").unwrap().1.center();
         click(&mut app, &ctx, 11., at);
         assert_eq!(app.s.get("frame_generation"), "fsr 2x");

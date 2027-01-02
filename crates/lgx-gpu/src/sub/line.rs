@@ -289,6 +289,11 @@ impl HostQueues {
                         g.submit(self.host(), &mut gt, &[], point);
                     }
                 }
+                // (Nor does it carry those the title asked of this queue since its last lists.)
+                if me == 0 && !tail.waits.is_empty() {
+                    let point = tail.next();
+                    q.submit(self.host(), tail, &[], point);
+                }
                 present();
                 Ok(false)
             }

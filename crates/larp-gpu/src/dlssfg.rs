@@ -110,7 +110,7 @@ use crate::fgclock::{Clock, ClockPart, What};
 use crate::fgdrain::{self, Drained};
 use crate::fgpace::{self, Due, Next, PAUSE, Shown};
 use crate::fgplace::{self, How, MARK, Way};
-use crate::fgrate::{Phases, Rate, Steps};
+use crate::fgrate::{Phases, Rate, Steps, Whole};
 use crate::host::{Host, HostList, transition};
 use crate::object::This;
 use crate::presentqueue::{self, PresentQueue};
@@ -260,33 +260,91 @@ fn pick_generator(asked: u32, can: impl Fn(Generator) -> bool) -> Generator {
 }
 
 fn chosen() -> Generator {
-    // (The Vulkan layer has FSR's alone, whichever a run with D3D12 was given.)
-    if on_vulkan() { Generator::Fsr } else { pick_generator(ASKED_GENERATOR.load(Relaxed), can) }
+    let asked = ASKED_GENERATOR.load(Relaxed);
+    if on_vulkan() && !matches!(asked, 2 | 3) {
+        if can(Generator::Fsr) { Generator::Fsr } else { Generator::Mvfg }
+    } else {
+        pick_generator(asked, can)
+    }
 }
 
-/// Whether the run is on the Vulkan layer, which shows the pictures itself ([`crate::fsrfg::vulkan`]).
+/// Whether the run is on the Vulkan layer, which shows the pictures itself.
 pub fn on_vulkan() -> bool {
     crate::ffx::vulkan().is_some()
 }
 
-/// [`prepare`] for the Vulkan layer: whether FSR's library is `found` there, or why not. No other generator runs on it.
-pub fn found_on_vulkan(found: Result<(), String>) {
+/// MVFG needs the camera too, but none of AMD's library.
+pub fn found_on_vulkan(camera: Result<(), String>, fsr: Result<(), String>) {
     for generator in Generator::ALL {
         let _ = OFFERED[generator.index()].set(match generator {
-            Generator::Fsr => found.clone().map(|()| FSR_MOST),
+            Generator::Fsr => fsr.clone().map(|()| FSR_MOST),
+            Generator::Mvfg => camera.clone().map(|()| crate::mvfg::MOST),
             _ => Err("not on Vulkan yet".to_owned()),
         });
     }
 }
 
-/// Whether the Vulkan layer is to generate now: the setting asks for it, and the layer's upscaler gives it its inputs.
-pub fn asked_on_vulkan() -> bool {
-    wanted().1 != 0 && crate::dlss::on()
+/// The generator and the most pictures shown to each of the title's frames.
+pub fn asked_on_vulkan() -> Option<(Generator, u32)> {
+    let (generator, each) = wanted();
+    (each != 0 && crate::dlss::on()).then(|| (generator, each + u32::from(rate_of(generator).is_none())))
 }
 
-/// The Vulkan layer makes no more pictures in this run.
-pub fn gave_up_on_vulkan(why: &str) {
-    give_up(Generator::Fsr, format_args!("{why}"));
+/// The moments shown, the title's own among them where due, and the time the frame stands for (zero: as long as they come).
+fn vulkan_moments((steps, whole): (&mut Steps, &mut Whole), rate: Option<Rate>, count: u32, gap: Duration, reset: bool) -> (Vec<f32>, Duration) {
+    let even = |each: u32| (1..=each).map(|n| n as f32 / each as f32).collect();
+    if reset {
+        steps.anew();
+        return (vec![1.0], Duration::ZERO);
+    }
+    if let Some(rate) = rate {
+        let phases = steps.next_even(rate, gap);
+        if let Rate::Target(target) = rate {
+            return (even(whole.next(target, phases.long())), phases.long());
+        }
+        return ((0..phases.len()).map(|k| phases.at(k) as f32).collect(), phases.long());
+    }
+    steps.anew();
+    (even(count + 1), Duration::ZERO)
+}
+
+/// One planner per presenter, started anew when the generator changes.
+pub fn plan_on_vulkan(generator: Generator) -> impl FnMut(Duration, bool) -> (Vec<f32>, f32, Duration) + Send {
+    let (mut steps, mut whole) = (Steps::new(), Whole::default());
+    move |gap, reset| {
+        let (rate, count) = match generator {
+            Generator::Mvfg => (rate_of(generator), asked().min(crate::mvfg::MOST)),
+            _ => (None, FSR_MOST),
+        };
+        let reset = reset || generator == Generator::Mvfg && gap > PAUSE;
+        let (moments, long) = vulkan_moments((&mut steps, &mut whole), rate, count, gap, reset);
+        // At a multiplier that is no whole number the first moment moves from frame to frame.
+        let start = if matches!(rate, Some(Rate::Tenths(_))) && !reset { 0.0 } else { moments[0] };
+        (moments, start, long)
+    }
+}
+
+static VULKAN_EXTRA: AtomicU64 = AtomicU64::new(0);
+static VULKAN_LAST: Mutex<Option<(Generator, Instant)>> = Mutex::new(None);
+
+/// The title's present already counts as one picture, even when all were generated.
+pub fn extra_on_vulkan(generator: Generator, extra: usize) {
+    VULKAN_EXTRA.fetch_add(extra as u64, Relaxed);
+    *held(&VULKAN_LAST) = Some((generator, Instant::now()));
+}
+
+pub(crate) fn vulkan_extra() -> u64 {
+    VULKAN_EXTRA.load(Relaxed)
+}
+
+pub(crate) fn vulkan_running() -> Option<Generator> {
+    let (generator, last) = (*held(&VULKAN_LAST))?;
+    (last.elapsed() < Duration::from_secs(1) && asked() != 0 && chosen() == generator).then_some(generator)
+}
+
+/// This generator makes no more pictures in this run.
+pub fn gave_up_on_vulkan(generator: Generator, why: &str) {
+    give_up(generator, format_args!("{why}"));
 }
 
 /// The generator that generates when frames are asked for, and the most
@@ -684,6 +742,9 @@ pub fn makes_rate(value: f64) -> bool {
 
 /// What runs, as the panel and the log name it: "2x", "1.2x", "auto 30".
 pub(crate) fn times() -> String {
+    if vulkan_running() == Some(Generator::Mvfg) {
+        return rate_of(Generator::Mvfg).map_or_else(|| format!("{}x", asked().min(crate::mvfg::MOST) + 1), |rate| rate.to_string());
+    }
     match running().and_then(rate_of) {
         Some(rate) => rate.to_string(),
         None => format!("{}x", generated_each() + 1),
@@ -771,7 +832,7 @@ pub fn status() -> String {
     }
     let rate = rate_of(generator);
     let count = rate.map_or(asked.min(most), Rate::most);
-    let runs = if on_vulkan() { crate::fsrfg::vulkan::running().is_some() } else { (running(), generated_each()) == (Some(generator), count) };
+    let runs = if on_vulkan() { vulkan_running() == Some(generator) } else { (running(), generated_each()) == (Some(generator), count) };
     let mut said = if !runs {
         larp_core::i18n::format("status.fg_next_present", &[&generator.name()])
     } else {
@@ -1521,7 +1582,7 @@ fn single(m: &M4) -> [[f32; 4]; 4] {
 /// A camera as the feature wants it. Vectors are rows and a matrix stands
 /// to their right, as in the title: translation in the fourth row.
 #[derive(Clone, Copy)]
-struct View {
+pub(crate) struct View {
     /// Camera space to the world, and back.
     to_world: M4,
     from_world: M4,
@@ -1596,6 +1657,19 @@ impl View {
         let to_clip = [[sx, 0.0, 0.0, 0.0], [0.0, sy, 0.0, 0.0], [0.0, 0.0, a, -1.0], [0.0, 0.0, b, 0.0]];
         let from_clip = [[1.0 / sx, 0.0, 0.0, 0.0], [0.0, 1.0 / sy, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0 / b], [0.0, 0.0, -1.0, a / b]];
         Some(View { to_world, from_world, to_clip, from_clip, near: near as f32, far: far as f32, fov: fov as f32, aspect: aspect as f32 })
+    }
+
+    /// The camera that looks along `axes` ([`View::axes`]) for a picture of `size`.
+    pub(crate) fn by_axes([right, up, forward, at]: [[f32; 3]; 4], planes: [f32; 2], fov: f32, size: [u32; 2], depth_inverted: bool) -> Option<View> {
+        let row = |v: [f32; 3], w| [v[0], v[1], v[2], w];
+        let matrix = [row(right, 0.0), row(up, 0.0), row(forward.map(|v| -v), 0.0), row(at, 1.0)];
+        let camera = Camera { matrix, near: planes[0], far: planes[1], fov_degrees: fov.to_degrees(), aspect: size[0] as f32 / size[1].max(1) as f32 };
+        View::told(&camera, planes, fov, depth_inverted)
+    }
+
+    /// This camera's clip space to that of the one a frame `earlier`, and back.
+    pub(crate) fn ways(&self, earlier: &View) -> [[[f32; 4]; 4]; 2] {
+        [single(&self.clip_to_clip_of(earlier)), single(&earlier.clip_to_clip_of(self))]
     }
 
     /// This camera's clip space to `other`'s.
@@ -3948,6 +4022,26 @@ mod queue_tests {
 
     const SIZE: [u32; 2] = [1920, 1080];
     const WINDOW: [u32; 2] = [3840, 2160];
+
+    #[test]
+    fn vulkan_shows_only_the_pictures_due_and_starts_again_at_a_cut() {
+        let mut steps = Steps::new();
+        let mut whole = Whole::default();
+        let mut frame = |rate, count, reset| vulkan_moments((&mut steps, &mut whole), rate, count, Duration::from_millis(50), reset).0;
+        assert_eq!(frame(None, 1, false), [0.5, 1.0]);
+        assert_eq!(frame(None, 3, false), [0.25, 0.5, 0.75, 1.0]);
+        let rate = Some(Rate::Tenths(15));
+        assert_eq!(frame(rate, 1, false), [2.0 / 3.0]);
+        assert_eq!(frame(rate, 1, false), [1.0 / 3.0, 1.0]);
+        assert_eq!(frame(rate, 1, false), [2.0 / 3.0]);
+        assert_eq!(frame(rate, 1, true), [1.0]);
+        assert_eq!(frame(rate, 1, false), [2.0 / 3.0]);
+        for (target, pictures) in [(30, 4), (40, 4), (60, 6)] {
+            let auto = Some(Rate::Target(target));
+            frame(auto, 1, true);
+            assert_eq!(frame(auto, 1, false).len() + frame(auto, 1, false).len(), pictures);
+        }
+    }
 
     /// Pictures shown from both queues while the graphics queue has long lists of a
     /// title's: from their own, one is in its buffer while such a list still runs;

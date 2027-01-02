@@ -7,7 +7,6 @@
 //! (`ffx_framegeneration.h` of SDK 1.1.4).
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -118,13 +117,8 @@ fn library() -> Result<&'static Library, String> {
     LOADED.get().ok_or("AMD's library was not loaded")?.as_ref().map_err(Clone::clone)
 }
 
-/// Pictures made between two frames so far; the version that made the last one, and when.
-static MADE: AtomicU64 = AtomicU64::new(0);
+/// The version that made the last picture, and when.
 static RUNNING: Mutex<Option<(String, Instant)>> = Mutex::new(None);
-
-pub(crate) fn made() -> u64 {
-    MADE.load(Relaxed)
-}
 
 /// The version that makes pictures now; none for a second without one.
 pub(crate) fn running() -> Option<String> {
@@ -260,7 +254,6 @@ impl Generator {
             }
         }
         if !reset {
-            MADE.fetch_add(1, Relaxed);
             *RUNNING.lock().unwrap_or_else(|e| e.into_inner()) = Some((self.version.clone(), Instant::now()));
         }
         Ok(())

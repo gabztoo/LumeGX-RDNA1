@@ -144,12 +144,12 @@ pub(crate) fn presents() -> u64 {
 
 /// Pictures shown so far: the presents, and what Intel's or AMD's swap chain or the Vulkan layer shows between them.
 pub(crate) fn shown_so_far() -> u64 {
-    presents() + crate::xefg::generated() + crate::dlssfg::proxied() + crate::fsrfg::vulkan::made()
+    presents() + crate::xefg::generated() + crate::dlssfg::proxied() + crate::dlssfg::vulkan_extra()
 }
 
 /// Whether frame generation runs now, of whatever kind.
 pub(crate) fn generating() -> bool {
-    crate::dlssfg::generated_each() != 0 || crate::xefg::status().is_some() || crate::fsrfg::vulkan::running().is_some()
+    crate::dlssfg::generated_each() != 0 || crate::xefg::status().is_some() || crate::dlssfg::vulkan_running().is_some()
 }
 
 /// A swap chain present was made.
@@ -1134,7 +1134,8 @@ mod sampler {
                     (format!("XeSS {v} {shown}x"), Tone::Rgb(GENERATED))
                 }
                 // (Of FSR 3.1, whose generator counts its versions from 1.)
-                _ if crate::fsrfg::vulkan::running().is_some() => (format!("FSR 3 ({}) 2x", crate::fsrfg::vulkan::running().unwrap_or_default()), Tone::Rgb(GENERATED)),
+                _ if crate::dlssfg::vulkan_running() == Some(crate::dlssfg::Generator::Mvfg) => (format!("MVFG {}", crate::dlssfg::times()), Tone::Rgb(GENERATED)),
+                _ if crate::dlssfg::vulkan_running() == Some(crate::dlssfg::Generator::Fsr) => (format!("FSR 3 ({}) 2x", crate::fsrfg::vulkan::running().unwrap_or_default()), Tone::Rgb(GENERATED)),
                 _ if crate::xefg::presents() => ("XeSS (waiting)".to_owned(), Tone::Dim),
                 Some(crate::dlssfg::Generator::Dlss) if each > 0 => (format!("DLSS {}x", each + 1), Tone::Rgb(GENERATED)),
                 Some(crate::dlssfg::Generator::Mvfg) if each > 0 => (format!("MVFG {}", crate::dlssfg::times()), Tone::Rgb(GENERATED)),

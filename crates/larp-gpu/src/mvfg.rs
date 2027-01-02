@@ -30,6 +30,8 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 
 use crate::host::transition;
 
+pub mod vulkan;
+
 const SOURCE: &str = include_str!("mvfg.hlsl");
 
 /// The most frames generated to one of the title's.

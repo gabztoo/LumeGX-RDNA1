@@ -39,7 +39,7 @@ fn present_to_a_window() {
             }
             let bb = sc.acquire().unwrap();
             let c = sub.begin().unwrap();
-            sc.begin_image(c.cb, &bb, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
+            sc.begin_image(c.cb, bb.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
             let t = f as f32 / 30.0;
             dev.raw.cmd_clear_color_image(c.cb, bb.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &vk::ClearColorValue { float32: [t, 0.2, 1.0 - t, 1.0] }, &[range]);
             sc.end_image(c.cb, &bb, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
@@ -49,7 +49,7 @@ fn present_to_a_window() {
         sc.recreate((800, 450)).unwrap();
         let bb = sc.acquire().unwrap();
         let c = sub.begin().unwrap();
-        sc.begin_image(c.cb, &bb, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
+        sc.begin_image(c.cb, bb.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
         sc.end_image(c.cb, &bb, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
         let v = sub.submit(c, &[bb.acquired], &[bb.rendered]).unwrap();
         sc.present(&bb).unwrap();

@@ -433,6 +433,7 @@ fn reopen(this: This, allocator: usize) {
     }
     let s = state(this);
     s.reset();
+    super::present::between::forget(this as usize);
     trees_of(this).clear();
     if is_ours(allocator as This, &ALLOCATOR_TABLE) {
         open_host(s, allocator_state(allocator));

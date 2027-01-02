@@ -14,6 +14,7 @@ pub mod constants;
 pub mod gate;
 pub mod memory;
 pub mod mips;
+mod mvfg;
 pub mod upscale;
 
 use larp_core::render::Layer;
@@ -89,6 +90,21 @@ pub fn prepare_host() {
     if larp_core::switch::on("LGX_MENU_PACING") {
         lgx_gpu::pacing::pacing().use_intervals(larp_gpu::frame::vulkan_interval);
     }
+    larp_gpu::latetick::by_vulkan();
+    lgx_gpu::late::tell(lgx_gpu::late::Told {
+        wanted: larp_gpu::latetick::wanted,
+        begins: || {
+            larp_gpu::inputage::submit_begins();
+            larp_gpu::latetick::submit_begins();
+        },
+        slept: larp_gpu::latetick::slept,
+        line: larp_gpu::latetick::line,
+        idle: larp_gpu::latetick::idle,
+        age: || {
+            larp_gpu::inputage::line();
+            larp_gpu::inputage::age_presented()
+        },
+    });
     if lgx_gpu::obj::present::overlay_enabled() {
         lgx_gpu::counters::on_snapshot(|s| {
             static CARD: std::sync::Once = std::sync::Once::new();
