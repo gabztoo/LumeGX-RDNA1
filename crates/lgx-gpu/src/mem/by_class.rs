@@ -29,7 +29,7 @@ const MIB: u64 = 1 << 20;
 const LARGE: u64 = 8 * MIB;
 /// The span kept for the ray-tracing area, at the start of the card's part. The title asks for 250 MiB as a Series S and
 /// for 500 as a Series X, and frees the old area before it makes the next (0x145B1A6E0).
-fn rays_span() -> u64 {
+pub(super) fn rays_span() -> u64 {
     match lgx_gpu_common::console::current() {
         lgx_gpu_common::console::Console::SeriesS => 256 * MIB,
         lgx_gpu_common::console::Console::SeriesX => 512 * MIB,
@@ -160,6 +160,8 @@ struct Heap {
     /// The end of the ray-tracing area's span, and of the card's part.
     span: u64,
     card: u64,
+    /// Nothing reads the ray-tracing area ([`crate::trees::simple_asked`]): it is RAM, and the card's part has no span for it.
+    unread: bool,
     space: Space,
     live: BTreeMap<u64, Live>,
     /// Bytes handed out from the low end; where the room for them ends; bytes taken from there on, with what aligning
@@ -201,6 +203,7 @@ impl Heap {
             size,
             span: base + span,
             card: base + card,
+            unread: false,
             space: Space { free: BTreeMap::from([(base, size)]) },
             live: BTreeMap::new(),
             low: 0,
@@ -286,7 +289,11 @@ impl Heap {
 
     fn alloc(&mut self, class: Class, len: u64, align: u64) -> Option<u64> {
         // (Small things the area's maker makes beside it are not the area.)
-        let class = if class == Class::Rays && len < LARGE { Class::Card } else { class };
+        let class = match class {
+            Class::Rays if len < LARGE => Class::Card,
+            Class::Rays if self.unread => Class::Ram,
+            class => class,
+        };
         // As the title's own: no bytes are one, no alignment is 16, and none is under 4.
         let asked = len;
         let align = if align == 0 { 16 } else { align.max(4) }.checked_next_power_of_two()?;
@@ -439,7 +446,9 @@ fn with<T>(guest: usize, f: impl FnOnce(&mut Heap) -> T) -> Option<T> {
             Some(card) => {
                 tracing::info!(at = format_args!("{base:#x}"), card_mib = card >> 20, mib = size >> 20, "lgx heap: the title's heap is laid out by class");
                 super::proof::holds(super::proof::HEAP);
-                *heap = Some(Heap { zone: super::apart::zone, ..Heap::new(guest, base, size, card, rays_span()) });
+                let unread = crate::trees::simple_asked();
+                let rays = if unread { 0 } else { rays_span() };
+                *heap = Some(Heap { zone: super::apart::zone, unread, ..Heap::new(guest, base, size, card, rays) });
             }
             None => {
                 tracing::error!(at = format_args!("{base:#x}"), mib = size >> 20, "lgx heap: no card memory in the title's heap; the title lays it out, and the card reads all of it over the bus: this run says nothing about speed");
@@ -560,6 +569,17 @@ mod tests {
         assert!(h.alloc(Class::Rays, 500 * MIB, 256).unwrap() >= AT + 736 * MIB);
         assert_eq!(h.astray, Astray { count: before.count + 1, bytes: before.bytes + 500 * MIB });
         assert!(h.alloc(Class::Rays, 4096, 256).unwrap() >= AT + RAYS, "small things are not the area");
+    }
+
+    /// With the light without rays the area takes nothing of the card, and the rest has all of a part that is smaller by it.
+    #[test]
+    fn an_area_nothing_reads_is_ram() {
+        let mut h = Heap { unread: true, ..Heap::new(0, AT, 3840 * MIB, 480 * MIB, 0) };
+        assert!(h.alloc(Class::Rays, 250 * MIB, 0x10000).unwrap() >= AT + 480 * MIB);
+        assert_eq!((h.held.now, h.astray), (0, Astray::default()));
+        let all: Vec<u64> = (0..5).map(|_| h.alloc(Class::Card, 96 * MIB, 16).unwrap()).collect();
+        assert!(all.iter().all(|&at| at + 96 * MIB <= AT + 480 * MIB));
+        assert!(h.alloc(Class::Rays, 4096, 256).is_some());
     }
 
     /// RAM allocations take card memory only when the RAM is full, and then rather than fail: the title's own allocator

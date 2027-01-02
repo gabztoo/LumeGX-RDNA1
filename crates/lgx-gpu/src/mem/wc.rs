@@ -2,6 +2,7 @@
 //! Choose the mapping before claiming the rest of the title window on the card.
 
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 use windows_sys::Win32::System::Memory::{
     MEM_FREE, MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_NOACCESS, VirtualAlloc, VirtualFree, VirtualQuery,
 };
@@ -14,6 +15,8 @@ const GRANULE: u64 = 65536;
 // Keep the fixed shader tables, code and null pages above the mapped heap.
 pub(crate) const END: u64 = WINDOW.end - (16 << 20);
 const TITLE_MIB: u64 = 3840;
+/// How long the card's memory for the heap is asked for again where there is none.
+const PATIENCE: Duration = Duration::from_secs(4);
 /// The title asks for its heap in 2 MiB pages. The driver maps to 64 KiB, wherever it finds room.
 const ALIGN: u64 = 2 << 20;
 
@@ -165,6 +168,11 @@ impl Mixed {
             tracing::error!(asked = text, "lgx: {CARD_HEAP} is not an even number of MiB from 32 to under {TITLE_MIB}; the heap stays in RAM");
             return None;
         };
+        // (The title's ray-tracing area has a span in it, which nothing reads with the light without rays.)
+        let size = match super::by_class::rays_span() {
+            rays if crate::trees::simple_asked() && size >= rays + LEAST => size - rays,
+            _ => size,
+        };
         let ty = dev.caps.rebar_type?;
         let heap = dev.mem_props.memory_types[ty as usize].heap_index as usize;
         let (used, budget, local) = *dev.heap_budgets().get(heap)?;
@@ -184,7 +192,13 @@ impl Mixed {
         let mut made = Vec::new();
         let result = {
             let _rest = super::ring::Held::all();
-            pieces(size).try_for_each(|(s, n)| super::ring::put(card, at + s, n).map(|()| made.push(at + s)))
+            pieces(size).try_for_each(|(s, n)| loop {
+                match super::ring::put(card, at + s, n) {
+                    // (Windows may have none for a moment; without it the whole run is slow.)
+                    Err(lgx_vk::Error::Vk(ash::vk::Result::ERROR_OUT_OF_DEVICE_MEMORY)) if started.elapsed() < PATIENCE => std::thread::sleep(Duration::from_millis(200)),
+                    done => break done.map(|()| made.push(at + s)),
+                }
+            })
         };
         // The rest becomes a plain reservation, which can be committed in steps; a placeholder cannot.
         let held = result.is_ok() && {
