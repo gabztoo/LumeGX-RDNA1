@@ -160,7 +160,7 @@ struct Heap {
     /// The end of the ray-tracing area's span, and of the card's part.
     span: u64,
     card: u64,
-    /// Nothing reads the ray-tracing area ([`crate::trees::simple_asked`]): it is RAM, and the card's part has no span for it.
+    /// Nothing reads the ray-tracing area ([`crate::trees::area_unread`]): it is RAM, and the card's part has no span for it.
     unread: bool,
     space: Space,
     live: BTreeMap<u64, Live>,
@@ -442,11 +442,10 @@ fn with<T>(guest: usize, f: impl FnOnce(&mut Heap) -> T) -> Option<T> {
     if heap.is_none() && !REFUSED.load(Ordering::Acquire) {
         // SAFETY: the title's allocator object, made before its first use.
         let [base, size] = [BASE, SIZE].map(|at| unsafe { ((guest + at) as *const u64).read() });
-        match super::wc::card_heap(base).filter(|&card| card <= size && size <= u64::from(u32::MAX)) {
-            Some(card) => {
+        match super::wc::card_heap(base).filter(|&(card, _)| card <= size && size <= u64::from(u32::MAX)) {
+            Some((card, unread)) => {
                 tracing::info!(at = format_args!("{base:#x}"), card_mib = card >> 20, mib = size >> 20, "lgx heap: the title's heap is laid out by class");
                 super::proof::holds(super::proof::HEAP);
-                let unread = crate::trees::simple_asked();
                 let rays = if unread { 0 } else { rays_span() };
                 *heap = Some(Heap { zone: super::apart::zone, unread, ..Heap::new(guest, base, size, card, rays) });
             }

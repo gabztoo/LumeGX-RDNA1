@@ -60,6 +60,9 @@ pub(crate) fn request_native() -> bool {
     matches!(request(), Request::Auto | Request::Native) && crate::pso::spirv::on() && crate::pso::admit::light_paths().0
 }
 
+/// A card with less memory than this draws no rays.
+const LEAST_LOCAL: u64 = 7 << 30;
+
 #[derive(Debug, Clone, Copy)]
 struct Support {
     spirv: bool,
@@ -76,7 +79,7 @@ impl Support {
     fn choose(self, want: Request, prepare: impl FnOnce() -> Option<u64>) -> Path {
         // (Where rays were asked for and have no room, a light without them is better than none.)
         let without = if self.simple && want != Request::Off { Path::Simple } else { Path::Off };
-        if matches!(want, Request::Off | Request::Simple) || !self.spirv || self.local < 7 << 30 || self.free < 512 << 20 {
+        if matches!(want, Request::Off | Request::Simple) || !self.spirv || self.local < LEAST_LOCAL || self.free < 512 << 20 {
             return without;
         }
         if want != Request::Fallback && self.native && self.query && self.positions
@@ -92,6 +95,16 @@ impl Support {
 /// Whether the light without rays is drawn because it was asked for, and not for want of room.
 pub(super) fn simple_asked() -> bool {
     request() == Request::Simple
+}
+
+/// Whether [`chosen`] will have no rays, known from what was asked for and the card's `heaps` alone.
+pub(super) fn without_rays(heaps: &[ash::vk::MemoryHeap]) -> bool {
+    settled(request(), heaps)
+}
+
+fn settled(want: Request, heaps: &[ash::vk::MemoryHeap]) -> bool {
+    let local = heaps.iter().filter(|h| h.flags.contains(ash::vk::MemoryHeapFlags::DEVICE_LOCAL)).map(|h| h.size).max();
+    want == Request::Simple || want != Request::Off && local.is_some_and(|l| l < LEAST_LOCAL)
 }
 
 pub(super) fn chosen() -> Path {
@@ -154,6 +167,21 @@ mod tests {
             Path::Simple => assert!(!super::super::on() && crate::pso::simple::possible(host)),
             Path::Off => assert!(!super::super::on()),
         }
+    }
+
+    /// What is settled from the card's size is what is chosen for it later.
+    #[test]
+    fn a_small_card_is_known_to_have_no_rays() {
+        let heaps = |gib: u64| [
+            ash::vk::MemoryHeap { size: 32 << 30, flags: ash::vk::MemoryHeapFlags::empty() },
+            ash::vk::MemoryHeap { size: gib << 30, flags: ash::vk::MemoryHeapFlags::DEVICE_LOCAL },
+        ];
+        for want in [Request::Auto, Request::Native, Request::Fallback] {
+            assert!(settled(want, &heaps(6)) && !settled(want, &heaps(8)) && !settled(want, &[]), "{want:?}");
+            let small = Support { spirv: true, query: true, positions: true, local: 6 << 30, free: 5 << 30, native: true, fallback: true, simple: true };
+            assert_eq!(small.choose(want, || Some(256)), Path::Simple);
+        }
+        assert!(settled(Request::Simple, &heaps(8)) && !settled(Request::Off, &heaps(6)));
     }
 
     #[test]

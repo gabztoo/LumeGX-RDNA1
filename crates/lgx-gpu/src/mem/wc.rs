@@ -2,10 +2,10 @@
 //! Choose the mapping before claiming the rest of the title window on the card.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
 use windows_sys::Win32::System::Memory::{
     MEM_FREE, MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_NOACCESS, VirtualAlloc, VirtualFree, VirtualQuery,
 };
+use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 
 use super::WINDOW;
 use lgx_vk::mem::TitleMemory;
@@ -15,8 +15,6 @@ const GRANULE: u64 = 65536;
 // Keep the fixed shader tables, code and null pages above the mapped heap.
 pub(crate) const END: u64 = WINDOW.end - (16 << 20);
 const TITLE_MIB: u64 = 3840;
-/// How long the card's memory for the heap is asked for again where there is none.
-const PATIENCE: Duration = Duration::from_secs(4);
 /// The title asks for its heap in 2 MiB pages. The driver maps to 64 KiB, wherever it finds room.
 const ALIGN: u64 = 2 << 20;
 
@@ -144,6 +142,8 @@ fn pieces(size: u64) -> impl Iterator<Item = (u64, u64)> {
 pub(crate) struct Mixed {
     at: u64,
     card: u64,
+    /// The ray-tracing area has no span in the card's part: nothing reads it, and it lies in RAM.
+    unread: bool,
     taken: AtomicBool,
 }
 
@@ -159,6 +159,21 @@ fn has_room(len: u64, used: u64, budget: u64, beside: Option<u64>) -> bool {
     budget.saturating_sub(used) >= len.saturating_add(beside.unwrap_or((budget / 3).min(8 << 30)))
 }
 
+/// The PC's RAM, bytes; 0 where Windows does not say.
+fn installed() -> u64 {
+    // SAFETY: plain data, for which zeros are valid.
+    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    m.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+    // SAFETY: a structure of the length it names.
+    if unsafe { GlobalMemoryStatusEx(&mut m) } != 0 { m.ullTotalPhys } else { 0 }
+}
+
+/// Whether a PC with `ram` bytes can take the ray-tracing area from the card: 16 GB for the 256 MiB of a Series S, 32 GB for
+/// the 512 of a Series X. (Windows reports a little less than is sold.)
+fn ram_for(rays: u64, ram: u64) -> bool {
+    ram / 60 >= rays
+}
+
 impl Mixed {
     /// Holds the heap's addresses and maps card memory into them, before the title runs and before its window is claimed.
     /// `None` where nothing was asked, the card has no room for it, or it did not work out: the heap is RAM as before.
@@ -169,10 +184,9 @@ impl Mixed {
             return None;
         };
         // (The title's ray-tracing area has a span in it, which nothing reads with the light without rays.)
-        let size = match super::by_class::rays_span() {
-            rays if crate::trees::simple_asked() && size >= rays + LEAST => size - rays,
-            _ => size,
-        };
+        let rays = super::by_class::rays_span();
+        let unread = size >= rays + LEAST && crate::trees::area_unread(dev) && ram_for(rays, installed());
+        let size = if unread { size - rays } else { size };
         let ty = dev.caps.rebar_type?;
         let heap = dev.mem_props.memory_types[ty as usize].heap_index as usize;
         let (used, budget, local) = *dev.heap_budgets().get(heap)?;
@@ -192,13 +206,7 @@ impl Mixed {
         let mut made = Vec::new();
         let result = {
             let _rest = super::ring::Held::all();
-            pieces(size).try_for_each(|(s, n)| loop {
-                match super::ring::put(card, at + s, n) {
-                    // (Windows may have none for a moment; without it the whole run is slow.)
-                    Err(lgx_vk::Error::Vk(ash::vk::Result::ERROR_OUT_OF_DEVICE_MEMORY)) if started.elapsed() < PATIENCE => std::thread::sleep(Duration::from_millis(200)),
-                    done => break done.map(|()| made.push(at + s)),
-                }
-            })
+            pieces(size).try_for_each(|(s, n)| super::ring::put(card, at + s, n).map(|()| made.push(at + s)))
         };
         // The rest becomes a plain reservation, which can be committed in steps; a placeholder cannot.
         let held = result.is_ok() && {
@@ -215,8 +223,8 @@ impl Mixed {
             // (Reservations and placeholders of ours that are left keep some addresses of the window; there is room beside them.)
             return None;
         }
-        tracing::info!(at = format_args!("{at:#x}"), mib = size >> 20, pieces = made.len(), ms = started.elapsed().as_millis() as u64, "lgx: the first part of the title's heap is mapped card memory ({CARD_HEAP})");
-        Some(Self { at, card: size, taken: AtomicBool::new(false) })
+        tracing::info!(at = format_args!("{at:#x}"), mib = size >> 20, rays_in_ram = unread, pieces = made.len(), ms = started.elapsed().as_millis() as u64, "lgx: the first part of the title's heap is mapped card memory ({CARD_HEAP})");
+        Some(Self { at, card: size, unread, taken: AtomicBool::new(false) })
     }
 
     /// The heap, if this is the request for it. Its card memory is zeros, as fresh pages are.
@@ -235,9 +243,10 @@ fn mixed(at: u64) -> Option<&'static Mixed> {
     (at.wrapping_sub(m.at) < TITLE_MIB << 20 && m.taken.load(Ordering::Acquire)).then_some(m)
 }
 
-/// How much of the title's heap at `base` is card memory for [`super::by_class`] to fill, from its start.
-pub(super) fn card_heap(base: u64) -> Option<u64> {
-    mixed(base).filter(|m| m.at == base).map(|m| m.card)
+/// How much of the title's heap at `base` is card memory for [`super::by_class`] to fill, from its start, and whether the
+/// ray-tracing area belongs in RAM.
+pub(super) fn card_heap(base: u64) -> Option<(u64, bool)> {
+    mixed(base).filter(|m| m.at == base).map(|m| (m.card, m.unread))
 }
 
 /// Where RAM the system has to commit begins in `[from, to)`: behind the card memory mapped into the title's heap.
@@ -290,6 +299,14 @@ mod tests {
             assert_eq!(at, mib << 20);
         }
         assert_eq!(pieces(736 << 20).count(), 12);
+    }
+
+    #[test]
+    fn a_pc_short_of_ram_keeps_the_area_on_the_card() {
+        const M: u64 = 1 << 20;
+        let sold = |gb: u64| gb * 1024 * M - 200 * M;
+        assert!(ram_for(256 * M, sold(16)) && ram_for(512 * M, sold(32)));
+        assert!(!ram_for(256 * M, sold(12)) && !ram_for(512 * M, sold(16)) && !ram_for(256 * M, 0));
     }
 
     #[test]

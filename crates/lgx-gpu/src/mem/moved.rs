@@ -1277,7 +1277,7 @@ pub fn keep_in_ram(why: &'static str) {
 /// light without rays is drawn: nothing reads them then, and they kept what is drawn out of the slabs.
 pub fn trees_on_card() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| larp_core::switch::on(TREES_ON_CARD) && crate::rec::home::trees_on() && !crate::trees::simple_at_start())
+    *ON.get_or_init(|| larp_core::switch::on(TREES_ON_CARD) && crate::rec::home::trees_on() && !(crate::trees::frees() && crate::trees::simple_at_start()))
 }
 
 /// The process's, once [`start`] made it. (Asked on paths that also run while the host is being made.)
