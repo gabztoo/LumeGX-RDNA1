@@ -518,7 +518,7 @@ pub(super) fn prepare_as(s: &mut ListState, indexed: bool, mesh: bool) -> Option
     if made.given.0.bias_at_draw {
         let b = t.depth_bias;
         // SAFETY: as above.
-        unsafe { d.cmd_set_depth_bias(cb, b.bias as f32 * lgx_vk::pipeline::bias_unit(targets.depth), b.clamp, b.slope) };
+        unsafe { d.cmd_set_depth_bias(cb, b.bias as f32 * lgx_vk::pipeline::bias_unit(&host.dev.caps, targets.depth), b.clamp, b.slope) };
     }
     count_rare(s, t, made, targets.masked);
     send(s, host, cb, made, &user, vtable, spill);
